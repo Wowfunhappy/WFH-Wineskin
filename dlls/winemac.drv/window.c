@@ -1144,6 +1144,14 @@ static void macdrv_client_surface_update(struct client_surface *client)
         return;
     }
     macdrv_remote_gl_detach(surface);
+    /* WINESKIN: a minimized window has an empty client rect, and its Mac window can stay on screen
+     * (in its full-screen Space, or in Mission Control): the view keeps its frame, and with it the
+     * last frame drawn, until the window is restored. */
+    if (NtUserGetWindowLongW(toplevel, GWL_STYLE) & WS_MINIMIZE)
+    {
+        release_win_data(data);
+        return;
+    }
     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
     release_win_data(data);
