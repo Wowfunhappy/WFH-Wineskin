@@ -388,7 +388,8 @@ void macdrv_handle_event(const macdrv_event *event)
         macdrv_window_did_minimize(hwnd);
         break;
     case WINDOW_DID_UNMINIMIZE:
-        macdrv_window_did_unminimize(hwnd);
+        /* macdrv_window_did_unminimize(hwnd); */
+        macdrv_window_did_unminimize(hwnd, event); /* WINESKIN */
         break;
     case WINDOW_DRAG_BEGIN:
         macdrv_window_drag_begin(hwnd, event);

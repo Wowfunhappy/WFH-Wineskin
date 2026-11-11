@@ -1361,6 +1361,12 @@ static BOOL wineskin_layer_views(void)
 
     - (void) postDidUnminimizeEvent
     {
+        [self postDidUnminimizeEventFocusing:NO]; /* WINESKIN */
+    }
+
+    /* WINESKIN: focusing: the window is becoming the key window. */
+    - (void) postDidUnminimizeEventFocusing:(BOOL)focusing
+    {
         macdrv_event* event;
 
         /* Coalesce events by discarding any previous ones still in the queue. */
@@ -1368,6 +1374,7 @@ static BOOL wineskin_layer_views(void)
                                forWindow:self];
 
         event = macdrv_create_event(WINDOW_DID_UNMINIMIZE, self);
+        event->window_did_unminimize.focus = focusing; /* WINESKIN */
         [queue postEvent:event];
         macdrv_release_event(event);
     }
@@ -2159,7 +2166,7 @@ static BOOL wineskin_layer_views(void)
     {
         /* minimizedInFullScreenSpace stays set until Windows restores the window. */
         if (!minimizedInFullScreenSpace || ![NSApp isActive] || ![self isOnActiveSpace]) return;
-        [self postDidUnminimizeEvent];
+        [self postDidUnminimizeEventFocusing:[self isKeyWindow]];
     }
 
     - (void) wine_applicationDidBecomeActive
@@ -3155,7 +3162,8 @@ static BOOL wineskin_layer_views(void)
         WineApplicationController* controller = [WineApplicationController sharedController];
 
         if (!ignore_windowDeminiaturize)
-            [self postDidUnminimizeEvent];
+            /* [self postDidUnminimizeEvent]; */
+            [self postDidUnminimizeEventFocusing:!self.disabled && !self.noForeground]; /* WINESKIN */
         ignore_windowDeminiaturize = FALSE;
 
         [self becameEligibleParentOrChild];

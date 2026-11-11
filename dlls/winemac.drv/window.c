@@ -1956,7 +1956,9 @@ void macdrv_window_did_minimize(HWND hwnd)
  *
  * Handler for WINDOW_DID_UNMINIMIZE events.
  */
-void macdrv_window_did_unminimize(HWND hwnd)
+/* WINESKIN: the event, for whether the window is being focused */
+/* void macdrv_window_did_unminimize(HWND hwnd) */
+void macdrv_window_did_unminimize(HWND hwnd, const macdrv_event *event)
 {
     struct macdrv_win_data *data;
     unsigned int style;
@@ -1973,6 +1975,12 @@ void macdrv_window_did_unminimize(HWND hwnd)
     {
         TRACE("restoring win %p/%p\n", hwnd, data->cocoa_window);
         release_win_data(data);
+        /* WINESKIN: a window the Mac is focusing becomes the foreground window before it is restored,
+         * as a window restored from the Windows taskbar does, so that it is in the foreground when it
+         * is activated. */
+        if (event->window_did_unminimize.focus && can_window_become_foreground(hwnd))
+            NtUserSetForegroundWindowInternal(hwnd);
+        else /* WINESKIN */
         NtUserSetActiveWindow(hwnd);
         send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         return;

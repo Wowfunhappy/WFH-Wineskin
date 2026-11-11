@@ -403,6 +403,10 @@ typedef struct macdrv_event {
             bool    keep_frame;
             CGRect  frame;
         }                                           window_restore_requested;
+        /* WINESKIN: focus: the window is becoming the key window as it is restored */
+        struct {
+            bool    focus;
+        }                                           window_did_unminimize;
         /* WINESKIN: an item of the window's menu bar, chosen in the Mac menu bar or by its
            key equivalent */
         struct {
