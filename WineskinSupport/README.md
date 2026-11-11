@@ -576,10 +576,12 @@ marzent/winecx).
 ### In-process synchronisation (msync)
 
 Every wait on, and every release of, a semaphore, event or mutex is otherwise a wineserver round trip,
-and the server is one thread for the whole prefix. With `WINEMSYNC=1` in the environment the wineserver
-starts in (off unless set), these objects live in memory the server shares with every process, and a
-release or an uncontended wait is a few atomic operations in the calling thread. The server decides: a
-process uses msync exactly when its server does, whatever its own environment says.
+and the server is one thread for the whole prefix. With msync, on unless `WINEMSYNC=0` is in the
+environment the wineserver starts in, these objects live in memory the server shares with every process,
+and a release or an uncontended wait is a few atomic operations in the calling thread. The server decides:
+a process uses msync exactly when its server does, whatever its own environment says. A wrapper's "Fast
+synchronization (msync)" option (on by default; `Msync` in `Wineskin.plist`) sets `WINEMSYNC` for its
+runs.
 
 - The code is CrossOver 26.3.0's msync (`server/msync.c`, `dlls/ntdll/unix/msync.c` and their headers;
   CodeWeavers, LGPL 2.1+, the successor of https://github.com/marzent/wine-msync), which plugs into
