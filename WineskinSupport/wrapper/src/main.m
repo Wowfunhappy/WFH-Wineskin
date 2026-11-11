@@ -47,6 +47,16 @@ static BOOL FullScreenSpace(NSDictionary *config)
     return config[kFullScreenSpaceKey] ? [config[kFullScreenSpaceKey] boolValue] : YES;
 }
 
+/* On unless set off: semaphores, events and mutexes live in memory the wineserver shares with the
+   prefix's processes (msync), so releasing one or an uncontended wait makes no server round trip. The
+   wineserver decides when it starts (WINEMSYNC=0 turns it off). */
+static NSString *const kMsyncKey = @"Msync";
+
+static BOOL Msync(NSDictionary *config)
+{
+    return config[kMsyncKey] ? [config[kMsyncKey] boolValue] : YES;
+}
+
 /* The program's AppData (on unless set off) and Documents (off unless set on) folders can live in the
    wrapper's own folder in ~/Library/Application Support, named by kDataFolderKey, where they outlast
    the wrapper. With Documents off, Documents is the Mac's, as Wine links it. */
@@ -235,6 +245,9 @@ static void AskToOpenAgain(void)
     env[@"WINEDLLOVERRIDES"] = @"mshtml=;winemenubuilder.exe=d";
     /* A WINEDEBUG already in the environment (from a command line) is kept. */
     NSString *debug = self.config[kWineDebugKey];
+    /* A WINEMSYNC already in the environment is kept too. */
+    if (!env[@"WINEMSYNC"])
+        env[@"WINEMSYNC"] = Msync(self.config) ? @"1" : @"0";
     if (!env[@"WINEDEBUG"])
     {
         if ([self.config[kDebugLogKey] boolValue])
@@ -729,6 +742,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 @property (strong) NSButton *appDataBox;
 @property (strong) NSButton *documentsBox;
 @property (strong) NSButton *fullScreenSpaceBox;
+@property (strong) NSButton *msyncBox;
 @property (strong) NSTextField *status;
 @property (strong) NSProgressIndicator *spinner;
 @property (strong) NSMutableArray *busyControls;
@@ -839,6 +853,11 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.fullScreenSpaceBox.state = FullScreenSpace(self.wrapper.config) ? NSOnState : NSOffState;
     self.fullScreenSpaceBox.toolTip = @"A fullscreen program goes full screen in a Space of its own, as with the green button, "
         @"and its resolution changes are scaled to the screen instead of changing your display's resolution.";
+    self.msyncBox = [self checkbox:@"Fast synchronization (msync)" key:kMsyncKey frame:NSMakeRect(290, y, 250, 20)];
+    self.msyncBox.state = Msync(self.wrapper.config) ? NSOnState : NSOffState;
+    self.msyncBox.toolTip = @"Wine's events, semaphores and mutexes work without a round trip to the wineserver, "
+        @"which speeds up many games. Takes effect the next time the program starts with no other program "
+        @"of this app running.";
 
     self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 18, 16, 16)];
     self.spinner.style = NSProgressIndicatorSpinningStyle;
@@ -1095,6 +1114,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     c[kRetinaModeKey] = @(self.retinaBox.state == NSOnState);
     c[kCommandAsControlKey] = @(self.commandCtrlBox.state == NSOnState);
     c[kFullScreenSpaceKey] = @(self.fullScreenSpaceBox.state == NSOnState);
+    c[kMsyncKey] = @(self.msyncBox.state == NSOnState);
     BOOL foldersChanged = AppDataInSupport(c) != (self.appDataBox.state == NSOnState) ||
                           [c[kDocumentsInSupportKey] boolValue] != (self.documentsBox.state == NSOnState);
     c[kAppDataInSupportKey] = @(self.appDataBox.state == NSOnState);
@@ -1165,12 +1185,61 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 
 #pragma mark - Startup
 
+/* The configuration window's menu bar: the app menu, an Edit menu, through which the text fields take
+   Command-X, -C, -V and -A, and a Window menu. */
+static NSMenu *SubmenuOf(NSMenu *mainMenu, NSString *title)
+{
+    NSMenuItem *item = [mainMenu addItemWithTitle:title action:NULL keyEquivalent:@""];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    item.submenu = menu;
+    return menu;
+}
+
+static void InstallMainMenu(void)
+{
+    NSString *name = [[NSRunningApplication currentApplication] localizedName];
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+    NSMenu *menu;
+
+    menu = SubmenuOf(mainMenu, name);
+    [menu addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
+    [[menu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]
+        setKeyEquivalentModifierMask:NSCommandKeyMask | NSAlternateKeyMask];
+    [menu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
+
+    menu = SubmenuOf(mainMenu, @"Edit");
+    [menu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [[menu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"z"]
+        setKeyEquivalentModifierMask:NSCommandKeyMask | NSShiftKeyMask];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [menu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [menu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [menu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+
+    menu = SubmenuOf(mainMenu, @"Window");
+    [menu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [menu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+
+    [NSApp setMainMenu:mainMenu];
+    [NSApp setWindowsMenu:menu];
+}
+
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 @property (strong) Wrapper *wrapper;
 @property (strong) ConfigController *config;
 @end
 
 @implementation AppDelegate
+
+- (void)applicationWillFinishLaunching:(NSNotification *)notification
+{
+    InstallMainMenu();
+}
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
 {
