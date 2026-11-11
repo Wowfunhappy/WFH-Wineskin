@@ -1216,9 +1216,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
             [eventQueuesLock lock];
             for (queue in eventQueues)
             {
-                [queue discardEventsMatchingMask:event_mask_for_type(MOUSE_MOVED_RELATIVE) |
+                /* WINESKIN: raw input keeps the discarded moves' motion. */
+                /* [queue discardEventsMatchingMask:event_mask_for_type(MOUSE_MOVED_RELATIVE) |
                                                  event_mask_for_type(MOUSE_MOVED_ABSOLUTE)
-                                       forWindow:nil];
+                                       forWindow:nil]; */
+                [queue discardMouseMovesKeepingMotion];
                 [queue resetMouseEventPositions:pos];
             }
             [eventQueuesLock unlock];
@@ -1386,6 +1388,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
             macdrv_event* event;
             BOOL absolute;
 
+            /* WINESKIN: raw input gets the mouse's own motion, including that of an event
+               discarded here or sent as an absolute position after a warp: a program that
+               warps the cursor every frame and reads raw input sees all of it. */
+            rawMoveX += [anEvent deltaX] * (retina_on ? 2 : 1);
+            rawMoveY += [anEvent deltaY] * (retina_on ? 2 : 1);
+
             // If we recently warped the cursor (other than in our cursor-clipping
             // event tap), discard mouse move events until we see an event which is
             // later than that time.
@@ -1481,8 +1489,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 mouseMoveDeltaY -= event->mouse_moved.y / scale;
             }
 
-            if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y)
+            /* WINESKIN */
+            event->mouse_moved.raw_x = rawMoveX;
+            event->mouse_moved.raw_y = rawMoveY;
+            /* if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y) */
+            if (event->type == MOUSE_MOVED_ABSOLUTE || event->mouse_moved.x || event->mouse_moved.y ||
+                event->mouse_moved.raw_x || event->mouse_moved.raw_y) /* WINESKIN */
             {
+                rawMoveX -= event->mouse_moved.raw_x; /* WINESKIN */
+                rawMoveY -= event->mouse_moved.raw_y; /* WINESKIN */
                 event->mouse_moved.time_ms = [self ticksForEventTime:[anEvent timestamp]];
                 event->mouse_moved.drag = drag;
 

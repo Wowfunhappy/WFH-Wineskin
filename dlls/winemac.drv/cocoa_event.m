@@ -208,6 +208,14 @@ static const OSType WineHotKeySignature = 'Wine';
         }];
         [events removeObjectsAtIndexes:indexes];
 
+        /* WINESKIN: the motion of discarded mouse moves (discardMouseMovesKeepingMotion) */
+        if (event->event->type == MOUSE_MOVED_RELATIVE || event->event->type == MOUSE_MOVED_ABSOLUTE)
+        {
+            event->event->mouse_moved.raw_x += pendingRawX;
+            event->event->mouse_moved.raw_y += pendingRawY;
+            pendingRawX = pendingRawY = 0;
+        }
+
         if ((event->event->type == MOUSE_MOVED_RELATIVE ||
              event->event->type == MOUSE_MOVED_ABSOLUTE) &&
             event->event->deliver == INT_MAX &&
@@ -231,6 +239,8 @@ static const OSType WineHotKeySignature = 'Wine';
             }
 
             lastEvent->event->mouse_moved.time_ms = event->event->mouse_moved.time_ms;
+            lastEvent->event->mouse_moved.raw_x += event->event->mouse_moved.raw_x; /* WINESKIN */
+            lastEvent->event->mouse_moved.raw_y += event->event->mouse_moved.raw_y; /* WINESKIN */
         }
         else
             [events addObject:event];
@@ -367,6 +377,27 @@ static const OSType WineHotKeySignature = 'Wine';
                 event->event->mouse_scroll.y = pos.y;
             }
         }
+
+        [eventsLock unlock];
+    }
+
+    /* WINESKIN: discards the queued mouse moves, keeping their motion for the next one posted, so
+       that raw input still sees all of the mouse's motion. */
+    - (void) discardMouseMovesKeepingMotion
+    {
+        NSIndexSet* indexes;
+
+        [eventsLock lock];
+
+        indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
+            macdrv_event* event = ((MacDrvEvent*)obj)->event;
+            if (event->type != MOUSE_MOVED_RELATIVE && event->type != MOUSE_MOVED_ABSOLUTE)
+                return NO;
+            pendingRawX += event->mouse_moved.raw_x;
+            pendingRawY += event->mouse_moved.raw_y;
+            return YES;
+        }];
+        [events removeObjectsAtIndexes:indexes];
 
         [eventsLock unlock];
     }

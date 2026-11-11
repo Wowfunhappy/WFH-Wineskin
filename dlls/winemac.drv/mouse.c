@@ -888,8 +888,25 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
     if (event->type == MOUSE_MOVED_ABSOLUTE)
         flags |= MOUSEEVENTF_ABSOLUTE;
 
-    send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
-                     0, event->mouse_moved.drag, event->mouse_moved.time_ms);
+    /* WINESKIN: raw input gets the mouse's own motion, which a move sent as an absolute position
+     * (after a warp) or a move whose position is pinned does not carry. */
+    /* send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
+                     0, event->mouse_moved.drag, event->mouse_moved.time_ms); */
+    {
+        struct raw_mouse raw = {.count = 1};
+        INPUT input;
+
+        raw.data[0].x = event->mouse_moved.raw_x;
+        raw.data[0].y = event->mouse_moved.raw_y;
+        input.type           = INPUT_MOUSE;
+        input.mi.dx          = event->mouse_moved.x;
+        input.mi.dy          = event->mouse_moved.y;
+        input.mi.mouseData   = 0;
+        input.mi.dwFlags     = flags | MOUSEEVENTF_MOVE_NOCOALESCE;
+        input.mi.time        = event->mouse_moved.time_ms;
+        input.mi.dwExtraInfo = 0;
+        NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, (LPARAM)&raw);
+    }
 }
 
 

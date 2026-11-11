@@ -49,6 +49,8 @@ enum {
 
     NSMutableDictionary* hotKeysByMacID;
     NSMutableDictionary* hotKeysByWinID;
+
+    int             pendingRawX, pendingRawY; /* WINESKIN: see discardMouseMovesKeepingMotion */
 }
 
     - (void) postEvent:(macdrv_event*)inEvent;
@@ -59,6 +61,7 @@ enum {
     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout;
 
     - (void) resetMouseEventPositions:(CGPoint)pos;
+    - (void) discardMouseMovesKeepingMotion; /* WINESKIN */
 
 @end
 

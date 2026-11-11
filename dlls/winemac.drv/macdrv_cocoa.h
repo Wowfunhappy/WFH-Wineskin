@@ -362,6 +362,8 @@ typedef struct macdrv_event {
             int             y;
             bool            drag;
             unsigned long   time_ms;
+            int             raw_x;  /* WINESKIN: the mouse's own motion, for raw input */
+            int             raw_y;  /* WINESKIN */
         }                                           mouse_moved;
         struct {
             int             x_scroll;
