@@ -3314,6 +3314,28 @@ static BOOL face_has_symbol_charmap(FT_Face ft_face)
     return FALSE;
 }
 
+/* WINESKIN: the average character width of a font whose OS/2 table gives none or a negative one
+ * (OS X's Lucida Grande has -1003), as the OS/2 table's specification defines it for versions up
+ * to 2: the advance widths of the lowercase letters and the space, weighted by how often they occur
+ * in English text, in font units. A negative average makes text metrics, and the scaling of a
+ * font created with a width (lfWidth), negative. */
+static FT_Short os2_avg_char_width( FT_Face ft_face, const TT_OS2 *os2 )
+{
+    static const unsigned short weights[27] = { 64, 14, 27, 35, 100, 20, 14, 42, 63, 3, 6, 35, 20,
+                                                56, 56, 17, 4, 49, 56, 71, 31, 10, 18, 3, 18, 2, 166 };
+    unsigned int i, glyph;
+    FT_Long sum = 0;
+
+    if (os2->xAvgCharWidth > 0) return os2->xAvgCharWidth;
+    for (i = 0; i < 27; i++)
+    {
+        if (!(glyph = pFT_Get_Char_Index( ft_face, i < 26 ? 'a' + i : ' ' ))) return os2->xAvgCharWidth;
+        if (pFT_Load_Glyph( ft_face, glyph, FT_LOAD_NO_SCALE )) return os2->xAvgCharWidth;
+        sum += ft_face->glyph->metrics.horiAdvance * weights[i];
+    }
+    return sum / 1000;
+}
+
 /*************************************************************
  * freetype_set_outline_text_metrics
  */
@@ -3383,7 +3405,9 @@ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
         descent = windescent;
     }
 
-    font->ntmAvgWidth = pOS2->xAvgCharWidth;
+    /* WINESKIN: see os2_avg_char_width() */
+    /* font->ntmAvgWidth = pOS2->xAvgCharWidth; */
+    font->ntmAvgWidth = os2_avg_char_width(ft_face, pOS2);
 
 #define SCALE_X(x) (pFT_MulFix(x, em_scale))
 #define SCALE_Y(y) (pFT_MulFix(y, em_scale))
@@ -3407,7 +3431,8 @@ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
                                           ((ascent + descent) -
                                            (pHori->Ascender - pHori->Descender))));
 
-    TM.tmAveCharWidth = SCALE_X(pOS2->xAvgCharWidth);
+    /* TM.tmAveCharWidth = SCALE_X(pOS2->xAvgCharWidth); */
+    TM.tmAveCharWidth = SCALE_X(font->ntmAvgWidth); /* WINESKIN */
     if (TM.tmAveCharWidth == 0) {
         TM.tmAveCharWidth = 1; 
     }
