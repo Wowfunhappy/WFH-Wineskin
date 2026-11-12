@@ -222,6 +222,8 @@ static void cl_finish_bounded(struct cl_device_context *ctx, const char *why, BO
 
 static pthread_mutex_t cl_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct cl_device_context *cl_contexts;
+/* WINESKIN: set when the process is being terminated (cl_terminate_drain); batches are dropped */
+static int cl_draining;
 
 /* Whether the OpenCL device CGL names for the OpenGL context can run
  * wined3d's kernels: a GPU (a Mac whose GPU has no OpenCL, such as one with
@@ -264,6 +266,8 @@ static BOOL device_usable(cl_device_id device, const char *name)
 }
 
 /* The OpenCL context for the current OpenGL context's host share group. */
+static void cl_terminate_drain(void);  /* WINESKIN */
+
 static struct cl_device_context *get_device_context(void)
 {
     struct cl_device_context *ctx;
@@ -352,6 +356,16 @@ static struct cl_device_context *get_device_context(void)
     ctx->refcount = 1;
     ctx->next = cl_contexts;
     cl_contexts = ctx;
+    {
+        /* WINESKIN: GPU work to finish before a termination (cl_terminate_drain) */
+        static BOOL drain_added;
+
+        if (!drain_added)
+        {
+            drain_added = TRUE;
+            ntdll_add_terminate_drain(cl_terminate_drain);
+        }
+    }
     return ctx;
 }
 
@@ -410,6 +424,48 @@ static void cl_context_release(struct cl_device_context *ctx)
     clReleaseCommandQueue(ctx->queue);
     clReleaseContext(ctx->context);
     free(ctx);
+}
+
+/* WINESKIN: run when another process terminates this one (ntdll_add_terminate_drain()), on a thread of
+ * its own: batches stop reaching OpenCL (cl_draining), the work in flight is waited for, and every memory
+ * object, queue and context is released, so the process doesn't die with GPU work of its own outstanding.
+ * The waits take no lock: the thread that holds cl_mutex may itself be waiting for that work. The objects
+ * are released only if cl_mutex comes free within 400 ms, and it then stays held: no thread reaches
+ * OpenCL afterwards. */
+static void cl_terminate_drain(void)
+{
+    struct timespec pause = {0, 1000000};
+    struct cl_device_context *ctx;
+    struct cl_mem_entry *entry;
+    unsigned int i, tries;
+
+    __atomic_store_n(&cl_draining, 1, __ATOMIC_SEQ_CST);
+    for (ctx = __atomic_load_n(&cl_contexts, __ATOMIC_ACQUIRE); ctx; ctx = ctx->next)
+        clFinish(ctx->queue);
+
+    for (tries = 0; pthread_mutex_trylock(&cl_mutex); ++tries)
+    {
+        if (tries == 400)
+            return;
+        nanosleep(&pause, NULL);
+    }
+    while ((ctx = cl_contexts))
+    {
+        cl_contexts = ctx->next;
+        clFinish(ctx->queue);
+        for (i = 0; i < CL_MEM_HASH_SIZE; ++i)
+        {
+            while ((entry = ctx->mems[i]))
+            {
+                ctx->mems[i] = entry->next;
+                clReleaseMemObject(entry->mem);
+                free(entry);
+            }
+        }
+        ctx->released = TRUE;
+        ctx->refcount = 1;
+        cl_context_release(ctx);
+    }
 }
 
 /* OpenGL 3.0 framebuffer functions, which 10.9's OpenGL/gl.h declares only as EXT ones. */
@@ -1356,6 +1412,15 @@ static void batch_flush(struct cl_device_context *ctx)
     /* Objects and copies count only with a dispatch that uses them. */
     if (!ctx->batch_count)
     {
+        ctx->batch_arg_count = 0;
+        ctx->batch_object_count = 0;
+        ctx->batch_host_start = ctx->batch_host_end = 0;
+        return;
+    }
+    /* WINESKIN: nothing new reaches the GPU of a process being terminated (cl_terminate_drain) */
+    if (__atomic_load_n(&cl_draining, __ATOMIC_SEQ_CST))
+    {
+        ctx->batch_count = 0;
         ctx->batch_arg_count = 0;
         ctx->batch_object_count = 0;
         ctx->batch_host_start = ctx->batch_host_end = 0;

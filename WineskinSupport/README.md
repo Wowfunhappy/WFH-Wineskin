@@ -367,6 +367,14 @@ in place.
   command stream waits for it at most `WINESKIN_CL_BUILD_WAIT` seconds (10; 0 waits for every build).
   A slower build goes on in the background, and the kernel's dispatches do nothing until it has finished;
   a failed build is logged with its build log, and its dispatches do nothing.
+- A process that uses OpenCL is not killed on the spot by another process (`TerminateProcess`, a
+  launcher closing its game) or by `wineserver -k` (the wrapper's Kill button): the wineserver sends it
+  SIGUSR2, and its threads are killed half a second later (`WINESKIN_TERMINATE_DRAIN_MS` in the
+  wineserver's environment; 0 kills at once). Meanwhile a dispatch thread of the process stops new
+  batches, waits for the OpenCL work in flight and releases every OpenCL object
+  (`cl_terminate_drain`; ntdll's `ntdll_add_terminate_drain`). On OS X 10.9 a process killed with GPU
+  work in flight can stay referenced by the kernel after it exits; its Dock entry then never goes away,
+  and logging out never finishes.
 - Debugging aids: `WINESKIN_CL_DUMP=<directory>` receives every kernel's source;
   `WINESKIN_D3D_FRAME_DUMP=<Windows path of a directory>` captures a frame when a file named `go` (or
   `go-indirect`, for the frame after an indirect dispatch) appears there: `frame.txt` lists the draws and

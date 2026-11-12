@@ -53,6 +53,8 @@ NTSYSAPI NTSTATUS ntdll_unmount_device( int fd, char *mount_point );
 #include <setjmp.h>
 
 NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
+/* WINESKIN: work to finish before another process terminates this one (ntdll/unix/thread.c) */
+NTSYSAPI void ntdll_add_terminate_drain( void (*func)(void) );
 
 #define __TRY \
     do { jmp_buf __jmp; \

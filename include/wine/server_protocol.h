@@ -1379,6 +1379,7 @@ struct set_process_info_reply
 #define SET_PROCESS_INFO_BASE_PRIORITY 0x02
 #define SET_PROCESS_INFO_DISABLE_BOOST 0x04
 #define SET_PROCESS_INFO_AFFINITY      0x08
+#define SET_PROCESS_INFO_WINESKIN_DRAIN 0x40  /* WINESKIN: see start_drain() in server/process.c */
 #define SET_PROCESS_INFO_TOKEN         0x10
 
 

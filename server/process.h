@@ -65,6 +65,9 @@ struct process
     unsigned int         is_system:1;     /* is it a system process? */
     unsigned int         debug_children:1;/* also debug all child processes */
     unsigned int         is_terminating:1;/* is process terminating? */
+    unsigned int         gpu_drain:1;     /* WINESKIN: gets SIGUSR2 and a grace period before termination */
+    struct timeout_user *drain_timeout;   /* WINESKIN: end of that grace period */
+    int                  drain_exit_code; /* WINESKIN: exit code of the termination it defers */
     data_size_t          imagelen;        /* length of image path in bytes */
     WCHAR               *image;           /* main exe image full path */
     struct job          *job;             /* job object associated with this process */

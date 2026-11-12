@@ -76,6 +76,9 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>  /* WINESKIN: ntdll_add_terminate_drain() */
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(thread);
 WINE_DECLARE_DEBUG_CHANNEL(seh);
@@ -1977,6 +1980,68 @@ void ntdll_set_exception_jmp_buf( jmp_buf jmp )
     struct thread_data *data = get_thread_data();
     assert( !jmp || !data->jmp_buf );
     data->jmp_buf = jmp;
+}
+
+
+/* WINESKIN: work a process finishes when another process terminates it, e.g. the GPU work of wined3d's
+ * OpenCL compute. The first function registered tells the wineserver, which then sends SIGUSR2 and waits
+ * a moment before killing the process's threads (start_drain() in server/process.c). The signal is
+ * ignored and watched through a dispatch source, so the functions run on a dispatch thread, outside
+ * any signal handler. Each runs once. */
+#ifdef __APPLE__
+static void (*terminate_drains[8])(void);
+static unsigned int terminate_drain_count;
+static pthread_mutex_t terminate_drain_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void run_terminate_drains( void *context )
+{
+    static BOOL done;
+    void (*funcs[ARRAY_SIZE(terminate_drains)])(void);
+    unsigned int i, count = 0;
+
+    /* called outside the mutex: a function may take locks that are held while one is added */
+    pthread_mutex_lock( &terminate_drain_mutex );
+    if (!done)
+    {
+        done = TRUE;
+        count = terminate_drain_count;
+        memcpy( funcs, terminate_drains, count * sizeof(*funcs) );
+    }
+    pthread_mutex_unlock( &terminate_drain_mutex );
+    for (i = 0; i < count; i++) funcs[i]();
+}
+#endif
+
+/***********************************************************************
+ *              ntdll_add_terminate_drain
+ */
+void ntdll_add_terminate_drain( void (*func)(void) )
+{
+#ifdef __APPLE__
+    static dispatch_source_t source;
+
+    pthread_mutex_lock( &terminate_drain_mutex );
+    if (terminate_drain_count < ARRAY_SIZE(terminate_drains))
+        terminate_drains[terminate_drain_count++] = func;
+    else
+        ERR( "too many functions, %p not added\n", func );
+    if (!source)
+    {
+        signal( SIGUSR2, SIG_IGN );
+        source = dispatch_source_create( DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR2, 0,
+                                         dispatch_get_global_queue( DISPATCH_QUEUE_PRIORITY_HIGH, 0 ));
+        dispatch_source_set_event_handler_f( source, run_terminate_drains );
+        dispatch_resume( source );
+        SERVER_START_REQ( set_process_info )
+        {
+            req->handle = wine_server_obj_handle( NtCurrentProcess() );
+            req->mask   = SET_PROCESS_INFO_WINESKIN_DRAIN;
+            wine_server_call( req );
+        }
+        SERVER_END_REQ;
+    }
+    pthread_mutex_unlock( &terminate_drain_mutex );
+#endif
 }
 
 

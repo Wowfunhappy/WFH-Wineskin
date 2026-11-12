@@ -419,6 +419,9 @@ static unsigned int last_free_ptid;         /* last free entry */
 static unsigned int num_free_ptids;         /* number of free ptids */
 
 static void kill_all_processes(void);
+static timeout_t drain_grace(void);  /* WINESKIN */
+static int start_drain( struct process *process, int exit_code );  /* WINESKIN */
+static void kill_all_processes_after_drain( void *private );  /* WINESKIN */
 
 #define PTID_OFFSET 8  /* offset for first ptid value */
 
@@ -535,6 +538,14 @@ static void server_shutdown_timeout( void *arg )
 /* forced shutdown, used for wineserver -k */
 void shutdown_master_socket(void)
 {
+    /* WINESKIN: processes with GPU work to finish (start_drain) first, everything after their grace period */
+    struct process *process;
+    int draining = 0;
+
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+        draining |= start_drain( process, 1 );
+    if (draining) add_timeout_user( -drain_grace(), kill_all_processes_after_drain, NULL );
+    else
     kill_all_processes();
     shutdown_stage = 2;
     if (shutdown_timeout)
@@ -542,7 +553,8 @@ void shutdown_master_socket(void)
         remove_timeout_user( shutdown_timeout );
         shutdown_timeout = NULL;
     }
-    close_master_socket( 2 * -TICKS_PER_SEC );  /* for SIGKILL timeouts */
+    close_master_socket( 2 * -TICKS_PER_SEC - (draining ? drain_grace() : 0) );  /* for SIGKILL timeouts */  /* WINESKIN */
+    // close_master_socket( 2 * -TICKS_PER_SEC );  /* for SIGKILL timeouts */
 }
 
 /* final cleanup once we are sure a process is really dead */
@@ -610,6 +622,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->msg_fd          = NULL;
     process->sigkill_timeout = NULL;
     process->sigkill_delay   = TICKS_PER_SEC / 64;
+    process->gpu_drain       = 0;     /* WINESKIN */
+    process->drain_timeout   = NULL;  /* WINESKIN */
     process->machine         = native_machine;
     process->page_size       = get_page_size();
     process->unix_pid        = -1;
@@ -887,6 +901,52 @@ restart:
         goto restart;
     }
     release_object( process );
+}
+
+/* WINESKIN: a process that uses the GPU through OpenCL (ntdll_add_terminate_drain() in ntdll) is not
+ * killed from outside on the spot: it gets SIGUSR2, finishes and releases its GPU work, and its threads
+ * are killed after a grace period (WINESKIN_TERMINATE_DRAIN_MS, default 500). Killed in the middle of
+ * that work, a process can stay referenced by the kernel after its exit on OS X 10.9, and its Dock entry
+ * then never goes away and stops the user from logging out. */
+static timeout_t drain_grace(void)
+{
+    static timeout_t grace = -1;
+
+    if (grace < 0)
+    {
+        const char *env = getenv( "WINESKIN_TERMINATE_DRAIN_MS" );
+        int ms = env ? atoi( env ) : 500;
+
+        grace = (timeout_t)(ms > 0 ? ms : 0) * (TICKS_PER_SEC / 1000);
+    }
+    return grace;
+}
+
+static void drain_timeout_expired( void *private )
+{
+    struct process *process = private;
+
+    process->drain_timeout = NULL;
+    terminate_process( process, NULL, process->drain_exit_code );
+    release_object( process );
+}
+
+/* sends SIGUSR2 to a process that asked for it and returns 1 when its termination waits for the grace
+ * period (drain_timeout_expired() terminates it) */
+static int start_drain( struct process *process, int exit_code )
+{
+    if (process->drain_timeout) return 1;  /* already draining */
+    if (!process->gpu_drain || process->unix_pid == -1 || process->is_terminating || !drain_grace()) return 0;
+    if (kill( process->unix_pid, SIGUSR2 )) return 0;
+    if (debug_level) fprintf( stderr, "%04x: draining before termination\n", process->id );
+    process->drain_exit_code = exit_code;
+    process->drain_timeout = add_timeout_user( -drain_grace(), drain_timeout_expired, grab_object( process ));
+    return 1;
+}
+
+static void kill_all_processes_after_drain( void *private )
+{
+    kill_all_processes();
 }
 
 /* kill all processes */
@@ -1472,6 +1532,8 @@ DECL_HANDLER(terminate_process)
         if (process->is_terminating) exit_code = 0; /* use stored exit code */
     }
 
+    /* WINESKIN: another process terminating one with GPU work lets it finish that work first (start_drain) */
+    if (process == current->process || !start_drain( process, exit_code ))
     terminate_process( process, current, exit_code );
     reply->self = (current->process == process);
     if (reply->self) reply->exit_code = current->exit_code;
@@ -1704,6 +1766,7 @@ DECL_HANDLER(set_process_info)
         if (req->mask & SET_PROCESS_INFO_BASE_PRIORITY) set_process_base_priority( process, req->base_priority );
         if (req->mask & SET_PROCESS_INFO_DISABLE_BOOST) set_process_disable_boost( process, req->disable_boost );
         if (req->mask & SET_PROCESS_INFO_AFFINITY) set_process_affinity( process, req->affinity );
+        if (req->mask & SET_PROCESS_INFO_WINESKIN_DRAIN) process->gpu_drain = 1;  /* WINESKIN */
         if (req->mask & SET_PROCESS_INFO_TOKEN)
         {
             struct token *token;
