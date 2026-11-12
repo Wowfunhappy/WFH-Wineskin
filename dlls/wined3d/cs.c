@@ -3759,9 +3759,27 @@ static BOOL poll_queries(struct wined3d_cs *cs)
 {
     struct wined3d_query *query, *cursor;
     BOOL completed = FALSE; /* WINESKIN */
+    BOOL occlusion_pending = FALSE; /* WINESKIN */
 
     LIST_FOR_EACH_ENTRY_SAFE(query, cursor, &cs->query_poll_list, struct wined3d_query, poll_list_entry)
     {
+        /* WINESKIN: occlusion queries are taken off the list when they begin and put at its end when they
+         * end, so they are in the list in the order the GPU completes them: after one that isn't complete,
+         * the others aren't polled. With the multithreaded OpenGL engine of macOS each poll is a round
+         * trip to the engine's thread; The Witness has ~170 occlusion queries pending in a frame and polled
+         * them all, 5000 glGetQueryObjectuiv() calls a frame. Other queries can be re-issued in place, and
+         * are all polled. */
+        if (query->type == WINED3D_QUERY_TYPE_OCCLUSION)
+        {
+            if (occlusion_pending)
+                continue;
+            if (!query->query_ops->query_poll(query, 0))
+            {
+                occlusion_pending = TRUE;
+                continue;
+            }
+        }
+        else
         if (!query->query_ops->query_poll(query, 0))
             continue;
 
@@ -3799,7 +3817,7 @@ static BOOL cs_query_poll_due(struct wined3d_cs *cs, LONGLONG *last, BOOL idle)
         interval = (env ? atoi(env) : 4000) * freq.QuadPart / 1000000;
     }
     QueryPerformanceCounter(&now);
-    if (now.QuadPart - *last < (idle ? idle_interval : interval))
+    if (now.QuadPart - *last < (idle ? idle_interval : interval)) /* WINESKIN */
         return FALSE;
     *last = now.QuadPart;
     return TRUE;
