@@ -32,6 +32,7 @@
 
 static uint64_t dedicated_gpu_id;
 static uint64_t integrated_gpu_id;
+static uint64_t primary_gpu_id; /* WINESKIN: the first of macdrv_get_gpus()'s list */
 
 /***********************************************************************
  *              convert_display_rect
@@ -454,10 +455,17 @@ int macdrv_get_gpus(struct macdrv_gpu** new_gpus, int* count)
     integrated_gpu_id = 0;
     dedicated_gpu_id = 0;
 
-    if (!macdrv_get_gpus_from_metal(new_gpus, count))
+    /* WINESKIN: see macdrv_get_adapters() */
+    /* if (!macdrv_get_gpus_from_metal(new_gpus, count))
         return 0;
     else
-        return macdrv_get_gpus_from_iokit(new_gpus, count);
+        return macdrv_get_gpus_from_iokit(new_gpus, count); */
+    primary_gpu_id = 0; /* WINESKIN */
+    if (macdrv_get_gpus_from_metal(new_gpus, count) && macdrv_get_gpus_from_iokit(new_gpus, count))
+        return -1;
+    if (*count)
+        primary_gpu_id = (*new_gpus)[0].id;
+    return 0;
 }
 
 /***********************************************************************
@@ -512,8 +520,15 @@ int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** new_adapters, i
         if (CGDisplayMirrorsDisplay(display_ids[i]) != kCGNullDirectDisplay)
             continue;
 
+        /* WINESKIN: a display no GPU drives, such as the one OS X shows with no display connected,
+         * belongs to the primary GPU, instead of failing the whole list. */
+        // if (macdrv_get_gpu_info_from_display_id(&gpu, display_ids[i]))
+        //     goto done;
         if (macdrv_get_gpu_info_from_display_id(&gpu, display_ids[i]))
-            goto done;
+        { /* WINESKIN */
+            if (!primary_gpu_id) continue;
+            gpu.id = primary_gpu_id;
+        }
 
         if (gpu.id == gpu_id || (gpu_id == dedicated_gpu_id && gpu.id == integrated_gpu_id))
         {
