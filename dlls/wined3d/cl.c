@@ -1233,10 +1233,8 @@ static cl_mem get_null_image(struct cl_device_context *ctx, UINT32 image_type, U
     {
         case WINED3D_CL_CHANNEL_INT: format.image_channel_data_type = CL_SIGNED_INT32; break;
         case WINED3D_CL_CHANNEL_UINT: format.image_channel_data_type = CL_UNSIGNED_INT32; break;
-        case WINED3D_CL_CHANNEL_DEPTH:
-            format.image_channel_order = CL_DEPTH;
-            format.image_channel_data_type = CL_FLOAT;
-            break;
+        /* A depth image is declared as a colour image (shader_cl_image_type()), and this device
+         * makes no CL_DEPTH images of these types: the stand-in is a float image. */
         default: format.image_channel_data_type = CL_FLOAT; break;
     }
     if (!(mem = clCreateImage(ctx->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
@@ -1355,8 +1353,14 @@ static void batch_flush(struct cl_device_context *ctx)
     unsigned int i, j;
     cl_int err;
 
+    /* Objects and copies count only with a dispatch that uses them. */
     if (!ctx->batch_count)
+    {
+        ctx->batch_arg_count = 0;
+        ctx->batch_object_count = 0;
+        ctx->batch_host_start = ctx->batch_host_end = 0;
         return;
+    }
 
     cl_stat(CL_STAT_COUNT);
     if (ctx->batch_host_end > ctx->batch_host_start
@@ -1372,9 +1376,18 @@ static void batch_flush(struct cl_device_context *ctx)
     else
         glFinish();
     cl_stat(CL_STAT_GL_FLUSH);
+    /* A failed acquire acquires none of the objects: kernels using them would run on OpenGL objects
+     * OpenCL doesn't hold, so the batch is dropped. */
     if (ctx->batch_object_count && (err = clEnqueueAcquireGLObjects(ctx->queue,
             ctx->batch_object_count, ctx->batch_objects, 0, NULL, NULL)))
-        ERR("Failed to acquire OpenGL objects, error %d.\n", err);
+    {
+        ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, ctx->batch_count);
+        ctx->batch_count = 0;
+        ctx->batch_arg_count = 0;
+        ctx->batch_object_count = 0;
+        ctx->batch_host_start = ctx->batch_host_end = 0;
+        return;
+    }
     cl_stat(CL_STAT_ACQUIRE);
 
     for (i = 0; i < ctx->batch_count; ++i)
@@ -1439,7 +1452,8 @@ static NTSTATUS cl_dispatch(void *args)
     struct cl_kernel *kernel = (struct cl_kernel *)(ULONG_PTR)params->kernel;
     struct wined3d_cl_arg *cl_args = (struct wined3d_cl_arg *)(ULONG_PTR)params->args;
     size_t host_size = 0, host_start = 0, host_pos = 0, host_offset = 0;
-    unsigned int i, j, object_args = 0;
+    unsigned int i, j, object_args = 0, old_object_count;
+    size_t old_host_start, old_host_end;
     struct cl_batch_dispatch *dispatch;
     struct cl_device_context *ctx;
     NTSTATUS status = STATUS_SUCCESS;
@@ -1519,6 +1533,11 @@ static NTSTATUS cl_dispatch(void *args)
         pthread_mutex_unlock(&cl_mutex);
         return STATUS_NO_MEMORY;
     }
+    /* What the batch holds without this dispatch, to which a dispatch that fails returns it: a
+     * memory object it added could be released (cl_forget()) before the batch is enqueued. */
+    old_object_count = ctx->batch_object_count;
+    old_host_start = ctx->batch_host_start;
+    old_host_end = ctx->batch_host_end;
     if (host_size)
     {
         if (!host_reserve(ctx, host_size, &host_start))
@@ -1629,6 +1648,12 @@ static NTSTATUS cl_dispatch(void *args)
             dispatch->global[i] = (size_t)params->group_count[i] * params->group_size[i];
         }
         ctx->batch_arg_count += params->arg_count;
+    }
+    else
+    {
+        ctx->batch_object_count = old_object_count;
+        ctx->batch_host_start = old_host_start;
+        ctx->batch_host_end = old_host_end;
     }
     cl_stat(CL_STAT_ARGS);
 
