@@ -34,8 +34,8 @@
  * is the buffer read back. A bound range shorter than the declared array is
  * padded with zeros, as Direct3D reads past the end of a constant buffer.
  *
- * It is off unless HKCU\Software\Wine\Direct3D\ConstantBufferUniforms is
- * "y" (or WINE_D3D_CONFIG has "ConstantBufferUniforms=y").
+ * It is on unless HKCU\Software\Wine\Direct3D\ConstantBufferUniforms is
+ * "n" (or WINE_D3D_CONFIG has "ConstantBufferUniforms=n").
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

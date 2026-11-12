@@ -440,8 +440,9 @@ gets one when it is created, and every write from the CPU keeps it current: upda
 (their written ranges are copied from the mapping at the unmap), copies from a buffer object whose copy is
 current, and the new buffer object that takes a busy one's place on a DISCARD map. Only after a GPU write is the
 buffer read back. A bound range shorter than the declared array is padded with zeros. The stream output emulation
-program loads its vertex shader's constant buffers the same way. It is off unless
-`HKCU\Software\Wine\Direct3D\ConstantBufferUniforms` = `y` (or `WINE_D3D_CONFIG=ConstantBufferUniforms=y`).
+program loads its vertex shader's constant buffers the same way. It is on unless
+`HKCU\Software\Wine\Direct3D\ConstantBufferUniforms` = `n` (or `WINE_D3D_CONFIG=ConstantBufferUniforms=n`).
+The Witness, standing at one place with vsync on: 36.8 frames a second against 33.7.
 
 With it, Bit.Trip Rerunner's title runs at 71 frames a second against 61; without the copies kept through those
 writes it reads 44,000 buffers back (59.5), and without the per-stage share its vertex processing runs on the CPU
