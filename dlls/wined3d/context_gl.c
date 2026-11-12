@@ -2219,6 +2219,14 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
             gl_info->gl_ops.gl.p_glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
             checkGLcall("enable GL_PRIMITIVE_RESTART_FIXED_INDEX");
         }
+        /* WINESKIN: see wined3d_context_gl_set_restart_index() */
+        else if (gl_info->gl_ops.ext.p_glPrimitiveRestartIndex)
+        {
+            gl_info->gl_ops.gl.p_glEnable(GL_PRIMITIVE_RESTART);
+            GL_EXTCALL(glPrimitiveRestartIndex(0xffffffff));
+            checkGLcall("enable GL_PRIMITIVE_RESTART");
+            context_gl->restart_index_size = 4;
+        }
         else
         {
             FIXME("OpenGL implementation does not support GL_PRIMITIVE_RESTART_FIXED_INDEX.\n");
@@ -4779,6 +4787,26 @@ static GLenum gl_tfb_primitive_type_from_d3d(enum wined3d_primitive_type primiti
     }
 }
 
+
+/* WINESKIN: without GL_PRIMITIVE_RESTART_FIXED_INDEX (OpenGL 4.3, ARB_ES3_compatibility; macOS has 4.1)
+ * Direct3D's strip cut, the index with every bit set, is OpenGL 3.1's GL_PRIMITIVE_RESTART with the
+ * restart index of the draw's index size: 0xffff for 16-bit indices, 0xffffffff for 32-bit ones.
+ * The driver also restarts a glDrawArrays() strip at the vertex whose number is the restart index
+ * (GL's initial index is 0, which cut the first triangle of every strip), so a draw without indices
+ * has 0xffffffff, which no draw reaches. */
+static void wined3d_context_gl_set_restart_index(struct wined3d_context_gl *context_gl, unsigned int idx_size)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (gl_info->supported[ARB_ES3_COMPATIBILITY] || !gl_info->gl_ops.ext.p_glPrimitiveRestartIndex
+            || (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART)
+            || context_gl->restart_index_size == idx_size)
+        return;
+    GL_EXTCALL(glPrimitiveRestartIndex(idx_size == 2 ? 0xffff : 0xffffffff));
+    checkGLcall("glPrimitiveRestartIndex");
+    context_gl->restart_index_size = idx_size;
+}
+
 /* Routine common to the draw primitive and draw indexed primitive routines */
 void draw_primitive(struct wined3d_device *device, const struct wined3d_state *state,
         const struct wined3d_draw_parameters *parameters)
@@ -4899,6 +4927,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
         else
             idx_size = 4;
     }
+    wined3d_context_gl_set_restart_index(context_gl, idx_size ? idx_size : 4); /* WINESKIN */
 
     /* WINESKIN: see so_emu_gl.c. */
     so_emu.active = false;

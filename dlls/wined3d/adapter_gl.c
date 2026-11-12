@@ -2729,6 +2729,7 @@ static void load_gl_funcs(struct wined3d_gl_info *gl_info)
     USE_GL_FUNC(glShaderSource)                                /* OpenGL 2.0 */
     USE_GL_FUNC(glStencilFuncSeparate)                         /* OpenGL 2.0 */
     USE_GL_FUNC(glStencilOpSeparate)                           /* OpenGL 2.0 */
+    USE_GL_FUNC(glPrimitiveRestartIndex)                       /* OpenGL 3.1 */ /* WINESKIN */
     USE_GL_FUNC(glTexBuffer)                                   /* OpenGL 3.1 */
     USE_GL_FUNC(glTexImage3D)                                  /* OpenGL 1.2 */
     USE_GL_FUNC(glTexSubImage3D)                               /* OpenGL 1.2 */

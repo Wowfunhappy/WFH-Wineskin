@@ -772,6 +772,7 @@ struct wined3d_context_gl
 
     GLuint blit_vbo;
     GLuint upload_pbo; /* WINESKIN: see wined3d_texture_gl_upload_data() */
+    unsigned int restart_index_size; /* WINESKIN: see wined3d_context_gl_set_restart_index() */
 
     unsigned int tex_unit_map[WINED3D_MAX_COMBINED_SAMPLERS];
     unsigned int rev_tex_unit_map[MAX_GL_FRAGMENT_SAMPLERS + WINED3D_MAX_VERTEX_SAMPLERS];
