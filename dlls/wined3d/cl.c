@@ -71,9 +71,9 @@ struct cl_mem_entry
 #define CL_HOST_SEGMENT_SIZE (CL_HOST_RING_SIZE / CL_HOST_RING_SEGMENTS)
 #define CL_HOST_ALIGN 256
 
-#define CL_BATCH_MAX_DISPATCHES 128
-#define CL_BATCH_MAX_ARGS 4096
-#define CL_BATCH_MAX_OBJECTS 256
+#define CL_BATCH_MAX_DISPATCHES 1024
+#define CL_BATCH_MAX_ARGS 32768
+#define CL_BATCH_MAX_OBJECTS 1024
 
 /* An argument's value as clSetKernelArg() takes it: the bytes of a value, or
  * a memory object or sampler. */

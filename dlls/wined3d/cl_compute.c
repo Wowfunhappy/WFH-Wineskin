@@ -175,6 +175,7 @@ static int cl_batching = -1;
 static LONG cl_copy_backs;
 
 static void cl_copy_back_shadows(struct wined3d_context_gl *context_gl);
+static void cl_emit_counter_ops(struct wined3d_context_gl *context_gl);
 
 void wined3d_cl_flush_batch(struct wined3d_device *device)
 {
@@ -182,9 +183,10 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
 
     if (!device->cl_batch)
         return;
+    context = context_acquire(device, NULL, 0);
+    cl_emit_counter_ops(wined3d_context_gl(context));
     device->cl_batch = false;
     device->cl_batch_resource_count = 0;
-    context = context_acquire(device, NULL, 0);
     WINE_UNIX_CALL(unix_cl_flush, NULL);
     cl_copy_back_shadows(wined3d_context_gl(context));
     context_release(context);
@@ -510,12 +512,26 @@ static CRITICAL_SECTION cl_shadows_cs = {&cl_shadows_cs_debug, -1, 0, 0, 0, 0};
 
 /* A device's kernels that clear unordered access views, by image kind. A
  * kernel belongs to the OpenCL context of the device that built it. */
+#define CL_COUNTER_MAX_OPS 32
+#define CL_COUNTER_MAX_BUFFERS 8
+#define CL_COUNTER_OP_COPY 1
+
 struct cl_clear_kernels
 {
     struct list entry;
     struct wined3d_device *device;
     uint64_t kernels[256];
     bool failed[256];
+    /* see wined3d_cl_copy_uav_counter(), wined3d_cl_set_uav_counter() and wined3d_cl_update_buffer() */
+    uint64_t counter_ops, update;
+    bool counter_ops_failed, update_failed;
+    /* Counter operations waiting for one kernel to make them all: each is
+     * {CL_COUNTER_OP_* | source slot << 8 | destination slot << 16, source
+     * index, destination index, value}, the slots index buffers. */
+    uint32_t ops[CL_COUNTER_MAX_OPS][4];
+    unsigned int op_count;
+    GLuint op_buffers[CL_COUNTER_MAX_BUFFERS];
+    unsigned int op_buffer_count;
 };
 
 static struct list cl_clear_kernel_list = LIST_INIT(cl_clear_kernel_list);
@@ -917,6 +933,14 @@ void wined3d_cl_forget_gl_object(bool texture, GLuint name)
             LeaveCriticalSection(&cl_shadows_cs);
         }
     }
+    /* Waiting counter operations may write the buffer. */
+    if (!texture)
+    {
+        struct wined3d_context_gl *context_gl;
+
+        if ((context_gl = wined3d_context_gl_get_current()))
+            cl_emit_counter_ops(context_gl);
+    }
     params.group = cl_current_group();
     params.type = texture ? WINED3D_CL_OBJECT_TEXTURE : WINED3D_CL_OBJECT_BUFFER;
     params.name = name;
@@ -1055,6 +1079,13 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
 
 /* Runs a kernel. OpenGL objects the Unix side has not seen yet are bound and
  * registered with it first; see struct wined3d_cl_register_params. */
+static uint64_t cl_counter_ops_kernel(struct wined3d_device *device)
+{
+    struct cl_clear_kernels *kernels = cl_get_clear_kernels(device, false);
+
+    return kernels ? kernels->counter_ops : 0;
+}
+
 static NTSTATUS cl_run_kernel(struct wined3d_context_gl *context_gl, struct wined3d_cl_dispatch_params *params)
 {
     struct wined3d_cl_arg *args = (struct wined3d_cl_arg *)(ULONG_PTR)params->args;
@@ -1066,6 +1097,8 @@ static NTSTATUS cl_run_kernel(struct wined3d_context_gl *context_gl, struct wine
     GLenum target;
 
     params->group = (ULONG_PTR)context_gl->c.device;
+    if (cl_used && params->kernel != cl_counter_ops_kernel(context_gl->c.device))
+        cl_emit_counter_ops(context_gl);
     if ((status = WINE_UNIX_CALL(unix_cl_dispatch, params)) != STATUS_OBJECT_NAME_NOT_FOUND)
         return status;
 
@@ -1932,6 +1965,302 @@ static bool cl_clear_uav(struct wined3d_unordered_access_view_gl *view_gl, const
     }
     if (shadow)
         cl_shadow_copy(context_gl, shadow, wined3d_texture_gl(texture_from_resource(resource)), false);
+    return true;
+}
+
+#define CL_UPDATE_GROUP_SIZE 64
+#define CL_UPDATE_MAX_SIZE 0x10000
+
+/* Counters of unordered access views while a batch is open or once dispatches have run through OpenCL:
+ * copies of a counter (CopyStructureCount()) and settings of it (an initial count when the view is bound)
+ * go into the batch instead of to OpenGL after the batch is enqueued. Sable copies a counter after nearly
+ * every dispatch and sets it before the next (~200 times a frame each); enqueueing a batch costs a
+ * glFlush() and the release of its OpenGL objects (~110 us), and OpenGL writing a buffer OpenCL wrote
+ * waits for the GPU to read it back. The operations between two kernels are made by one kernel of one
+ * thread (cl_emit_counter_ops()) when the next kernel runs or the batch is enqueued: each kernel's launch
+ * costs some 12 us of the thread OpenGL's commands run on. The view and the buffer written join the
+ * batch's resources, so OpenGL work that touches them later enqueues the batch first. These return
+ * false when OpenGL must do the work. */
+enum cl_small_kernel
+{
+    CL_KERNEL_COUNTER_OPS,
+    CL_KERNEL_UPDATE,
+};
+
+static uint64_t cl_small_kernel(struct wined3d_context_gl *context_gl, enum cl_small_kernel which)
+{
+    static const char counter_ops_source[] =
+        "#define SLOT(s) ((s) == 0 ? b0 : (s) == 1 ? b1 : (s) == 2 ? b2 : (s) == 3 ? b3 \\\n"
+        "        : (s) == 4 ? b4 : (s) == 5 ? b5 : (s) == 6 ? b6 : b7)\n"
+        "__kernel void wined3d_cs(__global uint *b0, __global uint *b1, __global uint *b2, __global uint *b3,\n"
+        "        __global uint *b4, __global uint *b5, __global uint *b6, __global uint *b7,\n"
+        "        __global const uchar *ops, uint ops_offset, uint count)\n"
+        "{\n"
+        "    __global const uint4 *o = (__global const uint4 *)(ops + ops_offset);\n"
+        "    uint i, v;\n"
+        "\n"
+        "    for (i = 0; i < count; ++i)\n"
+        "    {\n"
+        "        uint4 op = o[i];\n"
+        "\n"
+        "        v = op.w;\n"
+        "        if (op.x & 1)\n"
+        "            v = SLOT((op.x >> 8) & 7)[op.y];\n"
+        "        SLOT((op.x >> 16) & 7)[op.z] = v;\n"
+        "        mem_fence(CLK_GLOBAL_MEM_FENCE);\n"
+        "    }\n"
+        "}\n";
+    static const char update_source[] =
+        "__kernel void wined3d_cs(__global const uint *src, uint src_offset, __global uint *dst, uint dst_index,\n"
+        "        uint count)\n"
+        "{\n"
+        "    uint i = get_global_id(0);\n"
+        "\n"
+        "    if (i < count)\n"
+        "        dst[dst_index + i] = src[src_offset / 4 + i];\n"
+        "}\n";
+    static const char *const sources[] = {counter_ops_source, update_source};
+    static const unsigned int group_sizes[][3] = {{1, 1, 1}, {CL_UPDATE_GROUP_SIZE, 1, 1}};
+    struct wined3d_device *device = context_gl->c.device;
+    struct cl_clear_kernels *kernels;
+    uint64_t *kernel;
+    bool *failed;
+
+    if (!(device->cl_batch || cl_used) || !cl_batch_enabled() || !wined3d_cl_available(context_gl))
+        return 0;
+    if (!(kernels = cl_get_clear_kernels(device, true)))
+        return 0;
+    kernel = which == CL_KERNEL_COUNTER_OPS ? &kernels->counter_ops : &kernels->update;
+    failed = which == CL_KERNEL_COUNTER_OPS ? &kernels->counter_ops_failed : &kernels->update_failed;
+    if (!*kernel && !*failed && !wined3d_cl_build_kernel(sources[which], group_sizes[which], kernel))
+        *failed = true;
+    return *kernel;
+}
+
+static bool cl_run_small_kernel(struct wined3d_context_gl *context_gl, uint64_t kernel,
+        struct wined3d_cl_arg *args, unsigned int arg_count, unsigned int group_size, unsigned int group_count)
+{
+    struct wined3d_cl_dispatch_params params;
+    NTSTATUS status;
+
+    memset(&params, 0, sizeof(params));
+    params.kernel = kernel;
+    params.args = (ULONG_PTR)args;
+    params.arg_count = arg_count;
+    params.group_size[0] = group_size;
+    params.group_size[1] = params.group_size[2] = 1;
+    params.group_count[0] = group_count;
+    params.group_count[1] = params.group_count[2] = 1;
+    params.batch = 1;
+    if ((status = cl_run_kernel(context_gl, &params)) && status != STATUS_PENDING)
+    {
+        WARN("Failed to run a kernel, status %#lx.\n", status);
+        return false;
+    }
+    cl_used = true;
+    context_gl->c.device->cl_batch = true;
+    return true;
+}
+
+/* Runs the waiting counter operations of the device whose context "context_gl" is. */
+static void cl_emit_counter_ops(struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_cl_arg args[CL_COUNTER_MAX_BUFFERS + 3];
+    struct cl_clear_kernels *kernels;
+    uint32_t value;
+    unsigned int i;
+    UINT64 ptr;
+
+    if (!(kernels = cl_get_clear_kernels(context_gl->c.device, false)) || !kernels->op_count)
+        return;
+    memset(args, 0, sizeof(args));
+    for (i = 0; i < CL_COUNTER_MAX_BUFFERS; ++i)
+    {
+        if (i < kernels->op_buffer_count)
+        {
+            args[i].type = WINED3D_CL_ARG_GL_BUFFER;
+            args[i].gl_name = kernels->op_buffers[i];
+        }
+        else
+        {
+            args[i].type = WINED3D_CL_ARG_NULL_BUFFER;
+        }
+    }
+    args[i].type = WINED3D_CL_ARG_HOST_DATA;
+    args[i].size = kernels->op_count * sizeof(kernels->ops[0]);
+    ptr = (ULONG_PTR)kernels->ops;
+    memcpy(args[i].data, &ptr, sizeof(ptr));
+    value = 0;
+    cl_arg_value(&args[i + 1], &value, sizeof(value));
+    value = kernels->op_count;
+    cl_arg_value(&args[i + 2], &value, sizeof(value));
+    kernels->op_count = 0;
+    kernels->op_buffer_count = 0;
+    if (!cl_run_small_kernel(context_gl, kernels->counter_ops, args, ARRAY_SIZE(args), 1, 1))
+        ERR("Failed to run %u counter operations.\n", value);
+}
+
+static unsigned int cl_counter_op_slot(struct cl_clear_kernels *kernels, GLuint name)
+{
+    unsigned int i;
+
+    for (i = 0; i < kernels->op_buffer_count; ++i)
+    {
+        if (kernels->op_buffers[i] == name)
+            return i;
+    }
+    kernels->op_buffers[i] = name;
+    ++kernels->op_buffer_count;
+    return i;
+}
+
+/* Adds an operation, writing destination index "dst_index" of buffer "dst" with "value" or, with a
+ * source buffer "src", with its source index "src_index". */
+static bool cl_add_counter_op(struct wined3d_context_gl *context_gl, GLuint src, uint32_t src_index,
+        GLuint dst, uint32_t dst_index, uint32_t value)
+{
+    struct cl_clear_kernels *kernels;
+    unsigned int src_slot = 0;
+    uint32_t *op;
+
+    if (!cl_small_kernel(context_gl, CL_KERNEL_COUNTER_OPS)
+            || !(kernels = cl_get_clear_kernels(context_gl->c.device, false)))
+        return false;
+    if (kernels->op_count == CL_COUNTER_MAX_OPS || kernels->op_buffer_count + 2 > CL_COUNTER_MAX_BUFFERS)
+        cl_emit_counter_ops(context_gl);
+    if (src)
+        src_slot = cl_counter_op_slot(kernels, src);
+    op = kernels->ops[kernels->op_count++];
+    op[0] = (src ? CL_COUNTER_OP_COPY : 0) | src_slot << 8 | cl_counter_op_slot(kernels, dst) << 16;
+    op[1] = src_index;
+    op[2] = dst_index;
+    op[3] = value;
+    cl_used = true;
+    context_gl->c.device->cl_batch = true;
+    return true;
+}
+
+/* A write by the GPU: see struct wined3d_bo. */
+static void cl_bo_written(struct wined3d_bo *bo)
+{
+    ++bo->content_serial;
+    bo->cl_serial = wined3d_cl_new_serial();
+    bo->cl_mirror_serial = 0;
+}
+
+bool wined3d_cl_copy_uav_counter(struct wined3d_context_gl *context_gl, struct wined3d_unordered_access_view *view,
+        struct wined3d_buffer *buffer, unsigned int offset)
+{
+    struct wined3d_unordered_access_view_gl *view_gl = wined3d_unordered_access_view_gl(view);
+    struct wined3d_device *device = context_gl->c.device;
+    struct wined3d_bo_gl *dst_bo;
+
+    if (!view_gl->counter_bo.id)
+        return !!device->cl_batch;
+    if ((offset & 3) || (view_gl->counter_bo.b.buffer_offset & 3) || !cl_small_kernel(context_gl, CL_KERNEL_COUNTER_OPS))
+        return false;
+
+    /* Loading or refreshing the buffer through OpenGL must wait for a batch that uses it. */
+    if (wined3d_cl_batch_uses_resource(device, &buffer->resource)
+            && (!(buffer->locations & WINED3D_LOCATION_BUFFER) || !buffer->buffer_object
+            || wined3d_bo_gl(buffer->buffer_object)->gl_stale))
+        return false;
+    wined3d_buffer_load_location(buffer, &context_gl->c, WINED3D_LOCATION_BUFFER);
+    if (!buffer->buffer_object)
+        return false;
+    dst_bo = wined3d_bo_gl(buffer->buffer_object);
+    if ((dst_bo->b.buffer_offset & 3) || offset + sizeof(uint32_t) > buffer->resource.size)
+        return false;
+    wined3d_bo_gl_update_stale(context_gl, dst_bo);
+
+    if (!cl_add_counter_op(context_gl, view_gl->counter_bo.id, view_gl->counter_bo.b.buffer_offset / sizeof(uint32_t),
+            dst_bo->id, (dst_bo->b.buffer_offset + offset) / sizeof(uint32_t), 0))
+        return false;
+    cl_batch_add_resource(device, view->resource);
+    cl_batch_add_resource(device, &buffer->resource);
+    cl_bo_written(&dst_bo->b);
+    wined3d_buffer_invalidate_location(buffer, ~WINED3D_LOCATION_BUFFER);
+    return true;
+}
+
+bool wined3d_cl_set_uav_counter(struct wined3d_context_gl *context_gl, struct wined3d_unordered_access_view *view,
+        unsigned int value)
+{
+    struct wined3d_unordered_access_view_gl *view_gl = wined3d_unordered_access_view_gl(view);
+
+    if (!view_gl->counter_bo.id || (view_gl->counter_bo.b.buffer_offset & 3))
+        return false;
+    if (!cl_add_counter_op(context_gl, 0, 0, view_gl->counter_bo.id,
+            view_gl->counter_bo.b.buffer_offset / sizeof(uint32_t), value))
+        return false;
+    cl_batch_add_resource(context_gl->c.device, view->resource);
+    cl_bo_written(&view_gl->counter_bo.b);
+    return true;
+}
+
+/* UpdateSubresource() of a buffer the open batch uses, from system memory. A constant buffer whose copy in
+ * system memory the update keeps current takes it there only (wined3d_bo_gl_mirror_write()); otherwise a
+ * kernel writes the buffer, in the batch. Sable rewrites, between dispatches, a constant buffer a counter
+ * is copied to; OpenGL writing it after the batch is enqueued waits for the GPU to read the buffer back
+ * (gleSynchronizeBufferOnCurrentDevices()). Returns false when OpenGL must write after the batch is
+ * enqueued. */
+bool wined3d_cl_update_buffer(struct wined3d_context_gl *context_gl, struct wined3d_buffer *buffer,
+        unsigned int offset, unsigned int size, const void *data)
+{
+    struct wined3d_device *device = context_gl->c.device;
+    struct wined3d_range range = {0, size};
+    struct wined3d_cl_arg args[5];
+    struct wined3d_bo_gl *bo_gl;
+    uint32_t old_serial, value;
+    uint64_t kernel, ptr;
+    struct wined3d_bo *bo;
+
+    if (!device->cl_batch || !wined3d_cl_batch_uses_resource(device, &buffer->resource))
+        return false;
+    if (!(buffer->locations & WINED3D_LOCATION_BUFFER) || !(bo = buffer->buffer_object) || bo->refcount != 1
+            || !size || offset + size > buffer->resource.size)
+        return false;
+    bo_gl = wined3d_bo_gl(bo);
+
+    old_serial = bo->cl_serial;
+    if (bo_gl->binding == GL_UNIFORM_BUFFER && !bo_gl->b.buffer_offset)
+    {
+        ++bo->content_serial;
+        bo->cl_serial = wined3d_cl_new_serial();
+        if (wined3d_bo_gl_mirror_write(bo_gl, old_serial, offset, data, 1, &range))
+        {
+            wined3d_buffer_invalidate_location(buffer, ~WINED3D_LOCATION_BUFFER);
+            return true;
+        }
+        bo->cl_mirror_serial = 0;
+    }
+
+    if ((offset & 3) || (size & 3) || (bo->buffer_offset & 3) || size > CL_UPDATE_MAX_SIZE || bo_gl->gl_stale
+            || !(kernel = cl_small_kernel(context_gl, CL_KERNEL_UPDATE)))
+        return false;
+
+    memset(args, 0, sizeof(args));
+    args[0].type = WINED3D_CL_ARG_HOST_DATA;
+    args[0].size = size;
+    ptr = (ULONG_PTR)data;
+    memcpy(args[0].data, &ptr, sizeof(ptr));
+    value = 0;
+    cl_arg_value(&args[1], &value, sizeof(value));
+    cl_arg_gl_buffer(&args[2], bo_gl);
+    value = (bo->buffer_offset + offset) / sizeof(uint32_t);
+    cl_arg_value(&args[3], &value, sizeof(value));
+    value = size / sizeof(uint32_t);
+    cl_arg_value(&args[4], &value, sizeof(value));
+    if (!cl_run_small_kernel(context_gl, kernel, args, ARRAY_SIZE(args), CL_UPDATE_GROUP_SIZE,
+            (value + CL_UPDATE_GROUP_SIZE - 1) / CL_UPDATE_GROUP_SIZE))
+        return false;
+    if (bo->cl_serial == old_serial)
+    {
+        ++bo->content_serial;
+        bo->cl_serial = wined3d_cl_new_serial();
+    }
+    wined3d_cl_update_mirror(bo, bo_gl->size, old_serial, offset, data, 1, &range, false);
+    wined3d_buffer_invalidate_location(buffer, ~WINED3D_LOCATION_BUFFER);
     return true;
 }
 

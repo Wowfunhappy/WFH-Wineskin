@@ -52,6 +52,7 @@
  */
 
 #include "wined3d_private.h"
+#include "wined3d_gl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 
@@ -344,3 +345,37 @@ void wined3d_buffer_upload_map_shadow(struct wined3d_buffer *buffer,
 
     wined3d_map_shadow_release(wined3d_map_shadow_from_data(data));
 }
+
+/* The write of wined3d_buffer_upload_map_shadow() into a buffer the open OpenCL batch uses, made in the
+ * batch (wined3d_cl_update_buffer()). Returns false when the batch must be enqueued and the write made
+ * by wined3d_buffer_upload_map_shadow(). */
+bool wined3d_buffer_upload_map_shadow_cl(struct wined3d_buffer *buffer,
+        const struct wined3d_box *box, const struct upload_bo *upload_bo)
+{
+    bool discard = upload_bo->flags & UPLOAD_BO_SHADOW_DISCARD;
+    struct wined3d_resource *resource = &buffer->resource;
+    const BYTE *data = upload_bo->addr.addr;
+    struct wined3d_context *context;
+    unsigned int offset, size;
+    bool ret;
+
+    if (!wined3d_cl_batch_uses_resource(resource->device, resource))
+        return false;
+    offset = box->left;
+    size = box->right - box->left;
+    if (!wined3d_map_shadow_from_data(data)->watched_size && (discard || !size))
+    {
+        offset = 0;
+        size = resource->size;
+    }
+
+    context = context_acquire(resource->device, NULL, 0);
+    ret = wined3d_cl_update_buffer(wined3d_context_gl(context), buffer, offset, size, data + offset);
+    context_release(context);
+    if (!ret)
+        return false;
+    wined3d_cs_stat_upload_bytes += size;
+    wined3d_map_shadow_release(wined3d_map_shadow_from_data(data));
+    return true;
+}
+

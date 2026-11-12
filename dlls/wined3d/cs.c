@@ -1818,7 +1818,19 @@ static void wined3d_cs_exec_set_unordered_access_views(struct wined3d_cs *cs, co
             --prev->resource->bind_count;
 
         if (view && initial_count != ~0u)
-            wined3d_unordered_access_view_set_counter(view, initial_count);
+        {
+            struct wined3d_context *context;
+
+            /* WINESKIN: in the open OpenCL batch if there is one, see wined3d_cl_set_uav_counter() */
+            context = context_acquire(cs->c.device, NULL, 0);
+            if (!wined3d_cl_set_uav_counter(wined3d_context_gl(context), view, initial_count))
+            {
+                if (wined3d_cl_batch_uses_resource(cs->c.device, view->resource))
+                    wined3d_cl_flush_batch(cs->c.device);
+                wined3d_unordered_access_view_set_counter(view, initial_count);
+            }
+            context_release(context);
+        }
     }
 
     device_invalidate_state(cs->c.device, STATE_UNORDERED_ACCESS_VIEW_BINDING(op->pipeline));
@@ -2924,6 +2936,10 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
     /* WINESKIN: see map_shadow.c. */
     if (op->bo.flags & UPLOAD_BO_SHADOW)
     {
+        if (wined3d_buffer_upload_map_shadow_cl(buffer_from_resource(resource), box, &op->bo))
+            return;
+        if (wined3d_cl_batch_uses_resource(cs->c.device, resource))
+            wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_UPDATE_SUB_RESOURCE);
         wined3d_buffer_upload_map_shadow(buffer_from_resource(resource), box, &op->bo);
         return;
     }
@@ -2937,6 +2953,20 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
     }
 
     context = context_acquire(cs->c.device, NULL, 0);
+
+    /* WINESKIN: an update of a buffer the open OpenCL batch uses, see wined3d_cl_update_buffer() */
+    if (resource->type == WINED3D_RTYPE_BUFFER && wined3d_cl_batch_uses_resource(cs->c.device, resource))
+    {
+        if (!op->bo.addr.buffer_object && wined3d_cl_update_buffer(wined3d_context_gl(context),
+                buffer_from_resource(resource), box->left, box->right - box->left, op->bo.addr.addr))
+        {
+            context_release(context);
+            if (op->bo.flags & UPLOAD_BO_FREE_ON_UNMAP)
+                free((void *)op->bo.addr.addr);
+            return;
+        }
+        wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_UPDATE_SUB_RESOURCE);
+    }
 
     if (resource->type == WINED3D_RTYPE_BUFFER)
         wined3d_buffer_update_sub_resource(buffer_from_resource(resource),
@@ -3088,6 +3118,13 @@ static void wined3d_cs_exec_copy_uav_counter(struct wined3d_cs *cs, const void *
     struct wined3d_context *context;
 
     context = context_acquire(cs->c.device, NULL, 0);
+    /* WINESKIN: in the open OpenCL batch if there is one, see wined3d_cl_copy_uav_counter() */
+    if (wined3d_cl_copy_uav_counter(wined3d_context_gl(context), view, op->buffer, op->offset))
+    {
+        context_release(context);
+        return;
+    }
+    wined3d_cl_flush_batch(cs->c.device); /* WINESKIN */
     wined3d_unordered_access_view_copy_counter(view, op->buffer, op->offset, context);
     context_release(context);
 }
@@ -3228,6 +3265,10 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
         case WINED3D_CS_OP_QUERY_ISSUE:
             return;
 
+        /* wined3d_cs_exec_copy_uav_counter() copies in the batch, or enqueues it. */
+        case WINED3D_CS_OP_COPY_UAV_COUNTER:
+            return;
+
         case WINED3D_CS_OP_DRAW:
         {
             const struct wined3d_cs_draw *op = data;
@@ -3238,28 +3279,16 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
             break;
         }
 
+        /* wined3d_cs_exec_set_unordered_access_views() sets counters in the batch, or enqueues it. */
         case WINED3D_CS_OP_SET_UNORDERED_ACCESS_VIEWS:
-        {
-            const struct wined3d_cs_set_unordered_access_views *op = data;
-            unsigned int i;
-
-            /* Setting a counter writes it. */
-            for (i = 0; i < op->count; ++i)
-            {
-                if (op->uavs[i].view && op->uavs[i].initial_count != ~0u
-                        && wined3d_cl_batch_uses_resource(device, op->uavs[i].view->resource))
-                    break;
-            }
-            if (i == op->count)
-                return;
-            break;
-        }
+            return;
 
         case WINED3D_CS_OP_UPDATE_SUB_RESOURCE:
         {
             const struct wined3d_cs_update_sub_resource *op = data;
 
-            if (!wined3d_cl_batch_uses_resource(device, op->resource))
+            /* wined3d_cs_exec_update_sub_resource() updates buffers in the batch, or enqueues it. */
+            if (!wined3d_cl_batch_uses_resource(device, op->resource) || op->resource->type == WINED3D_RTYPE_BUFFER)
                 return;
             break;
         }

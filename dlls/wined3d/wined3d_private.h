@@ -3313,6 +3313,8 @@ unsigned int wined3d_client_shadow_dirty_ranges(const struct wined3d_resource *r
 void wined3d_client_end_watched_map(const struct upload_bo *upload_bo);
 void wined3d_buffer_upload_map_shadow(struct wined3d_buffer *buffer,
         const struct wined3d_box *box, const struct upload_bo *upload_bo);
+bool wined3d_buffer_upload_map_shadow_cl(struct wined3d_buffer *buffer,
+        const struct wined3d_box *box, const struct upload_bo *upload_bo); /* WINESKIN */
 
 static inline BOOL wined3d_resource_access_is_managed(unsigned int access)
 {

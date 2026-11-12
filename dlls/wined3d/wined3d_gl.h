@@ -1469,6 +1469,12 @@ struct wined3d_cl_kernel
 bool wined3d_cl_available(struct wined3d_context_gl *context_gl);
 uint32_t wined3d_cl_get_caps(void);
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle);
+bool wined3d_cl_copy_uav_counter(struct wined3d_context_gl *context_gl, struct wined3d_unordered_access_view *view,
+        struct wined3d_buffer *buffer, unsigned int offset); /* WINESKIN */
+bool wined3d_cl_update_buffer(struct wined3d_context_gl *context_gl, struct wined3d_buffer *buffer,
+        unsigned int offset, unsigned int size, const void *data); /* WINESKIN */
+bool wined3d_cl_set_uav_counter(struct wined3d_context_gl *context_gl, struct wined3d_unordered_access_view *view,
+        unsigned int value); /* WINESKIN */
 bool wined3d_cl_clear_uav(struct wined3d_unordered_access_view_gl *view_gl, const struct wined3d_uvec4 *clear_value,
         struct wined3d_context_gl *context_gl, bool fp);
 void wined3d_cl_release_kernel(uint64_t handle);
