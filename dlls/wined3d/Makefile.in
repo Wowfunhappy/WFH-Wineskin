@@ -18,6 +18,7 @@ VER_FILEDESCRIPTION_STR = "Wine D3D"
 # WINESKIN: constant buffers as uniform arrays (cb_uniforms_gl.c).
 # WINESKIN: start instances without ARB_base_instance (base_instance_gl.c).
 # WINESKIN: multisample resolves of sRGB formats as a draw (resolve_gl.c).
+# WINESKIN: a texture keeps its sampler object for reads that ignore sampler state (sampler_pair_gl.c).
 SOURCES = \
 	so_emu_gl.c \
 	frame_dump_gl.c \
@@ -26,6 +27,7 @@ SOURCES = \
 	cb_uniforms_gl.c \
 	base_instance_gl.c \
 	resolve_gl.c \
+	sampler_pair_gl.c \
 	texture_copy_gl.c \
 	view_copy_gl.c \
 	cl.c \

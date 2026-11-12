@@ -4836,6 +4836,7 @@ static void wined3d_sampler_gl_destroy_object(void *object)
 
     TRACE("sampler_gl %p.\n", sampler_gl);
 
+    wined3d_sampler_gl_unpair(sampler_gl); /* WINESKIN: sampler_pair_gl.c */
     if (sampler_gl->name)
     {
         context = context_acquire(sampler_gl->s.device, NULL, 0);

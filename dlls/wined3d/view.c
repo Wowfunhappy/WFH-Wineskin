@@ -1484,6 +1484,7 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
     if (view_gl->gl_view.name)
     {
         wined3d_context_gl_bind_texture(context_gl, view_gl->gl_view.target, view_gl->gl_view.name);
+        sampler_gl = wined3d_sampler_gl_pair(sampler_gl, view_gl->gl_view.name, context_gl); /* WINESKIN */
         wined3d_sampler_gl_bind(sampler_gl, unit, NULL, context_gl);
         return;
     }
@@ -1496,6 +1497,9 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
 
     texture_gl = wined3d_texture_gl(wined3d_texture_from_resource(view_gl->v.resource));
     wined3d_texture_gl_bind(texture_gl, context_gl, sampler_gl->s.desc.srgb_decode);
+    /* WINESKIN: see sampler_pair_gl.c. */
+    sampler_gl = wined3d_sampler_gl_pair(sampler_gl, wined3d_texture_gl_get_gl_texture(texture_gl,
+            texture_gl->t.flags & WINED3D_TEXTURE_IS_SRGB)->name, context_gl);
     wined3d_sampler_gl_bind(sampler_gl, unit, texture_gl, context_gl);
     if (!gl_info->supported[ARB_TEXTURE_VIEW]) /* WINESKIN */
         wined3d_shader_resource_view_gl_apply_view(view_gl, texture_gl, unit, sampler_gl, context_gl);

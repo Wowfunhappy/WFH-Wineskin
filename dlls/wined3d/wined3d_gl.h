@@ -1026,6 +1026,12 @@ void wined3d_cb_uniforms_init(struct wined3d_cb_uniforms *u, const struct wined3
 void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
         GLuint program, const struct wined3d_state *state);
 void wined3d_cb_uniforms_cleanup(struct wined3d_cb_uniforms *u);
+
+/* WINESKIN: sampler_pair_gl.c */
+struct wined3d_sampler_gl *wined3d_sampler_gl_pair(struct wined3d_sampler_gl *sampler_gl, GLuint name,
+        const struct wined3d_context_gl *context_gl);
+void wined3d_sampler_gl_unpair(const struct wined3d_sampler_gl *sampler_gl);
+void wined3d_sampler_gl_unpair_device(const struct wined3d_device *device);
 void wined3d_bo_gl_mirror_create(struct wined3d_bo_gl *bo_gl);
 void wined3d_bo_mirror_map(struct wined3d_bo *bo, uint32_t old_serial);
 void wined3d_bo_gl_mirror_unmap(struct wined3d_bo_gl *bo_gl, const struct wined3d_bo_address *data,
