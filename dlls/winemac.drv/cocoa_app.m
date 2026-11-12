@@ -749,6 +749,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self updateFullscreenWindows];
         [self adjustWindowLevels];
         [self wine_updateFullScreenSpaces]; /* WINESKIN */
+        [self wine_reassertCursorHidden]; /* WINESKIN */
     }
 
     /* WINESKIN: see -[WineWindow wine_updateFullScreenSpace]. */
@@ -1006,6 +1007,20 @@ static NSString* WineLocalizedString(unsigned int stringID)
             [self updateCursor:FALSE];
         }
     }
+
+    /* WINESKIN: macOS can show the cursor again when the active Space changes or a window enters a
+     * full-screen Space, while cursorHidden still says it is hidden, and nothing hid it again: the
+     * pointer stayed visible in a game that hides it (Sable). A hidden cursor is hidden again then, as
+     * unhide and hide, which leaves NSCursor's count where it was. */
+    - (void) wine_reassertCursorHidden
+    {
+        if (cursorHidden)
+        {
+            [NSCursor unhide];
+            [NSCursor hide];
+        }
+    }
+
 
     - (void) setCursor:(NSCursor*)newCursor
     {
@@ -2258,6 +2273,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self updateFullscreenWindows];
         [self adjustWindowLevels:YES];
         [self wine_updateFullScreenSpaces]; /* WINESKIN */
+        [self wine_reassertCursorHidden]; /* WINESKIN */
         macdrv_show_program_gamma(YES); /* WINESKIN */
 
         if (beenActive)
@@ -2624,6 +2640,17 @@ int macdrv_clip_cursor(CGRect r)
                     break;
                 }
             }
+        }
+
+        /* WINESKIN: a clip to a rectangle that holds every screen confines nothing on a Mac, where the
+         * pointer at the edge of the screen shows the Dock (or a full screen Space's menu bar): Sable clips
+         * its cursor to its full screen window, visible or hidden, and the Dock came up while its camera
+         * turned. On Windows such a clip keeps the cursor in the window. It clips, to the rectangle less a
+         * pixel at each side, which keeps the pointer off the edges. */
+        if (!clipping && !CGRectIsInfinite(rect) && rect.size.width > 2 && rect.size.height > 2)
+        {
+            rect = CGRectInset(rect, 1, 1);
+            clipping = TRUE;
         }
 
         if (clipping)

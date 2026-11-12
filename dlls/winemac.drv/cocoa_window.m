@@ -3206,6 +3206,7 @@ static BOOL wineskin_layer_views(void)
 
     - (void) windowDidEnterFullScreen:(NSNotification*)notification
     {
+        [[WineApplicationController sharedController] wine_reassertCursorHidden]; /* WINESKIN */
         enteringFullScreen = FALSE;
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
         if (pendingOrderOut)
