@@ -17,6 +17,11 @@
  * name it, an indexed enable forgets the capability, binding a vertex array
  * forgets the attribute divisors.
  *
+ * In a core profile context the active texture unit is set lazily: glActiveTexture()
+ * records the unit, and the call reaches OpenGL just before one that acts on the active
+ * unit and isn't filtered away. wined3d makes a unit active before each texture it binds,
+ * so with the bindings filtered, most unit changes had nothing to act on: The Witness made
+ * 15000 glActiveTexture() calls a frame for 3600 texture binds.
  * HKCU\Software\Wine\Direct3D\GLStateFilter = "n" (or WINE_D3D_CONFIG
  * "GLStateFilter=n") turns the filter off.
  *
@@ -55,6 +60,7 @@ struct gl_filter
     HGLRC rc;
     struct { GLenum cap; unsigned int state; } caps[FILTER_CAPS];
     unsigned int active_unit; /* index, or ~0u when not known */
+    unsigned int gl_unit; /* the unit OpenGL has active, or ~0u when not known; see sync_unit() */
     GLuint textures[FILTER_UNITS][FILTER_TEXTURE_TARGETS];
     GLuint samplers[FILTER_UNITS];
     struct { GLuint buffer; GLintptr offset; GLsizeiptr size; } ubos[FILTER_UBO_BINDINGS];
@@ -88,7 +94,43 @@ static struct
     void (WINAPI *glColorMaski)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean);
     void (WINAPI *glCompileShader)(GLuint);
     void (WINAPI *glLinkProgram)(GLuint);
+    void (WINAPI *glTexParameteri)(GLenum, GLenum, GLint);
+    void (WINAPI *glTexParameterf)(GLenum, GLenum, GLfloat);
+    void (WINAPI *glTexParameteriv)(GLenum, GLenum, const GLint *);
+    void (WINAPI *glTexParameterfv)(GLenum, GLenum, const GLfloat *);
+    void (WINAPI *glTexImage1D)(GLenum, GLint, GLint, GLsizei, GLint, GLenum, GLenum, const void *);
+    void (WINAPI *glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+    void (WINAPI *glTexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+    void (WINAPI *glTexSubImage1D)(GLenum, GLint, GLint, GLsizei, GLenum, GLenum, const void *);
+    void (WINAPI *glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
+    void (WINAPI *glTexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *);
+    void (WINAPI *glCompressedTexImage1D)(GLenum, GLint, GLenum, GLsizei, GLint, GLsizei, const void *);
+    void (WINAPI *glCompressedTexImage2D)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
+    void (WINAPI *glCompressedTexImage3D)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLsizei, const void *);
+    void (WINAPI *glCompressedTexSubImage1D)(GLenum, GLint, GLint, GLsizei, GLenum, GLsizei, const void *);
+    void (WINAPI *glCompressedTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
+    void (WINAPI *glCompressedTexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLsizei, const void *);
+    void (WINAPI *glCopyTexImage2D)(GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint);
+    void (WINAPI *glCopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+    void (WINAPI *glCopyTexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+    void (WINAPI *glGenerateMipmap)(GLenum);
+    void (WINAPI *glGetTexImage)(GLenum, GLint, GLenum, GLenum, void *);
+    void (WINAPI *glGetCompressedTexImage)(GLenum, GLint, void *);
+    void (WINAPI *glGetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint *);
+    void (WINAPI *glGetTexLevelParameterfv)(GLenum, GLint, GLenum, GLfloat *);
+    void (WINAPI *glGetTexParameteriv)(GLenum, GLenum, GLint *);
+    void (WINAPI *glGetTexParameterfv)(GLenum, GLenum, GLfloat *);
+    void (WINAPI *glGetIntegerv)(GLenum, GLint *);
+    void (WINAPI *glTexBuffer)(GLenum, GLenum, GLuint);
+    void (WINAPI *glTexImage2DMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean);
+    void (WINAPI *glTexImage3DMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei, GLboolean);
+    void (WINAPI *glTexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+    void (WINAPI *glTexStorage3D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei);
 } gl;
+
+/* Whether glActiveTexture() is lazy (see the top of the file): in core profile contexts only, where
+ * no fixed function state (texture matrices, environments, enables) depends on the active unit. */
+static bool lazy_unit;
 
 /* A slot's filter is allocated once and never freed, and is in use while its rc is set:
  * get_filter(), which runs for every filtered OpenGL call, reads the table without a lock. */
@@ -151,6 +193,7 @@ void wined3d_gl_filter_add_context(HGLRC rc)
         else if (!(filter = calloc(1, sizeof(*filter))))
             break;
         filter->active_unit = ~0u;
+        filter->gl_unit = ~0u;
         WritePointerRelease((void **)&filters[i], filter);
         filter->rc = rc;
         break;
@@ -279,15 +322,25 @@ static unsigned int texture_target_index(GLenum target)
     }
 }
 
+/* Makes the unit wined3d last made active the one OpenGL has active, before a call that acts on it. */
+static void sync_unit(struct gl_filter *filter)
+{
+    if (filter->gl_unit == filter->active_unit || filter->active_unit == ~0u)
+        return;
+    gl.glActiveTexture(GL_TEXTURE0 + filter->active_unit);
+    filter->gl_unit = filter->active_unit;
+}
+
 static void WINAPI filter_glActiveTexture(GLenum texture)
 {
     struct gl_filter *filter = get_filter();
 
     if (filter)
     {
-        if (filter->active_unit == texture - GL_TEXTURE0)
-            return;
         filter->active_unit = texture - GL_TEXTURE0;
+        if (lazy_unit || filter->gl_unit == filter->active_unit)
+            return;
+        filter->gl_unit = filter->active_unit;
     }
     gl.glActiveTexture(texture);
 }
@@ -303,8 +356,64 @@ static void WINAPI filter_glBindTexture(GLenum target, GLuint texture)
             return;
         filter->textures[filter->active_unit][idx] = texture + 1;
     }
+    if (filter)
+        sync_unit(filter);
     gl.glBindTexture(target, texture);
 }
+
+/* Calls that act on the active texture unit (or read it): see sync_unit(). */
+#define UNIT_CALL(name, params, args) \
+static void WINAPI filter_##name params \
+{ \
+    struct gl_filter *filter = get_filter(); \
+    if (filter) \
+        sync_unit(filter); \
+    gl.name args; \
+}
+UNIT_CALL(glTexParameteri, (GLenum t, GLenum p, GLint v), (t, p, v))
+UNIT_CALL(glTexParameterf, (GLenum t, GLenum p, GLfloat v), (t, p, v))
+UNIT_CALL(glTexParameteriv, (GLenum t, GLenum p, const GLint *v), (t, p, v))
+UNIT_CALL(glTexParameterfv, (GLenum t, GLenum p, const GLfloat *v), (t, p, v))
+UNIT_CALL(glTexImage1D, (GLenum t, GLint l, GLint i, GLsizei w, GLint b, GLenum f, GLenum ty, const void *d), (t, l, i, w, b, f, ty, d))
+UNIT_CALL(glTexImage2D, (GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum ty, const void *d),
+        (t, l, i, w, h, b, f, ty, d))
+UNIT_CALL(glTexImage3D, (GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLsizei dp, GLint b, GLenum f, GLenum ty, const void *d),
+        (t, l, i, w, h, dp, b, f, ty, d))
+UNIT_CALL(glTexSubImage1D, (GLenum t, GLint l, GLint x, GLsizei w, GLenum f, GLenum ty, const void *d), (t, l, x, w, f, ty, d))
+UNIT_CALL(glTexSubImage2D, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void *d),
+        (t, l, x, y, w, h, f, ty, d))
+UNIT_CALL(glTexSubImage3D, (GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei dp, GLenum f, GLenum ty,
+        const void *d), (t, l, x, y, z, w, h, dp, f, ty, d))
+UNIT_CALL(glCompressedTexImage1D, (GLenum t, GLint l, GLenum i, GLsizei w, GLint b, GLsizei s, const void *d), (t, l, i, w, b, s, d))
+UNIT_CALL(glCompressedTexImage2D, (GLenum t, GLint l, GLenum i, GLsizei w, GLsizei h, GLint b, GLsizei s, const void *d),
+        (t, l, i, w, h, b, s, d))
+UNIT_CALL(glCompressedTexImage3D, (GLenum t, GLint l, GLenum i, GLsizei w, GLsizei h, GLsizei dp, GLint b, GLsizei s, const void *d),
+        (t, l, i, w, h, dp, b, s, d))
+UNIT_CALL(glCompressedTexSubImage1D, (GLenum t, GLint l, GLint x, GLsizei w, GLenum f, GLsizei s, const void *d), (t, l, x, w, f, s, d))
+UNIT_CALL(glCompressedTexSubImage2D, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLsizei s, const void *d),
+        (t, l, x, y, w, h, f, s, d))
+UNIT_CALL(glCompressedTexSubImage3D, (GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei dp, GLenum f,
+        GLsizei s, const void *d), (t, l, x, y, z, w, h, dp, f, s, d))
+UNIT_CALL(glCopyTexImage2D, (GLenum t, GLint l, GLenum i, GLint x, GLint y, GLsizei w, GLsizei h, GLint b), (t, l, i, x, y, w, h, b))
+UNIT_CALL(glCopyTexSubImage2D, (GLenum t, GLint l, GLint xo, GLint yo, GLint x, GLint y, GLsizei w, GLsizei h),
+        (t, l, xo, yo, x, y, w, h))
+UNIT_CALL(glCopyTexSubImage3D, (GLenum t, GLint l, GLint xo, GLint yo, GLint zo, GLint x, GLint y, GLsizei w, GLsizei h),
+        (t, l, xo, yo, zo, x, y, w, h))
+UNIT_CALL(glGenerateMipmap, (GLenum t), (t))
+UNIT_CALL(glGetTexImage, (GLenum t, GLint l, GLenum f, GLenum ty, void *d), (t, l, f, ty, d))
+UNIT_CALL(glGetCompressedTexImage, (GLenum t, GLint l, void *d), (t, l, d))
+UNIT_CALL(glGetTexLevelParameteriv, (GLenum t, GLint l, GLenum p, GLint *v), (t, l, p, v))
+UNIT_CALL(glGetTexLevelParameterfv, (GLenum t, GLint l, GLenum p, GLfloat *v), (t, l, p, v))
+UNIT_CALL(glGetTexParameteriv, (GLenum t, GLenum p, GLint *v), (t, p, v))
+UNIT_CALL(glGetTexParameterfv, (GLenum t, GLenum p, GLfloat *v), (t, p, v))
+UNIT_CALL(glGetIntegerv, (GLenum p, GLint *v), (p, v))
+UNIT_CALL(glTexBuffer, (GLenum t, GLenum f, GLuint b), (t, f, b))
+UNIT_CALL(glTexImage2DMultisample, (GLenum t, GLsizei s, GLenum i, GLsizei w, GLsizei h, GLboolean fl), (t, s, i, w, h, fl))
+UNIT_CALL(glTexImage3DMultisample, (GLenum t, GLsizei s, GLenum i, GLsizei w, GLsizei h, GLsizei d, GLboolean fl),
+        (t, s, i, w, h, d, fl))
+UNIT_CALL(glTexStorage2D, (GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h), (t, l, i, w, h))
+UNIT_CALL(glTexStorage3D, (GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h, GLsizei d), (t, l, i, w, h, d))
+#undef UNIT_CALL
 
 /* A deleted object's name can be given to a new object, and a context that shares the objects keeps
  * the deleted one bound: every context forgets its bindings of the name. */
@@ -611,6 +720,42 @@ void wined3d_gl_filter_install(struct wined3d_gl_info *gl_info)
         REPLACE(ext, glActiveTexture);
         REPLACE(gl, glBindTexture);
         REPLACE(gl, glDeleteTextures);
+        /* every call acting on the active unit goes through sync_unit() before the unit is lazy */
+#define REPLACE_IF(table, name) do { if (ops->table.p_##name) REPLACE(table, name); } while (0)
+        REPLACE_IF(gl, glTexParameteri);
+        REPLACE_IF(gl, glTexParameterf);
+        REPLACE_IF(gl, glTexParameteriv);
+        REPLACE_IF(gl, glTexParameterfv);
+        REPLACE_IF(gl, glTexImage1D);
+        REPLACE_IF(gl, glTexImage2D);
+        REPLACE_IF(ext, glTexImage3D);
+        REPLACE_IF(gl, glTexSubImage1D);
+        REPLACE_IF(gl, glTexSubImage2D);
+        REPLACE_IF(ext, glTexSubImage3D);
+        REPLACE_IF(ext, glCompressedTexImage1D);
+        REPLACE_IF(ext, glCompressedTexImage2D);
+        REPLACE_IF(ext, glCompressedTexImage3D);
+        REPLACE_IF(ext, glCompressedTexSubImage1D);
+        REPLACE_IF(ext, glCompressedTexSubImage2D);
+        REPLACE_IF(ext, glCompressedTexSubImage3D);
+        REPLACE_IF(gl, glCopyTexImage2D);
+        REPLACE_IF(gl, glCopyTexSubImage2D);
+        REPLACE_IF(ext, glCopyTexSubImage3D);
+        REPLACE_IF(ext, glGenerateMipmap);
+        REPLACE_IF(gl, glGetTexImage);
+        REPLACE_IF(ext, glGetCompressedTexImage);
+        REPLACE_IF(gl, glGetTexLevelParameteriv);
+        REPLACE_IF(gl, glGetTexLevelParameterfv);
+        REPLACE_IF(gl, glGetTexParameteriv);
+        REPLACE_IF(gl, glGetTexParameterfv);
+        REPLACE_IF(gl, glGetIntegerv);
+        REPLACE_IF(ext, glTexBuffer);
+        REPLACE_IF(ext, glTexImage2DMultisample);
+        REPLACE_IF(ext, glTexImage3DMultisample);
+        REPLACE_IF(ext, glTexStorage2D);
+        REPLACE_IF(ext, glTexStorage3D);
+#undef REPLACE_IF
+        lazy_unit = !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT];
     }
     if (ops->ext.p_glBindSampler && ops->ext.p_glDeleteSamplers)
     {
