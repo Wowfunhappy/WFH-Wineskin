@@ -2236,6 +2236,46 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
 }
 
 
+/***********************************************************************
+ *           wineskin_foreign_thread_fault
+ *
+ * WINESKIN: a fault, trap or abort in a thread Wine didn't create (a dispatch worker, the GL engine's
+ * thread, CoreAudio's). Such a thread has no Wine thread data, and treating it as a Wine thread (a
+ * Windows exception, reported through the wineserver) left it, and every thread waiting for it,
+ * hanging forever. Wine runs its signal handlers on each Wine thread's own signal stack, so a handler
+ * that is not on an alternate signal stack runs in a foreign thread. A write to memory Wine watches
+ * for writes, or a guard page, is handled as in any thread; anything else gets the signal's default
+ * action: the process crashes, with a crash report. Returns TRUE when the signal was a foreign
+ * thread's.
+ */
+static BOOL wineskin_foreign_thread_fault( int sig, siginfo_t *siginfo, ucontext_t *sigcontext )
+{
+    static struct thread_data no_thread_data;  /* no TEB, no stacks, no writes allowed */
+    stack_t ss;
+
+    if (sigaltstack( NULL, &ss ) || (ss.ss_flags & SS_ONSTACK)) return FALSE;
+
+    if ((sig == SIGSEGV || sig == SIGBUS) && TRAP_sig(sigcontext) == TRAP_x86_PAGEFLT)
+    {
+        EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ACCESS_VIOLATION, .NumberParameters = 2 };
+        NTSTATUS status;
+
+        rec.ExceptionInformation[0] = (ERROR_sig(sigcontext) >> 1) & 0x09;
+        rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
+        status = virtual_handle_fault( &no_thread_data, &rec, (void *)RSP_sig(sigcontext) );
+        if (!status || status == STATUS_GUARD_PAGE_VIOLATION) return TRUE;
+    }
+    {
+        static const char msg[] = "wine: fault in a thread Wine didn't create; the process crashes (see its crash report)\n";
+        write( 2, msg, sizeof(msg) - 1 );
+    }
+    signal( sig, SIG_DFL );
+    /* a fault happens again when the handler returns; a trap or an abort is sent again */
+    if (sig == SIGTRAP || sig == SIGABRT) pthread_kill( pthread_self(), sig );
+    return TRUE;
+}
+
+
 /**********************************************************************
  *		segv_handler
  *
@@ -2244,6 +2284,7 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
 static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
+    if (wineskin_foreign_thread_fault( signal, siginfo, sigcontext )) return;  /* WINESKIN */
     struct thread_data *data = init_handler( sigcontext );
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
@@ -2335,6 +2376,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
+    if (wineskin_foreign_thread_fault( signal, siginfo, sigcontext )) return;  /* WINESKIN */
     struct thread_data *data = init_handler( sigcontext );
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
@@ -2382,6 +2424,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
+    if (wineskin_foreign_thread_fault( signal, siginfo, sigcontext )) return;  /* WINESKIN */
     struct thread_data *data = init_handler( sigcontext );
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
@@ -2478,6 +2521,7 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
+    if (wineskin_foreign_thread_fault( signal, siginfo, sigcontext )) return;  /* WINESKIN */
     struct thread_data *data = init_handler( sigcontext );
     struct xcontext context;
     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_WINE_ASSERTION,
