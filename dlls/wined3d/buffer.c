@@ -829,6 +829,25 @@ void wined3d_buffer_copy(struct wined3d_buffer *dst_buffer, unsigned int dst_off
     wined3d_buffer_get_memory(src_buffer, context, &src);
     src.addr += src_offset;
 
+    /* WINESKIN: a copy from a BO into a buffer that can hold one goes to that BO, on the GPU, instead of
+     * reading the source back into system memory. */
+    if (src.buffer_object && (dst_buffer->flags & WINED3D_BUFFER_USE_BO)
+            && !(dst_buffer->locations & WINED3D_LOCATION_BUFFER))
+    {
+        if (!dst_offset && size == dst_buffer->resource.size)
+        {
+            if (wined3d_buffer_prepare_location(dst_buffer, context, WINED3D_LOCATION_BUFFER))
+            {
+                wined3d_buffer_validate_location(dst_buffer, WINED3D_LOCATION_BUFFER);
+                wined3d_buffer_invalidate_location(dst_buffer, ~WINED3D_LOCATION_BUFFER);
+            }
+        }
+        else
+        {
+            wined3d_buffer_load_location(dst_buffer, context, WINED3D_LOCATION_BUFFER);
+        }
+    }
+
     wined3d_buffer_copy_bo_address(dst_buffer, context, dst_offset, wined3d_const_bo_address(&src), size);
 
     context_release(context);
@@ -1121,7 +1140,11 @@ HRESULT wined3d_buffer_gl_init(struct wined3d_buffer_gl *buffer_gl, struct wined
     /* Observations show that draw_primitive_immediate_mode() is faster on
      * dynamic vertex buffers than converting + draw_primitive_arrays().
      * (Half-Life 2 and others.) */
-    if (!(desc->access & WINED3D_RESOURCE_ACCESS_GPU))
+    /* WINESKIN: a staging buffer the CPU reads gets a BO too: wined3d_buffer_copy() then copies from a
+     * BO into it on the GPU, and only a map waits for the copy. */
+    // if (!(desc->access & WINED3D_RESOURCE_ACCESS_GPU))
+    if (!(desc->access & WINED3D_RESOURCE_ACCESS_GPU) && !((desc->access & WINED3D_RESOURCE_ACCESS_MAP_R)
+            && !desc->bind_flags && !(desc->usage & WINED3DUSAGE_DYNAMIC)))
         TRACE("Not creating a BO because the buffer is not GPU accessible.\n");
     else if (!gl_info->supported[ARB_VERTEX_BUFFER_OBJECT])
         TRACE("Not creating a BO because GL_ARB_vertex_buffer is not supported.\n");
