@@ -3790,6 +3790,7 @@ struct wined3d_cs
     void *data;
     struct list query_poll_list;
     BOOL queries_flushed;
+    BOOL flush_deferred; /* WINESKIN: see wined3d_cs_exec_flush() */
 
     HANDLE event;
     LONG waiting_for_event;

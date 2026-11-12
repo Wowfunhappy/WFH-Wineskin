@@ -691,6 +691,7 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
     desc = &swapchain->state.desc;
     back_buffer = swapchain->back_buffers[0];
     wined3d_swapchain_set_window(swapchain, op->dst_window_override);
+    cs->flush_deferred = FALSE; /* WINESKIN: the buffer swap flushes, see wined3d_cs_flush_deferred() */
 
     if ((logo_texture = swapchain->device->logo_texture))
     {
@@ -1301,14 +1302,52 @@ void CDECL wined3d_device_context_draw_indirect(struct wined3d_device_context *c
     wined3d_device_context_unlock(context);
 }
 
-static void wined3d_cs_exec_flush(struct wined3d_cs *cs, const void *data)
+/* WINESKIN: with the multithreaded OpenGL engine of macOS (winemac.drv's MultithreadedOpenGL, on by
+ * default) glFlush() waits until the engine has run every command queued before it and submitted
+ * them, and with vsync a submission waits while the previous frame's buffer swap is pending. The
+ * Witness flushes and then waits for its occlusion queries (GetData() without
+ * D3D11_ASYNC_GETDATA_DONOTFLUSH flushes) every frame: 12.5 ms a frame in the flush with vsync on,
+ * 30 fps, against 33.7 fps without it. Query results don't need the flush: the engine submits at
+ * every buffer swap and whenever its command buffer fills, and polling a query doesn't wait for a
+ * submission, and a flush while the command stream thread has nothing to do still keeps it from the
+ * next commands until the submission is done. So the flush waits: a buffer swap flushes everything
+ * before it, waits for a mapped resource or a fence flush themselves, and the command stream thread
+ * flushes only when queries have been pending for WINED3D_CS_FLUSH_DELAY_MS with none completing
+ * while it had no commands, as a query that can't complete before a submission would. Without a
+ * command stream thread the flush is immediate. */
+#define WINED3D_CS_FLUSH_DELAY_MS 50
+
+static LONGLONG wineskin_qpc(void)
+{
+    LARGE_INTEGER t;
+
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+static void wined3d_cs_flush_deferred(struct wined3d_cs *cs)
 {
     struct wined3d_context *context;
 
-    TRACE_(d3d_perf)("Flushing adapter.\n");
+    if (!cs->flush_deferred) /* WINESKIN */
+        return;
+    cs->flush_deferred = FALSE;
     context = context_acquire(cs->c.device, NULL, 0);
     cs->c.device->adapter->adapter_ops->adapter_flush_context(context);
     context_release(context);
+}
+
+static void wined3d_cs_exec_flush(struct wined3d_cs *cs, const void *data)
+{
+    // struct wined3d_context *context;
+
+    TRACE_(d3d_perf)("Flushing adapter.\n");
+    /* WINESKIN: see wined3d_cs_flush_deferred() */
+    cs->flush_deferred = TRUE;
+    if (!cs->thread)
+        wined3d_cs_flush_deferred(cs);
+    // context = context_acquire(cs->c.device, NULL, 0);
+    // cs->c.device->adapter->adapter_ops->adapter_flush_context(context);
+    // context_release(context);
 }
 
 static void wined3d_cs_flush(struct wined3d_device_context *context)
@@ -3714,9 +3753,12 @@ static const struct wined3d_device_context_ops wined3d_cs_mt_ops =
     wined3d_cs_reference_command_list,
 };
 
-static void poll_queries(struct wined3d_cs *cs)
+/* WINESKIN: returns whether a query completed, see wined3d_cs_flush_deferred() */
+static BOOL poll_queries(struct wined3d_cs *cs)
+// static void poll_queries(struct wined3d_cs *cs)
 {
     struct wined3d_query *query, *cursor;
+    BOOL completed = FALSE; /* WINESKIN */
 
     LIST_FOR_EACH_ENTRY_SAFE(query, cursor, &cs->query_poll_list, struct wined3d_query, poll_list_entry)
     {
@@ -3726,31 +3768,38 @@ static void poll_queries(struct wined3d_cs *cs)
         list_remove(&query->poll_list_entry);
         list_init(&query->poll_list_entry);
         InterlockedIncrement(&query->counter_retrieved);
+        completed = TRUE; /* WINESKIN */
     }
+    return completed; /* WINESKIN */
 }
 
 /* WINESKIN: with the multithreaded OpenGL engine of macOS (winemac.drv's MultithreadedOpenGL, on by
  * default) a query poll (glGetQueryObject*, glGetSynciv) waits until the engine has run every command
  * queued before it, so polling every WINED3D_CS_QUERY_POLL_INTERVAL commands drains the engine's queue
- * again and again while queries are pending. Polls come at most every WINESKIN_QUERY_POLL_US
- * microseconds (500 by default; 0 polls as often as upstream). */
-static BOOL cs_query_poll_due(struct wined3d_cs *cs, LONGLONG *last)
+ * again and again while queries are pending, and the command stream never gets ahead of the engine.
+ * The command stream polls when it has run out of commands (idle), at most every
+ * WINESKIN_QUERY_IDLE_POLL_US microseconds (100 by default): the application is then usually waiting
+ * for a result, and the command stream has nothing else to do while the engine catches up. With
+ * commands queued, it polls at most every WINESKIN_QUERY_POLL_US microseconds (4000 by default), so
+ * that results still come while the application never lets it go idle. 0 polls as often as upstream. */
+static BOOL cs_query_poll_due(struct wined3d_cs *cs, LONGLONG *last, BOOL idle)
 {
-    static LONGLONG interval = -1;
+    static LONGLONG interval = -1, idle_interval;
     LARGE_INTEGER now;
 
     if (list_empty(&cs->query_poll_list))
         return TRUE;
     if (interval < 0)
     {
-        const char *env = getenv("WINESKIN_QUERY_POLL_US");
+        const char *env = getenv("WINESKIN_QUERY_POLL_US"), *idle_env = getenv("WINESKIN_QUERY_IDLE_POLL_US");
         LARGE_INTEGER freq;
 
         QueryPerformanceFrequency(&freq);
-        interval = (env ? atoi(env) : 500) * freq.QuadPart / 1000000;
+        idle_interval = (idle_env ? atoi(idle_env) : 100) * freq.QuadPart / 1000000;
+        interval = (env ? atoi(env) : 4000) * freq.QuadPart / 1000000;
     }
     QueryPerformanceCounter(&now);
-    if (now.QuadPart - *last < interval)
+    if (now.QuadPart - *last < (idle ? idle_interval : interval))
         return FALSE;
     *last = now.QuadPart;
     return TRUE;
@@ -3961,6 +4010,8 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     HMODULE wined3d_module;
     unsigned int poll = 0;
     LONGLONG last_poll = 0; /* WINESKIN */
+    LONGLONG idle_start = 0, query_progress = 0, flush_delay; /* WINESKIN: see wined3d_cs_flush_deferred() */
+    BOOL idle_poll = FALSE; /* WINESKIN */
     bool run = true;
 
     TRACE("Started.\n");
@@ -3972,6 +4023,12 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
 
     list_init(&cs->query_poll_list);
     cs->thread_id = GetCurrentThreadId();
+    {
+        LARGE_INTEGER freq; /* WINESKIN: see wined3d_cs_flush_deferred() */
+
+        QueryPerformanceFrequency(&freq);
+        flush_delay = freq.QuadPart * WINED3D_CS_FLUSH_DELAY_MS / 1000;
+    }
     if (cs_stats < 0) /* WINESKIN */
     {
         LARGE_INTEGER freq;
@@ -3984,16 +4041,19 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     {
         /* WINESKIN: see cs_query_poll_due() */
         /* if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL) */
-        if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL && cs_query_poll_due(cs, &last_poll))
+        if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL && cs_query_poll_due(cs, &last_poll, idle_poll))
         {
             wined3d_cs_command_lock(cs);
             if (cs_stats > 0) /* WINESKIN */
                 cs_stat(CS_STAT_IDLE);
-            poll_queries(cs);
+            if (poll_queries(cs)) /* WINESKIN: see wined3d_cs_flush_deferred() */
+                query_progress = wineskin_qpc();
+            // poll_queries(cs);
             if (cs_stats > 0) /* WINESKIN */
                 cs_stat(CS_STAT_POLL);
             wined3d_cs_command_unlock(cs);
             poll = 0;
+            idle_poll = FALSE; /* WINESKIN */
         }
         else if (poll >= WINED3D_CS_QUERY_POLL_INTERVAL) /* WINESKIN */
             poll = 0; /* WINESKIN */
@@ -4017,6 +4077,25 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
                 YieldProcessor();
                 if (++spin_count >= WINED3D_CS_SPIN_COUNT)
                 {
+                    if (cs->flush_deferred) /* WINESKIN: see wined3d_cs_flush_deferred() */
+                    {
+                        LONGLONG now = wineskin_qpc();
+
+                        if (!idle_start)
+                            idle_start = now;
+                        if (list_empty(&cs->query_poll_list) || now - idle_start < flush_delay
+                                || now - query_progress < flush_delay)
+                            goto no_flush;
+                        wined3d_cs_command_lock(cs);
+                        if (cs_stats > 0)
+                            cs_stat(CS_STAT_IDLE);
+                        wined3d_cs_flush_deferred(cs);
+                        if (cs_stats > 0)
+                            cs_stat(WINED3D_CS_OP_FLUSH);
+                        wined3d_cs_command_unlock(cs);
+                    }
+no_flush: /* WINESKIN */
+                    idle_poll = TRUE; /* WINESKIN: see cs_query_poll_due() */
                     if (poll)
                         poll = WINED3D_CS_QUERY_POLL_INTERVAL - 1;
                     else
@@ -4026,6 +4105,8 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
             }
         }
         spin_count = 0;
+        idle_poll = FALSE; /* WINESKIN */
+        idle_start = 0; /* WINESKIN */
 
         run = wined3d_cs_execute_next(cs, queue);
     }
