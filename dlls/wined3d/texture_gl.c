@@ -1774,6 +1774,7 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
     else
     {
         const uint8_t *offset = bo.addr;
+        BOOL upload_pbo = FALSE; /* WINESKIN */
 
         if (bo.buffer_object)
         {
@@ -1783,24 +1784,46 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
         }
         /* WINESKIN: an upload from system memory goes through a pixel buffer. With the multithreaded
          * OpenGL engine of macOS (winemac.drv's MultithreadedOpenGL, on by default) glTexSubImage*() from
-         * system memory waits until the engine has run every command queued before it: 1.16 ms with a
-         * frame's draws queued, against 0.04 ms for a copy into a pixel buffer and an upload from it
-         * (~/WineskinTests/perf/tools/mtupload/mtupload.c). The Witness updates ~20 textures a frame. */
+         * system memory waits until the engine has run every command queued before it: 0.4-1.2 ms with a
+         * frame's draws queued, against 0.03 ms for a copy into a pixel buffer and an upload from it
+         * (~/WineskinTests/perf/tools/mtupload/mtupload2.c). The Witness updates ~20 textures a frame.
+         * The pixel buffers are a pool: for each power-of-two size, WINED3D_UPLOAD_PBO_COUNT buffers of
+         * that size, given storage once and then used in turn, so an upload reuses a buffer at most twice
+         * its size. GL orders a copy into a buffer after the uploads still reading it. The engine copies
+         * a whole pixel buffer to the GPU for an upload from it, so the buffers stay close to the size of
+         * the uploads. Giving a pixel buffer new storage (glBufferData) for every upload makes NVIDIA's
+         * driver on OS X 10.9 write to memory that isn't the buffer's (libxpc's globals, then a crash or
+         * a hang) once the game's window has spent minutes in another Space. */
         else if (offset && gl_info->supported[ARB_PIXEL_BUFFER_OBJECT])
         {
-            unsigned int row_pitch, slice_pitch, rows;
+            unsigned int row_pitch, slice_pitch, rows, size_class = 12, i;
+            struct wined3d_upload_pbo *pbo;
             size_t size;
 
             wined3d_format_calculate_pitch(src_format, 1, update_w, update_h, &row_pitch, &slice_pitch);
             rows = (update_h + src_format->block_height - 1) / src_format->block_height;
             size = (size_t)(update_d - 1) * src_slice_pitch + (size_t)(rows - 1) * src_row_pitch + row_pitch;
-            if (!context_gl->upload_pbo)
-                GL_EXTCALL(glGenBuffers(1, &context_gl->upload_pbo));
-            GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, context_gl->upload_pbo));
-            GL_EXTCALL(glBufferData(GL_PIXEL_UNPACK_BUFFER, size, NULL, GL_STREAM_DRAW));
-            GL_EXTCALL(glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, size, offset));
-            checkGLcall("upload through a pixel buffer");
-            offset = NULL;
+            while (((size_t)1 << size_class) < size && size_class < WINED3D_UPLOAD_PBO_CLASSES + 11)
+                ++size_class;
+            if (((size_t)1 << size_class) >= size)
+            {
+                i = context_gl->upload_pbo_next[size_class - 12]++ % WINED3D_UPLOAD_PBO_COUNT;
+                pbo = &context_gl->upload_pbos[size_class - 12][i];
+                if (!pbo->id)
+                {
+                    GL_EXTCALL(glGenBuffers(1, &pbo->id));
+                    GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo->id));
+                    GL_EXTCALL(glBufferData(GL_PIXEL_UNPACK_BUFFER, (size_t)1 << size_class, NULL, GL_STREAM_DRAW));
+                }
+                else
+                    GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo->id));
+                GL_EXTCALL(glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, size, offset));
+                checkGLcall("upload through a pixel buffer");
+                offset = NULL;
+                upload_pbo = TRUE;
+            }
+            else
+                GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
         }
         else
         {
@@ -1811,7 +1834,7 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
         wined3d_texture_gl_upload_bo(src_format, target, level, src_row_pitch, src_slice_pitch, dst_x,
                 dst_y, dst_z, update_w, update_h, update_d, offset, srgb, dst_texture, gl_info);
 
-        if (!bo.buffer_object && !offset && context_gl->upload_pbo) /* WINESKIN */
+        if (upload_pbo) /* WINESKIN */
             GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
         if (bo.buffer_object)
         {
