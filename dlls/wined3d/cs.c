@@ -3713,6 +3713,33 @@ static void poll_queries(struct wined3d_cs *cs)
     }
 }
 
+/* WINESKIN: with the multithreaded OpenGL engine of macOS (winemac.drv's MultithreadedOpenGL, on by
+ * default) a query poll (glGetQueryObject*, glGetSynciv) waits until the engine has run every command
+ * queued before it, so polling every WINED3D_CS_QUERY_POLL_INTERVAL commands drains the engine's queue
+ * again and again while queries are pending. Polls come at most every WINESKIN_QUERY_POLL_US
+ * microseconds (500 by default; 0 polls as often as upstream). */
+static BOOL cs_query_poll_due(struct wined3d_cs *cs, LONGLONG *last)
+{
+    static LONGLONG interval = -1;
+    LARGE_INTEGER now;
+
+    if (list_empty(&cs->query_poll_list))
+        return TRUE;
+    if (interval < 0)
+    {
+        const char *env = getenv("WINESKIN_QUERY_POLL_US");
+        LARGE_INTEGER freq;
+
+        QueryPerformanceFrequency(&freq);
+        interval = (env ? atoi(env) : 500) * freq.QuadPart / 1000000;
+    }
+    QueryPerformanceCounter(&now);
+    if (now.QuadPart - *last < interval)
+        return FALSE;
+    *last = now.QuadPart;
+    return TRUE;
+}
+
 static void wined3d_cs_wait_event(struct wined3d_cs *cs)
 {
     static const LARGE_INTEGER query_timeout = {.QuadPart = WINED3D_CS_COMMAND_WAIT_WITH_QUERIES_TIMEOUT * -10};
@@ -3912,6 +3939,7 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     struct wined3d_cs *cs = ctx;
     HMODULE wined3d_module;
     unsigned int poll = 0;
+    LONGLONG last_poll = 0; /* WINESKIN */
     bool run = true;
 
     TRACE("Started.\n");
@@ -3933,7 +3961,9 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     }
     while (run)
     {
-        if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL)
+        /* WINESKIN: see cs_query_poll_due() */
+        /* if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL) */
+        if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL && cs_query_poll_due(cs, &last_poll))
         {
             wined3d_cs_command_lock(cs);
             if (cs_stats > 0) /* WINESKIN */
@@ -3944,6 +3974,8 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
             wined3d_cs_command_unlock(cs);
             poll = 0;
         }
+        else if (poll >= WINED3D_CS_QUERY_POLL_INTERVAL) /* WINESKIN */
+            poll = 0; /* WINESKIN */
 
         queue = &cs->queue[WINED3D_CS_QUEUE_MAP];
         if (wined3d_cs_queue_is_empty(cs, queue))
