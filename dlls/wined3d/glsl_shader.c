@@ -3630,10 +3630,18 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             break;
 
         case WINED3DSPR_GSINSTID:
-        case WINED3DSPR_OUTPOINTID:
+        /* WINESKIN: vOutputControlPointID is a scalar register (shader_is_scalar()), read without a
+         * swizzle, so it is the variable itself, not the ivec2() that takes one without
+         * ARB_shading_language_420pack (macOS); "R0.x = intBitsToFloat(ivec2(gl_InvocationID, 0))"
+         * does not compile. */
+        /* case WINED3DSPR_OUTPOINTID: */
             shader_glsl_fixup_scalar_register_variable(register_name,
                     "gl_InvocationID", gl_info);
             break;
+
+        case WINED3DSPR_OUTPOINTID: /* WINESKIN */
+            string_buffer_sprintf(register_name, "gl_InvocationID"); /* WINESKIN */
+            break; /* WINESKIN */
 
         case WINED3DSPR_THREADID:
             string_buffer_sprintf(register_name, "ivec3(gl_GlobalInvocationID)");
