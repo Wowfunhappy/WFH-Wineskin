@@ -487,10 +487,14 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
      * entry is 1) or found an object signaled as the wait arrived (the entry is still 2). */
     if (sem)
     {
-        /* a mach_timespec_t holds 32-bit seconds, and callers pass ends as far away as MAXLONGLONG */
-        static const LONGLONG max_wait = 3600 * (LONGLONG)TICKSPERSEC;
         NTSTATUS status = STATUS_SUCCESS;
         kern_return_t kr;
+
+        /* The thread sleeps a second at most at a time, and an object it waits for that is signaled
+         * while it sleeps on is a wake-up that was lost (seen in ntdll's threadpool test, 3 runs in
+         * ~50): it is logged and the caller tries the objects again, late instead of never. */
+        static const LONGLONG slice = TICKSPERSEC;
+        static LONG lost_count;
 
         while (__atomic_load_n( addr, __ATOMIC_ACQUIRE ))
         {
@@ -500,12 +504,28 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
 
                 if (!timeleft)
                 {
+                    if (check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
+                    {
+                        if (InterlockedIncrement( &lost_count ) <= 20)
+                            ERR( "Thread %04x: an object of its wait is signaled at the wait's end.\n", tid );
+                        status = STATUS_PENDING;
+                        break;
+                    }
                     status = STATUS_TIMEOUT;
                     break;
                 }
-                kr = semaphore_timedwait( sem, convert_to_mach_time( min( timeleft, max_wait ) ) );
+                kr = semaphore_timedwait( sem, convert_to_mach_time( min( timeleft, slice ) ) );
             }
-            else kr = semaphore_wait( sem );
+            else kr = semaphore_timedwait( sem, convert_to_mach_time( slice ) );
+
+            if (kr == KERN_OPERATION_TIMED_OUT && __atomic_load_n( addr, __ATOMIC_ACQUIRE )
+                    && check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
+            {
+                if (InterlockedIncrement( &lost_count ) <= 20)
+                    ERR( "Thread %04x: an object of its wait is signaled and the thread was not woken.\n", tid );
+                status = STATUS_PENDING;
+                break;
+            }
 
             /* a signal, an interruption or the end of this wait's time: look again */
             if (kr == KERN_SUCCESS || kr == KERN_ABORTED || kr == KERN_OPERATION_TIMED_OUT) continue;
