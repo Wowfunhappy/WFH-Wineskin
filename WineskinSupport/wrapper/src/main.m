@@ -198,9 +198,14 @@ static void AskToOpenAgain(void)
 - (NSString *)wineserverBinary { return [[self binPath] stringByAppendingPathComponent:@"wineserver"]; }
 - (NSString *)driveCPath { return [self.prefixPath stringByAppendingPathComponent:@"drive_c"]; }
 
+/* A prefix whose creation was interrupted has its registry but not Windows' own files, and Wine can't start
+   in it (not even wineboot: "could not load kernel32.dll"); it doesn't count, and createPrefix replaces it. */
 - (BOOL)prefixExists
 {
-    return [[NSFileManager defaultManager] fileExistsAtPath:[self.prefixPath stringByAppendingPathComponent:@"system.reg"]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    return [fm fileExistsAtPath:[self.prefixPath stringByAppendingPathComponent:@"system.reg"]] &&
+           [fm fileExistsAtPath:[self.prefixPath stringByAppendingPathComponent:@"drive_c/windows/system32/kernel32.dll"]];
 }
 
 - (void)save
@@ -914,8 +919,45 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     });
 }
 
+/* Moves what the user put on drive C of an incomplete prefix (the program's folder, typically) into the new
+   prefix: items the new one doesn't have, and in a folder both have, the entries the new one doesn't have.
+   Windows' own folder and the user folders stay behind, and the rest of the old prefix goes to the Trash. */
+static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *oldC = [old stringByAppendingPathComponent:@"drive_c"], *newC = [prefix stringByAppendingPathComponent:@"drive_c"];
+
+    for (NSString *item in [fm contentsOfDirectoryAtPath:oldC error:NULL])
+    {
+        NSString *src = [oldC stringByAppendingPathComponent:item], *dst = [newC stringByAppendingPathComponent:item];
+        BOOL isDir = NO;
+
+        if ([item isEqualToString:@"windows"] || [item isEqualToString:@"users"]) continue;
+        if (![fm fileExistsAtPath:dst isDirectory:&isDir])
+            [fm moveItemAtPath:src toPath:dst error:NULL];
+        else if (isDir)
+            for (NSString *entry in [fm contentsOfDirectoryAtPath:src error:NULL])
+                if (![fm fileExistsAtPath:[dst stringByAppendingPathComponent:entry]])
+                    [fm moveItemAtPath:[src stringByAppendingPathComponent:entry]
+                                toPath:[dst stringByAppendingPathComponent:entry] error:NULL];
+    }
+    [[NSWorkspace sharedWorkspace] recycleURLs:@[ [NSURL fileURLWithPath:old] ] completionHandler:nil];
+}
+
 - (void)createPrefix
 {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *prefix = self.wrapper.prefixPath, *old = nil;
+
+    /* an incomplete prefix (prefixExists) moves aside; a new one is made, and what was put in it follows */
+    if ([fm fileExistsAtPath:prefix])
+    {
+        old = [prefix stringByAppendingString:@" (incomplete)"];
+        for (int i = 2; [fm fileExistsAtPath:old]; i++)
+            old = [NSString stringWithFormat:@"%@ (incomplete %d)", prefix, i];
+        if (![fm moveItemAtPath:prefix toPath:old error:NULL])
+            old = nil;
+    }
     [self runWine:@[ @"wineboot", @"--init" ] directory:nil log:@"Prefix Creation"
           message:@"Creating the Windows environment…" waitServer:YES completion:^(int status) {
         if (![self.wrapper prefixExists]) {
@@ -925,6 +967,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
             [alert runModal];
             return;
         }
+        if (old) RecoverIncompletePrefix(old, prefix);
         KeepDesktopInPrefix(self.wrapper);
         ApplyDataFolders(self.wrapper);
         ApplyRegistryOptions(self.wrapper, [self.wrapper.config[kRetinaModeKey] boolValue]);
