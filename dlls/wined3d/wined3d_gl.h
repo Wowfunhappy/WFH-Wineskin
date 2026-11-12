@@ -692,10 +692,6 @@ struct fbo_entry
     } key;
 };
 
-/* WINESKIN: power-of-two sizes from 4 KiB to 64 MiB, and buffers of each size, of the upload pixel buffers */
-#define WINED3D_UPLOAD_PBO_CLASSES 15
-#define WINED3D_UPLOAD_PBO_COUNT 4
-
 struct wined3d_context_gl
 {
     struct wined3d_context c;
@@ -776,12 +772,6 @@ struct wined3d_context_gl
     unsigned int free_pipeline_statistics_query_count;
 
     GLuint blit_vbo;
-    /* WINESKIN: pixel buffers for uploads from system memory, see wined3d_texture_gl_upload_data() */
-    struct wined3d_upload_pbo
-    {
-        GLuint id;
-    } upload_pbos[WINED3D_UPLOAD_PBO_CLASSES][WINED3D_UPLOAD_PBO_COUNT];
-    unsigned int upload_pbo_next[WINED3D_UPLOAD_PBO_CLASSES];
     unsigned int restart_index_size; /* WINESKIN: see wined3d_context_gl_set_restart_index() */
 
     unsigned int tex_unit_map[WINED3D_MAX_COMBINED_SAMPLERS];

@@ -1373,11 +1373,6 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
 
         if (context_gl->blit_vbo)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
-        for (i = 0; i < WINED3D_UPLOAD_PBO_CLASSES * WINED3D_UPLOAD_PBO_COUNT; ++i) /* WINESKIN */
-        {
-            if (context_gl->upload_pbos[i / WINED3D_UPLOAD_PBO_COUNT][i % WINED3D_UPLOAD_PBO_COUNT].id)
-                GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbos[i / WINED3D_UPLOAD_PBO_COUNT][i % WINED3D_UPLOAD_PBO_COUNT].id));
-        }
         wined3d_context_gl_so_emu_cleanup(context_gl); /* WINESKIN */
 
         for (i = 0; i < context_gl->free_pipeline_statistics_query_count; ++i)
