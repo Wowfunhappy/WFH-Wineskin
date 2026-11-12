@@ -490,11 +490,20 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
         NTSTATUS status = STATUS_SUCCESS;
         kern_return_t kr;
 
-        /* The thread sleeps a second at most at a time, and an object it waits for that is signaled
-         * while it sleeps on is a wake-up that was lost (seen in ntdll's threadpool test, 3 runs in
-         * ~50): it is logged and the caller tries the objects again, late instead of never. */
-        static const LONGLONG slice = TICKSPERSEC;
+        /* The thread sleeps a second at most at a time (WINESKIN_MSYNC_SLICE_MS), and an object it
+         * waits for that is signaled while it sleeps on is a wake-up that was lost (seen in ntdll's
+         * threadpool test, 3 runs in ~50): it is logged and the caller tries the objects again, late
+         * instead of never. */
+        static LONGLONG slice;
         static LONG lost_count;
+
+        if (!slice)
+        {
+            const char *env = getenv( "WINESKIN_MSYNC_SLICE_MS" );
+            int ms = env ? atoi( env ) : 1000;
+
+            slice = (LONGLONG)(ms > 0 ? ms : 1000) * (TICKSPERSEC / 1000);
+        }
 
         while (__atomic_load_n( addr, __ATOMIC_ACQUIRE ))
         {
