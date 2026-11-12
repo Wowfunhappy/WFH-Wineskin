@@ -769,6 +769,7 @@ struct wined3d_context_gl
     unsigned int free_pipeline_statistics_query_count;
 
     GLuint blit_vbo;
+    GLuint upload_pbo; /* WINESKIN: see wined3d_texture_gl_upload_data() */
 
     unsigned int tex_unit_map[WINED3D_MAX_COMBINED_SAMPLERS];
     unsigned int rev_tex_unit_map[MAX_GL_FRAGMENT_SAMPLERS + WINED3D_MAX_VERTEX_SAMPLERS];
