@@ -499,6 +499,16 @@ static void copy_attach(const struct wined3d_gl_info *gl_info, GLenum attachment
     }
 }
 
+/* One of the context's two framebuffer objects for copies, which are left without attachments:
+ * glGenFramebuffers() returns names, so with macOS's multithreaded OpenGL engine each call waits for
+ * every command issued before it. */
+static GLuint copy_get_fbo(struct wined3d_context_gl *context_gl, unsigned int idx)
+{
+    if (!context_gl->copy_fbos[idx])
+        context_gl->gl_info->fbo_ops.glGenFramebuffers(1, &context_gl->copy_fbos[idx]);
+    return context_gl->copy_fbos[idx];
+}
+
 /* Copies the "width" x "height" image "src" to "dst". With "reinterpret" the
  * destination texel gets the source texel's bits (the two formats have the
  * same channel sizes), otherwise its value. sRGB textures are read and
@@ -545,11 +555,10 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
     }
     GL_EXTCALL(glBindSampler(0, state->sampler));
 
-    gl_info->fbo_ops.glGenFramebuffers(1, &fbo);
+    fbo = copy_get_fbo(context_gl, 1);
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     copy_attach(gl_info, depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, dst);
-    if (depth)
-        gl_info->gl_ops.gl.p_glDrawBuffer(GL_NONE);
+    gl_info->gl_ops.gl.p_glDrawBuffer(depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
     if ((status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)) == GL_FRAMEBUFFER_COMPLETE)
     {
         if (depth)
@@ -580,8 +589,9 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
     if (texture_decodes)
         gl_info->gl_ops.gl.p_glTexParameteri(src->target, GL_TEXTURE_SRGB_DECODE_EXT, GL_DECODE_EXT);
     wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D, 0, 0);
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
-    gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
     checkGLcall("copy texels");
 
     return status == GL_FRAMEBUFFER_COMPLETE;
@@ -846,3 +856,111 @@ bool wined3d_gl_vertex_id_has_base_vertex(const struct wined3d_gl_info *gl_info)
     gl_check_state_compare(gl_info, state, "vertex ID");
     return has;
 }
+
+/* A raw copy between two 2D textures of one depth/stencil format that wined3d's framebuffer blit doesn't
+ * take (a typeless format such as R24G8_TYPELESS lacks the capability it asks for) and that would go
+ * through system memory: both are OpenGL depth textures of one internal format, and glBlitFramebuffer()
+ * copies between them. The Witness copies its depth buffer this way every frame at the quality settings
+ * without multisampling. Returns the locations of the destination that hold the copy, or 0 when this
+ * isn't such a copy. */
+DWORD wined3d_texture_gl_blit_depth(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture *src_texture, unsigned int src_sub_resource_idx, const RECT *src_rect,
+        struct wined3d_texture *dst_texture, unsigned int dst_sub_resource_idx, DWORD dst_location,
+        const RECT *dst_rect)
+{
+    const struct wined3d_format *src_format = src_texture->resource.format;
+    const struct wined3d_format *dst_format = dst_texture->resource.format;
+    struct wined3d_texture_gl *src_texture_gl = wined3d_texture_gl(src_texture);
+    struct wined3d_texture_gl *dst_texture_gl = wined3d_texture_gl(dst_texture);
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int src_level, dst_level, i;
+    GLenum attachment, status;
+    GLbitfield mask;
+    GLint internal;
+
+    if (src_format->id != dst_format->id)
+        return 0;
+    internal = wined3d_format_gl(src_format)->internal;
+    if (internal != wined3d_format_gl(dst_format)->internal)
+        return 0;
+    if (internal == GL_DEPTH24_STENCIL8 || internal == GL_DEPTH32F_STENCIL8)
+    {
+        attachment = GL_DEPTH_STENCIL_ATTACHMENT;
+        mask = GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+    }
+    else if (internal == GL_DEPTH_COMPONENT16 || internal == GL_DEPTH_COMPONENT24 || internal == GL_DEPTH_COMPONENT32F)
+    {
+        attachment = GL_DEPTH_ATTACHMENT;
+        mask = GL_DEPTH_BUFFER_BIT;
+    }
+    else
+    {
+        return 0;
+    }
+    if (src_texture->resource.type != WINED3D_RTYPE_TEXTURE_2D || dst_texture->resource.type != WINED3D_RTYPE_TEXTURE_2D
+            || src_texture_gl->target != GL_TEXTURE_2D || dst_texture_gl->target != GL_TEXTURE_2D
+            || src_texture->layer_count != 1 || dst_texture->layer_count != 1
+            || !(src_texture->resource.access & dst_texture->resource.access & WINED3D_RESOURCE_ACCESS_GPU)
+            || src_rect->right - src_rect->left != dst_rect->right - dst_rect->left
+            || src_rect->bottom - src_rect->top != dst_rect->bottom - dst_rect->top)
+        return 0;
+
+    src_level = src_sub_resource_idx % src_texture->level_count;
+    dst_level = dst_sub_resource_idx % dst_texture->level_count;
+    if (!wined3d_texture_load_location(src_texture, src_sub_resource_idx, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB))
+        return 0;
+    if (wined3d_texture_is_full_rect(dst_texture, dst_level, dst_rect))
+        wined3d_texture_prepare_location(dst_texture, dst_sub_resource_idx, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB);
+    else if (!wined3d_texture_load_location(dst_texture, dst_sub_resource_idx, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB))
+        return 0;
+
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, copy_get_fbo(context_gl, 0));
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, attachment, GL_TEXTURE_2D,
+            wined3d_texture_gl_get_texture_name(src_texture_gl, &context_gl->c, false), src_level);
+    gl_info->gl_ops.gl.p_glReadBuffer(GL_NONE);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy_get_fbo(context_gl, 1));
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D,
+            wined3d_texture_gl_get_texture_name(dst_texture_gl, &context_gl->c, false), dst_level);
+    gl_info->gl_ops.gl.p_glDrawBuffer(GL_NONE);
+    /* glCheckFramebufferStatus() waits for the multithreaded engine, as glGenFramebuffers() does: the
+     * first copy of each internal format checks. */
+    status = GL_FRAMEBUFFER_COMPLETE;
+    for (i = 0; i < ARRAY_SIZE(context_gl->copy_blit_checked) && context_gl->copy_blit_checked[i] != internal; ++i)
+    {
+        if (context_gl->copy_blit_checked[i])
+            continue;
+        if ((status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)) == GL_FRAMEBUFFER_COMPLETE)
+            status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+        if (status == GL_FRAMEBUFFER_COMPLETE)
+            context_gl->copy_blit_checked[i] = internal;
+        break;
+    }
+    if (status == GL_FRAMEBUFFER_COMPLETE)
+    {
+        gl_info->gl_ops.gl.p_glDepthMask(GL_TRUE);
+        gl_info->gl_ops.gl.p_glStencilMask(~0u);
+        context_invalidate_state(&context_gl->c, STATE_DEPTH_STENCIL);
+        gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
+        context_invalidate_state(&context_gl->c, STATE_RASTERIZER);
+        gl_info->fbo_ops.glBlitFramebuffer(src_rect->left, src_rect->top, src_rect->right, src_rect->bottom,
+                dst_rect->left, dst_rect->top, dst_rect->right, dst_rect->bottom, mask, GL_NEAREST);
+    }
+    else
+    {
+        WARN("Framebuffers for a depth copy are incomplete, status %#x.\n", status);
+    }
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, attachment, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, context_gl->fbo_read_binding);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
+    checkGLcall("depth copy");
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+        return 0;
+
+    wined3d_texture_validate_location(dst_texture, dst_sub_resource_idx, WINED3D_LOCATION_TEXTURE_RGB);
+    wined3d_texture_invalidate_location(dst_texture, dst_sub_resource_idx, ~WINED3D_LOCATION_TEXTURE_RGB);
+    if (!wined3d_texture_load_location(dst_texture, dst_sub_resource_idx, &context_gl->c, dst_location))
+        ERR("Failed to load the destination sub-resource into %s.\n", wined3d_debug_location(dst_location));
+    return dst_location | WINED3D_LOCATION_TEXTURE_RGB;
+}
+

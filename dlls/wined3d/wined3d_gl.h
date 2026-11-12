@@ -633,6 +633,10 @@ struct wined3d_gl_copy_image
 
 void wined3d_gl_texel_format_from_format(struct wined3d_gl_texel_format *texel, const struct wined3d_format *format);
 void wined3d_gl_texel_format_from_internal(struct wined3d_gl_texel_format *texel, GLenum internal);
+DWORD wined3d_texture_gl_blit_depth(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture *src_texture, unsigned int src_sub_resource_idx, const RECT *src_rect,
+        struct wined3d_texture *dst_texture, unsigned int dst_sub_resource_idx, DWORD dst_location,
+        const RECT *dst_rect);
 bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
         const struct wined3d_gl_copy_image *src, const struct wined3d_gl_texel_format *src_format,
         const struct wined3d_gl_copy_image *dst, const struct wined3d_gl_texel_format *dst_format,
@@ -741,6 +745,10 @@ struct wined3d_context_gl
     struct fbo_entry *current_fbo;
     GLuint fbo_read_binding;
     GLuint fbo_draw_binding;
+    /* WINESKIN: the framebuffer objects of texture_copy_gl.c, see copy_get_fbo() */
+    GLuint copy_fbos[2];
+    /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */
+    GLint copy_blit_checked[5];
     struct wined3d_rendertarget_info blit_targets[WINED3D_MAX_RENDER_TARGETS];
     uint32_t draw_buffers_mask; /* Enabled draw buffers, 31 max. */
 

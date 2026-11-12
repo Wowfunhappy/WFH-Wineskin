@@ -1146,6 +1146,17 @@ static DWORD fbo_blitter_blit(struct wined3d_blitter *blitter, enum wined3d_blit
     if (!fbo_blitter_supported(blit_op, context_gl->gl_info,
             src_resource, src_location, dst_resource, dst_location))
     {
+        /* WINESKIN: see wined3d_texture_gl_blit_depth() */
+        if (op == WINED3D_BLIT_OP_RAW_BLIT && src_resource->multisample_type == WINED3D_MULTISAMPLE_NONE
+                && dst_resource->multisample_type == WINED3D_MULTISAMPLE_NONE)
+        {
+            DWORD ret;
+
+            if ((ret = wined3d_texture_gl_blit_depth(context_gl, src_texture, src_sub_resource_idx,
+                    src_rect, dst_texture, dst_sub_resource_idx, dst_location, dst_rect)))
+                return ret;
+        }
+
         if (!(next = blitter->next))
         {
             ERR("No blitter to handle blit op %#x.\n", op);
