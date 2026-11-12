@@ -2919,6 +2919,7 @@ void *wined3d_context_gl_map_bo_address(struct wined3d_context_gl *context_gl,
     if (!(bo = data->buffer_object))
         return data->addr;
 
+    wined3d_bo_gl_update_stale(context_gl, wined3d_bo_gl(bo)); /* WINESKIN: cb_uniforms_gl.c */
     if (flags & WINED3D_MAP_WRITE) /* WINESKIN: see struct wined3d_bo */
     {
         uint32_t old_serial = bo->cl_serial;
@@ -3017,6 +3018,8 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
     gl_info = context_gl->gl_info;
     src_bo = src->buffer_object ? wined3d_bo_gl(src->buffer_object) : NULL;
     dst_bo = dst->buffer_object ? wined3d_bo_gl(dst->buffer_object) : NULL;
+    if (src_bo) /* WINESKIN: cb_uniforms_gl.c */
+        wined3d_bo_gl_update_stale(context_gl, src_bo);
     if (dst_bo) /* WINESKIN: see struct wined3d_bo */
     {
         ++dst_bo->b.content_serial;
@@ -3026,6 +3029,7 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
 
     if (dst_bo && src_bo)
     {
+        wined3d_bo_gl_update_stale(context_gl, dst_bo); /* WINESKIN: cb_uniforms_gl.c */
         if (gl_info->supported[ARB_COPY_BUFFER])
         {
             GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, src_bo->id));
@@ -3069,6 +3073,11 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
     }
     else if (dst_bo && !src_bo)
     {
+        /* WINESKIN: an update that keeps the copy current reaches only the copy, see cb_uniforms_gl.c */
+        if (!((map_flags & WINED3D_MAP_DISCARD) && (dst_bo->flags & GL_MAP_WRITE_BIT))
+                && wined3d_bo_gl_mirror_write(dst_bo, cl_serial, (uintptr_t)dst->addr, src->addr, range_count, ranges))
+            return;
+        wined3d_bo_gl_update_stale(context_gl, dst_bo); /* WINESKIN */
         if ((map_flags & WINED3D_MAP_DISCARD) && (dst_bo->flags & GL_MAP_WRITE_BIT))
         {
             dst_ptr = wined3d_context_gl_map_bo_address(context_gl, dst, dst_bo->size, map_flags);

@@ -11737,6 +11737,8 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
         if (ctx_data->glsl_program && ctx_data->glsl_program->cb_uniforms.count)
             wined3d_cb_uniforms_load(&ctx_data->glsl_program->cb_uniforms, context_gl,
                     ctx_data->glsl_program->id, state);
+        wined3d_cb_uniforms_update_blocks(ctx_data->glsl_program ? &ctx_data->glsl_program->cb_uniforms : NULL,
+                context_gl, state);
     }
 }
 
@@ -12215,6 +12217,7 @@ GLuint wined3d_glsl_so_emu_program(struct wined3d_context_gl *context_gl, const 
         return 0;
     if (entry->so_emu_cb_uniforms.count) /* WINESKIN: see cb_uniforms_gl.c */
         wined3d_cb_uniforms_load(&entry->so_emu_cb_uniforms, context_gl, entry->so_emu_id, state);
+    wined3d_cb_uniforms_update_blocks(&entry->so_emu_cb_uniforms, context_gl, state); /* WINESKIN */
     *components = entry->so_emu_components;
     *scale_location = entry->so_emu_scale_location;
     return entry->so_emu_id;

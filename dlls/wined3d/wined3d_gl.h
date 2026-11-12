@@ -448,6 +448,7 @@ struct wined3d_bo_gl
 
     GLbitfield flags;
     uint64_t command_fence_id;
+    bool gl_stale; /* WINESKIN: the OpenGL buffer is older than the current copy, see cb_uniforms_gl.c */
 };
 
 static inline struct wined3d_bo_gl *wined3d_bo_gl(struct wined3d_bo *bo)
@@ -1042,6 +1043,11 @@ void wined3d_bo_gl_mirror_unmap(struct wined3d_bo_gl *bo_gl, const struct wined3
 void wined3d_bo_mirror_move(struct wined3d_bo *dst, struct wined3d_bo *src);
 void wined3d_bo_gl_mirror_copy(struct wined3d_bo_gl *dst, uint32_t old_serial, size_t dst_offset,
         const struct wined3d_bo_gl *src, size_t src_offset, unsigned int range_count, const struct wined3d_range *ranges);
+bool wined3d_bo_gl_mirror_write(struct wined3d_bo_gl *bo_gl, uint32_t old_serial, size_t offset, const void *data,
+        unsigned int range_count, const struct wined3d_range *ranges);
+void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo_gl);
+void wined3d_cb_uniforms_update_blocks(const struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state);
 
 /* WINESKIN: gl_filter.c */
 void wined3d_gl_filter_install(struct wined3d_gl_info *gl_info);

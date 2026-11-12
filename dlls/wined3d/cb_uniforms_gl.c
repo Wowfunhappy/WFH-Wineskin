@@ -33,6 +33,15 @@
  * a copy from a buffer without a current copy) and before the next whole write
  * is the buffer read back. A bound range shorter than the declared array is
  * padded with zeros, as Direct3D reads past the end of a constant buffer.
+ * An update of a constant buffer from system memory that keeps the copy current
+ * reaches only the copy (wined3d_bo_gl_mirror_write): The Witness updates ~7000
+ * constant buffers a frame, and each glBufferSubData() into a buffer that draws
+ * still use is work for the driver. The OpenGL buffer is marked stale
+ * (struct wined3d_bo_gl's gl_stale) and loaded from the copy, whole, before
+ * anything reads it (wined3d_bo_gl_update_stale): a program that reads the
+ * constant buffer as a block (wined3d_cb_uniforms_update_blocks), a copy from
+ * or into the buffer object on the GPU, a read-back and a map. A write that
+ * can't keep the copy current loads a stale OpenGL buffer first.
  *
  * It is on unless HKCU\Software\Wine\Direct3D\ConstantBufferUniforms is
  * "n" (or WINE_D3D_CONFIG has "ConstantBufferUniforms=n").
@@ -306,10 +315,89 @@ void wined3d_bo_gl_mirror_unmap(struct wined3d_bo_gl *bo_gl, const struct wined3
     bo->cl_mirror_serial = bo->cl_serial;
 }
 
+/* An update of "bo_gl" from system memory: when it keeps the copy current, only the copy takes it and
+ * the OpenGL buffer is stale, and this returns true. Otherwise the OpenGL buffer is loaded if it was
+ * stale, and the caller writes it. "old_serial" is cl_serial before the write. */
+bool wined3d_bo_gl_mirror_write(struct wined3d_bo_gl *bo_gl, uint32_t old_serial, size_t offset, const void *data,
+        unsigned int range_count, const struct wined3d_range *ranges)
+{
+    struct wined3d_bo *bo = &bo_gl->b;
+    unsigned int i;
+    bool whole;
+
+    if (!bo->cl_mirror || bo_gl->binding != GL_UNIFORM_BUFFER || offset > bo_gl->size || !range_count)
+        return false;
+    whole = range_count == 1 && !offset && !ranges[0].offset && ranges[0].size >= bo_gl->size;
+    if (!whole && (!old_serial || bo->cl_mirror_serial != old_serial))
+        return false;
+    for (i = 0; i < range_count; ++i)
+    {
+        if (ranges[i].offset > bo_gl->size - offset || ranges[i].size > bo_gl->size - offset - ranges[i].offset)
+            return false;
+    }
+    if (whole)
+        memcpy(bo->cl_mirror, data, bo_gl->size);
+    else
+        for (i = 0; i < range_count; ++i)
+            memcpy((BYTE *)bo->cl_mirror + offset + ranges[i].offset, (const BYTE *)data + ranges[i].offset,
+                    ranges[i].size);
+    bo->cl_mirror_serial = bo->cl_serial;
+    bo_gl->gl_stale = true;
+    return true;
+}
+
+/* Loads a stale OpenGL buffer from the copy, which is current while the buffer is stale. */
+void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (!bo_gl->gl_stale)
+        return;
+    bo_gl->gl_stale = false;
+    wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, bo_gl->id);
+    GL_EXTCALL(glBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset, bo_gl->size, bo_gl->b.cl_mirror));
+    checkGLcall("stale constant buffer load");
+    wined3d_context_gl_reference_bo(context_gl, bo_gl);
+}
+
+/* Before a draw: the constant buffers bound for the stages that read them as blocks, all but the
+ * uniform arrays of the program "u" belongs to. */
+void wined3d_cb_uniforms_update_blocks(const struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    const struct wined3d_constant_buffer_state *cb;
+    struct wined3d_bo_gl *bo_gl;
+    unsigned int type, i, j;
+
+    for (type = 0; type < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++type)
+    {
+        if (!state->shader[type])
+            continue;
+        for (i = 0; i < MAX_CONSTANT_BUFFERS; ++i)
+        {
+            cb = &state->cb[type][i];
+            if (!cb->buffer || !cb->buffer->buffer_object)
+                continue;
+            bo_gl = wined3d_bo_gl(cb->buffer->buffer_object);
+            if (!bo_gl->gl_stale)
+                continue;
+            for (j = 0; u && j < u->count; ++j)
+            {
+                if (u->uniforms[j].shader_type == type && u->uniforms[j].idx == i)
+                    break;
+            }
+            if (!u || j == u->count)
+                wined3d_bo_gl_update_stale(context_gl, bo_gl);
+        }
+    }
+}
+
 /* "dst", a new buffer object, takes the place of "src" on a DISCARD map: with
  * its copy, the copy's serials and the contents' serial. */
 void wined3d_bo_mirror_move(struct wined3d_bo *dst, struct wined3d_bo *src)
 {
+    if (wined3d_bo_gl(src)->gl_stale)
+        ERR("A stale buffer object is replaced.\n");
     free(dst->cl_mirror);
     dst->cl_mirror = src->cl_mirror;
     src->cl_mirror = NULL;
