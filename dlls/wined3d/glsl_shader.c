@@ -6994,6 +6994,33 @@ static void shader_glsl_gather4(const struct wined3d_shader_instruction *ins)
 
     shader_glsl_add_src_param(ins, &ins->src[0], wined3d_mask_from_size(coord_size), &coord_param);
 
+    /* WINESKIN: OS X 10.9's GLSL compiler takes only a constant offset in textureGatherOffset(),
+     * whatever ARB_gpu_shader5 says. A gather at a whole number of texels' offset gathers the same
+     * texels as one at the coordinates moved by that offset (~/WineskinTests/d3d11tools/probe/gather/
+     * gatheroff.c), so gather4_po moves the coordinates, by the low 6 bits of each offset component,
+     * sign-extended, as Direct3D uses them. */
+    if (ins->handler_idx == WINED3DSIH_GATHER4_PO || ins->handler_idx == WINED3DSIH_GATHER4_PO_C)
+    {
+        shader_glsl_add_src_param(ins, &ins->src[1], wined3d_mask_from_size(offset_size), &offset_param);
+        shader_addline(buffer, "textureGather(%s_sampler%u, %s + ", prefix, sampler_bind_idx, coord_param.param_str);
+        if (coord_size > offset_size)
+            shader_addline(buffer, "vec%u(", coord_size);
+        shader_addline(buffer, "vec%u((ivec%u(%s) << 26) >> 26) / vec%u(textureSize(%s_sampler%u, 0)%s)",
+                offset_size, offset_size, offset_param.param_str, offset_size, prefix, sampler_bind_idx,
+                coord_size > offset_size ? ".xy" : "");
+        if (coord_size > offset_size)
+            shader_addline(buffer, ", 0.0)");
+        if (ins->handler_idx == WINED3DSIH_GATHER4_PO_C)
+        {
+            shader_glsl_add_src_param(ins, &ins->src[resource_param_idx + 2], WINED3DSP_WRITEMASK_0, &compare_param);
+            shader_addline(buffer, ", %s", compare_param.param_str);
+        }
+        if (component_idx)
+            shader_addline(buffer, ", %u", component_idx);
+        shader_addline(buffer, ")%s);\n", dst_swizzle);
+        return;
+    }
+
     shader_addline(buffer, "textureGather%s(%s_sampler%u, %s",
             has_offset ? "Offset" : "", prefix, sampler_bind_idx, coord_param.param_str);
     if (ins->handler_idx == WINED3DSIH_GATHER4_C || ins->handler_idx == WINED3DSIH_GATHER4_PO_C)
