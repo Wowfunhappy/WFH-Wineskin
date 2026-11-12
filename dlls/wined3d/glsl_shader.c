@@ -5093,31 +5093,6 @@ static void shader_glsl_to_uint(const struct wined3d_shader_instruction *ins)
 
 static void shader_glsl_to_float(const struct wined3d_shader_instruction *ins)
 {
-    /* WINESKIN: OS X 10.9's GLSL compiler converts an int to float as unsigned when the shader has
-     * also cast the same vector with floatBitsToUint(): float(floatBitsToInt(v).x) after
-     * floatBitsToUint(v).y gives 4294966784 for -513, whichever way the int is written
-     * (~/WineskinTests/d3d11tools/probe/icb/icb.c); comparisons, shifts and division are right. So
-     * itof converts the magnitude as unsigned and puts the sign back, which is exact for every int,
-     * INT_MIN included. */
-    if (ins->handler_idx == WINED3DSIH_ITOF)
-    {
-        struct wined3d_string_buffer *buffer = ins->ctx->buffer;
-        struct glsl_src_param src_param;
-        unsigned int mask_size;
-        DWORD write_mask;
-
-        write_mask = shader_glsl_append_dst(buffer, ins);
-        mask_size = shader_glsl_get_write_mask_size(write_mask);
-        shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
-        if (mask_size > 1)
-            shader_addline(buffer, "mix(vec%u(uvec%u(%s)), -vec%u(uvec%u(-(%s))), lessThan(%s, ivec%u(0))));\n",
-                    mask_size, mask_size, src_param.param_str, mask_size, mask_size, src_param.param_str,
-                    src_param.param_str, mask_size);
-        else
-            shader_addline(buffer, "(%s < 0 ? -float(uint(-(%s))) : float(uint(%s))));\n",
-                    src_param.param_str, src_param.param_str, src_param.param_str);
-        return;
-    }
     shader_glsl_cast(ins, "vec", "float");
 }
 
