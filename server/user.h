@@ -235,6 +235,9 @@ static inline int point_in_rect( const struct rectangle *rect, int x, int y )
 static inline int scale_dpi( int val, struct ratio dpi_from, struct ratio dpi_to )
 {
     unsigned int num = dpi_to.num * dpi_from.den, den = dpi_from.num * dpi_to.den;
+    /* WINESKIN: a window whose DPI is not known yet (win32u creates one with a DPI of 0 when it
+     * cannot read the display devices) is not scaled, instead of crashing the server. */
+    if (!num || !den) return val;
     if (val >= 0) return (val * num + (den / 2)) / den;
     return (val * num - (den / 2)) / den;
 }
