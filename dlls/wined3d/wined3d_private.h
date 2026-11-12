@@ -234,6 +234,7 @@ struct wined3d_d3d_info
      * WINED3D_GL_NORMALIZED_TEXRECT. */
     uint32_t unconditional_npot : 1;
     uint32_t draw_base_vertex_offset : 1;
+    uint32_t vertex_id_base_vertex : 1; /* WINESKIN: the shader's vertex ID counts the base vertex of an indexed draw */
     uint32_t vertex_bgra : 1;
     uint32_t texture_swizzle : 1;
     uint32_t srgb_read_control : 1;

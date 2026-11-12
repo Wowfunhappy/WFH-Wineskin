@@ -2343,6 +2343,7 @@ static void wined3d_adapter_vk_init_d3d_info(struct wined3d_adapter_vk *adapter_
     d3d_info->min_max_filtering = !!vk_info->supported[WINED3D_VK_EXT_SAMPLER_FILTER_MINMAX];
     d3d_info->unconditional_npot = true;
     d3d_info->draw_base_vertex_offset = true;
+    d3d_info->vertex_id_base_vertex = true; /* WINESKIN */
     d3d_info->vertex_bgra = true;
     d3d_info->texture_swizzle = true;
     d3d_info->srgb_read_control = false;

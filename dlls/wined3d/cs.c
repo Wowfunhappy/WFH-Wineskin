@@ -1160,7 +1160,9 @@ static void wined3d_cs_exec_draw(struct wined3d_cs *cs, const void *data)
     {
         const struct wined3d_direct_draw_parameters *direct = &op->parameters.u.direct;
 
-        if (op->parameters.indexed && d3d_info->draw_base_vertex_offset)
+        /* WINESKIN: a vertex ID without the base vertex is Direct3D's already */
+        /* if (op->parameters.indexed && d3d_info->draw_base_vertex_offset) */
+        if (op->parameters.indexed && d3d_info->draw_base_vertex_offset && d3d_info->vertex_id_base_vertex)
             base_vertex_idx = direct->base_vertex_idx;
         else if (!op->parameters.indexed)
             base_vertex_idx = direct->start_idx;

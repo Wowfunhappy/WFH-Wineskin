@@ -741,3 +741,108 @@ bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
     gl_check_state_compare(gl_info, state, "sRGB decode");
     return works;
 }
+
+/* Whether gl_VertexID counts the base vertex of glDrawElementsBaseVertex(), as OpenGL 4.5 has it.
+ * OS X 10.9's NVIDIA driver gives the element's index alone (5, 6, 7 for indices 5, 6, 7 and base
+ * vertex 9, and 3, 4, 5 for glDrawArrays() from 3, as specified; with a vertex shader that reads no
+ * attribute it counts from 0 in both: ~/WineskinTests/d3d11tools/probe/vertexid/vertexid.c), which
+ * is Direct3D's SV_VertexID for an indexed draw. Transform feedback captures the vertex shader's
+ * gl_VertexID for index 0 drawn with base vertex 1. */
+bool wined3d_gl_vertex_id_has_base_vertex(const struct wined3d_gl_info *gl_info)
+{
+    static const char vs_source[] =
+        "#version 150\n"
+        "in float a;\n"
+        "flat out int id;\n"
+        "void main()\n"
+        "{\n"
+        "    id = gl_VertexID;\n"
+        "    gl_Position = vec4(a);\n"
+        "}\n";
+    static const char *varyings[] = {"id"};
+    static const float attributes[4];
+    static const unsigned int index;
+    GLint old_vao = 0, old_program = 0, old_fbo = 0, old_texture = 0, old_array = 0, old_element = 0, old_tf = 0;
+    GLint state[ARRAY_SIZE(gl_check_state)][4];
+    GLuint texture, fbo, vao, program, vs, buffers[3];
+    GLboolean old_discard;
+    GLint status = 0, id = -1;
+    bool has;
+
+    if (gl_info->supported[WINED3D_GL_LEGACY_CONTEXT] || gl_info->glsl_version < MAKEDWORD_VERSION(1, 50)
+            || !gl_info->supported[ARB_DRAW_ELEMENTS_BASE_VERTEX] || !gl_info->gl_ops.ext.p_glBeginTransformFeedback
+            || !gl_info->fbo_ops.glGenFramebuffers)
+        return true;
+    if (getenv("WINESKIN_NO_DRIVER_CHECKS"))
+        return true;
+
+    gl_check_state_get(gl_info, state);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &old_vao);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_CURRENT_PROGRAM, &old_program);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old_fbo);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_texture);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &old_array);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &old_tf);
+    old_discard = gl_info->gl_ops.gl.p_glIsEnabled(GL_RASTERIZER_DISCARD);
+
+    /* An offscreen context's default framebuffer draws nothing, not even transform feedback. */
+    gl_info->gl_ops.gl.p_glGenTextures(1, &texture);
+    gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, texture);
+    gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    gl_info->fbo_ops.glGenFramebuffers(1, &fbo);
+    gl_info->fbo_ops.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+    GL_EXTCALL(glGenVertexArrays(1, &vao));
+    GL_EXTCALL(glBindVertexArray(vao));
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &old_element);
+    GL_EXTCALL(glGenBuffers(3, buffers));
+    GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, buffers[0]));
+    GL_EXTCALL(glBufferData(GL_ARRAY_BUFFER, sizeof(attributes), attributes, GL_STATIC_DRAW));
+    GL_EXTCALL(glEnableVertexAttribArray(0));
+    GL_EXTCALL(glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 0, NULL));
+    GL_EXTCALL(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]));
+    GL_EXTCALL(glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(index), &index, GL_STATIC_DRAW));
+    GL_EXTCALL(glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[2]));
+    GL_EXTCALL(glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(id), &id, GL_STATIC_READ));
+
+    program = GL_EXTCALL(glCreateProgram());
+    if ((vs = copy_compile_shader(gl_info, GL_VERTEX_SHADER, vs_source)))
+        GL_EXTCALL(glAttachShader(program, vs));
+    GL_EXTCALL(glBindAttribLocation(program, 0, "a"));
+    GL_EXTCALL(glTransformFeedbackVaryings(program, 1, varyings, GL_INTERLEAVED_ATTRIBS));
+    GL_EXTCALL(glLinkProgram(program));
+    GL_EXTCALL(glGetProgramiv(program, GL_LINK_STATUS, &status));
+    if (vs && status)
+    {
+        GL_EXTCALL(glUseProgram(program));
+        gl_info->gl_ops.gl.p_glEnable(GL_RASTERIZER_DISCARD);
+        GL_EXTCALL(glBeginTransformFeedback(GL_POINTS));
+        GL_EXTCALL(glDrawElementsBaseVertex(GL_POINTS, 1, GL_UNSIGNED_INT, NULL, 1));
+        GL_EXTCALL(glEndTransformFeedback());
+        GL_EXTCALL(glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(id), &id));
+    }
+    has = !(vs && status) || id != 0;
+    TRACE("gl_VertexID of index 0 with base vertex 1 is %d.\n", id);
+
+    if (!old_discard)
+        gl_info->gl_ops.gl.p_glDisable(GL_RASTERIZER_DISCARD);
+    GL_EXTCALL(glUseProgram(old_program));
+    GL_EXTCALL(glDeleteProgram(program));
+    if (vs)
+        GL_EXTCALL(glDeleteShader(vs));
+    GL_EXTCALL(glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0));
+    GL_EXTCALL(glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, old_tf));
+    GL_EXTCALL(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, old_element));
+    GL_EXTCALL(glBindVertexArray(old_vao));
+    GL_EXTCALL(glDeleteVertexArrays(1, &vao));
+    GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, old_array));
+    GL_EXTCALL(glDeleteBuffers(3, buffers));
+    gl_info->fbo_ops.glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
+    gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
+    gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, old_texture);
+    gl_info->gl_ops.gl.p_glDeleteTextures(1, &texture);
+    while (gl_info->gl_ops.gl.p_glGetError() != GL_NO_ERROR);
+    gl_check_state_compare(gl_info, state, "vertex ID");
+    return has;
+}

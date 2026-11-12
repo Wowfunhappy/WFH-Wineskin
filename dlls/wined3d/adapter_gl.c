@@ -1002,6 +1002,19 @@ static void quirk_sampler_srgb_decode_ignored(struct wined3d_gl_info *gl_info)
     gl_info->quirks |= WINED3D_QUIRK_SAMPLER_SRGB_DECODE_IGNORED;
 }
 
+/* WINESKIN: see wined3d_gl_vertex_id_has_base_vertex() in texture_copy_gl.c. */
+static BOOL match_vertex_id_no_base_vertex(const struct wined3d_gl_info *gl_info,
+        struct wined3d_caps_gl_ctx *ctx, const char *gl_renderer, enum wined3d_gl_vendor gl_vendor,
+        enum wined3d_pci_vendor card_vendor, enum wined3d_pci_device device)
+{
+    return !wined3d_gl_vertex_id_has_base_vertex(gl_info);
+}
+
+static void quirk_vertex_id_no_base_vertex(struct wined3d_gl_info *gl_info)
+{
+    gl_info->quirks |= WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX;
+}
+
 static const struct wined3d_gpu_description *query_gpu_description(const struct wined3d_gl_info *gl_info,
         UINT64 *vram_bytes)
 {
@@ -1134,6 +1147,11 @@ static void fixup_extensions(struct wined3d_gl_info *gl_info, struct wined3d_cap
             match_sampler_srgb_decode_ignored,
             quirk_sampler_srgb_decode_ignored,
             "Sampler objects' sRGB decode setting is ignored"
+        },
+        {
+            match_vertex_id_no_base_vertex,
+            quirk_vertex_id_no_base_vertex,
+            "gl_VertexID leaves out the base vertex"
         },
     };
 
@@ -4999,6 +5017,7 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
     d3d_info->min_max_filtering = !!gl_info->supported[ARB_TEXTURE_FILTER_MINMAX];
     d3d_info->unconditional_npot = !!gl_info->supported[ARB_TEXTURE_NON_POWER_OF_TWO];
     d3d_info->draw_base_vertex_offset = !!gl_info->supported[ARB_DRAW_ELEMENTS_BASE_VERTEX];
+    d3d_info->vertex_id_base_vertex = !(gl_info->quirks & WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX); /* WINESKIN */
     d3d_info->vertex_bgra = !!gl_info->supported[ARB_VERTEX_ARRAY_BGRA];
     d3d_info->texture_swizzle = !!gl_info->supported[ARB_TEXTURE_SWIZZLE];
     d3d_info->srgb_read_control = !!gl_info->supported[EXT_TEXTURE_SRGB_DECODE];

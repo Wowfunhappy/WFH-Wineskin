@@ -331,6 +331,8 @@ void wined3d_gl_limits_get_uniform_block_range(const struct wined3d_gl_limits *g
 #define WINED3D_QUIRK_NO_INDEPENDENT_BIT_DEPTHS 0x00000400
 /* WINESKIN: a sampler object's GL_TEXTURE_SRGB_DECODE_EXT is ignored (wined3d_gl_sampler_srgb_decode_works()). */
 #define WINED3D_QUIRK_SAMPLER_SRGB_DECODE_IGNORED 0x00000800
+/* WINESKIN: gl_VertexID leaves out glDrawElementsBaseVertex()'s base vertex (wined3d_gl_vertex_id_has_base_vertex()). */
+#define WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX  0x00001000
 
 typedef void (WINE_GLAPI *wined3d_generic_attrib_func)(GLuint idx, const void *data);
 
@@ -1048,6 +1050,7 @@ bool wined3d_context_gl_resolve_srgb(struct wined3d_context_gl *context_gl, stru
         bool srgb, unsigned int layer, const RECT *src_rect, const RECT *dst_rect);
 void wined3d_device_gl_destroy_resolve_state(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
 bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info);
+bool wined3d_gl_vertex_id_has_base_vertex(const struct wined3d_gl_info *gl_info); /* WINESKIN */
 /* WINESKIN: buffer_convert_gl.c */
 struct wined3d_format_gl;
 bool wined3d_gl_buffer_view_format_convertible(const struct wined3d_gl_info *gl_info,
