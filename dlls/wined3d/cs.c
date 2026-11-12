@@ -2867,6 +2867,12 @@ void wined3d_device_context_emit_blt_sub_resource(struct wined3d_device_context 
         wined3d_device_context_finish(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
+/* WINESKIN: WINESKIN_CS_STATS (see cs_stat()); UPDATE_SUB_RESOURCE ops on buffers and on textures, and
+ * their bytes. */
+static int cs_stats;
+static unsigned int cs_stat_usr_count[2];
+static LONGLONG cs_stat_usr_bytes[2];
+
 static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_update_sub_resource *op = data;
@@ -2879,6 +2885,14 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
     {
         wined3d_buffer_upload_map_shadow(buffer_from_resource(resource), box, &op->bo);
         return;
+    }
+
+    if (cs_stats > 0) /* WINESKIN */
+    {
+        unsigned int t = resource->type != WINED3D_RTYPE_BUFFER;
+
+        ++cs_stat_usr_count[t];
+        cs_stat_usr_bytes[t] += t ? (LONGLONG)op->slice_pitch * (box->back - box->front) : box->right - box->left;
     }
 
     context = context_acquire(cs->c.device, NULL, 0);
@@ -3846,8 +3860,13 @@ static void cs_stat(unsigned int bucket)
                 : debug_cs_op(b) + 14, cs_stat_time[b] * 1000.0 / freq.QuadPart / cs_stat_frames,
                 (double)cs_stat_ops[b] / cs_stat_frames);
     }
-    MESSAGE("%s; map shadow uploads %.0f KiB/frame\n", line, wined3d_cs_stat_upload_bytes / 1024.0 / cs_stat_frames);
+    MESSAGE("%s; map shadow uploads %.0f KiB/frame; update_sub_resource per frame: buffers %.1f (%.1f KiB), "
+            "textures %.1f (%.1f KiB)\n", line, wined3d_cs_stat_upload_bytes / 1024.0 / cs_stat_frames,
+            (double)cs_stat_usr_count[0] / cs_stat_frames, cs_stat_usr_bytes[0] / 1024.0 / cs_stat_frames,
+            (double)cs_stat_usr_count[1] / cs_stat_frames, cs_stat_usr_bytes[1] / 1024.0 / cs_stat_frames);
     wined3d_cs_stat_upload_bytes = 0;
+    memset(cs_stat_usr_count, 0, sizeof(cs_stat_usr_count));
+    memset(cs_stat_usr_bytes, 0, sizeof(cs_stat_usr_bytes));
     memset(cs_stat_time, 0, sizeof(cs_stat_time));
     memset(cs_stat_ops, 0, sizeof(cs_stat_ops));
     cs_stat_frames = 0;
