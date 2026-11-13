@@ -460,6 +460,28 @@ ULONG CDECL wined3d_query_decref(struct wined3d_query *query)
     return refcount;
 }
 
+/* WINESKIN: see wined3d_query_get_data() */
+#define WINED3D_EVENT_QUERY_WAIT_US 2000
+
+static bool wined3d_query_wait_retrieved(const struct wined3d_query *query)
+{
+    struct wined3d_cs *cs = query->device->cs;
+    LARGE_INTEGER freq, start, now;
+
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    do
+    {
+        YieldProcessor();
+        if (query->counter_main == query->counter_retrieved)
+            return true;
+        if (!cs->query_awaited)
+            wined3d_cs_await_query(cs);
+        QueryPerformanceCounter(&now);
+    } while ((now.QuadPart - start.QuadPart) * 1000000 < WINED3D_EVENT_QUERY_WAIT_US * freq.QuadPart);
+    return false;
+}
+
 HRESULT CDECL wined3d_query_get_data(struct wined3d_query *query,
         void *data, UINT data_size, uint32_t flags)
 {
@@ -483,6 +505,19 @@ HRESULT CDECL wined3d_query_get_data(struct wined3d_query *query,
     {
         if (flags & WINED3DGETDATA_FLUSH && !query->device->cs->queries_flushed)
             query->device->cs->c.ops->flush(&query->device->cs->c);
+        /* WINESKIN: an application that asks for an event query's result with a flush is waiting for
+         * the GPU to finish a frame, and asks again until it has it: Portal sleeps 1.3 ms between two
+         * requests, once a frame, when the first request finds no result (212 fps at its menu; 270
+         * with this). The first request after the query was issued waits up to
+         * WINED3D_EVENT_QUERY_WAIT_US microseconds while the command stream polls, see
+         * cs_query_poll_due(). */
+        if (query->type == WINED3D_QUERY_TYPE_EVENT && (flags & WINED3DGETDATA_FLUSH)
+                && !query->buffer_object && !query->event_waited)
+        {
+            query->event_waited = true;
+            if (wined3d_query_wait_retrieved(query))
+                goto retrieved;
+        }
         return S_FALSE;
     }
     else if (!query->poll_in_cs && !query->query_ops->query_poll(query, flags))
@@ -490,6 +525,7 @@ HRESULT CDECL wined3d_query_get_data(struct wined3d_query *query,
         return S_FALSE;
     }
 
+retrieved: /* WINESKIN */
     if (query->buffer_object)
         query->data = query->map_ptr;
 
@@ -509,6 +545,8 @@ UINT CDECL wined3d_query_get_data_size(const struct wined3d_query *query)
 HRESULT CDECL wined3d_query_issue(struct wined3d_query *query, uint32_t flags)
 {
     TRACE("query %p, flags %#x.\n", query, flags);
+
+    query->event_waited = false; /* WINESKIN: see wined3d_query_get_data() */
 
     wined3d_device_context_issue_query(&query->device->cs->c, query, flags);
 

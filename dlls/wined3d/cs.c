@@ -2479,6 +2479,11 @@ static void wined3d_cs_exec_query_issue(struct wined3d_cs *cs, const void *data)
             InterlockedIncrement(&query->counter_retrieved);
         else
             list_add_tail(&cs->query_poll_list, &query->poll_list_entry);
+        /* WINESKIN: an event query completes once the GPU has run the commands before it, which
+         * have to be flushed first: its first poll, which flushes, comes at once. Applications end a
+         * frame with one and wait for it; see cs_query_poll_due(). */
+        if (query->type == WINED3D_QUERY_TYPE_EVENT)
+            cs->query_awaited = TRUE;
         return;
     }
 
@@ -3790,6 +3795,7 @@ static BOOL poll_queries(struct wined3d_cs *cs)
     BOOL completed = FALSE; /* WINESKIN */
     BOOL occlusion_pending = FALSE; /* WINESKIN */
 
+    cs->query_awaited = FALSE; /* WINESKIN: see cs_query_poll_due() */
     LIST_FOR_EACH_ENTRY_SAFE(query, cursor, &cs->query_poll_list, struct wined3d_query, poll_list_entry)
     {
         /* WINESKIN: occlusion queries are taken off the list when they begin and put at its end when they
@@ -3828,7 +3834,10 @@ static BOOL poll_queries(struct wined3d_cs *cs)
  * WINESKIN_QUERY_IDLE_POLL_US microseconds (100 by default): the application is then usually waiting
  * for a result, and the command stream has nothing else to do while the engine catches up. With
  * commands queued, it polls at most every WINESKIN_QUERY_POLL_US microseconds (4000 by default), so
- * that results still come while the application never lets it go idle. 0 polls as often as upstream. */
+ * that results still come while the application never lets it go idle. 0 polls as often as upstream.
+ * While the application waits for an event query's result (wined3d_query_get_data(),
+ * wined3d_cs_await_query()), and when one has just been issued, the next poll comes as soon as the
+ * idle interval allows, commands queued or not. */
 static BOOL cs_query_poll_due(struct wined3d_cs *cs, LONGLONG *last, BOOL idle)
 {
     static LONGLONG interval = -1, idle_interval;
@@ -3846,10 +3855,24 @@ static BOOL cs_query_poll_due(struct wined3d_cs *cs, LONGLONG *last, BOOL idle)
         interval = (env ? atoi(env) : 4000) * freq.QuadPart / 1000000;
     }
     QueryPerformanceCounter(&now);
-    if (now.QuadPart - *last < (idle ? idle_interval : interval)) /* WINESKIN */
+    if (now.QuadPart - *last < (idle || cs->query_awaited ? idle_interval : interval)) /* WINESKIN */
         return FALSE;
     *last = now.QuadPart;
     return TRUE;
+}
+
+/* WINESKIN: the application waits for a query's result: the command stream polls at its next
+ * iteration (see cs_query_poll_due()), woken if it sleeps. */
+void wined3d_cs_await_query(struct wined3d_cs *cs)
+{
+    cs->query_awaited = TRUE;
+    if (InterlockedCompareExchange(&cs->waiting_for_event, FALSE, TRUE))
+    {
+        if (pNtAlertThreadByThreadId)
+            pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)cs->thread_id);
+        else
+            NtSetEvent(cs->event, NULL);
+    }
 }
 
 static void wined3d_cs_wait_event(struct wined3d_cs *cs)
@@ -4088,7 +4111,7 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     {
         /* WINESKIN: see cs_query_poll_due() */
         /* if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL) */
-        if (++poll == WINED3D_CS_QUERY_POLL_INTERVAL && cs_query_poll_due(cs, &last_poll, idle_poll))
+        if ((++poll == WINED3D_CS_QUERY_POLL_INTERVAL || cs->query_awaited) && cs_query_poll_due(cs, &last_poll, idle_poll))
         {
             wined3d_cs_command_lock(cs);
             if (cs_stats > 0) /* WINESKIN */
