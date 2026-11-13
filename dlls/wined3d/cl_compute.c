@@ -168,9 +168,11 @@ void wined3d_cl_finish(void)
  * dispatch, or a draw or other operation on resources the batch does not
  * use (cs.c), before a
  * dispatch's own OpenGL work (copies of resources), and when the command
- * stream waits. wined3d_device.cl_batch_resources are the resources the
- * batch uses through OpenGL objects (constant buffers it copies are not
- * among them); WINESKIN_CL_NOBATCH=1 enqueues each dispatch at once. */
+ * stream waits. The resources the batch uses through OpenGL objects
+ * (constant buffers it copies are not among them) carry the device's
+ * cl_batch_serial, which changes when the batch is enqueued: a draw asks
+ * about each of its resources, thousands of times a frame while a batch is
+ * open. WINESKIN_CL_NOBATCH=1 enqueues each dispatch at once. */
 static int cl_batching = -1;
 static LONG cl_copy_backs;
 
@@ -186,7 +188,8 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
     context = context_acquire(device, NULL, 0);
     cl_emit_counter_ops(wined3d_context_gl(context));
     device->cl_batch = false;
-    device->cl_batch_resource_count = 0;
+    if (!++device->cl_batch_serial)
+        device->cl_batch_serial = 1;
     WINE_UNIX_CALL(unix_cl_flush, NULL);
     cl_copy_back_shadows(wined3d_context_gl(context));
     context_release(context);
@@ -231,16 +234,7 @@ void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int o
 
 bool wined3d_cl_batch_uses_resource(const struct wined3d_device *device, const struct wined3d_resource *resource)
 {
-    unsigned int i;
-
-    if (device->cl_batch_resource_count > ARRAY_SIZE(device->cl_batch_resources))
-        return true;
-    for (i = 0; i < device->cl_batch_resource_count; ++i)
-    {
-        if (device->cl_batch_resources[i] == resource)
-            return true;
-    }
-    return false;
+    return resource->cl_batch_serial == device->cl_batch_serial;
 }
 
 static bool cl_batch_uses_buffer(const struct wined3d_device *device, const struct wined3d_buffer *buffer)
@@ -257,13 +251,13 @@ static bool cl_batch_uses_buffer(const struct wined3d_device *device, const stru
 /* WINESKIN_CL_STATS=1: what draws that end a batch share with it. */
 enum cl_draw_conflict
 {
-    CL_DRAW_OVERFLOW, CL_DRAW_INDEX, CL_DRAW_RT, CL_DRAW_DS, CL_DRAW_VB, CL_DRAW_SO, CL_DRAW_UAV, CL_DRAW_CB,
+    CL_DRAW_INDEX, CL_DRAW_RT, CL_DRAW_DS, CL_DRAW_VB, CL_DRAW_SO, CL_DRAW_UAV, CL_DRAW_CB,
     CL_DRAW_SRV_BUFFER, CL_DRAW_SRV, CL_DRAW_COUNT
 };
 
 static bool cl_draw_conflict(enum cl_draw_conflict reason)
 {
-    static const char *names[CL_DRAW_COUNT] = {"overflow", "index/indirect", "rt", "ds", "vb", "so", "uav", "cb",
+    static const char *names[CL_DRAW_COUNT] = {"index/indirect", "rt", "ds", "vb", "so", "uav", "cb",
             "srv-buffer", "srv-texture"};
     static unsigned int counts[CL_DRAW_COUNT], total;
     static int stats = -1;
@@ -298,8 +292,6 @@ bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, c
     };
     unsigned int i, j;
 
-    if (device->cl_batch_resource_count > ARRAY_SIZE(device->cl_batch_resources))
-        return cl_draw_conflict(CL_DRAW_OVERFLOW);
     if (cl_batch_uses_buffer(device, indirect_buffer) || cl_batch_uses_buffer(device, state->index_buffer))
         return cl_draw_conflict(CL_DRAW_INDEX);
     for (i = 0; i < ARRAY_SIZE(state->fb.render_targets); ++i)
@@ -351,13 +343,10 @@ bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, c
     return false;
 }
 
-static void cl_batch_add_resource(struct wined3d_device *device, const struct wined3d_resource *resource)
+static void cl_batch_add_resource(struct wined3d_device *device, struct wined3d_resource *resource)
 {
-    if (!resource || wined3d_cl_batch_uses_resource(device, resource))
-        return;
-    if (device->cl_batch_resource_count < ARRAY_SIZE(device->cl_batch_resources))
-        device->cl_batch_resources[device->cl_batch_resource_count] = resource;
-    ++device->cl_batch_resource_count;
+    if (resource)
+        resource->cl_batch_serial = device->cl_batch_serial;
 }
 
 static bool cl_batch_enabled(void)

@@ -3161,8 +3161,8 @@ struct wined3d_device
      * uses through OpenGL objects (cl_compute.c). Accessed from the command
      * stream thread. */
     bool cl_batch;
-    unsigned int cl_batch_resource_count;
-    const struct wined3d_resource *cl_batch_resources[64];
+    /* What wined3d_resource.cl_batch_serial is for the resources the open batch uses; never 0. */
+    uint32_t cl_batch_serial;
 };
 
 /* WINESKIN: see struct wined3d_device. */
@@ -3379,6 +3379,9 @@ struct wined3d_resource
     unsigned int priority;
     void *heap_pointer;
     void *heap_memory;
+    /* WINESKIN: wined3d_device.cl_batch_serial when the device's open batch of OpenCL dispatches uses the
+     * resource (cl_compute.c). Accessed from the command stream thread. */
+    uint32_t cl_batch_serial;
 
     uint32_t pin_sysmem : 1;
 
