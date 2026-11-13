@@ -752,6 +752,9 @@ struct wined3d_context_gl
      * for them are to be loaded. */
     uint32_t ps_pool_mask, ps_pool_generation;
     bool ps_pool_dirty;
+    /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
+     * ps_compile_args). */
+    bool ps_coverage_test;
     /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */
     GLint copy_blit_checked[5];
     struct wined3d_rendertarget_info blit_targets[WINED3D_MAX_RENDER_TARGETS];

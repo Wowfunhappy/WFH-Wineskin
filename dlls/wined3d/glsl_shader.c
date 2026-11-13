@@ -8460,6 +8460,10 @@ static void shader_glsl_generate_ps_epilogue(const struct wined3d_gl_info *gl_in
 
     shader_glsl_generate_alpha_test(buffer, gl_info, args->alpha_test_func + 1);
 
+    /* WINESKIN: see struct ps_compile_args. */
+    if (args->coverage_test && (reg_maps->rt_mask & 1))
+        shader_addline(buffer, "if (%s[0].a < 0.5)\n    discard;\n", get_fragment_output(gl_info));
+
     if (reg_maps->sample_mask)
         shader_addline(buffer, "gl_SampleMask[0] = floatBitsToInt(sample_mask);\n");
 

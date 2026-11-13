@@ -3055,6 +3055,19 @@ unsigned int wined3d_sampler_alias_unit(const uint8_t *alias, unsigned int idx)
     return unit;
 }
 
+/* WINESKIN: whether a draw has alpha to coverage enabled with one sample per pixel (struct ps_compile_args'
+ * coverage_test). */
+bool wined3d_state_uses_coverage_test(const struct wined3d_state *state)
+{
+    const struct wined3d_rendertarget_view *view;
+
+    if (!state->blend_state || !state->blend_state->desc.alpha_to_coverage)
+        return false;
+    if (!(view = state->fb.render_targets[0]) && !(view = state->fb.depth_stencil))
+        return false;
+    return wined3d_resource_get_sample_count(view->resource) <= 1;
+}
+
 void find_ps_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
         BOOL position_transformed, struct ps_compile_args *args, const struct wined3d_context *context)
 {
@@ -3266,6 +3279,8 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
     }
 
     args->dual_source_blend = state->blend_state && state->blend_state->dual_source;
+
+    args->coverage_test = wined3d_state_uses_coverage_test(state); /* WINESKIN */
 }
 
 static HRESULT pixel_shader_init(struct wined3d_shader *shader, struct wined3d_device *device,

@@ -4233,6 +4233,14 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
 
     memset(context->dirty_graphics_states, 0, sizeof(context->dirty_graphics_states));
 
+    /* WINESKIN: the pixel shader variant follows whether the draw tests alpha for coverage (struct
+     * ps_compile_args). */
+    if (wined3d_state_uses_coverage_test(state) != context_gl->ps_coverage_test)
+    {
+        context_gl->ps_coverage_test = !context_gl->ps_coverage_test;
+        context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+    }
+
     /* WINESKIN: which samplers read texture copies, and with it the pixel shader variant, follows the
      * shader, the bindings and the copies (texture_pool_gl.c). */
     if (context_gl->ps_pool_generation != wined3d_texture_pool_generation

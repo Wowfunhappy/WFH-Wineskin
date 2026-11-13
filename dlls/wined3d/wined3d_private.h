@@ -1506,7 +1506,11 @@ struct ps_compile_args
     DWORD rt_alpha_swizzle : 8; /* WINED3D_MAX_RENDER_TARGETS, 8 */
     DWORD dual_source_blend : 1;
     DWORD projected : 4;
-    DWORD padding : 13;
+    /* WINESKIN: alpha to coverage with one sample per pixel: the pixel is drawn when the first output's
+     * alpha is at least 0.5. OpenGL applies alpha to coverage to multisampled framebuffers only. */
+    // DWORD padding : 13;
+    DWORD coverage_test : 1;
+    DWORD padding : 12;
     /* WINESKIN: for a shader with more samplers than the stage has texture
      * units, 1 + the sampler map entry each entry shares a unit with (itself
      * when it has its own); zeroes otherwise. */
@@ -4486,6 +4490,8 @@ enum wined3d_shader_resource_type pixelshader_get_resource_type(const struct win
 void find_ps_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
         BOOL position_transformed, struct ps_compile_args *args,
         const struct wined3d_context *context);
+/* WINESKIN */
+bool wined3d_state_uses_coverage_test(const struct wined3d_state *state);
 /* WINESKIN */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias);
