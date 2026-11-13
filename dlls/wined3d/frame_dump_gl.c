@@ -28,9 +28,9 @@
  * its own) and the shaders' byte code (vs-<pointer>.dxbc, ps-<pointer>.dxbc;
  * ~/WineskinTests/compat/tools/dxdis disassembles it). Later draws with the
  * same vertex shader list their details too. WINESKIN_D3D_FRAME_DUMP_DETAILS
- * lists them for every draw. The buffer words are those of the OpenGL buffer,
- * which lags the contents a program loads as uniforms (cb_uniforms_gl.c):
- * run with ConstantBufferUniforms=n to see them.
+ * lists them for every draw, and writes for each pass's first draw the byte
+ * code and the pixel shader's constant buffers (dNNNN-ps-cbK.bin). A target of
+ * at most 65536 texels is also written with its values ("name"-WxHxC.f32).
  * Reading the targets back waits for the GPU; nothing runs when the variable
  * is not set.
  *
@@ -79,6 +79,7 @@ static struct
     GLuint query;
     bool query_active;
     bool near_counts, all_details;
+    unsigned int details_pass;
     const struct wined3d_shader *near_vs;
     float near_depth;
     unsigned int near[4];
@@ -259,6 +260,19 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
                     sum[c] / ((double)target->width * target->height));
         fprintf(dump.log, "\n");
 
+        /* A small image is also written with its values: "name".f32, floats, the channels of a texel in
+         * turn, rows from the top (a texture of 16-bit floats that holds a histogram shows nothing as
+         * colours). */
+        if ((size_t)target->width * target->height <= 65536)
+        {
+            sprintf(path, "%s\\%s-%ux%ux%u.f32", dump.dir, name, target->width, target->height, channels);
+            if ((f = fopen(path, "wb")))
+            {
+                fwrite(data, sizeof(*data), (size_t)target->width * target->height * channels, f);
+                fclose(f);
+            }
+        }
+
         step = (target->width + 1919) / 1920;
         w = target->width / step;
         h = target->height / step;
@@ -321,6 +335,8 @@ static void dump_buffer_words(struct wined3d_context_gl *context_gl, struct wine
     if (offset >= buffer->resource.size)
         count = 0;
     count = min(count, (buffer->resource.size - offset) / 4);
+    /* The OpenGL buffer lags a constant buffer that programs load as uniforms (cb_uniforms_gl.c). */
+    wined3d_bo_gl_update_stale(context_gl, bo_gl);
     wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, bo_gl->id);
     GL_EXTCALL(glGetBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset + offset, count * 4, words));
     wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, 0);
@@ -348,6 +364,7 @@ static void dump_buffer_file(struct wined3d_context_gl *context_gl, struct wined
     if (!(data = malloc(size)))
         return;
     bo_gl = wined3d_bo_gl(buffer->buffer_object);
+    wined3d_bo_gl_update_stale(context_gl, bo_gl);
     wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, bo_gl->id);
     GL_EXTCALL(glGetBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset + offset, size, data));
     wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, 0);
@@ -718,6 +735,13 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             fprintf(dump.log, "      ps cb%u: buffer %p, %u bytes, offset %u size %u, locations %#x;", i, cb->buffer,
                     cb->buffer->resource.size, cb->offset, cb->size, (unsigned int)cb->buffer->locations);
             dump_buffer_words(context_gl, cb->buffer, cb->offset, 32);
+            if (files)
+            {
+                char name[32];
+
+                sprintf(name, "d%04u-ps-cb%u", dump.draw - 1, i);
+                dump_buffer_file(context_gl, cb->buffer, cb->offset, name);
+            }
         }
     }
     if (!files)
@@ -838,7 +862,11 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
     /* With WINESKIN_D3D_FRAME_DUMP_NEAR set, a draw into a depth-only target reports how many texels of each
      * quarter of the target hold at least the depth it names (counted on every 4th row and column). */
     if (dump.all_details)
-        dump_draw_details(context_gl, state, false);
+    {
+        /* The byte code of a pass's first draw's shaders is written too (vs-<pointer>.dxbc, ps-<pointer>.dxbc). */
+        dump_draw_details(context_gl, state, dump.details_pass != dump.pass);
+        dump.details_pass = dump.pass;
+    }
     if (dump.target.depth && dump.near_counts)
     {
         unsigned int w = dump.target.width, h = dump.target.height, x, y, count[4] = {0};
@@ -1106,4 +1134,5 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
     dump.all_details = !!getenv("WINESKIN_D3D_FRAME_DUMP_DETAILS");
     memset(&dump.target, 0, sizeof(dump.target));
     dump.active = wined3d_gl_frame_dump_active = true;
+    dump.details_pass = ~0u;
 }
