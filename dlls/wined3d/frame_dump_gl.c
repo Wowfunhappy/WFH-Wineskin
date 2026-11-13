@@ -17,6 +17,20 @@
  *   most 1920 pixels wide; float targets are tone-mapped (x / (1 + x)) and
  *   gamma-encoded. frame.txt has each image's range, mean and count of
  *   values that are not finite.
+ * WINESKIN_D3D_FRAME_DUMP_NEAR=<depth> finds the draws that flood a shadow map:
+ * a draw into a depth-only target reports how many texels of each quarter of
+ * the target hold at least that depth when the counts change ("NEAR"). The
+ * first draw that adds more than 1000 to one of the first two quarters also
+ * gets its details: vertex streams, vertex and pixel shader constant buffers
+ * (32 words of each) and textures, viewport and rasterizer state, what OpenGL
+ * has bound for the program's first samplers, the vertex shader's textures
+ * (dNNNN-vs-tK.ppm, and dNNNN-vs-tK-view.ppm for a view that is a texture of
+ * its own) and the shaders' byte code (vs-<pointer>.dxbc, ps-<pointer>.dxbc;
+ * ~/WineskinTests/compat/tools/dxdis disassembles it). Later draws with the
+ * same vertex shader list their details too. WINESKIN_D3D_FRAME_DUMP_DETAILS
+ * lists them for every draw. The buffer words are those of the OpenGL buffer,
+ * which lags the contents a program loads as uniforms (cb_uniforms_gl.c):
+ * run with ConstantBufferUniforms=n to see them.
  * Reading the targets back waits for the GPU; nothing runs when the variable
  * is not set.
  *
@@ -64,6 +78,10 @@ static struct
     const struct wined3d_shader *last_ps;
     GLuint query;
     bool query_active;
+    bool near_counts, all_details;
+    const struct wined3d_shader *near_vs;
+    float near_depth;
+    unsigned int near[4];
 } dump;
 
 bool wined3d_gl_frame_dump_active;
@@ -478,6 +496,147 @@ void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const str
     }
 }
 
+/* Prints the details of a draw (see the top of the file); with "files" it also writes the vertex shader's
+ * textures and the shaders' byte code. */
+static void dump_draw_details(struct wined3d_context_gl *context_gl, const struct wined3d_state *state, bool files)
+{
+    const struct wined3d_stream_info *si = &context_gl->c.stream_info;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLint program = 0;
+    char path[MAX_PATH + 64];
+    unsigned int i;
+    FILE *f;
+
+    fprintf(dump.log, "\n");
+    for (i = 0; i < ARRAY_SIZE(si->elements); ++i)
+    {
+        const struct wined3d_stream_info_element *e = &si->elements[i];
+
+        if (!(si->use_map & (1u << i)))
+            continue;
+        fprintf(dump.log, "      in%u: %s stream %u stride %u offset %Iu instanced %u divisor %u, bo %u, buffer %p size %u\n",
+                i, debug_d3dformat(e->format->id), e->stream_idx, (unsigned int)e->stride, (size_t)e->data.addr,
+                e->instanced, e->divisor, wined3d_bo_gl_id(e->data.buffer_object),
+                state->streams[e->stream_idx].buffer,
+                state->streams[e->stream_idx].buffer ? state->streams[e->stream_idx].buffer->resource.size : 0);
+    }
+    for (i = 0; i < 14; ++i)
+    {
+        const struct wined3d_constant_buffer_state *cb = &state->cb[WINED3D_SHADER_TYPE_VERTEX][i];
+
+        if (cb->buffer)
+        {
+            fprintf(dump.log, "      vs cb%u: buffer %p, %u bytes, offset %u size %u, locations %#x;", i, cb->buffer,
+                    cb->buffer->resource.size, cb->offset, cb->size, (unsigned int)cb->buffer->locations);
+            dump_buffer_words(context_gl, cb->buffer, cb->offset, 32);
+        }
+    }
+    dump_shader_resources(state, WINED3D_SHADER_TYPE_VERTEX);
+    dump_shader_resources(state, WINED3D_SHADER_TYPE_PIXEL);
+    for (i = 0; i < 4; ++i)
+    {
+        const struct wined3d_constant_buffer_state *cb = &state->cb[WINED3D_SHADER_TYPE_PIXEL][i];
+
+        if (cb->buffer)
+        {
+            fprintf(dump.log, "      ps cb%u: buffer %p, %u bytes, offset %u size %u, locations %#x;", i, cb->buffer,
+                    cb->buffer->resource.size, cb->offset, cb->size, (unsigned int)cb->buffer->locations);
+            dump_buffer_words(context_gl, cb->buffer, cb->offset, 32);
+        }
+    }
+    if (!files)
+        return;
+    for (i = 0; i < 4; ++i)
+    {
+        const struct wined3d_shader_resource_view *view = state->shader_resource_view[WINED3D_SHADER_TYPE_VERTEX][i];
+        struct dump_target target;
+        char name[32];
+
+        if (!view || view->resource->type == WINED3D_RTYPE_BUFFER)
+            continue;
+        dump_get_target(&target, view->resource, view->desc.u.texture.level_idx, view->desc.u.texture.layer_idx, view->format);
+        sprintf(name, "d%04u-vs-t%u", dump.draw - 1, i);
+        dump_write(context_gl, &target, name);
+        if (wined3d_shader_resource_view_gl((struct wined3d_shader_resource_view *)view)->gl_view.name)
+        {
+            const struct wined3d_gl_view *gl_view
+                    = &wined3d_shader_resource_view_gl((struct wined3d_shader_resource_view *)view)->gl_view;
+
+            target.name = gl_view->name;
+            target.target = gl_view->target;
+            target.level = target.layer = 0;
+            sprintf(name, "d%04u-vs-t%u-view", dump.draw - 1, i);
+            dump_write(context_gl, &target, name);
+        }
+    }
+    fprintf(dump.log, "      index buffer %p offset %u, base vertex %d\n", state->index_buffer, state->index_offset,
+            state->base_vertex_index);
+
+    fprintf(dump.log, "      viewport %g %g %gx%g z %g..%g", state->viewports[0].x, state->viewports[0].y,
+            state->viewports[0].width, state->viewports[0].height, state->viewports[0].min_z,
+            state->viewports[0].max_z);
+    if (state->rasterizer_state)
+        fprintf(dump.log, "; depth clip %u, bias %d clamp %g slope %g, cull %u front ccw %u, scissor %u",
+                state->rasterizer_state->desc.depth_clip, (int)state->rasterizer_state->desc.depth_bias,
+                state->rasterizer_state->desc.depth_bias_clamp, state->rasterizer_state->desc.scale_bias,
+                state->rasterizer_state->desc.cull_mode, state->rasterizer_state->desc.front_ccw,
+                state->rasterizer_state->desc.scissor);
+    fprintf(dump.log, "; GL depth clamp %u, polygon offset %u\n", gl_info->gl_ops.gl.p_glIsEnabled(GL_DEPTH_CLAMP),
+            gl_info->gl_ops.gl.p_glIsEnabled(GL_POLYGON_OFFSET_FILL));
+
+    /* What OpenGL has bound where the program's first samplers read. */
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    if (program)
+    {
+        GLint active = 0;
+
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        for (i = 0; i < 8; ++i)
+        {
+            GLint location, unit = -1, texture = 0, array = 0, sampler = 0, value[6] = {0};
+            char name[32];
+
+            sprintf(name, "%s_sampler%u", i < 4 ? "vs" : "ps", i & 3);
+            if ((location = GL_EXTCALL(glGetUniformLocation(program, name))) == -1)
+                continue;
+            GL_EXTCALL(glGetUniformiv(program, location, &unit));
+            GL_EXTCALL(glActiveTexture(GL_TEXTURE0 + unit));
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &array);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+            if (sampler)
+            {
+                GL_EXTCALL(glGetSamplerParameteriv(sampler, GL_TEXTURE_MIN_FILTER, &value[0]));
+                GL_EXTCALL(glGetSamplerParameteriv(sampler, GL_TEXTURE_MAG_FILTER, &value[1]));
+                GL_EXTCALL(glGetSamplerParameteriv(sampler, GL_TEXTURE_WRAP_S, &value[2]));
+                GL_EXTCALL(glGetSamplerParameteriv(sampler, GL_TEXTURE_COMPARE_MODE, &value[3]));
+            }
+            gl_info->gl_ops.gl.p_glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &value[4]);
+            gl_info->gl_ops.gl.p_glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &value[5]);
+            fprintf(dump.log, "      GL %s: unit %d, 2D texture %d (max level %d, min filter %#x), 2D array %d, sampler %d"
+                    " (min %#x mag %#x wrap %#x compare %#x)\n", name, unit, texture, value[4], value[5], array,
+                    sampler, value[0], value[1], value[2], value[3]);
+        }
+        GL_EXTCALL(glActiveTexture(active));
+        while (gl_info->gl_ops.gl.p_glGetError());
+    }
+
+    for (i = 0; i < 2; ++i)
+    {
+        const struct wined3d_shader *shader = state->shader[i ? WINED3D_SHADER_TYPE_PIXEL : WINED3D_SHADER_TYPE_VERTEX];
+
+        if (!shader || !shader->byte_code)
+            continue;
+        sprintf(path, "%s\\%s-%p.dxbc", dump.dir, i ? "ps" : "vs", shader);
+        if ((f = fopen(path, "wb")))
+        {
+            fwrite(shader->byte_code, 1, shader->byte_code_size, f);
+            fclose(f);
+        }
+    }
+
+}
+
 void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
 {
     const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
@@ -499,6 +658,47 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
         GL_EXTCALL(glGetQueryObjectuiv(dump.query, GL_QUERY_RESULT, &samples));
         dump.query_active = false;
         fprintf(dump.log, " samples %u;", samples);
+    }
+    /* With WINESKIN_D3D_FRAME_DUMP_NEAR set, a draw into a depth-only target reports how many texels of each
+     * quarter of the target hold at least the depth it names (counted on every 4th row and column). */
+    if (dump.all_details)
+        dump_draw_details(context_gl, state, false);
+    if (dump.target.depth && dump.near_counts)
+    {
+        unsigned int w = dump.target.width, h = dump.target.height, x, y, count[4] = {0};
+        GLint draw_fbo = 0, read_fbo = 0;
+        float *data;
+
+        if ((data = malloc((size_t)w * h * sizeof(*data))))
+        {
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+            gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo);
+            wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+            gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            gl_info->gl_ops.gl.p_glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, data);
+            gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+            for (y = 0; y < h; y += 4)
+                for (x = 0; x < w; x += 4)
+                    if (data[(size_t)y * w + x] >= dump.near_depth)
+                        ++count[(y >= h / 2) * 2 + (x >= w / 2)];
+            if (memcmp(count, dump.near, sizeof(count)))
+                fprintf(dump.log, " NEAR %u %u %u %u (%+d %+d %+d %+d);", count[0], count[1], count[2], count[3],
+                        (int)(count[0] - dump.near[0]), (int)(count[1] - dump.near[1]),
+                        (int)(count[2] - dump.near[2]), (int)(count[3] - dump.near[3]));
+            if (count[0] > dump.near[0] + 1000 || count[1] > dump.near[1] + 1000)
+            {
+                dump_draw_details(context_gl, state, !dump.near_vs);
+                dump.near_vs = state->shader[WINED3D_SHADER_TYPE_VERTEX];
+            }
+            else if (!dump.all_details && dump.near_vs && dump.near_vs == state->shader[WINED3D_SHADER_TYPE_VERTEX])
+            {
+                dump_draw_details(context_gl, state, false);
+            }
+            memcpy(dump.near, count, sizeof(count));
+            free(data);
+        }
     }
     fprintf(dump.log, " ps rt_mask %#x; buffers", ps ? (unsigned int)ps->reg_maps.rt_mask : 0);
     for (i = 0; i < 8; ++i)
@@ -720,6 +920,12 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
     if (!(dump.log = fopen(path, "w")))
         return;
     dump.pass = dump.draw = dump.dispatch = 0;
+    dump.near_counts = !!getenv("WINESKIN_D3D_FRAME_DUMP_NEAR");
+    if (dump.near_counts)
+        dump.near_depth = atof(getenv("WINESKIN_D3D_FRAME_DUMP_NEAR"));
+    memset(dump.near, 0, sizeof(dump.near));
+    dump.near_vs = NULL;
+    dump.all_details = !!getenv("WINESKIN_D3D_FRAME_DUMP_DETAILS");
     memset(&dump.target, 0, sizeof(dump.target));
     dump.active = wined3d_gl_frame_dump_active = true;
 }
