@@ -1887,6 +1887,16 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
     }
     if ((frame = get_syscall_frame( data )))
     {
+        /* WINESKIN: see handle_syscall_fault() in signal_x86_64.c. */
+        if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2
+                && rec->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT)
+        {
+            static LONG count;
+
+            if (InterlockedIncrement( &count ) <= 5)
+                WINE_ERR( "a system or Unix library call jumped to %p, which can't be executed; the call ends "
+                          "with what it had locked\n", (void *)rec->ExceptionInformation[1] );
+        }
         TRACE( "returning to user mode ip=%08x ret=%08x\n", frame->eip, rec->ExceptionCode );
         EAX_sig(sigcontext) = rec->ExceptionCode;
         EBP_sig(sigcontext) = (DWORD)&frame->ebp;
