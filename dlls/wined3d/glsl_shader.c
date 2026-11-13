@@ -5166,9 +5166,35 @@ static void shader_glsl_to_uint(const struct wined3d_shader_instruction *ins)
                 src_param.param_str, src_param.param_str);
 }
 
+/* WINESKIN: NVIDIA's GLSL compiler on OS X 10.9 takes float(floatBitsToInt(x)) and
+ * float(floatBitsToUint(x)) of the same x for one value, the one it meets first: after a utof of a
+ * register an itof of that register converts its bits as unsigned (-513 becomes 4294966783), and after
+ * an itof a utof converts them as signed (~/WineskinTests/perf/tools/itofbug). Shifts, comparisons,
+ * divisions and max() of both kinds are kept apart. The integer of an itof gets wined3d_nan_guard (an
+ * unset uniform: 0, see shader_glsl_imm_has_nan_bits()) or'ed in, which makes it a value of its own. */
 static void shader_glsl_to_float(const struct wined3d_shader_instruction *ins)
 {
-    shader_glsl_cast(ins, "vec", "float");
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    struct glsl_src_param src_param;
+    unsigned int mask_size;
+    DWORD write_mask;
+
+    /* WINESKIN: an itof where wined3d_nan_guard is declared, see above */
+    if (ins->handler_idx != WINED3DSIH_ITOF || ins->ctx->reg_maps->shader_version.major < 4)
+    {
+        shader_glsl_cast(ins, "vec", "float");
+        return;
+    }
+
+    write_mask = shader_glsl_append_dst(buffer, ins);
+    mask_size = shader_glsl_get_write_mask_size(write_mask);
+    shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
+
+    if (mask_size > 1)
+        shader_addline(buffer, "vec%u(%s | wined3d_nan_guard));\n", mask_size, src_param.param_str);
+    else
+        shader_addline(buffer, "float(%s | wined3d_nan_guard));\n", src_param.param_str);
+    // shader_glsl_cast(ins, "vec", "float");
 }
 
 /** Process signed comparison opcodes in GLSL. */
