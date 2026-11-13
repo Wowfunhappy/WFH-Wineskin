@@ -1323,7 +1323,7 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
     struct wined3d_string_buffer *c;
     enum wined3d_data_type data_type;
     char dst_swizzle[6], name[32], info[32], sampler[32];
-    bool compare;
+    bool compare, cube;
     uint8_t kind;
 
     compare = ins->handler_idx == WINED3DSIH_SAMPLE_C || ins->handler_idx == WINED3DSIH_SAMPLE_C_LZ;
@@ -1337,13 +1337,20 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
         shader_cl_unsupported(ins, "a resource type");
         return;
     }
-    if (resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBE
-            || resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY)
+    kind = priv->cl_key->srv[resource_idx];
+    /* OpenCL has no cube images. A cube texture whose faces OpenCL sees as the layers of a 2D array
+     * image (a cube array, or a view that is a 2D array texture of its own) is sampled as that array:
+     * the direction's major axis selects the face and gives the coordinates within it, as Direct3D
+     * defines them; filtering does not cross the faces' edges. A cube texture of which OpenCL has
+     * single faces has no translation, and neither have gradients of a direction. */
+    cube = resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBE
+            || resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY;
+    if (cube && (WINED3D_CL_IMAGE_KIND_DIM(kind) != WINED3D_CL_IMAGE_2D_ARRAY
+            || ins->handler_idx == WINED3DSIH_SAMPLE_GRAD || wined3d_shader_instruction_has_texel_offset(ins)))
     {
         shader_cl_unsupported(ins, "a cube texture");
         return;
     }
-    kind = priv->cl_key->srv[resource_idx];
     sprintf(name, "cs_t%u", resource_idx);
     sprintf(info, "cs_t%u_info", resource_idx);
     sprintf(sampler, "cs_s%u", sampler_idx);
@@ -1351,6 +1358,21 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
 
     shader_addline(buffer, "{\n");
     shader_cl_declare_coord(ins, &ins->src[0], coord_size, "wf", true);
+    if (cube)
+    {
+        shader_addline(buffer, "{\nfloat3 wd = wf.xyz, wa = fabs(wd);\nfloat2 wuv;\nfloat wm, wface;\n"
+                "if (wa.x >= wa.y && wa.x >= wa.z)\n"
+                "{ wm = wa.x; wface = wd.x >= 0.0f ? 0.0f : 1.0f; wuv = (float2)(wd.x >= 0.0f ? -wd.z : wd.z, -wd.y); }\n"
+                "else if (wa.y >= wa.z)\n"
+                "{ wm = wa.y; wface = wd.y >= 0.0f ? 2.0f : 3.0f; wuv = (float2)(wd.x, wd.y >= 0.0f ? wd.z : -wd.z); }\n"
+                "else\n"
+                "{ wm = wa.z; wface = wd.z >= 0.0f ? 4.0f : 5.0f; wuv = (float2)(wd.z >= 0.0f ? wd.x : -wd.x, -wd.y); }\n"
+                "wuv = wm > 0.0f ? wuv / wm * 0.5f + 0.5f : (float2)(0.5f);\n"
+                "wf = (float4)(wuv, wface%s, 0.0f);\n}\n",
+                resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY ? " + 6.0f * floor(wf.w + 0.5f)" : "");
+        resource_type = WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY;
+        shader_glsl_get_coord_size(resource_type, &coord_size, &deriv_size);
+    }
     /* "wo": the texel offset, in level 0's normalised units. */
     shader_addline(buffer, "float4 wo = (float4)(0.0f);\n");
     if (wined3d_shader_instruction_has_texel_offset(ins))
@@ -1757,7 +1779,8 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
             continue;
         if (type == WINED3D_SHADER_RESOURCE_BUFFER)
             CL_ARG("__global const uchar *cs_t%u_base", i);
-        else if (type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBE || type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY)
+        else if ((type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBE || type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY)
+                && WINED3D_CL_IMAGE_KIND_DIM(key->srv[i]) != WINED3D_CL_IMAGE_2D_ARRAY)
             CL_ARG("read_only image2d_t cs_t%u", i);
         else
             CL_ARG("read_only %s cs_t%u", shader_cl_image_type(key->srv[i]), i);
