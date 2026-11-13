@@ -1880,9 +1880,30 @@ static void STDMETHODCALLTYPE d3d11_device_context_IAGetVertexBuffers(ID3D11Devi
     {
         struct wined3d_buffer *wined3d_buffer = NULL;
         struct d3d_buffer *buffer_impl;
+        /* WINESKIN: Direct3D 11 has 32 slots and wined3d 16 streams; a slot beyond them holds nothing, which
+         * is no news (Unreal Engine asks for all 32 at every state reset). "strides" and "offsets" may be
+         * NULL. */
+        unsigned int stride = 0, offset = 0;
 
-        if (FAILED(wined3d_device_context_get_stream_source(context->wined3d_context, start_slot + i,
-                &wined3d_buffer, &offsets[i], &strides[i])))
+        // if (FAILED(wined3d_device_context_get_stream_source(context->wined3d_context, start_slot + i,
+        //         &wined3d_buffer, &offsets[i], &strides[i])))
+        if (start_slot + i >= WINED3D_MAX_STREAMS)
+        {
+            WARN("Slot %u is beyond wined3d's streams.\n", start_slot + i);
+            if (strides)
+                strides[i] = 0;
+            if (offsets)
+                offsets[i] = 0;
+        }
+        else if (SUCCEEDED(wined3d_device_context_get_stream_source(context->wined3d_context, start_slot + i,
+                &wined3d_buffer, &offset, &stride)))
+        {
+            if (strides)
+                strides[i] = stride;
+            if (offsets)
+                offsets[i] = offset;
+        }
+        else
         {
             FIXME("Failed to get vertex buffer %u.\n", start_slot + i);
             if (strides)
