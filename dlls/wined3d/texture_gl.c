@@ -2036,6 +2036,42 @@ static void wined3d_texture_gl_download_data(struct wined3d_context *context,
         return;
     }
 
+    /* WINESKIN: a level of a plain 2D texture that goes to a buffer object (a read-only staging
+     * texture's) is read from a framebuffer. With macOS's multithreaded OpenGL engine glGetTexImage()
+     * into a pixel buffer waits for every queued command and for the GPU, and brings the texture back to
+     * system memory besides; glReadPixels() into one returns at once, and the map that reads the data
+     * comes frames later (~/WineskinTests/perf/tools/mtupload/mtreadback: 0.53 ms against 0.000 ms with a
+     * small queue). Unreal Engine reads its exposure back this way every frame: the copy of that 1x1
+     * texture took 7.3 ms of Stray's frame. */
+    if (dst_bo_addr->buffer_object && src_texture->resource.type == WINED3D_RTYPE_TEXTURE_2D
+            && wined3d_texture_gl_get_sub_resource_target(src_texture_gl, src_sub_resource_idx) == GL_TEXTURE_2D
+            && !(src_texture->resource.format_attrs & WINED3D_FORMAT_ATTR_COMPRESSED)
+            && !src_texture->resource.format->depth_size && !src_texture->resource.format->stencil_size
+            && !src_texture->resource.format->conv_byte_count && !(src_texture->flags & WINED3D_TEXTURE_CONVERTED)
+            && (src_texture->resource.format->caps[WINED3D_GL_RES_TYPE_TEX_2D] & WINED3D_FORMAT_CAP_FBO_ATTACHABLE)
+            && src_texture->resource.multisample_type == WINED3D_MULTISAMPLE_NONE)
+    {
+        format_gl = wined3d_format_gl(src_texture->resource.format);
+        wined3d_context_gl_apply_fbo_state_explicit(context_gl, GL_READ_FRAMEBUFFER,
+                &src_texture->resource, src_sub_resource_idx, NULL, 0, src_location);
+        gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0);
+        if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+        {
+            dst_bo = dst_bo_addr->buffer_object;
+            GL_EXTCALL(glBindBuffer(GL_PIXEL_PACK_BUFFER, wined3d_bo_gl(dst_bo)->id));
+            gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, dst_row_pitch / format_gl->f.byte_count);
+            gl_info->gl_ops.gl.p_glReadPixels(0, 0, src_width, src_height, format_gl->format, format_gl->type,
+                    offset + dst_bo->buffer_offset);
+            gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            GL_EXTCALL(glBindBuffer(GL_PIXEL_PACK_BUFFER, 0));
+            wined3d_context_gl_reference_bo(context_gl, wined3d_bo_gl(dst_bo));
+            checkGLcall("read a texture level into a buffer object");
+            context_invalidate_state(context, STATE_FRAMEBUFFER);
+            return;
+        }
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+    }
+
     wined3d_texture_gl_bind_and_dirtify(src_texture_gl, context_gl, srgb);
 
     format_gl = wined3d_format_gl(src_texture->resource.format);

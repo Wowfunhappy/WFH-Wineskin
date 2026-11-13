@@ -34,8 +34,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 struct wined3d_gl_buffer_convert_state
 {
     GLuint program, feedback;
-    /* A draw needs a complete framebuffer even when nothing is rasterised. */
-    GLuint renderbuffer;
+    /* A draw needs a complete framebuffer even when nothing is rasterised. The framebuffer object is
+     * kept: creating and deleting one each wait for macOS's multithreaded OpenGL engine to run every
+     * queued command, the conversion's own among them, and glEndTransformFeedback() waits for the GPU
+     * (Stray converts its skinned tangents every frame: 29% of the command stream's time went to those
+     * waits). Framebuffer objects belong to one context. */
+    GLuint renderbuffer, fbo;
+    const struct wined3d_context_gl *fbo_context;
 };
 
 /* Whether views of a format can be converted: OpenGL has a float or
@@ -127,6 +132,8 @@ void wined3d_device_gl_destroy_buffer_convert_state(struct wined3d_device_gl *de
         return;
     GL_EXTCALL(glDeleteProgram(state->program));
     GL_EXTCALL(glDeleteTransformFeedbacks(1, &state->feedback));
+    if (state->fbo && state->fbo_context == context_gl)
+        gl_info->fbo_ops.glDeleteFramebuffers(1, &state->fbo);
     gl_info->fbo_ops.glDeleteRenderbuffers(1, &state->renderbuffer);
     checkGLcall("destroy buffer conversion state");
     free(state);
@@ -142,7 +149,6 @@ void wined3d_context_gl_convert_buffer_elements(struct wined3d_context_gl *conte
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_gl_buffer_convert_state *state;
-    GLuint fbo;
 
     if (!count || !(state = convert_get_state(context_gl)))
         return;
@@ -151,10 +157,18 @@ void wined3d_context_gl_convert_buffer_elements(struct wined3d_context_gl *conte
      * default transform feedback object's. */
     wined3d_context_gl_prepare_generated_draw(context_gl);
 
-    gl_info->fbo_ops.glGenFramebuffers(1, &fbo);
-    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-    gl_info->fbo_ops.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-            GL_RENDERBUFFER, state->renderbuffer);
+    if (!state->fbo || state->fbo_context != context_gl)
+    {
+        gl_info->fbo_ops.glGenFramebuffers(1, &state->fbo);
+        state->fbo_context = context_gl;
+        gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->fbo);
+        gl_info->fbo_ops.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_RENDERBUFFER, state->renderbuffer);
+    }
+    else
+    {
+        gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->fbo);
+    }
 
     GL_EXTCALL(glUseProgram(state->program));
     GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, src));
@@ -175,6 +189,5 @@ void wined3d_context_gl_convert_buffer_elements(struct wined3d_context_gl *conte
     GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, 0));
     GL_EXTCALL(glUseProgram(0));
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
-    gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
     checkGLcall("convert buffer elements");
 }
