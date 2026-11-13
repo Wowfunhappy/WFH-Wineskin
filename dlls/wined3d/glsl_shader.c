@@ -229,6 +229,9 @@ struct glsl_ps_program
     GLint fog_scale_location;
     GLint alpha_test_ref_location;
     GLint color_key_location;
+    /* WINESKIN: texture_pool_gl.c: the locations of ps_pool<n> and the values they hold. */
+    GLint pool_location[WINED3D_MAX_POOL_SAMPLERS];
+    float pool_value[WINED3D_MAX_POOL_SAMPLERS][4];
 };
 
 struct glsl_cs_program
@@ -2923,6 +2926,13 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
                     sampler_type = "sampler2DShadow";
                 else
                     sampler_type = "sampler2D";
+                /* WINESKIN: the sampler reads a texture's copy in an array (texture_pool_gl.c) */
+                if (version->type == WINED3D_SHADER_TYPE_PIXEL && i < WINED3D_MAX_POOL_SAMPLERS
+                        && (ps_args->pool_mask & (1u << i)))
+                {
+                    sampler_type = "sampler2DArray";
+                    shader_addline(buffer, "uniform vec4 ps_pool%u;\n", i);
+                }
                 break;
 
             case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
@@ -6873,6 +6883,27 @@ static void shader_glsl_sample(const struct wined3d_shader_instruction *ins)
     }
 
     sampler_bind_idx = shader_glsl_find_sampler(&ins->ctx->reg_maps->sampler_map, resource_idx, sampler_idx);
+    /* WINESKIN: the sampler reads a texture's copy in an array (texture_pool_gl.c) */
+    if (ins->ctx->reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
+    {
+        const struct wined3d_shader_sampler_map *map = &ins->ctx->reg_maps->sampler_map;
+        const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+        unsigned int i;
+
+        for (i = 0; i < map->count && i < WINED3D_MAX_POOL_SAMPLERS; ++i)
+        {
+            if (map->entries[i].resource_idx != resource_idx || map->entries[i].sampler_idx != sampler_idx
+                    || !(priv->cur_ps_args->pool_mask & (1u << i)))
+                continue;
+            shader_glsl_gen_sample_code(ins, sampler_bind_idx, &sample_function, ins->src[1].swizzle,
+                    dx_param_str, dy_param_str, lod_param_str, &ins->texel_offset,
+                    "vec3(clamp(%s, 0.5 / ps_pool%u.xy, 1.0 - 0.5 / ps_pool%u.xy) * ps_pool%u.xy"
+                    " / vec2(textureSize(ps_sampler%u, 0).xy), ps_pool%u.z)",
+                    coord_param.param_str, i, i, i, sampler_bind_idx, i);
+            shader_glsl_release_sample_function(ins->ctx, &sample_function);
+            return;
+        }
+    }
     shader_glsl_gen_sample_code(ins, sampler_bind_idx, &sample_function, ins->src[1].swizzle,
             dx_param_str, dy_param_str, lod_param_str, &ins->texel_offset, "%s", coord_param.param_str);
     shader_glsl_release_sample_function(ins->ctx, &sample_function);
@@ -10903,7 +10934,9 @@ static void shader_glsl_init_gs_uniform_locations(const struct wined3d_gl_info *
 }
 
 static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *gl_info,
-        struct shader_glsl_priv *priv, GLuint program_id, struct glsl_ps_program *ps, unsigned int ps_c_count)
+        // struct shader_glsl_priv *priv, GLuint program_id, struct glsl_ps_program *ps, unsigned int ps_c_count)
+        struct shader_glsl_priv *priv, GLuint program_id, struct glsl_ps_program *ps, unsigned int ps_c_count,
+        uint32_t ps_pool_mask) /* WINESKIN: texture_pool_gl.c */
 {
     unsigned int i;
     struct wined3d_string_buffer *name = string_buffer_get(&priv->string_buffers);
@@ -10914,6 +10947,17 @@ static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *
         ps->uniform_f_locations[i] = GL_EXTCALL(glGetUniformLocation(program_id, name->buffer));
     }
     memset(&ps->uniform_f_locations[ps_c_count], 0xff, (WINED3D_MAX_PS_CONSTS_F - ps_c_count) * sizeof(GLuint));
+
+    /* WINESKIN: texture_pool_gl.c */
+    for (i = 0; i < WINED3D_MAX_POOL_SAMPLERS; ++i)
+    {
+        ps->pool_location[i] = -1;
+        if (!(ps_pool_mask & (1u << i)))
+            continue;
+        string_buffer_sprintf(name, "ps_pool%u", i);
+        ps->pool_location[i] = GL_EXTCALL(glGetUniformLocation(program_id, name->buffer));
+    }
+    memset(ps->pool_value, 0, sizeof(ps->pool_value));
 
     for (i = 0; i < WINED3D_MAX_CONSTS_I; ++i)
     {
@@ -11258,6 +11302,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         find_ps_compile_args(state, pshader, context_gl->c.stream_info.position_transformed,
                 &ps_compile_args, &context_gl->c);
         shader_glsl_find_ps_sampler_aliases(context_gl, state, pshader, &ps_compile_args); /* WINESKIN */
+        ps_compile_args.pool_mask = context_gl->ps_pool_mask; /* WINESKIN: texture_pool_gl.c */
         ps_id = find_glsl_fragment_shader(context_gl, priv, pshader, &ps_compile_args);
         ps_list = &pshader->linked_programs;
     }
@@ -11456,8 +11501,11 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
             vshader ? vshader->limits->constant_float : 0);
     shader_glsl_init_ds_uniform_locations(gl_info, priv, program_id, &entry->ds);
     shader_glsl_init_gs_uniform_locations(gl_info, priv, program_id, &entry->gs);
+    /* WINESKIN: with the samplers that read texture copies (texture_pool_gl.c) */
+    // shader_glsl_init_ps_uniform_locations(gl_info, priv, program_id, &entry->ps,
+    //         pshader ? pshader->limits->constant_float : 0);
     shader_glsl_init_ps_uniform_locations(gl_info, priv, program_id, &entry->ps,
-            pshader ? pshader->limits->constant_float : 0);
+            pshader ? pshader->limits->constant_float : 0, pshader ? context_gl->ps_pool_mask : 0); /* WINESKIN */
     checkGLcall("find glsl program uniform locations");
 
     pre_rasterization_shader = gshader ? gshader : dshader ? dshader : vshader;
@@ -11692,6 +11740,32 @@ static void shader_glsl_update_graphics_program(struct shader_glsl_priv *priv,
 }
 
 static void shader_glsl_update_legacy_states(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+
+/* WINESKIN: the uniforms of the samplers that read texture copies, for the program in use and the state's
+ * bindings (texture_pool_gl.c). Context activation is done by the caller. */
+void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct glsl_shader_prog_link *program;
+    uint32_t mask = context_gl->ps_pool_mask;
+    float params[4];
+    unsigned int i;
+
+    if (context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data
+            || !(program = ctx_data->glsl_program))
+        return;
+    while (mask)
+    {
+        i = wined3d_bit_scan(&mask);
+        if (program->ps.pool_location[i] == -1 || !wined3d_texture_pool_get_params(state, i, params)
+                || !memcmp(params, program->ps.pool_value[i], sizeof(params)))
+            continue;
+        GL_EXTCALL(glUniform4fv(program->ps.pool_location[i], 1, params));
+        memcpy(program->ps.pool_value[i], params, sizeof(params));
+    }
+    checkGLcall("load texture pool uniforms");
+}
 
 static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_context *context,
         const struct wined3d_state *state)

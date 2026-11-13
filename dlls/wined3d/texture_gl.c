@@ -1778,6 +1778,7 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
             wined3d_texture_gl_upload_bo(src_format, target, level, dst_row_pitch, dst_slice_pitch, dst_x,
                     dst_y, dst_z + z, update_w, update_h, 1, converted_mem, srgb, dst_texture, gl_info);
         }
+        wined3d_texture_pool_invalidate(dst_texture); /* WINESKIN: texture_pool_gl.c */
 
         wined3d_context_gl_unmap_bo_address(context_gl, &bo, 0, NULL);
         free(converted_mem);
@@ -1800,6 +1801,16 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
 
         wined3d_texture_gl_upload_bo(src_format, target, level, src_row_pitch, src_slice_pitch, dst_x,
                 dst_y, dst_z, update_w, update_h, update_d, offset, srgb, dst_texture, gl_info);
+        /* WINESKIN: the texture's copy in an array takes the upload too (texture_pool_gl.c) */
+        if (target == GL_TEXTURE_2D && !dst_texture->pool_refused)
+        {
+            unsigned int pool_layer;
+
+            if (wined3d_texture_gl_pool_begin_upload(wined3d_texture_gl(dst_texture), context_gl,
+                    !srgb && src_format == dst_texture->resource.format, dst_x, dst_y, update_w, update_h, &pool_layer))
+                wined3d_texture_gl_upload_bo(src_format, GL_TEXTURE_2D_ARRAY, 0, src_row_pitch, src_slice_pitch,
+                        dst_x, dst_y, pool_layer, update_w, update_h, 1, offset, false, dst_texture, gl_info);
+        }
 
         if (bo.buffer_object)
         {
@@ -2665,6 +2676,7 @@ static void wined3d_texture_gl_unload_location(struct wined3d_texture *texture,
             break;
 
         case WINED3D_LOCATION_TEXTURE_RGB:
+            wined3d_texture_gl_pool_release(texture_gl); /* WINESKIN */
             if (texture_gl->texture_rgb.name)
                 gltexture_delete(texture_gl->t.resource.device, context_gl->gl_info, &texture_gl->texture_rgb);
             break;

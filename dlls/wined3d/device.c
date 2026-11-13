@@ -1492,6 +1492,7 @@ void wined3d_device_gl_delete_opengl_contexts_cs(void *object)
     wined3d_cl_release_device(context_gl); /* WINESKIN */
     wined3d_sampler_gl_unpair_device(device); /* WINESKIN: sampler_pair_gl.c */
     wined3d_device_gl_destroy_copy_state(device_gl, context_gl); /* WINESKIN */
+    wined3d_device_gl_destroy_texture_pool(device_gl, context_gl); /* WINESKIN */
     wined3d_device_gl_destroy_resolve_state(device_gl, context_gl); /* WINESKIN */
     wined3d_device_gl_destroy_buffer_convert_state(device_gl, context_gl); /* WINESKIN */
     device->blitter->ops->blitter_destroy(device->blitter, context);

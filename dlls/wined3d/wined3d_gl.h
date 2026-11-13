@@ -747,6 +747,11 @@ struct wined3d_context_gl
     GLuint fbo_draw_binding;
     /* WINESKIN: the framebuffer objects of texture_copy_gl.c, see copy_get_fbo() */
     GLuint copy_fbos[2];
+    /* WINESKIN: texture_pool_gl.c: the pixel shader's sampler map entries that read texture copies with
+     * the bindings applied last, wined3d_texture_pool_generation then, and whether the shader's uniforms
+     * for them are to be loaded. */
+    uint32_t ps_pool_mask, ps_pool_generation;
+    bool ps_pool_dirty;
     /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */
     GLint copy_blit_checked[5];
     struct wined3d_rendertarget_info blit_targets[WINED3D_MAX_RENDER_TARGETS];
@@ -1480,6 +1485,15 @@ struct wined3d_cl_kernel
 #define WINED3D_CL_FORMAT_FLOAT  (4u << 4)
 #define WINED3D_CL_FORMAT_BGRA   (1u << 7)
 
+/* WINESKIN: texture_pool_gl.c */
+bool wined3d_texture_gl_pool_begin_upload(struct wined3d_texture_gl *texture_gl, struct wined3d_context_gl *context_gl,
+        bool simple, unsigned int x, unsigned int y, unsigned int width, unsigned int height, unsigned int *layer);
+void wined3d_texture_gl_pool_release(struct wined3d_texture_gl *texture_gl);
+void wined3d_device_gl_destroy_texture_pool(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
+uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+void wined3d_context_gl_bind_pool_texture(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
+        unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl);
+void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
 bool wined3d_cl_available(struct wined3d_context_gl *context_gl);
 uint32_t wined3d_cl_get_caps(void);
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle);

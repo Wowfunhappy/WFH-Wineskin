@@ -1092,6 +1092,9 @@ struct wined3d_shader_sampler_map_entry
     unsigned int resource_idx;
     unsigned int sampler_idx;
     unsigned int bind_idx;
+    /* WINESKIN: an instruction other than sample, sample_b or sample_l without texel offset uses the
+     * pair (texture_pool_gl.c). */
+    unsigned int not_plain;
 };
 
 struct wined3d_shader_sampler_map
@@ -1508,6 +1511,9 @@ struct ps_compile_args
      * units, 1 + the sampler map entry each entry shares a unit with (itself
      * when it has its own); zeroes otherwise. */
     uint8_t sampler_alias[WINED3D_MAX_SAMPLER_ALIASES];
+    /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
+    uint16_t pool_mask;
+    uint16_t pool_padding;
 };
 
 enum fog_src_type
@@ -3313,6 +3319,12 @@ unsigned int wined3d_client_shadow_dirty_ranges(const struct wined3d_resource *r
 void wined3d_client_end_watched_map(const struct upload_bo *upload_bo);
 void wined3d_buffer_upload_map_shadow(struct wined3d_buffer *buffer,
         const struct wined3d_box *box, const struct upload_bo *upload_bo);
+/* WINESKIN: texture_pool_gl.c */
+#define WINED3D_MAX_POOL_SAMPLERS 16
+struct wined3d_texture_pool_array;
+extern uint32_t wined3d_texture_pool_generation;
+void wined3d_texture_pool_invalidate(struct wined3d_texture *texture);
+bool wined3d_texture_pool_get_params(const struct wined3d_state *state, unsigned int idx, float *params);
 bool wined3d_buffer_upload_map_shadow_cl(struct wined3d_buffer *buffer,
         const struct wined3d_box *box, const struct upload_bo *upload_bo); /* WINESKIN */
 
@@ -3500,6 +3512,12 @@ struct wined3d_texture
      * (cl_compute.c, view_copy_gl.c) are current while it is the value they
      * were made at. Accessed from the command stream worker thread. */
     uint32_t content_serial;
+    /* WINESKIN: the texture's copy in an array texture (texture_pool_gl.c): the array, the layer, whether
+     * the copy holds the texture's contents, whether the texture can't have one, and how many times the
+     * texture was uploaded whole since it got one. Accessed from the command stream worker thread. */
+    struct wined3d_texture_pool_array *pool_array;
+    uint16_t pool_layer;
+    uint8_t pool_valid, pool_refused, pool_uploads;
 
     /* May only be accessed from the command stream worker thread. */
     struct wined3d_texture_async

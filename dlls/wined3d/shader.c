@@ -861,6 +861,21 @@ static void shader_record_sample(struct wined3d_shader_reg_maps *reg_maps,
     entry->resource_idx = resource_idx;
     entry->sampler_idx = sampler_idx;
     entry->bind_idx = bind_idx;
+    entry->not_plain = 0; /* WINESKIN */
+}
+
+/* WINESKIN: see struct wined3d_shader_sampler_map_entry */
+static void shader_mark_sample_not_plain(struct wined3d_shader_reg_maps *reg_maps,
+        unsigned int resource_idx, unsigned int sampler_idx)
+{
+    struct wined3d_shader_sampler_map *map = &reg_maps->sampler_map;
+    unsigned int i;
+
+    for (i = 0; i < map->count; ++i)
+    {
+        if (map->entries[i].resource_idx == resource_idx && map->entries[i].sampler_idx == sampler_idx)
+            map->entries[i].not_plain = 1;
+    }
 }
 
 static unsigned int get_instr_extra_regcount(enum WINED3D_SHADER_INSTRUCTION_HANDLER instr, unsigned int param)
@@ -1736,12 +1751,18 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             {
                 shader_record_sample(reg_maps, ins.src[1].reg.idx[0].offset,
                         ins.src[2].reg.idx[0].offset, reg_maps->sampler_map.count);
+                /* WINESKIN: see struct wined3d_shader_sampler_map_entry */
+                if ((ins.handler_idx != WINED3DSIH_SAMPLE && ins.handler_idx != WINED3DSIH_SAMPLE_B
+                        && ins.handler_idx != WINED3DSIH_SAMPLE_LOD) || wined3d_shader_instruction_has_texel_offset(&ins))
+                    shader_mark_sample_not_plain(reg_maps, ins.src[1].reg.idx[0].offset, ins.src[2].reg.idx[0].offset);
             }
             else if (ins.handler_idx == WINED3DSIH_GATHER4_PO
                     || ins.handler_idx == WINED3DSIH_GATHER4_PO_C)
             {
                 shader_record_sample(reg_maps, ins.src[2].reg.idx[0].offset,
                         ins.src[3].reg.idx[0].offset, reg_maps->sampler_map.count);
+                shader_mark_sample_not_plain(reg_maps, ins.src[2].reg.idx[0].offset,
+                        ins.src[3].reg.idx[0].offset); /* WINESKIN */
             }
             else if ((ins.handler_idx == WINED3DSIH_BUFINFO && ins.src[0].reg.type == WINED3DSPR_RESOURCE)
                     || (ins.handler_idx == WINED3DSIH_SAMPLE_INFO && ins.src[0].reg.type == WINED3DSPR_RESOURCE))

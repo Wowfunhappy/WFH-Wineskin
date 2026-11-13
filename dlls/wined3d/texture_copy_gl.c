@@ -37,6 +37,9 @@ struct wined3d_gl_copy_program
     GLenum src_target;
     struct wined3d_gl_texel_format src_format, dst_format;
     bool reinterpret;
+    /* A framebuffer with a destination of this program has been found complete: glCheckFramebufferStatus()
+     * waits for the multithreaded OpenGL engine. */
+    bool checked;
     GLuint id;
     GLint location;
 };
@@ -559,7 +562,11 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     copy_attach(gl_info, depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, dst);
     gl_info->gl_ops.gl.p_glDrawBuffer(depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
-    if ((status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)) == GL_FRAMEBUFFER_COMPLETE)
+    status = GL_FRAMEBUFFER_COMPLETE;
+    if (!program->checked && (status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER))
+            == GL_FRAMEBUFFER_COMPLETE)
+        program->checked = true;
+    if (status == GL_FRAMEBUFFER_COMPLETE)
     {
         if (depth)
         {

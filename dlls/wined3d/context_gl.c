@@ -3871,6 +3871,13 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 sampler = device->default_sampler;
             else if (!(sampler = state->sampler[shader_type][entry->sampler_idx]))
                 sampler = device->null_sampler;
+            /* WINESKIN: the texture's copy in an array, see texture_pool_gl.c */
+            if (shader_type == WINED3D_SHADER_TYPE_PIXEL && i < WINED3D_MAX_POOL_SAMPLERS
+                    && (context_gl->ps_pool_mask & (1u << i)))
+            {
+                wined3d_context_gl_bind_pool_texture(context_gl, state, i, bind_idx, wined3d_sampler_gl(sampler));
+                continue;
+            }
             wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
                     bind_idx, wined3d_sampler_gl(sampler), context_gl);
         }
@@ -4226,6 +4233,24 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
 
     memset(context->dirty_graphics_states, 0, sizeof(context->dirty_graphics_states));
 
+    /* WINESKIN: which samplers read texture copies, and with it the pixel shader variant, follows the
+     * shader, the bindings and the copies (texture_pool_gl.c). */
+    if (context_gl->ps_pool_generation != wined3d_texture_pool_generation
+            || (context->shader_update_mask & (1u << WINED3D_SHADER_TYPE_PIXEL)))
+        context->update_shader_resource_bindings = 1;
+    if (context->update_shader_resource_bindings)
+    {
+        uint32_t pool_mask = wined3d_context_gl_ps_pool_mask(context_gl, state);
+
+        if (pool_mask != context_gl->ps_pool_mask)
+        {
+            context_gl->ps_pool_mask = pool_mask;
+            context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+        }
+        context_gl->ps_pool_generation = wined3d_texture_pool_generation;
+        context_gl->ps_pool_dirty = !!pool_mask;
+    }
+
     if (context->update_shader_resource_bindings)
     {
         /* WINESKIN: which samplers share a unit, and with it the pixel shader
@@ -4257,6 +4282,11 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     wined3d_context_gl_check_fbo_status(context_gl, GL_FRAMEBUFFER);
 
     device->shader_backend->shader_apply_draw_state(device->shader_priv, context, state);
+    if (context_gl->ps_pool_dirty) /* WINESKIN: texture_pool_gl.c */
+    {
+        wined3d_glsl_load_ps_pool(context_gl, state);
+        context_gl->ps_pool_dirty = false;
+    }
     context->shader_update_mask &= 1u << WINED3D_SHADER_TYPE_COMPUTE;
     context->constant_update_mask = 0;
 

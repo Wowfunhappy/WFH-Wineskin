@@ -1450,6 +1450,8 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
             | WINED3D_BLT_ALPHA_TEST
             | WINED3D_BLT_RAW;
 
+    wined3d_texture_pool_invalidate(dst_texture); /* WINESKIN: texture_pool_gl.c */
+
     TRACE("dst_texture %p, dst_sub_resource_idx %u, dst_box %s, src_texture %p, "
             "src_sub_resource_idx %u, src_box %s, flags %#x, fx %p, filter %s.\n",
             dst_texture, dst_sub_resource_idx, debug_box(dst_box), src_texture, src_sub_resource_idx,
