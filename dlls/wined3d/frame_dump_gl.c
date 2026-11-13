@@ -425,8 +425,8 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
  * are added up by target and printed, largest first, with the frame's own duration and, for each
  * target, the time the command stream took to issue its runs: a query's time runs from the GPU
  * reaching its start to the GPU reaching its end, so a run the command stream issues slowly, waiting
- * in between, shows that wait as GPU time. OpenCL kernels, clears and copies between the runs are in
- * no query. */
+ * in between, shows that wait as GPU time. Clears and copies between the runs are in
+ * no query; each OpenCL batch is a run of its own. */
 #define GPU_TIMES_MAX_PASSES 256
 #define GPU_TIMES_INTERVAL 240
 
@@ -466,8 +466,8 @@ void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const stru
         view = state->fb.depth_stencil;
     dump_view_target(&target, view);
     i = gpu_times.pass_count;
-    if (i && gpu_times.passes[i - 1].name == target.name && gpu_times.passes[i - 1].level == target.level
-            && gpu_times.passes[i - 1].layer == target.layer)
+    if (i && gpu_times.query_open && gpu_times.passes[i - 1].name == target.name
+            && gpu_times.passes[i - 1].level == target.level && gpu_times.passes[i - 1].layer == target.layer)
     {
         ++gpu_times.passes[i - 1].draws;
         return;
@@ -491,6 +491,31 @@ void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const stru
     gpu_times.passes[i].draws = 1;
     gpu_times.passes[i].cpu_start = gpu_times_now();
     gpu_times.passes[i].cpu_time = 0;
+    GL_EXTCALL(glBeginQuery(GL_TIME_ELAPSED, gpu_times.passes[i].query));
+    gpu_times.query_open = true;
+    ++gpu_times.pass_count;
+}
+
+/* An OpenCL batch is about to be enqueued ("begin"), or has been: it is a run of its own, named 0. */
+void wined3d_gl_gpu_times_batch(struct wined3d_context_gl *context_gl, bool begin)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int i = gpu_times.pass_count;
+
+    if (gpu_times.query_open)
+    {
+        GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
+        gpu_times.query_open = false;
+        gpu_times.passes[i - 1].cpu_time = gpu_times_now() - gpu_times.passes[i - 1].cpu_start;
+    }
+    if (!begin || i == GPU_TIMES_MAX_PASSES)
+        return;
+    if (!gpu_times.passes[i].query)
+        GL_EXTCALL(glGenQueries(1, &gpu_times.passes[i].query));
+    memset(&gpu_times.passes[i].name, 0, sizeof(gpu_times.passes[i]) - offsetof(typeof(gpu_times.passes[i]), name));
+    gpu_times.passes[i].layer = ~0u;
+    gpu_times.passes[i].draws = 1;
+    gpu_times.passes[i].cpu_start = gpu_times_now();
     GL_EXTCALL(glBeginQuery(GL_TIME_ELAPSED, gpu_times.passes[i].query));
     gpu_times.query_open = true;
     ++gpu_times.pass_count;
@@ -554,6 +579,10 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
             }
             if (j == ~0u)
                 break;
+            if (!gpu_times.passes[j].name)
+                MESSAGE("GPUTIMES   GPU %6.2f ms, issued in %6.2f ms: %4u OpenCL batches\n", ns[j] / 1e6,
+                        gpu_times.passes[j].cpu_time * 1000.0 / freq.QuadPart, gpu_times.passes[j].draws);
+            else
             MESSAGE("GPUTIMES   GPU %6.2f ms, issued in %6.2f ms: %4u draws  texture %u %s %ux%u\n", ns[j] / 1e6,
                     gpu_times.passes[j].cpu_time * 1000.0 / freq.QuadPart, gpu_times.passes[j].draws,
                     gpu_times.passes[j].name, debug_d3dformat(gpu_times.passes[j].format),

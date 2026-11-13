@@ -195,7 +195,11 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
     device->cl_batch = false;
     if (!++device->cl_batch_serial)
         device->cl_batch_serial = 1;
+    if (wined3d_gl_gpu_times_active) /* see frame_dump_gl.c */
+        wined3d_gl_gpu_times_batch(wined3d_context_gl(context), true);
     WINE_UNIX_CALL(unix_cl_flush, NULL);
+    if (wined3d_gl_gpu_times_active)
+        wined3d_gl_gpu_times_batch(wined3d_context_gl(context), false);
     cl_copy_back_shadows(wined3d_context_gl(context));
     context_release(context);
 }

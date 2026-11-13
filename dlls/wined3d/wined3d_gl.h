@@ -1531,6 +1531,7 @@ unsigned int wined3d_shader_byte_code_hash(const struct wined3d_shader *shader);
 extern bool wined3d_gl_frame_dump_active;
 extern bool wined3d_gl_gpu_times_active;
 void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+void wined3d_gl_gpu_times_batch(struct wined3d_context_gl *context_gl, bool begin);
 void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         const struct wined3d_draw_parameters *parameters);
 void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
