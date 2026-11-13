@@ -2954,8 +2954,8 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
  * shares its unit with (i itself for the first of its kind), and the function
  * returns true. Entries that own a unit take the stage's units in order
  * (wined3d_sampler_alias_unit()). When more than "unit_count" entries are
- * left, the last of them share the unit of an earlier entry of their sampler
- * type and read that entry's texture. */
+ * left, the last of them that have an earlier entry of their sampler type
+ * share that entry's unit and read its texture. */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias)
 {
@@ -3036,6 +3036,47 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
         {
             ++owner_count;
         }
+    }
+
+    /* An entry without an earlier entry of its sampler type takes a unit whatever the count. While
+     * there are more owners than units, the last owner that has an earlier owner of its type gives its
+     * unit up and reads that owner's texture, and so do the entries that shared its unit. */
+    for (i = count; owner_count > unit_count && i-- > 1;)
+    {
+        e = &reg_maps->sampler_map.entries[i];
+        if (alias[i] != i || e->resource_idx >= ARRAY_SIZE(reg_maps->resource_info))
+            continue;
+        e_shadow = e->sampler_idx != WINED3D_SAMPLER_DEFAULT
+                && (reg_maps->sampler_comparison_mode & (1u << e->sampler_idx));
+        for (j = 0; j < i; ++j)
+        {
+            o = &reg_maps->sampler_map.entries[j];
+            if (alias[j] != j || o->resource_idx >= ARRAY_SIZE(reg_maps->resource_info))
+                continue;
+            o_shadow = o->sampler_idx != WINED3D_SAMPLER_DEFAULT
+                    && (reg_maps->sampler_comparison_mode & (1u << o->sampler_idx));
+            if (reg_maps->resource_info[e->resource_idx].type == reg_maps->resource_info[o->resource_idx].type
+                    && reg_maps->resource_info[e->resource_idx].data_type
+                    == reg_maps->resource_info[o->resource_idx].data_type
+                    && e_shadow == o_shadow)
+                break;
+        }
+        if (j == i)
+            continue;
+        for (fallback = i; fallback < count; ++fallback)
+        {
+            if (alias[fallback] == i)
+                alias[fallback] = j;
+        }
+        --owner_count;
+    }
+    if (owner_count > unit_count)
+    {
+        static unsigned int once;
+
+        if (!once++)
+            FIXME("Shader %p needs %u texture units for samplers of different types; the stage has %u.\n",
+                    shader, owner_count, unit_count);
     }
 
     return true;
