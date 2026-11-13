@@ -400,6 +400,13 @@ in place.
   ntdll.so redirects libsystem's `mmap` and `munmap` when it loads and gives the blocks the compiler
   unmaps to its next requests (`dlls/ntdll/unix/glsl_pool.c`; `WINESKIN_NO_GLSL_POOL=1` turns it
   off). Bit.Trip Rerunner compiles its shaders at startup in 5.6 s with it and 13 to 15 s without.
+- A log of long frames, for stutter that only shows in play: while the folder
+  `~/Library/Logs/WineskinHitch` exists (`mkdir ~/Library/Logs/WineskinHitch`; or the folder
+  `WINESKIN_HITCH_LOG` names), every Direct3D program appends to `<program>-<pid>.log` there a line for
+  each frame longer than 40 ms (`WINESKIN_HITCH_MS`), with the number and time of the shader programs
+  compiled and linked and of the OpenCL kernels built in it, and a line for each such build of 20 ms or
+  more (`hitch_log.c`). The folder is looked for at the first frame and every 600 frames; without it
+  nothing is measured. Remove the folder to stop.
 - Debugging aids: `WINESKIN_CL_DUMP=<directory>` receives every kernel's source;
   `WINESKIN_D3D_FRAME_DUMP=<Windows path of a directory>` captures a frame when a file named `go` (or
   `go-indirect`, for the frame after an indirect dispatch) appears there: `frame.txt` lists the draws and

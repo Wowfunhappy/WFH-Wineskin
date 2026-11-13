@@ -687,6 +687,8 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
     if (!freq.QuadPart)
         QueryPerformanceFrequency(&freq);
 
+    wined3d_hitch_frame(); /* WINESKIN: see hitch_log.c */
+
     swapchain = op->swapchain;
     desc = &swapchain->state.desc;
     back_buffer = swapchain->back_buffers[0];

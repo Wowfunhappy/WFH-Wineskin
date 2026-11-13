@@ -11306,6 +11306,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     struct glsl_program_key key;
     uint32_t attribs_map;
     GLuint program_id;
+    LONGLONG hitch_start; /* WINESKIN: see hitch_log.c */
     unsigned int i;
     GLuint vs_id = 0;
     GLuint hs_id = 0;
@@ -11426,6 +11427,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     }
 
     /* If we get to this point, then no matching program exists, so we create one */
+    hitch_start = wined3d_hitch_log_on ? wined3d_hitch_begin() : 0; /* WINESKIN: see hitch_log.c */
     program_id = GL_EXTCALL(glCreateProgram());
     TRACE("Created new GLSL shader program %u.\n", program_id);
 
@@ -11600,6 +11602,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         if ((entry->link_failed = !link_status))
             ERR("Program %u did not link; draws with it are skipped.\n", program_id);
     }
+    if (hitch_start) /* WINESKIN: see hitch_log.c */
+        wined3d_hitch_end(WINED3D_HITCH_PROGRAM, hitch_start, program_id);
     shader_glsl_init_level_count_locations(gl_info, entry); /* WINESKIN */
     wined3d_cb_uniforms_init(&entry->cb_uniforms, gl_info, program_id, vshader, pshader); /* WINESKIN */
 

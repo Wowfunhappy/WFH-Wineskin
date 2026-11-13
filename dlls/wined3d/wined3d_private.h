@@ -3171,6 +3171,18 @@ void wined3d_cl_flush_batch(struct wined3d_device *device);
 void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int opcode);
 bool wined3d_cl_batch_uses_resource(const struct wined3d_device *device, const struct wined3d_resource *resource);
 extern LONGLONG wined3d_cs_stat_upload_bytes; /* WINESKIN: see cs_stat() in cs.c */
+
+/* WINESKIN: see hitch_log.c */
+enum wined3d_hitch_kind
+{
+    WINED3D_HITCH_PROGRAM,
+    WINED3D_HITCH_KERNEL,
+    WINED3D_HITCH_KIND_COUNT
+};
+extern bool wined3d_hitch_log_on;
+LONGLONG wined3d_hitch_begin(void);
+void wined3d_hitch_end(enum wined3d_hitch_kind kind, LONGLONG start, unsigned int id);
+void wined3d_hitch_frame(void);
 extern LONGLONG wined3d_cs_stat_copy_texels; /* WINESKIN: see cs_stat() in cs.c */
 extern unsigned int wined3d_cs_stat_copy_count; /* WINESKIN: see cs_stat() in cs.c */
 bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, const struct wined3d_state *state,

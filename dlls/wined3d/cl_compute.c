@@ -124,6 +124,7 @@ static uint64_t cl_current_group(void)
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle)
 {
     struct wined3d_cl_build_params params;
+    LONGLONG hitch_start = wined3d_hitch_log_on ? wined3d_hitch_begin() : 0; /* see hitch_log.c */
     NTSTATUS status;
 
     memset(&params, 0, sizeof(params));
@@ -132,7 +133,11 @@ bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size,
     params.group_size[0] = group_size[0];
     params.group_size[1] = group_size[1];
     params.group_size[2] = group_size[2];
-    if ((status = WINE_UNIX_CALL(unix_cl_build, &params)))
+    status = WINE_UNIX_CALL(unix_cl_build, &params);
+    if (hitch_start)
+        wined3d_hitch_end(WINED3D_HITCH_KERNEL, hitch_start, 0);
+    // if ((status = WINE_UNIX_CALL(unix_cl_build, &params)))
+    if (status)
     {
         ERR("Failed to build an OpenCL kernel, status %#lx.\n", status);
         return false;
