@@ -256,6 +256,21 @@ static const struct wined3d_typeless_format_depth_stencil_info typeless_depth_st
     {WINED3DFMT_R16_TYPELESS,      WINED3DFMT_D16_UNORM, WINED3DFMT_R16_UNORM},
 };
 
+/* WINESKIN: typeless formats with both float and unsigned normalised formats. Without texture views a typeless
+ * texture is stored as the float one (init_typeless_formats()); the entries after the depth/stencil ones in
+ * the format table are these typeless formats stored as the unsigned normalised one, for textures whose first
+ * view is unsigned normalised (wined3d_texture_follow_view_format()). */
+static const struct
+{
+    enum wined3d_format_id typeless_id, unorm_id;
+}
+typeless_unorm_formats[] =
+{
+    {WINED3DFMT_R16_TYPELESS,          WINED3DFMT_R16_UNORM},
+    {WINED3DFMT_R16G16_TYPELESS,       WINED3DFMT_R16G16_UNORM},
+    {WINED3DFMT_R16G16B16A16_TYPELESS, WINED3DFMT_R16G16B16A16_UNORM},
+};
+
 struct wined3d_format_ddi_info
 {
     enum wined3d_format_id id;
@@ -3732,6 +3747,21 @@ static BOOL init_typeless_formats(const struct wined3d_adapter *adapter, bool pr
             typeless_format->caps[j] |= caps[j];
     }
 
+    /* WINESKIN: see typeless_unorm_formats. */
+    for (i = 0; prefer_non_integer && i < ARRAY_SIZE(typeless_unorm_formats); ++i)
+    {
+        struct wined3d_format *format, *typeless_format, *variant;
+
+        format = get_format_internal(adapter, typeless_unorm_formats[i].unorm_id);
+        typeless_format = get_format_internal(adapter, typeless_unorm_formats[i].typeless_id);
+        variant = get_format_by_idx(adapter, WINED3D_FORMAT_COUNT + ARRAY_SIZE(typeless_depth_stencil_formats) + i);
+        variant->id = typeless_unorm_formats[i].typeless_id;
+        copy_format(adapter, variant, format);
+        variant->attrs |= typeless_format->attrs & ~(WINED3D_FORMAT_ATTR_FLOAT | WINED3D_FORMAT_ATTR_INTEGER);
+        for (j = 0; j < ARRAY_SIZE(variant->caps); ++j)
+            variant->caps[j] |= typeless_format->caps[j];
+    }
+
     for (i = 0; i < ARRAY_SIZE(typeless_depth_stencil_formats); ++i)
     {
         struct wined3d_format *typeless_format, *typeless_ds_format, *ds_format;
@@ -4055,7 +4085,10 @@ static void init_format_depth_bias_scale(struct wined3d_adapter *adapter,
 
 static BOOL wined3d_adapter_init_format_info(struct wined3d_adapter *adapter, size_t format_size)
 {
-    unsigned int count = WINED3D_FORMAT_COUNT + ARRAY_SIZE(typeless_depth_stencil_formats);
+    /* WINESKIN: see typeless_unorm_formats. */
+    // unsigned int count = WINED3D_FORMAT_COUNT + ARRAY_SIZE(typeless_depth_stencil_formats);
+    unsigned int count = WINED3D_FORMAT_COUNT + ARRAY_SIZE(typeless_depth_stencil_formats)
+            + ARRAY_SIZE(typeless_unorm_formats);
 
     if (!(adapter->formats = calloc(count, format_size)))
     {
@@ -4522,6 +4555,30 @@ const struct wined3d_format *wined3d_get_format(const struct wined3d_adapter *ad
     }
 
     return format;
+}
+
+/* WINESKIN: the format a texture of the typeless format "format" is stored as when its first view has
+ * "view_format", if that isn't "format" itself; NULL otherwise. See typeless_unorm_formats. */
+const struct wined3d_format *wined3d_format_typeless_storage(const struct wined3d_adapter *adapter,
+        const struct wined3d_format *format, const struct wined3d_format *view_format)
+{
+    const struct wined3d_format *variant;
+    unsigned int i;
+
+    if (!wined3d_format_is_typeless(format) || format != get_format_internal(adapter, format->id)
+            || !(format->attrs & WINED3D_FORMAT_ATTR_FLOAT) || view_format->depth_size || view_format->stencil_size
+            || (view_format->attrs & (WINED3D_FORMAT_ATTR_FLOAT | WINED3D_FORMAT_ATTR_INTEGER))
+            || !(view_format->attrs & WINED3D_FORMAT_ATTR_NORMALISED)
+            || !(view_format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED))
+        return NULL;
+    for (i = 0; i < ARRAY_SIZE(typeless_unorm_formats); ++i)
+    {
+        if (typeless_unorm_formats[i].typeless_id != format->id)
+            continue;
+        variant = get_format_by_idx(adapter, WINED3D_FORMAT_COUNT + ARRAY_SIZE(typeless_depth_stencil_formats) + i);
+        return variant->id == format->id ? variant : NULL;
+    }
+    return NULL;
 }
 
 enum wined3d_format_id wined3d_get_typed_format_id(const struct wined3d_adapter *adapter,

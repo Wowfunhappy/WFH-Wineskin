@@ -689,6 +689,8 @@ static void wined3d_render_target_view_gl_cs_init(void *object)
         struct wined3d_texture_gl *texture_gl = wined3d_texture_gl(texture_from_resource(resource));
         unsigned int depth_or_layer_count;
 
+        wined3d_texture_gl_follow_view_format(texture_gl, view_gl->v.format); /* WINESKIN */
+
         if (resource->type == WINED3D_RTYPE_TEXTURE_3D)
             depth_or_layer_count = wined3d_texture_get_level_depth(&texture_gl->t, desc->u.texture.level_idx);
         else
@@ -1193,6 +1195,8 @@ static void wined3d_shader_resource_view_gl_cs_init(void *object)
     {
         struct wined3d_texture_gl *texture_gl = wined3d_texture_gl(texture_from_resource(resource));
         GLenum resource_class, view_class;
+
+        wined3d_texture_gl_follow_view_format(texture_gl, view_format); /* WINESKIN */
 
         resource_class = wined3d_format_gl(resource->format)->view_class;
         view_class = wined3d_format_gl(view_format)->view_class;
@@ -2132,6 +2136,9 @@ static void wined3d_unordered_access_view_gl_cs_init(void *object)
     TRACE("view_gl %p.\n", view_gl);
 
     gl_info = &wined3d_adapter_gl(resource->device->adapter)->gl_info;
+
+    if (resource->type != WINED3D_RTYPE_BUFFER) /* WINESKIN */
+        wined3d_texture_gl_follow_view_format(wined3d_texture_gl(texture_from_resource(resource)), view_gl->v.format);
 
     /* WINESKIN: without ARB_shader_image_load_store (macOS) only compute
      * shaders on OpenCL (cl_compute.c) read or write an unordered access view:

@@ -3068,6 +3068,31 @@ void wined3d_texture_gl_apply_sampler_desc(struct wined3d_texture_gl *texture_gl
  * render target dimensions. With FBOs, the dimensions have to be an exact match. */
 /* TODO: We should synchronize the renderbuffer's content with the texture's content. */
 /* Context activation is done by the caller. */
+/* WINESKIN: a typeless texture is stored the way its first view reads it, when that view is created before
+ * the texture has storage: without texture views the texture is what its views read and draw to, and a view
+ * of another kind of number is a copy that reinterprets the texture's bits (view_copy_gl.c), which a render
+ * target or unordered access view can't be. Called for each view created, from the command stream worker
+ * thread. See typeless_unorm_formats in utils.c. */
+void wined3d_texture_gl_follow_view_format(struct wined3d_texture_gl *texture_gl,
+        const struct wined3d_format *view_format)
+{
+    struct wined3d_resource *resource = &texture_gl->t.resource;
+    const struct wined3d_format *storage;
+    bool first = !texture_gl->t.viewed;
+
+    texture_gl->t.viewed = 1;
+    if (!first || texture_gl->texture_rgb.name || texture_gl->texture_srgb.name
+            || (texture_gl->t.flags & (WINED3D_TEXTURE_RGB_ALLOCATED | WINED3D_TEXTURE_SRGB_ALLOCATED)))
+        return;
+    if (!(storage = wined3d_format_typeless_storage(resource->device->adapter, resource->format, view_format)))
+        return;
+    TRACE("Texture %p is stored as its %s view.\n", texture_gl, debug_d3dformat(view_format->id));
+    resource->format = storage;
+    resource->format_attrs = storage->attrs;
+    if (resource->gl_type < WINED3D_GL_RES_TYPE_COUNT)
+        resource->format_caps = storage->caps[resource->gl_type];
+}
+
 void wined3d_texture_gl_set_compatible_renderbuffer(struct wined3d_texture_gl *texture_gl,
         struct wined3d_context_gl *context_gl, unsigned int level, const struct wined3d_rendertarget_info *rt)
 {

@@ -3518,6 +3518,9 @@ struct wined3d_texture
     struct wined3d_texture_pool_array *pool_array;
     uint16_t pool_layer;
     uint8_t pool_valid, pool_refused, pool_uploads;
+    /* WINESKIN: a view of the texture has been created (wined3d_texture_gl_follow_view_format()).
+     * Accessed from the command stream worker thread. */
+    uint8_t viewed;
 
     /* May only be accessed from the command stream worker thread. */
     struct wined3d_texture_async
@@ -4758,6 +4761,9 @@ struct wined3d_format
 
 const struct wined3d_format *wined3d_get_format(const struct wined3d_adapter *adapter,
         enum wined3d_format_id format_id, unsigned int bind_flags);
+/* WINESKIN: see typeless_unorm_formats in utils.c. */
+const struct wined3d_format *wined3d_format_typeless_storage(const struct wined3d_adapter *adapter,
+        const struct wined3d_format *format, const struct wined3d_format *view_format);
 enum wined3d_format_id wined3d_get_typed_format_id(const struct wined3d_adapter *adapter,
         const struct wined3d_format *format, enum wined3d_channel_type channel_type);
 void wined3d_format_calculate_pitch(const struct wined3d_format *format, unsigned int alignment,
