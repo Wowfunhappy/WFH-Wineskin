@@ -206,7 +206,11 @@ counters or pipeline statistics. wined3d (`dlls/wined3d`) still offers feature l
   `GL_FRAMEBUFFER_SRGB` from the render target view of each draw (`shader_glsl_apply_draw_state`).
   A typeless format is allocated as the last of its float and normalised formats (`init_typeless_formats`):
   R32 as R32F, R8 as R8 UNORM, R8G8 as RG8 UNORM, which is how games view them (Unity's ambient occlusion
-  and depth targets are typeless with float views).
+  and depth targets are typeless with float views). The 16-bit typeless formats have both kinds, so an
+  R16, RG16 or RGBA16 typeless texture whose first view is unsigned normalised, created before the texture
+  has storage, is stored as that instead of as half floats (`wined3d_texture_gl_follow_view_format`):
+  Sable draws its terrain height maps into R16 typeless render textures through UNORM views and reads
+  them through UNORM views.
 - A shader resource view its texture can't stand for is a texture of its own (`view_copy_gl.c`): a view
   that reads a typeless texture's bits as another kind of number than it is stored as (an R32_UINT view
   of an R32 typeless texture), a view of some of the texture's layers, and a view of another type than
@@ -218,6 +222,11 @@ counters or pipeline statistics. wined3d (`dlls/wined3d`) still offers feature l
   of compressed textures hold decoded texels, depth views hold depth without stencil. Render target and
   unordered access views that would write a typeless texture as another kind of number use the texture as
   it was allocated.
+- Alpha to coverage on a render target with one sample per pixel is an alpha test: Direct3D draws or
+  drops the pixel, while OpenGL applies `GL_SAMPLE_ALPHA_TO_COVERAGE` to multisampled framebuffers only.
+  The pixel shader variant for such draws discards pixels whose first output's alpha is below 0.5
+  (`ps_compile_args.coverage_test`). The Witness draws clouds and foliage this way at low quality and in
+  its water reflections.
 - 10.9's driver keeps the converted colour of the previous `glClear` when the same colour is cleared again
   with `GL_FRAMEBUFFER_SRGB` toggled, so clears of sRGB views convert the colour themselves and run with
   it off (`ffp_blitter_clear_rendertargets`). Its `glBlitFramebuffer` never converts, so copies, resolves
