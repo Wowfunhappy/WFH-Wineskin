@@ -4749,6 +4749,7 @@ static void wined3d_context_gl_draw_indirect(struct wined3d_context_gl *context_
     struct wined3d_bo_gl *bo_gl = wined3d_bo_gl(parameters->buffer->buffer_object);
     GLenum gl_primitive_type = gl_primitive_type_from_d3d(state->primitive_type);
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int dummy_array = ~0u; /* WINESKIN */
     const void *offset;
 
     if (!gl_info->supported[ARB_DRAW_INDIRECT])
@@ -4787,6 +4788,24 @@ static void wined3d_context_gl_draw_indirect(struct wined3d_context_gl *context_
 
     GL_EXTCALL(glBindBuffer(GL_DRAW_INDIRECT_BUFFER, bo_gl->id));
 
+    /* WINESKIN: NVIDIA's driver on macOS 10.9 calls a null pointer for an indirect draw while no vertex
+     * attribute array is enabled; a direct draw is fine (~/WineskinTests/perf/tools/indirect32). Under
+     * the multithreaded OpenGL engine the fault ends the OpenGL call that runs the draw and leaves the
+     * engine's queue locked: the next call that waits for the engine never returns (Bit.Trip Rerunner's
+     * render thread then waits for the command stream forever). For such a draw an array that no input
+     * of the vertex shader reads is enabled, pointing into the indirect buffer. */
+    if (!context_gl->c.numbered_array_mask)
+    {
+        uint32_t unused = context_gl->default_attrib_value_set
+                & wined3d_mask_from_size(gl_info->limits.vertex_attribs);
+
+        dummy_array = unused ? wined3d_log2i(unused) : gl_info->limits.vertex_attribs - 1;
+        GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, bo_gl->id));
+        GL_EXTCALL(glVertexAttribPointer(dummy_array, 4, GL_UNSIGNED_BYTE, GL_FALSE, 0,
+                (const void *)bo_gl->b.buffer_offset));
+        GL_EXTCALL(glEnableVertexAttribArray(dummy_array));
+    }
+
     offset = (const uint8_t *)bo_gl->b.buffer_offset + parameters->offset;
     if (idx_size)
     {
@@ -4798,6 +4817,13 @@ static void wined3d_context_gl_draw_indirect(struct wined3d_context_gl *context_
     else
     {
         GL_EXTCALL(glDrawArraysIndirect(gl_primitive_type, offset));
+    }
+
+    if (dummy_array != ~0u) /* WINESKIN: see above */
+    {
+        GL_EXTCALL(glDisableVertexAttribArray(dummy_array));
+        GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, 0));
+        context_gl->stale_attrib_pointers |= 1u << dummy_array;
     }
 
     GL_EXTCALL(glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0));
