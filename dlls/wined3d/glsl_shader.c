@@ -5179,8 +5179,10 @@ static void shader_glsl_to_float(const struct wined3d_shader_instruction *ins)
     unsigned int mask_size;
     DWORD write_mask;
 
-    /* WINESKIN: an itof where wined3d_nan_guard is declared, see above */
-    if (ins->handler_idx != WINED3DSIH_ITOF || ins->ctx->reg_maps->shader_version.major < 4)
+    /* WINESKIN: an itof where wined3d_nan_guard is declared, see above; compute shaders become OpenCL
+     * kernels (glsl_cl.h), which have no such uniform and another compiler. */
+    if (ins->handler_idx != WINED3DSIH_ITOF || ins->ctx->reg_maps->shader_version.major < 4
+            || ins->ctx->reg_maps->shader_version.type == WINED3D_SHADER_TYPE_COMPUTE)
     {
         shader_glsl_cast(ins, "vec", "float");
         return;
