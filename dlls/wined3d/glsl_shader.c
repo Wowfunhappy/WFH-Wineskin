@@ -256,6 +256,8 @@ struct glsl_shader_prog_link
     DWORD shader_controlled_clip_distances : 1;
     DWORD clip_distance_mask : 8; /* WINED3D_MAX_CLIP_DISTANCES, 8 */
     DWORD padding : 23;
+    /* WINESKIN: the program didn't link: draws with it are skipped (wined3d_context_gl.glsl_program_failed). */
+    bool link_failed;
     /* WINESKIN: see shader_glsl_load_level_counts(). */
     GLint levels_location[WINED3D_SHADER_TYPE_COUNT];
     bool uses_levels;
@@ -11498,6 +11500,17 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     TRACE("Linking GLSL shader program %u.\n", program_id);
     GL_EXTCALL(glLinkProgram(program_id));
     shader_glsl_validate_link(gl_info, program_id);
+    /* WINESKIN: a draw with a program that failed to link (a fragment shader with more samplers than the
+     * driver's 16 texture units, for one) is an error to OpenGL, and macOS's multithreaded OpenGL engine calls
+     * a null pointer for it: the fault ends the OpenGL call it happens in and leaves the engine's queue locked,
+     * so the next call that waits for the engine never returns. Such draws are skipped. */
+    {
+        GLint link_status = GL_TRUE;
+
+        GL_EXTCALL(glGetProgramiv(program_id, GL_LINK_STATUS, &link_status));
+        if ((entry->link_failed = !link_status))
+            ERR("Program %u did not link; draws with it are skipped.\n", program_id);
+    }
     shader_glsl_init_level_count_locations(gl_info, entry); /* WINESKIN */
     wined3d_cb_uniforms_init(&entry->cb_uniforms, gl_info, program_id, vshader, pshader); /* WINESKIN */
 
@@ -11542,7 +11555,9 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     }
 
     /* Set the shader to allow uniform loading on it */
-    GL_EXTCALL(glUseProgram(program_id));
+    /* WINESKIN: see link_failed. */
+    // GL_EXTCALL(glUseProgram(program_id));
+    GL_EXTCALL(glUseProgram(entry->link_failed ? 0 : program_id));
     checkGLcall("glUseProgram");
 
     entry->constant_update_mask = 0;
@@ -11700,9 +11715,12 @@ static void shader_glsl_update_graphics_program(struct shader_glsl_priv *priv,
     set_glsl_shader_program(context_gl, state, priv, ctx_data);
     glsl_program = ctx_data->glsl_program;
 
+    context_gl->glsl_program_failed = glsl_program && glsl_program->link_failed; /* WINESKIN */
     if (glsl_program)
     {
-        program_id = glsl_program->id;
+        /* WINESKIN: see link_failed. */
+        // program_id = glsl_program->id;
+        program_id = glsl_program->link_failed ? 0 : glsl_program->id;
         current_vertex_color_clamp = glsl_program->vs.vertex_color_clamp;
         if (glsl_program->shader_controlled_clip_distances)
             wined3d_context_gl_enable_clip_distances(context_gl, glsl_program->clip_distance_mask);

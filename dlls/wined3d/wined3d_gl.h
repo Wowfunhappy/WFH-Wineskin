@@ -755,6 +755,8 @@ struct wined3d_context_gl
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
      * ps_compile_args). */
     bool ps_coverage_test;
+    /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
+    bool glsl_program_failed;
     /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */
     GLint copy_blit_checked[5];
     struct wined3d_rendertarget_info blit_targets[WINED3D_MAX_RENDER_TARGETS];

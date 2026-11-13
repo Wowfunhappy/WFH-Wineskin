@@ -4972,6 +4972,14 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
         return;
     }
 
+    /* WINESKIN: see struct glsl_shader_prog_link's link_failed. */
+    if (context_gl->glsl_program_failed)
+    {
+        context_release(context);
+        WARN("The program for the draw didn't link, skipping draw.\n");
+        return;
+    }
+
     if (dsv && (!state->depth_stencil_state || state->depth_stencil_state->writes_ds))
     {
         uint32_t location = dsv->resource->draw_binding;
