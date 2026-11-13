@@ -3929,6 +3929,8 @@ enum
 
 static int cs_stats = -1;
 LONGLONG wined3d_cs_stat_upload_bytes;
+LONGLONG wined3d_cs_stat_copy_texels; /* texels wined3d_context_gl_copy_texels() drew */
+unsigned int wined3d_cs_stat_copy_count;
 static LONGLONG cs_stat_time[CS_STAT_COUNT], cs_stat_last, cs_stat_freq;
 static unsigned int cs_stat_ops[CS_STAT_COUNT], cs_stat_frames, cs_stat_slow;
 static const void *cs_stat_slow_op; /* the operation being timed; the first 60 copies taking over half a millisecond are named */
@@ -3982,10 +3984,14 @@ static void cs_stat(unsigned int bucket)
                 (double)cs_stat_ops[b] / cs_stat_frames);
     }
     MESSAGE("%s; map shadow uploads %.0f KiB/frame; update_sub_resource per frame: buffers %.1f (%.1f KiB), "
-            "textures %.1f (%.1f KiB)\n", line, wined3d_cs_stat_upload_bytes / 1024.0 / cs_stat_frames,
+            "textures %.1f (%.1f KiB); texel copies per frame: %.1f (%.2f Mtexels)\n",
+            line, wined3d_cs_stat_upload_bytes / 1024.0 / cs_stat_frames,
             (double)cs_stat_usr_count[0] / cs_stat_frames, cs_stat_usr_bytes[0] / 1024.0 / cs_stat_frames,
-            (double)cs_stat_usr_count[1] / cs_stat_frames, cs_stat_usr_bytes[1] / 1024.0 / cs_stat_frames);
+            (double)cs_stat_usr_count[1] / cs_stat_frames, cs_stat_usr_bytes[1] / 1024.0 / cs_stat_frames,
+            (double)wined3d_cs_stat_copy_count / cs_stat_frames, wined3d_cs_stat_copy_texels / 1e6 / cs_stat_frames);
     wined3d_cs_stat_upload_bytes = 0;
+    wined3d_cs_stat_copy_texels = 0;
+    wined3d_cs_stat_copy_count = 0;
     memset(cs_stat_usr_count, 0, sizeof(cs_stat_usr_count));
     memset(cs_stat_usr_bytes, 0, sizeof(cs_stat_usr_bytes));
     memset(cs_stat_time, 0, sizeof(cs_stat_time));

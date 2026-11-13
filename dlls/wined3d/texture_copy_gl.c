@@ -533,6 +533,9 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
     GLenum status;
     GLuint fbo;
 
+    wined3d_cs_stat_copy_texels += (LONGLONG)width * height; /* see cs_stat() in cs.c */
+    ++wined3d_cs_stat_copy_count;
+
     if (!(state = copy_get_state(context_gl)))
         return false;
 
