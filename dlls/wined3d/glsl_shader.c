@@ -564,23 +564,82 @@ void print_glsl_info_log(const struct wined3d_gl_info *gl_info, GLuint id, BOOL 
 }
 
 /* Context activation is done by the caller. */
+/* WINESKIN: the functions that shader_glsl_declare_missing_builtins() declares stand between these
+ * lines, and a shader that doesn't call them is compiled without them: macOS's GLSL compiler takes
+ * 0.9 ms for the half-float functions and 1.0 ms for the mix() overloads, in every shader, where a
+ * shader of Bit.Trip Rerunner's takes 11.6 ms on average (~/WineskinTests/perf/tools/glsltime). */
+#define WINED3D_GLSL_HALF_BEGIN "/* wined3d packHalf2x16 { */\n"
+#define WINED3D_GLSL_HALF_END "/* } wined3d packHalf2x16 */\n"
+#define WINED3D_GLSL_MIX_BEGIN "/* wined3d mix { */\n"
+#define WINED3D_GLSL_MIX_END "/* } wined3d mix */\n"
+
+/* Splits "src" into the parts to compile: everything but the declarations no later line uses.
+ * Returns the number of parts. */
+static unsigned int shader_glsl_used_source(const char *src, const char *strings[3], GLint lengths[3])
+{
+    static const struct
+    {
+        const char *begin, *end, *use;
+    }
+    blocks[] =
+    {
+        {WINED3D_GLSL_HALF_BEGIN, WINED3D_GLSL_HALF_END, "packHalf2x16"},
+        {WINED3D_GLSL_MIX_BEGIN, WINED3D_GLSL_MIX_END, "mix("},
+    };
+    const char *cursor = src, *begin, *end;
+    unsigned int i, count = 0;
+
+    for (i = 0; i < ARRAY_SIZE(blocks); ++i)
+    {
+        if (!(begin = strstr(cursor, blocks[i].begin)) || !(end = strstr(begin, blocks[i].end)))
+            continue;
+        end += strlen(blocks[i].end);
+        if (strstr(end, blocks[i].use))
+            continue;
+        strings[count] = cursor;
+        lengths[count++] = begin - cursor;
+        cursor = end;
+    }
+    strings[count] = cursor;
+    lengths[count++] = strlen(cursor);
+    return count;
+}
+
 static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint shader, const char *src)
 {
     const char *ptr, *end, *line;
+    /* WINESKIN: see shader_glsl_used_source() */
+    const char *strings[3];
+    unsigned int count, i;
+    GLint lengths[3];
 
     TRACE("Compiling shader object %u.\n", shader);
 
+    count = shader_glsl_used_source(src, strings, lengths);  /* WINESKIN */
+
     if (TRACE_ON(d3d_shader))
     {
-        ptr = src;
-        end = ptr + strlen(ptr);
-        while ((line = wined3d_get_line(&ptr, end)))
+        /* WINESKIN: the parts that are compiled */
+        // ptr = src;
+        // end = ptr + strlen(ptr);
+        // while ((line = wined3d_get_line(&ptr, end)))
+        // {
+        //     TRACE_(d3d_shader)("    %.*s", (int)(ptr - line), line);
+        // }
+        for (i = 0; i < count; ++i)
         {
-            TRACE_(d3d_shader)("    %.*s", (int)(ptr - line), line);
+            ptr = strings[i];
+            end = ptr + lengths[i];
+            while ((line = wined3d_get_line(&ptr, end)))
+            {
+                TRACE_(d3d_shader)("    %.*s", (int)(ptr - line), line);
+            }
         }
     }
 
-    GL_EXTCALL(glShaderSource(shader, 1, &src, NULL));
+    /* WINESKIN: see shader_glsl_used_source() */
+    // GL_EXTCALL(glShaderSource(shader, 1, &src, NULL));
+    GL_EXTCALL(glShaderSource(shader, count, strings, lengths));
     checkGLcall("glShaderSource");
     GL_EXTCALL(glCompileShader(shader));
     checkGLcall("glCompileShader");
@@ -2633,6 +2692,7 @@ static void shader_glsl_declare_missing_builtins(struct wined3d_string_buffer *b
 
     if (!gl_info->supported[ARB_SHADING_LANGUAGE_PACKING] && gl_info->supported[ARB_SHADER_BIT_ENCODING])
     {
+        shader_addline(buffer, WINED3D_GLSL_HALF_BEGIN);
         shader_addline(buffer,
                 "uint wined3d_f32_to_f16(float f)\n"
                 "{\n"
@@ -2664,11 +2724,13 @@ static void shader_glsl_declare_missing_builtins(struct wined3d_string_buffer *b
                 "vec2 wined3d_unpackHalf2x16(uint u) { return vec2(wined3d_f16_to_f32(u & 0xffffu), wined3d_f16_to_f32(u >> 16)); }\n"
                 "#define packHalf2x16 wined3d_packHalf2x16\n"
                 "#define unpackHalf2x16 wined3d_unpackHalf2x16\n");
+        shader_addline(buffer, WINED3D_GLSL_HALF_END);
     }
 
     if (gl_info->supported[EXT_SHADER_INTEGER_MIX])
         return;
 
+    shader_addline(buffer, WINED3D_GLSL_MIX_BEGIN);
     for (i = 0; i < ARRAY_SIZE(float_types); ++i)
     {
         const char *t = float_types[i];
@@ -2696,6 +2758,7 @@ static void shader_glsl_declare_missing_builtins(struct wined3d_string_buffer *b
         shader_addline(buffer, "); }\n");
     }
     shader_addline(buffer, "#define mix wined3d_mix\n");
+    shader_addline(buffer, WINED3D_GLSL_MIX_END);
 }
 
 static void shader_generate_glsl_declarations(const struct wined3d_context_gl *context_gl,
