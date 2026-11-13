@@ -222,6 +222,11 @@ counters or pipeline statistics. wined3d (`dlls/wined3d`) still offers feature l
   of compressed textures hold decoded texels, depth views hold depth without stencil. Render target and
   unordered access views that would write a typeless texture as another kind of number use the texture as
   it was allocated.
+- Copies between a block-compressed texture and an uncompressed one whose texels have the size of the
+  blocks (Direct3D 10.1; a GPU texture compressor's `CopySubresourceRegion` from R32G32B32A32_UINT to
+  BC3) copy the bits: OpenGL 4.1 has no `glCopyImageSubData`, so the copy runs between the two textures'
+  system memory copies (`wined3d_formats_raw_block_compatible` in `surface.c`). A BC6H or BC7 source
+  holds decoded texels on a GPU without `ARB_texture_compression_bptc`, and such a copy reads zeros.
 - Alpha to coverage on a render target with one sample per pixel is an alpha test: Direct3D draws or
   drops the pixel, while OpenGL applies `GL_SAMPLE_ALPHA_TO_COVERAGE` to multisampled framebuffers only.
   The pixel shader variant for such draws discards pixels whose first output's alpha is below 0.5

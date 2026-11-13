@@ -593,6 +593,23 @@ static HRESULT surface_cpu_blt_compressed(const BYTE *src_data, BYTE *dst_data,
     return E_NOTIMPL;
 }
 
+/* WINESKIN: Direct3D 10.1 copies between a block-compressed format and an uncompressed format whose
+ * texels have the size of the other's blocks (CopySubresourceRegion() from R32G32B32A32_UINT to BC3,
+ * as a GPU texture compressor ends): a block is one texel, bit for bit. OpenGL 4.1 has no
+ * glCopyImageSubData(), and stretching the texels over the blocks and uploading them as colours,
+ * as the CPU blit otherwise does for a compressed destination, stores other bits. Such a copy is done
+ * between the two textures' map bindings, row of blocks by row of texels. */
+static bool wined3d_formats_raw_block_compatible(const struct wined3d_format *src_format,
+        const struct wined3d_format *dst_format, uint32_t flags)
+{
+    static const unsigned int exclude = WINED3D_FORMAT_ATTR_HEIGHT_SCALE | WINED3D_FORMAT_ATTR_PLANAR;
+
+    return (flags & WINED3D_BLT_RAW)
+            && ((src_format->attrs ^ dst_format->attrs) & WINED3D_FORMAT_ATTR_BLOCKS)
+            && !((src_format->attrs | dst_format->attrs) & exclude)
+            && src_format->block_byte_count && src_format->block_byte_count == dst_format->block_byte_count;
+}
+
 static HRESULT surface_cpu_blt_plane(const struct wined3d_map_desc *dst_map,
         const struct wined3d_format *dst_format, const struct wined3d_box *dst_box,
         const struct wined3d_map_desc *src_map, const struct wined3d_format *src_format,
@@ -611,6 +628,8 @@ static HRESULT surface_cpu_blt_plane(const struct wined3d_map_desc *dst_map,
     uint8_t *dbuf;
     HRESULT hr;
 
+    bool raw_blocks = wined3d_formats_raw_block_compatible(src_format, dst_format, flags); /* WINESKIN */
+
     flags &= ~WINED3D_BLT_RAW;
 
     row_byte_count = dst_width * bpp;
@@ -621,6 +640,17 @@ static HRESULT surface_cpu_blt_plane(const struct wined3d_map_desc *dst_map,
     dbuf = (uint8_t *)dst_map->data
             + ((dst_box->top / dst_format->block_height) * dst_map->row_pitch)
             + ((dst_box->left / dst_format->block_width) * dst_format->block_byte_count);
+
+    /* WINESKIN: see wined3d_formats_raw_block_compatible() */
+    if (raw_blocks)
+    {
+        unsigned int rows = src_height / src_format->block_height;
+
+        row_byte_count = (src_width / src_format->block_width) * src_format->block_byte_count;
+        for (y = 0; y < rows; ++y)
+            memcpy(dbuf + y * dst_map->row_pitch, sbase + y * src_map->row_pitch, row_byte_count);
+        return WINED3D_OK;
+    }
 
     if (src_fmt_attrs & dst_fmt_attrs & WINED3D_FORMAT_ATTR_BLOCKS)
     {
@@ -1083,6 +1113,9 @@ static HRESULT surface_cpu_blt(struct wined3d_texture *dst_texture, unsigned int
         same_sub_resource = FALSE;
         upload = dst_format->attrs & WINED3D_FORMAT_ATTR_BLOCKS
                 && (dst_width != src_width || dst_height != src_height);
+        /* WINESKIN: see wined3d_formats_raw_block_compatible() */
+        if (wined3d_formats_raw_block_compatible(src_format, dst_format, flags))
+            upload = FALSE;
 
         if (upload)
         {
