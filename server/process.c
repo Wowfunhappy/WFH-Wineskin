@@ -34,6 +34,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <poll.h>
+#ifdef __APPLE__  /* WINESKIN: remove_application_entry() */
+#include <sys/wait.h>
+#endif
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
 #endif
@@ -557,10 +560,61 @@ void shutdown_master_socket(void)
     // close_master_socket( 2 * -TICKS_PER_SEC );  /* for SIGKILL timeouts */
 }
 
+#ifdef __APPLE__
+/* WINESKIN: makes sure a dead process leaves no application entry in LaunchServices.
+ *
+ * LaunchServices removes an application when the task port the application gave it dies, and the kernel
+ * destroys a task port when it frees the task, which can be never for a process killed while the GPU driver
+ * works for it. The entry of such a process stays: an icon in the Dock that nothing quits, and logging out
+ * and shutting down wait for it without end. A helper that outlives the server waits for the process to be
+ * gone and tells LaunchServices that the application of that pid, if there is one, has quit ("lsappinfo
+ * quit", which is _LSApplicationQuitting()), with a line in the system log. WINESKIN_NO_DOCK_CLEANUP=1
+ * turns this off. */
+static void remove_application_entry( int unix_pid )
+{
+    static const char script[] =
+        "sleep 2; n=0; "
+        "while kill -0 %d 2>/dev/null; do n=$((n+1)); [ $n -gt 30 ] && exit 0; sleep 1; done; "
+        "asn=$(/usr/bin/lsappinfo list 2>/dev/null | /usr/bin/awk -v pid=%d '"
+        "/^ *[0-9]+\\) \".*ASN:/ { asn = $0; sub(/.*ASN:/, \"ASN:\", asn); sub(/:[^:]*$/, \":\", asn) } "
+        "/^ *pid = / && $3 == pid { print asn; exit }'); "
+        "[ -n \"$asn\" ] || exit 0; "
+        "/usr/bin/logger -t wineserver \"process %d is gone and LaunchServices still lists it as $asn: removing it\"; "
+        "exec /usr/bin/lsappinfo quit -asn \"$asn\"";
+    static int disabled = -1;
+    char command[sizeof(script) + 48];
+    int fd, status;
+    pid_t pid;
+
+    if (disabled == -1)
+    {
+        const char *env = getenv( "WINESKIN_NO_DOCK_CLEANUP" );
+        disabled = env && *env && *env != '0';
+    }
+    if (disabled || unix_pid <= 1) return;
+    snprintf( command, sizeof(command), script, unix_pid, unix_pid, unix_pid );
+    if ((pid = fork()) == -1) return;
+    if (!pid)
+    {
+        /* the helper is a grandchild, so that it belongs to launchd and the server has no one to wait for */
+        if (fork()) _exit(0);
+        setsid();
+        for (fd = getdtablesize() - 1; fd >= 0; fd--) close( fd );
+        if (open( "/dev/null", O_RDWR ) == 0) { dup2( 0, 1 ); dup2( 0, 2 ); }
+        execl( "/bin/sh", "sh", "-c", command, (char *)NULL );
+        _exit(1);
+    }
+    while (waitpid( pid, &status, 0 ) == -1 && errno == EINTR) /* nothing */;
+}
+#endif
+
 /* final cleanup once we are sure a process is really dead */
 static void process_died( struct process *process )
 {
     if (debug_level) fprintf( stderr, "%04x: *process killed*\n", process->id );
+#ifdef __APPLE__
+    if (process->unix_pid != -1) remove_application_entry( process->unix_pid );  /* WINESKIN */
+#endif
     if (!process->is_system)
     {
         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)

@@ -30,6 +30,7 @@
 #include <unistd.h>
 #ifdef HAVE_SYS_SYSCTL_H
 #include <sys/sysctl.h>
+#include <sys/wait.h>  /* WINESKIN: sigchld_callback() */
 #endif
 
 #include "ntstatus.h"
@@ -52,7 +53,12 @@ static mach_port_t server_mach_port;
 
 void sigchld_callback(void)
 {
-    assert(0);  /* should never be called on MacOS */
+    /* WINESKIN: the server's children are the helpers of remove_application_entry() (process.c), which
+     * it has waited for by the time this runs; any other is reaped here. */
+    // assert(0);  /* should never be called on MacOS */
+    int status;
+
+    while (waitpid( -1, &status, WNOHANG ) > 0) /* nothing */;
 }
 
 static void mach_set_error(kern_return_t mach_error)
