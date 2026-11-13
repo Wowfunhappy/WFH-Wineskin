@@ -201,6 +201,26 @@ struct macdrv_win_data *get_win_data(HWND hwnd)
 
 
 /***********************************************************************
+ *              try_get_win_data
+ *
+ * WINESKIN: get_win_data() for a caller that may hold win32u's user lock: returns NULL instead
+ * of waiting while another thread holds the window data, since that thread may be waiting for
+ * the user lock (create_cocoa_window() reads the window's styles).
+ */
+struct macdrv_win_data *try_get_win_data(HWND hwnd)
+{
+    struct macdrv_win_data *data;
+
+    if (!hwnd) return NULL;
+    if (pthread_mutex_trylock(&win_data_mutex)) return NULL;
+    if (win_datas && (data = (struct macdrv_win_data*)CFDictionaryGetValue(win_datas, hwnd)))
+        return data;
+    pthread_mutex_unlock(&win_data_mutex);
+    return NULL;
+}
+
+
+/***********************************************************************
  *              release_win_data
  *
  * Release the data returned by get_win_data.
@@ -1703,6 +1723,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     old_rects = data->rects;
     data->rects = *new_rects;
+    macdrv_window_surface_set_offset(surface, data); /* WINESKIN */
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);

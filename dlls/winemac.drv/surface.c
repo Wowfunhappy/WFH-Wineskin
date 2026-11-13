@@ -46,6 +46,7 @@ struct macdrv_window_surface
     struct window_surface   header;
     WineWindow             *window;
     CGDataProviderRef       provider;
+    LONG                    offset_x, offset_y; /* WINESKIN: see macdrv_window_surface_set_offset */
 };
 
 static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
@@ -87,18 +88,10 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     RECT color_rect = *rect, color_dirty = *dirty; /* WINESKIN */
 
     /* WINESKIN: a letterboxed window's surface holds only the window itself, so it sits at the
-       window's offset in the visible rect. */
-    if ((data = get_win_data(window_surface->hwnd)))
-    {
-        if (macdrv_win_data_letterboxed(data))
-        {
-            OffsetRect(&color_rect, data->rects.window.left - data->rects.visible.left,
-                       data->rects.window.top - data->rects.visible.top);
-            OffsetRect(&color_dirty, data->rects.window.left - data->rects.visible.left,
-                       data->rects.window.top - data->rects.visible.top);
-        }
-        release_win_data(data);
-    }
+       window's offset in the visible rect. The offset comes with the surface, since a flush must
+       not wait for the window data (see below). */
+    OffsetRect(&color_rect, surface->offset_x, surface->offset_y);
+    OffsetRect(&color_dirty, surface->offset_x, surface->offset_y);
 
     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     image = CGImageCreate(color_info->bmiHeader.biWidth, abs(color_info->bmiHeader.biHeight), 8, 32,
@@ -139,7 +132,11 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     /* The window may have been previously drawn with client_surface, for example, when the window
      * had been a target for a D3D swapchain. Hide the client_view so that it doesn't occlude the
      * content in the window_surface */
-    if ((data = get_win_data(window_surface->hwnd)))
+    /* WINESKIN: win32u flushes with its user lock held (apply_window_pos() changing the surface's
+     * shape), so this must not wait for the window data: a flush that finds it held leaves the
+     * client view to the next one. */
+    /* if ((data = get_win_data(window_surface->hwnd))) */
+    if ((data = try_get_win_data(window_surface->hwnd)))
     {
         if (data->client_view)
         {
@@ -175,6 +172,22 @@ static struct macdrv_window_surface *get_mac_surface(struct window_surface *surf
 {
     if (!surface || surface->funcs != &macdrv_surface_funcs) return NULL;
     return (struct macdrv_window_surface *)surface;
+}
+
+/***********************************************************************
+ *              macdrv_window_surface_set_offset
+ *
+ * WINESKIN: Sets where a window's surface sits in its Cocoa window: the offset of the window
+ * rect in the visible rect when the window is letterboxed, none otherwise.
+ */
+void macdrv_window_surface_set_offset(struct window_surface *window_surface, const struct macdrv_win_data *data)
+{
+    struct macdrv_window_surface *surface = get_mac_surface(window_surface);
+    bool letterboxed = macdrv_win_data_letterboxed(data);
+
+    if (!surface) return;
+    InterlockedExchange(&surface->offset_x, letterboxed ? data->rects.window.left - data->rects.visible.left : 0);
+    InterlockedExchange(&surface->offset_y, letterboxed ? data->rects.window.top - data->rects.visible.top : 0);
 }
 
 /***********************************************************************
@@ -259,6 +272,7 @@ BOOL macdrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rec
     }
 
     *surface = create_surface(hwnd, data->cocoa_window, surface_rect);
+    macdrv_window_surface_set_offset(*surface, data); /* WINESKIN */
 
     release_win_data(data);
     return TRUE;

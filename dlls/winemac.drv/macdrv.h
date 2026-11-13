@@ -267,6 +267,7 @@ extern void macdrv_remote_gl_update(struct macdrv_client_surface *surface); /* W
 extern void macdrv_remote_gl_detach(struct macdrv_client_surface *surface); /* WINESKIN */
 
 extern struct macdrv_win_data *get_win_data(HWND hwnd);
+extern struct macdrv_win_data *try_get_win_data(HWND hwnd); /* WINESKIN */
 extern void release_win_data(struct macdrv_win_data *data);
 extern void init_win_context(void);
 extern WineWindow *macdrv_get_cocoa_window(HWND hwnd, bool require_on_screen);
@@ -401,6 +402,9 @@ static inline bool macdrv_win_data_letterboxed(const struct macdrv_win_data *dat
     return intersect_rect(&rect, &data->rects.window, &data->rects.visible) &&
            EqualRect(&rect, &data->rects.window) && !EqualRect(&data->rects.window, &data->rects.visible);
 }
+
+extern void macdrv_window_surface_set_offset(struct window_surface *window_surface,
+                                             const struct macdrv_win_data *data); /* WINESKIN */
 
 /* registry helpers */
 
