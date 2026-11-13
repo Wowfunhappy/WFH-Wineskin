@@ -420,6 +420,153 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
     fprintf(dump.log, "      (%u resources declared)\n", count);
 }
 
+/* WINESKIN_GPU_TIMES=1: what the GPU spends on each render target. Every 240th frame runs with a
+ * GL_TIME_ELAPSED query around each run of draws to one render target; at the frame's end the times
+ * are added up by target and printed, largest first, with the frame's own duration and, for each
+ * target, the time the command stream took to issue its runs: a query's time runs from the GPU
+ * reaching its start to the GPU reaching its end, so a run the command stream issues slowly, waiting
+ * in between, shows that wait as GPU time. OpenCL kernels, clears and copies between the runs are in
+ * no query. */
+#define GPU_TIMES_MAX_PASSES 256
+#define GPU_TIMES_INTERVAL 240
+
+static struct
+{
+    int enabled; /* 0: not looked up, 1: on, -1: off */
+    unsigned int frame, pass_count;
+    bool query_open;
+    LONGLONG frame_start;
+    struct
+    {
+        GLuint query, name;
+        unsigned int level, layer, width, height, draws;
+        enum wined3d_format_id format;
+        LONGLONG cpu_start, cpu_time; /* when the run's first draw was issued, and how long until the next run's */
+    } passes[GPU_TIMES_MAX_PASSES];
+} gpu_times;
+
+bool wined3d_gl_gpu_times_active;
+
+static LONGLONG gpu_times_now(void)
+{
+    LARGE_INTEGER t;
+
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_rendertarget_view *view;
+    struct dump_target target;
+    unsigned int i;
+
+    if (!(view = state->fb.render_targets[0]))
+        view = state->fb.depth_stencil;
+    dump_view_target(&target, view);
+    i = gpu_times.pass_count;
+    if (i && gpu_times.passes[i - 1].name == target.name && gpu_times.passes[i - 1].level == target.level
+            && gpu_times.passes[i - 1].layer == target.layer)
+    {
+        ++gpu_times.passes[i - 1].draws;
+        return;
+    }
+    if (gpu_times.query_open)
+    {
+        GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
+        gpu_times.query_open = false;
+        gpu_times.passes[i - 1].cpu_time = gpu_times_now() - gpu_times.passes[i - 1].cpu_start;
+    }
+    if (i == GPU_TIMES_MAX_PASSES)
+        return;
+    if (!gpu_times.passes[i].query)
+        GL_EXTCALL(glGenQueries(1, &gpu_times.passes[i].query));
+    gpu_times.passes[i].name = target.name;
+    gpu_times.passes[i].level = target.level;
+    gpu_times.passes[i].layer = target.layer;
+    gpu_times.passes[i].width = target.width;
+    gpu_times.passes[i].height = target.height;
+    gpu_times.passes[i].format = target.format;
+    gpu_times.passes[i].draws = 1;
+    gpu_times.passes[i].cpu_start = gpu_times_now();
+    gpu_times.passes[i].cpu_time = 0;
+    GL_EXTCALL(glBeginQuery(GL_TIME_ELAPSED, gpu_times.passes[i].query));
+    gpu_times.query_open = true;
+    ++gpu_times.pass_count;
+}
+
+static void gpu_times_present(struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int i, j, count, printed;
+    LARGE_INTEGER freq;
+    GLuint64 ns[GPU_TIMES_MAX_PASSES], total = 0;
+    LONGLONG now;
+
+    if (!gpu_times.enabled)
+        gpu_times.enabled = getenv("WINESKIN_GPU_TIMES") ? 1 : -1;
+    if (gpu_times.enabled < 0)
+        return;
+    now = gpu_times_now();
+    if (wined3d_gl_gpu_times_active)
+    {
+        wined3d_gl_gpu_times_active = false;
+        count = gpu_times.pass_count;
+        if (gpu_times.query_open)
+        {
+            GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
+            gpu_times.query_open = false;
+            gpu_times.passes[count - 1].cpu_time = now - gpu_times.passes[count - 1].cpu_start;
+        }
+        for (i = 0; i < count; ++i)
+        {
+            ns[i] = 0;
+            GL_EXTCALL(glGetQueryObjectui64v(gpu_times.passes[i].query, GL_QUERY_RESULT, &ns[i]));
+            total += ns[i];
+        }
+        /* A target's runs are added to its first. */
+        for (i = 0; i < count; ++i)
+        {
+            for (j = 0; j < i; ++j)
+            {
+                if (gpu_times.passes[j].name == gpu_times.passes[i].name && gpu_times.passes[j].draws)
+                {
+                    ns[j] += ns[i];
+                    gpu_times.passes[j].cpu_time += gpu_times.passes[i].cpu_time;
+                    gpu_times.passes[j].draws += gpu_times.passes[i].draws;
+                    gpu_times.passes[j].layer = ~0u; /* several */
+                    gpu_times.passes[i].draws = 0;
+                    ns[i] = 0;
+                    break;
+                }
+            }
+        }
+        QueryPerformanceFrequency(&freq);
+        MESSAGE("GPUTIMES frame %.1f ms on the command stream; GPU %.2f ms in %u runs of draws:\n",
+                (now - gpu_times.frame_start) * 1000.0 / freq.QuadPart, total / 1e6, count);
+        for (printed = 0; printed < 10; ++printed)
+        {
+            for (i = 0, j = ~0u; i < count; ++i)
+            {
+                if (gpu_times.passes[i].draws && (j == ~0u || ns[i] > ns[j]))
+                    j = i;
+            }
+            if (j == ~0u)
+                break;
+            MESSAGE("GPUTIMES   GPU %6.2f ms, issued in %6.2f ms: %4u draws  texture %u %s %ux%u\n", ns[j] / 1e6,
+                    gpu_times.passes[j].cpu_time * 1000.0 / freq.QuadPart, gpu_times.passes[j].draws,
+                    gpu_times.passes[j].name, debug_d3dformat(gpu_times.passes[j].format),
+                    gpu_times.passes[j].width, gpu_times.passes[j].height);
+            gpu_times.passes[j].draws = 0;
+        }
+    }
+    gpu_times.pass_count = 0;
+    gpu_times.frame_start = gpu_times_now();
+    if (!(++gpu_times.frame % GPU_TIMES_INTERVAL))
+        wined3d_gl_gpu_times_active = true;
+}
+
 void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         const struct wined3d_draw_parameters *parameters)
 {
@@ -871,6 +1018,8 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
     char path[MAX_PATH + 64];
     RECT client, context_client;
     FILE *f;
+
+    gpu_times_present(context_gl);
 
     if (!dump_enabled())
         return;

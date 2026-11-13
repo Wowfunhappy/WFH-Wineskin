@@ -4928,6 +4928,8 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
 
     if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
         wined3d_gl_frame_dump_draw(context_gl, state, parameters);
+    if (wined3d_gl_gpu_times_active) /* WINESKIN: frame_dump_gl.c */
+        wined3d_gl_gpu_times_draw(context_gl, state);
 
     if (!use_transform_feedback(state))
         wined3d_context_gl_pause_transform_feedback(context_gl, TRUE);
