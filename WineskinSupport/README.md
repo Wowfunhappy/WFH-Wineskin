@@ -393,7 +393,7 @@ in place.
 - macOS's GLSL compiler maps and unmaps its memory in small blocks, some 280 times for a program of a
   few hundred lines, and each call waits for the process's memory map, which a loading game keeps busy.
   ntdll.so redirects libsystem's `mmap` and `munmap` when it loads and gives the blocks the compiler
-  unmaps to its next requests (`dlls/ntdll/unix/glsl_pool.c`; x86-64; `WINESKIN_NO_GLSL_POOL=1` turns it
+  unmaps to its next requests (`dlls/ntdll/unix/glsl_pool.c`; `WINESKIN_NO_GLSL_POOL=1` turns it
   off). Bit.Trip Rerunner compiles its shaders at startup in 5.6 s with it and 13 to 15 s without.
 - Debugging aids: `WINESKIN_CL_DUMP=<directory>` receives every kernel's source;
   `WINESKIN_D3D_FRAME_DUMP=<Windows path of a directory>` captures a frame when a file named `go` (or

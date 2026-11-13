@@ -20,7 +20,10 @@
  * them, each at most 4 MiB) and given to its next request of that size,
  * zeroed as a new mapping is.
  *
- * x86-64 only. WINESKIN_NO_GLSL_POOL=1 leaves libsystem as it is.
+ * In a 32-bit process the compiler calls the functions that C code gets under
+ * the names mmap() and munmap() there too (mmap$UNIX2003, munmap$UNIX2003).
+ *
+ * WINESKIN_NO_GLSL_POOL=1 leaves libsystem as it is.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -43,7 +46,7 @@
 
 #include "config.h"
 
-#if defined(__APPLE__) && defined(__x86_64__)
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__))
 
 #include <errno.h>
 #include <stdint.h>
@@ -194,21 +197,33 @@ static int pool_munmap( void *addr, size_t len )
     return __munmap( addr, len );
 }
 
+#ifdef __x86_64__
+typedef struct mach_header_64 native_mach_header;
+typedef struct segment_command_64 native_segment_command;
+#define NATIVE_MH_MAGIC MH_MAGIC_64
+#define NATIVE_LC_SEGMENT LC_SEGMENT_64
+#else
+typedef struct mach_header native_mach_header;
+typedef struct segment_command native_segment_command;
+#define NATIVE_MH_MAGIC MH_MAGIC
+#define NATIVE_LC_SEGMENT LC_SEGMENT
+#endif
+
 static void image_added( const struct mach_header *header, intptr_t slide )
 {
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    const native_mach_header *mh = (const native_mach_header *)header;
     const struct load_command *cmd;
     Dl_info info;
     unsigned int i;
 
-    if (compiler_start || mh->magic != MH_MAGIC_64) return;
+    if (compiler_start || mh->magic != NATIVE_MH_MAGIC) return;
     if (!dladdr( header, &info ) || !info.dli_fname || !strstr( info.dli_fname, "libGLProgrammability" )) return;
     cmd = (const struct load_command *)(mh + 1);
     for (i = 0; i < mh->ncmds; ++i, cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize))
     {
-        const struct segment_command_64 *segment = (const struct segment_command_64 *)cmd;
+        const native_segment_command *segment = (const native_segment_command *)cmd;
 
-        if (cmd->cmd != LC_SEGMENT_64 || strcmp( segment->segname, "__TEXT" )) continue;
+        if (cmd->cmd != NATIVE_LC_SEGMENT || strcmp( segment->segname, "__TEXT" )) continue;
         compiler_end = (uintptr_t)header + segment->vmsize;
         compiler_start = (uintptr_t)header;
         return;
@@ -218,12 +233,19 @@ static void image_added( const struct mach_header *header, intptr_t slide )
 /* Makes "function" jump to "target". */
 static int redirect( void *function, void *target )
 {
+#ifdef __x86_64__
     /* movabs $target, %rax; jmp *%rax */
     unsigned char code[12] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+    const unsigned int address_offset = 2;
+#else
+    /* mov $target, %eax; jmp *%eax */
+    unsigned char code[7] = {0xb8, 0, 0, 0, 0, 0xff, 0xe0};
+    const unsigned int address_offset = 1;
+#endif
     vm_address_t start = (vm_address_t)function & ~(vm_address_t)0xfff;
     vm_size_t size = (((vm_address_t)function + sizeof(code) + 0xfff) & ~(vm_address_t)0xfff) - start;
 
-    memcpy( code + 2, &target, sizeof(target) );
+    memcpy( code + address_offset, &target, sizeof(target) );
     /* The pages stay executable: this function's own callees may be on them. */
     if (vm_protect( mach_task_self(), start, size, FALSE,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY ))
@@ -244,4 +266,4 @@ __attribute__((constructor)) static void glsl_pool_init(void)
     _dyld_register_func_for_add_image( image_added );
 }
 
-#endif /* __APPLE__ && __x86_64__ */
+#endif /* __APPLE__ && (__x86_64__ || __i386__) */
