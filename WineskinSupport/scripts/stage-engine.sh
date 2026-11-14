@@ -36,8 +36,9 @@ cp "$WS_DEPS/libexec/gstreamer-1.0/gst-plugin-scanner" "$ENGINE/Contents/Resourc
 # a prefix would hold a second time; the build trees keep the modules that have it.
 /usr/bin/python "$HERE/strip-pe.py" "$ENGINE/Contents/Resources/Engine/lib/wine/x86_64-windows" \
     "$ENGINE/Contents/Resources/Engine/lib/wine/i386-windows"
-# The modules and the .NET runtime compressed, each file in place; ntdll reads them from a store of
-# unpacked files in ~/Library/Caches ("packed files" in dlls/ntdll/unix/file.c).
+# The modules, the .NET runtime and the locale data compressed, each file in place, against a
+# dictionary of what the files of a directory share; ntdll reads them from a store of unpacked files
+# in ~/Library/Caches ("packed files" in dlls/ntdll/unix/file.c).
 /usr/bin/python "$HERE/pack-engine.py" "$ENGINE/Contents/Resources/Engine"
 du -sh "$ENGINE"
 echo "### engine staged -> $ENGINE"

@@ -125,7 +125,8 @@
 #include "wine/debug.h"
 #include "unix_private.h"
 #ifdef __APPLE__
-#include <zlib.h> /* WINESKIN: packed files */
+#include <sys/mman.h> /* WINESKIN: packed files */
+#include <pthread.h>
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
@@ -4054,27 +4055,40 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
 /* WINESKIN: packed files.
  *
  * The engine's Windows modules and data files can be stored compressed, each under its own name:
- * a 64-byte header (packed_file_magic, the size of the file's contents, the SHA-256 of the
- * contents) and the contents as a zlib stream (WineskinSupport/scripts/pack-engine.py). The
- * contents of a packed file are kept, unpacked once by whichever process first needs them, in a
- * store that every wrapper of the user shares, under the hash's name:
+ * a 96-byte header (packed_file_magic, the size of the file's contents, the SHA-256 of the
+ * contents, the SHA-256 of the dictionary) and the contents as a Zstandard frame
+ * (WineskinSupport/scripts/pack-engine.py). The files of a directory share much with each other,
+ * so they are compressed against a dictionary of what they have in common; a dictionary is a
+ * packed file itself (one without a dictionary), <module directory>/dictionaries/<its hash>.
+ * The contents of a packed file are kept, unpacked once by whichever process first needs them,
+ * in a store that every wrapper of the user shares, under the hash's name:
  *
  *     ~/Library/Caches/Wineskin/Files/<first two digits of the hash>/<hash>
  *
  * A file there is whole (it is renamed into place), read-only, and has the packed file's
- * modification time; a handle to it never has write access. Opening a packed file to read it opens the file in the store
- * (get_nt_and_unix_names(), open_unix_file(), and read_nls_file() in env.c); a directory entry
- * shows the size of the contents (get_dir_data_entry()). Only files below the engine's module and data directories are looked
- * at. The store can be deleted at any time. */
+ * modification time; a handle to it never has write access. Opening a packed file to read it
+ * opens the file in the store (get_nt_and_unix_names(), open_unix_file(), and read_nls_file() in
+ * env.c); a directory entry shows the size of the contents (get_dir_data_entry()). Only files
+ * below the engine's module and data directories are looked at. The store can be deleted at any
+ * time. */
 #ifdef __APPLE__
-static const char packed_file_magic[24] = "Wineskin packed file 1\n";
+static const char packed_file_magic[24] = "Wineskin packed file 2\n";
 
 struct packed_file_header
 {
     char          magic[24];
     unsigned char size[8];  /* little endian */
     unsigned char hash[32];
+    unsigned char dictionary[32];  /* zeroes: none */
 };
+
+/* the decoder, unix/zstddeclib.c */
+typedef struct ZSTD_DCtx_s ZSTD_DCtx;
+extern ZSTD_DCtx *ZSTD_createDCtx(void);
+extern size_t ZSTD_freeDCtx( ZSTD_DCtx *ctx );
+extern size_t ZSTD_decompress_usingDict( ZSTD_DCtx *ctx, void *dst, size_t dst_size, const void *src,
+                                         size_t src_size, const void *dict, size_t dict_size );
+extern unsigned ZSTD_isError( size_t code );
 
 /* Whether "path" is below the directory "dir", also by way of the drive that is the Unix root
  * (<prefix>/dosdevices/z:/...). */
@@ -4153,41 +4167,88 @@ static ULONGLONG get_packed_file_size( const struct packed_file_header *header )
     return size;
 }
 
-/* Unpacks the zlib stream that follows the header in "fd" into the new file "out_fd". */
-static BOOL unpack_file( int fd, int out_fd, ULONGLONG size )
+static void hash_to_name( const unsigned char *hash, char name[65] )
 {
-    unsigned char *in, *out;
-    ULONGLONG written = 0;
-    BOOL ret = FALSE;
-    z_stream stream;
-    ssize_t count;
-    int res = Z_OK;
+    static const char hex[] = "0123456789abcdef";
+    int i;
 
-    memset( &stream, 0, sizeof(stream) );
-    if (inflateInit( &stream ) != Z_OK) return FALSE;
-    if (!(in = malloc( 2 * 65536 ))) goto done;
-    out = in + 65536;
-    while (res != Z_STREAM_END)
+    for (i = 0; i < 32; i++)
     {
-        if (!stream.avail_in)
-        {
-            if ((count = read( fd, in, 65536 )) <= 0) goto done;
-            stream.next_in = in;
-            stream.avail_in = count;
-        }
-        stream.next_out = out;
-        stream.avail_out = 65536;
-        res = inflate( &stream, Z_NO_FLUSH );
-        if (res != Z_OK && res != Z_STREAM_END) goto done;
-        count = 65536 - stream.avail_out;
-        if (count && write( out_fd, out, count ) != count) goto done;
-        written += count;
+        name[2 * i] = hex[hash[i] >> 4];
+        name[2 * i + 1] = hex[hash[i] & 15];
     }
-    ret = (written == size);
+    name[64] = 0;
+}
+
+/* The dictionary a packed file names, mapped; a process keeps the one it used last. */
+static pthread_mutex_t dictionary_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char dictionary_hash[32];
+static void *dictionary_data;
+static size_t dictionary_size;
+
+static BOOL load_dictionary( const unsigned char *hash )
+{
+    char name[65], *path, *unpacked;
+    struct stat st;
+    void *data;
+    int fd;
+
+    if (dictionary_data && !memcmp( hash, dictionary_hash, 32 )) return TRUE;
+    if (!dll_paths || !dll_paths[0]) return FALSE;
+    hash_to_name( hash, name );
+    if (asprintf( &path, "%s/dictionaries/%s", dll_paths[0], name ) == -1) return FALSE;
+    unpacked = get_unpacked_file_path( path );
+    free( path );
+    if (!unpacked) return FALSE;
+    fd = open( unpacked, O_RDONLY );
+    free( unpacked );
+    if (fd == -1) return FALSE;
+    if (fstat( fd, &st ) || !st.st_size
+            || (data = mmap( NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0 )) == MAP_FAILED)
+    {
+        close( fd );
+        return FALSE;
+    }
+    close( fd );
+    if (dictionary_data) munmap( dictionary_data, dictionary_size );
+    dictionary_data = data;
+    dictionary_size = st.st_size;
+    memcpy( dictionary_hash, hash, 32 );
+    return TRUE;
+}
+
+/* Unpacks the Zstandard frame that follows the header in "fd" into the new file "out_fd". */
+static BOOL unpack_file( int fd, int out_fd, const struct packed_file_header *header )
+{
+    static const unsigned char no_dictionary[32];
+    ULONGLONG size = get_packed_file_size( header );
+    BOOL ret = FALSE, locked = FALSE;
+    void *in = MAP_FAILED, *out = MAP_FAILED;
+    ZSTD_DCtx *ctx = NULL;
+    struct stat st;
+    size_t res;
+
+    if (!size || size != (size_t)size || fstat( fd, &st ) || st.st_size <= sizeof(*header)) return FALSE;
+    if (ftruncate( out_fd, size )) return FALSE;
+    in = mmap( NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0 );
+    out = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, out_fd, 0 );
+    if (in == MAP_FAILED || out == MAP_FAILED || !(ctx = ZSTD_createDCtx())) goto done;
+    if (memcmp( header->dictionary, no_dictionary, 32 ))
+    {
+        pthread_mutex_lock( &dictionary_mutex );
+        locked = TRUE;
+        if (!load_dictionary( header->dictionary )) goto done;
+    }
+    res = ZSTD_decompress_usingDict( ctx, out, size, (const char *)in + sizeof(*header),
+                                     st.st_size - sizeof(*header), locked ? dictionary_data : NULL,
+                                     locked ? dictionary_size : 0 );
+    ret = !ZSTD_isError( res ) && res == size;
 
 done:
-    inflateEnd( &stream );
-    free( in );
+    if (locked) pthread_mutex_unlock( &dictionary_mutex );
+    if (ctx) ZSTD_freeDCtx( ctx );
+    if (in != MAP_FAILED) munmap( in, st.st_size );
+    if (out != MAP_FAILED) munmap( out, size );
     return ret;
 }
 
@@ -4196,7 +4257,6 @@ done:
  * are not to be had. */
 char *get_unpacked_file_path( const char *path )
 {
-    static const char hex[] = "0123456789abcdef";
     static LONG counter;
     struct packed_file_header header;
     char name[65], *ret = NULL, *tmp = NULL, *dir = NULL;
@@ -4205,12 +4265,7 @@ char *get_unpacked_file_path( const char *path )
     int fd, out_fd, i;
 
     if (!home || !read_packed_file_header( path, &header, &fd )) return NULL;
-    for (i = 0; i < 32; i++)
-    {
-        name[2 * i] = hex[header.hash[i] >> 4];
-        name[2 * i + 1] = hex[header.hash[i] & 15];
-    }
-    name[64] = 0;
+    hash_to_name( header.hash, name );
     if (asprintf( &dir, "%s/Library/Caches/Wineskin/Files/%.2s", home, name ) == -1)
     {
         dir = NULL;
@@ -4238,8 +4293,8 @@ char *get_unpacked_file_path( const char *path )
         tmp = NULL;
         out_fd = -1;
     }
-    else out_fd = open( tmp, O_WRONLY | O_CREAT | O_EXCL, 0444 );
-    if (out_fd != -1 && unpack_file( fd, out_fd, get_packed_file_size( &header ) ))
+    else out_fd = open( tmp, O_RDWR | O_CREAT | O_EXCL, 0644 );
+    if (out_fd != -1 && unpack_file( fd, out_fd, &header ))
     {
         if (!fstat( fd, &packed_st ))
         {
@@ -4249,6 +4304,7 @@ char *get_unpacked_file_path( const char *path )
             times[0].tv_usec = times[1].tv_usec = 0;
             futimes( out_fd, times );
         }
+        fchmod( out_fd, 0444 );
         close( out_fd );
         out_fd = -1;
         if (!rename( tmp, ret ))

@@ -108,6 +108,18 @@ MONO_VERSION="$(sed -n 's/^#define WINE_MONO_VERSION "\(.*\)"$/\1/p' "$WS_REPO/d
 fetch "https://dl.winehq.org/wine/wine-mono/$MONO_VERSION/wine-mono-$MONO_VERSION-x86.tar.xz" >/dev/null
 echo "### wine-mono $MONO_VERSION present"
 
+# The zstd program, which packs the engine's files (scripts/pack-engine.py). ntdll has the decoder
+# in its own source (dlls/ntdll/unix/zstddeclib.c, made from this version).
+if [ -x "$OUT/bin/zstd" ]; then echo "### zstd: present"; else
+    ZSTD_TARBALL="$(fetch https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz)"
+    rm -rf "$WORK/zstd"; mkdir -p "$WORK/zstd" "$OUT/bin"
+    tar xf "$ZSTD_TARBALL" -C "$WORK/zstd"
+    make -j"$WS_JOBS" -C "$WORK/zstd/zstd-1.5.6/programs" zstd-release CC="$WS_HOST_CC $(ws_host_cflags x86_64)" \
+        HAVE_ZLIB=0 HAVE_LZMA=0 HAVE_LZ4=0 ZSTD_LEGACY_SUPPORT=0
+    cp "$WORK/zstd/zstd-1.5.6/programs/zstd" "$OUT/bin/zstd"
+    echo "### zstd OK -> $OUT/bin/zstd"
+fi
+
 # The media runtime winegstreamer and winedmo link: GLib, GStreamer and FFmpeg.
 "$HERE/build_media.sh"
 

@@ -5,9 +5,7 @@ IMPORTLIB = ntdll
 IMPORTS   = $(SYMCRYPT_PE_LIBS) $(ZLIB_PE_LIBS) $(MUSL_PE_LIBS)
 EXTRAINCL = $(SYMCRYPT_PE_CFLAGS) $(ZLIB_PE_CFLAGS)
 UNIX_CFLAGS  = $(HWLOC_CFLAGS)
-# WINESKIN: upstream's line, without zlib (for the packed files of unix/file.c):
-# UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS)
-UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS) -lz
+UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS)
 
 EXTRADLLFLAGS = -nodefaultlibs
 i386_EXTRADLLFLAGS = -Wl,--image-base,0x7bc00000
@@ -17,9 +15,11 @@ VER_PRODUCTVERSION = 6,1,7601,24059
 
 # WINESKIN: unix/msync.c is in-process synchronization on macOS (see unix/msync_inproc.h);
 # unix/glsl_pool.c keeps the GLSL compiler's memory blocks.
+# WINESKIN: unix/zstddeclib.c unpacks the engine's packed files (unix/file.c).
 SOURCES = \
 	unix/msync.c \
 	unix/glsl_pool.c \
+	unix/zstddeclib.c \
 	actctx.c \
 	alpc.c \
 	atom.c \
