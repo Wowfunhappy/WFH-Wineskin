@@ -1737,6 +1737,23 @@ static NTSTATUS cl_dispatch(void *args)
 }
 
 /* Enqueues the open batch of the current OpenGL context's share group. */
+/* The share group of the current OpenGL context. CGLGetShareGroup() waits for the multithreaded
+ * OpenGL engine to run every queued command, and a frame flushes hundreds of times (17% of the
+ * command stream thread in ABZU), so the group of the last context asked about is kept; a
+ * context's group never changes. Called with cl_mutex held; cl_release_context() forgets it. */
+static CGLContextObj cl_share_group_context;
+static CGLShareGroupObj cl_share_group;
+
+static CGLShareGroupObj cl_get_share_group(CGLContextObj gl_context)
+{
+    if (gl_context != cl_share_group_context)
+    {
+        cl_share_group = CGLGetShareGroup(gl_context);
+        cl_share_group_context = gl_context;
+    }
+    return cl_share_group;
+}
+
 static NTSTATUS cl_flush(void *args)
 {
     CGLContextObj gl_context = CGLGetCurrentContext();
@@ -1747,7 +1764,7 @@ static NTSTATUS cl_flush(void *args)
     pthread_mutex_lock(&cl_mutex);
     for (ctx = cl_contexts; ctx; ctx = ctx->next)
     {
-        if (ctx->share_group == CGLGetShareGroup(gl_context))
+        if (ctx->share_group == cl_get_share_group(gl_context))
             batch_flush(ctx);
     }
     pthread_mutex_unlock(&cl_mutex);
@@ -1820,6 +1837,7 @@ static NTSTATUS cl_release_context(void *args)
     unsigned int i;
 
     pthread_mutex_lock(&cl_mutex);
+    cl_share_group_context = NULL;
     for (prev_ctx = &cl_contexts; (ctx = *prev_ctx);)
     {
         for (i = 0; i < ctx->group_count; ++i)
