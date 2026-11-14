@@ -58,9 +58,18 @@ static BOOL Msync(NSDictionary *config)
     return config[kMsyncKey] ? [config[kMsyncKey] boolValue] : YES;
 }
 
-/* The program's AppData (on unless set off) and Documents (off unless set on) folders can live in the
-   wrapper's own folder in ~/Library/Application Support, named by kDataFolderKey, where they outlast
-   the wrapper. With Documents off, Documents is the Mac's, as Wine links it. */
+/* The Windows user of a wrapper is "Wineskin", whoever runs it on whichever Mac, and that user's
+   folder (C:\users\Wineskin) is the wrapper's own folder in ~/Library/Application Support, named by
+   kDataFolderKey: what a program saves for its user outlasts the wrapper, and the wrapper holds
+   nothing of the person who runs it. In that folder, AppData can be kept in the wrapper instead
+   (kAppDataInSupportKey off), Documents is the Mac's Documents unless kDocumentsInSupportKey is on,
+   and Downloads, Music, Pictures and Videos are the Mac's. See ApplyProfile().
+
+   A prefix that already has a user folder of another name (a wrapper made before this) keeps it:
+   there, the program's AppData (on unless set off) and Documents (off unless set on) folders can
+   live in the Application Support folder, and with Documents off, Documents is the Mac's, as Wine
+   links it. */
+static NSString *const kWindowsUser = @"Wineskin";
 static NSString *const kAppDataInSupportKey = @"AppDataInApplicationSupport";
 static NSString *const kDocumentsInSupportKey = @"DocumentsInApplicationSupport";
 static NSString *const kDataFolderKey = @"DataFolder";
@@ -166,6 +175,7 @@ static void AskToOpenAgain(void)
 - (NSString *)wineserverBinary;
 - (NSDictionary *)environment;
 - (BOOL)prefixExists;
+- (BOOL)usesWineskinUser;
 - (void)save;
 - (NSString *)programUnixPath;
 - (NSString *)storedPathForUnixPath:(NSString *)path;
@@ -233,11 +243,25 @@ static void AskToOpenAgain(void)
     return [self.prefixPath stringByAppendingPathComponent:stored];
 }
 
+/* Whether the prefix's Windows user is kWindowsUser: it has no user folder of another name. */
+- (BOOL)usesWineskinUser
+{
+    NSString *users = [[self driveCPath] stringByAppendingPathComponent:@"users"];
+
+    for (NSString *user in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:users error:NULL])
+        if (![user isEqual:@"Public"] && ![user isEqual:@"Default"] && ![user isEqual:kWindowsUser] &&
+            ![user hasPrefix:@"."])
+            return NO;
+    return YES;
+}
+
 - (NSDictionary *)environment
 {
     NSMutableDictionary *env = [[[NSProcessInfo processInfo] environment] mutableCopy];
     NSString *lib = [self.enginePath stringByAppendingPathComponent:@"lib"];
     env[@"WINEPREFIX"] = self.prefixPath;
+    /* Wine names the Windows user after USER. */
+    if ([self usesWineskinUser]) env[@"USER"] = kWindowsUser;
     env[@"CFProcessPath"] = [[NSBundle mainBundle] executablePath];
     /* Every Wine process takes this bundle as its own. The process this one becomes (ExecProgram) is
        the bundle's application; winemac starts the others as agents, which become applications when
@@ -275,12 +299,18 @@ static NSString *LogFilePath(Wrapper *w, NSString *name)
     return [w.logsPath stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"log"]];
 }
 
+static void ApplyDataFolders(Wrapper *w);
+/* Set by --create-prefix: the user folder stays in the prefix as Wine makes it, for the build to make
+   users\Default of. */
+static BOOL keepUserFolderInPrefix;
+
 static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSString *logName)
 {
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = [w wineBinary];
     task.arguments = args;
     task.environment = [w environment];
+    if ([w prefixExists] && !keepUserFolderInPrefix) ApplyDataFolders(w);
     NSString *support = [w.prefixPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:support withIntermediateDirectories:YES attributes:nil error:NULL];
     task.currentDirectoryPath = directory ?: support;
@@ -455,11 +485,144 @@ static void UnlinkFolder(NSString *folder, NSString *target)
                     toPath:[folder stringByAppendingPathComponent:item] error:NULL];
 }
 
-/* Puts each user's AppData and Documents folders where the options say. */
+static BOOL IsLink(NSString *path)
+{
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
+    return [attrs[NSFileType] isEqual:NSFileTypeSymbolicLink];
+}
+
+/* Moves the items of one folder into another. An item that is a directory in both is merged the same
+   way; a link the other folder has a counterpart of goes; any other item the other folder already
+   has stays where it is. */
+static void MergeFolder(NSString *from, NSString *to)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (NSString *item in [fm contentsOfDirectoryAtPath:from error:NULL])
+    {
+        NSString *src = [from stringByAppendingPathComponent:item], *dst = [to stringByAppendingPathComponent:item];
+        NSDictionary *srcAttrs = [fm attributesOfItemAtPath:src error:NULL];
+        NSDictionary *dstAttrs = [fm attributesOfItemAtPath:dst error:NULL];
+
+        if (!dstAttrs)
+            [fm moveItemAtPath:src toPath:dst error:NULL];
+        else if ([srcAttrs[NSFileType] isEqual:NSFileTypeDirectory] && [dstAttrs[NSFileType] isEqual:NSFileTypeDirectory])
+        {
+            MergeFolder(src, dst);
+            rmdir(src.fileSystemRepresentation);
+        }
+        else if ([srcAttrs[NSFileType] isEqual:NSFileTypeSymbolicLink])
+            [fm removeItemAtPath:src error:NULL];
+    }
+}
+
+/* Makes C:\users\Wineskin the wrapper's folder in Application Support, for the person running the
+   wrapper now. The link is made at each start, and Wine's server removes it when the wrapper's last
+   program has quit, so a wrapper at rest names no one's home folder. A folder that was a directory
+   in the prefix moves its items to Application Support. A new folder gets what users\Default holds
+   (the folders Windows programs expect, as the build left them). */
+static void ApplyProfile(Wrapper *w)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *users = [[w driveCPath] stringByAppendingPathComponent:@"users"];
+    NSString *profile = [users stringByAppendingPathComponent:kWindowsUser];
+    NSString *skeleton = [users stringByAppendingPathComponent:@"Default"];
+    NSString *data = DataFolderPath(w);
+
+    /* a user folder that is a directory in the prefix (Wine made it while the link was not there)
+       goes into the Application Support folder; what is there already stays, and what could not
+       move stays in the prefix under a name Wine does not use */
+    if (!IsLink(profile) && [fm attributesOfItemAtPath:profile error:NULL])
+    {
+        [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
+        MergeFolder(profile, data);
+        if (rmdir(profile.fileSystemRepresentation))
+        {
+            NSString *kept = [users stringByAppendingPathComponent:@".Wineskin (not merged)"];
+            for (int i = 2; [fm attributesOfItemAtPath:kept error:NULL]; i++)
+                kept = [users stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@".Wineskin (not merged %d)", i]];
+            [fm moveItemAtPath:profile toPath:kept error:NULL];
+        }
+    }
+    LinkFolder(profile, data);
+    for (NSString *item in [fm contentsOfDirectoryAtPath:skeleton error:NULL])
+    {
+        NSString *to = [data stringByAppendingPathComponent:item];
+        if (![fm attributesOfItemAtPath:to error:NULL])
+            [fm copyItemAtPath:[skeleton stringByAppendingPathComponent:item] toPath:to error:NULL];
+    }
+
+    /* AppData: a directory there, or with the option off a link to a folder that stays in the wrapper */
+    NSString *appData = [data stringByAppendingPathComponent:@"AppData"];
+    NSString *inWrapper = [users stringByAppendingPathComponent:@".AppData"];
+    if (AppDataInSupport(w.config))
+    {
+        if (IsLink(appData))
+        {
+            NSString *from = [fm destinationOfSymbolicLinkAtPath:appData error:NULL];
+            [fm removeItemAtPath:appData error:NULL];
+            [fm createDirectoryAtPath:appData withIntermediateDirectories:NO attributes:nil error:NULL];
+            for (NSString *source in @[ from ?: inWrapper, inWrapper ])
+                for (NSString *item in [fm contentsOfDirectoryAtPath:source error:NULL])
+                    [fm moveItemAtPath:[source stringByAppendingPathComponent:item]
+                                toPath:[appData stringByAppendingPathComponent:item] error:NULL];
+        }
+        else if (![fm attributesOfItemAtPath:appData error:NULL])
+            [fm createDirectoryAtPath:appData withIntermediateDirectories:NO attributes:nil error:NULL];
+    }
+    else
+        LinkFolder(appData, inWrapper);
+
+    /* Documents: the Mac's, or with the option on a directory there */
+    NSString *docs = [data stringByAppendingPathComponent:@"Documents"];
+    NSString *mac = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if ([w.config[kDocumentsInSupportKey] boolValue])
+    {
+        if (IsLink(docs)) [fm removeItemAtPath:docs error:NULL];
+        [fm createDirectoryAtPath:docs withIntermediateDirectories:NO attributes:nil error:NULL];
+    }
+    else if (!IsLink(docs) || ![[fm destinationOfSymbolicLinkAtPath:docs error:NULL] isEqual:mac])
+    {
+        /* what the program saved in a directory there stays, under another name */
+        if (!IsLink(docs) && [fm contentsOfDirectoryAtPath:docs error:NULL].count)
+        {
+            NSString *kept = [data stringByAppendingPathComponent:@"Documents (Application Support)"];
+            for (int i = 2; [fm attributesOfItemAtPath:kept error:NULL]; i++)
+                kept = [data stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"Documents (Application Support %d)", i]];
+            [fm moveItemAtPath:docs toPath:kept error:NULL];
+        }
+        else
+            [fm removeItemAtPath:docs error:NULL];
+        [fm createSymbolicLinkAtPath:docs withDestinationPath:mac error:NULL];
+    }
+
+    /* the Mac's other folders, where there is nothing yet */
+    NSDictionary *macFolders = @{ @"Downloads" : @(NSDownloadsDirectory), @"Music" : @(NSMusicDirectory),
+                                  @"Pictures" : @(NSPicturesDirectory), @"Videos" : @(NSMoviesDirectory) };
+    for (NSString *name in macFolders)
+    {
+        NSString *folder = [data stringByAppendingPathComponent:name];
+        NSString *target = NSSearchPathForDirectoriesInDomains([macFolders[name] unsignedIntegerValue],
+                                                               NSUserDomainMask, YES).firstObject;
+        if (target && ![fm attributesOfItemAtPath:folder error:NULL])
+            [fm createSymbolicLinkAtPath:folder withDestinationPath:target error:NULL];
+    }
+}
+
+/* Puts the user folders where the options say: ApplyProfile() for the Wineskin user; for a prefix
+   with a user folder of another name, each user's AppData and Documents folders. */
 static void ApplyDataFolders(Wrapper *w)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *users = [[w driveCPath] stringByAppendingPathComponent:@"users"];
+
+    if ([w usesWineskinUser])
+    {
+        ApplyProfile(w);
+        return;
+    }
     BOOL appData = AppDataInSupport(w.config), documents = [w.config[kDocumentsInSupportKey] boolValue];
     NSString *data = (appData || documents) ? DataFolderPath(w) : nil;
 
@@ -1309,6 +1472,7 @@ int main(int argc, const char *argv[])
             Wrapper *w = [[Wrapper alloc] init];
             NSMutableArray *args = [NSMutableArray array];
             for (int i = 2; i < argc; i++) [args addObject:@(argv[i])];
+            if ([w prefixExists]) ApplyDataFolders(w);
             NSTask *task = [[NSTask alloc] init];
             task.launchPath = [w wineBinary];
             task.arguments = args;
@@ -1322,6 +1486,7 @@ int main(int argc, const char *argv[])
         if (argc > 1 && !strcmp(argv[1], "--create-prefix")) {
             Wrapper *w = [[Wrapper alloc] init];
             if ([w prefixExists]) return 0;
+            keepUserFolderInPrefix = YES;
             [[NSFileManager defaultManager] createDirectoryAtPath:w.logsPath withIntermediateDirectories:YES attributes:nil error:NULL];
             NSTask *task = StartWine(w, @[ @"wineboot", @"--init" ], nil, @"Prefix Creation");
             [task waitUntilExit];

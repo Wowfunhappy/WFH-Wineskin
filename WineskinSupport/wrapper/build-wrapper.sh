@@ -29,5 +29,46 @@ cp "$HERE/Wineskin.icns" "$APP/Contents/Resources/Blank.icns"
 echo "### prefix"
 "$APP/Contents/MacOS/Wineskin" --create-prefix || { echo "the prefix could not be created; see $APP/Contents/SharedSupport/Logs" >&2; exit 1; }
 rm -rf "$APP/Contents/SharedSupport/Logs"
+# The prefix is everyone's: nothing in it may name the person or the place it was built by or in.
+# - The Windows user's folder, as Wine made it, becomes users\Default, which the launcher fills a
+#   person's own folder from (ApplyProfile() in src/main.m); Wine's links to the builder's Documents,
+#   Music and so on go.
+# - The registry's list of the fonts on the builder's Mac goes (Wine lists a Mac's fonts at each
+#   start), and the wrapper's place on the builder's disk becomes /Applications.
+USERS="$APP/Contents/SharedSupport/prefix/drive_c/users"
+rm -rf "$USERS/Default"
+mv "$USERS/Wineskin" "$USERS/Default"
+find "$USERS" -type l -delete
+/usr/bin/python - "$APP" <<'PYTHON'
+import os, re, sys
+app = os.path.abspath(sys.argv[1])
+prefix = os.path.join(app, 'Contents', 'SharedSupport', 'prefix')
+here = ('Z:' + app.replace('/', '\\\\')).encode('utf-8')
+there = ('Z:\\\\Applications\\\\' + os.path.basename(app)).encode('utf-8')
+font_key = re.compile(br"\[.*Fonts")
+mac_file = re.compile(br'"[^"]*"="Z:\\\\')
+for name in ('system.reg', 'user.reg', 'userdef.reg'):
+    path = os.path.join(prefix, name)
+    with open(path, 'rb') as f:
+        lines = f.read().split(b'\n')
+    out = []
+    fonts = False
+    for line in lines:
+        if line.startswith(b'['):
+            fonts = bool(font_key.match(line))
+        if fonts and mac_file.match(line) and here not in line:
+            continue
+        out.append(line.replace(here, there))
+    with open(path, 'wb') as f:
+        f.write(b'\n'.join(out))
+PYTHON
+BUILDER="$(id -un)"
+if grep -rIl --exclude-dir=dosdevices -e "$BUILDER" "$APP/Contents/SharedSupport" "$APP/Contents/Info.plist" >/dev/null 2>&1 \
+        || [ -n "$(find "$APP/Contents/SharedSupport" -type l ! -path '*/dosdevices/*' | head -1)" ]; then
+    echo "the wrapper's prefix names its builder ($BUILDER):" >&2
+    grep -rIl --exclude-dir=dosdevices -e "$BUILDER" "$APP/Contents/SharedSupport" "$APP/Contents/Info.plist" | head -5 >&2
+    find "$APP/Contents/SharedSupport" -type l ! -path '*/dosdevices/*' | head -5 >&2
+    exit 1
+fi
 du -sh "$APP"
 echo "### wrapper assembled -> $APP"
