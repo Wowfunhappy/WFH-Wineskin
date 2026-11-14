@@ -423,10 +423,13 @@ static inline bool wined3d_fence_supported(const struct wined3d_gl_info *gl_info
 /* Checking of API calls */
 /* --------------------- */
 #ifndef WINE_NO_DEBUG_MSGS
+/* WINESKIN: on warn+d3d, not err+d3d: glGetError() waits for macOS's multithreaded OpenGL engine to run
+ * every queued command, and a check after each call halves a game's frame rate whenever errors are
+ * logged (a wrapper's logging option, err+all). */
 #define checkGLcall(A)                                              \
     do                                                              \
     {                                                               \
-        if (__WINE_IS_DEBUG_ON(_ERR, &__wine_dbch_d3d)              \
+        if (__WINE_IS_DEBUG_ON(_WARN, &__wine_dbch_d3d) /* WINESKIN */ \
                 && !gl_info->supported[ARB_DEBUG_OUTPUT])           \
             wined3d_check_gl_call(gl_info, __FILE__, __LINE__, A);  \
     } while(0)
