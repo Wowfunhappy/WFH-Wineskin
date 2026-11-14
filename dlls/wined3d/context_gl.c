@@ -4615,6 +4615,38 @@ static void wined3d_context_gl_draw_primitive_arrays(struct wined3d_context_gl *
 
     ops = &gl_info->ffp_attrib_ops;
 
+    /* WINESKIN: NVIDIA's driver on OS X 10.9 numbers the vertices of an indexed draw 0, 1, 2... in
+     * gl_VertexID while no vertex attribute array is enabled; with one enabled, any one, gl_VertexID
+     * is the index (~/WineskinTests/perf/tools/vertexid). A shader that takes everything from
+     * buffers by vertex ID is drawn with an index buffer and no input layout: Control's user
+     * interface draws its text that way, and every glyph landed on the wrong rectangle. For such a
+     * draw an array that no input of the vertex shader reads is enabled: the first byte of the
+     * index buffer, the same for every vertex and instance. */
+    if (idx_size && !context_gl->c.numbered_array_mask && state->index_buffer
+            && state->index_buffer->buffer_object && gl_info->supported[ARB_INSTANCED_ARRAYS])
+    {
+        const struct wined3d_bo_gl *index_bo = wined3d_bo_gl(state->index_buffer->buffer_object);
+        uint32_t unused = context_gl->default_attrib_value_set
+                & wined3d_mask_from_size(gl_info->limits.vertex_attribs);
+        unsigned int dummy_array = unused ? wined3d_log2i(unused) : gl_info->limits.vertex_attribs - 1;
+
+        GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, index_bo->id));
+        GL_EXTCALL(glVertexAttribPointer(dummy_array, 1, GL_UNSIGNED_BYTE, GL_FALSE, 0,
+                (const void *)index_bo->b.buffer_offset));
+        GL_EXTCALL(glVertexAttribDivisor(dummy_array, 0x7fffffff));
+        GL_EXTCALL(glEnableVertexAttribArray(dummy_array));
+        context_gl->c.numbered_array_mask |= 1u << dummy_array;
+        wined3d_context_gl_draw_primitive_arrays(context_gl, state, idx_data, idx_size, base_vertex_idx,
+                start_idx, count, start_instance, instance_count);
+        context_gl->c.numbered_array_mask &= ~(1u << dummy_array);
+        GL_EXTCALL(glDisableVertexAttribArray(dummy_array));
+        GL_EXTCALL(glVertexAttribDivisor(dummy_array, 0));
+        GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, 0));
+        context_gl->stale_attrib_pointers |= 1u << dummy_array;
+        checkGLcall("indexed draw without vertex attribute arrays");
+        return;
+    }
+
     indices = (const char *)idx_data + idx_size * start_idx;
 
     if (!instance_count)
