@@ -1181,6 +1181,49 @@ static void x8_d24_unorm_download(const BYTE *src, BYTE *dst,
     }
 }
 
+/* WINESKIN: Direct3D's D24_UNORM_S8_UINT has the depth in a texel's low 24
+ * bits and the stencil in the high 8; OpenGL's GL_UNSIGNED_INT_24_8 has the
+ * depth in the high 24 and the stencil in the low 8. */
+static void d24_unorm_s8_uint_upload(const BYTE *src, BYTE *dst,
+        unsigned int src_row_pitch, unsigned int src_slice_pitch,
+        unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth)
+{
+    unsigned int x, y, z;
+
+    for (z = 0; z < depth; ++z)
+    {
+        for (y = 0; y < height; ++y)
+        {
+            const DWORD *source = (const DWORD *)(src + z * src_slice_pitch + y * src_row_pitch);
+            DWORD *dest = (DWORD *)(dst + z * dst_slice_pitch + y * dst_row_pitch);
+
+            for (x = 0; x < width; ++x)
+                dest[x] = source[x] << 8 | source[x] >> 24;
+        }
+    }
+}
+
+static void d24_unorm_s8_uint_download(const BYTE *src, BYTE *dst,
+        unsigned int src_row_pitch, unsigned int src_slice_pitch,
+        unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth)
+{
+    unsigned int x, y, z;
+
+    for (z = 0; z < depth; ++z)
+    {
+        for (y = 0; y < height; ++y)
+        {
+            const DWORD *source = (const DWORD *)(src + z * src_slice_pitch + y * src_row_pitch);
+            DWORD *dest = (DWORD *)(dst + z * dst_slice_pitch + y * dst_row_pitch);
+
+            for (x = 0; x < width; ++x)
+                dest[x] = source[x] >> 8 | source[x] << 24;
+        }
+    }
+}
+
 /* We intentionally don't support WINED3DFMT_D32_UNORM. No hardware driver
  * supports it on d3d9, and applications get confused when we do.
  *
@@ -1693,11 +1736,18 @@ static const struct wined3d_format_texture_info format_texture_info[] =
             WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING | WINED3D_FORMAT_CAP_FILTERING
             | WINED3D_FORMAT_CAP_DEPTH_STENCIL,
             ARB_DEPTH_TEXTURE,          NULL},
+    /* WINESKIN: upstream's entry converts nothing:
     {WINED3DFMT_D24_UNORM_S8_UINT,      GL_DEPTH24_STENCIL8,              GL_DEPTH24_STENCIL8,                    0,
             GL_DEPTH_STENCIL,           GL_UNSIGNED_INT_24_8,             0,
             WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING | WINED3D_FORMAT_CAP_FILTERING
             | WINED3D_FORMAT_CAP_DEPTH_STENCIL,
-            EXT_PACKED_DEPTH_STENCIL,   NULL},
+            EXT_PACKED_DEPTH_STENCIL,   NULL}, */
+    /* WINESKIN: see d24_unorm_s8_uint_upload(). */
+    {WINED3DFMT_D24_UNORM_S8_UINT,      GL_DEPTH24_STENCIL8,              GL_DEPTH24_STENCIL8,                    0,
+            GL_DEPTH_STENCIL,           GL_UNSIGNED_INT_24_8,             4,
+            WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING | WINED3D_FORMAT_CAP_FILTERING
+            | WINED3D_FORMAT_CAP_DEPTH_STENCIL,
+            EXT_PACKED_DEPTH_STENCIL,   d24_unorm_s8_uint_upload,         d24_unorm_s8_uint_download},
     {WINED3DFMT_X8D24_UNORM,            GL_DEPTH_COMPONENT,               GL_DEPTH_COMPONENT,                     0,
             GL_DEPTH_COMPONENT,         GL_UNSIGNED_INT,                  4,
             WINED3D_FORMAT_CAP_DEPTH_STENCIL,
