@@ -29,5 +29,9 @@ done < "$MEDIA"
 cp -R "$WS_DEPS/lib/gstreamer-1.0" "$ENGINE/Contents/Resources/Engine/lib/"
 mkdir -p "$ENGINE/Contents/Resources/Engine/libexec/gstreamer-1.0"
 cp "$WS_DEPS/libexec/gstreamer-1.0/gst-plugin-scanner" "$ENGINE/Contents/Resources/Engine/libexec/gstreamer-1.0/"
+# The Windows modules without their debug information, which is three quarters of their size and which
+# a prefix would hold a second time; the build trees keep the modules that have it.
+/usr/bin/python "$HERE/strip-pe.py" "$ENGINE/Contents/Resources/Engine/lib/wine/x86_64-windows" \
+    "$ENGINE/Contents/Resources/Engine/lib/wine/i386-windows"
 du -sh "$ENGINE"
 echo "### engine staged -> $ENGINE"

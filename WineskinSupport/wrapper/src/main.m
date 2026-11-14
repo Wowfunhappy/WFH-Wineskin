@@ -4,7 +4,8 @@
  * One app bundle is the whole wrapper:
  *   Contents/MacOS/Wineskin                 this launcher
  *   Contents/Resources/Engine/              the Wine installation (bin/wine runs 32- and 64-bit programs)
- *   Contents/SharedSupport/prefix/          the Windows environment (WINEPREFIX), created on first use
+ *   Contents/SharedSupport/prefix/          the Windows environment (WINEPREFIX); the build makes it, and a
+ *                                           wrapper without one makes it on first use
  *   Contents/SharedSupport/Wineskin.plist   the program to run and the wrapper's options
  *   Contents/SharedSupport/Logs/            the output of the last run
  *
@@ -1310,6 +1311,21 @@ int main(int argc, const char *argv[])
             [task launch];
             [task waitUntilExit];
             return task.terminationStatus;
+        }
+        /* Wineskin --create-prefix makes the wrapper's Windows environment without showing anything:
+           the build does this, so that a new wrapper opens ready. */
+        if (argc > 1 && !strcmp(argv[1], "--create-prefix")) {
+            Wrapper *w = [[Wrapper alloc] init];
+            if ([w prefixExists]) return 0;
+            [[NSFileManager defaultManager] createDirectoryAtPath:w.logsPath withIntermediateDirectories:YES attributes:nil error:NULL];
+            NSTask *task = StartWine(w, @[ @"wineboot", @"--init" ], nil, @"Prefix Creation");
+            [task waitUntilExit];
+            WaitForWineserver(w);
+            if (![w prefixExists]) return 1;
+            KeepDesktopInPrefix(w);
+            ApplyRegistryOptions(w, [w.config[kRetinaModeKey] boolValue]);
+            WaitForWineserver(w);
+            return 0;
         }
         BOOL optionHeld = (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlternate) != 0;
         for (int i = 1; i < argc; i++)

@@ -5,7 +5,8 @@
 # Update wrappers made from WFH Wineskin.app to the engine and launcher of this build, preserving each
 # wrapper's Windows environment, settings, name and icon. Every wrapper carries its own engine; this
 # replaces that copy, then has Wine update the wrapper's prefix, which refreshes the files a prefix
-# copies from its engine (the visual style, placeholder DLLs, registry defaults).
+# takes from its engine (the visual style, registry defaults, and the system modules, which become hard
+# links to the engine's so that the wrapper holds each once).
 #
 #   Update Existing Wrappers.command                        choose wrappers in a dialog
 #   Update Existing Wrappers.command A.app B.app ...        update the named wrappers
@@ -149,7 +150,10 @@ do
 		exclude_options+=("--exclude=/$item")
 	done
 
-	rsync -a --delete "${exclude_options[@]}" "$template_contents/" "$app_contents/"
+	# The engine is stored with HFS+ compression, which ditto keeps and rsync does not.
+	rsync -a --delete "${exclude_options[@]}" --exclude=/Resources/Engine "$template_contents/" "$app_contents/"
+	rm -rf "$engine"
+	ditto --hfsCompression "$template_contents/Resources/Engine" "$engine"
 
 	# Info.plist is the template's with the wrapper's own name and identifier (a wrapper with no
 	# program has none; the wrapper sets it from its program at its next launch).
