@@ -764,8 +764,16 @@ struct delay_copy
     struct list entry;
     WCHAR *src;
     WCHAR *dest;
+    /* WINESKIN: for a module whose file in the prefix stands for the engine's (install_fake_dll()),
+     * what that file holds: the copy is such a file too. */
+    char   engine_text[320];
+    int    engine_text_len;
     WCHAR  data[];
 };
+
+/* WINESKIN: the stand-in text of the module that register_fake_dll() is registering, if it has one. */
+static const char *registered_engine_text;
+static int registered_engine_text_len;
 
 struct dll_data
 {
@@ -816,9 +824,16 @@ static BOOL CALLBACK register_manifest( HMODULE module, const WCHAR *type, WCHAR
                 struct delay_copy *add = malloc( offsetof( struct delay_copy,
                                                            data[src_len + 1 + dest_len + 2 * namelen + 1] ));
                 add->src = add->data;
+                add->engine_text_len = 0; /* WINESKIN */
                 memcpy( add->src, dll_data->src, src_len * sizeof(WCHAR) );
                 if (!file_count++)
                 {
+                    /* WINESKIN: the module itself */
+                    if (registered_engine_text && registered_engine_text_len <= sizeof(add->engine_text))
+                    {
+                        memcpy( add->engine_text, registered_engine_text, registered_engine_text_len );
+                        add->engine_text_len = registered_engine_text_len;
+                    }
                     add->src[src_len] = 0;
                     if ((p = wcsrchr( dll_data->src, '\\' ))) src_len = p + 1 - dll_data->src;
                 }
@@ -826,6 +841,21 @@ static BOOL CALLBACK register_manifest( HMODULE module, const WCHAR *type, WCHAR
                 {
                     MultiByteToWideChar( CP_UTF8, 0, name.ptr, name.len, add->src + src_len, namelen );
                     add->src[src_len + namelen] = 0;
+                    /* WINESKIN: another module of the same directory: the same text with its name */
+                    if (registered_engine_text)
+                    {
+                        int dir_len = registered_engine_text_len - 1;
+
+                        while (dir_len > 0 && registered_engine_text[dir_len - 1] != '/') dir_len--;
+                        if (dir_len && dir_len + name.len + 1 <= sizeof(add->engine_text)
+                                && !memchr( name.ptr, '/', name.len ) && !memchr( name.ptr, '\\', name.len ))
+                        {
+                            memcpy( add->engine_text, registered_engine_text, dir_len );
+                            memcpy( add->engine_text + dir_len, name.ptr, name.len );
+                            add->engine_text[dir_len + name.len] = '\n';
+                            add->engine_text_len = dir_len + name.len + 1;
+                        }
+                    }
                 }
                 add->dest = add->src + wcslen(add->src) + 1;
                 memcpy( add->dest, dest, dest_len * sizeof(WCHAR) );
@@ -1012,7 +1042,10 @@ static int install_fake_dll( WCHAR *dest, WCHAR *file, BOOL delete, struct list 
                 if (ok)
                 {
                     TRACE( "%s -> %s (engine file)\n", debugstr_w(file), debugstr_w(dest) );
+                    registered_engine_text = text;
+                    registered_engine_text_len = text_len;
                     register_fake_dll( dest, data, size, delay_copy );
+                    registered_engine_text = NULL;
                     *destname = 0;
                     *end = 0;
                     return ret;
@@ -1054,6 +1087,20 @@ static void delay_copy_files( struct list *delay_copy )
     LIST_FOR_EACH_ENTRY_SAFE( copy, next, delay_copy, struct delay_copy, entry )
     {
         list_remove( &copy->entry );
+        /* WINESKIN: a module that the prefix has a stand-in for gets a stand-in here too */
+        if (copy->engine_text_len)
+        {
+            h = create_dest_file( copy->dest, FALSE );
+            if (h && h != INVALID_HANDLE_VALUE)
+            {
+                ret = (WriteFile( h, copy->engine_text, copy->engine_text_len, &written, NULL )
+                       && written == copy->engine_text_len);
+                CloseHandle( h );
+                if (!ret) DeleteFileW( copy->dest );
+            }
+            free( copy );
+            continue;
+        }
         ret = read_file( copy->src, &data, &size );
         if (ret != 1)
         {

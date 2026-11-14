@@ -4059,12 +4059,12 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
  * contents of a packed file are kept, unpacked once by whichever process first needs them, in a
  * store that every wrapper of the user shares, under the hash's name:
  *
- *     ~/Library/Caches/WFH Wineskin/Files/<first two digits of the hash>/<hash>
+ *     ~/Library/Caches/Wineskin/Files/<first two digits of the hash>/<hash>
  *
  * A file there is whole (it is renamed into place), read-only, and has the packed file's
  * modification time; a handle to it never has write access. Opening a packed file to read it opens the file in the store
- * (get_nt_and_unix_names(), open_unix_file()); a directory entry shows the size of the contents
- * (get_dir_data_entry()). Only files below the engine's module and data directories are looked
+ * (get_nt_and_unix_names(), open_unix_file(), and read_nls_file() in env.c); a directory entry
+ * shows the size of the contents (get_dir_data_entry()). Only files below the engine's module and data directories are looked
  * at. The store can be deleted at any time. */
 #ifdef __APPLE__
 static const char packed_file_magic[24] = "Wineskin packed file 1\n";
@@ -4194,7 +4194,7 @@ done:
 /* The path of the file that holds the contents of the packed file at "path", unpacking them
  * first if the store does not have them; NULL if "path" is not a packed file, or its contents
  * are not to be had. */
-static char *get_unpacked_file_path( const char *path )
+char *get_unpacked_file_path( const char *path )
 {
     static const char hex[] = "0123456789abcdef";
     static LONG counter;
@@ -4211,7 +4211,7 @@ static char *get_unpacked_file_path( const char *path )
         name[2 * i + 1] = hex[header.hash[i] & 15];
     }
     name[64] = 0;
-    if (asprintf( &dir, "%s/Library/Caches/WFH Wineskin/Files/%.2s", home, name ) == -1)
+    if (asprintf( &dir, "%s/Library/Caches/Wineskin/Files/%.2s", home, name ) == -1)
     {
         dir = NULL;
         goto done;
@@ -4278,7 +4278,7 @@ static void set_packed_file_size( const char *path, struct stat *st )
     if (read_packed_file_header( path, &header, NULL )) st->st_size = get_packed_file_size( &header );
 }
 #else
-static char *get_unpacked_file_path( const char *path ) { return NULL; }
+char *get_unpacked_file_path( const char *path ) { return NULL; }
 static void set_packed_file_size( const char *path, struct stat *st ) {}
 #endif
 

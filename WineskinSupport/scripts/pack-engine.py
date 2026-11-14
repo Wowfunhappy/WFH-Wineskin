@@ -1,6 +1,6 @@
 #!/usr/bin/python
 """pack-engine.py [-u] [-n] <Engine directory or file>... -- stores the engine's Windows modules
-(lib/wine/*-windows) and .NET runtime (share/wine/mono) compressed, each file in place under its own name: a
+(lib/wine/*-windows), .NET runtime (share/wine/mono) and locale data (share/wine/nls) compressed, each file in place under its own name: a
 64-byte header (the magic, the size of the contents, their SHA-256) and the contents as a zlib stream. ntdll
 reads such a file from the store of unpacked contents that all wrappers share (dlls/ntdll/unix/file.c, "packed
 files"). A file keeps its modification time; a file that is packed already, or that would not get smaller, is
@@ -14,15 +14,19 @@ import hashlib, os, struct, sys, zlib
 
 MAGIC = b'Wineskin packed file 1\n'.ljust(24, b'\0')
 
+# wineserver reads this one itself (server/unicode.c).
+PLAIN = ('l_intl.nls',)
+
 def packed_dirs(engine):
     wine = os.path.join(engine, 'lib', 'wine')
     if os.path.isdir(wine):
         for name in sorted(os.listdir(wine)):
             if name.endswith('-windows'):
                 yield os.path.join(wine, name)
-    mono = os.path.join(engine, 'share', 'wine', 'mono')
-    if os.path.isdir(mono):
-        yield mono
+    for name in ('mono', 'nls'):
+        directory = os.path.join(engine, 'share', 'wine', name)
+        if os.path.isdir(directory):
+            yield directory
 
 def files(arguments):
     for argument in arguments:
@@ -33,7 +37,7 @@ def files(arguments):
             for root, _, names in os.walk(directory):
                 for name in sorted(names):
                     path = os.path.join(root, name)
-                    if os.path.isfile(path) and not os.path.islink(path):
+                    if os.path.isfile(path) and not os.path.islink(path) and name not in PLAIN:
                         yield path
 
 def without_link_time(data):

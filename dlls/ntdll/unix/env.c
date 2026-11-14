@@ -128,6 +128,16 @@ static void *read_nls_file( const char *name )
 
     if (asprintf( &path, "%s/nls/%s", dir, name ) == -1) return NULL;
 
+    /* WINESKIN: see "packed files" in file.c */
+    {
+        char *unpacked = get_unpacked_file_path( path );
+
+        if (unpacked)
+        {
+            free( path );
+            path = unpacked;
+        }
+    }
     if ((fd = open( path, O_RDONLY )) != -1)
     {
         fstat( fd, &st );

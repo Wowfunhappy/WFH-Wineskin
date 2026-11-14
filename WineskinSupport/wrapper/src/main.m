@@ -700,6 +700,26 @@ static void MatchFontSmoothing(Wrapper *w)
     }
 }
 
+/* The engine's modules are stored compressed, and Wine keeps what it unpacks in a store that all
+   wrappers share (~/Library/Caches/Wineskin/Files; "packed files" in dlls/ntdll/unix/file.c). Once
+   a day, a launch removes the files there that nothing has read for 30 days; Wine unpacks a file
+   again when it is needed. The removal runs on its own and is not waited for. */
+static void PruneUnpackedFiles(void)
+{
+    NSString *store = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/Wineskin/Files"];
+    NSString *stamp = [store stringByAppendingPathComponent:@".pruned"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDate *last = [fm attributesOfItemAtPath:stamp error:NULL][NSFileModificationDate];
+
+    if (![fm fileExistsAtPath:store] || (last && -[last timeIntervalSinceNow] < 24 * 60 * 60)) return;
+    [fm createFileAtPath:stamp contents:[NSData data] attributes:nil];
+    [fm setAttributes:@{ NSFileModificationDate : [NSDate date] } ofItemAtPath:stamp error:NULL];
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/find";
+    task.arguments = @[ store, @"-type", @"f", @"-atime", @"+30", @"!", @"-name", @".pruned", @"-delete" ];
+    @try { [task launch]; } @catch (NSException *e) { }
+}
+
 /* Replace this process with Wine running the configured program. */
 static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 {
@@ -711,6 +731,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     ApplyDataFolders(w);
     MatchFontSmoothing(w);
     MatchBundleIcon(w);
+    PruneUnpackedFiles();
     NSMutableArray *args = [LoaderCommandForProgram(w, program, env) mutableCopy];
     [args addObject:program];
     NSString *argString = w.config[kArgumentsKey];
