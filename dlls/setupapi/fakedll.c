@@ -960,6 +960,61 @@ static int install_fake_dll( WCHAR *dest, WCHAR *file, BOOL delete, struct list 
     destname[len] = 0;
     if (!add_handled_dll( destname )) ret = -1;
 
+    /* WINESKIN: the module is installed as a hard link to the engine's file where that is possible
+     * (the prefix on the engine's volume), so that a wrapper holds it once; ntdll gives the prefix a
+     * copy of its own when the file is opened for writing (unshare_engine_file()). A file that is
+     * there and is not one of Wine's is kept, as below. */
+    if (ret != -1 && !delete)
+    {
+        HANDLE existing = CreateFileW( dest, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       NULL, OPEN_EXISTING, 0, NULL );
+        BOOL replace = TRUE, linked = FALSE;
+
+        if (existing != INVALID_HANDLE_VALUE)
+        {
+            HANDLE source = CreateFileW( file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         NULL, OPEN_EXISTING, 0, NULL );
+            BY_HANDLE_FILE_INFORMATION existing_info, source_info;
+
+            replace = is_fake_dll( existing );
+            /* already the engine's file: there is nothing to install */
+            if (source != INVALID_HANDLE_VALUE)
+            {
+                /* the two are on different drive letters, whose volume serial numbers differ even
+                 * on one volume; a file with the engine file's index, link count and size is it */
+                linked = GetFileInformationByHandle( existing, &existing_info )
+                        && GetFileInformationByHandle( source, &source_info )
+                        && existing_info.nNumberOfLinks > 1
+                        && existing_info.nNumberOfLinks == source_info.nNumberOfLinks
+                        && existing_info.nFileIndexHigh == source_info.nFileIndexHigh
+                        && existing_info.nFileIndexLow == source_info.nFileIndexLow
+                        && existing_info.nFileSizeHigh == source_info.nFileSizeHigh
+                        && existing_info.nFileSizeLow == source_info.nFileSizeLow;
+                CloseHandle( source );
+            }
+            CloseHandle( existing );
+        }
+        if (linked)
+        {
+            register_fake_dll( dest, data, size, delay_copy );
+            *destname = 0;
+            *end = 0;
+            return ret;
+        }
+        /* The old file goes first and the link takes its name: a link under another name could
+         * not be renamed or deleted while a process has the engine's file mapped. If the link
+         * cannot be made the module is copied, as below. */
+        if (replace && (existing == INVALID_HANDLE_VALUE || DeleteFileW( dest ))
+                && CreateHardLinkW( dest, file, NULL ))
+        {
+            TRACE( "%s -> %s (link)\n", debugstr_w(file), debugstr_w(dest) );
+            register_fake_dll( dest, data, size, delay_copy );
+            *destname = 0;
+            *end = 0;
+            return ret;
+        }
+    }
+
     if (ret != -1)
     {
         HANDLE h = create_dest_file( dest, delete );

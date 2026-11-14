@@ -4313,6 +4313,64 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
 }
 
 
+/* WINESKIN: a prefix has its copies of the engine's modules as hard links to them (setupapi's
+ * install_fake_dll()), so a wrapper holds each module once. Before a file is opened for writing,
+ * a link to an engine module becomes a file of its own: a program that changes or replaces a system
+ * file changes the prefix's file alone. */
+static void unshare_engine_file( const char *unix_name )
+{
+    static const char * const pe_dirs[] = { "x86_64-windows", "i386-windows" };
+    const char *base;
+    struct stat st, engine_st;
+    char *engine_name = NULL, *tmp_name = NULL, *buffer = NULL;
+    int in = -1, out = -1;
+    unsigned int i, j;
+    ssize_t count;
+    BOOL shared = FALSE;
+
+    if (lstat( unix_name, &st ) || !S_ISREG( st.st_mode ) || st.st_nlink < 2) return;
+    base = strrchr( unix_name, '/' );
+    base = base ? base + 1 : unix_name;
+
+    for (i = 0; dll_paths && dll_paths[i] && !shared; i++)
+    {
+        for (j = 0; j < ARRAY_SIZE(pe_dirs) && !shared; j++)
+        {
+            if (asprintf( &engine_name, "%s/%s/%s", dll_paths[i], pe_dirs[j], base ) == -1) return;
+            shared = !stat( engine_name, &engine_st ) && engine_st.st_dev == st.st_dev
+                     && engine_st.st_ino == st.st_ino;
+            free( engine_name );
+        }
+    }
+    if (!shared) return;
+
+    if (asprintf( &tmp_name, "%s.unshareXXXXXX", unix_name ) == -1) return;
+    if (!(buffer = malloc( 65536 ))) goto done;
+    if ((in = open( unix_name, O_RDONLY )) == -1) goto done;
+    if ((out = mkstemp( tmp_name )) == -1) goto done;
+    while ((count = read( in, buffer, 65536 )) > 0)
+    {
+        if (write( out, buffer, count ) != count)
+        {
+            count = -1;
+            break;
+        }
+    }
+    if (count < 0 || fchmod( out, st.st_mode & 0777 ) || rename( tmp_name, unix_name ))
+    {
+        WARN( "could not give %s its own copy\n", debugstr_a(unix_name) );
+        unlink( tmp_name );
+    }
+    else TRACE( "%s has its own copy\n", debugstr_a(unix_name) );
+
+done:
+    if (in != -1) close( in );
+    if (out != -1) close( out );
+    free( buffer );
+    free( tmp_name );
+}
+
+
 /******************************************************************************
  *              NtCreateFile   (NTDLL.@)
  */
@@ -4367,6 +4425,11 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     if (status == STATUS_SUCCESS)
     {
         name_hidden = is_hidden_file( unix_name );
+        /* WINESKIN: see unshare_engine_file() */
+        if (!created && ((access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED))
+                || disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE
+                || disposition == FILE_OVERWRITE_IF))
+            unshare_engine_file( unix_name );
         status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
                                  sharing, disposition, options, ea_buffer, ea_length );
     }
