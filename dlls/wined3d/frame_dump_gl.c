@@ -2,7 +2,8 @@
  * WINESKIN: a frame capture for debugging rendering on the OpenGL backend.
  *
  * With WINESKIN_D3D_FRAME_DUMP set to a directory (a Windows path, such as
- * Z:\tmp\dump), creating a file named "go" in it captures the next frame (a
+ * Z:\tmp\dump), creating a file named "go" in it captures the next frame, or
+ * as many frames as the number in the file, one after the other in one listing (a
  * file named "go-indirect" the frame after the next one that dispatches a
  * compute shader with indirect arguments):
  * - frame.txt lists the frame's draws and compute dispatches in order, with
@@ -71,6 +72,8 @@ static struct
     bool active;
     /* Waiting for a frame with an indirect dispatch, and having seen one. */
     bool armed, triggered;
+    unsigned int frames_left; /* frames still to capture after the current one */
+    bool ps_textures;
     FILE *log;
     unsigned int pass, draw, dispatch;
     struct dump_target target;
@@ -338,9 +341,10 @@ static void dump_buffer_words(struct wined3d_context_gl *context_gl, struct wine
     count = min(count, (buffer->resource.size - offset) / 4);
     /* The OpenGL buffer lags a constant buffer that programs load as uniforms (cb_uniforms_gl.c). */
     wined3d_bo_gl_update_stale(context_gl, bo_gl);
-    wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, bo_gl->id);
-    GL_EXTCALL(glGetBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset + offset, count * 4, words));
-    wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, 0);
+    /* through the copy binding, which no draw state uses */
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, bo_gl->id));
+    GL_EXTCALL(glGetBufferSubData(GL_COPY_READ_BUFFER, bo_gl->b.buffer_offset + offset, count * 4, words));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, 0));
     while (gl_info->gl_ops.gl.p_glGetError());
     fprintf(dump.log, " bo %u +%u:", bo_gl->id, offset);
     for (i = 0; i < count; ++i)
@@ -419,8 +423,16 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
         }
         else if (view->resource->type == WINED3D_RTYPE_BUFFER)
         {
-            fprintf(dump.log, "      t%u: buffer %p %s, %u bytes\n", i, view->resource,
+            fprintf(dump.log, "      t%u: buffer %p %s, %u bytes", i, view->resource,
                     debug_d3dformat(view->format->id), view->resource->size);
+            /* the buffer's first words, with the details of draws */
+            if (dump.all_details && type != WINED3D_SHADER_TYPE_COMPUTE && wined3d_context_gl_get_current())
+            {
+                fprintf(dump.log, ";");
+                dump_buffer_words(wined3d_context_gl_get_current(), buffer_from_resource(view->resource), 0, 40);
+            }
+            else
+                fprintf(dump.log, "\n");
         }
         else
         {
@@ -745,6 +757,12 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             }
         }
     }
+    /* The index buffer's first words, from the draw's first index. */
+    if (state->index_buffer)
+    {
+        fprintf(dump.log, "      indices (%s, offset %u):", debug_d3dformat(state->index_format), state->index_offset);
+        dump_buffer_words(context_gl, state->index_buffer, state->index_offset, 32);
+    }
     /* The byte code of the draw's shaders, each written once a frame. */
     for (i = 0; i < 3; ++i)
     {
@@ -768,6 +786,26 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
         }
     }
 
+    /* With WINESKIN_D3D_FRAME_DUMP_DETAILS=2, the pixel shader's first textures too (ps-t<name>.ppm, once a
+     * capture for each OpenGL texture). */
+    for (i = 0; dump.ps_textures && i < 4; ++i)
+    {
+        const struct wined3d_shader_resource_view *view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][i];
+        struct dump_target target;
+        char name[32];
+
+        if (!view || view->resource->type == WINED3D_RTYPE_BUFFER)
+            continue;
+        dump_get_target(&target, view->resource, view->desc.u.texture.level_idx, view->desc.u.texture.layer_idx, view->format);
+        sprintf(name, "ps-t%u", target.name);
+        sprintf(path, "%s\\%s.ppm", dump.dir, name);
+        if ((f = fopen(path, "rb")))
+        {
+            fclose(f);
+            continue;
+        }
+        dump_write(context_gl, &target, name);
+    }
     if (!files)
         return;
     for (i = 0; i < 4; ++i)
@@ -1103,6 +1141,13 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
                 back_buffer->resource.width, back_buffer->resource.height, desc->backbuffer_width,
                 desc->backbuffer_height, desc->windowed, desc->swap_effect);
         fprintf(dump.log, "present\n");
+        if (dump.frames_left)
+        {
+            /* the next frame goes on in the same listing */
+            --dump.frames_left;
+            fflush(dump.log);
+            return;
+        }
         fclose(dump.log);
         dump.log = NULL;
         dump.active = wined3d_gl_frame_dump_active = false;
@@ -1128,6 +1173,10 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
             dump.armed = wined3d_gl_frame_dump_active = true;
             return;
         }
+        /* a number in "go" is how many frames to capture */
+        dump.frames_left = 0;
+        if (fscanf(f, "%u", &dump.frames_left) == 1 && dump.frames_left)
+            --dump.frames_left;
         fclose(f);
         remove(path);
     }
@@ -1141,6 +1190,7 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
     memset(dump.near, 0, sizeof(dump.near));
     dump.near_vs = NULL;
     dump.all_details = !!getenv("WINESKIN_D3D_FRAME_DUMP_DETAILS");
+    dump.ps_textures = dump.all_details && atoi(getenv("WINESKIN_D3D_FRAME_DUMP_DETAILS")) >= 2;
     memset(&dump.target, 0, sizeof(dump.target));
     dump.active = wined3d_gl_frame_dump_active = true;
     dump.details_pass = ~0u;

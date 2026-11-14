@@ -215,7 +215,14 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
     if (!gl_info->supported[ARB_TEXTURE_VIEW])
     {
         context_release(context);
-        FIXME("OpenGL implementation does not support texture views.\n");
+        /* WINESKIN: what the view asks for */
+        /* FIXME("OpenGL implementation does not support texture views.\n"); */
+        FIXME("OpenGL implementation does not support texture views (texture %p %s %ux%u, %u levels, %u layers, target %#x;"
+                " view %s, target %#x, levels %u+%u, layers %u+%u).\n", texture_gl,
+                debug_d3dformat(texture_gl->t.resource.format->id), texture_gl->t.resource.width,
+                texture_gl->t.resource.height, texture_gl->t.level_count, texture_gl->t.layer_count,
+                texture_gl->target, debug_d3dformat(view_format->id), view_target, desc->u.texture.level_idx,
+                desc->u.texture.level_count, desc->u.texture.layer_idx, desc->u.texture.layer_count);
         return;
     }
 
