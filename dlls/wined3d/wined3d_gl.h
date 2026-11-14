@@ -755,6 +755,12 @@ struct wined3d_context_gl
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
      * ps_compile_args). */
     bool ps_coverage_test;
+    /* WINESKIN: the pixel shader's stores are its colour output (wined3d_state_uses_uav_store), and the
+     * layer of the view they are drawn into. */
+    bool ps_uav_store;
+    unsigned int uav_store_layer;
+    /* WINESKIN: the draw's geometry shader has a function (ps_compile_args.primitive_id). */
+    bool ps_gs_function;
     /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
     bool glsl_program_failed;
     /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */
@@ -1542,11 +1548,16 @@ void wined3d_gl_frame_dump_dispatch(struct wined3d_context_gl *context_gl, const
         const struct wined3d_dispatch_parameters *parameters, bool done);
 void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect);
+void wined3d_gl_frame_dump_copy(const struct wined3d_resource *dst, unsigned int dst_sub_resource_idx,
+        const struct wined3d_resource *src, unsigned int src_sub_resource_idx, uint32_t flags);
+void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int rt_count, uint32_t flags,
+        const struct wined3d_color *colour, float depth, unsigned int stencil);
 
 /* WINESKIN: unordered access views of graphics shaders as textures, without
  * ARB_shader_image_load_store (shader_glsl_declare_image_emulation). */
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         enum wined3d_shader_type shader_type, unsigned int sampler_count, unsigned int uav_idx);
+void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int layer, int first_primitive);
 void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
 const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_context_gl *context_gl,

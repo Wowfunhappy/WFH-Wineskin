@@ -3511,6 +3511,23 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         ds_info.layer_count = view_gl->v.layer_count;
     }
 
+    /* WINESKIN: the render target of a pixel shader whose stores are its
+     * colour output is a layer of the view they go to
+     * (wined3d_context_gl_draw_uav_store_layers). */
+    if (context_gl->ps_uav_store && wined3d_state_uses_uav_store(state, context->d3d_info))
+    {
+        const struct wined3d_unordered_access_view *uav = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]
+                [state->shader[WINED3D_SHADER_TYPE_PIXEL]->reg_maps.uav_store_idx];
+        const struct wined3d_texture *texture = texture_from_resource(uav->resource);
+
+        context_gl->blit_targets[0].resource = uav->resource;
+        context_gl->blit_targets[0].sub_resource_idx = (uav->desc.u.texture.layer_idx + context_gl->uav_store_layer)
+                * texture->level_count + uav->desc.u.texture.level_idx;
+        context_gl->blit_targets[0].layer_count = 1;
+        color_location = WINED3D_LOCATION_TEXTURE_RGB;
+        rt_mask = 1;
+    }
+
     wined3d_context_gl_apply_fbo_state(context_gl, GL_FRAMEBUFFER, context_gl->blit_targets, &ds_info,
             color_location, fb->depth_stencil ? fb->depth_stencil->resource->draw_binding : 0);
 
@@ -4144,7 +4161,10 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
 
     context->uses_fbo_attached_resources = 0;
 
-    if (!have_framebuffer_attachment(gl_info->limits.buffers, fb->render_targets, fb->depth_stencil))
+    /* WINESKIN: upstream's condition:
+    if (!have_framebuffer_attachment(gl_info->limits.buffers, fb->render_targets, fb->depth_stencil)) */
+    if (!have_framebuffer_attachment(gl_info->limits.buffers, fb->render_targets, fb->depth_stencil)
+            && !wined3d_state_uses_uav_store(state, context->d3d_info))
     {
         if (!gl_info->supported[ARB_FRAMEBUFFER_NO_ATTACHMENTS])
         {
@@ -4216,6 +4236,28 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         {
             wined3d_buffer_load_sysmem(buffer, context);
         }
+    }
+
+    /* WINESKIN: the pixel shader variant and the framebuffer follow whether
+     * the shader's stores are its colour output (wined3d_state_uses_uav_store);
+     * the variant also follows whether a geometry shader writes the primitive
+     * ID (struct ps_compile_args). */
+    if (wined3d_state_uses_uav_store(state, context->d3d_info) != context_gl->ps_uav_store)
+    {
+        context_gl->ps_uav_store = !context_gl->ps_uav_store;
+        context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+    }
+    if (context_gl->ps_uav_store)
+    {
+        context_gl->uav_store_layer = 0;
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+    }
+    if ((state->shader[WINED3D_SHADER_TYPE_GEOMETRY] && state->shader[WINED3D_SHADER_TYPE_GEOMETRY]->function)
+            != context_gl->ps_gs_function)
+    {
+        context_gl->ps_gs_function = !context_gl->ps_gs_function;
+        context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
     }
 
     for (i = 0, base = 0; i < ARRAY_SIZE(context->dirty_graphics_states); ++i)
@@ -4910,6 +4952,61 @@ static void wined3d_context_gl_set_restart_index(struct wined3d_context_gl *cont
     context_gl->restart_index_size = idx_size;
 }
 
+/* WINESKIN: draws for a pixel shader that writes a texture through an
+ * unordered access view, on OpenGL without images
+ * (wined3d_state_uses_uav_store): once for each layer of the view the stores
+ * can reach, with the layer as the render target and the shader variant of
+ * shader_glsl_declare_uav_store(). When every store goes to the layer of the
+ * primitive's ID and the draw is a plain triangle list, a layer's pass draws
+ * its one triangle. Blending doesn't apply to the stores. */
+static void wined3d_context_gl_draw_uav_store_layers(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, const struct wined3d_draw_parameters *parameters,
+        const void *idx_data, unsigned int idx_size)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &state->shader[WINED3D_SHADER_TYPE_PIXEL]->reg_maps;
+    struct wined3d_unordered_access_view *view
+            = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][reg_maps->uav_store_idx];
+    unsigned int layer_count = max(view->desc.u.texture.layer_count, 1), layer;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    bool single_triangles;
+
+    single_triangles = reg_maps->uav_store_mode == WINED3D_UAV_STORE_PRIMITIVE_ID && !parameters->indirect
+            && state->primitive_type == WINED3D_PT_TRIANGLELIST && !parameters->u.direct.instance_count
+            && !state->shader[WINED3D_SHADER_TYPE_GEOMETRY] && !state->shader[WINED3D_SHADER_TYPE_HULL];
+    if (reg_maps->uav_store_mode == WINED3D_UAV_STORE_CONST)
+        layer_count = min(layer_count, 32);
+
+    GL_EXTCALL(glDisablei(GL_BLEND, 0));
+    GL_EXTCALL(glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE));
+    for (layer = 0; layer < layer_count; ++layer)
+    {
+        if (reg_maps->uav_store_mode == WINED3D_UAV_STORE_CONST && !(reg_maps->uav_store_layers & (1u << layer)))
+            continue;
+        if (single_triangles && (layer + 1) * 3 > parameters->u.direct.index_count)
+            break;
+        context_gl->uav_store_layer = layer;
+        context_state_fb(&context_gl->c, state, STATE_FRAMEBUFFER);
+        wined3d_glsl_set_uav_store_layer(context_gl, layer, single_triangles ? layer : 0);
+        if (parameters->indirect)
+            wined3d_context_gl_draw_indirect(context_gl, state, &parameters->u.indirect, idx_size);
+        else if (single_triangles)
+            wined3d_context_gl_draw_primitive_arrays(context_gl, state, idx_data, idx_size,
+                    parameters->u.direct.base_vertex_idx, parameters->u.direct.start_idx + layer * 3, 3,
+                    parameters->u.direct.start_instance, parameters->u.direct.instance_count);
+        else
+            wined3d_context_gl_draw_primitive_arrays(context_gl, state, idx_data, idx_size,
+                    parameters->u.direct.base_vertex_idx, parameters->u.direct.start_idx,
+                    parameters->u.direct.index_count, parameters->u.direct.start_instance,
+                    parameters->u.direct.instance_count);
+    }
+    checkGLcall("draw into unordered access view layers");
+
+    context_gl->uav_store_layer = 0;
+    context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
+    context_invalidate_state(&context_gl->c, STATE_BLEND);
+    wined3d_unordered_access_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
+}
+
 /* Routine common to the draw primitive and draw indexed primitive routines */
 void draw_primitive(struct wined3d_device *device, const struct wined3d_state *state,
         const struct wined3d_draw_parameters *parameters)
@@ -5111,6 +5208,10 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     else if (so_emu.active && so_emu.skip)
     {
     }
+    else if (context_gl->ps_uav_store) /* WINESKIN */
+    {
+        wined3d_context_gl_draw_uav_store_layers(context_gl, state, parameters, idx_data, idx_size);
+    }
     else
     {
         wined3d_context_gl_draw_primitive_arrays(context_gl, state, idx_data, idx_size,
@@ -5124,7 +5225,8 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
         wined3d_gl_frame_dump_draw_done(context_gl, state);
 
-    /* WINESKIN: OpenGL without images has no barriers, and such draws write no views. */
+    /* WINESKIN: OpenGL without images has no barriers; a draw there writes a view as a render target
+     * (wined3d_context_gl_draw_uav_store_layers) or not at all. */
     if (context->uses_uavs && gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE])
     {
         GL_EXTCALL(glMemoryBarrier(GL_ALL_BARRIER_BITS));

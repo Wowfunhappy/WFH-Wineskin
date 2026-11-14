@@ -804,6 +804,8 @@ static void wined3d_cs_exec_clear(struct wined3d_cs *cs, const void *data)
     struct wined3d_device *device = cs->c.device;
     const struct wined3d_cs_clear *op = data;
 
+    if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
+        wined3d_gl_frame_dump_clear(&op->fb, op->rt_count, op->flags, &op->color, op->depth, op->stencil);
     device->blitter->ops->blitter_clear(device->blitter, device, op->rt_count, &op->fb,
             op->rect_count, op->rects, &op->draw_rect, op->flags, &op->color, op->depth, op->stencil);
 }
@@ -2792,6 +2794,9 @@ static void wined3d_cs_exec_blt_sub_resource(struct wined3d_cs *cs, const void *
 {
     const struct wined3d_cs_blt_sub_resource *op = data;
 
+    if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
+        wined3d_gl_frame_dump_copy(op->dst_resource, op->dst_sub_resource_idx,
+                op->src_resource, op->src_sub_resource_idx, op->flags);
     if (op->dst_resource->type == WINED3D_RTYPE_BUFFER)
     {
         wined3d_buffer_copy(buffer_from_resource(op->dst_resource), op->dst_box.left,

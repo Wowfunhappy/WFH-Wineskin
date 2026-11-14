@@ -10,7 +10,9 @@
  *   their shaders, the render target, and the textures the pixel or compute
  *   shader reads; draws to one render target in a row are a pass. After each
  *   draw come the samples it passed, the OpenGL draw buffers, color masks,
- *   depth state and program it ran with, and its OpenGL errors;
+ *   depth state and program it ran with, and its OpenGL errors. Copies
+ *   between textures and clears are listed where they happen ("copy:",
+ *   "clear:");
  * - pNNNN.ppm is the first render target (or the depth buffer) as each pass
  *   left it (pNNNN-K.ppm the other render targets), cNNNN-cbK.bin and
  *   cNNNN-tK.bin the constant buffers and buffer views a dispatch reads (at
@@ -18,6 +20,8 @@
  *   most 1920 pixels wide; float targets are tone-mapped (x / (1 + x)) and
  *   gamma-encoded. frame.txt has each image's range, mean and count of
  *   values that are not finite.
+ * WINESKIN_D3D_FRAME_DUMP_PROBE=<x>,<y> prints the colour targets' values at
+ * that pixel after each draw that changed them ("PROBE").
  * WINESKIN_D3D_FRAME_DUMP_NEAR=<depth> finds the draws that flood a shadow map:
  * a draw into a depth-only target reports how many texels of each quarter of
  * the target hold at least that depth when the counts change ("NEAR"). The
@@ -83,6 +87,9 @@ static struct
     GLuint query;
     bool query_active;
     bool near_counts, all_details;
+    bool probe;
+    unsigned int probe_x, probe_y;
+    float probe_values[4][4];
     unsigned int details_pass;
     const struct wined3d_shader *near_vs;
     float near_depth;
@@ -626,6 +633,8 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
         wined3d_gl_gpu_times_active = true;
 }
 
+static void dump_shader_code(const struct wined3d_state *state);
+
 void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         const struct wined3d_draw_parameters *parameters)
 {
@@ -677,6 +686,30 @@ void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const str
         dump_shader_resources(state, WINED3D_SHADER_TYPE_PIXEL);
     }
 
+    /* With the details, the shaders' byte code and the pixel pipeline's unordered access views are known
+     * of a draw that is skipped too. */
+    if (dump.all_details)
+    {
+        unsigned int u;
+
+        dump_shader_code(state);
+        for (u = 0; u < MAX_UNORDERED_ACCESS_VIEWS; ++u)
+        {
+            const struct wined3d_unordered_access_view *uav = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][u];
+
+            if (!uav)
+                continue;
+            if (uav->resource->type == WINED3D_RTYPE_BUFFER)
+                fprintf(dump.log, "      ps u%u: buffer %p %s, %u bytes\n", u, uav->resource,
+                        debug_d3dformat(uav->format->id), uav->resource->size);
+            else
+                fprintf(dump.log, "      ps u%u: texture %p %s as %s, %ux%ux%u, level %u, layers %u+%u\n", u, uav->resource,
+                        debug_d3dformat(uav->resource->format->id), debug_d3dformat(uav->format->id),
+                        uav->resource->width, uav->resource->height, uav->resource->depth,
+                        uav->desc.u.texture.level_idx, uav->desc.u.texture.layer_idx, uav->desc.u.texture.layer_count);
+        }
+    }
+
     /* Count the samples the draw passes, unless the application is counting. */
     {
         const struct wined3d_gl_info *gl_info = context_gl->gl_info;
@@ -698,6 +731,36 @@ void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const str
                 GL_EXTCALL(glGenQueries(1, &dump.query));
             GL_EXTCALL(glBeginQuery(GL_SAMPLES_PASSED, dump.query));
             dump.query_active = true;
+        }
+    }
+}
+
+/* Writes the byte code of the draw's shaders, each once a capture. */
+static void dump_shader_code(const struct wined3d_state *state)
+{
+    char path[MAX_PATH + 64];
+    unsigned int i;
+    FILE *f;
+
+    for (i = 0; i < 3; ++i)
+    {
+        static const enum wined3d_shader_type types[] = {WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_PIXEL,
+                WINED3D_SHADER_TYPE_GEOMETRY};
+        static const char * const names[] = {"vs", "ps", "gs"};
+        const struct wined3d_shader *shader = state->shader[types[i]];
+
+        if (!shader || !shader->byte_code)
+            continue;
+        sprintf(path, "%s\\%s-%p.dxbc", dump.dir, names[i], shader);
+        if ((f = fopen(path, "rb")))
+        {
+            fclose(f);
+            continue;
+        }
+        if ((f = fopen(path, "wb")))
+        {
+            fwrite(shader->byte_code, 1, shader->byte_code_size, f);
+            fclose(f);
         }
     }
 }
@@ -735,6 +798,13 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             fprintf(dump.log, "      vs cb%u: buffer %p, %u bytes, offset %u size %u, locations %#x;", i, cb->buffer,
                     cb->buffer->resource.size, cb->offset, cb->size, (unsigned int)cb->buffer->locations);
             dump_buffer_words(context_gl, cb->buffer, cb->offset, 32);
+            if (dump.ps_textures)
+            {
+                char name[32];
+
+                sprintf(name, "d%04u-vs-cb%u", dump.draw - 1, i);
+                dump_buffer_file(context_gl, cb->buffer, cb->offset, name);
+            }
         }
     }
     dump_shader_resources(state, WINED3D_SHADER_TYPE_VERTEX);
@@ -763,31 +833,10 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
         fprintf(dump.log, "      indices (%s, offset %u):", debug_d3dformat(state->index_format), state->index_offset);
         dump_buffer_words(context_gl, state->index_buffer, state->index_offset, 32);
     }
-    /* The byte code of the draw's shaders, each written once a frame. */
-    for (i = 0; i < 3; ++i)
-    {
-        static const enum wined3d_shader_type types[] = {WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_PIXEL,
-                WINED3D_SHADER_TYPE_GEOMETRY};
-        static const char * const names[] = {"vs", "ps", "gs"};
-        const struct wined3d_shader *shader = state->shader[types[i]];
-
-        if (!shader || !shader->byte_code)
-            continue;
-        sprintf(path, "%s\\%s-%p.dxbc", dump.dir, names[i], shader);
-        if ((f = fopen(path, "rb")))
-        {
-            fclose(f);
-            continue;
-        }
-        if ((f = fopen(path, "wb")))
-        {
-            fwrite(shader->byte_code, 1, shader->byte_code_size, f);
-            fclose(f);
-        }
-    }
+    dump_shader_code(state);
 
     /* With WINESKIN_D3D_FRAME_DUMP_DETAILS=2, the pixel shader's first textures too (ps-t<name>.ppm, once a
-     * capture for each OpenGL texture). */
+     * capture for each OpenGL texture), and the vertex shader's constant buffers (dNNNN-vs-cbK.bin). */
     for (i = 0; dump.ps_textures && i < 4; ++i)
     {
         const struct wined3d_shader_resource_view *view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][i];
@@ -909,6 +958,41 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
     }
     /* With WINESKIN_D3D_FRAME_DUMP_NEAR set, a draw into a depth-only target reports how many texels of each
      * quarter of the target hold at least the depth it names (counted on every 4th row and column). */
+    /* With WINESKIN_D3D_FRAME_DUMP_PROBE=<x>,<y>, the values of the first four colour targets at that pixel
+     * (counted from the target's first row) after each draw that changed one of them. */
+    if (dump.probe && !dump.target.depth)
+    {
+        GLint draw_fbo = 0, read_fbo = 0, read_buffer = 0;
+        float values[4][4];
+
+        memset(values, 0, sizeof(values));
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+        gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+        for (i = 0; i < 4; ++i)
+        {
+            if (!state->fb.render_targets[i] || state->fb.render_targets[i]->resource->type == WINED3D_RTYPE_BUFFER)
+                continue;
+            gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0 + i);
+            gl_info->gl_ops.gl.p_glReadPixels(dump.probe_x, dump.probe_y, 1, 1, GL_RGBA, GL_FLOAT, values[i]);
+        }
+        gl_info->gl_ops.gl.p_glReadBuffer(read_buffer);
+        gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        while (gl_info->gl_ops.gl.p_glGetError());
+        if (memcmp(values, dump.probe_values, sizeof(values)))
+        {
+            fprintf(dump.log, " PROBE");
+            for (i = 0; i < 4; ++i)
+            {
+                if (state->fb.render_targets[i])
+                    fprintf(dump.log, " %u:{%g %g %g %g}", i, values[i][0], values[i][1], values[i][2], values[i][3]);
+            }
+            fprintf(dump.log, ";");
+            memcpy(dump.probe_values, values, sizeof(values));
+        }
+    }
     if (dump.all_details)
     {
         dump_draw_details(context_gl, state, dump.details_pass != dump.pass);
@@ -1114,6 +1198,47 @@ void wined3d_gl_frame_dump_dispatch(struct wined3d_context_gl *context_gl, const
     ++dump.dispatch;
 }
 
+static unsigned int dump_resource_name(const struct wined3d_resource *resource)
+{
+    if (!resource || resource->type == WINED3D_RTYPE_BUFFER)
+        return 0;
+    return wined3d_texture_gl(texture_from_resource((struct wined3d_resource *)resource))->texture_rgb.name;
+}
+
+/* Prints a copy between resources. */
+void wined3d_gl_frame_dump_copy(const struct wined3d_resource *dst, unsigned int dst_sub_resource_idx,
+        const struct wined3d_resource *src, unsigned int src_sub_resource_idx, uint32_t flags)
+{
+    if (!dump.active || !dump.log || dst->type == WINED3D_RTYPE_BUFFER)
+        return;
+    fprintf(dump.log, "copy: texture %u (%s) sub-resource %u <- texture %u (%s) sub-resource %u, flags %#x\n",
+            dump_resource_name(dst), debug_d3dformat(dst->format->id), dst_sub_resource_idx,
+            dump_resource_name(src), debug_d3dformat(src->format->id), src_sub_resource_idx, flags);
+}
+
+/* Prints a clear. */
+void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int rt_count, uint32_t flags,
+        const struct wined3d_color *colour, float depth, unsigned int stencil)
+{
+    unsigned int i;
+
+    if (!dump.active || !dump.log)
+        return;
+    fprintf(dump.log, "clear: flags %#x", flags);
+    if (flags & WINED3DCLEAR_TARGET)
+    {
+        for (i = 0; i < rt_count; ++i)
+        {
+            if (fb->render_targets[i])
+                fprintf(dump.log, " %u:%u", i, dump_resource_name(fb->render_targets[i]->resource));
+        }
+        fprintf(dump.log, " colour {%g %g %g %g}", colour->r, colour->g, colour->b, colour->a);
+    }
+    if ((flags & (WINED3DCLEAR_ZBUFFER | WINED3DCLEAR_STENCIL)) && fb->depth_stencil)
+        fprintf(dump.log, " depth:%u depth %g stencil %u", dump_resource_name(fb->depth_stencil->resource), depth, stencil);
+    fprintf(dump.log, "\n");
+}
+
 void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect)
 {
@@ -1190,6 +1315,8 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
     memset(dump.near, 0, sizeof(dump.near));
     dump.near_vs = NULL;
     dump.all_details = !!getenv("WINESKIN_D3D_FRAME_DUMP_DETAILS");
+    dump.probe = getenv("WINESKIN_D3D_FRAME_DUMP_PROBE")
+            && sscanf(getenv("WINESKIN_D3D_FRAME_DUMP_PROBE"), "%u,%u", &dump.probe_x, &dump.probe_y) == 2;
     dump.ps_textures = dump.all_details && atoi(getenv("WINESKIN_D3D_FRAME_DUMP_DETAILS")) >= 2;
     memset(&dump.target, 0, sizeof(dump.target));
     dump.active = wined3d_gl_frame_dump_active = true;

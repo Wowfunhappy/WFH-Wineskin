@@ -1042,6 +1042,154 @@ static HRESULT shader_scan_output_signature(struct wined3d_shader *shader)
 }
 
 /* Note that this does not count the loop register as an address register. */
+/* WINESKIN: follows what a pixel shader's first temporary registers hold as
+ * far as moves of constants and of the primitive ID tell, to learn which
+ * layers the shader's stores into a texture view go to
+ * (wined3d_shader_reg_maps.uav_store_mode). What is known is dropped wherever
+ * control flow joins. */
+struct uav_store_tracker
+{
+    uint8_t kinds[64 * 4];
+    uint32_t values[64 * 4];
+    unsigned int primitive_id_register;
+    bool failed;
+};
+
+static void uav_store_tracker_source(const struct uav_store_tracker *tracker,
+        const struct wined3d_shader_src_param *src, unsigned int component, uint8_t *kind, uint32_t *value)
+{
+    unsigned int src_component = (src->swizzle >> (2 * component)) & 3;
+    unsigned int idx;
+
+    *kind = WINED3D_UAV_STORE_ANY;
+    *value = 0;
+    if (src->modifiers)
+        return;
+    switch (src->reg.type)
+    {
+        case WINED3DSPR_IMMCONST:
+            *kind = WINED3D_UAV_STORE_CONST;
+            *value = src->reg.u.immconst_data[src->reg.immconst_type == WINED3D_IMMCONST_SCALAR ? 0 : src_component];
+            break;
+
+        case WINED3DSPR_PRIMID:
+            *kind = WINED3D_UAV_STORE_PRIMITIVE_ID;
+            break;
+
+        case WINED3DSPR_INPUT:
+            if (!src->reg.idx[0].rel_addr && src->reg.idx[0].offset == tracker->primitive_id_register)
+                *kind = WINED3D_UAV_STORE_PRIMITIVE_ID;
+            break;
+
+        case WINED3DSPR_TEMP:
+            if ((idx = src->reg.idx[0].offset * 4 + src_component) < ARRAY_SIZE(tracker->kinds)
+                    && tracker->kinds[idx] != WINED3D_UAV_STORE_NONE)
+            {
+                *kind = tracker->kinds[idx];
+                *value = tracker->values[idx];
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void shader_track_uav_store(struct uav_store_tracker *tracker, struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_shader_instruction *ins)
+{
+    unsigned int i, c, idx;
+    uint32_t value[4];
+    uint8_t kind[4];
+
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_DCL_INPUT_PS_SGV:
+            if (ins->declaration.register_semantic.sysval_semantic == WINED3D_SIV_PRIMITIVE_ID)
+            {
+                tracker->primitive_id_register = ins->declaration.register_semantic.reg.reg.idx[0].offset;
+                reg_maps->primitive_id_input = 1;
+            }
+            return;
+
+        case WINED3DSIH_CALL:
+        case WINED3DSIH_CALLNZ:
+        case WINED3DSIH_CASE:
+        case WINED3DSIH_DEFAULT:
+        case WINED3DSIH_ELSE:
+        case WINED3DSIH_ENDIF:
+        case WINED3DSIH_ENDLOOP:
+        case WINED3DSIH_ENDREP:
+        case WINED3DSIH_ENDSWITCH:
+        case WINED3DSIH_LABEL:
+        case WINED3DSIH_LOOP:
+        case WINED3DSIH_REP:
+            memset(tracker->kinds, 0, sizeof(tracker->kinds));
+            return;
+
+        case WINED3DSIH_STORE_UAV_TYPED:
+            idx = ins->dst[0].reg.idx[0].offset;
+            if (idx >= MAX_UNORDERED_ACCESS_VIEWS || tracker->failed)
+                return;
+            if (reg_maps->uav_store_mode != WINED3D_UAV_STORE_NONE && reg_maps->uav_store_idx != idx)
+            {
+                /* Stores into more than one view. */
+                tracker->failed = true;
+                reg_maps->uav_store_mode = WINED3D_UAV_STORE_NONE;
+                return;
+            }
+            if (reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+            {
+                kind[0] = WINED3D_UAV_STORE_CONST;
+                value[0] = 0;
+            }
+            else if (reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY)
+            {
+                uav_store_tracker_source(tracker, &ins->src[0], 2, &kind[0], &value[0]);
+                if (kind[0] == WINED3D_UAV_STORE_CONST && value[0] >= 32)
+                    kind[0] = WINED3D_UAV_STORE_ANY;
+            }
+            else
+            {
+                tracker->failed = true;
+                reg_maps->uav_store_mode = WINED3D_UAV_STORE_NONE;
+                return;
+            }
+            if (reg_maps->uav_store_mode != WINED3D_UAV_STORE_NONE && reg_maps->uav_store_mode != kind[0])
+                kind[0] = WINED3D_UAV_STORE_ANY;
+            reg_maps->uav_store_mode = kind[0];
+            reg_maps->uav_store_idx = idx;
+            if (kind[0] == WINED3D_UAV_STORE_CONST)
+                reg_maps->uav_store_layers |= 1u << value[0];
+            return;
+
+        default:
+            break;
+    }
+
+    for (i = 0; i < ins->dst_count; ++i)
+    {
+        const struct wined3d_shader_dst_param *dst = &ins->dst[i];
+
+        if (dst->reg.type != WINED3DSPR_TEMP || dst->reg.idx[0].offset >= ARRAY_SIZE(tracker->kinds) / 4)
+            continue;
+        for (c = 0; c < 4; ++c)
+        {
+            kind[c] = WINED3D_UAV_STORE_ANY;
+            value[c] = 0;
+            if (ins->handler_idx == WINED3DSIH_MOV && !dst->modifiers && (dst->write_mask & (1u << c)))
+                uav_store_tracker_source(tracker, &ins->src[0], c, &kind[c], &value[c]);
+        }
+        for (c = 0; c < 4; ++c)
+        {
+            if (!(dst->write_mask & (1u << c)))
+                continue;
+            tracker->kinds[dst->reg.idx[0].offset * 4 + c] = kind[c];
+            tracker->values[dst->reg.idx[0].offset * 4 + c] = value[c];
+        }
+    }
+}
+
 static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD constf_size)
 {
     struct wined3d_shader_signature_element input_signature_elements[max(MAX_ATTRIBS, MAX_REG_INPUT)];
@@ -1055,9 +1203,12 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
     struct wined3d_shader_phase *phase = NULL;
     const DWORD *ptr, *prev_ins, *current_ins;
     void *fe_data = shader->frontend_data;
+    struct uav_store_tracker uav_stores; /* WINESKIN */
     unsigned int i;
     HRESULT hr;
 
+    memset(&uav_stores, 0, sizeof(uav_stores)); /* WINESKIN */
+    uav_stores.primitive_id_register = ~0u;
     memset(reg_maps, 0, sizeof(*reg_maps));
     memset(input_signature_elements, 0, sizeof(input_signature_elements));
     memset(output_signature_elements, 0, sizeof(output_signature_elements));
@@ -1091,6 +1242,9 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             WARN("Encountered unrecognised or invalid instruction.\n");
             return WINED3DERR_INVALIDCALL;
         }
+
+        if (shader_version.type == WINED3D_SHADER_TYPE_PIXEL && shader_version.major >= 5) /* WINESKIN */
+            shader_track_uav_store(&uav_stores, reg_maps, &ins);
 
         /* Handle declarations. */
         if (ins.handler_idx == WINED3DSIH_DCL
@@ -3096,6 +3250,31 @@ unsigned int wined3d_sampler_alias_unit(const uint8_t *alias, unsigned int idx)
     return unit;
 }
 
+/* WINESKIN: whether a draw's pixel shader writes a texture through an
+ * unordered access view by drawing into it: OpenGL without images has no
+ * other way, and it takes a draw without render targets or depth buffer, and
+ * a shader whose stores go to one view of a 2D texture
+ * (wined3d_shader_reg_maps.uav_store_mode). Each store reaches the texel
+ * under the pixel being shaded only. */
+bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info)
+{
+    const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_unordered_access_view *view;
+    unsigned int i;
+
+    if (!d3d_info->uav_store_targets || !shader || shader->reg_maps.uav_store_mode == WINED3D_UAV_STORE_NONE)
+        return false;
+    if (state->fb.depth_stencil)
+        return false;
+    for (i = 0; i < ARRAY_SIZE(state->fb.render_targets); ++i)
+    {
+        if (state->fb.render_targets[i])
+            return false;
+    }
+    view = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][shader->reg_maps.uav_store_idx];
+    return view && view->resource->type == WINED3D_RTYPE_TEXTURE_2D;
+}
+
 /* WINESKIN: whether a draw has alpha to coverage enabled with one sample per pixel (struct ps_compile_args'
  * coverage_test). */
 bool wined3d_state_uses_coverage_test(const struct wined3d_state *state)
@@ -3322,6 +3501,9 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
     args->dual_source_blend = state->blend_state && state->blend_state->dual_source;
 
     args->coverage_test = wined3d_state_uses_coverage_test(state); /* WINESKIN */
+    args->uav_store = wined3d_state_uses_uav_store(state, d3d_info); /* WINESKIN */
+    args->primitive_id = shader->reg_maps.primitive_id_input && (!state->shader[WINED3D_SHADER_TYPE_GEOMETRY]
+            || !state->shader[WINED3D_SHADER_TYPE_GEOMETRY]->function); /* WINESKIN */
 }
 
 static HRESULT pixel_shader_init(struct wined3d_shader *shader, struct wined3d_device *device,

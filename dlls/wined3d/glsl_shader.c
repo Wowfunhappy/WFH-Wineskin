@@ -229,6 +229,8 @@ struct glsl_ps_program
     GLint fog_scale_location;
     GLint alpha_test_ref_location;
     GLint color_key_location;
+    /* WINESKIN: see shader_glsl_declare_uav_store(). */
+    GLint uav_store_layer_location;
     /* WINESKIN: texture_pool_gl.c: the locations of ps_pool<n> and the values they hold. */
     GLint pool_location[WINED3D_MAX_POOL_SAMPLERS];
     float pool_value[WINED3D_MAX_POOL_SAMPLERS][4];
@@ -606,6 +608,54 @@ static unsigned int shader_glsl_used_source(const char *src, const char *strings
     return count;
 }
 
+/* WINESKIN: for debugging, WINESKIN_D3D_GLSL_DUMP=<directory> writes the source of every shader that is
+ * compiled to <directory>/glsl-<shader>.glsl, and a line for every program that is linked, with its
+ * shaders, to <directory>/programs.txt. */
+static const char *shader_glsl_dump_directory(void)
+{
+    static const char *directory;
+    static bool read;
+
+    if (!read)
+    {
+        directory = getenv("WINESKIN_D3D_GLSL_DUMP");
+        read = true;
+    }
+    return directory;
+}
+
+static void shader_glsl_dump_source(GLuint shader, const char **strings, const GLint *lengths, unsigned int count)
+{
+    const char *directory = shader_glsl_dump_directory();
+    char path[MAX_PATH + 32];
+    unsigned int i;
+    FILE *f;
+
+    if (!directory || strlen(directory) >= MAX_PATH)
+        return;
+    sprintf(path, "%s\\glsl-%u.glsl", directory, shader);
+    if (!(f = fopen(path, "wb")))
+        return;
+    for (i = 0; i < count; ++i)
+        fwrite(strings[i], 1, lengths[i], f);
+    fclose(f);
+}
+
+static void shader_glsl_dump_program(GLuint program, GLuint vs, GLuint hs, GLuint ds, GLuint gs, GLuint ps)
+{
+    const char *directory = shader_glsl_dump_directory();
+    char path[MAX_PATH + 32];
+    FILE *f;
+
+    if (!directory || strlen(directory) >= MAX_PATH)
+        return;
+    sprintf(path, "%s\\programs.txt", directory);
+    if (!(f = fopen(path, "a")))
+        return;
+    fprintf(f, "program %u: vs %u hs %u ds %u gs %u ps %u\n", program, vs, hs, ds, gs, ps);
+    fclose(f);
+}
+
 static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint shader, const char *src)
 {
     const char *ptr, *end, *line;
@@ -617,6 +667,7 @@ static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint sh
     TRACE("Compiling shader object %u.\n", shader);
 
     count = shader_glsl_used_source(src, strings, lengths);  /* WINESKIN */
+    shader_glsl_dump_source(shader, strings, lengths, count); /* WINESKIN */
 
     if (TRACE_ON(d3d_shader))
     {
@@ -962,8 +1013,10 @@ static void shader_glsl_init_uniform_block_bindings(const struct wined3d_gl_info
 /* WINESKIN: without ARB_shader_image_load_store (macOS), a graphics shader's
  * unordered access views are samplers on the stage's last texture units
  * (wined3d_gl_limits_get_uav_texture_unit): loads and size queries read the
- * view as it is before the draw, stores do nothing, and atomic operations
- * and counters return what they read without changing it. The functions
+ * view as it is before the draw, stores do nothing (but see
+ * shader_glsl_declare_uav_store() for a pixel shader drawn without render
+ * targets), and atomic operations and counters return what they read without
+ * changing it. The functions
  * below carry the names the instruction handlers emit; "writeonly" views take
  * a unit only when the driver finds their sampler used. A view the stage has
  * no unit left for is a structure instead of a sampler, and reads as zero: a
@@ -4527,6 +4580,30 @@ static void shader_glsl_binop(const struct wined3d_shader_instruction *ins)
     write_mask = shader_glsl_append_dst(buffer, ins);
     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
     shader_glsl_add_src_param(ins, &ins->src[1], write_mask, &src1_param);
+    /* WINESKIN: a divisor that is one component repeated is written as that
+     * component. NVIDIA's GLSL compiler on OS X 10.9 gets
+     *     R1.xyz = R1.yzw * R1.xxx; R1.w = <computed>; o.xyz = R1.xyz / R1.www;
+     * right in its first component only, the others are 0
+     * (~/WineskinTests/perf/tools/psalias); "/ R1.w" is right. */
+    if (ins->handler_idx == WINED3DSIH_DIV && shader_glsl_get_write_mask_size(write_mask) > 1
+            && ins->src[1].reg.type != WINED3DSPR_IMMCONST)
+    {
+        unsigned int first = ~0u, i;
+        bool repeated = true;
+
+        for (i = 0; i < 4; ++i)
+        {
+            if (!(write_mask & (1u << i)))
+                continue;
+            if (first == ~0u)
+                first = i;
+            else if (shader_glsl_swizzle_get_component(ins->src[1].swizzle, i)
+                    != shader_glsl_swizzle_get_component(ins->src[1].swizzle, first))
+                repeated = false;
+        }
+        if (repeated)
+            shader_glsl_add_src_param(ins, &ins->src[1], 1u << first, &src1_param);
+    }
     /* WINESKIN: see shader_glsl_guard_inf(). */
     if (ins->handler_idx == WINED3DSIH_MUL && shader_glsl_zero_multiply(ins))
     {
@@ -6522,6 +6599,14 @@ static void shader_glsl_store_uav(const struct wined3d_shader_instruction *ins)
 
     shader_glsl_add_src_param(ins, &ins->src[0], coord_mask, &image_coord_param);
     shader_glsl_add_src_param_ext(ins->ctx, &ins->src[1], WINED3DSP_WRITEMASK_ALL, &image_data_param, data_type);
+    /* WINESKIN: see ps_compile_args.uav_store. */
+    if (version->type == WINED3D_SHADER_TYPE_PIXEL && uav_idx == reg_maps->uav_store_idx
+            && ((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cur_ps_args->uav_store)
+    {
+        shader_addline(ins->ctx->buffer, "uav_store(%s, %s);\n",
+                image_coord_param.param_str, image_data_param.param_str);
+        return;
+    }
     shader_addline(ins->ctx->buffer, "imageStore(%s_image%u, %s, %s);\n",
             shader_glsl_get_prefix(version->type), uav_idx,
             image_coord_param.param_str, image_data_param.param_str);
@@ -7685,6 +7770,12 @@ static void shader_glsl_input_pack(const struct wined3d_shader *shader, struct w
                 shader_addline(buffer, "ps_in[%u]%s = uintBitsToFloat(gl_FrontFacing ? 0xffffffffu : 0u);\n",
                         input->register_idx, reg_mask);
             }
+            else if (input->sysval_semantic == WINED3D_SV_PRIMITIVE_ID && args->primitive_id) /* WINESKIN */
+            {
+                shader_addline(buffer, "ps_in[%u]%s = intBitsToFloat(gl_PrimitiveID%s);\n",
+                        shader->u.ps.input_reg_map[input->register_idx], reg_mask,
+                        args->uav_store ? " + uav_store_layer.y" : "");
+            }
             else if (input->sysval_semantic == WINED3D_SV_SAMPLE_INDEX)
             {
                 if (gl_info->supported[ARB_SAMPLE_SHADING])
@@ -7925,6 +8016,7 @@ static void shader_glsl_setup_sm4_shader_output(struct shader_glsl_priv *priv,
         BOOL rasterizer_setup)
 {
     struct wined3d_string_buffer *buffer = &priv->shader_buffer;
+    uint32_t written = 0; /* WINESKIN */
     char reg_mask[6];
     unsigned int i;
 
@@ -7941,11 +8033,25 @@ static void shader_glsl_setup_sm4_shader_output(struct shader_glsl_priv *priv,
         if (output->register_idx >= input_count)
             continue;
 
+        written |= 1u << output->register_idx; /* WINESKIN */
         shader_glsl_write_mask_to_str(output->mask, reg_mask);
 
         shader_addline(buffer,
                 rasterizer_setup ? "%s.reg%u%s = outputs[%u]%s;\n" : "%s.reg[%u]%s = outputs[%u]%s;\n",
                 output_variable_name, output->register_idx, reg_mask, output->register_idx, reg_mask);
+    }
+
+    /* WINESKIN: macOS's GLSL linker refuses a program whose fragment shader
+     * reads a member of the block that the stage before it never writes. A
+     * pixel shader may read an input the stage before it doesn't output;
+     * the members the stage doesn't output are zero. */
+    if (rasterizer_setup)
+    {
+        for (i = 0; i < min(input_count, 32); ++i)
+        {
+            if (!(written & (1u << i)))
+                shader_addline(buffer, "%s.reg%u = vec4(0.0);\n", output_variable_name, i);
+        }
     }
 }
 
@@ -8535,6 +8641,39 @@ static void shader_glsl_generate_color_output(struct wined3d_string_buffer *buff
     }
 }
 
+/* WINESKIN: the pixel shader whose stores into a texture view are its colour
+ * output (ps_compile_args.uav_store). The draw is repeated for each layer of
+ * the view with the layer bound as the render target
+ * (wined3d_context_gl_draw_uav_store_layers); uav_store_layer.x is that
+ * layer, and uav_store_layer.y the ID of the pass's first primitive. A store
+ * counts when it names the layer and the texel under the pixel, the last one
+ * is written, and a pixel without one is discarded. A shader whose stores
+ * all go to the layer of the primitive's ID discards the other primitives
+ * first. */
+static void shader_glsl_declare_uav_store(struct wined3d_string_buffer *buffer,
+        const struct wined3d_shader_reg_maps *reg_maps)
+{
+    const struct wined3d_shader_resource_info *info = &reg_maps->uav_resource_info[reg_maps->uav_store_idx];
+    const char *vec;
+
+    switch (info->data_type)
+    {
+        case WINED3D_DATA_INT: vec = "ivec4"; break;
+        case WINED3D_DATA_UINT: vec = "uvec4"; break;
+        default: vec = "vec4"; break;
+    }
+    shader_addline(buffer, "layout(location = 0) out %s uav_store_out;\n", vec);
+    shader_addline(buffer, "uniform ivec2 uav_store_layer;\n");
+    shader_addline(buffer, "%s uav_store_value;\nbool uav_stored = false;\n", vec);
+    if (info->type == WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY)
+        shader_addline(buffer, "void uav_store(ivec3 c, %s v)\n{\n"
+                "    if (c.xy == ivec2(gl_FragCoord.xy) && c.z == uav_store_layer.x)\n", vec);
+    else
+        shader_addline(buffer, "void uav_store(ivec2 c, %s v)\n{\n"
+                "    if (c == ivec2(gl_FragCoord.xy))\n", vec);
+    shader_addline(buffer, "    {\n        uav_store_value = v;\n        uav_stored = true;\n    }\n}\n");
+}
+
 static void shader_glsl_generate_ps_epilogue(const struct wined3d_gl_info *gl_info,
         struct wined3d_string_buffer *buffer, const struct wined3d_shader *shader,
         const struct ps_compile_args *args, struct wined3d_string_buffer_list *string_buffers)
@@ -8563,6 +8702,13 @@ static void shader_glsl_generate_ps_epilogue(const struct wined3d_gl_info *gl_in
 
     if (reg_maps->stencil_ref)
         shader_addline(buffer, "gl_FragStencilRefARB = floatBitsToInt(stencil_ref);\n");
+
+    /* WINESKIN: see shader_glsl_declare_uav_store(). */
+    if (args->uav_store)
+    {
+        shader_addline(buffer, "if (!uav_stored)\n    discard;\nuav_store_out = uav_store_value;\n");
+        return;
+    }
 
     if (!use_legacy_fragment_output(gl_info))
         shader_glsl_generate_color_output(buffer, gl_info, shader, args, string_buffers);
@@ -8707,6 +8853,9 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
             shader_addline(buffer, "vec4 ps_out[2];\n");
         else
             shader_addline(buffer, "vec4 ps_out[%u];\n", gl_info->limits.buffers);
+        if (args->uav_store) /* WINESKIN */
+            shader_glsl_declare_uav_store(buffer, reg_maps);
+        else
         if (output_signature->element_count)
         {
             for (i = 0; i < output_signature->element_count; ++i)
@@ -8759,6 +8908,10 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         shader_addline(buffer, "layout(early_fragment_tests) in;\n");
 
     shader_addline(buffer, "void main()\n{\n");
+
+    /* WINESKIN: see shader_glsl_declare_uav_store(). */
+    if (args->uav_store && reg_maps->uav_store_mode == WINED3D_UAV_STORE_PRIMITIVE_ID)
+        shader_addline(buffer, "if (gl_PrimitiveID + uav_store_layer.y != uav_store_layer.x)\n    discard;\n");
 
     if (reg_maps->sample_mask)
         shader_addline(buffer, "float sample_mask = uintBitsToFloat(0xffffffffu);\n");
@@ -11092,6 +11245,7 @@ static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *
     ps->alpha_test_ref_location = GL_EXTCALL(glGetUniformLocation(program_id, "alpha_test_ref"));
 
     ps->color_key_location = GL_EXTCALL(glGetUniformLocation(program_id, "color_key"));
+    ps->uav_store_layer_location = GL_EXTCALL(glGetUniformLocation(program_id, "uav_store_layer")); /* WINESKIN */
 
     string_buffer_release(&priv->string_buffers, name);
 }
@@ -11591,6 +11745,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     }
 
     /* Link the program */
+    shader_glsl_dump_program(program_id, vs_id, hs_id, ds_id, gs_id, ps_id); /* WINESKIN */
     TRACE("Linking GLSL shader program %u.\n", program_id);
     GL_EXTCALL(glLinkProgram(program_id));
     shader_glsl_validate_link(gl_info, program_id);
@@ -11858,6 +12013,20 @@ static void shader_glsl_update_graphics_program(struct shader_glsl_priv *priv,
 }
 
 static void shader_glsl_update_legacy_states(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+
+/* WINESKIN: see shader_glsl_declare_uav_store(). */
+void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int layer, int first_primitive)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct glsl_shader_prog_link *program;
+
+    if (context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data
+            || !(program = ctx_data->glsl_program) || program->ps.uav_store_layer_location == -1)
+        return;
+    GL_EXTCALL(glUniform2i(program->ps.uav_store_layer_location, layer, first_primitive));
+    checkGLcall("glUniform2i");
+}
 
 /* WINESKIN: the uniforms of the samplers that read texture copies, for the program in use and the state's
  * bindings (texture_pool_gl.c). Context activation is done by the caller. */

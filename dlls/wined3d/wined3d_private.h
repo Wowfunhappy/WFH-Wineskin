@@ -227,6 +227,7 @@ struct wined3d_d3d_info
     uint32_t shader_output_interpolation : 1;
     uint32_t viewport_array_index_any_shader : 1;
     uint32_t layer_gs : 1; /* WINESKIN: see wined3d_shader.layer_gs. */
+    uint32_t uav_store_targets : 1; /* WINESKIN: see wined3d_state_uses_uav_store(). */
     uint32_t simple_instancing : 1;
     uint32_t min_max_filtering : 1;
     uint32_t stencil_export : 1;
@@ -1120,6 +1121,17 @@ struct wined3d_shader_indexable_temp
 
 #define WINED3D_SHADER_VERSION(major, minor) (((major) << 8) | (minor))
 
+/* WINESKIN: what is known of the layers a pixel shader's stores into a
+ * texture view go to (shader_track_uav_store): layers that are constants of
+ * the shader, the primitive's ID, or anything. */
+enum wined3d_uav_store_mode
+{
+    WINED3D_UAV_STORE_NONE,
+    WINED3D_UAV_STORE_CONST,
+    WINED3D_UAV_STORE_PRIMITIVE_ID,
+    WINED3D_UAV_STORE_ANY,
+};
+
 struct wined3d_shader_reg_maps
 {
     struct wined3d_shader_version shader_version;
@@ -1156,6 +1168,14 @@ struct wined3d_shader_reg_maps
     struct wined3d_shader_resource_info uav_resource_info[MAX_UNORDERED_ACCESS_VIEWS];
     DWORD uav_read_mask : 8;                        /* MAX_UNORDERED_ACCESS_VIEWS, 8 */
     DWORD uav_counter_mask : 8;                     /* MAX_UNORDERED_ACCESS_VIEWS, 8 */
+    /* WINESKIN: the stores of a pixel shader into a texture, for OpenGL
+     * without images (wined3d_context_gl_draw_uav_store_layers): the mode
+     * (enum wined3d_uav_store_mode), the view, and in WINED3D_UAV_STORE_CONST
+     * mode the layers the stores name. */
+    DWORD uav_store_mode : 2;
+    DWORD uav_store_idx : 3;
+    DWORD primitive_id_input : 1; /* WINESKIN: a pixel shader reads the primitive ID. */
+    uint32_t uav_store_layers;
 
     DWORD clip_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */
     DWORD cull_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */
@@ -1510,7 +1530,12 @@ struct ps_compile_args
      * alpha is at least 0.5. OpenGL applies alpha to coverage to multisampled framebuffers only. */
     // DWORD padding : 13;
     DWORD coverage_test : 1;
-    DWORD padding : 12;
+    /* WINESKIN: the shader's stores into a texture view are its colour output, for a draw without render
+     * targets on OpenGL without images (wined3d_state_uses_uav_store). */
+    DWORD uav_store : 1;
+    /* WINESKIN: the shader reads the primitive ID, and no geometry shader writes it. */
+    DWORD primitive_id : 1;
+    DWORD padding : 10;
     /* WINESKIN: for a shader with more samplers than the stage has texture
      * units, 1 + the sampler map entry each entry shares a unit with (itself
      * when it has its own); zeroes otherwise. */
@@ -4512,6 +4537,7 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
         const struct wined3d_context *context);
 /* WINESKIN */
 bool wined3d_state_uses_coverage_test(const struct wined3d_state *state);
+bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 /* WINESKIN */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias);
