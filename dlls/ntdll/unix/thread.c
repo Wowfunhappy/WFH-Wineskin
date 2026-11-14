@@ -1113,6 +1113,44 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
 }
 
 
+#ifdef __APPLE__
+/* WINESKIN: the thread-specific data key under which libdispatch keeps the queue whose block a thread
+ * runs, or -1. A thread that exits inside a block (dispatch_sync() runs the block on the calling thread)
+ * makes libdispatch stop the process ("premature thread exit while a dispatch queue is running"). */
+static int dispatch_queue_key = -1;
+
+static void find_dispatch_queue_key( void *queue )
+{
+    int i;
+
+    for (i = 0; i < 256; ++i)
+    {
+        if (pthread_getspecific( i ) == queue)
+        {
+            dispatch_queue_key = i;
+            return;
+        }
+    }
+}
+
+void init_dispatch_queue_key(void)
+{
+    dispatch_queue_t queue = dispatch_queue_create( "org.winehq.ntdll.key", NULL );
+
+    dispatch_sync_f( queue, queue, find_dispatch_queue_key );
+    dispatch_release( queue );
+    TRACE( "libdispatch's queue key: %d\n", dispatch_queue_key );
+}
+
+/* WINESKIN: whether the thread runs a block of a dispatch queue (see dispatch_queue_key). */
+static BOOL in_dispatch_block(void)
+{
+    return dispatch_queue_key >= 0 && pthread_getspecific( dispatch_queue_key ) != NULL
+            && pthread_getspecific( dispatch_queue_key ) != dispatch_get_main_queue();
+}
+#endif
+
+
 /***********************************************************************
  *           pthread_exit_wrapper
  */
@@ -1136,6 +1174,21 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
     }
 #endif
 
+#ifdef __APPLE__
+    /* WINESKIN: a thread aborted inside a block of a dispatch queue (a signal from the server ends
+     * it wherever it is) can't exit without libdispatch stopping the process. The server knows it
+     * dead (its sockets are closed) and the process ends with the last of its other threads; this
+     * one waits for that. */
+    if (in_dispatch_block())
+    {
+        sigset_t all;
+
+        WARN( "thread ends inside a block of a dispatch queue; it waits for the process to end\n" );
+        sigfillset( &all );
+        pthread_sigmask( SIG_BLOCK, &all, NULL );
+        for (;;) pause();
+    }
+#endif
     pthread_exit( UIntToPtr(status) );
 }
 

@@ -1899,6 +1899,9 @@ static void start_main_thread(void)
 
     server_init_process( data );
     msync_init();  /* WINESKIN */
+#ifdef __APPLE__
+    init_dispatch_queue_key();  /* WINESKIN */
+#endif
     virtual_map_user_shared_data();
     init_cpu_info();
     init_files();

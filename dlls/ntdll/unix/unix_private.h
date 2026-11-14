@@ -304,6 +304,9 @@ extern unsigned int alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, stru
 extern NTSTATUS system_time_precise( void *args );
 extern NTSTATUS wineskin_qpc_params( void *args ); /* WINESKIN */
 extern int wineskin_gsbase_switch; /* WINESKIN: signal_x86_64.c, macOS */
+#ifdef __APPLE__
+extern void init_dispatch_queue_key(void); /* WINESKIN: thread.c */
+#endif
 
 extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
 extern void *anon_mmap_alloc( size_t size, int prot );
