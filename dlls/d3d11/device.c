@@ -4195,6 +4195,11 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateUnorderedAccessView(ID3D11De
 
     *view = NULL;
 
+    /* WINESKIN: as Direct3D does; a program that passes on a texture it failed to create gets an
+     * error, not a fault. */
+    if (!resource)
+        return E_INVALIDARG;
+
     if (FAILED(hr = d3d11_unordered_access_view_create(device, resource, desc, &object)))
         return hr;
 
@@ -4235,6 +4240,11 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CreateDepthStencilView(ID3D11Devic
     TRACE("iface %p, resource %p, desc %p, view %p.\n", iface, resource, desc, view);
 
     *view = NULL;
+
+    /* WINESKIN: as Direct3D does; a program that passes on a texture it failed to create gets an
+     * error, not a fault. */
+    if (!resource)
+        return E_INVALIDARG;
 
     if (FAILED(hr = d3d_depthstencil_view_create(device, resource, desc, &object)))
         return hr;
