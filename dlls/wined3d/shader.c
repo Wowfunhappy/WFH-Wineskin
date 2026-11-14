@@ -1858,6 +1858,10 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                         break;
                     }
                     reg_maps->uav_read_mask |= (1u << reg->idx[0].offset);
+                    /* WINESKIN */
+                    if ((WINED3DSIH_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_ATOMIC_XOR)
+                            || (WINED3DSIH_IMM_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR))
+                        reg_maps->uav_atomic_mask |= (1u << reg->idx[0].offset);
                 }
             }
             else if (ins.handler_idx == WINED3DSIH_NRM)

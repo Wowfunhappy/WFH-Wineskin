@@ -1306,6 +1306,7 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_COMPUTE];
     struct wined3d_unordered_access_view * const *uavs = state->unordered_access_view[WINED3D_PIPELINE_COMPUTE];
     struct cl_texture_view srv_images[MAX_SHADER_RESOURCE_VIEWS], uav_images[MAX_UNORDERED_ACCESS_VIEWS];
+    BOOL words_current[MAX_UNORDERED_ACCESS_VIEWS]; /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
     const struct wined3d_shader_thread_group_size *group_size;
     const struct wined3d_shader_reg_maps *reg_maps;
     struct wined3d_cl_dispatch_params params;
@@ -1347,6 +1348,7 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     memset(&key, 0, sizeof(key));
     memset(srv_images, 0, sizeof(srv_images));
     memset(uav_images, 0, sizeof(uav_images));
+    memset(words_current, 0, sizeof(words_current)); /* WINESKIN */
     for (i = 0; i < WINED3D_MAX_CBS; ++i)
     {
         if (reg_maps->cb_sizes[i] && (buffer = state->cb[WINED3D_SHADER_TYPE_COMPUTE][i].buffer))
@@ -1400,6 +1402,10 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
         }
         else
         {
+            struct wined3d_texture *texture = texture_from_resource(view->resource);
+
+            /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
+            words_current[i] = texture->content_serial == texture->cl_words_serial;
             cl_flush_for_texture(context_gl, texture_from_resource(view->resource));
             wined3d_texture_load(texture_from_resource(view->resource), &context_gl->c, FALSE);
             if (cl_get_texture_view(context_gl, view->resource, &view->desc, true, &uav_images[i]))
@@ -1410,6 +1416,8 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
             }
             /* After the shadow has taken what the texture held. */
             wined3d_unordered_access_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
+            if (reg_maps->uav_atomic_mask & (1u << i)) /* WINESKIN */
+                texture->cl_words_serial = texture->content_serial;
         }
     }
     /* Unbound texture slots take a null image of the kind the shader declares. */
@@ -1661,7 +1669,10 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
                     }
                     else
                     {
-                        arg->type = WINED3D_CL_ARG_GL_TEXTURE;
+                        /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
+                        arg->type = (reg_maps->uav_atomic_mask & (1u << slot))
+                                ? WINED3D_CL_ARG_GL_TEXTURE_WORDS : WINED3D_CL_ARG_GL_TEXTURE;
+                        arg->data[0] = words_current[slot];
                         arg->gl_name = uav_images[slot].name;
                         arg->gl_target = uav_images[slot].target;
                         arg->level = uav_images[slot].level;
@@ -1725,7 +1736,8 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
         {
             const struct wined3d_cl_binding *binding = &kernel->bindings[i];
 
-            if (args[i].type != WINED3D_CL_ARG_GL_BUFFER && args[i].type != WINED3D_CL_ARG_GL_TEXTURE)
+            if (args[i].type != WINED3D_CL_ARG_GL_BUFFER && args[i].type != WINED3D_CL_ARG_GL_TEXTURE
+                    && args[i].type != WINED3D_CL_ARG_GL_TEXTURE_WORDS) /* WINESKIN */
                 continue;
             switch (binding->type)
             {

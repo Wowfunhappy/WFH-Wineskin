@@ -124,6 +124,13 @@ enum wined3d_cl_arg_type
      * whose first UINT32 is a byte offset in that buffer, to which the copy's
      * position is added. */
     WINED3D_CL_ARG_HOST_DATA,
+    /* WINESKIN: like WINED3D_CL_ARG_GL_TEXTURE, but the kernel gets a buffer of the image's texels as
+     * 32-bit words (an image of a 4-byte format): OpenCL 1.2 has no image atomics, and a kernel's
+     * atomics on a texture view are atomics on that buffer (glsl_cl.h). The image is copied into the
+     * buffer before the kernel runs unless data[0] is 1 (nothing changed the image since the last
+     * kernel that had its words), and back once the kernels of the batch that use the words have
+     * run, or before a kernel uses the image itself. */
+    WINED3D_CL_ARG_GL_TEXTURE_WORDS,
 };
 
 enum wined3d_cl_image_dim

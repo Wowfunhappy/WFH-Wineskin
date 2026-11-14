@@ -62,7 +62,19 @@ struct cl_mem_entry
     UINT64 group;
     UINT32 type, name, target, level, host_name;
     cl_mem mem;
+    /* WINESKIN: the image's texels as words (WINED3D_CL_ARG_GL_TEXTURE_WORDS), and the region of the
+     * image they are */
+    cl_mem words;
+    size_t words_region[3];
 };
+
+static void release_mem_entry(struct cl_mem_entry *entry)
+{
+    if (entry->words)
+        clReleaseMemObject(entry->words);
+    clReleaseMemObject(entry->mem);
+    free(entry);
+}
 
 #define CL_MEM_HASH_SIZE 1024
 
@@ -88,7 +100,20 @@ struct cl_batch_dispatch
     struct cl_kernel *kernel;
     unsigned int arg_start, arg_count;
     size_t global[3], local[3];
+    unsigned int copy_start, copy_count; /* WINESKIN: its images as words (struct cl_words_copy) */
 };
+
+/* WINESKIN: an image a dispatch reaches as words (WINED3D_CL_ARG_GL_TEXTURE_WORDS): copied into the
+ * buffer before the kernel when "load" says the buffer isn't current, and back once the batch's kernels
+ * that use the words have run, or before a kernel of the batch uses the image itself (batch_flush()). */
+struct cl_words_copy
+{
+    cl_mem image, words;
+    size_t region[3];
+    BOOL load;
+};
+
+#define CL_BATCH_MAX_COPIES 256
 
 struct cl_sampler_entry
 {
@@ -150,6 +175,9 @@ struct cl_device_context
     unsigned int batch_arg_count;
     cl_mem batch_objects[CL_BATCH_MAX_OBJECTS];
     unsigned int batch_object_count;
+    struct cl_words_copy batch_copies[CL_BATCH_MAX_COPIES]; /* WINESKIN */
+    const struct cl_words_copy *pending_stores[CL_BATCH_MAX_COPIES];
+    unsigned int batch_copy_count;
     size_t batch_host_start, batch_host_end;
     LONG refcount; /* the list's, and each kernel's */
     BOOL released; /* out of the list: no group uses it */
@@ -458,8 +486,7 @@ static void cl_terminate_drain(void)
             while ((entry = ctx->mems[i]))
             {
                 ctx->mems[i] = entry->next;
-                clReleaseMemObject(entry->mem);
-                free(entry);
+                release_mem_entry(entry);
             }
         }
         ctx->released = TRUE;
@@ -1140,7 +1167,7 @@ static UINT32 mem_type(const struct wined3d_cl_arg *arg)
  * reading 15800 such buffers through their memory object and through a new
  * one, and natively by ~/WineskinTests/d3d11tools/probe/clrename.c), so it
  * lives as long as the buffer. */
-static cl_mem get_gl_mem(struct cl_device_context *ctx, UINT64 group, const struct wined3d_cl_arg *arg)
+static struct cl_mem_entry *get_gl_entry(struct cl_device_context *ctx, UINT64 group, const struct wined3d_cl_arg *arg)
 {
     UINT32 type = mem_type(arg);
     struct cl_mem_entry *entry;
@@ -1150,11 +1177,58 @@ static cl_mem get_gl_mem(struct cl_device_context *ctx, UINT64 group, const stru
         if (entry->group != group || entry->type != type || entry->name != arg->gl_name)
             continue;
         if (type == WINED3D_CL_OBJECT_BUFFER)
-            return entry->mem;
+            return entry;
         if (entry->target == arg->gl_target && entry->level == arg->level)
-            return entry->mem;
+            return entry;
     }
     return NULL;
+}
+
+static cl_mem get_gl_mem(struct cl_device_context *ctx, UINT64 group, const struct wined3d_cl_arg *arg)
+{
+    struct cl_mem_entry *entry = get_gl_entry(ctx, group, arg);
+
+    return entry ? entry->mem : NULL;
+}
+
+/* WINESKIN: the buffer of an image's texels as words (WINED3D_CL_ARG_GL_TEXTURE_WORDS), made the
+ * first time it is needed. Only an image of a 4-byte format has one. */
+static cl_int get_words(struct cl_device_context *ctx, struct cl_mem_entry *entry)
+{
+    size_t element = 0, width = 0, height = 0, depth = 0, layers = 0;
+    cl_mem_object_type type = 0;
+    cl_int err;
+
+    if (entry->words)
+        return CL_SUCCESS;
+    if ((err = clGetImageInfo(entry->mem, CL_IMAGE_ELEMENT_SIZE, sizeof(element), &element, NULL))
+            || (err = clGetImageInfo(entry->mem, CL_IMAGE_WIDTH, sizeof(width), &width, NULL))
+            || (err = clGetImageInfo(entry->mem, CL_IMAGE_HEIGHT, sizeof(height), &height, NULL))
+            || (err = clGetImageInfo(entry->mem, CL_IMAGE_DEPTH, sizeof(depth), &depth, NULL))
+            || (err = clGetImageInfo(entry->mem, CL_IMAGE_ARRAY_SIZE, sizeof(layers), &layers, NULL))
+            || (err = clGetMemObjectInfo(entry->mem, CL_MEM_TYPE, sizeof(type), &type, NULL)))
+        return err;
+    if (element != 4)
+    {
+        FIXME("An image of %zu-byte texels has no words.\n", element);
+        return CL_IMAGE_FORMAT_NOT_SUPPORTED;
+    }
+    entry->words_region[0] = width;
+    entry->words_region[1] = 1;
+    entry->words_region[2] = 1;
+    switch (type)
+    {
+        case CL_MEM_OBJECT_IMAGE1D_ARRAY: entry->words_region[1] = layers; break;
+        case CL_MEM_OBJECT_IMAGE2D: entry->words_region[1] = height; break;
+        case CL_MEM_OBJECT_IMAGE2D_ARRAY: entry->words_region[1] = height; entry->words_region[2] = layers; break;
+        case CL_MEM_OBJECT_IMAGE3D: entry->words_region[1] = height; entry->words_region[2] = depth; break;
+        default: break;
+    }
+    entry->words = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE,
+            4 * entry->words_region[0] * entry->words_region[1] * entry->words_region[2], NULL, &err);
+    TRACE("Words of image %p: %zux%zux%zu, buffer %p, error %d.\n", entry->mem, entry->words_region[0],
+            entry->words_region[1], entry->words_region[2], entry->words, err);
+    return err;
 }
 
 /* The host OpenGL's query for the texture bound to the target an image
@@ -1227,7 +1301,8 @@ static NTSTATUS cl_register(void *args)
             params->type == WINED3D_CL_OBJECT_BUFFER ? "buffer" : "texture", params->name,
             (unsigned long long)params->group, (unsigned int)host_name, params->target, params->level);
 
-    if (!(entry = malloc(sizeof(*entry))))
+    /* if (!(entry = malloc(sizeof(*entry)))) */
+    if (!(entry = calloc(1, sizeof(*entry)))) /* WINESKIN: the word buffer starts out none */
     {
         clReleaseMemObject(mem);
         pthread_mutex_unlock(&cl_mutex);
@@ -1400,13 +1475,24 @@ static BOOL host_reserve(struct cl_device_context *ctx, size_t size, size_t *pos
     return TRUE;
 }
 
+/* WINESKIN: copies words back to their image (struct cl_words_copy). */
+static void store_words(struct cl_device_context *ctx, const struct cl_words_copy *copy)
+{
+    static const size_t origin[3];
+    cl_int err;
+
+    if ((err = clEnqueueCopyBufferToImage(ctx->queue, copy->words, copy->image, 0, origin, copy->region,
+            0, NULL, NULL)))
+        ERR("Failed to copy words back to their image, error %d.\n", err);
+}
+
 /* Enqueues the open batch's kernels; see cl_device_context.batch. Called with
  * cl_mutex held, on the thread whose OpenGL context issued the commands the
  * kernels must follow. */
 static void batch_flush(struct cl_device_context *ctx)
 {
     const struct cl_batch_dispatch *dispatch;
-    unsigned int i, j;
+    unsigned int i, j, k, pending = 0; /* WINESKIN: k, pending */
     cl_int err;
 
     /* Objects and copies count only with a dispatch that uses them. */
@@ -1421,6 +1507,7 @@ static void batch_flush(struct cl_device_context *ctx)
     if (__atomic_load_n(&cl_draining, __ATOMIC_SEQ_CST))
     {
         ctx->batch_count = 0;
+        ctx->batch_copy_count = 0; /* WINESKIN */
         ctx->batch_arg_count = 0;
         ctx->batch_object_count = 0;
         ctx->batch_host_start = ctx->batch_host_end = 0;
@@ -1448,6 +1535,7 @@ static void batch_flush(struct cl_device_context *ctx)
     {
         ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, ctx->batch_count);
         ctx->batch_count = 0;
+        ctx->batch_copy_count = 0; /* WINESKIN */
         ctx->batch_arg_count = 0;
         ctx->batch_object_count = 0;
         ctx->batch_host_start = ctx->batch_host_end = 0;
@@ -1465,13 +1553,64 @@ static void batch_flush(struct cl_device_context *ctx)
             if ((err = clSetKernelArg(dispatch->kernel->kernel, j, arg->size, arg->data)))
                 ERR("Failed to set argument %u, error %d.\n", j, err);
         }
+        /* WINESKIN: see struct cl_words_copy. Words a kernel changed go back to their image before a
+         * kernel that uses the image itself, or that loads the words anew. */
+        for (k = 0; k < pending; )
+        {
+            BOOL store = FALSE;
+
+            for (j = 0; j < dispatch->arg_count && !store; ++j)
+            {
+                const struct cl_batch_arg *arg = &ctx->batch_args[dispatch->arg_start + j];
+
+                store = arg->size == sizeof(cl_mem) && !memcmp(arg->data, &ctx->pending_stores[k]->image, sizeof(cl_mem));
+            }
+            for (j = 0; j < dispatch->copy_count && !store; ++j)
+            {
+                const struct cl_words_copy *copy = &ctx->batch_copies[dispatch->copy_start + j];
+
+                store = copy->load && copy->image == ctx->pending_stores[k]->image;
+            }
+            if (store)
+            {
+                store_words(ctx, ctx->pending_stores[k]);
+                ctx->pending_stores[k] = ctx->pending_stores[--pending];
+            }
+            else
+                ++k;
+        }
+        for (j = 0; j < dispatch->copy_count; ++j)
+        {
+            const struct cl_words_copy *copy = &ctx->batch_copies[dispatch->copy_start + j];
+            static const size_t origin[3];
+
+            if (copy->load && (err = clEnqueueCopyImageToBuffer(ctx->queue, copy->image, copy->words, origin,
+                    copy->region, 0, 0, NULL, NULL)))
+                ERR("Failed to copy an image to its words, error %d.\n", err);
+        }
         if ((err = clEnqueueNDRangeKernel(ctx->queue, dispatch->kernel->kernel, 3, NULL,
                 dispatch->global, dispatch->local, 0, NULL, NULL)))
             ERR("Failed to enqueue the kernel (global %zux%zux%zu, local %zux%zux%zu), error %d.\n",
                     dispatch->global[0], dispatch->global[1], dispatch->global[2],
                     dispatch->local[0], dispatch->local[1], dispatch->local[2], err);
+        for (j = 0; j < dispatch->copy_count; ++j)
+        {
+            const struct cl_words_copy *copy = &ctx->batch_copies[dispatch->copy_start + j];
+
+            for (k = 0; k < pending; ++k)
+            {
+                if (ctx->pending_stores[k]->image == copy->image)
+                    break;
+            }
+            if (k == pending)
+                ctx->pending_stores[pending++] = copy;
+        }
     }
     cl_stat(CL_STAT_ENQUEUE);
+
+    /* WINESKIN: see struct cl_words_copy */
+    for (k = 0; k < pending; ++k)
+        store_words(ctx, ctx->pending_stores[k]);
 
     if (ctx->batch_object_count && (err = clEnqueueReleaseGLObjects(ctx->queue,
             ctx->batch_object_count, ctx->batch_objects, 0, NULL, NULL)))
@@ -1499,6 +1638,8 @@ static void batch_flush(struct cl_device_context *ctx)
     ++cl_stat_batches;
 
     ctx->batch_count = 0;
+
+    ctx->batch_copy_count = 0; /* WINESKIN */
     ctx->batch_arg_count = 0;
     ctx->batch_object_count = 0;
     ctx->batch_host_start = ctx->batch_host_end = 0;
@@ -1518,6 +1659,7 @@ static NTSTATUS cl_dispatch(void *args)
     struct wined3d_cl_arg *cl_args = (struct wined3d_cl_arg *)(ULONG_PTR)params->args;
     size_t host_size = 0, host_start = 0, host_pos = 0, host_offset = 0;
     unsigned int i, j, object_args = 0, old_object_count;
+    unsigned int words_args = 0, old_copy_count; /* WINESKIN */
     size_t old_host_start, old_host_end;
     struct cl_batch_dispatch *dispatch;
     struct cl_device_context *ctx;
@@ -1557,9 +1699,11 @@ static NTSTATUS cl_dispatch(void *args)
         struct wined3d_cl_arg *arg = &cl_args[i];
 
         arg->status = 0;
-        if (arg->type == WINED3D_CL_ARG_GL_BUFFER || arg->type == WINED3D_CL_ARG_GL_TEXTURE)
+        if (arg->type == WINED3D_CL_ARG_GL_BUFFER || arg->type == WINED3D_CL_ARG_GL_TEXTURE
+                || arg->type == WINED3D_CL_ARG_GL_TEXTURE_WORDS) /* WINESKIN */
         {
             ++object_args;
+            if (arg->type == WINED3D_CL_ARG_GL_TEXTURE_WORDS) ++words_args;
             if (!get_gl_mem(ctx, params->group, arg))
             {
                 arg->status = WINED3D_CL_UNREGISTERED;
@@ -1582,9 +1726,11 @@ static NTSTATUS cl_dispatch(void *args)
     if (ctx->batch_count && (ctx->batch_count == CL_BATCH_MAX_DISPATCHES
             || ctx->batch_arg_count + params->arg_count > CL_BATCH_MAX_ARGS
             || ctx->batch_object_count + object_args > CL_BATCH_MAX_OBJECTS
+            || ctx->batch_copy_count + words_args > CL_BATCH_MAX_COPIES /* WINESKIN */
             || (host_size && ctx->batch_host_end > ctx->batch_host_start && !host_fits(ctx, host_size))))
         batch_flush(ctx);
-    if (params->arg_count > CL_BATCH_MAX_ARGS || object_args > CL_BATCH_MAX_OBJECTS)
+    if (params->arg_count > CL_BATCH_MAX_ARGS || object_args > CL_BATCH_MAX_OBJECTS
+            || words_args > CL_BATCH_MAX_COPIES) /* WINESKIN */
     {
         pthread_mutex_unlock(&cl_mutex);
         ERR("Too many arguments (%u).\n", params->arg_count);
@@ -1601,6 +1747,7 @@ static NTSTATUS cl_dispatch(void *args)
     /* What the batch holds without this dispatch, to which a dispatch that fails returns it: a
      * memory object it added could be released (cl_forget()) before the batch is enqueued. */
     old_object_count = ctx->batch_object_count;
+    old_copy_count = ctx->batch_copy_count; /* WINESKIN */
     old_host_start = ctx->batch_host_start;
     old_host_end = ctx->batch_host_end;
     if (host_size)
@@ -1671,6 +1818,31 @@ static NTSTATUS cl_dispatch(void *args)
                     ++cl_stat_gl_buffers;
                 break;
 
+            /* WINESKIN: see struct cl_words_copy */
+            case WINED3D_CL_ARG_GL_TEXTURE_WORDS:
+            {
+                struct cl_mem_entry *entry = get_gl_entry(ctx, params->group, arg);
+                BOOL created = !entry->words;
+                struct cl_words_copy *copy;
+
+                if ((err = get_words(ctx, entry)))
+                    break;
+                for (j = 0; j < ctx->batch_object_count; ++j)
+                {
+                    if (ctx->batch_objects[j] == entry->mem)
+                        break;
+                }
+                if (j == ctx->batch_object_count)
+                    ctx->batch_objects[ctx->batch_object_count++] = entry->mem;
+                copy = &ctx->batch_copies[ctx->batch_copy_count++];
+                copy->image = entry->mem;
+                copy->words = entry->words;
+                memcpy(copy->region, entry->words_region, sizeof(copy->region));
+                copy->load = created || !arg->data[0];
+                memcpy(value->data, &entry->words, sizeof(cl_mem));
+                break;
+            }
+
             case WINED3D_CL_ARG_NULL_BUFFER:
                 memcpy(value->data, &ctx->null_buffer, sizeof(cl_mem));
                 break;
@@ -1705,6 +1877,8 @@ static NTSTATUS cl_dispatch(void *args)
     {
         dispatch = &ctx->batch[ctx->batch_count++];
         dispatch->kernel = kernel;
+        dispatch->copy_start = old_copy_count; /* WINESKIN */
+        dispatch->copy_count = ctx->batch_copy_count - old_copy_count;
         dispatch->arg_start = ctx->batch_arg_count;
         dispatch->arg_count = params->arg_count;
         for (i = 0; i < 3; ++i)
@@ -1717,6 +1891,7 @@ static NTSTATUS cl_dispatch(void *args)
     else
     {
         ctx->batch_object_count = old_object_count;
+        ctx->batch_copy_count = old_copy_count; /* WINESKIN */
         ctx->batch_host_start = old_host_start;
         ctx->batch_host_end = old_host_end;
     }
@@ -1814,9 +1989,8 @@ static NTSTATUS cl_forget(void *args)
                     cl_finish_bounded(ctx, "memory object release", TRUE);
                     ctx->pending = FALSE;
                 }
-                clReleaseMemObject(entry->mem);
                 *prev = entry->next;
-                free(entry);
+                release_mem_entry(entry);
                 continue;
             }
             prev = &entry->next;
@@ -1866,8 +2040,7 @@ static NTSTATUS cl_release_context(void *args)
                     continue;
                 }
                 *prev = entry->next;
-                clReleaseMemObject(entry->mem);
-                free(entry);
+                release_mem_entry(entry);
             }
         }
 

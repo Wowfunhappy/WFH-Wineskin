@@ -24,7 +24,12 @@
  * - sampler i: "sampler_t cs_s<i>", "uint cs_s<i>_cmp" for comparison samplers,
  *   and "float4 cs_s<i>_lod" (mip filter, minimum and maximum level of detail,
  *   bias) for samplers that sample_l or sample_d use;
- * - unordered access view counter i: "__global uchar *cs_u<i>_counter".
+ * - unordered access view counter i: "__global uchar *cs_u<i>_counter";
+ * - texture unordered access view i that atomic operations change: "__global uint *cs_u<i>_w", the
+ *   texels of the view's image as words, in place of its images. OpenCL 1.2 has no image atomics;
+ *   the image is copied into the buffer before the kernel and back after it
+ *   (WINED3D_CL_ARG_GL_TEXTURE_WORDS), and every access of the kernel to the view is to the buffer
+ *   (shader_cl_append_words_index()).
  *
  * Buffer view information: s0 byte offset of the view, s1 its size in bytes,
  * s2 its element count, s3 its format (WINED3D_CL_FORMAT_*), s5 the byte
@@ -505,6 +510,47 @@ static void shader_cl_append_image_bounds(struct wined3d_string_buffer *buffer, 
         shader_addline(buffer, " && (uint)%s.z < %s.s2", c, info);
 }
 
+/* WINESKIN: whether the kernel reaches texture unordered access view "idx" as words (see the top). */
+static bool shader_cl_uav_words(const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    return reg_maps->uav_resource_info[idx].type > WINED3D_SHADER_RESOURCE_BUFFER
+            && (reg_maps->uav_atomic_mask & (1u << idx));
+}
+
+/* WINESKIN: the index of the word of the texel at the integer coordinate "c" of a view of resource
+ * type "type" whose image is of "kind": the words are the image's rows, slices and layers in order. */
+static void shader_cl_append_words_index(struct wined3d_string_buffer *buffer, enum wined3d_shader_resource_type type,
+        uint8_t kind, const char *c, const char *info)
+{
+    unsigned int coord_size = resource_type_info[type].coord_size;
+    char layer[64];
+
+    if (shader_cl_resource_is_array(type))
+        sprintf(layer, "((uint)%s.%c + %s.s4)", c, "xyzw"[coord_size - 1], info);
+    else
+        sprintf(layer, "%s.s4", info);
+
+    switch (WINED3D_CL_IMAGE_KIND_DIM(kind))
+    {
+        case WINED3D_CL_IMAGE_1D:
+            shader_addline(buffer, "(uint)%s.x", c);
+            break;
+        case WINED3D_CL_IMAGE_1D_ARRAY:
+            shader_addline(buffer, "((uint)%s.x + %s * %s.s0)", c, layer, info);
+            break;
+        case WINED3D_CL_IMAGE_2D_ARRAY:
+            shader_addline(buffer, "((uint)%s.x + ((uint)%s.y + %s * %s.s1) * %s.s0)", c, c, layer, info, info);
+            break;
+        case WINED3D_CL_IMAGE_3D:
+            shader_addline(buffer, "((uint)%s.x + ((uint)%s.y + ((uint)%s.z + %s.s4) * %s.s1) * %s.s0)",
+                    c, c, c, info, info, info);
+            break;
+        default:
+            shader_addline(buffer, "((uint)%s.x + (uint)%s.y * %s.s0)", c, c, info);
+            break;
+    }
+}
+
 /* Reads a texel of the image "image" (of "kind") as uint4 bits. */
 static void shader_cl_append_image_read(struct wined3d_string_buffer *buffer, const char *image, uint8_t kind,
         const char *sampler, const char *coord, const char *sample)
@@ -759,6 +805,14 @@ static void shader_cl_ld_uav(const struct wined3d_shader_instruction *ins)
     {
         shader_cl_append_typed_buffer_access(buffer, name, kind, "wc.x", NULL);
     }
+    else if (shader_cl_uav_words(reg_maps, uav_idx)) /* WINESKIN */
+    {
+        shader_addline(buffer, "(");
+        shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
+        shader_addline(buffer, ") ? (uint4)(%s_w[", name);
+        shader_cl_append_words_index(buffer, resource_type, kind, "wc", info);
+        shader_addline(buffer, "], 0u, 0u, 1u) : (uint4)(0u);\n");
+    }
     else
     {
         char coord[128];
@@ -805,6 +859,14 @@ static void shader_cl_store_uav(const struct wined3d_shader_instruction *ins)
     if (resource_type == WINED3D_SHADER_RESOURCE_BUFFER)
     {
         shader_cl_append_typed_buffer_access(buffer, name, priv->cl_key->uav[uav_idx], "wc.x", "wv");
+    }
+    else if (shader_cl_uav_words(reg_maps, uav_idx)) /* WINESKIN */
+    {
+        shader_addline(buffer, "if (");
+        shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
+        shader_addline(buffer, ") %s_w[", name);
+        shader_cl_append_words_index(buffer, resource_type, kind, "wc", info);
+        shader_addline(buffer, "] = wv.x;\n");
     }
     else
     {
@@ -894,6 +956,33 @@ static void shader_cl_atomic(const struct wined3d_shader_instruction *ins)
     if (ins->src_count >= 3)
         shader_glsl_add_src_param_ext(ins->ctx, &ins->src[2], WINED3DSP_WRITEMASK_0, &data2,
                 !strcmp(type, "int") ? WINED3D_DATA_INT : WINED3D_DATA_UINT);
+
+    /* WINESKIN: an atomic on a texture view is one on its words (see the top) */
+    if (is_image && shader_cl_uav_words(reg_maps, resource_idx))
+    {
+        char info[32];
+
+        sprintf(info, "cs_u%u_info", resource_idx);
+        shader_cl_declare_coord(ins, &ins->src[0], resource_type_info[resource_type].coord_size, "wc", false);
+        if (is_imm_instruction)
+            shader_addline(buffer, "%s wo = 0;\n", type);
+        shader_addline(buffer, "if (");
+        shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
+        shader_addline(buffer, ")\n%satomic_%s((volatile __global %s *)&%s_w[", is_imm_instruction ? "wo = " : "",
+                op, type, memory);
+        shader_cl_append_words_index(buffer, resource_type, kind, "wc", info);
+        if (!strcmp(op, "cmpxchg"))
+            shader_addline(buffer, "], %s, %s);\n", data.param_str, data2.param_str);
+        else
+            shader_addline(buffer, "], %s);\n", data.param_str);
+        if (is_imm_instruction)
+        {
+            shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, data_type);
+            shader_addline(buffer, "wo);\n");
+        }
+        shader_addline(buffer, "}\n");
+        return;
+    }
 
     if (is_image)
     {
@@ -1744,7 +1833,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
     {
         if (reg_maps->uav_resource_info[i].type > WINED3D_SHADER_RESOURCE_BUFFER
-                && (reg_maps->uav_read_mask & (1u << i)))
+                && (reg_maps->uav_read_mask & (1u << i)) && !shader_cl_uav_words(reg_maps, i))
             ++read_images;
     }
     if (level_views)
@@ -1858,6 +1947,11 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         if (type == WINED3D_SHADER_RESOURCE_BUFFER)
         {
             CL_ARG("__global uchar *cs_u%u_base", i);
+            shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV, i);
+        }
+        else if (shader_cl_uav_words(reg_maps, i)) /* WINESKIN */
+        {
+            CL_ARG("__global uint *cs_u%u_w", i);
             shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV, i);
         }
         else

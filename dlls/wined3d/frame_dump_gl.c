@@ -742,11 +742,11 @@ static void dump_shader_code(const struct wined3d_state *state)
     unsigned int i;
     FILE *f;
 
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
     {
         static const enum wined3d_shader_type types[] = {WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_PIXEL,
-                WINED3D_SHADER_TYPE_GEOMETRY};
-        static const char * const names[] = {"vs", "ps", "gs"};
+                WINED3D_SHADER_TYPE_GEOMETRY, WINED3D_SHADER_TYPE_COMPUTE};
+        static const char * const names[] = {"vs", "ps", "gs", "cs"};
         const struct wined3d_shader *shader = state->shader[types[i]];
 
         if (!shader || !shader->byte_code)
@@ -1102,6 +1102,7 @@ void wined3d_gl_frame_dump_dispatch(struct wined3d_context_gl *context_gl, const
             fprintf(dump.log, " %ux%ux%u groups\n", parameters->u.direct.group_count_x,
                     parameters->u.direct.group_count_y, parameters->u.direct.group_count_z);
         dump_shader_resources(state, WINED3D_SHADER_TYPE_COMPUTE);
+        dump_shader_code(state);
         for (i = 0; i < WINED3D_MAX_CBS; ++i)
         {
             const struct wined3d_constant_buffer_state *cb = &state->cb[WINED3D_SHADER_TYPE_COMPUTE][i];
