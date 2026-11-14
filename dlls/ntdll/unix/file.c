@@ -2125,6 +2125,8 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
 }
 
 
+static char *get_engine_file_path( HANDLE root, const char *unix_name ); /* WINESKIN */
+
 /***********************************************************************
  *           get_dir_data_entry
  *
@@ -2148,6 +2150,18 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     {
         TRACE( "ignoring file %s\n", debugstr_a(names->unix_name) );
         return STATUS_SUCCESS;
+    }
+    /* WINESKIN: a file that stands for an engine file is listed with that file's size, times and
+     * attributes (see "engine files") */
+    if (S_ISREG( st.st_mode ) && st.st_size < 320)
+    {
+        char *engine_path = get_engine_file_path( 0, names->unix_name );
+
+        if (engine_path)
+        {
+            get_file_info( engine_path, &st, &attributes, &reparse_tag );
+            free( engine_path );
+        }
     }
     start = dir_info_align( io->Information );
     dir_size = dir_info_size( class, 0 );
@@ -4031,6 +4045,146 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
     nt_name->Buffer[len - 1] = 0;
 }
 
+/* WINESKIN: engine files.
+ *
+ * A prefix does not hold copies of the engine's Windows modules. Where setup would copy one
+ * (setupapi's install_fake_dll()), it writes a small file under the module's name instead:
+ *
+ *     Wineskin engine file
+ *     x86_64-windows/kernel32.dll
+ *
+ * naming the engine's file below its module directory (dll_paths[0]). Such a file stands for the
+ * engine's: a lookup for reading gives the engine file's path (get_nt_and_unix_names()), a
+ * directory entry shows the engine file's size, times and attributes (get_dir_data_entry()), and
+ * before the file is opened for anything else than reading it becomes a copy of the engine's
+ * file that the prefix owns (NtCreateFile()). Deleting, renaming or replacing it acts on the
+ * small file, as on any other. A wrapper so holds each module once, whatever copies it. */
+static const char engine_file_magic[] = "Wineskin engine file\n";
+
+static int get_root_dir_fd( HANDLE root, const char *unix_name, int *needs_close )
+{
+    enum server_fd_type type;
+    int fd = AT_FDCWD;
+
+    *needs_close = 0;
+    if (root && unix_name[0] != '/' && server_get_unix_fd( root, 0, &fd, needs_close, &type, NULL ))
+        return -1;
+    return fd;
+}
+
+/* The path of the engine file that "unix_name" stands for, or NULL if it is a file of its own. */
+static char *get_engine_file_path( HANDLE root, const char *unix_name )
+{
+    char buffer[320], *name, *end, *slash, *path = NULL;
+    int root_fd, needs_close, fd;
+    struct stat st;
+    ssize_t len;
+
+    if (!dll_paths || !dll_paths[0]) return NULL;
+    if ((root_fd = get_root_dir_fd( root, unix_name, &needs_close )) == -1 && root) return NULL;
+
+    if (fstatat( root_fd, unix_name, &st, 0 ) || !S_ISREG( st.st_mode )
+            || st.st_size <= sizeof(engine_file_magic) || st.st_size >= sizeof(buffer))
+        goto done;
+    if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) goto done;
+    len = read( fd, buffer, sizeof(buffer) - 1 );
+    close( fd );
+    if (len != st.st_size) goto done;
+    buffer[len] = 0;
+    if (strncmp( buffer, engine_file_magic, sizeof(engine_file_magic) - 1 )) goto done;
+    name = buffer + sizeof(engine_file_magic) - 1;
+    if (!(end = strchr( name, '\n' ))) goto done;
+    *end = 0;
+    /* a module directory and a file name in it, nothing else */
+    if (!(slash = strchr( name, '/' )) || slash == name || !slash[1] || strchr( slash + 1, '/' )
+            || name[0] == '.' || slash[1] == '.')
+        goto done;
+    if (asprintf( &path, "%s/%s", dll_paths[0], name ) == -1)
+    {
+        path = NULL;
+        goto done;
+    }
+    if (stat( path, &st ) || !S_ISREG( st.st_mode ))
+    {
+        WARN( "%s names %s, which the engine does not have\n", debugstr_a(unix_name), debugstr_a(path) );
+        free( path );
+        path = NULL;
+    }
+
+done:
+    if (needs_close) close( root_fd );
+    return path;
+}
+
+/* The full name of "name" below the directory "root", for a handle that the server opens by a
+ * full path; NULL if the directory's name is not to be had. */
+static WCHAR *get_rooted_nt_name( HANDLE root, const UNICODE_STRING *name )
+{
+    char buffer[sizeof(OBJECT_NAME_INFORMATION) + 1024 * sizeof(WCHAR)];
+    OBJECT_NAME_INFORMATION *info = (OBJECT_NAME_INFORMATION *)buffer;
+    WCHAR *ret;
+    ULONG len;
+
+    if (NtQueryObject( root, ObjectNameInformation, info, sizeof(buffer), NULL )) return NULL;
+    if (!(len = info->Name.Length / sizeof(WCHAR)) || info->Name.Buffer[0] != '\\') return NULL;
+    if (!(ret = malloc( (len + 1) * sizeof(WCHAR) + name->Length + sizeof(WCHAR) ))) return NULL;
+    memcpy( ret, info->Name.Buffer, len * sizeof(WCHAR) );
+    if (ret[len - 1] != '\\') ret[len++] = '\\';
+    memcpy( ret + len, name->Buffer, name->Length );
+    ret[len + name->Length / sizeof(WCHAR)] = 0;
+    return ret;
+}
+
+/* Replaces the file that stands for an engine file with a copy of the engine's file. */
+static NTSTATUS materialize_engine_file( HANDLE root, const char *unix_name, const char *engine_path )
+{
+    static LONG counter;
+    char *tmp_name = NULL, *buffer = NULL;
+    int root_fd, needs_close, in = -1, out = -1;
+    NTSTATUS status = STATUS_ACCESS_DENIED;
+    ssize_t count = -1;
+
+    if ((root_fd = get_root_dir_fd( root, unix_name, &needs_close )) == -1 && root) return status;
+    if (asprintf( &tmp_name, "%s.engine%u-%u", unix_name, (unsigned int)getpid(),
+                  (unsigned int)InterlockedIncrement( &counter ) ) == -1)
+    {
+        tmp_name = NULL;
+        goto done;
+    }
+    if (!(buffer = malloc( 65536 ))) goto done;
+    if ((in = open( engine_path, O_RDONLY )) == -1) goto done;
+    if ((out = openat( root_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL, 0644 )) == -1) goto done;
+    while ((count = read( in, buffer, 65536 )) > 0)
+    {
+        if (write( out, buffer, count ) != count)
+        {
+            count = -1;
+            break;
+        }
+    }
+    close( out );
+    out = -1;
+    if (count < 0 || renameat( root_fd, tmp_name, root_fd, unix_name ))
+    {
+        WARN( "could not make %s a copy of %s\n", debugstr_a(unix_name), debugstr_a(engine_path) );
+        unlinkat( root_fd, tmp_name, 0 );
+    }
+    else
+    {
+        TRACE( "%s is now a copy of %s\n", debugstr_a(unix_name), debugstr_a(engine_path) );
+        status = STATUS_SUCCESS;
+    }
+
+done:
+    if (in != -1) close( in );
+    if (out != -1) close( out );
+    if (needs_close) close( root_fd );
+    free( buffer );
+    free( tmp_name );
+    return status;
+}
+
+
 /***********************************************************************
  *           get_nt_and_unix_names
  *
@@ -4043,8 +4197,10 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
  *
  * nt_name.Buffer and unix_name must be freed by caller in all cases.
  */
-NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
-                                char **unix_name_ret, UINT disposition, BOOL open_reparse )
+/* WINESKIN: get_nt_and_unix_names() without the engine file a name can stand for: the name of
+ * the file in the prefix, for the callers that create, change or delete it. */
+static NTSTATUS get_nt_and_prefix_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                                              char **unix_name_ret, UINT disposition, BOOL open_reparse )
 {
     ULONG lenA, lenW = attr->ObjectName->Length / sizeof(WCHAR);
     UNICODE_STRING *orig = attr->ObjectName;
@@ -4088,6 +4244,25 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
                status, debugstr_us(attr->ObjectName), debugstr_a(*unix_name_ret) );
     }
     else TRACE( "%s -> ret %x\n", debugstr_us(orig), status );
+    return status;
+}
+
+NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                                char **unix_name_ret, UINT disposition, BOOL open_reparse )
+{
+    NTSTATUS status = get_nt_and_prefix_unix_names( attr, nt_name, unix_name_ret, disposition, open_reparse );
+
+    /* WINESKIN: a file that is opened to be read may be the engine's (see "engine files" above) */
+    if (!status && disposition == FILE_OPEN)
+    {
+        char *engine_path = get_engine_file_path( attr->RootDirectory, *unix_name_ret );
+
+        if (engine_path)
+        {
+            free( *unix_name_ret );
+            *unix_name_ret = engine_path;
+        }
+    }
     return status;
 }
 
@@ -4313,10 +4488,9 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
 }
 
 
-/* WINESKIN: a prefix has its copies of the engine's modules as hard links to them (setupapi's
- * install_fake_dll()), so a wrapper holds each module once. Before a file is opened for writing,
- * a link to an engine module becomes a file of its own: a program that changes or replaces a system
- * file changes the prefix's file alone. */
+/* WINESKIN: a file in a prefix can be a hard link to one of the engine's modules. Before such a
+ * file is opened for writing it becomes a file of its own, so a program that changes or replaces
+ * a system file changes the prefix's file alone. */
 static void unshare_engine_file( const char *unix_name )
 {
     static const char * const pe_dirs[] = { "x86_64-windows", "i386-windows" };
@@ -4385,6 +4559,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     BOOL name_hidden = FALSE;
     BOOL created = FALSE;
     unsigned int status;
+    WCHAR *engine_nt_name = NULL; /* WINESKIN */
+    UNICODE_STRING engine_nt_string; /* WINESKIN */
 
     TRACE( "handle=%p access=%08x name=%s objattr=%08x root=%p sec=%p io=%p alloc_size=%p "
            "attr=%08x sharing=%08x disp=%d options=%08x ea=%p.0x%08x\n",
@@ -4406,8 +4582,11 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
         status = file_id_to_unix_file_name( &new_attr, &unix_name, &nt_name );
         if (!status) new_attr.ObjectName = &nt_name;
     }
-    else status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, disposition,
-                                         options & FILE_OPEN_REPARSE_POINT );
+    /* WINESKIN: the prefix's name; see below */
+    /* else status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, disposition,
+                                         options & FILE_OPEN_REPARSE_POINT ); */
+    else status = get_nt_and_prefix_unix_names( &new_attr, &nt_name, &unix_name, disposition,
+                                                options & FILE_OPEN_REPARSE_POINT );
 
     if (status == STATUS_BAD_DEVICE_TYPE)
     {
@@ -4425,13 +4604,50 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     if (status == STATUS_SUCCESS)
     {
         name_hidden = is_hidden_file( unix_name );
+        /* WINESKIN: a file that stands for an engine file (see "engine files" above) is opened as
+         * the engine's file for reading, and becomes the prefix's own copy for anything else
+         * that touches its contents or attributes. A handle that only deletes or renames is the
+         * small file's, and a disposition that replaces the contents needs none of this. */
+        if (!created && (disposition == FILE_OPEN || disposition == FILE_OPEN_IF))
+        {
+            static const ACCESS_MASK read_access = FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE
+                    | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | GENERIC_READ | GENERIC_EXECUTE;
+            static const ACCESS_MASK name_access = DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+            char *engine_path = get_engine_file_path( new_attr.RootDirectory, unix_name );
+
+            if (engine_path)
+            {
+                if (!(access & ~read_access) && !(options & FILE_DELETE_ON_CLOSE)
+                        && (!new_attr.RootDirectory
+                            || (engine_nt_name = get_rooted_nt_name( new_attr.RootDirectory, new_attr.ObjectName ))))
+                {
+                    free( unix_name );
+                    unix_name = engine_path;
+                    engine_path = NULL;
+                    /* the server takes a full path only without a root directory, and then
+                     * the name has to be a full one too */
+                    if (engine_nt_name)
+                    {
+                        init_unicode_string( &engine_nt_string, engine_nt_name );
+                        new_attr.ObjectName = &engine_nt_string;
+                        new_attr.RootDirectory = 0;
+                    }
+                }
+                else if ((access & ~name_access) || !(access & ~read_access))
+                    status = materialize_engine_file( new_attr.RootDirectory, unix_name, engine_path );
+                free( engine_path );
+            }
+        }
         /* WINESKIN: see unshare_engine_file() */
         if (!created && ((access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED))
                 || disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE
                 || disposition == FILE_OVERWRITE_IF))
             unshare_engine_file( unix_name );
-        status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
-                                 sharing, disposition, options, ea_buffer, ea_length );
+        /* status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
+                                 sharing, disposition, options, ea_buffer, ea_length ); */
+        if (!status) /* WINESKIN */
+            status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
+                                     sharing, disposition, options, ea_buffer, ea_length );
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 
@@ -4479,6 +4695,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
  done:
     free( unix_name );
+    free( engine_nt_name ); /* WINESKIN */
     free( nt_name.Buffer );
     return io->Status = status;
 }
@@ -4593,7 +4810,9 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
     UNICODE_STRING nt_name;
     OBJECT_ATTRIBUTES new_attr = *attr;
 
-    if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, FALSE )))
+    /* WINESKIN: the prefix's file, also where it stands for an engine file */
+    /* if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, FALSE ))) */
+    if (!(status = get_nt_and_prefix_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, FALSE )))
     {
         if (!(status = open_unix_file( &handle, unix_name, GENERIC_READ | GENERIC_WRITE | DELETE, &new_attr,
                                        0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,

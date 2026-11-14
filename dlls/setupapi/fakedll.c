@@ -960,58 +960,65 @@ static int install_fake_dll( WCHAR *dest, WCHAR *file, BOOL delete, struct list 
     destname[len] = 0;
     if (!add_handled_dll( destname )) ret = -1;
 
-    /* WINESKIN: the module is installed as a hard link to the engine's file where that is possible
-     * (the prefix on the engine's volume), so that a wrapper holds it once; ntdll gives the prefix a
-     * copy of its own when the file is opened for writing (unshare_engine_file()). A file that is
-     * there and is not one of Wine's is kept, as below. */
+    /* WINESKIN: the module is not copied. A small file that names the engine's file takes its
+     * place, and ntdll gives programs the engine's file for it (see "engine files" in
+     * dlls/ntdll/unix/file.c), so a wrapper holds each module once. A file that is there and is
+     * not one of Wine's is kept, as below; a module that does not come from an engine's module
+     * directory is copied, as below. */
     if (ret != -1 && !delete)
     {
-        HANDLE existing = CreateFileW( dest, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                       NULL, OPEN_EXISTING, 0, NULL );
-        BOOL replace = TRUE, linked = FALSE;
+        static const char magic[] = "Wineskin engine file\n";
+        const WCHAR *source_name = wcsrchr( file, '\\' ), *source_dir = source_name;
+        char text[320];
+        int text_len = 0;
 
-        if (existing != INVALID_HANDLE_VALUE)
+        if (source_name)
         {
-            HANDLE source = CreateFileW( file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                         NULL, OPEN_EXISTING, 0, NULL );
-            BY_HANDLE_FILE_INFORMATION existing_info, source_info;
-
-            replace = is_fake_dll( existing );
-            /* already the engine's file: there is nothing to install */
-            if (source != INVALID_HANDLE_VALUE)
+            while (source_dir > file && source_dir[-1] != '\\') source_dir--;
+            if (source_name - source_dir > 8 && !wcsncmp( source_name - 8, L"-windows", 8 ))
             {
-                /* the two are on different drive letters, whose volume serial numbers differ even
-                 * on one volume; a file with the engine file's index, link count and size is it */
-                linked = GetFileInformationByHandle( existing, &existing_info )
-                        && GetFileInformationByHandle( source, &source_info )
-                        && existing_info.nNumberOfLinks > 1
-                        && existing_info.nNumberOfLinks == source_info.nNumberOfLinks
-                        && existing_info.nFileIndexHigh == source_info.nFileIndexHigh
-                        && existing_info.nFileIndexLow == source_info.nFileIndexLow
-                        && existing_info.nFileSizeHigh == source_info.nFileSizeHigh
-                        && existing_info.nFileSizeLow == source_info.nFileSizeLow;
-                CloseHandle( source );
+                int len = WideCharToMultiByte( CP_UTF8, 0, source_dir, -1, text + sizeof(magic) - 1,
+                                               sizeof(text) - sizeof(magic) - 1, NULL, NULL );
+                if (len > 1)
+                {
+                    char *p;
+
+                    memcpy( text, magic, sizeof(magic) - 1 );
+                    text_len = sizeof(magic) - 1 + len - 1;
+                    for (p = text + sizeof(magic) - 1; p < text + text_len; p++) if (*p == '\\') *p = '/';
+                    text[text_len++] = '\n';
+                }
             }
-            CloseHandle( existing );
         }
-        if (linked)
+        if (text_len)
         {
-            register_fake_dll( dest, data, size, delay_copy );
-            *destname = 0;
-            *end = 0;
-            return ret;
-        }
-        /* The old file goes first and the link takes its name: a link under another name could
-         * not be renamed or deleted while a process has the engine's file mapped. If the link
-         * cannot be made the module is copied, as below. */
-        if (replace && (existing == INVALID_HANDLE_VALUE || DeleteFileW( dest ))
-                && CreateHardLinkW( dest, file, NULL ))
-        {
-            TRACE( "%s -> %s (link)\n", debugstr_w(file), debugstr_w(dest) );
-            register_fake_dll( dest, data, size, delay_copy );
-            *destname = 0;
-            *end = 0;
-            return ret;
+            HANDLE existing = CreateFileW( dest, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           NULL, OPEN_EXISTING, 0, NULL );
+            BOOL replace = TRUE;
+            HANDLE h;
+
+            if (existing != INVALID_HANDLE_VALUE)
+            {
+                /* the engine's file read through its stand-in, an older copy of it, or a link to it */
+                replace = is_fake_dll( existing );
+                CloseHandle( existing );
+                if (replace && !DeleteFileW( dest )) replace = FALSE;
+            }
+            if (replace && (h = CreateFileW( dest, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL )) != INVALID_HANDLE_VALUE)
+            {
+                BOOL ok = WriteFile( h, text, text_len, &written, NULL ) && written == text_len;
+
+                CloseHandle( h );
+                if (ok)
+                {
+                    TRACE( "%s -> %s (engine file)\n", debugstr_w(file), debugstr_w(dest) );
+                    register_fake_dll( dest, data, size, delay_copy );
+                    *destname = 0;
+                    *end = 0;
+                    return ret;
+                }
+                DeleteFileW( dest );
+            }
         }
     }
 

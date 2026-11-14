@@ -5,8 +5,8 @@
 # Update wrappers made from WFH Wineskin.app to the engine and launcher of this build, preserving each
 # wrapper's Windows environment, settings, name and icon. Every wrapper carries its own engine; this
 # replaces that copy, then has Wine update the wrapper's prefix, which refreshes the files a prefix
-# takes from its engine (the visual style, registry defaults, and the system modules, which become hard
-# links to the engine's so that the wrapper holds each once).
+# takes from its engine (the visual style, registry defaults, and the system modules, for which the
+# prefix keeps small files that stand for the engine's instead of copies).
 #
 #   Update Existing Wrappers.command                        choose wrappers in a dialog
 #   Update Existing Wrappers.command A.app B.app ...        update the named wrappers
