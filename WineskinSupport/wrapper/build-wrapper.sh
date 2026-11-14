@@ -31,13 +31,14 @@ echo "### prefix"
 rm -rf "$APP/Contents/SharedSupport/Logs"
 # The prefix is everyone's: nothing in it may name the person or the place it was built by or in.
 # - The Windows user's folder, as Wine made it, becomes users\Default, which the launcher fills a
-#   person's own folder from (ApplyProfile() in src/main.m); Wine's links to the builder's Documents,
-#   Music and so on go.
+#   person's own folder in Application Support from (ApplyProfile() in src/main.m); Wine's links to
+#   the builder's Documents, Music and so on go. users\Wineskin stays as an empty directory.
 # - The registry's list of the fonts on the builder's Mac goes (Wine lists a Mac's fonts at each
 #   start), and the wrapper's place on the builder's disk becomes /Applications.
 USERS="$APP/Contents/SharedSupport/prefix/drive_c/users"
 rm -rf "$USERS/Default"
 mv "$USERS/Wineskin" "$USERS/Default"
+mkdir "$USERS/Wineskin"
 find "$USERS" -type l -delete
 /usr/bin/python - "$APP" <<'PYTHON'
 import os, re, sys

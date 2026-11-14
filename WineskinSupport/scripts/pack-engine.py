@@ -77,13 +77,18 @@ def without_link_time(data):
         return data
     return data[:pe + 8] + b'\0\0\0\0' + data[pe + 12:]
 
-def zstd(arguments, data=None):
-    process = subprocess.Popen([ZSTD, '-q'] + arguments, stdin=subprocess.PIPE if data is not None else None,
-                               stdout=subprocess.PIPE)
-    out = process.communicate(data)[0]
-    if process.returncode:
-        raise RuntimeError('zstd %s failed' % ' '.join(arguments))
-    return out
+def zstd(arguments, data):
+    """Runs zstd on the data, through files: it reads and writes large inputs at its own pace."""
+    work = tempfile.mkdtemp()
+    try:
+        source = os.path.join(work, 'in')
+        target = os.path.join(work, 'out')
+        with open(source, 'wb') as f:
+            f.write(data)
+        subprocess.check_call([ZSTD, '-q', '-f'] + [a for a in arguments if a != '-c'] + ['-o', target, source])
+        return read(target)
+    finally:
+        shutil.rmtree(work, True)
 
 def dictionaries_dir(path):
     """lib/wine/dictionaries of the engine that holds "path"."""
@@ -94,6 +99,23 @@ def dictionaries_dir(path):
             return os.path.join(candidate, 'dictionaries')
         directory = os.path.dirname(directory)
     return None
+
+dictionary_files = {}
+
+def dictionary_file(path, dictionary):
+    """A plain copy of the dictionary a packed file names, for zstd to read; one for a run."""
+    if dictionary not in dictionary_files:
+        name = os.path.join(dictionaries_dir(path), ''.join('%02x' % b for b in bytearray(dictionary)))
+        temporary = tempfile.NamedTemporaryFile(delete=False)
+        temporary.write(contents(name))
+        temporary.close()
+        dictionary_files[dictionary] = temporary.name
+    return dictionary_files[dictionary]
+
+def remove_dictionary_files():
+    for name in dictionary_files.values():
+        os.unlink(name)
+    dictionary_files.clear()
 
 def contents(path, data=None):
     """The contents of a file, packed or not."""
@@ -106,18 +128,9 @@ def contents(path, data=None):
     size = struct.unpack('<Q', data[24:32])[0]
     dictionary = data[64:96]
     arguments = ['-d', '-c', '--memory=64MB']
-    temporary = None
     if dictionary != NO_DICTIONARY:
-        name = os.path.join(dictionaries_dir(path), ''.join('%02x' % b for b in bytearray(dictionary)))
-        temporary = tempfile.NamedTemporaryFile(delete=False)
-        temporary.write(contents(name))
-        temporary.close()
-        arguments += ['-D', temporary.name]
-    try:
-        out = zstd(arguments, data[HEADER:])
-    finally:
-        if temporary:
-            os.unlink(temporary.name)
+        arguments += ['-D', dictionary_file(path, dictionary)]
+    out = zstd(arguments, data[HEADER:])
     if len(out) != size or hashlib.sha256(out).digest() != data[32:64]:
         raise RuntimeError('%s is damaged' % path)
     return out
@@ -203,18 +216,9 @@ def pack_file(path):
                 dictionary = header[64:96]
                 break
     arguments = LEVEL + ['-c']
-    temporary = None
     if dictionary != NO_DICTIONARY:
-        name = os.path.join(dictionaries_dir(path), ''.join('%02x' % b for b in bytearray(dictionary)))
-        temporary = tempfile.NamedTemporaryFile(delete=False)
-        temporary.write(contents(name))
-        temporary.close()
-        arguments += ['-D', temporary.name]
-    try:
-        new = packed(data, zstd(arguments, data), dictionary)
-    finally:
-        if temporary:
-            os.unlink(temporary.name)
+        arguments += ['-D', dictionary_file(path, dictionary)]
+    new = packed(data, zstd(arguments, data), dictionary)
     if len(new) >= len(data):
         return 0, 0, 0
     replace(path, new)
@@ -254,6 +258,7 @@ def main():
                     count += c; before += b; after += a
         finally:
             shutil.rmtree(work, True)
+    remove_dictionary_files()
     print('%d files: %.1f MB -> %.1f MB' % (count, before / 1e6, after / 1e6))
 
 if __name__ == '__main__':

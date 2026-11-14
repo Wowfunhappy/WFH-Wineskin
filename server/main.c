@@ -27,7 +27,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
-#include <sys/stat.h> /* WINESKIN */
 #include <unistd.h>
 #ifdef HAVE_SYS_RESOURCE_H
 # include <sys/resource.h>
@@ -268,15 +267,13 @@ void prune_unpacked_files(void)
 #endif
 }
 
-/* WINESKIN: a wrapper's Windows user is "Wineskin", and that user's folder in the prefix is a link
- * that the wrapper's launcher makes at each start, to the folder in ~/Library/Application Support of
- * the person who runs it (ApplyProfile() in WineskinSupport/wrapper/src/main.m). When the server ends
- * the link goes, and with it the registry's list of the fonts in that person's home folder, so that a
- * wrapper at rest names no one's home folder. */
+/* WINESKIN: a wrapper holds nothing of the person who runs it: its Windows user is "Wineskin", with
+ * its folder in that person's ~/Library/Application Support ("the folder of a wrapper's Windows user"
+ * in dlls/ntdll/unix/file.c). win32u lists a Mac's fonts in the registry at every start, the ones in
+ * the person's home folder among them; when the server ends, those values go from the saved registry. */
 #ifdef __APPLE__
-/* Rewrites a saved registry file without the values that name a font in the home folder of the person
- * who ran the wrapper ("Z:\\Users\\<name>\\Library\\Fonts\\..."): win32u lists a Mac's fonts in the registry
- * at every start, and adds them again. */
+/* Rewrites a saved registry file without the values that name a font in the home folder
+ * ("Z:\\Users\\<name>\\Library\\Fonts\\..."). */
 static int is_home_font( const char *line, const char *fonts, size_t fonts_len )
 {
     const char *value = line[0] == '"' ? strstr( line, "\"=\"" ) : NULL;
@@ -314,22 +311,15 @@ done:
 }
 #endif
 
-void remove_profile_link(void)
+void remove_home_font_values(void)
 {
 #ifdef __APPLE__
     const char *prefix = getenv( "WINEPREFIX" ), *home = getenv( "HOME" );
-    struct stat st;
-    char *path, *fonts, *p;
+    char *fonts, *p;
     size_t i, len;
 
-    if (!prefix) return;
-    if (asprintf( &path, "%s/drive_c/users/Wineskin", prefix ) != -1)
-    {
-        if (!lstat( path, &st ) && S_ISLNK( st.st_mode )) unlink( path );
-        free( path );
-    }
     /* "Z:" and the home folder as a saved registry file spells it, each separator two backslashes */
-    if (!home || home[0] != '/') return;
+    if (!prefix || !home || home[0] != '/') return;
     len = strlen( home );
     if (!(fonts = malloc( 2 + 2 * len + sizeof("\\\\Library\\\\Fonts\\\\") ))) return;
     p = fonts;

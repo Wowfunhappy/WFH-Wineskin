@@ -56,7 +56,7 @@ extern timeout_t monotonic_counter(void);
 extern void open_master_socket(void);
 extern void close_master_socket( timeout_t timeout );
 extern void prune_unpacked_files(void); /* WINESKIN: main.c */
-extern void remove_profile_link(void); /* WINESKIN: main.c */
+extern void remove_home_font_values(void); /* WINESKIN: main.c */
 extern void shutdown_master_socket(void);
 extern int wait_for_lock(void);
 extern int kill_lock_owner( int sig );

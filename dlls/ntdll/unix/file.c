@@ -3410,6 +3410,64 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 /******************************************************************************
  *           nt_to_unix_file_name_no_root
  */
+/* WINESKIN: the folder of a wrapper's Windows user.
+ *
+ * A wrapper's Windows user is "Wineskin", whoever runs it, and what programs keep in that user's
+ * folder belongs to the person at the Mac, not in the wrapper. The wrapper's launcher names that
+ * person's folder for the wrapper in WINESKIN_PROFILE (a folder in ~/Library/Application Support;
+ * WineskinSupport/wrapper/src/main.m), and a path below C:\users\Wineskin is looked up there. The
+ * prefix has an empty users\Wineskin directory, which a listing of C:\users shows.
+ * WINESKIN_PROFILE_ALIAS can name a second user folder that is looked up there too: the name the
+ * user had in a prefix made before the user was "Wineskin", for the paths programs stored then.
+ *
+ * Returns how many characters of "name" (a path below C:\) are the user's folder, with the separator
+ * after it, and the directory they stand for; 0 if the path is not in the user's folder. */
+static unsigned int get_profile_redirect( const WCHAR *name, unsigned int len, const char **dir )
+{
+    static const WCHAR usersW[] = {'u','s','e','r','s','\\'};
+    static WCHAR names[2][MAX_DIR_ENTRY_LEN + 1];
+    static unsigned int name_lens[2];
+    static const char *profile;
+    static int init_done;
+    unsigned int i, j;
+
+    if (!init_done)
+    {
+        const char *env = getenv( "WINESKIN_PROFILE" ), *alias = getenv( "WINESKIN_PROFILE_ALIAS" );
+
+        if (env && env[0] == '/')
+        {
+            static const WCHAR wineskinW[] = {'W','i','n','e','s','k','i','n',0};
+
+            memcpy( names[0], wineskinW, sizeof(wineskinW) );
+            name_lens[0] = ARRAY_SIZE(wineskinW) - 1;
+            if (alias && alias[0] && strlen( alias ) <= MAX_DIR_ENTRY_LEN)
+            {
+                int ret = ntdll_umbstowcs( alias, strlen( alias ), names[1], MAX_DIR_ENTRY_LEN );
+                if (ret > 0) name_lens[1] = ret;
+            }
+            profile = strdup( env );
+        }
+        init_done = 1;
+    }
+    if (!profile || len < ARRAY_SIZE(usersW)) return 0;
+    for (i = 0; i < ARRAY_SIZE(usersW); i++)
+        if (name[i] != usersW[i] && name[i] != usersW[i] - 'a' + 'A') return 0;
+    name += ARRAY_SIZE(usersW);
+    len -= ARRAY_SIZE(usersW);
+    for (i = 0; i < 2; i++)
+    {
+        if (!name_lens[i] || len < name_lens[i]) continue;
+        if (len > name_lens[i] && name[name_lens[i]] != '\\') continue;
+        for (j = 0; j < name_lens[i]; j++)
+            if (ntdll_towupper( name[j] ) != ntdll_towupper( names[i][j] )) break;
+        if (j < name_lens[i]) continue;
+        *dir = profile;
+        return ARRAY_SIZE(usersW) + name_lens[i] + (len > name_lens[i]);
+    }
+    return 0;
+}
+
 static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                               char **unix_name_ret, UINT disposition,
                                               BOOL open_reparse, unsigned int reparse_count )
@@ -3505,6 +3563,31 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     prefix_len++;  /* skip initial backslash */
     if (name_len > prefix_len && name[prefix_len] == '\\') prefix_len++;  /* allow a second backslash */
     nt_pos += prefix_len;
+
+    /* WINESKIN: the user's folder is elsewhere; see get_profile_redirect() */
+    if (prefix_len >= 3 && prefix[0] == 'c' && prefix[1] == ':' && !prefix[2])
+    {
+        const char *dir;
+        unsigned int skip = get_profile_redirect( attr->ObjectName->Buffer + nt_pos,
+                                                  attr->ObjectName->Length / sizeof(WCHAR) - nt_pos, &dir );
+        if (skip)
+        {
+            int len = strlen( dir ) + name_len * 3 + MAX_DIR_ENTRY_LEN + 3;
+            char *redirected = malloc( len );
+
+            if (!redirected)
+            {
+                free( unix_name );
+                return STATUS_NO_MEMORY;
+            }
+            free( unix_name );
+            unix_name = redirected;
+            unix_len = len;
+            strcpy( unix_name, dir );
+            pos = strlen( unix_name );
+            nt_pos += skip;
+        }
+    }
 
     status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos, &unix_name, unix_len,
                                pos, disposition, open_reparse, is_unix, reparse_count );

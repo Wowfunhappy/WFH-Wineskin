@@ -57,6 +57,8 @@ done
 # a prefix would hold a second time; the build trees keep the modules that have it.
 /usr/bin/python "$HERE/strip-pe.py" "$ENGINE/Contents/Resources/Engine/lib/wine/x86_64-windows" \
     "$ENGINE/Contents/Resources/Engine/lib/wine/i386-windows"
+# Nothing in the engine names the tree it was built in or the person who built it.
+/usr/bin/python "$HERE/scrub-paths.py" "$ENGINE/Contents/Resources/Engine"
 # The modules, the .NET runtime and the locale data compressed, each file in place, against a
 # dictionary of what the files of a directory share; ntdll reads them from a store of unpacked files
 # in ~/Library/Caches ("packed files" in dlls/ntdll/unix/file.c).
