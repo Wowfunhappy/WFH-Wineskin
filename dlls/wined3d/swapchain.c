@@ -533,16 +533,25 @@ static void swapchain_gl_set_swap_interval(struct wined3d_swapchain *swapchain,
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
 
+    bool changed; /* WINESKIN */
+
     swap_interval = swap_interval <= 4 ? swap_interval : 1;
-    if (swapchain->swap_interval == swap_interval)
-        return;
+    /* WINESKIN: the interval belongs to the window, and another swapchain of the same window can
+     * have set its own since: the enhanced video renderer's Direct3D 9 device presents a level's
+     * cinematic in Flower without vertical sync, and the game's swapchain ran unsynchronised from
+     * then on (87 frames a second with a sync interval of 1). The interval is set at every
+     * presentation; wglSwapIntervalEXT() stores a number. */
+    /* if (swapchain->swap_interval == swap_interval) */
+    /*     return; */
+    changed = swapchain->swap_interval != swap_interval; /* WINESKIN */
 
     swapchain->swap_interval = swap_interval;
 
     if (!gl_info->supported[WGL_EXT_SWAP_CONTROL])
         return;
 
-    if (!GL_EXTCALL(wglSwapIntervalEXT(swap_interval)))
+    /* if (!GL_EXTCALL(wglSwapIntervalEXT(swap_interval))) */
+    if (!GL_EXTCALL(wglSwapIntervalEXT(swap_interval)) && changed) /* WINESKIN */
     {
         ERR("Failed to set swap interval %u for context %p, last error %#lx.\n",
                 swap_interval, context_gl, GetLastError());
