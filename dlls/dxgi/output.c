@@ -109,6 +109,7 @@ static HRESULT dxgi_output_get_display_mode_list(struct dxgi_output *output,
     enum wined3d_format_id wined3d_format;
     struct wined3d_display_mode mode;
     unsigned int i, max_count;
+    unsigned int total_count, listed; /* WINESKIN */
     HRESULT hr;
 
     if (!mode_count)
@@ -126,6 +127,19 @@ static HRESULT dxgi_output_get_display_mode_list(struct dxgi_output *output,
     max_count = wined3d_output_get_mode_count(output->wined3d_output,
             wined3d_format, WINED3D_SCANLINE_ORDERING_UNKNOWN, false);
 
+    /* WINESKIN: modes below 640x480 are left out, as Windows display drivers list none. macOS lists
+     * scaled modes such as 800x450 for a 1920x1080 display; Flower indexes a list it has filtered
+     * to 640x480 and more with a position in the whole list, and so chooses the next mode of the
+     * same aspect ratio, and reads past the list's end for the last one. */
+    total_count = max_count;
+    for (i = 0, max_count = 0; i < total_count; ++i)
+    {
+        if (SUCCEEDED(wined3d_output_get_mode(output->wined3d_output, wined3d_format,
+                WINED3D_SCANLINE_ORDERING_UNKNOWN, i, &mode, true))
+                && mode.width >= 640 && mode.height >= 480)
+            ++max_count;
+    }
+
     if (!modes)
     {
         wined3d_mutex_unlock();
@@ -141,7 +155,8 @@ static HRESULT dxgi_output_get_display_mode_list(struct dxgi_output *output,
 
     *mode_count = max_count;
 
-    for (i = 0; i < *mode_count; ++i)
+    /* for (i = 0; i < *mode_count; ++i) */
+    for (i = 0, listed = 0; i < total_count; ++i) /* WINESKIN */
     {
         if (FAILED(hr = wined3d_output_get_mode(output->wined3d_output, wined3d_format,
                 WINED3D_SCANLINE_ORDERING_UNKNOWN, i, &mode, true)))
@@ -150,20 +165,24 @@ static HRESULT dxgi_output_get_display_mode_list(struct dxgi_output *output,
             wined3d_mutex_unlock();
             return hr;
         }
+        if (mode.width < 640 || mode.height < 480) /* WINESKIN */
+            continue;
 
         switch (struct_version)
         {
             case DXGI_MODE_STRUCT_VERSION_0:
             {
                 DXGI_MODE_DESC *desc = modes;
-                dxgi_mode_from_wined3d(&desc[i], &mode);
+                /* dxgi_mode_from_wined3d(&desc[i], &mode); */
+                dxgi_mode_from_wined3d(&desc[listed++], &mode); /* WINESKIN */
                 break;
             }
 
             case DXGI_MODE_STRUCT_VERSION_1:
             {
                 DXGI_MODE_DESC1 *desc = modes;
-                dxgi_mode1_from_wined3d(&desc[i], &mode);
+                /* dxgi_mode1_from_wined3d(&desc[i], &mode); */
+                dxgi_mode1_from_wined3d(&desc[listed++], &mode); /* WINESKIN */
                 break;
             }
         }
