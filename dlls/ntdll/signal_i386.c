@@ -177,9 +177,25 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
  *		KiUserExceptionDispatcher (NTDLL.@)
  */
 __ASM_STDCALL_FUNC( KiUserExceptionDispatcher, 8,
-                    "pushl 4(%esp)\n\t"
-                    "pushl 4(%esp)\n\t"
+                    /* WINESKIN: the instructions of Windows' dispatcher, in its order. Programs that hook
+                     * exception dispatch (copy protection and its emulators) find "movl 4(%esp),%ecx" at the
+                     * entry and "popl %ebx; popl %ecx" before the NtContinue call by their bytes, put a jump
+                     * at the first, and enter after the second with the context in %ecx to resume a thread.
+                     * dispatch_exception() itself does not return. */
+                    /* "pushl 4(%esp)\n\t" */
+                    /* "pushl 4(%esp)\n\t" */
+                    "cld\n\t"
+                    "movl 4(%esp),%ecx\n\t"     /* context */
+                    "movl (%esp),%ebx\n\t"      /* rec */
+                    "pushl %ecx\n\t"
+                    "pushl %ebx\n\t"
                     "call " __ASM_STDCALL("dispatch_exception", 8) "\n\t"
+                    /* WINESKIN: the tail of Windows' dispatcher, entered by hooks (see above). */
+                    "popl %ebx\n\t"
+                    "popl %ecx\n\t"
+                    "pushl $0\n\t"
+                    "pushl %ecx\n\t"
+                    "call " __ASM_STDCALL("NtContinue", 8) "\n\t"
                     "int3" )
 
 

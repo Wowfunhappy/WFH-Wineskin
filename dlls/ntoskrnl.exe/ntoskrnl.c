@@ -3174,6 +3174,26 @@ VOID WINAPI MmLockPagableSectionByHandle(PVOID ImageSectionHandle)
     FIXME("stub %p\n", ImageSectionHandle);
 }
 
+/* WINESKIN: a read-write view of the shared user data section, mapped once for the process. */
+static char *get_writable_user_shared_data(void)
+{
+    static void *view;
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\KernelObjects\\__wine_user_shared_data" );
+    OBJECT_ATTRIBUTES attr;
+    HANDLE section;
+    SIZE_T size = 0;
+    void *addr = NULL;
+
+    if (view) return view;
+    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
+    if (NtOpenSection( &section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr )) return NULL;
+    if (!NtMapViewOfSection( section, NtCurrentProcess(), &addr, 0, 0, NULL, &size, ViewShare, 0, PAGE_READWRITE )
+        && InterlockedCompareExchangePointer( &view, addr, NULL ))
+        NtUnmapViewOfSection( NtCurrentProcess(), addr );
+    NtClose( section );
+    return view;
+}
+
 /***********************************************************************
  *           MmMapLockedPages   (NTOSKRNL.EXE.@)
  */
@@ -3183,6 +3203,18 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
 
     mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
     mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+    /* WINESKIN: a system mapping of the shared user data page is writable, as it is for a Windows
+     * driver; the page at its user-mode address is read-only in every process. */
+    {
+        ULONG_PTR va = (ULONG_PTR)mdl->MappedSystemVa;
+        char *writable;
+
+#ifdef _WIN64
+        if (va >= 0xfffff78000000000 && va < 0xfffff78000001000) va = va - 0xfffff78000000000 + 0x7ffe0000;
+#endif
+        if (va >= 0x7ffe0000 && va - 0x7ffe0000 + mdl->ByteCount <= 0x1000 && (writable = get_writable_user_shared_data()))
+            mdl->MappedSystemVa = writable + (va - 0x7ffe0000);
+    }
     return mdl->MappedSystemVa;
 }
 
