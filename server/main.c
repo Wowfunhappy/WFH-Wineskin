@@ -245,7 +245,7 @@ static void init_limits(void)
  * all of the user's wrappers share (~/Library/Caches/Wineskin/Files; "packed files" in
  * dlls/ntdll/unix/file.c). When the last program of a prefix has quit and the server ends
  * (close_socket_timeout() in request.c), the files
- * there that nothing has read for 30 days are removed; ntdll unpacks a file again when it is needed.
+ * there that nothing has read for 7 days are removed; ntdll unpacks a file again when it is needed.
  * The removal runs on its own and is not waited for. */
 void prune_unpacked_files(void)
 {
@@ -260,7 +260,7 @@ void prune_unpacked_files(void)
         setsid();
         for (fd = getdtablesize() - 1; fd >= 0; fd--) close( fd );
         if (open( "/dev/null", O_RDWR ) == 0) { dup2( 0, 1 ); dup2( 0, 2 ); }
-        execl( "/usr/bin/find", "find", store, "-type", "f", "-atime", "+30", "-delete", (char *)NULL );
+        execl( "/usr/bin/find", "find", store, "-type", "f", "-atime", "+7", "-delete", (char *)NULL );
         _exit(1);
     }
     free( store );
