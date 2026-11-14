@@ -989,7 +989,12 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, 
     if (count != 1)
         return E_INVALIDARG;
 
-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(output->pSample, &buffer)))
+    /* WINESKIN: a video renderer's sample (its buffer is a Direct3D surface) has no contiguous
+     * copy to give, E_NOTIMPL as on Windows; its one buffer is locked as it is. Without this the
+     * media session asks for the same output forever (Flower's level cinematics). */
+    /* if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(output->pSample, &buffer))) */
+    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(output->pSample, &buffer))
+            && FAILED(hr = IMFSample_GetBufferByIndex(output->pSample, 0, &buffer)))
         return hr;
     if (SUCCEEDED(hr = MFCreateLegacyMediaBufferOnMFMediaBuffer(output->pSample, buffer, 0,
             &dmo_output.pBuffer)))
