@@ -1734,6 +1734,9 @@ __ASM_GLOBAL_FUNC( user_mode_abort_thread,
                    __ASM_CFI(".cfi_offset %ebx,-12\n\t")
                    __ASM_CFI(".cfi_offset %esi,-16\n\t")
                    __ASM_CFI(".cfi_offset %edi,-20\n\t")
+                   /* WINESKIN: the Mac's i386 ABI has the stack 16-byte aligned at a call; the thread exit
+                    * code of the system libraries stores with movaps. */
+                   "andl $~15,%esp\n\t"
                    "movl %eax,(%esp)\n\t"      /* status */
                    "call " __ASM_NAME("abort_thread") )
 

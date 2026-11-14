@@ -1380,6 +1380,13 @@ static void free_reserved_memory( void *start, void *end )
  */
 static void virtual_release_address_space(void)
 {
+#ifdef __APPLE__
+    /* WINESKIN: the range stays reserved for the Windows program. The Mac maps at the lowest free
+     * address, so its libraries, heaps and the OpenGL driver's buffers fill a released range from the
+     * bottom and take about 1 GB of a 2 GB program's address space, while the space above 2 GB that
+     * only they can use stays empty. */
+    return;
+#endif /* WINESKIN */
     free_reserved_memory( (char *)0x20000000, (char *)0x7f000000 );
 }
 
