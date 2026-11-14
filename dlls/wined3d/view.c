@@ -215,6 +215,16 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
     if (!gl_info->supported[ARB_TEXTURE_VIEW])
     {
         context_release(context);
+        /* WINESKIN: a view of all of a typeless texture's layers in a format of the texture's own
+         * family is the texture itself, with the levels and the sRGB decoding that the view asks
+         * for set where it is bound (wined3d_shader_resource_view_gl_apply_view()). */
+        if (view_target == texture_gl->target && !desc->u.texture.layer_idx
+                && desc->u.texture.layer_count >= texture_gl->t.layer_count
+                && view_format->typeless_id == texture_gl->t.resource.format->typeless_id
+                && wined3d_format_is_typeless(texture_gl->t.resource.format)
+                && (view_format_gl->internal == wined3d_format_gl(texture_gl->t.resource.format)->internal
+                || view_format_gl->internal == wined3d_format_gl(texture_gl->t.resource.format)->srgb_view_internal))
+            return;
         /* WINESKIN: what the view asks for */
         /* FIXME("OpenGL implementation does not support texture views.\n"); */
         FIXME("OpenGL implementation does not support texture views (texture %p %s %ux%u, %u levels, %u layers, target %#x;"
