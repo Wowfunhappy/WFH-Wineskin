@@ -59,6 +59,17 @@ FFI_TARBALL="$(fetch https://github.com/libffi/libffi/releases/download/v3.4.6/l
 INTL_TARBALL="$(fetch https://github.com/frida/proxy-libintl/archive/refs/tags/0.4.tar.gz proxy-libintl-0.4.tar.gz)"
 ORC_TARBALL="$(fetch https://gstreamer.freedesktop.org/src/orc/orc-$ORC_VER.tar.xz)"
 FFMPEG_TARBALL="$(fetch https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VER.tar.xz)"
+# Video: H.264, HEVC, MPEG-1/2/4, the Microsoft MPEG-4 variants, H.261/H.263, Motion JPEG, DV, Windows
+# Media Video and VC-1 with their screen codecs, VP8/VP9, Theora, and the codecs of older Windows (Cinepak,
+# Indeo, Microsoft Video 1, RLE, uncompressed). Audio: AAC, AC-3, MPEG audio, Windows Media Audio, FLAC,
+# ALAC, Opus, Vorbis, AMR, DTS, the telephony codecs and PCM/ADPCM as WAV and AVI files hold them.
+FFMPEG_DECODERS="h264,hevc,mpeg1video,mpeg2video,mpegvideo,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,h261,h263,h263i,\
+mjpeg,mjpegb,dvvideo,wmv1,wmv2,wmv3,wmv3image,vc1,vc1image,mss1,mss2,mts2,msa1,vp8,vp9,theora,cinepak,indeo2,\
+indeo3,indeo4,indeo5,msvideo1,msrle,rawvideo,\
+aac,aac_latm,ac3,eac3,mp1,mp1float,mp2,mp2float,mp3,mp3float,wmav1,wmav2,wmapro,wmalossless,wmavoice,flac,alac,\
+opus,vorbis,amrnb,amrwb,dca,truespeech,gsm,gsm_ms,g723_1,adpcm_ms,adpcm_ima_wav,adpcm_g726,dvaudio,\
+pcm_alaw,pcm_mulaw,pcm_u8,pcm_s8,pcm_s16le,pcm_s16be,pcm_u16le,pcm_s24le,pcm_s24be,pcm_u24le,pcm_s32le,\
+pcm_s32be,pcm_u32le,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be"
 for m in gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav; do
     fetch "https://gstreamer.freedesktop.org/src/$m/$m-$GST_VER.tar.xz" >/dev/null
 done
@@ -141,7 +152,9 @@ build_arch() {  # <i386|x86_64>
         meson_pkg orc "$d" lib/liborc-0.4.0.dylib -Dbuildtype=release -Dorc-test=disabled \
             -Dtests=disabled -Dexamples=disabled -Dbenchmarks=disabled -Dgtk_doc=disabled -Dtools=disabled
     fi
-    # FFmpeg: decoders, demuxers, parsers and bitstream filters, no Apple framework. 10.9's assert.h
+    # FFmpeg: decoders, demuxers, parsers and bitstream filters, no Apple framework. The decoders are
+    # the formats Windows itself plays (Media Foundation, DirectShow and the codecs Windows came with
+    # over the years, and the Web Media Extensions): a program cannot count on Windows for another. 10.9's assert.h
     # has no C11 static_assert, which FFmpeg's sources use. On i386, where size_t is unsigned long and
     # ptrdiff_t int, FFmpeg passes one for the other: the same width, which clang 22 treats as an error.
     if [ ! -e "$P/lib/libavcodec.dylib" ]; then
@@ -152,6 +165,7 @@ build_arch() {  # <i386|x86_64>
             --enable-shared --disable-static --install-name-dir='@rpath' \
             --disable-programs --disable-doc --disable-debug --disable-avdevice --disable-network \
             --disable-encoders --disable-muxers --disable-devices --disable-filters --disable-hwaccels \
+            --disable-decoders --enable-decoder="$FFMPEG_DECODERS" \
             --disable-audiotoolbox --disable-videotoolbox --disable-securetransport --disable-coreimage \
             --disable-avfoundation --disable-appkit --disable-metal --disable-iconv --disable-lzma \
             --disable-sdl2 --disable-xlib --disable-libxcb \

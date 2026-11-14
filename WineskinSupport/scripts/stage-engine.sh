@@ -32,6 +32,27 @@ done < "$MEDIA"
 cp -R "$WS_DEPS/lib/gstreamer-1.0" "$ENGINE/Contents/Resources/Engine/lib/"
 mkdir -p "$ENGINE/Contents/Resources/Engine/libexec/gstreamer-1.0"
 cp "$WS_DEPS/libexec/gstreamer-1.0/gst-plugin-scanner" "$ENGINE/Contents/Resources/Engine/libexec/gstreamer-1.0/"
+# notepad.exe and wordpad.exe are a small program that has macOS open the document
+# (wrapper/src/macopen.c): built here with the build trees' tools, without the C runtime, and marked
+# as one of Wine's own modules.
+for pair in 64:x86_64 32:i386; do
+    tree="$WS_REPO/build/wine${pair%%:*}"; arch="${pair##*:}"
+    tools="$WS_REPO/build/wine64/tools"
+    cc="$WS_TOOLCHAIN/clang/bin/clang"
+    entry=entry; [ "$arch" = i386 ] && entry=entry@0
+    out="$ENGINE/Contents/Resources/Engine/lib/wine/$arch-windows"
+    ( cd "$tree"
+      "$cc" -c -o "$tree/macopen.o" "$WS_SUPPORT/wrapper/src/macopen.c" -Iinclude -I"$WS_REPO/include" \
+          -I"$WS_REPO/include/msvcrt" -D_MSVCR_VER=0 -D__WINE_PE_BUILD -DUNICODE -target $arch-windows \
+          --no-default-config -fno-strict-aliasing -fno-builtin -Os -g0 -Wall
+      "$tools/winegcc/winegcc" -o "$tree/macopen.exe" --winebuild "$tools/winebuild/winebuild" --wine-objdir . \
+          --cc-cmd="$cc" -b $arch-windows -mwindows -nostartfiles -nodefaultlibs -Wl,--entry,$entry \
+          "$tree/macopen.o" dlls/user32/$arch-windows/libuser32.a dlls/kernel32/$arch-windows/libkernel32.a \
+          --no-default-config
+      "$tools/winebuild/winebuild" --builtin "$tree/macopen.exe" )
+    cp "$tree/macopen.exe" "$out/notepad.exe"
+    cp "$tree/macopen.exe" "$out/wordpad.exe"
+done
 # The Windows modules without their debug information, which is three quarters of their size and which
 # a prefix would hold a second time; the build trees keep the modules that have it.
 /usr/bin/python "$HERE/strip-pe.py" "$ENGINE/Contents/Resources/Engine/lib/wine/x86_64-windows" \
