@@ -108,6 +108,7 @@ extern CGSConnectionID CGSMainConnectionID(void);
     int glWidth, glHeight;
     unsigned int contextGeneration; /* the generation the context's drawable was updated for */
     unsigned int next;
+    WineOpenGLContext* attachedContext; /* the context whose drawable is the view; @synchronized(self) */
 }
 @end
 
@@ -194,6 +195,20 @@ void macdrv_remote_gl_destroy(WineRemoteGLSurface *remote)
 {
 @autoreleasepool
 {
+    WineOpenGLContext *attached;
+
+    /* A context stays on the view between presentations (macdrv_remote_gl_context_attached). */
+    @synchronized(remote)
+    {
+        attached = remote->attachedContext;
+        remote->attachedContext = nil;
+    }
+    if (attached)
+    {
+        if ((NSView*)[attached view] == remote->view) [attached clearDrawable];
+        [attached release];
+    }
+
     OnMainThread(^{
         [CATransaction begin];
         remote->caContext.layer = nil;
@@ -270,6 +285,12 @@ void macdrv_remote_gl_make_current(WineOpenGLContext *context, WineRemoteGLSurfa
             CGLDisable(context.CGLContextObj, kCGLCESurfaceBackingSize);
         context.backingSizeEnabled = NO;
         [context setView:remote->view];
+        @synchronized(remote)
+        {
+            [context retain];
+            [remote->attachedContext release];
+            remote->attachedContext = context;
+        }
     }
     else if (remote->contextGeneration != generation)
         OnMainThread(^{ [context update]; });
@@ -277,6 +298,24 @@ void macdrv_remote_gl_make_current(WineOpenGLContext *context, WineRemoteGLSurfa
 
     [context makeCurrentContext];
 }
+}
+
+/***********************************************************************
+ *              macdrv_remote_gl_context_attached
+ *
+ * Whether the context's drawable is a remote surface's view. Such a context keeps the view when
+ * it is made current without a window: it draws to framebuffer objects either way, and taking
+ * the view away and giving it back costs two round trips to the window server per frame (Rez
+ * Infinite's Area X ran at a quarter of the display's rate).
+ */
+bool macdrv_remote_gl_context_attached(WineOpenGLContext *context)
+{
+    WineOpenGLContext *current = (WineOpenGLContext *)[NSOpenGLContext currentContext];
+
+    /* Making a context current without a view takes the view from the thread's current context
+       too (macdrv_make_context_current): that one is asked about as well. */
+    return [[context view] isKindOfClass:[WineRemoteGLView class]]
+            || [[current view] isKindOfClass:[WineRemoteGLView class]];
 }
 
 static void create_surfaces(WineRemoteGLSurface *remote, int width, int height)

@@ -1179,6 +1179,9 @@ static void macdrv_context_select_drawable(struct macdrv_context *context, struc
         return;
     }
 
+    /* WINESKIN: see macdrv_remote_gl_context_attached() */
+    if (macdrv_remote_gl_context_attached(context->context)) return;
+
     if (CGLIsEnabled(context->base.host_context, kCGLCESurfaceBackingSize, &enabled) != kCGLNoError) enabled = 0;
     if (enabled) CGLDisable(context->base.host_context, kCGLCESurfaceBackingSize);
     macdrv_context_backing_size_disabled(context->context); /* WINESKIN */
