@@ -398,16 +398,19 @@ static inline void server_remove_wait( unsigned int msgh_id, const int *objs, vo
 
 /* WINESKIN: see msync_wait_single */
 static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert_obj, void *alert_obj_shm,
-                                     int count, ULONGLONG *end, int tid );
+                                     int count, ULONGLONG *end, int tid, int *granted );
 
+/* WINESKIN: "granted" (see msync_wait_multiple) */
+/* static inline NTSTATUS msync_wait_single( int obj, void *obj_shm, */
+/*                                           ULONGLONG *end, int tid ) */
 static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
-                                          ULONGLONG *end, int tid )
+                                          ULONGLONG *end, int tid, int *granted )
 {
     int ret, val = 0;
     ULONGLONG ns_timeleft = 0;
 
     /* WINESKIN: without ulock a wait on one object registers with the server like any other */
-    if (!p__ulock_wake) return msync_wait_multiple( &obj, &obj_shm, 0, NULL, 1, end, tid );
+    if (!p__ulock_wake) return msync_wait_multiple( &obj, &obj_shm, 0, NULL, 1, end, tid, granted );
 
     do 
     {
@@ -461,8 +464,13 @@ static inline int check_shm_contention( void **objs_shm, void *alert_obj_shm, in
     return 0;
 }
 
+/* WINESKIN: "granted" is set to the position of a semaphore whose count the server took for this
+ * thread as it ended the wait (see grant_semaphore() in server/msync.c), and is left alone
+ * otherwise. */
+/* static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert_obj, void *alert_obj_shm, */
+/*                                      int count, ULONGLONG *end, int tid ) */
 static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert_obj, void *alert_obj_shm,
-                                     int count, ULONGLONG *end, int tid )
+                                     int count, ULONGLONG *end, int tid, int *granted )
 {
     int ret, val;
     int *addr = shm_tid_map + tid;
@@ -475,6 +483,10 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
     /* WINESKIN: the server has this thread's semaphore before it has the wait */
     if (!p__ulock_wake && !(sem = get_thread_semaphore( tid ))) return STATUS_PENDING;
 
+    /* WINESKIN: a wait whose time is up already (the caller found nothing signaled) does not go to
+     * the server; programs poll their message queue this way every frame */
+    if (sem && end && !update_timeout( *end )) return STATUS_TIMEOUT;
+
     __atomic_store_n( addr, 2, __ATOMIC_RELEASE );
     msgh_id = (tid << 8) | total_count;
     mr = server_register_wait( msgh_id, objs, objs_shm, alert_obj, alert_obj_shm, count );
@@ -482,18 +494,22 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
     if (mr != MACH_MSG_SUCCESS)
         return STATUS_PENDING;
 
-    /* WINESKIN: without ulock, sleep on the semaphore until the server has cleared the entry. The
-     * server signals the semaphore each time it clears it, whether it had registered the wait (the
-     * entry is 1) or found an object signaled as the wait arrived (the entry is still 2). */
+    /* WINESKIN: without ulock, sleep on the semaphore while the wait is registering or registered
+     * (MSYNC_WAIT_* in msync.h). The server signals the semaphore when it ends the wait. This thread
+     * ends a registered wait itself, when its time is up, by moving the state to "woken"; if the
+     * server has ended the wait by then, the server's result stands, so that a count the server
+     * took for this thread is never dropped. A wait that is still registering is not left: the
+     * server has yet to look at it. */
     if (sem)
     {
         NTSTATUS status = STATUS_SUCCESS;
         kern_return_t kr;
+        int state;
 
-        /* The thread sleeps 20 ms at most at a time (WINESKIN_MSYNC_SLICE_MS), and an object it
-         * waits for that is signaled while it sleeps on is a wake-up that was lost (seen in ntdll's
-         * threadpool test, 3 runs in ~50, and a few times a session in ABZU and Rez Infinite): it is
-         * logged and the caller tries the objects again, 20 ms late at most instead of never. */
+        /* The thread sleeps 20 ms at most at a time (WINESKIN_MSYNC_SLICE_MS). If an object of its
+         * wait is signaled when a sleep ends and the server does not end the wait in the next 2 ms
+         * either, the wake-up was lost: it is logged, and the caller tries the objects again, some
+         * 20 ms late instead of never. */
         static LONGLONG slice;
         static LONG lost_count;
 
@@ -505,43 +521,63 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
             slice = (LONGLONG)(ms > 0 ? ms : 20) * (TICKSPERSEC / 1000);
         }
 
-        while (__atomic_load_n( addr, __ATOMIC_ACQUIRE ))
+        for (;;)
         {
-            if (end)
-            {
-                LONGLONG timeleft = update_timeout( *end );
+            LONGLONG timeleft = slice;
+            int expected = MSYNC_WAIT_REGISTERED;
 
-                if (!timeleft)
-                {
-                    if (check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
-                    {
-                        if (InterlockedIncrement( &lost_count ) <= 20)
-                            ERR( "Thread %04x: an object of its wait is signaled at the wait's end.\n", tid );
-                        status = STATUS_PENDING;
-                        break;
-                    }
-                    status = STATUS_TIMEOUT;
-                    break;
-                }
-                kr = semaphore_timedwait( sem, convert_to_mach_time( min( timeleft, slice ) ) );
-            }
-            else kr = semaphore_timedwait( sem, convert_to_mach_time( slice ) );
-
-            if (kr == KERN_OPERATION_TIMED_OUT && __atomic_load_n( addr, __ATOMIC_ACQUIRE )
-                    && check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
+            state = __atomic_load_n( addr, __ATOMIC_ACQUIRE );
+            if (state != MSYNC_WAIT_REGISTERING && state != MSYNC_WAIT_REGISTERED)
             {
-                if (InterlockedIncrement( &lost_count ) <= 20)
-                    ERR( "Thread %04x: an object of its wait is signaled and the thread was not woken.\n", tid );
-                status = STATUS_PENDING;
+                status = STATUS_SUCCESS;
                 break;
             }
 
-            /* a signal, an interruption or the end of this wait's time: look again */
-            if (kr == KERN_SUCCESS || kr == KERN_ABORTED || kr == KERN_OPERATION_TIMED_OUT) continue;
-            ERR( "Semaphore wait failed: %#x %s\n", kr, mach_error_string( kr ) );
-            break;
+            if (end && !(timeleft = update_timeout( *end )))
+            {
+                /* an object that is signaled now is the caller's to try */
+                status = check_shm_contention( objs_shm, alert_obj_shm, count, tid ) ? STATUS_PENDING : STATUS_TIMEOUT;
+            }
+            else
+            {
+                kr = semaphore_timedwait( sem, convert_to_mach_time( min( timeleft, slice ) ) );
+                /* a signal or an interruption: look at the state again */
+                if (kr == KERN_SUCCESS || kr == KERN_ABORTED) continue;
+                if (kr != KERN_OPERATION_TIMED_OUT)
+                {
+                    ERR( "Semaphore wait failed: %#x %s\n", kr, mach_error_string( kr ) );
+                    status = STATUS_PENDING;
+                }
+                else if (state == MSYNC_WAIT_REGISTERED && check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
+                {
+                    /* the server may be about to end the wait */
+                    semaphore_timedwait( sem, convert_to_mach_time( 2 * (TICKSPERSEC / 1000) ) );
+                    if (__atomic_load_n( addr, __ATOMIC_ACQUIRE ) != MSYNC_WAIT_REGISTERED) continue;
+                    if (!check_shm_contention( objs_shm, alert_obj_shm, count, tid )) continue;
+                    if (InterlockedIncrement( &lost_count ) <= 20)
+                        ERR( "Thread %04x: an object of its wait is signaled and the thread was not woken.\n", tid );
+                    status = STATUS_PENDING;
+                }
+                else continue;
+            }
+
+            /* end the wait, once the server has registered it; that takes the server's message
+             * thread a few microseconds */
+            if (__atomic_load_n( addr, __ATOMIC_ACQUIRE ) == MSYNC_WAIT_REGISTERING)
+            {
+                sched_yield();
+                continue;
+            }
+            if (__atomic_compare_exchange_n( addr, &expected, MSYNC_WAIT_WOKEN, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+                break;
         }
 
+        state = __atomic_load_n( addr, __ATOMIC_ACQUIRE );
+        if (state & MSYNC_WAIT_GRANTED)
+        {
+            if (granted) *granted = state & (MSYNC_WAIT_GRANTED - 1);
+            status = STATUS_SUCCESS;
+        }
         server_remove_wait( msgh_id, objs, objs_shm, alert_obj, alert_obj_shm, count );
         return status;
     }
@@ -836,6 +872,32 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
     struct semaphore *semaphore = get_shm( obj );
     ULONG current;
 
+    /* WINESKIN: without ulock, a count that is released while threads wait for the semaphore goes
+     * to the server, which gives it to the thread that has waited longest (grant_semaphore() in
+     * server/msync.c); the count would otherwise be there for any thread to take. One message
+     * releases one. */
+    if (!p__ulock_wake && count <= 16 && __atomic_load_n( &semaphore->multiple_waiters, __ATOMIC_SEQ_CST ))
+    {
+        __thread static mach_msg_header_t send_header;
+        ULONG i;
+
+        current = __atomic_load_n( &semaphore->count, __ATOMIC_SEQ_CST );
+        if (count + current > semaphore->max)
+            return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+        if (prev_count) *prev_count = current;
+
+        for (i = 0; i < count; i++)
+        {
+            send_header.msgh_bits = msgh_bits_send;
+            send_header.msgh_id = obj | (1 << 29);
+            send_header.msgh_size = sizeof(send_header);
+            send_header.msgh_remote_port = server_port;
+            mach_msg2( &send_header, MACH_SEND_MSG, send_header.msgh_size, 0,
+                       MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, 0 );
+        }
+        return STATUS_SUCCESS;
+    }
+
     do
     {
         current = semaphore->count;
@@ -950,20 +1012,36 @@ NTSTATUS msync_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
 static NTSTATUS do_single_wait( int obj, void *obj_shm, int alert_obj, void *alert_obj_shm, ULONGLONG *end, int tid )
 {
     NTSTATUS status;
+    int granted = -1;  /* WINESKIN */
 
     if (alert_obj)
     {
         if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST ))
             return STATUS_USER_APC;
 
-        status = msync_wait_multiple( &obj, &obj_shm, alert_obj, alert_obj_shm, 1, end, tid );
-
-        if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST ))
-            return STATUS_USER_APC;
+        /* status = msync_wait_multiple( &obj, &obj_shm, alert_obj, alert_obj_shm, 1, end, tid ); */
+        status = msync_wait_multiple( &obj, &obj_shm, alert_obj, alert_obj_shm, 1, end, tid, &granted );
     }
     else
     {
-        status = msync_wait_single( obj, obj_shm, end, tid );
+        /* status = msync_wait_single( obj, obj_shm, end, tid ); */
+        status = msync_wait_single( obj, obj_shm, end, tid, &granted );
+    }
+
+    /* WINESKIN: the caller, a wait for all of its objects, takes each of them itself once all are
+     * signaled: a count the server took for this thread goes back to the semaphore. */
+    if (granted == 0)
+    {
+        struct semaphore *semaphore = obj_shm;
+
+        __atomic_add_fetch( &semaphore->count, 1, __ATOMIC_SEQ_CST );
+        signal_all( semaphore, obj );
+    }
+
+    if (alert_obj)
+    {
+        if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST ))
+            return STATUS_USER_APC;
     }
     return status;
 }
@@ -978,6 +1056,7 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
     int *alert_obj_shm = NULL;
     LARGE_INTEGER now;
     int single_wait = 0;
+    int granted;  /* WINESKIN */
     ULONGLONG end;
     int i, ret;
 
@@ -1103,13 +1182,22 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
                 return STATUS_TIMEOUT;
             }
 
+            /* WINESKIN: a semaphore's count that the server took for this thread ends the wait */
+            /* if (alert_obj && single_wait) */
+            /*     ret = msync_wait_single( alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid ); */
+            /* else if (single_wait) */
+            /*     ret = msync_wait_single( objs[0], objs_shm[0], timeout ? &end : NULL, current_tid ); */
+            /* else */
+            /*     ret = msync_wait_multiple( objs, objs_shm, alert_obj, alert_obj_shm, count, timeout ? &end : NULL, current_tid ); */
+            granted = -1;
             if (alert_obj && single_wait)
-                ret = msync_wait_single( alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                ret = msync_wait_single( alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid, NULL );
             else if (single_wait)
-                ret = msync_wait_single( objs[0], objs_shm[0], timeout ? &end : NULL, current_tid );
+                ret = msync_wait_single( objs[0], objs_shm[0], timeout ? &end : NULL, current_tid, &granted );
             else
-                ret = msync_wait_multiple( objs, objs_shm, alert_obj, alert_obj_shm, count, timeout ? &end : NULL, current_tid );
+                ret = msync_wait_multiple( objs, objs_shm, alert_obj, alert_obj_shm, count, timeout ? &end : NULL, current_tid, &granted );
 
+            if (granted >= 0 && granted < count) return granted;
             if (ret == STATUS_TIMEOUT) return STATUS_TIMEOUT;
         } /* while (1) */
     }

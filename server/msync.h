@@ -44,6 +44,17 @@ enum msync_type
     MSYNC_MANUAL_SERVER,
 };
 
+/* WINESKIN: without ulock, the state of a thread's wait in its entry of the shared thread map. The
+ * thread sets "registering" and sends its wait; the server's message thread moves the entry to
+ * "registered" once every object of the wait has the thread on its list, or ends the wait at once.
+ * A wait ends "woken" (the thread tries its objects again) or "granted" with the position of the
+ * semaphore whose count the server took for the thread. The thread itself ends a registered wait by
+ * moving the entry to "woken", which fails if the server has ended it. */
+#define MSYNC_WAIT_WOKEN        0
+#define MSYNC_WAIT_REGISTERED   1
+#define MSYNC_WAIT_REGISTERING  2
+#define MSYNC_WAIT_GRANTED      0x100  /* with the object's position in the low bits */
+
 struct msync
 {
     unsigned int    shm_idx;

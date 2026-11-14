@@ -171,6 +171,8 @@ struct tid_node
 {
     struct tid_node *next;
     int tid;
+    int index;  /* WINESKIN: the object's position among the objects of the thread's wait */
+    unsigned int sem;  /* WINESKIN: the semaphore of the thread that registered (tid_semaphores) */
 };
 
 #define MAX_POOL_NODES 0x80000
@@ -268,16 +270,24 @@ static inline struct tid_list *get_tid_list( unsigned int shm_idx )
     return tid_map + shm_idx;
 }
 
-static inline void add_tid( unsigned int shm_idx, int tid )
+/* WINESKIN: the list is in the order the waits arrived, the oldest at its head, and a node has the
+ * object's position in the thread's wait (see grant_semaphore()). */
+/* static inline void add_tid( unsigned int shm_idx, int tid ) */
+static inline void add_tid( unsigned int shm_idx, int tid, int index )
 {
-    struct tid_node *new_node;
+    struct tid_node *new_node, **end;
     struct tid_list *list = get_tid_list( shm_idx );
 
     new_node = pool_alloc();
     new_node->tid = tid;
+    new_node->index = index;
+    new_node->sem = (unsigned int)tid < tid_semaphores_size ? tid_semaphores[tid] : 0;
 
-    new_node->next = list->head;
-    list->head = new_node;
+    /* new_node->next = list->head; */
+    /* list->head = new_node; */
+    new_node->next = NULL;
+    for (end = &list->head; *end; end = &(*end)->next) ;
+    *end = new_node;
 }
 
 static inline void remove_tid( unsigned int shm_idx, int tid )
@@ -403,6 +413,20 @@ static inline void wake_tid( int tid )
     else if ((unsigned int)tid < tid_semaphores_size && tid_semaphores[tid]) semaphore_signal( tid_semaphores[tid] );
 }
 
+/* WINESKIN: without ulock a thread's shm_tid_map entry is the state of its wait (MSYNC_WAIT_* in
+ * msync.h), and the message thread moves it only from the state it expects: a wait the thread has
+ * left, or a later wait of the same thread that it has not registered yet, is not touched by what
+ * was sent for the earlier one. Returns whether the entry was in that state; the thread's semaphore
+ * is signaled when it was. */
+static int set_wait_state( int tid, int from, int to )
+{
+    if (!__atomic_compare_exchange_n( shm_tid_map + tid, &from, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+        return 0;
+    if (to != MSYNC_WAIT_REGISTERED && (unsigned int)tid < tid_semaphores_size && tid_semaphores[tid])
+        semaphore_signal( tid_semaphores[tid] );
+    return 1;
+}
+
 static inline void signal_all_internal( unsigned int shm_idx )
 {
     struct tid_node *current, *temp;
@@ -413,7 +437,10 @@ static inline void signal_all_internal( unsigned int shm_idx )
 
     while (current)
     {
-        wake_tid( current->tid );
+        /* WINESKIN: see set_wait_state() */
+        /* wake_tid( current->tid ); */
+        if (p__ulock_wake) wake_tid( current->tid );
+        else set_wait_state( current->tid, MSYNC_WAIT_REGISTERED, MSYNC_WAIT_WOKEN );
         temp = current;
         current = current->next;
         pool_free(temp);
@@ -433,6 +460,51 @@ struct msync_shm
 static unsigned int last_allocated_idx = 1;
 static unsigned int last_destroyed_idx = UINT32_MAX;
 
+/* WINESKIN: takes one from a semaphore's count; returns 0 if the count is 0 */
+static int take_semaphore_count( struct msync_shm *obj )
+{
+    int count = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
+
+    while (count > 0)
+        if (__atomic_compare_exchange_n( &obj->low, &count, count - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+            return 1;
+    return 0;
+}
+
+/* WINESKIN: without ulock, gives a semaphore's count to the threads that wait for it, the one that
+ * has waited longest first, as NT does when a semaphore is released: a count that is released while
+ * threads wait belongs to them, and a thread that starts to wait afterwards (one of them, back from
+ * its wake-up, too) cannot take it first. Programs count on this when they release a semaphore once
+ * for each thread that waits on it and then expect every one of them to have run (Nex Machina stops
+ * a pool of worker threads that way, and waits for one of them to exit).
+ *
+ * "owned" counts come from the release itself and are not in the semaphore's count; without them
+ * the threads are served from the count. A thread that is given a count has its wait end with the
+ * object's position (MSYNC_WAIT_GRANTED), and does not take the count itself. Counts that no
+ * waiting thread took go to the semaphore's count, for the next thread that looks. */
+static void grant_semaphore( unsigned int shm_idx, int owned )
+{
+    struct tid_list *list = get_tid_list( shm_idx );
+    struct msync_shm *obj = get_shm( shm_idx );
+    struct tid_node *node;
+
+    while ((node = list->head))
+    {
+        if (!owned)
+        {
+            if (!take_semaphore_count( obj )) break;
+            owned = 1;
+        }
+        list->head = node->next;
+        /* a thread id whose semaphore is another one by now belongs to a new thread */
+        if ((unsigned int)node->tid < tid_semaphores_size && tid_semaphores[node->tid] == node->sem
+            && set_wait_state( node->tid, MSYNC_WAIT_REGISTERED, MSYNC_WAIT_GRANTED | node->index ))
+            owned--;
+        pool_free( node );
+    }
+    if (owned) __atomic_add_fetch( &obj->low, owned, __ATOMIC_SEQ_CST );
+}
+
 static inline void destroy_all_internal( unsigned int shm_idx )
 {
     struct msync_shm *obj = get_shm( shm_idx );
@@ -445,6 +517,19 @@ static inline void destroy_all_internal( unsigned int shm_idx )
     }
 
     refcount = __atomic_sub_fetch( &obj->refcount, 1, __ATOMIC_SEQ_CST );
+
+    /* WINESKIN: the entry's next object starts without the threads that waited for this one */
+    if (!refcount && shm_idx < tid_map_size)
+    {
+        struct tid_list *list = get_tid_list( shm_idx );
+        struct tid_node *node;
+
+        while ((node = list->head))
+        {
+            list->head = node->next;
+            pool_free( node );
+        }
+    }
 
     if (!refcount) last_destroyed_idx = shm_idx;
 }
@@ -556,6 +641,13 @@ static void *mach_message_pump( void *args )
         {
             if (check_bit( 28, (unsigned int *)&receive_message.header.msgh_id ))
                 destroy_all_internal( receive_message.header.msgh_id );
+            /* WINESKIN: bit 29 is a semaphore released by one while threads waited for it; a signaled
+             * semaphore's count goes to its waiting threads too (grant_semaphore()) */
+            else if (check_bit( 29, (unsigned int *)&receive_message.header.msgh_id ))
+                grant_semaphore( receive_message.header.msgh_id, 1 );
+            else if (!p__ulock_wake
+                     && ((struct msync_shm *)get_shm( receive_message.header.msgh_id ))->msync_type == MSYNC_SEMAPHORE)
+                grant_semaphore( receive_message.header.msgh_id, 0 );
             else
                 signal_all_internal( receive_message.header.msgh_id );
             continue;
@@ -574,20 +666,40 @@ static void *mach_message_pump( void *args )
             }
             is_mutex = check_bit( 28, receive_message.shm_idx + i );
             obj = get_shm( receive_message.shm_idx[i] );
+            /* WINESKIN: without ulock a semaphore that has a count gives it to the thread here
+             * (see grant_semaphore()), and the wait's state moves from "registering" only */
+            if (!p__ulock_wake && obj->msync_type == MSYNC_SEMAPHORE)
+            {
+                if (take_semaphore_count( obj ))
+                {
+                    if (i > 0) unregister_wait( &receive_message, tid, i );
+                    if (!set_wait_state( tid, MSYNC_WAIT_REGISTERING, MSYNC_WAIT_GRANTED | i ))
+                        __atomic_add_fetch( &obj->low, 1, __ATOMIC_SEQ_CST );
+                    break;
+                }
+                add_tid( receive_message.shm_idx[i], tid, i );
+                if (i == count - 1) set_wait_state( tid, MSYNC_WAIT_REGISTERING, MSYNC_WAIT_REGISTERED );
+                continue;
+            }
             val = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
             if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
             {
                 /* WINESKIN: the thread is registered with the i objects before this one, one included */
                 /* if (i > 1) unregister_wait( &receive_message, tid, i ); */
                 if (i > 0) unregister_wait( &receive_message, tid, i );
-                wake_tid( tid );
+                /* wake_tid( tid ); */
+                if (p__ulock_wake) wake_tid( tid );
+                else set_wait_state( tid, MSYNC_WAIT_REGISTERING, MSYNC_WAIT_WOKEN );
                 break;
             }
-            add_tid( receive_message.shm_idx[i], tid );
+            /* add_tid( receive_message.shm_idx[i], tid ); */
+            add_tid( receive_message.shm_idx[i], tid, i );
             if (i == count - 1)
             {
                 /* The client can stop spinning and safely start waiting now */
-                __atomic_store_n( shm_tid_map + tid, 1, __ATOMIC_RELEASE );
+                /* __atomic_store_n( shm_tid_map + tid, 1, __ATOMIC_RELEASE ); */
+                if (p__ulock_wake) __atomic_store_n( shm_tid_map + tid, 1, __ATOMIC_RELEASE );
+                else set_wait_state( tid, MSYNC_WAIT_REGISTERING, MSYNC_WAIT_REGISTERED );
             }
         }
     }
