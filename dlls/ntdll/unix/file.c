@@ -124,6 +124,9 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#ifdef __APPLE__
+#include <zlib.h> /* WINESKIN: packed files */
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -2126,6 +2129,7 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
 
 
 static char *get_engine_file_path( HANDLE root, const char *unix_name ); /* WINESKIN */
+static void set_packed_file_size( const char *path, struct stat *st ); /* WINESKIN */
 
 /***********************************************************************
  *           get_dir_data_entry
@@ -2160,9 +2164,11 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
         if (engine_path)
         {
             get_file_info( engine_path, &st, &attributes, &reparse_tag );
+            set_packed_file_size( engine_path, &st );
             free( engine_path );
         }
     }
+    else if (S_ISREG( st.st_mode )) set_packed_file_size( names->unix_name, &st ); /* WINESKIN */
     start = dir_info_align( io->Information );
     dir_size = dir_info_size( class, 0 );
     if (start + dir_size > max_length) return STATUS_MORE_ENTRIES;
@@ -4045,6 +4051,237 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
     nt_name->Buffer[len - 1] = 0;
 }
 
+/* WINESKIN: packed files.
+ *
+ * The engine's Windows modules and data files can be stored compressed, each under its own name:
+ * a 64-byte header (packed_file_magic, the size of the file's contents, the SHA-256 of the
+ * contents) and the contents as a zlib stream (WineskinSupport/scripts/pack-engine.py). The
+ * contents of a packed file are kept, unpacked once by whichever process first needs them, in a
+ * store that every wrapper of the user shares, under the hash's name:
+ *
+ *     ~/Library/Caches/WFH Wineskin/Files/<first two digits of the hash>/<hash>
+ *
+ * A file there is whole (it is renamed into place), read-only, and has the packed file's
+ * modification time; a handle to it never has write access. Opening a packed file to read it opens the file in the store
+ * (get_nt_and_unix_names(), open_unix_file()); a directory entry shows the size of the contents
+ * (get_dir_data_entry()). Only files below the engine's module and data directories are looked
+ * at. The store can be deleted at any time. */
+#ifdef __APPLE__
+static const char packed_file_magic[24] = "Wineskin packed file 1\n";
+
+struct packed_file_header
+{
+    char          magic[24];
+    unsigned char size[8];  /* little endian */
+    unsigned char hash[32];
+};
+
+/* Whether "path" is below the directory "dir", also by way of the drive that is the Unix root
+ * (<prefix>/dosdevices/z:/...). */
+static BOOL is_path_below( const char *path, const char *dir, size_t len )
+{
+    const char *p = path;
+
+    while ((p = strstr( p, dir )))
+    {
+        if (p[len] == '/' && (p == path || (p - path >= 2 && p[-1] == ':'))) return TRUE;
+        p++;
+    }
+    return FALSE;
+}
+
+static BOOL is_engine_path( const char *path )
+{
+    /* the module and data directories as the loader names them, and without links and ".." */
+    static const char *dirs[4];
+    static size_t lens[4];
+    static BOOL init_done;
+    unsigned int i;
+
+    if (path[0] != '/') return FALSE;
+    if (!init_done)
+    {
+        const char *names[2] = { dll_paths ? dll_paths[0] : NULL, data_dir };
+        size_t new_lens[4] = { 0 };
+
+        for (i = 0; i < 2; i++)
+        {
+            char *real;
+
+            if (!names[i]) continue;
+            dirs[2 * i] = names[i];
+            new_lens[2 * i] = strlen( names[i] );
+            if ((real = realpath( names[i], NULL )) && strcmp( real, names[i] ))
+            {
+                dirs[2 * i + 1] = real;
+                new_lens[2 * i + 1] = strlen( real );
+            }
+            else free( real );
+        }
+        memcpy( lens, new_lens, sizeof(lens) );
+        init_done = TRUE;
+    }
+    for (i = 0; i < ARRAY_SIZE(dirs); i++)
+        if (lens[i] && is_path_below( path, dirs[i], lens[i] )) return TRUE;
+    return FALSE;
+}
+
+/* Reads the header of the packed file at "path"; FALSE if the file is not a packed one. */
+static BOOL read_packed_file_header( const char *path, struct packed_file_header *header, int *fd_ret )
+{
+    int fd;
+
+    if (!is_engine_path( path )) return FALSE;
+    if ((fd = open( path, O_RDONLY )) == -1) return FALSE;
+    if (read( fd, header, sizeof(*header) ) != sizeof(*header)
+            || memcmp( header->magic, packed_file_magic, sizeof(packed_file_magic) ))
+    {
+        close( fd );
+        return FALSE;
+    }
+    if (fd_ret) *fd_ret = fd;
+    else close( fd );
+    return TRUE;
+}
+
+static ULONGLONG get_packed_file_size( const struct packed_file_header *header )
+{
+    ULONGLONG size = 0;
+    int i;
+
+    for (i = 7; i >= 0; i--) size = size << 8 | header->size[i];
+    return size;
+}
+
+/* Unpacks the zlib stream that follows the header in "fd" into the new file "out_fd". */
+static BOOL unpack_file( int fd, int out_fd, ULONGLONG size )
+{
+    unsigned char *in, *out;
+    ULONGLONG written = 0;
+    BOOL ret = FALSE;
+    z_stream stream;
+    ssize_t count;
+    int res = Z_OK;
+
+    memset( &stream, 0, sizeof(stream) );
+    if (inflateInit( &stream ) != Z_OK) return FALSE;
+    if (!(in = malloc( 2 * 65536 ))) goto done;
+    out = in + 65536;
+    while (res != Z_STREAM_END)
+    {
+        if (!stream.avail_in)
+        {
+            if ((count = read( fd, in, 65536 )) <= 0) goto done;
+            stream.next_in = in;
+            stream.avail_in = count;
+        }
+        stream.next_out = out;
+        stream.avail_out = 65536;
+        res = inflate( &stream, Z_NO_FLUSH );
+        if (res != Z_OK && res != Z_STREAM_END) goto done;
+        count = 65536 - stream.avail_out;
+        if (count && write( out_fd, out, count ) != count) goto done;
+        written += count;
+    }
+    ret = (written == size);
+
+done:
+    inflateEnd( &stream );
+    free( in );
+    return ret;
+}
+
+/* The path of the file that holds the contents of the packed file at "path", unpacking them
+ * first if the store does not have them; NULL if "path" is not a packed file, or its contents
+ * are not to be had. */
+static char *get_unpacked_file_path( const char *path )
+{
+    static const char hex[] = "0123456789abcdef";
+    static LONG counter;
+    struct packed_file_header header;
+    char name[65], *ret = NULL, *tmp = NULL, *dir = NULL;
+    const char *home = getenv( "HOME" );
+    struct stat st, packed_st;
+    int fd, out_fd, i;
+
+    if (!home || !read_packed_file_header( path, &header, &fd )) return NULL;
+    for (i = 0; i < 32; i++)
+    {
+        name[2 * i] = hex[header.hash[i] >> 4];
+        name[2 * i + 1] = hex[header.hash[i] & 15];
+    }
+    name[64] = 0;
+    if (asprintf( &dir, "%s/Library/Caches/WFH Wineskin/Files/%.2s", home, name ) == -1)
+    {
+        dir = NULL;
+        goto done;
+    }
+    if (asprintf( &ret, "%s/%s", dir, name ) == -1)
+    {
+        ret = NULL;
+        goto done;
+    }
+    if (!stat( ret, &st ) && st.st_size == get_packed_file_size( &header )) goto done;
+
+    /* unpack into a file of this process's, and give it its name once it is whole */
+    for (i = strlen( home ) + 1; dir[i]; i++)
+    {
+        if (dir[i] != '/') continue;
+        dir[i] = 0;
+        mkdir( dir, 0755 );
+        dir[i] = '/';
+    }
+    mkdir( dir, 0755 );
+    if (asprintf( &tmp, "%s.%u-%u", ret, (unsigned int)getpid(),
+                  (unsigned int)InterlockedIncrement( &counter ) ) == -1)
+    {
+        tmp = NULL;
+        out_fd = -1;
+    }
+    else out_fd = open( tmp, O_WRONLY | O_CREAT | O_EXCL, 0444 );
+    if (out_fd != -1 && unpack_file( fd, out_fd, get_packed_file_size( &header ) ))
+    {
+        if (!fstat( fd, &packed_st ))
+        {
+            struct timeval times[2];
+
+            times[0].tv_sec = times[1].tv_sec = packed_st.st_mtime;
+            times[0].tv_usec = times[1].tv_usec = 0;
+            futimes( out_fd, times );
+        }
+        close( out_fd );
+        out_fd = -1;
+        if (!rename( tmp, ret ))
+        {
+            TRACE( "unpacked %s to %s\n", debugstr_a(path), debugstr_a(ret) );
+            goto done;
+        }
+    }
+    ERR( "could not unpack %s to %s\n", debugstr_a(path), debugstr_a(ret) );
+    if (out_fd != -1) close( out_fd );
+    if (tmp) unlink( tmp );
+    free( ret );
+    ret = NULL;
+
+done:
+    close( fd );
+    free( tmp );
+    free( dir );
+    return ret;
+}
+
+/* Gives the directory entry of a packed file the size of its contents. */
+static void set_packed_file_size( const char *path, struct stat *st )
+{
+    struct packed_file_header header;
+
+    if (read_packed_file_header( path, &header, NULL )) st->st_size = get_packed_file_size( &header );
+}
+#else
+static char *get_unpacked_file_path( const char *path ) { return NULL; }
+static void set_packed_file_size( const char *path, struct stat *st ) {}
+#endif
+
 /* WINESKIN: engine files.
  *
  * A prefix does not hold copies of the engine's Windows modules. Where setup would copy one
@@ -4152,7 +4389,13 @@ static NTSTATUS materialize_engine_file( HANDLE root, const char *unix_name, con
         goto done;
     }
     if (!(buffer = malloc( 65536 ))) goto done;
-    if ((in = open( engine_path, O_RDONLY )) == -1) goto done;
+    {
+        char *unpacked = get_unpacked_file_path( engine_path );
+
+        in = open( unpacked ? unpacked : engine_path, O_RDONLY );
+        free( unpacked );
+    }
+    if (in == -1) goto done;
     if ((out = openat( root_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL, 0644 )) == -1) goto done;
     while ((count = read( in, buffer, 65536 )) > 0)
     {
@@ -4258,6 +4501,12 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
         char *engine_path = get_engine_file_path( attr->RootDirectory, *unix_name_ret );
 
         if (engine_path)
+        {
+            free( *unix_name_ret );
+            *unix_name_ret = engine_path;
+        }
+        /* WINESKIN: and a packed file is read from the store (see "packed files" above) */
+        if ((engine_path = get_unpacked_file_path( *unix_name_ret )))
         {
             free( *unix_name_ret );
             *unix_name_ret = engine_path;
@@ -4467,8 +4716,22 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
     struct object_attributes *objattr;
     unsigned int status;
     data_size_t len;
+    char *unpacked = NULL; /* WINESKIN */
 
     if ((status = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return status;
+
+    /* WINESKIN: a packed file is read from the store (see "packed files" above). The store's
+     * file is not to be written: a handle opened for writing too (as storage files are, without
+     * being written) reads only. */
+    if (disposition == FILE_OPEN && (unpacked = get_unpacked_file_path( unix_name )))
+    {
+        static const ACCESS_MASK write_access = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA
+                | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL
+                | MAXIMUM_ALLOWED;
+
+        unix_name = unpacked;
+        if (access & write_access) access = (access & ~write_access) | GENERIC_READ;
+    }
 
     SERVER_START_REQ( create_file )
     {
@@ -4484,6 +4747,7 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
     }
     SERVER_END_REQ;
     free( objattr );
+    free( unpacked ); /* WINESKIN */
     return status;
 }
 

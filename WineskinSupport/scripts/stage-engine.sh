@@ -19,6 +19,9 @@ MONO_TARBALL="$WS_SUPPORT/deps/work/src/wine-mono-$MONO_VERSION-x86.tar.xz"
 [ -f "$MONO_TARBALL" ] || { echo "no $MONO_TARBALL; run deps/build_deps.sh" >&2; exit 1; }
 mkdir -p "$ENGINE/Contents/Resources/Engine/share/wine/mono"
 tar xJf "$MONO_TARBALL" -C "$ENGINE/Contents/Resources/Engine/share/wine/mono"
+# The N.N-api folders are reference assemblies for compiling against other framework versions; nothing
+# loads them at run time (103 MB).
+rm -rf "$ENGINE/Contents/Resources/Engine/share/wine/mono/wine-mono-$MONO_VERSION/lib/mono/"*-api
 # The media runtime (deps/build_media.sh): its libraries in lib/, GStreamer's plugins in
 # lib/gstreamer-1.0 and its plugin scanner in libexec/gstreamer-1.0, where libgstreamer looks for them.
 MEDIA="$WS_DEPS/lib/media-runtime.txt"
@@ -33,5 +36,8 @@ cp "$WS_DEPS/libexec/gstreamer-1.0/gst-plugin-scanner" "$ENGINE/Contents/Resourc
 # a prefix would hold a second time; the build trees keep the modules that have it.
 /usr/bin/python "$HERE/strip-pe.py" "$ENGINE/Contents/Resources/Engine/lib/wine/x86_64-windows" \
     "$ENGINE/Contents/Resources/Engine/lib/wine/i386-windows"
+# The modules and the .NET runtime compressed, each file in place; ntdll reads them from a store of
+# unpacked files in ~/Library/Caches ("packed files" in dlls/ntdll/unix/file.c).
+/usr/bin/python "$HERE/pack-engine.py" "$ENGINE/Contents/Resources/Engine"
 du -sh "$ENGINE"
 echo "### engine staged -> $ENGINE"

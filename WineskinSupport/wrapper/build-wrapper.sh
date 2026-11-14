@@ -2,9 +2,6 @@
 # build-wrapper.sh -- build the launcher and assemble build/WFH Wineskin.app around build/engine: a blank
 # wrapper with its Windows environment already made. Copy it, rename the copy after the program it will
 # hold, and open it.
-#
-# The wrapper is stored with HFS+ compression, which Finder's copy and "ditto --hfsCompression" keep and
-# cp, zip and tar do not: a copy made with those works the same and takes about three times the space.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/../scripts/build-log.sh"
@@ -32,13 +29,5 @@ cp "$HERE/Wineskin.icns" "$APP/Contents/Resources/Blank.icns"
 echo "### prefix"
 "$APP/Contents/MacOS/Wineskin" --create-prefix || { echo "the prefix could not be created; see $APP/Contents/SharedSupport/Logs" >&2; exit 1; }
 rm -rf "$APP/Contents/SharedSupport/Logs"
-# Compressed in place.
-rm -rf "$APP.compressing"
-ditto --hfsCompression "$APP" "$APP.compressing"
-rm -rf "$APP"
-mv "$APP.compressing" "$APP"
-# Compressing a file gives it a new modification time, and Wine updates a prefix whose record of
-# wine.inf's time differs from the file's.
-stat -f %m "$APP/Contents/Resources/Engine/share/wine/wine.inf" > "$APP/Contents/SharedSupport/prefix/.update-timestamp"
 du -sh "$APP"
 echo "### wrapper assembled -> $APP"

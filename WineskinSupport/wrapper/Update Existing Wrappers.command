@@ -150,10 +150,7 @@ do
 		exclude_options+=("--exclude=/$item")
 	done
 
-	# The engine is stored with HFS+ compression, which ditto keeps and rsync does not.
-	rsync -a --delete "${exclude_options[@]}" --exclude=/Resources/Engine "$template_contents/" "$app_contents/"
-	rm -rf "$engine"
-	ditto --hfsCompression "$template_contents/Resources/Engine" "$engine"
+	rsync -a --delete "${exclude_options[@]}" "$template_contents/" "$app_contents/"
 
 	# Info.plist is the template's with the wrapper's own name and identifier (a wrapper with no
 	# program has none; the wrapper sets it from its program at its next launch).
