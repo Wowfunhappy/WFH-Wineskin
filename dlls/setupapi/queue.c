@@ -1048,6 +1048,47 @@ static BOOL copy_file( LPCWSTR source, LPCWSTR target )
     return ret;
 }
 
+/* WINESKIN: a locale data file of the engine's (<WINEDATADIR>\nls\<name>) is not copied into the
+ * prefix: a small file that names it takes its place, and ntdll gives programs the engine's file
+ * for it ("engine files" in dlls/ntdll/unix/file.c). FALSE if "source" is not such a file or the
+ * small file could not be written; the caller copies then. */
+static BOOL write_engine_data_stand_in( const WCHAR *source, const WCHAR *target )
+{
+    static const char magic[] = "Wineskin engine file\nnls/";
+    const WCHAR *data_dir = _wgetenv( L"WINEDATADIR" ), *name;
+    char text[320];
+    DWORD written;
+    size_t len;
+    HANDLE h;
+    int n;
+
+    if (!data_dir || wcslen( data_dir ) < 5 || wcslen( source ) < 5) return FALSE;
+    data_dir += 4;  /* \??\ */
+    source += 4;    /* \\?\ */
+    len = wcslen( data_dir );
+    if (wcsnicmp( source, data_dir, len ) || wcsnicmp( source + len, L"\\nls\\", 5 )) return FALSE;
+    name = source + len + 5;
+    if (!name[0] || name[0] == '.' || wcschr( name, '\\' ) || wcschr( name, '/' )) return FALSE;
+    memcpy( text, magic, sizeof(magic) - 1 );
+    n = WideCharToMultiByte( CP_UTF8, 0, name, -1, text + sizeof(magic) - 1,
+                             sizeof(text) - sizeof(magic) - 1, NULL, NULL );
+    if (n <= 1) return FALSE;
+    n += sizeof(magic) - 2;
+    text[n++] = '\n';
+    SetFileAttributesW( target, FILE_ATTRIBUTE_NORMAL );
+    DeleteFileW( target );
+    h = CreateFileW( target, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL );
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (!WriteFile( h, text, n, &written, NULL ) || written != n)
+    {
+        CloseHandle( h );
+        DeleteFileW( target );
+        return FALSE;
+    }
+    CloseHandle( h );
+    return TRUE;
+}
+
 static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style, 
                            PSP_FILE_CALLBACK_W handler, PVOID context )
 {
@@ -1170,7 +1211,8 @@ static BOOL do_file_copyW( LPCWSTR source, LPCWSTR target, DWORD style,
 
     if (docopy)
     {
-        rc = copy_file( source, target );
+        /* rc = copy_file( source, target ); */
+        rc = write_engine_data_stand_in( source, target ) || copy_file( source, target ); /* WINESKIN */
         if (!rc && GetLastError() == ERROR_SHARING_VIOLATION &&
             (style & SP_COPY_IN_USE_NEEDS_REBOOT))
         {

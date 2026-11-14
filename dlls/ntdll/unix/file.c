@@ -4290,7 +4290,8 @@ static void set_packed_file_size( const char *path, struct stat *st ) {}
  *     Wineskin engine file
  *     x86_64-windows/kernel32.dll
  *
- * naming the engine's file below its module directory (dll_paths[0]). Such a file stands for the
+ * naming the engine's file below its module directory (dll_paths[0]), or a locale data file
+ * ("nls/locale.nls", setupapi's write_engine_data_stand_in()) below its data directory. Such a file stands for the
  * engine's: a lookup for reading gives the engine file's path (get_nt_and_unix_names()), a
  * directory entry shows the engine file's size, times and attributes (get_dir_data_entry()), and
  * before the file is opened for anything else than reading it becomes a copy of the engine's
@@ -4336,7 +4337,8 @@ static char *get_engine_file_path( HANDLE root, const char *unix_name )
     if (!(slash = strchr( name, '/' )) || slash == name || !slash[1] || strchr( slash + 1, '/' )
             || name[0] == '.' || slash[1] == '.')
         goto done;
-    if (asprintf( &path, "%s/%s", dll_paths[0], name ) == -1)
+    /* "nls" is the locale data in the engine's data directory */
+    if (asprintf( &path, "%s/%s", !strncmp( name, "nls/", 4 ) && data_dir ? data_dir : dll_paths[0], name ) == -1)
     {
         path = NULL;
         goto done;

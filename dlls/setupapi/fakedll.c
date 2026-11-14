@@ -429,6 +429,11 @@ static const WCHAR *enum_load_path( unsigned int idx )
     return _wgetenv( buffer );
 }
 
+/* WINESKIN: what the stand-in for the module that load_fake_dll() last found holds, when it found
+ * the module in the engine's module directory (see install_fake_dll()); its length is 0 otherwise. */
+static char loaded_engine_text[320];
+static int loaded_engine_text_len;
+
 /* try to load a pre-compiled fake dll */
 static void *load_fake_dll( const WCHAR *name, SIZE_T *size )
 {
@@ -468,11 +473,34 @@ static void *load_fake_dll( const WCHAR *name, SIZE_T *size )
     }
 
     file[pos + len + 1] = 0;
+    loaded_engine_text_len = 0; /* WINESKIN */
     for (i = 0; (path = enum_load_path( i )); i++)
     {
         ptr = prepend( file + pos, pe_dir, lstrlenW(pe_dir) );
         ptr = prepend( ptr, path, lstrlenW(path) );
-        if ((res = read_file( ptr, &data, size ))) break;
+        /* if ((res = read_file( ptr, &data, size ))) break; */
+        if ((res = read_file( ptr, &data, size )))
+        {
+            /* WINESKIN: the engine's own module directory is the first one */
+            if (res == 1 && !i)
+            {
+                static const char magic[] = "Wineskin engine file\n";
+                int n = WideCharToMultiByte( CP_UTF8, 0, ptr + lstrlenW(path) + 1, -1,
+                                             loaded_engine_text + sizeof(magic) - 1,
+                                             sizeof(loaded_engine_text) - sizeof(magic) - 1, NULL, NULL );
+                if (n > 1)
+                {
+                    char *c;
+
+                    memcpy( loaded_engine_text, magic, sizeof(magic) - 1 );
+                    loaded_engine_text_len = sizeof(magic) - 1 + n - 1;
+                    for (c = loaded_engine_text; c < loaded_engine_text + loaded_engine_text_len; c++)
+                        if (*c == '\\') *c = '/';
+                    loaded_engine_text[loaded_engine_text_len++] = '\n';
+                }
+            }
+            break;
+        }
         ptr = prepend( file + pos, path, lstrlenW(path) );
         if ((res = read_file( ptr, &data, size ))) break;
     }
@@ -1239,9 +1267,19 @@ BOOL create_fake_dll( const WCHAR *name, const WCHAR *source )
     {
         DWORD written;
 
+        /* WINESKIN: a module of the engine's is not copied; see install_fake_dll() */
+        if (loaded_engine_text_len)
+        {
+            ret = (WriteFile( h, loaded_engine_text, loaded_engine_text_len, &written, NULL )
+                   && written == loaded_engine_text_len);
+            registered_engine_text = loaded_engine_text;
+            registered_engine_text_len = loaded_engine_text_len;
+        }
+        else
         ret = (WriteFile( h, buffer, size, &written, NULL ) && written == size);
         if (ret) register_fake_dll( name, buffer, size, &delay_copy );
         else ERR( "failed to write to %s (error=%lu)\n", debugstr_w(name), GetLastError() );
+        registered_engine_text = NULL; /* WINESKIN */
     }
 
     CloseHandle( h );
