@@ -269,15 +269,28 @@ void prune_unpacked_files(void)
 
 /* WINESKIN: a wrapper holds nothing of the person who runs it: its Windows user is "Wineskin", with
  * its folder in that person's ~/Library/Application Support ("the folder of a wrapper's Windows user"
- * in dlls/ntdll/unix/file.c). win32u lists a Mac's fonts in the registry at every start, the ones in
- * the person's home folder among them; when the server ends, those values go from the saved registry. */
+ * in dlls/ntdll/unix/file.c). win32u lists the fonts it finds in the registry at every start, with their
+ * files: the ones in the person's ~/Library/Fonts, and the engine's own when the wrapper is kept in a
+ * home folder. When the server ends, the values that name a font file below the home folder go from the
+ * saved registry. */
 #ifdef __APPLE__
-/* Rewrites a saved registry file without the values that name a font in the home folder
- * ("Z:\\Users\\<name>\\Library\\Fonts\\..."). */
-static int is_home_font( const char *line, const char *fonts, size_t fonts_len )
+/* Rewrites a saved registry file without the values that name a font file below the home folder
+ * ("Z:\\Users\\<name>\\...\\x.ttf"). */
+static int is_home_font( const char *line, const char *home, size_t home_len )
 {
+    static const char * const extensions[] = { ".ttf\"", ".ttc\"", ".otf\"", ".fon\"", ".dfont\"" };
     const char *value = line[0] == '"' ? strstr( line, "\"=\"" ) : NULL;
-    return value && !strncmp( value + 3, fonts, fonts_len );
+    size_t len, i;
+
+    if (!value || strncmp( value + 3, home, home_len )) return 0;
+    len = strlen( value );
+    while (len && (value[len - 1] == '\n' || value[len - 1] == '\r')) len--;
+    for (i = 0; i < ARRAY_SIZE(extensions); i++)
+    {
+        size_t ext_len = strlen( extensions[i] );
+        if (len > ext_len && !strncasecmp( value + len - ext_len, extensions[i], ext_len )) return 1;
+    }
+    return 0;
 }
 
 static void remove_home_fonts( const char *prefix, const char *name, const char *fonts, size_t fonts_len )
@@ -330,7 +343,7 @@ void remove_home_font_values(void)
         if (home[i] == '/') { *p++ = '\\'; *p++ = '\\'; }
         else *p++ = home[i];
     }
-    strcpy( p, "\\\\Library\\\\Fonts\\\\" );
+    strcpy( p, "\\\\" );
     remove_home_fonts( prefix, "system.reg", fonts, strlen( fonts ) );
     remove_home_fonts( prefix, "user.reg", fonts, strlen( fonts ) );
     free( fonts );
