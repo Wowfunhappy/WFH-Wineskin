@@ -665,6 +665,8 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     TRACE("Creating a %ux%ux%u shadow (internal format %#x) of level %u of texture %u (%s).\n",
             width, height, depth, shadow->internal, level, source, debug_d3dformat(format->id));
 
+    /* A pixel unpack buffer left bound (a mapped texture's) would be read as the image. */
+    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_UNPACK_BUFFER, 0);
     gl_info->gl_ops.gl.p_glGenTextures(1, &shadow->name);
     wined3d_context_gl_bind_texture(context_gl, target, shadow->name);
     gl_info->gl_ops.gl.p_glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 0);
