@@ -4161,6 +4161,24 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     /* Fix redundant flags */
     if (!fixup_swp_flags( winpos, &old_rects.window, parent_x, parent_y )) goto done;
 
+    /* WINESKIN: a window that covers a whole monitor and has no frame styles, but whose client
+     * area still has the inset of a frame it had, gets its client area calculated again. Flower
+     * creates a captioned window of the display's size, sets WS_POPUP and moves it to the
+     * display's origin without SWP_FRAMECHANGED: the size is unchanged, so its picture kept a
+     * border the size of the title bar and frame (22, 3, 3, 3 pixels) around it. */
+    if ((winpos->flags & (SWP_NOSIZE | SWP_FRAMECHANGED)) == SWP_NOSIZE
+            && !EqualRect( &new_rects.client, &new_rects.window ))
+    {
+        DWORD style = get_window_long( winpos->hwnd, GWL_STYLE );
+        DWORD ex_style = get_window_long( winpos->hwnd, GWL_EXSTYLE );
+        MONITORINFO monitor_info = monitor_info_from_rect( new_rects.window, get_thread_dpi() );
+
+        if (!(style & (WS_CHILD | WS_CAPTION | WS_THICKFRAME))
+                && !(ex_style & (WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE))
+                && is_fullscreen( &monitor_info, &new_rects.window ))
+            winpos->flags |= SWP_FRAMECHANGED;
+    }
+
     if((winpos->flags & (SWP_NOZORDER | SWP_HIDEWINDOW | SWP_SHOWWINDOW)) != SWP_NOZORDER)
     {
         if (NtUserGetAncestor( winpos->hwnd, GA_PARENT ) == get_desktop_window())
