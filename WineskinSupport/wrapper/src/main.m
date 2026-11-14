@@ -127,7 +127,7 @@ static IdentityChange UpdateIdentity(NSString *storedProgram)
     return sameIdentifier ? IdentityNameChanged : IdentityIdentifierChanged;
 }
 
-/* Opens this wrapper again through Launch Services, under its new name. */
+/* Opens this wrapper again through Launch Services, as a new instance. */
 static BOOL Relaunch(BOOL configure)
 {
     NSDictionary *configuration = @{ NSWorkspaceLaunchConfigurationArguments: configure ? @[ kConfigureArgument ] : @[] };
@@ -1177,12 +1177,17 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     }
 }
 
-/* The program runs as this process, as when the wrapper is opened, so it keeps the wrapper's Dock icon. */
+/* The wrapper is opened again, without this window, and this instance quits: the system then
+   announces a new application, which is what tools that load code into every application (SIMBL)
+   wait for. A program that replaced this process, after such a tool had already come and loaded
+   its plugins into the window's process, would run without them. If the wrapper cannot be opened
+   again, the program does replace this process. */
 - (void)runProgram:(id)sender
 {
     BOOL retinaChanged;
     if ([self saveOptions:&retinaChanged]) ApplyRegistryOptions(self.wrapper, retinaChanged);
     if (![self.wrapper programUnixPath]) { [self chooseProgram:nil]; return; }
+    if (Relaunch(NO)) exit(0);
     ExecProgram(self.wrapper, @[]);
 }
 

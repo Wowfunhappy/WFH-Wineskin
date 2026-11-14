@@ -169,8 +169,9 @@ do
 
 	if [ -d "$prefix" ]
 	then
-		WINEPREFIX="$prefix" WINEDEBUG=-all DYLD_FALLBACK_LIBRARY_PATH="$engine/lib:/usr/lib" \
-			"$engine/bin/wine" wineboot --update
+		# Through the wrapper's launcher, so that Wine's processes run as the wrapper's with its
+		# environment.
+		WINEDEBUG=-all "$app_contents/MacOS/Wineskin" --run wineboot --update
 		WINEPREFIX="$prefix" "$engine/bin/wineserver" -w
 	fi
 
