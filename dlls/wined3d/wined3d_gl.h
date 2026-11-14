@@ -1477,6 +1477,9 @@ struct wined3d_cl_kernel
 {
     struct wined3d_cl_kernel_key key;
     uint64_t handle;
+    /* WINESKIN: how many OpenCL work groups a thread group is in each dimension; see
+     * shader_cl_split_groups(). */
+    unsigned int split[3];
     unsigned int binding_count;
     struct wined3d_cl_binding *bindings;
 };

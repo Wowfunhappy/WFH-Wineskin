@@ -2683,6 +2683,9 @@ static void load_gl_funcs(struct wined3d_gl_info *gl_info)
     USE_GL_FUNC(glDeleteBuffers)                               /* OpenGL 1.5 */
     USE_GL_FUNC(glDeleteProgram)                               /* OpenGL 2.0 */
     USE_GL_FUNC(glDeleteQueries)                               /* OpenGL 1.5 */
+    USE_GL_FUNC(glClearBufferfv)                               /* OpenGL 3.0 */ /* WINESKIN: wined3d_texture_gl_clear_3d_level() */
+    USE_GL_FUNC(glClearBufferiv)                               /* OpenGL 3.0 */ /* WINESKIN */
+    USE_GL_FUNC(glClearBufferuiv)                              /* OpenGL 3.0 */ /* WINESKIN */
     USE_GL_FUNC(glDeleteShader)                                /* OpenGL 2.0 */
     USE_GL_FUNC(glDeleteVertexArrays)                          /* OpenGL 3.0 */
     USE_GL_FUNC(glDetachShader)                                /* OpenGL 2.0 */

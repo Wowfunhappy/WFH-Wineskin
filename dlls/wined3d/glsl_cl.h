@@ -1010,7 +1010,12 @@ static void shader_cl_sync(const struct wined3d_shader_instruction *ins)
         fences = "CLK_LOCAL_MEM_FENCE";
 
     if (flags & WINED3DSSF_THREAD_GROUP)
+    {
+        struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+
+        priv->cl_barrier = true;
         shader_addline(buffer, "barrier(%s);\n", fences);
+    }
     else
         shader_addline(buffer, "mem_fence(%s);\n", fences);
 }
@@ -1650,6 +1655,33 @@ static void shader_cl_add_binding(struct wined3d_cl_kernel *kernel, enum wined3d
     ++kernel->binding_count;
 }
 
+/* Direct3D allows 1024 threads in a group; an OpenCL kernel's work group can
+ * be smaller (640 and 768 threads for two of Nex Machina's kernels on a
+ * GeForce GTX 780M under OS X 10.9, whose device allows 1024). The threads of
+ * a group share nothing but its memory and its barriers, so a shader that
+ * uses neither runs the same in several work groups: a group of more than
+ * 512 threads is split in halves along its dimensions until it has 512 or
+ * fewer, the kernel takes its group and thread numbers from the global
+ * number, and a dispatch has "split" times the groups. */
+static void shader_cl_split_groups(const struct wined3d_shader *shader, bool shares, unsigned int *split)
+{
+    unsigned int size[3] = {shader->u.cs.thread_group_size.x, shader->u.cs.thread_group_size.y,
+            shader->u.cs.thread_group_size.z};
+    unsigned int i;
+
+    split[0] = split[1] = split[2] = 1;
+    if (shares)
+        return;
+    for (i = 0; i < 3; ++i)
+    {
+        while (size[0] * size[1] * size[2] > 512 && !(size[i] & 1))
+        {
+            size[i] /= 2;
+            split[i] *= 2;
+        }
+    }
+}
+
 /* Writes the kernel's source to priv->shader_buffer and its bindings to "kernel". */
 static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *context_gl,
         struct shader_glsl_priv *priv, const struct wined3d_shader *shader,
@@ -1755,8 +1787,9 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         if (priv_ctx.cl_level_srvs[i / 32] & (1u << (i % 32)))
             shader_addline(buffer, "#define CS_T%u_LEVELS %u\n", i, levels);
     }
+    shader_cl_split_groups(shader, priv_ctx.cl_barrier || reg_maps->tgsm_count, kernel->split);
     shader_addline(buffer, "__kernel __attribute__((reqd_work_group_size(%u, %u, %u)))\nvoid wined3d_cs(",
-            group_size->x, group_size->y, group_size->z);
+            group_size->x / kernel->split[0], group_size->y / kernel->split[1], group_size->z / kernel->split[2]);
 
 #define CL_ARG(...) do { shader_addline(buffer, first ? "\n    " : ",\n    "); \
         shader_addline(buffer, __VA_ARGS__); first = false; } while (0)
@@ -1851,10 +1884,22 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     shader_addline(buffer, ")\n{\n");
 
     shader_addline(buffer, "uint3 gl_GlobalInvocationID = (uint3)(get_global_id(0), get_global_id(1), get_global_id(2));\n");
-    shader_addline(buffer, "uint3 gl_LocalInvocationID = (uint3)(get_local_id(0), get_local_id(1), get_local_id(2));\n");
-    shader_addline(buffer, "uint3 gl_WorkGroupID = (uint3)(get_group_id(0), get_group_id(1), get_group_id(2));\n");
-    shader_addline(buffer, "uint gl_LocalInvocationIndex = (get_local_id(2) * %uu + get_local_id(1)) * %uu"
-            " + get_local_id(0);\n", group_size->y, group_size->x);
+    if (kernel->split[0] * kernel->split[1] * kernel->split[2] > 1)
+    {
+        shader_addline(buffer, "uint3 gl_LocalInvocationID = gl_GlobalInvocationID %% (uint3)(%uu, %uu, %uu);\n",
+                group_size->x, group_size->y, group_size->z);
+        shader_addline(buffer, "uint3 gl_WorkGroupID = gl_GlobalInvocationID / (uint3)(%uu, %uu, %uu);\n",
+                group_size->x, group_size->y, group_size->z);
+        shader_addline(buffer, "uint gl_LocalInvocationIndex = (gl_LocalInvocationID.z * %uu + gl_LocalInvocationID.y) * %uu"
+                " + gl_LocalInvocationID.x;\n", group_size->y, group_size->x);
+    }
+    else
+    {
+        shader_addline(buffer, "uint3 gl_LocalInvocationID = (uint3)(get_local_id(0), get_local_id(1), get_local_id(2));\n");
+        shader_addline(buffer, "uint3 gl_WorkGroupID = (uint3)(get_group_id(0), get_group_id(1), get_group_id(2));\n");
+        shader_addline(buffer, "uint gl_LocalInvocationIndex = (get_local_id(2) * %uu + get_local_id(1)) * %uu"
+                " + get_local_id(0);\n", group_size->y, group_size->x);
+    }
 
     for (i = 0; i < WINED3D_MAX_CBS; ++i)
     {
@@ -1969,6 +2014,7 @@ const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_contex
     struct shader_glsl_priv *priv = device->shader_priv;
     struct glsl_shader_private *shader_data;
     struct wined3d_cl_kernel *kernel;
+    unsigned int work_group[3];
     unsigned int i;
 
     if (device->shader_backend != &glsl_shader_backend || priv->use_vkd3d)
@@ -2008,7 +2054,10 @@ const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_contex
     }
     if (TRACE_ON(d3d_cl))
         shader_cl_dump_source(priv->shader_buffer.buffer);
-    if (!wined3d_cl_build_kernel(priv->shader_buffer.buffer, &shader->u.cs.thread_group_size.x, &kernel->handle))
+    work_group[0] = shader->u.cs.thread_group_size.x / kernel->split[0];
+    work_group[1] = shader->u.cs.thread_group_size.y / kernel->split[1];
+    work_group[2] = shader->u.cs.thread_group_size.z / kernel->split[2];
+    if (!wined3d_cl_build_kernel(priv->shader_buffer.buffer, work_group, &kernel->handle))
     {
         if (!TRACE_ON(d3d_cl))
             WARN_(d3d_cl)("Use WINEDEBUG=+d3d_cl to see the kernel's source.\n");

@@ -1690,12 +1690,13 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     params.kernel = kernel->handle;
     params.args = (ULONG_PTR)args;
     params.arg_count = kernel->binding_count;
-    params.group_count[0] = counts[0];
-    params.group_count[1] = counts[1];
-    params.group_count[2] = counts[2];
-    params.group_size[0] = group_size->x;
-    params.group_size[1] = group_size->y;
-    params.group_size[2] = group_size->z;
+    /* A thread group is kernel->split work groups (shader_cl_split_groups()). */
+    params.group_count[0] = counts[0] * kernel->split[0];
+    params.group_count[1] = counts[1] * kernel->split[1];
+    params.group_count[2] = counts[2] * kernel->split[2];
+    params.group_size[0] = group_size->x / kernel->split[0];
+    params.group_size[1] = group_size->y / kernel->split[1];
+    params.group_size[2] = group_size->z / kernel->split[2];
     params.sync = 0;
     params.batch = cl_batch_enabled();
     if ((status = cl_run_kernel(context_gl, &params)) == STATUS_PENDING)

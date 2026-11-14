@@ -28,8 +28,9 @@
  * its own) and the shaders' byte code (vs-<pointer>.dxbc, ps-<pointer>.dxbc;
  * ~/WineskinTests/compat/tools/dxdis disassembles it). Later draws with the
  * same vertex shader list their details too. WINESKIN_D3D_FRAME_DUMP_DETAILS
- * lists them for every draw, and writes for each pass's first draw the byte
- * code and the pixel shader's constant buffers (dNNNN-ps-cbK.bin). A target of
+ * lists them for every draw with the byte code of its shaders (gs-<pointer>.dxbc
+ * too), and writes for each pass's first draw the pixel shader's constant
+ * buffers (dNNNN-ps-cbK.bin). A target of
  * at most 65536 texels is also written with its values ("name"-WxHxC.f32).
  * Reading the targets back waits for the GPU; nothing runs when the variable
  * is not set.
@@ -744,6 +745,29 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             }
         }
     }
+    /* The byte code of the draw's shaders, each written once a frame. */
+    for (i = 0; i < 3; ++i)
+    {
+        static const enum wined3d_shader_type types[] = {WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_PIXEL,
+                WINED3D_SHADER_TYPE_GEOMETRY};
+        static const char * const names[] = {"vs", "ps", "gs"};
+        const struct wined3d_shader *shader = state->shader[types[i]];
+
+        if (!shader || !shader->byte_code)
+            continue;
+        sprintf(path, "%s\\%s-%p.dxbc", dump.dir, names[i], shader);
+        if ((f = fopen(path, "rb")))
+        {
+            fclose(f);
+            continue;
+        }
+        if ((f = fopen(path, "wb")))
+        {
+            fwrite(shader->byte_code, 1, shader->byte_code_size, f);
+            fclose(f);
+        }
+    }
+
     if (!files)
         return;
     for (i = 0; i < 4; ++i)
@@ -821,20 +845,6 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
         while (gl_info->gl_ops.gl.p_glGetError());
     }
 
-    for (i = 0; i < 2; ++i)
-    {
-        const struct wined3d_shader *shader = state->shader[i ? WINED3D_SHADER_TYPE_PIXEL : WINED3D_SHADER_TYPE_VERTEX];
-
-        if (!shader || !shader->byte_code)
-            continue;
-        sprintf(path, "%s\\%s-%p.dxbc", dump.dir, i ? "ps" : "vs", shader);
-        if ((f = fopen(path, "wb")))
-        {
-            fwrite(shader->byte_code, 1, shader->byte_code_size, f);
-            fclose(f);
-        }
-    }
-
 }
 
 void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
@@ -863,7 +873,6 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
      * quarter of the target hold at least the depth it names (counted on every 4th row and column). */
     if (dump.all_details)
     {
-        /* The byte code of a pass's first draw's shaders is written too (vs-<pointer>.dxbc, ps-<pointer>.dxbc). */
         dump_draw_details(context_gl, state, dump.details_pass != dump.pass);
         dump.details_pass = dump.pass;
     }

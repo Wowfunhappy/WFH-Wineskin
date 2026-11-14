@@ -295,6 +295,7 @@ struct shader_glsl_ctx_priv
     /* WINESKIN: the texture views and samplers the kernel reads at levels
      * beyond the first (glsl_cl.h shader_cl_append_level_read()). */
     uint32_t cl_level_srvs[MAX_SHADER_RESOURCE_VIEWS / 32];
+    bool cl_barrier; /* WINESKIN: the OpenCL kernel synchronises the threads of a group */
     uint32_t cl_lod_samplers;
 };
 
