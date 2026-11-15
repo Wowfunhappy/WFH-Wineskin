@@ -698,6 +698,22 @@ static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint sh
     print_glsl_info_log(gl_info, shader, FALSE);
 }
 
+/* WINESKIN: a shader object compiled ahead of time takes the place of the new
+ * one (shader_precompile.h), so "shader" is assigned to. */
+#include "shader_precompile.h"
+
+static GLuint shader_glsl_compile_or_take(const struct wined3d_gl_info *gl_info, GLuint shader, const char *src)
+{
+    GLuint ready;
+
+    if ((ready = wined3d_shader_precompile_take(gl_info, shader, src)))
+        return ready;
+    shader_glsl_compile(gl_info, shader, src);
+    return shader;
+}
+#define shader_glsl_compile(gl_info, shader, src) \
+        ((void)((shader) = shader_glsl_compile_or_take(gl_info, shader, src)))
+
 /* Context activation is done by the caller. */
 static void shader_glsl_dump_program_source(const struct wined3d_gl_info *gl_info, GLuint program)
 {
@@ -11763,6 +11779,15 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     if (hitch_start) /* WINESKIN: see hitch_log.c */
         wined3d_hitch_end(WINED3D_HITCH_PROGRAM, hitch_start, program_id);
     shader_glsl_init_level_count_locations(gl_info, entry); /* WINESKIN */
+    /* WINESKIN: see shader_precompile.h. */
+    if (!hs_id && !ds_id)
+    {
+        const struct wined3d_rendertarget_view *view = state->fb.render_targets[0]
+                ? state->fb.render_targets[0] : state->fb.depth_stencil;
+
+        wined3d_shader_precompile_program(vs_id, gs_id, ps_id ? ps_id : priv->empty_ps_id,
+                view ? view->resource->multisample_type : 0, state->primitive_type);
+    }
     wined3d_cb_uniforms_init(&entry->cb_uniforms, gl_info, program_id, vshader, pshader); /* WINESKIN */
 
     shader_glsl_init_vs_uniform_locations(gl_info, priv, program_id, &entry->vs,
@@ -12517,6 +12542,7 @@ static void shader_glsl_free(struct wined3d_device *device, struct wined3d_conte
 {
     struct shader_glsl_priv *priv = device->shader_priv;
 
+    wined3d_shader_precompile_stop(); /* WINESKIN */
     wine_rb_destroy(&priv->program_lookup, NULL, NULL);
     constant_free(&priv->pconst_heap);
     constant_free(&priv->vconst_heap);
