@@ -318,7 +318,33 @@ static NSString* WineLocalizedString(unsigned int stringID)
             [[WineMenuBarController sharedController] mainMenuDidChange]; /* WINESKIN */
 
             [NSApp setApplicationIconImage:self.applicationIcon];
+
+            /* WINESKIN: see wrapperProcessShowedWindow: */
+            if (getenv("WINESKIN_APP_PID") && atoi(getenv("WINESKIN_APP_PID")) != getpid())
+                [[NSDistributedNotificationCenter defaultCenter]
+                    postNotificationName:@"org.winehq.wineskin.WrapperProcessShowedWindow"
+                                  object:[[NSBundle mainBundle] bundlePath]
+                                userInfo:nil
+                      deliverImmediately:YES];
         }
+    }
+
+    /* WINESKIN: the process a wrapper launched is the wrapper's application in the Dock from the
+       start. Another process of the wrapper that shows a window becomes one too (a launcher that
+       starts the real program: Stagecast Creator's Creator.exe starts Java), and the wrapper would
+       have two Dock icons. The launched process steps back to an agent then, as long as it shows
+       no window; it becomes an application again with its first window. */
+    - (void) wrapperProcessShowedWindow:(NSNotification*)note
+    {
+        ProcessSerialNumber psn = { 0, kCurrentProcess };
+
+        for (NSWindow* window in [NSApp windows])
+            if ([window isVisible] && [window isKindOfClass:[WineWindow class]]) return;
+        if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        TransformProcessType(&psn, kProcessTransformToUIElementApplication);
+#pragma clang diagnostic pop
     }
 
     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
@@ -1914,6 +1940,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
         NSNotificationCenter* wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
         NSDistributedNotificationCenter* dnc = [NSDistributedNotificationCenter defaultCenter];
+
+        /* WINESKIN: see wrapperProcessShowedWindow: */
+        if (getenv("WINESKIN_APP_PID") && atoi(getenv("WINESKIN_APP_PID")) == getpid())
+            [dnc addObserver:self
+                    selector:@selector(wrapperProcessShowedWindow:)
+                        name:@"org.winehq.wineskin.WrapperProcessShowedWindow"
+                      object:[[NSBundle mainBundle] bundlePath]
+          suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 
         [nc addObserverForName:NSWindowDidBecomeKeyNotification
                         object:nil
