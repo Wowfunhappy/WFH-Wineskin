@@ -2565,6 +2565,7 @@ bool wined3d_driver_info_init(struct wined3d_driver_info *driver_info,
 /* WINESKIN: see map_shadow.c. */
 #define UPLOAD_BO_SHADOW            0x8
 #define UPLOAD_BO_SHADOW_DISCARD    0x10
+#define UPLOAD_BO_SHADOW_RANGE      0x20
 
 struct upload_bo
 {

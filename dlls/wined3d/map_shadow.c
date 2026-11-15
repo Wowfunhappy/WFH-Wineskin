@@ -22,10 +22,19 @@
  * typically) is ordinary memory and is written whole. The shadow of a larger
  * buffer (an engine's vertex or index scratch buffer of megabytes, to which
  * each map appends a few kilobytes) is write-watched memory (VirtualAlloc()
- * with MEM_WRITE_WATCH): the unmap asks which pages were written since the
- * previous one and queues those, whatever the map's kind. A page's first write
- * after an unmap costs a fault, about 7 microseconds; a map through the
- * command stream costs the wait for the draws queued before it.
+ * with MEM_WRITE_WATCH): the unmap of a map of the whole buffer asks which
+ * pages were written since the previous one and queues those, whatever the
+ * map's kind. A page's first write after an unmap costs a fault, about 7
+ * microseconds; a map through the command stream costs the wait for the draws
+ * queued before it.
+ *
+ * A map of part of a buffer (Direct3D 9's locks of a range, among them the
+ * buffer d3d9 streams the vertices of DrawPrimitiveUP() through) names the
+ * bytes it writes, and its unmap queues that range (UPLOAD_BO_SHADOW_RANGE),
+ * without asking for written pages. A DISCARD map of part of a larger buffer
+ * gives it a shadow in ordinary memory, whose writes don't fault, and the
+ * command stream writes only the range. Write-watched shadows and ordinary
+ * ones of the same size are pooled apart.
  *
  * A shadow is reference counted: the buffer holds one, and each queued upload
  * holds one until the command stream has copied it. Anything else that writes
@@ -76,8 +85,9 @@ struct wined3d_map_shadow
     DECLSPEC_ALIGN(64) BYTE data[1];
 };
 
-static SLIST_HEADER shadow_pools[SHADOW_MAX_ORDER + 1];
-static LONG shadow_pool_counts[SHADOW_MAX_ORDER + 1];
+/* By whether the shadows are write-watched, then by order. */
+static SLIST_HEADER shadow_pools[2][SHADOW_MAX_ORDER + 1];
+static LONG shadow_pool_counts[2][SHADOW_MAX_ORDER + 1];
 
 static unsigned int shadow_order(size_t size)
 {
@@ -88,17 +98,20 @@ static unsigned int shadow_order(size_t size)
     return order;
 }
 
-static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size)
+/* A shadow of "size" bytes; write-watched when it is larger than 64 KiB and
+ * "watch" says so. */
+static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size, bool watch)
 {
     unsigned int order = shadow_order(size);
     struct wined3d_map_shadow *shadow;
     SLIST_ENTRY *entry;
 
+    watch = watch && order > SHADOW_MAX_PLAIN_ORDER;
     if (order <= SHADOW_MAX_ORDER)
     {
-        if ((entry = InterlockedPopEntrySList(&shadow_pools[order])))
+        if ((entry = InterlockedPopEntrySList(&shadow_pools[watch][order])))
         {
-            InterlockedDecrement(&shadow_pool_counts[order]);
+            InterlockedDecrement(&shadow_pool_counts[watch][order]);
             shadow = CONTAINING_RECORD(entry, struct wined3d_map_shadow, entry);
             shadow->refcount = 1;
             if (shadow->watched_size)
@@ -108,7 +121,7 @@ static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size)
         size = (size_t)1 << order;
     }
 
-    if (order > SHADOW_MAX_PLAIN_ORDER)
+    if (watch)
     {
         /* The header ends the first page, the data starts the second. */
         BYTE *base = VirtualAlloc(NULL, SHADOW_PAGE_SIZE + size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
@@ -134,18 +147,19 @@ static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size)
 static void wined3d_map_shadow_release(struct wined3d_map_shadow *shadow)
 {
     unsigned int order = shadow->order;
+    unsigned int watched = !!shadow->watched_size;
 
     if (InterlockedDecrement(&shadow->refcount))
         return;
 
     if (order <= SHADOW_MAX_ORDER
-            && InterlockedIncrement(&shadow_pool_counts[order]) <= max(2, SHADOW_POOL_BYTES >> order))
+            && InterlockedIncrement(&shadow_pool_counts[watched][order]) <= max(2, SHADOW_POOL_BYTES >> order))
     {
-        InterlockedPushEntrySList(&shadow_pools[order], &shadow->entry);
+        InterlockedPushEntrySList(&shadow_pools[watched][order], &shadow->entry);
         return;
     }
     if (order <= SHADOW_MAX_ORDER)
-        InterlockedDecrement(&shadow_pool_counts[order]);
+        InterlockedDecrement(&shadow_pool_counts[watched][order]);
     if (shadow->watched_size)
         VirtualFree(shadow->data - SHADOW_PAGE_SIZE, 0, MEM_RELEASE);
     else
@@ -177,11 +191,12 @@ bool wined3d_client_map_shadow(struct wined3d_resource *resource, struct wined3d
         const struct wined3d_box *box, uint32_t flags)
 {
     struct wined3d_client_resource *client = &resource->client;
+    bool range = box->left || box->right < resource->size;
     struct wined3d_map_shadow *shadow;
 
     if (flags & WINED3D_MAP_DISCARD)
     {
-        if (!(shadow = wined3d_map_shadow_create(resource->size)))
+        if (!(shadow = wined3d_map_shadow_create(resource->size, !range)))
             return false;
         wined3d_client_drop_map_shadow(resource);
         client->shadow = shadow;
@@ -205,6 +220,8 @@ bool wined3d_client_map_shadow(struct wined3d_resource *resource, struct wined3d
     client->mapped_upload.flags = UPLOAD_BO_UPLOAD_ON_UNMAP | UPLOAD_BO_SHADOW;
     if (flags & WINED3D_MAP_DISCARD)
         client->mapped_upload.flags |= UPLOAD_BO_SHADOW_DISCARD;
+    if (range)
+        client->mapped_upload.flags |= UPLOAD_BO_SHADOW_RANGE;
     client->mapped_box = *box;
     return true;
 }
@@ -228,11 +245,13 @@ void wined3d_client_flush_map_shadow(struct upload_bo *upload_bo)
     InterlockedIncrement(&wined3d_map_shadow_from_data(upload_bo->addr.addr)->refcount);
 }
 
-/* Whether a mapped shadow is write-watched: its unmap then queues the ranges
- * wined3d_client_shadow_dirty_ranges() returns in place of the mapped box. */
+/* Whether a map of a whole buffer is of a write-watched shadow: its unmap then
+ * queues the ranges wined3d_client_shadow_dirty_ranges() returns in place of
+ * the mapped box. */
 bool wined3d_upload_bo_shadow_is_watched(const struct upload_bo *upload_bo)
 {
-    return !!wined3d_map_shadow_from_data(upload_bo->addr.addr)->watched_size;
+    return !(upload_bo->flags & UPLOAD_BO_SHADOW_RANGE)
+            && wined3d_map_shadow_from_data(upload_bo->addr.addr)->watched_size;
 }
 
 /* The ranges of the buffer whose pages in a write-watched shadow were written
@@ -291,9 +310,9 @@ void wined3d_client_end_watched_map(const struct upload_bo *upload_bo)
 
 /* The command stream's half: write a mapped range from the shadow into the
  * buffer, then release the upload's reference. A DISCARD map of a shadow in
- * ordinary memory writes the whole buffer, whatever range it named, as
- * wined3d's other DISCARD maps do, and an empty range is the whole buffer too;
- * a write-watched shadow writes the range it is given.
+ * ordinary memory of at most 64 KiB writes the whole buffer, whatever range it
+ * named, as wined3d's other DISCARD maps do, and an empty range is the whole
+ * buffer too; a larger shadow writes the range it is given.
  *
  * The write is a plain buffer update (glBufferSubData() on OpenGL) of the
  * buffer object in place: macOS's OpenGL copies such an update into its command
@@ -313,7 +332,8 @@ void wined3d_buffer_upload_map_shadow(struct wined3d_buffer *buffer,
 
     offset = box->left;
     size = box->right - box->left;
-    if (!wined3d_map_shadow_from_data(data)->watched_size && (discard || !size))
+    if (!wined3d_map_shadow_from_data(data)->watched_size && (!size
+            || (discard && wined3d_map_shadow_from_data(data)->order <= SHADOW_MAX_PLAIN_ORDER)))
     {
         offset = 0;
         size = resource->size;
@@ -363,7 +383,8 @@ bool wined3d_buffer_upload_map_shadow_cl(struct wined3d_buffer *buffer,
         return false;
     offset = box->left;
     size = box->right - box->left;
-    if (!wined3d_map_shadow_from_data(data)->watched_size && (discard || !size))
+    if (!wined3d_map_shadow_from_data(data)->watched_size && (!size
+            || (discard && wined3d_map_shadow_from_data(data)->order <= SHADOW_MAX_PLAIN_ORDER)))
     {
         offset = 0;
         size = resource->size;
