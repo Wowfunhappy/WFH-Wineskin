@@ -357,12 +357,19 @@ static NSString* WineLocalizedString(unsigned int stringID)
          process id among those that look becomes the application.
        - When the application is activated (its Dock icon clicked), the agents' windows come forward
          below its own ("Activated"). */
+    /* The running applications of this process's bundle (none when the bundle has no identifier). */
+    static NSArray* wineskin_bundle_apps(void)
+    {
+        NSString* identifier = [[NSBundle mainBundle] bundleIdentifier];
+
+        return identifier ? [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier] : @[];
+    }
+
     - (NSRunningApplication*) wineskin_dockOwner
     {
         NSString* bundle = [[[NSBundle mainBundle] bundlePath] stringByStandardizingPath];
 
-        for (NSRunningApplication* app in [NSRunningApplication runningApplicationsWithBundleIdentifier:
-                                            [[NSBundle mainBundle] bundleIdentifier]])
+        for (NSRunningApplication* app in wineskin_bundle_apps())
         {
             if (app.processIdentifier == getpid() || app.terminated) continue;
             if (![[app.bundleURL.path stringByStandardizingPath] isEqualToString:bundle]) continue;
@@ -411,8 +418,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if (!wineskin_wantsDock || [NSApp activationPolicy] == NSApplicationActivationPolicyRegular) return;
         if (![self wineskin_hasVisibleWindow] || [self wineskin_dockOwner]) return;
-        for (NSRunningApplication* app in [NSRunningApplication runningApplicationsWithBundleIdentifier:
-                                            [[NSBundle mainBundle] bundleIdentifier]])
+        for (NSRunningApplication* app in wineskin_bundle_apps())
             if (!app.terminated && [[app.bundleURL.path stringByStandardizingPath] isEqualToString:bundle] && app.processIdentifier < getpid()) rank++;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, rank * 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular && [self wineskin_hasVisibleWindow]
