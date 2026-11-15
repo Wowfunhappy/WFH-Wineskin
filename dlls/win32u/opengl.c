@@ -3060,6 +3060,14 @@ static int get_window_swap_interval( HWND hwnd )
     interval = win->swap_interval;
     release_win_ptr( win );
 
+    /* WINESKIN: a window presents with vertical sync even when its program asks for none. On Windows
+     * the desktop compositor shows a window's frames whole whatever its interval, and only a program
+     * that takes the screen to itself can tear; macOS lets a window that covers the screen skip the
+     * compositor, and frames presented without vertical sync tear there (Sable, borderless full
+     * screen, presents with a sync interval of 0). The Mac driver's AllowVerticalSync=n still turns
+     * vertical sync off. wglGetSwapIntervalEXT() returns what the program set. */
+    if (!interval) interval = 1;
+
     return interval;
 }
 
