@@ -1273,11 +1273,12 @@ static BOOL wineskin_layer_views(void)
         }
     }
 
-    /* WINESKIN: the window server gives a titled window a large shadow while it is the key or main window
-       of the active application and a small one otherwise, and a borderless window one medium shadow
-       always. A borderless window with a shadow (a window that draws its own frame, as Steam's does) has
-       the titled windows' shadows, measured on 10.9: blur 26, density 0.6, 22 points down when active;
-       blur 7, density 0.44, 5 points down when not. */
+    /* WINESKIN: the window server gives a titled window a large shadow while it is the key window of the
+       active application and a small one otherwise, and a borderless window one medium shadow always. A
+       borderless window with a shadow (a window that draws its own frame, as Steam's does) has the titled
+       windows' shadows, measured on 10.9: blur 26, density 0.6, 22 points down when active; blur 7,
+       density 0.44, 5 points down when not. Being the main window doesn't count: a window of Wine's stays
+       main when another of the program's windows takes the focus (Steam's friends list). */
     - (void) wineskin_updateShadow
     {
         float sd, density;
@@ -1289,7 +1290,7 @@ static BOOL wineskin_layer_views(void)
         if (CGSGetWindowShadowAndRimParameters(CGSMainConnectionID(), (CGWindowID)[self windowNumber], &sd, &density,
                                                &x, &y, &flags) != kCGErrorSuccess)
             return;
-        active = [NSApp isActive] && ([self isKeyWindow] || [self isMainWindow]);
+        active = [NSApp isActive] && [self isKeyWindow];
         CGSSetWindowShadowAndRimParameters(CGSMainConnectionID(), (CGWindowID)[self windowNumber],
                                            active ? 26 : 7, active ? 0.6 : 0.44, 0, active ? 22 : 5, flags);
     }
