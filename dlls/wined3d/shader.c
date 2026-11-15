@@ -810,6 +810,14 @@ static BOOL shader_record_register_usage(struct wined3d_shader *shader, struct w
             reg_maps->stencil_ref = 1;
             break;
 
+        /* WINESKIN: a constant buffer read at a computed index is indexed dynamically, whatever its
+         * declaration says (cb_uniforms_gl.c): a compiler may declare it immediately indexed (Chromium's
+         * gradient shaders, which pick a gradient interval's scale and bias by index). */
+        case WINED3DSPR_CONSTBUFFER:
+            if (reg->idx[1].rel_addr && reg->idx[0].offset < WINED3D_MAX_CBS)
+                wined3d_bitmap_set(&reg_maps->cb_dynamic_map, reg->idx[0].offset);
+            break;
+
         default:
             TRACE("Not recording register of type %#x and [%#x][%#x].\n",
                     reg->type, reg->idx[0].offset, reg->idx[1].offset);

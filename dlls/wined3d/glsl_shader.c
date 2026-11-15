@@ -3749,6 +3749,10 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             /* WINESKIN: an unsigned uniform array keeps the bits; see cb_uniforms_gl.c. */
             if (wined3d_shader_cb_is_uniform(gl_info, reg_maps, reg->idx[0].offset))
             {
+                if (reg->idx[1].rel_addr)
+                    string_buffer_sprintf(register_name, "uintBitsToFloat(%s_cb%u[%s + %u])",
+                            prefix, reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
+                else
                 string_buffer_sprintf(register_name, "uintBitsToFloat(%s_cb%u[%u])",
                         prefix, reg->idx[0].offset, reg->idx[1].offset);
                 break;
