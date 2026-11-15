@@ -1140,10 +1140,13 @@ HRESULT wined3d_buffer_gl_init(struct wined3d_buffer_gl *buffer_gl, struct wined
     /* Observations show that draw_primitive_immediate_mode() is faster on
      * dynamic vertex buffers than converting + draw_primitive_arrays().
      * (Half-Life 2 and others.) */
-    /* WINESKIN: a staging buffer the CPU reads gets a BO too: wined3d_buffer_copy() then copies from a
-     * BO into it on the GPU, and only a map waits for the copy. */
+    /* WINESKIN: a staging buffer the CPU only reads gets a BO too: wined3d_buffer_copy() then copies from
+     * a BO into it on the GPU, and only a map waits for the copy. Not one the CPU writes as well: D3D9's
+     * shader constants are such buffers (prepare_push_constant_buffer()), and with a BO each update went
+     * to the GPU and each draw read the constants back (a GL sync a draw: half of Bayonetta's frame). */
     // if (!(desc->access & WINED3D_RESOURCE_ACCESS_GPU))
     if (!(desc->access & WINED3D_RESOURCE_ACCESS_GPU) && !((desc->access & WINED3D_RESOURCE_ACCESS_MAP_R)
+            && !(desc->access & WINED3D_RESOURCE_ACCESS_MAP_W)
             && !desc->bind_flags && !(desc->usage & WINED3DUSAGE_DYNAMIC)))
         TRACE("Not creating a BO because the buffer is not GPU accessible.\n");
     else if (!gl_info->supported[ARB_VERTEX_BUFFER_OBJECT])
