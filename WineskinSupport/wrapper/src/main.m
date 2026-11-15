@@ -1251,6 +1251,16 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     }];
 }
 
+/* Runs an open panel and takes it off the screen at once: its own ordering out waits for the main run loop,
+   which a modal alert that follows (AskToOpenAgain()) never returns to, and the panel would hide the alert. */
+- (NSInteger)runPanel:(NSOpenPanel *)panel
+{
+    NSInteger result = [panel runModal];
+
+    [panel orderOut:nil];
+    return result;
+}
+
 - (NSOpenPanel *)exePanel
 {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -1272,7 +1282,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 {
     NSOpenPanel *panel = [self exePanel];
     panel.title = @"Choose the installer to run";
-    if ([panel runModal] != NSFileHandlingPanelOKButton) return;
+    if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
     NSString *installer = panel.URL.path;
     NSSet *before = [NSSet setWithArray:[self programs]];
     [self runWine:[self argsForFile:installer] directory:[installer stringByDeletingLastPathComponent]
@@ -1286,7 +1296,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 {
     NSOpenPanel *panel = [self exePanel];
     panel.directoryURL = [NSURL fileURLWithPath:[self.wrapper driveCPath]];
-    if ([panel runModal] != NSFileHandlingPanelOKButton) return;
+    if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
     NSString *path = panel.URL.path;
     [self runWine:[self argsForFile:path] directory:[path stringByDeletingLastPathComponent]
               log:@"Other Program" message:[NSString stringWithFormat:@"Running %@…", path.lastPathComponent]
@@ -1324,12 +1334,19 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     return found;
 }
 
-/* The programs an installer added, largest first: a game's own executable is usually its largest. */
+/* The programs an installer added. */
 - (void)offerProgramsNotIn:(NSSet *)before
 {
     NSMutableArray *programs = [NSMutableArray array];
     for (NSString *path in [self programs])
         if (![before containsObject:path]) [programs addObject:path];
+    [self offerPrograms:programs];
+}
+
+/* Asks which of "programs" the wrapper runs, largest first: a game's own executable is usually its largest. */
+- (void)offerPrograms:(NSArray *)found
+{
+    NSMutableArray *programs = [found mutableCopy];
     [programs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         unsigned long long sa = [[[NSFileManager defaultManager] attributesOfItemAtPath:a error:NULL] fileSize];
         unsigned long long sb = [[[NSFileManager defaultManager] attributesOfItemAtPath:b error:NULL] fileSize];
@@ -1391,8 +1408,11 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 - (void)chooserOK:(id)sender
 {
     NSInteger row = self.chooserTable.selectedRow;
-    if (row >= 0) [self setProgram:self.chooserItems[row]];
+    NSString *program = row >= 0 ? self.chooserItems[row] : nil;
+
+    /* the sheet goes first: setting the program can end in an alert */
     [self endChooser];
+    if (program) [self setProgram:program];
 }
 
 - (void)chooserCancel:(id)sender { [self endChooser]; }
@@ -1408,13 +1428,145 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     self.status.stringValue = [NSString stringWithFormat:@"%@ will run when this app opens.", path.lastPathComponent];
 }
 
+/* The programs in a folder of the C: drive, as -programs finds them in the whole drive. */
+- (NSArray *)programsInFolder:(NSString *)folder
+{
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *path in [self programs])
+        if ([path hasPrefix:[folder stringByAppendingString:@"/"]]) [found addObject:path];
+    return found;
+}
+
+/* A new folder for a copy in C:\Programs, named after "name" (with a number added when it is taken). */
+- (NSString *)newProgramsFolderFor:(NSString *)name
+{
+    NSString *programs = [[self.wrapper driveCPath] stringByAppendingPathComponent:@"Programs"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *folder = [programs stringByAppendingPathComponent:name];
+    int n = 2;
+
+    [fm createDirectoryAtPath:programs withIntermediateDirectories:YES attributes:nil error:NULL];
+    while ([fm fileExistsAtPath:folder])
+        folder = [programs stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d", name, n++]];
+    return folder;
+}
+
+/* Copies a program, a folder or a zip file from outside the wrapper into C:\Programs, in the background,
+   then sets the program, or asks which one when the copy has several. */
+- (void)importIntoWrapper:(NSString *)source
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *ext = source.pathExtension.lowercaseString;
+    BOOL isDir = NO, wholeFolder = NO;
+    NSString *program = nil, *folder, *copySource = source;
+
+    [fm fileExistsAtPath:source isDirectory:&isDir];
+    if (!isDir && ![ext isEqualToString:@"zip"]) {
+        /* a program that sits beside libraries rarely runs without them */
+        NSString *dir = [source stringByDeletingLastPathComponent];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:NULL])
+            if ([name.pathExtension.lowercaseString isEqualToString:@"dll"]) { wholeFolder = YES; break; }
+        if (wholeFolder) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = [NSString stringWithFormat:@"Copy the whole folder “%@” into the wrapper?", dir.lastPathComponent];
+            alert.informativeText = @"The program’s folder has libraries it probably needs. The program alone may not run without them.";
+            [alert addButtonWithTitle:@"Copy Folder"];
+            [alert addButtonWithTitle:@"Copy Program Only"];
+            [alert addButtonWithTitle:@"Cancel"];
+            NSInteger answer = [alert runModal];
+            if (answer == NSAlertThirdButtonReturn) return;
+            wholeFolder = answer == NSAlertFirstButtonReturn;
+        }
+        if (wholeFolder) copySource = dir;
+        folder = [self newProgramsFolderFor:(wholeFolder ? dir : source).lastPathComponent.stringByDeletingPathExtension];
+        program = [folder stringByAppendingPathComponent:source.lastPathComponent];
+    }
+    else folder = [self newProgramsFolderFor:isDir ? source.lastPathComponent : source.lastPathComponent.stringByDeletingPathExtension];
+
+    self.status.stringValue = [NSString stringWithFormat:@"Copying %@ into the wrapper…", copySource.lastPathComponent];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSFileManager *bfm = [[NSFileManager alloc] init];
+        NSError *error = nil;
+        BOOL ok;
+
+        if ([ext isEqualToString:@"zip"] && !isDir) {
+            NSTask *task = [[NSTask alloc] init];
+            task.launchPath = @"/usr/bin/ditto";
+            task.arguments = @[ @"-x", @"-k", source, folder ];
+            [task launch];
+            [task waitUntilExit];
+            ok = task.terminationStatus == 0;
+            /* a zip of one folder: its contents are the folder's */
+            NSArray *top = [bfm contentsOfDirectoryAtPath:folder error:NULL];
+            NSMutableArray *visible = [NSMutableArray array];
+            for (NSString *name in top) if (![name hasPrefix:@"."] && ![name isEqualToString:@"__MACOSX"]) [visible addObject:name];
+            [bfm removeItemAtPath:[folder stringByAppendingPathComponent:@"__MACOSX"] error:NULL];
+            if (ok && visible.count == 1) {
+                NSString *inner = [folder stringByAppendingPathComponent:visible[0]];
+                BOOL innerDir = NO;
+                if ([bfm fileExistsAtPath:inner isDirectory:&innerDir] && innerDir) {
+                    NSString *tmp = [folder stringByAppendingString:@".unzip"];
+                    [bfm moveItemAtPath:inner toPath:tmp error:NULL];
+                    [bfm removeItemAtPath:folder error:NULL];
+                    [bfm moveItemAtPath:tmp toPath:folder error:NULL];
+                }
+            }
+        }
+        else if (isDir || wholeFolder)
+            ok = [bfm copyItemAtPath:copySource toPath:folder error:&error];
+        else
+            ok = [bfm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:&error]
+                    && [bfm copyItemAtPath:source toPath:program error:&error];
+
+        /* a run loop block, not the main dispatch queue: a modal alert that follows (AskToOpenAgain()) draws
+           nothing when it runs inside a main queue callout */
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+            if (!ok) {
+                [[NSFileManager defaultManager] removeItemAtPath:folder error:NULL];
+                self.status.stringValue = [NSString stringWithFormat:@"Could not copy %@%@", source.lastPathComponent,
+                        error ? [@": " stringByAppendingString:error.localizedDescription] : @"."];
+                return;
+            }
+            if (program) { [self setProgram:program]; return; }
+            NSArray *found = [self programsInFolder:folder];
+            if (found.count == 1) [self setProgram:found[0]];
+            else if (found.count) {
+                self.status.stringValue = [NSString stringWithFormat:@"Copied %@.", source.lastPathComponent];
+                [self offerPrograms:found];
+            }
+            else self.status.stringValue = [NSString stringWithFormat:@"Copied %@, but it has no Windows program in it.",
+                    source.lastPathComponent];
+        });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    });
+}
+
 - (void)chooseProgram:(id)sender
 {
     NSOpenPanel *panel = [self exePanel];
-    panel.allowedFileTypes = @[ @"exe", @"EXE", @"bat", @"BAT" ];
+    panel.allowedFileTypes = @[ @"exe", @"EXE", @"bat", @"BAT", @"zip", @"ZIP" ];
+    panel.canChooseDirectories = YES;
+    panel.message = @"Choose a program, or a folder or zip file to copy into the wrapper.";
     NSString *current = [self.wrapper programUnixPath];
     panel.directoryURL = [NSURL fileURLWithPath:current ? [current stringByDeletingLastPathComponent] : [self.wrapper driveCPath]];
-    if ([panel runModal] == NSFileHandlingPanelOKButton) [self setProgram:panel.URL.path];
+    if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
+
+    NSString *path = panel.URL.path.stringByStandardizingPath;
+    NSString *driveC = [self.wrapper driveCPath].stringByResolvingSymlinksInPath;
+    NSString *resolved = path.stringByResolvingSymlinksInPath;
+    BOOL isDir = NO;
+
+    [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
+    if ([resolved hasPrefix:[driveC stringByAppendingString:@"/"]]) {
+        /* already in the wrapper: a program is set, a folder offers its programs */
+        if (!isDir) { [self setProgram:path]; return; }
+        NSArray *found = [self programsInFolder:path];
+        if (found.count == 1) [self setProgram:found[0]];
+        else if (found.count) [self offerPrograms:found];
+        else self.status.stringValue = @"That folder has no Windows program in it.";
+        return;
+    }
+    [self importIntoWrapper:path];
 }
 
 /* Saves the window's options; YES when the Mac driver options in the registry need applying, and
