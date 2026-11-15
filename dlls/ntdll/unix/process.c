@@ -57,6 +57,9 @@
 #endif
 #include <unistd.h>
 #include <dlfcn.h>  /* WINESKIN */
+#ifdef __APPLE__
+#include <mach-o/dyld.h>  /* WINESKIN */
+#endif
 #ifdef HAVE_MACH_MACH_H
 # include <mach/mach.h>
 #endif
@@ -563,37 +566,83 @@ NTSTATUS wow64_wine_spawnvp( void *args )
  * WINESKIN: the process a wrapper launched holds the wrapper's Dock icon from the start (its
  * registration with the system outlives the launcher's exec of Wine), even when it never loads the
  * Mac driver. A launcher that shows no window and starts the real program in another process
- * (Stagecast Creator's Creator.exe starts Java) would leave the wrapper with two Dock icons once the
- * program shows a window, and the launcher, with no Mac driver, cannot hear the program ask for the
- * icon (winemac's wineskin_dockOwner). So the launched process leaves the Dock (becomes an agent)
- * when it starts a program, not one of Windows' own, before it has shown a window
- * (WINESKIN_SHOWED_WINDOW, which winemac sets); the first process to show a window then takes the
- * icon, this one again included.
+ * (Stagecast Creator's Creator.exe starts Java) must give the icon to the program when the program
+ * asks for it (winemac's wineskin_dockOwner), and without the Mac driver it would not hear that.
+ * So the launched process, when it starts a program that is not one of Windows' own, listens for
+ * the request on a thread of its own, and leaves the Dock (becomes an agent) if it has shown no
+ * window by then (WINESKIN_SHOWED_WINDOW, which winemac sets).
  */
+static const char *dock_bundle_path;
+static void *dock_cf;
+
+#define DOCK_CF(ret, name, args) ret (*p##name) args = dlsym( dock_cf, #name )
+
+static void dock_request( void *center, void *observer, const void *name, const void *object, const void *info )
+{
+    struct { unsigned int high, low; } psn = { 0, 2 /* kCurrentProcess */ };
+    int (*transform)( void *psn, unsigned int type );
+    void *lib;
+    DOCK_CF( const void *, CFStringCreateWithCString, (const void *, const char *, unsigned int) );
+    DOCK_CF( void, CFNotificationCenterPostNotification, (void *, const void *, const void *, const void *, unsigned char) );
+    DOCK_CF( void, CFRelease, (const void *) );
+    const void *released;
+
+    if (getenv( "WINESKIN_SHOWED_WINDOW" )) return;
+    if (!(lib = dlopen( "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW )))
+        return;
+    if (!(transform = dlsym( lib, "TransformProcessType" )) || transform( &psn, 4 /* to a UI element */ )) return;
+    released = pCFStringCreateWithCString( NULL, "org.winehq.wineskin.Dock.Released", 0x08000100 );
+    pCFNotificationCenterPostNotification( center, released, object, NULL, 1 );
+    pCFRelease( released );
+}
+
+static void *dock_listener( void *arg )
+{
+    DOCK_CF( void *, CFNotificationCenterGetDistributedCenter, (void) );
+    DOCK_CF( void, CFNotificationCenterAddObserver, (void *, const void *, void *, const void *, const void *, long) );
+    DOCK_CF( const void *, CFStringCreateWithCString, (const void *, const char *, unsigned int) );
+    DOCK_CF( void, CFRunLoopRun, (void) );
+    void *center = pCFNotificationCenterGetDistributedCenter();
+
+    pCFNotificationCenterAddObserver( center, (void *)dock_listener, dock_request,
+            pCFStringCreateWithCString( NULL, "org.winehq.wineskin.Dock.Request", 0x08000100 ),
+            pCFStringCreateWithCString( NULL, dock_bundle_path, 0x08000100 ),
+            4 /* CFNotificationSuspensionBehaviorDeliverImmediately */ );
+    pCFRunLoopRun();
+    return NULL;
+}
+
 static void wineskin_leave_dock_for_child( const UNICODE_STRING *path )
 {
     static int done;
     const char *app_pid = getenv( "WINESKIN_APP_PID" );
     static const WCHAR system[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\'};
-    struct { unsigned int high, low; } psn = { 0, 2 /* kCurrentProcess */ };
-    int (*transform)( void *psn, unsigned int type );
+    char bundle[PATH_MAX];
+    pthread_t thread;
     unsigned int i;
-    void *lib;
+    uint32_t size = sizeof(bundle);
+    char *end;
 
     if (done || !app_pid || atoi( app_pid ) != getpid() || getenv( "WINESKIN_SHOWED_WINDOW" )) return;
     if (path->Length >= sizeof(system))
     {
         for (i = 0; i < ARRAY_SIZE(system); i++)
-            if ((path->Buffer[i] | (path->Buffer[i] >= 'A' && path->Buffer[i] <= 'Z' ? 0x20 : 0))
-                    != (system[i] >= 'A' && system[i] <= 'Z' ? system[i] | 0x20 : system[i])) break;
+        {
+            WCHAR c = path->Buffer[i], d = system[i];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (d >= 'A' && d <= 'Z') d += 'a' - 'A';
+            if (c != d) break;
+        }
         if (i == ARRAY_SIZE(system)) return;
     }
     done = 1;
-    if (!(lib = dlopen( "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW )))
-        return;
-    if ((transform = dlsym( lib, "TransformProcessType" )))
-        transform( &psn, 4 /* kProcessTransformToUIElementApplication */ );
-    TRACE( "left the Dock for %s\n", debugstr_us(path) );
+    /* the bundle the wrapper's processes share: <bundle>/Contents/MacOS/... is the executable's */
+    if (_NSGetExecutablePath( bundle, &size ) || !(end = strstr( bundle, ".app/Contents/" ))) return;
+    end[4] = 0;
+    if (!(dock_bundle_path = realpath( bundle, NULL ))) return;
+    if (!(dock_cf = dlopen( "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW ))) return;
+    if (!pthread_create( &thread, NULL, dock_listener, NULL )) pthread_detach( thread );
+    TRACE( "listening for the Dock icon's request (%s)\n", dock_bundle_path );
 }
 #endif
 
