@@ -194,7 +194,8 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     gl_info = context_gl->gl_info;
 
     view->target = view_target;
-    gl_info->gl_ops.gl.p_glGenTextures(1, &view->name);
+    /* gl_info->gl_ops.gl.p_glGenTextures(1, &view->name); */
+    view->name = wined3d_context_gl_gen_texture(context_gl); /* WINESKIN */
     wined3d_context_gl_bind_texture(context_gl, view_target, view->name);
     for (i = 0; i < copy->level_count; ++i)
     {

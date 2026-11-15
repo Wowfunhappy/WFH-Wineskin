@@ -2942,7 +2942,8 @@ void wined3d_texture_gl_bind(struct wined3d_texture_gl *texture_gl,
         return;
     }
 
-    gl_info->gl_ops.gl.p_glGenTextures(1, &gl_tex->name);
+    /* gl_info->gl_ops.gl.p_glGenTextures(1, &gl_tex->name); */
+    gl_tex->name = wined3d_context_gl_gen_texture(context_gl); /* WINESKIN */
     checkGLcall("glGenTextures");
     TRACE("Generated texture %d.\n", gl_tex->name);
 

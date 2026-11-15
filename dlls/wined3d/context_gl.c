@@ -2475,6 +2475,25 @@ void wined3d_context_gl_bind_bo(struct wined3d_context_gl *context_gl, GLenum bi
     GL_EXTCALL(glBindBuffer(binding, name));
 }
 
+/* WINESKIN: a new texture name. With the multithreaded OpenGL engine of macOS glGenTextures() waits
+ * until the engine has run every command queued before it; a program that makes textures or views
+ * every frame (Ghostrunner: a fifth of the command stream thread) waits for the engine each time. The
+ * names come 64 at a time, from one call; they are names of the device's share group, so any of its
+ * contexts may make them. The caller is the command stream thread, with the context current. */
+GLuint wined3d_context_gl_gen_texture(struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (!device_gl->texture_name_count)
+    {
+        gl_info->gl_ops.gl.p_glGenTextures(ARRAY_SIZE(device_gl->texture_names), device_gl->texture_names);
+        checkGLcall("glGenTextures");
+        device_gl->texture_name_count = ARRAY_SIZE(device_gl->texture_names);
+    }
+    return device_gl->texture_names[--device_gl->texture_name_count];
+}
+
 void wined3d_context_gl_bind_texture(struct wined3d_context_gl *context_gl, GLenum target, GLuint name)
 {
     const struct wined3d_dummy_textures *textures = &wined3d_device_gl(context_gl->c.device)->dummy_textures;

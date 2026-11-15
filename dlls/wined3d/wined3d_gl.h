@@ -1001,6 +1001,10 @@ struct wined3d_device_gl
 {
     struct wined3d_device d;
 
+    /* WINESKIN: texture names made ahead, see wined3d_context_gl_gen_texture() */
+    GLuint texture_names[64];
+    unsigned int texture_name_count;
+
     /* Textures for when no other textures are bound. */
     struct wined3d_dummy_textures dummy_textures;
 
@@ -1566,5 +1570,8 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
 const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_context_gl *context_gl,
         struct wined3d_shader *shader, const struct wined3d_cl_kernel_key *key);
 bool wined3d_glsl_build_cl_clear_kernel(uint8_t kind, const unsigned int *group_size, uint64_t *handle);
+
+/* WINESKIN: see wined3d_context_gl_gen_texture() in context_gl.c */
+GLuint wined3d_context_gl_gen_texture(struct wined3d_context_gl *context_gl);
 
 #endif /* __WINE_WINED3D_GL_H */

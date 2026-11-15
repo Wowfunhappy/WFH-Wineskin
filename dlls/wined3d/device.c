@@ -708,6 +708,11 @@ static void wined3d_device_gl_destroy_dummy_textures(struct wined3d_device_gl *d
     struct wined3d_dummy_textures *dummy_textures = &device_gl->dummy_textures;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
 
+    /* WINESKIN: the texture names made ahead (wined3d_context_gl_gen_texture()) */
+    if (device_gl->texture_name_count)
+        gl_info->gl_ops.gl.p_glDeleteTextures(device_gl->texture_name_count, device_gl->texture_names);
+    device_gl->texture_name_count = 0;
+
     if (gl_info->supported[ARB_TEXTURE_MULTISAMPLE])
     {
         gl_info->gl_ops.gl.p_glDeleteTextures(1, &dummy_textures->tex_2d_ms);
