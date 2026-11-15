@@ -1175,6 +1175,7 @@ static void macdrv_context_select_drawable(struct macdrv_context *context, struc
             macdrv_remote_gl_make_current(context->context, surface->remote);
             return;
         }
+        macdrv_remote_gl_forget(context->context); /* WINESKIN */
         macdrv_make_context_current(context->context, surface->cocoa_view, cgrect_from_rect(rect));
         return;
     }

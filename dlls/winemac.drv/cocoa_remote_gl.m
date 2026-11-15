@@ -6,11 +6,13 @@
  * window of its own does (Rez Infinite). The Cocoa window is the other process's, so the
  * drawing process has no view of it to attach its context to.
  *
- * The drawing process gives the context an off-screen window of its own, as the drawable, and
- * at each buffer swap copies the frame into an IOSurface. The pixels of a window that isn't on
- * screen fail OpenGL's pixel ownership test, so the program draws into a framebuffer object
- * instead (win32u's framebuffer surface, which win32u uses for such windows), and the copy reads
- * that framebuffer: win32u has it bound for reading when it swaps the window's drawable. A layer of a CAContext shows the
+ * The program draws into a framebuffer object (win32u's framebuffer surface, which win32u uses for
+ * such windows), and at each buffer swap the drawing process copies the frame into an IOSurface:
+ * win32u has the framebuffer bound for reading when it swaps the window's drawable. A context
+ * drawing for such a window has no drawable of its own; it is current without one and remembers the
+ * surface it presents to: the NVIDIA driver faults on the GPU when a context moves between the
+ * drawables of off-screen windows, several of them in one process (Steam's web views), and the
+ * process's OpenGL is dead after such a channel exception ("MMU Error"). A layer of a CAContext shows the
  * IOSurfaces; the process that owns the top-level window hosts that context in its window's
  * content view (a CALayerHost, as for the Metal swap chains of such windows) once a
  * WM_MACDRV_CREATE_REMOTE_LAYER message reaches it. Frames then go from the drawing process to
@@ -41,6 +43,7 @@
 #import <OpenGL/OpenGL.h>
 #import <OpenGL/CGLIOSurface.h>
 #import <OpenGL/gl3.h>
+#import <objc/runtime.h>
 
 #import "macdrv_cocoa.h"
 #import "cocoa_app.h"
@@ -62,42 +65,21 @@ extern CGSConnectionID CGSMainConnectionID(void);
 
 @class WineRemoteGLSurface;
 
-/* The drawable: the content view of an off-screen window. */
-@interface WineRemoteGLView : NSView
-{
-@public
-    WineRemoteGLSurface* remote;    /* not retained: it owns the view */
-}
-@end
-
-@implementation WineRemoteGLView
-
-    - (BOOL) isOpaque
-    {
-        return YES;
-    }
-
-    /* macdrv_remove_view_opengl_context() calls this when a context leaves the view. */
-    - (void) removeGLContext:(WineOpenGLContext*)context
-    {
-    }
-
-@end
+/* The key of the surface a context presents to (objc_setAssociatedObject(), retained). */
+static char remote_surface_key;
 
 
 @interface WineRemoteGLSurface : NSObject
 {
 @public
-    NSWindow* window;
-    WineRemoteGLView* view;
     CAContext* caContext;
     CALayer* layer;
     uint32_t contextId;
 
     /* What the drawing threads read; @synchronized(self). */
     int width, height;              /* the drawable's size in pixels */
-    unsigned int generation;        /* changes with the size */
     BOOL hidden;
+    BOOL destroyed;
 
     /* The IOSurfaces and the OpenGL objects that draw into them, in one context. */
     IOSurfaceRef surfaces[REMOTE_GL_BUFFERS];
@@ -106,9 +88,7 @@ extern CGSConnectionID CGSMainConnectionID(void);
     GLuint textures[REMOTE_GL_BUFFERS];
     GLuint fbos[REMOTE_GL_BUFFERS];
     int glWidth, glHeight;
-    unsigned int contextGeneration; /* the generation the context's drawable was updated for */
     unsigned int next;
-    WineOpenGLContext* attachedContext; /* the context whose drawable is the view; @synchronized(self) */
 }
 @end
 
@@ -139,26 +119,6 @@ WineRemoteGLSurface *macdrv_remote_gl_create(void)
     WineRemoteGLSurface *remote = [[WineRemoteGLSurface alloc] init];
 
     OnMainThread(^{
-        NSRect frame = NSMakeRect(-32000, -32000, 64, 64);
-
-        remote->window = [[NSWindow alloc] initWithContentRect:frame
-                                                     styleMask:NSWindowStyleMaskBorderless
-                                                       backing:NSBackingStoreBuffered
-                                                         defer:NO];
-        [remote->window setReleasedWhenClosed:NO];
-        [remote->window setAlphaValue:0];
-        [remote->window setIgnoresMouseEvents:YES];
-        [remote->window setExcludedFromWindowsMenu:YES];
-        [remote->window setHasShadow:NO];
-        [remote->window setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                              NSWindowCollectionBehaviorTransient |
-                                              NSWindowCollectionBehaviorIgnoresCycle];
-        remote->view = [[WineRemoteGLView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
-        remote->view->remote = remote;
-        [remote->window setContentView:remote->view];
-        /* An OpenGL surface exists only for a window that is ordered in. */
-        [remote->window orderBack:nil];
-
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         remote->layer = [[CALayer alloc] init];
@@ -195,31 +155,18 @@ void macdrv_remote_gl_destroy(WineRemoteGLSurface *remote)
 {
 @autoreleasepool
 {
-    WineOpenGLContext *attached;
-
-    /* A context stays on the view between presentations (macdrv_remote_gl_context_attached). */
-    @synchronized(remote)
-    {
-        attached = remote->attachedContext;
-        remote->attachedContext = nil;
-    }
-    if (attached)
-    {
-        if ((NSView*)[attached view] == remote->view) [attached clearDrawable];
-        [attached release];
-    }
+    /* A context that presented to the surface keeps it (macdrv_remote_gl_make_current) and
+       presents to it no more. */
+    @synchronized(remote) { remote->destroyed = YES; }
 
     OnMainThread(^{
         [CATransaction begin];
         remote->caContext.layer = nil;
         [CATransaction commit];
         [remote->caContext release];
+        remote->caContext = nil;
         [remote->layer release];
-        [remote->window orderOut:nil];
-        [remote->window setContentView:nil];
-        remote->view->remote = nil;
-        [remote->view release];
-        [remote->window release];
+        remote->layer = nil;
     });
     /* The OpenGL objects die with their context; a context still alive keeps a texture and a
        framebuffer per buffer until it goes. */
@@ -242,20 +189,12 @@ void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect frame, in
 
     @synchronized(remote)
     {
-        if (remote->width != width || remote->height != height)
-        {
-            remote->width = width;
-            remote->height = height;
-            remote->generation++;
-        }
+        remote->width = width;
+        remote->height = height;
         remote->hidden = hidden;
     }
 
     OnMainThread(^{
-        NSRect content = NSMakeRect(-32000, -32000, width, height);
-        if (!NSEqualRects([remote->window frame], content))
-            [remote->window setFrame:content display:NO];
-
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         remote->layer.frame = cgrect_mac_from_win(frame);
@@ -267,46 +206,36 @@ void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect frame, in
 
 /***********************************************************************
  *              macdrv_remote_gl_make_current
+ *
+ * Makes the context current, without a drawable, to present to the surface.
  */
 void macdrv_remote_gl_make_current(WineOpenGLContext *context, WineRemoteGLSurface *remote)
 {
 @autoreleasepool
 {
-    unsigned int generation;
-
-    @synchronized(remote) { generation = remote->generation; }
-
-    if ((NSView*)[context view] != remote->view)
-    {
-        GLint enabled;
-
-        macdrv_make_context_current(context, NULL, CGRectNull);
-        if (CGLIsEnabled(context.CGLContextObj, kCGLCESurfaceBackingSize, &enabled) == kCGLNoError && enabled)
-            CGLDisable(context.CGLContextObj, kCGLCESurfaceBackingSize);
-        context.backingSizeEnabled = NO;
-        [context setView:remote->view];
-        @synchronized(remote)
-        {
-            [context retain];
-            [remote->attachedContext release];
-            remote->attachedContext = context;
-        }
-    }
-    else if (remote->contextGeneration != generation)
-        OnMainThread(^{ [context update]; });
-    remote->contextGeneration = generation;
-
+    if ([context view]) macdrv_make_context_current(context, NULL, CGRectNull);
+    if (objc_getAssociatedObject(context, &remote_surface_key) != remote)
+        objc_setAssociatedObject(context, &remote_surface_key, remote, OBJC_ASSOCIATION_RETAIN);
     [context makeCurrentContext];
 }
 }
 
 /***********************************************************************
+ *              macdrv_remote_gl_forget
+ *
+ * The context draws to something else than a remote surface from now on.
+ */
+void macdrv_remote_gl_forget(WineOpenGLContext *context)
+{
+    if (objc_getAssociatedObject(context, &remote_surface_key))
+        objc_setAssociatedObject(context, &remote_surface_key, nil, OBJC_ASSOCIATION_RETAIN);
+}
+
+/***********************************************************************
  *              macdrv_remote_gl_context_attached
  *
- * Whether the context's drawable is a remote surface's view. Such a context keeps the view when
- * it is made current without a window: it draws to framebuffer objects either way, and taking
- * the view away and giving it back costs two round trips to the window server per frame (Rez
- * Infinite's Area X ran at a quarter of the display's rate).
+ * Whether the context presents to a remote surface. Such a context stays current when it is made
+ * current without a window: it draws to framebuffer objects either way.
  */
 bool macdrv_remote_gl_context_attached(WineOpenGLContext *context)
 {
@@ -314,8 +243,8 @@ bool macdrv_remote_gl_context_attached(WineOpenGLContext *context)
 
     /* Making a context current without a view takes the view from the thread's current context
        too (macdrv_make_context_current): that one is asked about as well. */
-    return [[context view] isKindOfClass:[WineRemoteGLView class]]
-            || [[current view] isKindOfClass:[WineRemoteGLView class]];
+    return objc_getAssociatedObject(context, &remote_surface_key)
+            || ([current isKindOfClass:[WineOpenGLContext class]] && objc_getAssociatedObject(current, &remote_surface_key));
 }
 
 static void create_surfaces(WineRemoteGLSurface *remote, int width, int height)
@@ -393,30 +322,27 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
 {
 @autoreleasepool
 {
-    WineRemoteGLSurface *remote;
+    WineRemoteGLSurface *remote = objc_getAssociatedObject(context, &remote_surface_key);
     CGLContextObj cgl = context.CGLContextObj;
     GLint read_fbo, draw_fbo, read_buffer;
-    GLboolean scissor, srgb, discard = GL_FALSE, mask[4], doublebuffer;
-    unsigned int i, generation;
+    GLboolean scissor, srgb, discard = GL_FALSE, mask[4];
+    unsigned int i;
     int width, height;
-    BOOL core, hidden;
+    BOOL core, hidden, destroyed;
 
-    if (![[context view] isKindOfClass:[WineRemoteGLView class]]) return;
-    remote = ((WineRemoteGLView*)[context view])->remote;
     if (!remote) return;
 
     @synchronized(remote)
     {
         width = remote->width;
         height = remote->height;
-        generation = remote->generation;
         hidden = remote->hidden;
+        destroyed = remote->destroyed;
     }
-    if (remote->contextGeneration != generation)
-    {
-        OnMainThread(^{ [context update]; });
-        remote->contextGeneration = generation;
-    }
+    if (destroyed) return;
+    /* the frame is in the framebuffer win32u has bound for reading; the context has no other */
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    if (!read_fbo) return;
 
     if (remote->surfaceWidth != width || remote->surfaceHeight != height)
         create_surfaces(remote, width, height);
@@ -429,7 +355,6 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
     i = remote->next;
     remote->next = (i + 1) % REMOTE_GL_BUFFERS;
 
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
     glGetBooleanv(GL_COLOR_WRITEMASK, mask);
     scissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -437,13 +362,7 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
     if (core) discard = glIsEnabled(GL_RASTERIZER_DISCARD);
 
     glGetIntegerv(GL_READ_BUFFER, &read_buffer);
-    if (read_fbo)
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-    else
-    {
-        glGetBooleanv(GL_DOUBLEBUFFER, &doublebuffer);
-        glReadBuffer(doublebuffer ? GL_BACK : GL_FRONT);
-    }
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, remote->fbos[i]);
     if (scissor) glDisable(GL_SCISSOR_TEST);
     if (srgb) glDisable(GL_FRAMEBUFFER_SRGB);

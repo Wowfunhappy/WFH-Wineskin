@@ -617,6 +617,7 @@ extern void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect fr
 extern void macdrv_remote_gl_make_current(WineOpenGLContext *context, WineRemoteGLSurface *remote);
 extern void macdrv_remote_gl_present(WineOpenGLContext *context);
 extern bool macdrv_remote_gl_context_attached(WineOpenGLContext *context);
+extern void macdrv_remote_gl_forget(WineOpenGLContext *context);
 /* WINESKIN: see show_program_gamma() in cocoa_display.m */
 extern void macdrv_set_program_gamma(uint32_t count, const CGGammaValue *red, const CGGammaValue *green,
                                      const CGGammaValue *blue);
