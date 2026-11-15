@@ -81,6 +81,27 @@ static struct macdrv_window_features get_window_features_for_style(DWORD style, 
     return wf;
 }
 
+/* WINESKIN: whether a window asks for a frame (a caption or a sizing border) and draws one itself over the
+ * whole window, with no non-client area left (WM_NCCALCSIZE): Steam, Chromium and Electron windows. Such a
+ * window has the Mac's title bar, buttons and shadow for its style, above the frame it draws, as a window
+ * whose frame Windows draws does. Not a window that covers a whole display (a game's borderless full
+ * screen), nor a layered one. */
+static BOOL draws_own_frame(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
+{
+    MONITORINFO info = {sizeof(info)};
+    HMONITOR monitor;
+
+    if (!EqualRect(&data->rects.window, &data->rects.visible)) return FALSE;
+    if ((style & WS_CAPTION) != WS_CAPTION && !(style & WS_THICKFRAME)) return FALSE;
+    if (ex_style & WS_EX_LAYERED) return FALSE;
+    if ((monitor = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONULL)) &&
+        NtUserGetMonitorInfo(monitor, &info) &&
+        data->rects.window.left <= info.rcMonitor.left && data->rects.window.top <= info.rcMonitor.top &&
+        data->rects.window.right >= info.rcMonitor.right && data->rects.window.bottom >= info.rcMonitor.bottom)
+        return FALSE;
+    return TRUE;
+}
+
 /***********************************************************************
  *              get_cocoa_window_features
  */
@@ -89,11 +110,8 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     struct macdrv_window_features wf = {0};
 
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
-    /* WINESKIN: a window that draws its own frame over the whole window (no non-client area) but has the
-       style of a framed window (Steam, Chromium) has the desktop's shadow on Windows; it has the Mac's. */
-    if (EqualRect(&data->rects.window, &data->rects.visible) && !(ex_style & WS_EX_LAYERED) &&
-        ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
-        wf.shadow = TRUE;
+    /* WINESKIN: see draws_own_frame() */
+    if (draws_own_frame(data, style, ex_style)) return get_window_features_for_style(style, ex_style, data->shaped);
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);
