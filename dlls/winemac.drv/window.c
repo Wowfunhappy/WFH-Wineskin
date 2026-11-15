@@ -89,6 +89,11 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     struct macdrv_window_features wf = {0};
 
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+    /* WINESKIN: a window that draws its own frame over the whole window (no non-client area) but has the
+       style of a framed window (Steam, Chromium) has the desktop's shadow on Windows; it has the Mac's. */
+    if (EqualRect(&data->rects.window, &data->rects.visible) && !(ex_style & WS_EX_LAYERED) &&
+        ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
+        wf.shadow = TRUE;
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);
