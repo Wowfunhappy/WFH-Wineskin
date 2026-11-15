@@ -308,6 +308,50 @@ static const ProgressDrawProc drawProcThemed[8] = {
     /* Vertical */
     draw_theme_bar_V, draw_theme_bkg_V,
 };
+
+/* WINESKIN: a marquee bar of the Mac theme (aqua.msstyles) is drawn as the Mac draws an indeterminate
+ * progress bar: filled from end to end, with lighter diagonal stripes that move along it. Its chunks
+ * are a pixel wide, and the marquee's block of five of them is a sliver otherwise (Steam's updater). */
+#define AQUA_STRIPE_PERIOD 16
+
+static BOOL is_aqua_theme(void)
+{
+    WCHAR name[MAX_PATH];
+
+    return SUCCEEDED(GetCurrentThemeName(name, ARRAY_SIZE(name), NULL, 0, NULL, 0)) && wcsstr(name, L"\\aqua.msstyles");
+}
+
+static void draw_aqua_marquee_H (const ProgressDrawInfo* di, int barSize)
+{
+    int width = di->rect.right - di->rect.left, height = di->rect.bottom - di->rect.top;
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    BITMAPINFO info = {{ sizeof(info.bmiHeader) }};
+    int period = MulDiv(AQUA_STRIPE_PERIOD, GetDeviceCaps(di->hdc, LOGPIXELSY), 96);
+    int offset, x, y;
+    HBITMAP bitmap;
+    DWORD *bits;
+    HDC dc;
+
+    draw_theme_bar_H(di, 0, barSize);
+    if (width <= 0 || height <= 0 || period < 2) return;
+
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    if (!(bitmap = CreateDIBSection(di->hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0))) return;
+    /* stripes leaning to the right, a light half and a clear half, moving right a pixel a step */
+    offset = di->infoPtr->MarqueePos % period;
+    for (y = 0; y < height; y++)
+        for (x = 0; x < width; x++)
+            bits[y * width + x] = ((x + y - offset) % period + period) % period < period / 2 ? 0x50505050 : 0;
+    dc = CreateCompatibleDC(di->hdc);
+    SelectObject(dc, bitmap);
+    GdiAlphaBlend(di->hdc, di->rect.left, di->rect.top, width, height, dc, 0, 0, width, height, blend);
+    DeleteDC(dc);
+    DeleteObject(bitmap);
+}
 #endif /* __WINE_COMCTL32_VERSION == 6 */
 
 static void PROGRESS_DrawBackground (const PROGRESS_INFO *infoPtr, HDC hdc, ProgressDrawInfo *pdi)
@@ -403,6 +447,11 @@ static LRESULT PROGRESS_Draw (PROGRESS_INFO *infoPtr, HDC hdc)
         pdi.ledW = get_led_size( infoPtr, dwStyle, &pdi.rect);
     pdi.ledGap = get_led_gap( infoPtr );
 
+#if __WINE_COMCTL32_VERSION == 6
+    if ((dwStyle & PBS_MARQUEE) && !(dwStyle & PBS_VERTICAL) && GetWindowTheme(infoPtr->Self) && is_aqua_theme())
+        draw_aqua_marquee_H(&pdi, barSize); /* WINESKIN */
+    else
+#endif
     if (dwStyle & PBS_MARQUEE)
     {
         const int ledW = !barSmooth ? (pdi.ledW + pdi.ledGap) : 1;
