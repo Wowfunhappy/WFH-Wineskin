@@ -160,13 +160,20 @@ void macdrv_remote_gl_destroy(WineRemoteGLSurface *remote)
     @synchronized(remote) { remote->destroyed = YES; }
 
     OnMainThread(^{
+        CALayer *layer;
+
         [CATransaction begin];
         remote->caContext.layer = nil;
         [CATransaction commit];
         [remote->caContext release];
         remote->caContext = nil;
-        [remote->layer release];
-        remote->layer = nil;
+        /* a presentation on another thread holds the layer it took (macdrv_remote_gl_present) */
+        @synchronized(remote)
+        {
+            layer = remote->layer;
+            remote->layer = nil;
+        }
+        [layer release];
     });
     /* The OpenGL objects die with their context; a context still alive keeps a texture and a
        framebuffer per buffer until it goes. */
@@ -328,7 +335,8 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
     GLboolean scissor, srgb, discard = GL_FALSE, mask[4];
     unsigned int i;
     int width, height;
-    BOOL core, hidden, destroyed;
+    BOOL core, hidden;
+    CALayer *layer = nil;
 
     if (!remote) return;
 
@@ -337,9 +345,10 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
         width = remote->width;
         height = remote->height;
         hidden = remote->hidden;
-        destroyed = remote->destroyed;
+        if (!remote->destroyed) layer = [remote->layer retain];
     }
-    if (destroyed) return;
+    if (!layer) return;
+    [layer autorelease];
     /* the frame is in the framebuffer win32u has bound for reading; the context has no other */
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
     if (!read_fbo) return;
@@ -383,8 +392,8 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    remote->layer.contents = (id)remote->surfaces[i];
-    remote->layer.hidden = hidden;
+    layer.contents = (id)remote->surfaces[i];
+    layer.hidden = hidden;
     [CATransaction commit];
     [CATransaction flush];
 }
