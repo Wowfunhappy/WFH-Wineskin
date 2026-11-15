@@ -49,6 +49,14 @@ static const struct system_cursors user32_cursors[] =
     { OCR_SIZENS,      CFSTR("resizeUpDownCursor") },
     { OCR_NO,          CFSTR("operationNotAllowedCursor") },
     { OCR_HAND,        CFSTR("pointingHandCursor") },
+    /* WINESKIN: the busy, move, diagonal resize and help cursors as the Mac draws them; the names
+     * are AppKit's own (NSCursor class methods without a public declaration, present on 10.9) */
+    { OCR_WAIT,        CFSTR("busyButClickableCursor") },
+    { OCR_APPSTARTING, CFSTR("busyButClickableCursor") },
+    { OCR_SIZEALL,     CFSTR("_moveCursor") },
+    { OCR_SIZENWSE,    CFSTR("_windowResizeNorthWestSouthEastCursor") },
+    { OCR_SIZENESW,    CFSTR("_windowResizeNorthEastSouthWestCursor") },
+    { OCR_HELP,        CFSTR("_helpCursor") },
     { 0 }
 };
 
@@ -115,6 +123,11 @@ static const CFStringRef cocoa_cursor_names[] =
     CFSTR("resizeRightCursor"),
     CFSTR("resizeUpCursor"),
     CFSTR("resizeUpDownCursor"),
+    CFSTR("busyButClickableCursor"), /* WINESKIN: see user32_cursors */
+    CFSTR("_moveCursor"),
+    CFSTR("_windowResizeNorthWestSouthEastCursor"),
+    CFSTR("_windowResizeNorthEastSouthWestCursor"),
+    CFSTR("_helpCursor"),
 };
 
 

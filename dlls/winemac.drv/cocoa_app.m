@@ -2720,6 +2720,9 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
     SEL sel;
 
     sel = NSSelectorFromString((NSString*)name);
+    /* WINESKIN: some names are AppKit methods without a public declaration (mouse.c); for one that
+     * isn't there, the arrow */
+    if (sel && ![NSCursor respondsToSelector:sel]) sel = @selector(arrowCursor);
     if (sel)
     {
         OnMainThreadAsync(^{
