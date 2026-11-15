@@ -1992,6 +1992,7 @@ static BOOL wineskin_layer_views(void)
         }
         else
             [self orderOut:nil];
+        [controller wineskin_windowOrderedOut]; /* WINESKIN */
         [self setBackgroundColor:[NSColor clearColor]];
         [self setOpaque:NO];
         drawnSinceShown = NO;

@@ -27,6 +27,9 @@
 #import "cocoa_menu.h" /* WINESKIN */
 #import "cocoa_window.h"
 
+/* WINESKIN: see -[WineApplicationController wineskin_dockOwner] */
+static BOOL wineskin_wrapper, wineskin_wantsDock;
+
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 
@@ -227,6 +230,21 @@ static NSString* WineLocalizedString(unsigned int stringID)
         /* WINESKIN: The process a wrapper launches is a regular application from the start; it
            gets its main menu the first time it shows a window. */
         static BOOL mainMenuBuilt;
+
+        /* WINESKIN: a wrapper has one Dock icon (see wineskin_dockOwner; for the variable,
+           wineskin_leave_dock_for_child() in ntdll) */
+        setenv("WINESKIN_SHOWED_WINDOW", "1", 1);
+        if (wineskin_wrapper && [NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
+        {
+            wineskin_wantsDock = YES;
+            if ([self wineskin_dockOwner])
+            {
+                [self wineskin_post:@"Request"];
+                if (activateIfTransformed)
+                    [self tryToActivateIgnoringOtherApps:YES];
+                return;
+            }
+        }
         // if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
         if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular || !mainMenuBuilt)
         {
@@ -318,33 +336,123 @@ static NSString* WineLocalizedString(unsigned int stringID)
             [[WineMenuBarController sharedController] mainMenuDidChange]; /* WINESKIN */
 
             [NSApp setApplicationIconImage:self.applicationIcon];
-
-            /* WINESKIN: see wrapperProcessShowedWindow: */
-            if (getenv("WINESKIN_APP_PID") && atoi(getenv("WINESKIN_APP_PID")) != getpid())
-                [[NSDistributedNotificationCenter defaultCenter]
-                    postNotificationName:@"org.winehq.wineskin.WrapperProcessShowedWindow"
-                                  object:[[NSBundle mainBundle] bundlePath]
-                                userInfo:nil
-                      deliverImmediately:YES];
         }
     }
 
-    /* WINESKIN: the process a wrapper launched is the wrapper's application in the Dock from the
-       start. Another process of the wrapper that shows a window becomes one too (a launcher that
-       starts the real program: Stagecast Creator's Creator.exe starts Java), and the wrapper would
-       have two Dock icons. The launched process steps back to an agent then, as long as it shows
-       no window; it becomes an application again with its first window. */
-    - (void) wrapperProcessShowedWindow:(NSNotification*)note
+    /* WINESKIN: one Dock icon for a wrapper.
+
+       Every Wine process of a wrapper takes the wrapper's bundle as its own. The process the wrapper
+       launched is the wrapper's application in the Dock from the start; the others start as agents
+       (cocoa_main.m). Of a wrapper's processes, one at a time is an application, and its Dock icon
+       stands for all of them:
+
+       - A process that shows a window while another is the application stays an agent (its windows
+         work as usual) and asks the application to hand over ("Request"). An application that
+         shows no window hands over: it becomes an agent and says so ("Released"); a launcher that
+         starts the real program in another process (Stagecast Creator's Creator.exe starts Java)
+         gives the program the Dock icon that way. One that has windows keeps it.
+       - An application whose last window goes offers the Dock icon ("Offer"), and agents with
+         windows ask for it.
+       - When the application quits or hands over, the agent that has windows and the lowest
+         process id among those that look becomes the application.
+       - When the application is activated (its Dock icon clicked), the agents' windows come forward
+         below its own ("Activated"). */
+    - (NSRunningApplication*) wineskin_dockOwner
+    {
+        NSString* bundle = [[[NSBundle mainBundle] bundlePath] stringByStandardizingPath];
+
+        for (NSRunningApplication* app in [NSRunningApplication runningApplicationsWithBundleIdentifier:
+                                            [[NSBundle mainBundle] bundleIdentifier]])
+        {
+            if (app.processIdentifier == getpid() || app.terminated) continue;
+            if (![[app.bundleURL.path stringByStandardizingPath] isEqualToString:bundle]) continue;
+            if (app.activationPolicy == NSApplicationActivationPolicyRegular) return app;
+        }
+        return nil;
+    }
+
+    - (BOOL) wineskin_hasVisibleWindow
+    {
+        for (NSWindow* window in [NSApp windows])
+            if ([window isKindOfClass:[WineWindow class]] && [window isVisible]) return YES;
+        return NO;
+    }
+
+    - (void) wineskin_post:(NSString*)what
+    {
+        [self wineskin_post:what userInfo:@{ @"pid": @(getpid()) }];
+    }
+
+    - (void) wineskin_post:(NSString*)what userInfo:(NSDictionary*)userInfo
+    {
+        [[NSDistributedNotificationCenter defaultCenter]
+            postNotificationName:[@"org.winehq.wineskin.Dock." stringByAppendingString:what]
+                          object:[[NSBundle mainBundle] bundlePath]
+                        userInfo:userInfo
+              deliverImmediately:YES];
+    }
+
+    - (void) wineskin_becomeAgent
     {
         ProcessSerialNumber psn = { 0, kCurrentProcess };
 
-        for (NSWindow* window in [NSApp windows])
-            if ([window isVisible] && [window isKindOfClass:[WineWindow class]]) return;
-        if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) return;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         TransformProcessType(&psn, kProcessTransformToUIElementApplication);
 #pragma clang diagnostic pop
+        [self wineskin_post:@"Released"];
+    }
+
+    /* An agent with windows takes the Dock icon when nobody has it, the lowest process id first. */
+    - (void) wineskin_considerTakingDock
+    {
+        NSString* bundle = [[[NSBundle mainBundle] bundlePath] stringByStandardizingPath];
+        NSUInteger rank = 0;
+
+        if (!wineskin_wantsDock || [NSApp activationPolicy] == NSApplicationActivationPolicyRegular) return;
+        if (![self wineskin_hasVisibleWindow] || [self wineskin_dockOwner]) return;
+        for (NSRunningApplication* app in [NSRunningApplication runningApplicationsWithBundleIdentifier:
+                                            [[NSBundle mainBundle] bundleIdentifier]])
+            if (!app.terminated && [[app.bundleURL.path stringByStandardizingPath] isEqualToString:bundle] && app.processIdentifier < getpid()) rank++;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, rank * 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular && [self wineskin_hasVisibleWindow]
+                    && ![self wineskin_dockOwner])
+                [self transformProcessToForeground:NO];
+        });
+    }
+
+    - (void) wineskin_dockNotification:(NSNotification*)note
+    {
+        NSString* what = [note.name pathExtension];
+        BOOL owner = [NSApp activationPolicy] == NSApplicationActivationPolicyRegular;
+
+        if ([note.userInfo[@"pid"] intValue] == getpid()) return;
+        if ([what isEqualToString:@"Request"])
+        {
+            if (owner && ![self wineskin_hasVisibleWindow]) [self wineskin_becomeAgent];
+        }
+        else if ([what isEqualToString:@"Offer"])
+        {
+            if (!owner && wineskin_wantsDock && [self wineskin_hasVisibleWindow]) [self wineskin_post:@"Request"];
+        }
+        else if ([what isEqualToString:@"Released"])
+            [self wineskin_considerTakingDock];
+        else if ([what isEqualToString:@"Activated"] && !owner)
+        {
+            /* an inactive application's windows come forward only "regardless"; the application
+               puts its own back on top (wineskin_raiseOwnWindows) */
+            for (NSWindow* window in [NSApp windows])
+                if ([window isKindOfClass:[WineWindow class]] && [window isVisible]) [window orderFrontRegardless];
+        }
+    }
+
+    /* The application's last window went: it offers the Dock icon. */
+    - (void) wineskin_windowOrderedOut
+    {
+        if (!wineskin_wrapper || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self wineskin_hasVisibleWindow]) [self wineskin_post:@"Offer"];
+        });
     }
 
     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
@@ -1941,13 +2049,26 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSNotificationCenter* wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
         NSDistributedNotificationCenter* dnc = [NSDistributedNotificationCenter defaultCenter];
 
-        /* WINESKIN: see wrapperProcessShowedWindow: */
-        if (getenv("WINESKIN_APP_PID") && atoi(getenv("WINESKIN_APP_PID")) == getpid())
-            [dnc addObserver:self
-                    selector:@selector(wrapperProcessShowedWindow:)
-                        name:@"org.winehq.wineskin.WrapperProcessShowedWindow"
-                      object:[[NSBundle mainBundle] bundlePath]
-          suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        /* WINESKIN: see wineskin_dockOwner */
+        wineskin_wrapper = getenv("WINESKIN_APP_PID") != NULL;
+        if (wineskin_wrapper)
+        {
+            for (NSString* what in @[ @"Request", @"Offer", @"Released", @"Activated" ])
+                [dnc addObserver:self
+                        selector:@selector(wineskin_dockNotification:)
+                            name:[@"org.winehq.wineskin.Dock." stringByAppendingString:what]
+                          object:[[NSBundle mainBundle] bundlePath]
+              suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+            [wsnc addObserverForName:NSWorkspaceDidTerminateApplicationNotification
+                              object:nil
+                               queue:[NSOperationQueue mainQueue]
+                          usingBlock:^(NSNotification *note){
+                NSRunningApplication* app = note.userInfo[NSWorkspaceApplicationKey];
+                if ([[app.bundleURL.path stringByStandardizingPath]
+                        isEqualToString:[[[NSBundle mainBundle] bundlePath] stringByStandardizingPath]])
+                    [self wineskin_considerTakingDock];
+            }];
+        }
 
         [nc addObserverForName:NSWindowDidBecomeKeyNotification
                         object:nil
@@ -2307,6 +2428,24 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self updateFullscreenWindows];
         [self adjustWindowLevels:YES];
         [self wine_updateFullScreenSpaces]; /* WINESKIN */
+        /* WINESKIN: see wineskin_dockOwner */
+        if (wineskin_wrapper && [NSApp activationPolicy] == NSApplicationActivationPolicyRegular)
+        {
+            /* front to back (Wine's windows are panels, which -orderedWindows leaves out) */
+            NSMutableArray* own = [[NSMutableArray alloc] init];
+            for (NSNumber* number in [NSWindow windowNumbersWithOptions:0])
+            {
+                NSWindow* window = [NSApp windowWithWindowNumber:[number integerValue]];
+                if (window) [own addObject:window];
+            }
+            [self wineskin_post:@"Activated"];
+            /* the agents' windows come forward: this application's own go back on top of them */
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                for (NSWindow* window in [own reverseObjectEnumerator])
+                    if ([window isKindOfClass:[WineWindow class]] && [window isVisible]) [window orderFront:nil];
+                [own release];
+            });
+        }
         [self wine_reassertCursorHidden]; /* WINESKIN */
         macdrv_show_program_gamma(YES); /* WINESKIN */
 

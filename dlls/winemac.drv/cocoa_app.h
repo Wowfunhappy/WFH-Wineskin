@@ -118,6 +118,7 @@ enum {
 
     - (void) windowGotFocus:(WineWindow*)window;
     - (void) wine_reassertCursorHidden; /* WINESKIN */
+    - (void) wineskin_windowOrderedOut; /* WINESKIN: see wineskin_dockOwner in cocoa_app.m */
 
     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents;
 

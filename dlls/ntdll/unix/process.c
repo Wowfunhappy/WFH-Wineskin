@@ -56,6 +56,7 @@
 # include <libprocstat.h>
 #endif
 #include <unistd.h>
+#include <dlfcn.h>  /* WINESKIN */
 #ifdef HAVE_MACH_MACH_H
 # include <mach/mach.h>
 #endif
@@ -555,6 +556,48 @@ NTSTATUS wow64_wine_spawnvp( void *args )
 }
 #endif
 
+#ifdef __APPLE__
+/***********************************************************************
+ *           wineskin_leave_dock_for_child
+ *
+ * WINESKIN: the process a wrapper launched holds the wrapper's Dock icon from the start (its
+ * registration with the system outlives the launcher's exec of Wine), even when it never loads the
+ * Mac driver. A launcher that shows no window and starts the real program in another process
+ * (Stagecast Creator's Creator.exe starts Java) would leave the wrapper with two Dock icons once the
+ * program shows a window, and the launcher, with no Mac driver, cannot hear the program ask for the
+ * icon (winemac's wineskin_dockOwner). So the launched process leaves the Dock (becomes an agent)
+ * when it starts a program, not one of Windows' own, before it has shown a window
+ * (WINESKIN_SHOWED_WINDOW, which winemac sets); the first process to show a window then takes the
+ * icon, this one again included.
+ */
+static void wineskin_leave_dock_for_child( const UNICODE_STRING *path )
+{
+    static int done;
+    const char *app_pid = getenv( "WINESKIN_APP_PID" );
+    static const WCHAR system[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\'};
+    struct { unsigned int high, low; } psn = { 0, 2 /* kCurrentProcess */ };
+    int (*transform)( void *psn, unsigned int type );
+    unsigned int i;
+    void *lib;
+
+    if (done || !app_pid || atoi( app_pid ) != getpid() || getenv( "WINESKIN_SHOWED_WINDOW" )) return;
+    if (path->Length >= sizeof(system))
+    {
+        for (i = 0; i < ARRAY_SIZE(system); i++)
+            if ((path->Buffer[i] | (path->Buffer[i] >= 'A' && path->Buffer[i] <= 'Z' ? 0x20 : 0))
+                    != (system[i] >= 'A' && system[i] <= 'Z' ? system[i] | 0x20 : system[i])) break;
+        if (i == ARRAY_SIZE(system)) return;
+    }
+    done = 1;
+    if (!(lib = dlopen( "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW )))
+        return;
+    if ((transform = dlsym( lib, "TransformProcessType" )))
+        transform( &psn, 4 /* kProcessTransformToUIElementApplication */ );
+    TRACE( "left the Dock for %s\n", debugstr_us(path) );
+}
+#endif
+
+
 /***********************************************************************
  *           fork_and_exec
  *
@@ -909,6 +952,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     TRACE( "%s pid %04x tid %04x handles %p/%p\n", debugstr_us(&path),
            process_id, thread_id, process_handle, thread_handle );
+#ifdef __APPLE__
+    wineskin_leave_dock_for_child( &path ); /* WINESKIN */
+#endif
 
     /* update output attributes */
 
