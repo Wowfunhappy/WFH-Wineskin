@@ -888,7 +888,7 @@ static void close_socket_timeout( void *arg )
     master_timeout = NULL;
     flush_registry();
     prune_unpacked_files(); /* WINESKIN */
-    clean_saved_registry(); /* WINESKIN */
+    remove_home_font_values(); /* WINESKIN */
     if (debug_level) fprintf( stderr, "wineserver: exiting (pid=%ld)\n", (long) getpid() );
 
 #ifdef DEBUG_OBJECTS

@@ -283,41 +283,11 @@ void prune_unpacked_files(void)
  * its folder in that person's ~/Library/Application Support ("the folder of a wrapper's Windows user"
  * in dlls/ntdll/unix/file.c). win32u lists the fonts it finds in the registry at every start, with their
  * files: the ones in the person's ~/Library/Fonts, and the engine's own when the wrapper is kept in a
- * home folder; Wine's installer of Mono records the folder it installs from, in the wrapper's engine.
- * When the server ends, the values that name a font file below the home folder go from the saved
- * registry, and a path into the engine of a wrapper kept below the home folder
- * ("Z:\\Users\\<name>\\...\\<X>.app\\Contents\\Resources\\Engine\\") becomes the path that engine has
- * in /Applications. */
+ * home folder. When the server ends, the values that name a font file below the home folder go from the
+ * saved registry. */
 #ifdef __APPLE__
-struct saved_registry_names
-{
-    const char *fonts;          /* the home folder */
-    size_t      fonts_len;
-    const char *engine;         /* the wrapper's engine, or NULL */
-    size_t      engine_len;
-    const char *applications;   /* the wrapper's engine in /Applications */
-};
-
-/* "Z:" and a Mac path as a saved registry file spells it, each separator two backslashes, then "suffix". */
-static char *saved_registry_path( const char *path, size_t len, const char *suffix )
-{
-    char *ret, *p;
-    size_t i;
-
-    if (!(ret = malloc( 2 + 2 * len + strlen( suffix ) + 1 ))) return NULL;
-    p = ret;
-    *p++ = 'Z';
-    *p++ = ':';
-    for (i = 0; i < len; i++)
-    {
-        if (path[i] == '/') { *p++ = '\\'; *p++ = '\\'; }
-        else *p++ = path[i];
-    }
-    strcpy( p, suffix );
-    return ret;
-}
-
-/* A value that names a font file below the home folder ("Z:\\Users\\<name>\\...\\x.ttf"). */
+/* Rewrites a saved registry file without the values that name a font file below the home folder
+ * ("Z:\\Users\\<name>\\...\\x.ttf"). */
 static int is_home_font( const char *line, const char *home, size_t home_len )
 {
     static const char * const extensions[] = { ".ttf\"", ".ttc\"", ".otf\"", ".fon\"", ".dfont\"" };
@@ -335,26 +305,7 @@ static int is_home_font( const char *line, const char *home, size_t home_len )
     return 0;
 }
 
-static int needs_cleaning( const char *line, const struct saved_registry_names *names )
-{
-    return is_home_font( line, names->fonts, names->fonts_len ) || (names->engine && strstr( line, names->engine ));
-}
-
-static void write_cleaned( FILE *out, const char *line, const struct saved_registry_names *names )
-{
-    const char *found;
-
-    if (is_home_font( line, names->fonts, names->fonts_len )) return;
-    while (names->engine && (found = strstr( line, names->engine )))
-    {
-        fwrite( line, 1, found - line, out );
-        fputs( names->applications, out );
-        line = found + names->engine_len;
-    }
-    fputs( line, out );
-}
-
-static void clean_saved_registry_file( const char *prefix, const char *name, const struct saved_registry_names *names )
+static void remove_home_fonts( const char *prefix, const char *name, const char *fonts, size_t fonts_len )
 {
     char *path = NULL, *tmp = NULL, *line = NULL;
     FILE *in = NULL, *out = NULL;
@@ -365,10 +316,11 @@ static void clean_saved_registry_file( const char *prefix, const char *name, con
     if (asprintf( &path, "%s/%s", prefix, name ) == -1) return;
     if (asprintf( &tmp, "%s.tmp-fonts", path ) == -1) goto done;
     if (!(in = fopen( path, "r" ))) goto done;
-    while (!found && (len = getline( &line, &size, in )) > 0) found = needs_cleaning( line, names );
+    while (!found && (len = getline( &line, &size, in )) > 0) found = is_home_font( line, fonts, fonts_len );
     if (!found || !(out = fopen( tmp, "w" ))) goto done;
     rewind( in );
-    while ((len = getline( &line, &size, in )) > 0) write_cleaned( out, line, names );
+    while ((len = getline( &line, &size, in )) > 0)
+        if (!is_home_font( line, fonts, fonts_len )) fwrite( line, 1, len, out );
     found = !ferror( in ) && !ferror( out );
     if (fclose( out )) found = 0;
     out = NULL;
@@ -384,46 +336,28 @@ done:
 }
 #endif
 
-void clean_saved_registry(void)
+void remove_home_font_values(void)
 {
 #ifdef __APPLE__
-    static const char contents[] = "/Contents/SharedSupport/prefix";
-    static const char engine[] = "\\\\Contents\\\\Resources\\\\Engine\\\\";
-    const char *prefix = getenv( "WINEPREFIX" ), *home = getenv( "HOME" ), *bundle_name;
-    struct saved_registry_names names = { NULL };
-    char *fonts, *bundle_engine = NULL, *applications = NULL;
-    size_t home_len, prefix_len, bundle_len;
+    const char *prefix = getenv( "WINEPREFIX" ), *home = getenv( "HOME" );
+    char *fonts, *p;
+    size_t i, len;
 
+    /* "Z:" and the home folder as a saved registry file spells it, each separator two backslashes */
     if (!prefix || !home || home[0] != '/') return;
-    home_len = strlen( home );
-    if (!(fonts = saved_registry_path( home, home_len, "\\\\" ))) return;
-    names.fonts = fonts;
-    names.fonts_len = strlen( fonts );
-
-    /* <home>/.../<X>.app/Contents/SharedSupport/prefix */
-    prefix_len = strlen( prefix );
-    while (prefix_len > 1 && prefix[prefix_len - 1] == '/') prefix_len--;
-    if (prefix_len > sizeof(contents) - 1 && !strncmp( prefix + prefix_len - (sizeof(contents) - 1), contents,
-                                                        sizeof(contents) - 1 ))
+    len = strlen( home );
+    if (!(fonts = malloc( 2 + 2 * len + sizeof("\\\\Library\\\\Fonts\\\\") ))) return;
+    p = fonts;
+    *p++ = 'Z';
+    *p++ = ':';
+    for (i = 0; i < len; i++)
     {
-        bundle_len = prefix_len - (sizeof(contents) - 1);
-        bundle_name = prefix + bundle_len;
-        while (bundle_name > prefix && bundle_name[-1] != '/') bundle_name--;
-        if (bundle_len > home_len + 1 && !strncmp( prefix, home, home_len ) && prefix[home_len] == '/' &&
-            bundle_len - (bundle_name - prefix) > 4 && !strncmp( prefix + bundle_len - 4, ".app", 4 ) &&
-            (bundle_engine = saved_registry_path( prefix, bundle_len, engine )) &&
-            asprintf( &applications, "Z:\\\\Applications\\\\%.*s%s", (int)(prefix + bundle_len - bundle_name),
-                      bundle_name, engine ) != -1)
-        {
-            names.engine = bundle_engine;
-            names.engine_len = strlen( bundle_engine );
-            names.applications = applications;
-        }
+        if (home[i] == '/') { *p++ = '\\'; *p++ = '\\'; }
+        else *p++ = home[i];
     }
-    clean_saved_registry_file( prefix, "system.reg", &names );
-    clean_saved_registry_file( prefix, "user.reg", &names );
-    free( applications );
-    free( bundle_engine );
+    strcpy( p, "\\\\" );
+    remove_home_fonts( prefix, "system.reg", fonts, strlen( fonts ) );
+    remove_home_fonts( prefix, "user.reg", fonts, strlen( fonts ) );
     free( fonts );
 #endif
 }
