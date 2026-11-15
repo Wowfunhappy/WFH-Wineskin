@@ -3363,6 +3363,9 @@ bool wined3d_upload_bo_shadow_is_watched(const struct upload_bo *upload_bo);
 unsigned int wined3d_client_shadow_dirty_ranges(const struct wined3d_resource *resource,
         const struct upload_bo *upload_bo, struct wined3d_range *ranges, unsigned int max_count, bool *more);
 void wined3d_client_end_watched_map(const struct upload_bo *upload_bo);
+bool wined3d_texture_uses_map_shadow(const struct wined3d_resource *resource, unsigned int sub_resource_idx);
+bool wined3d_client_map_texture_shadow(struct wined3d_resource *resource, unsigned int sub_resource_idx,
+        struct wined3d_map_desc *map_desc, const struct wined3d_box *box, uint32_t flags, const void *contents);
 void wined3d_buffer_upload_map_shadow(struct wined3d_buffer *buffer,
         const struct wined3d_box *box, const struct upload_bo *upload_bo);
 /* WINESKIN: texture_pool_gl.c */

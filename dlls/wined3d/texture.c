@@ -676,6 +676,7 @@ static void wined3d_texture_destroy_object(void *object)
 
 void wined3d_texture_cleanup(struct wined3d_texture *texture)
 {
+    wined3d_client_drop_map_shadow(&texture->resource); /* WINESKIN */
     wined3d_cs_destroy_object(texture->resource.device->cs, wined3d_texture_destroy_object, texture);
     resource_cleanup(&texture->resource);
 }

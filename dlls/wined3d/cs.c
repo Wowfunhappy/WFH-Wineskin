@@ -2673,6 +2673,7 @@ HRESULT wined3d_device_context_emit_map(struct wined3d_device_context *context,
         struct wined3d_resource *resource, unsigned int sub_resource_idx,
         struct wined3d_map_desc *map_desc, const struct wined3d_box *box, unsigned int flags)
 {
+    bool texture_shadow; /* WINESKIN */
     struct wined3d_cs_map *op;
     HRESULT hr;
 
@@ -2687,6 +2688,11 @@ HRESULT wined3d_device_context_emit_map(struct wined3d_device_context *context,
                 map_desc->data, map_desc->row_pitch, map_desc->slice_pitch);
         return WINED3D_OK;
     }
+
+    /* WINESKIN: see map_shadow.c. A texture's first map through the command stream fills its first shadow. */
+    texture_shadow = context == &context->device->cs->c && wined3d_texture_uses_map_shadow(resource, sub_resource_idx);
+    if (texture_shadow && wined3d_client_map_texture_shadow(resource, sub_resource_idx, map_desc, box, flags, NULL))
+        return WINED3D_OK;
 
     TRACE_(d3d_perf)("Mapping resource %p (type %u), flags %#x through the CS.\n", resource, resource->type, flags);
 
@@ -2711,6 +2717,25 @@ HRESULT wined3d_device_context_emit_map(struct wined3d_device_context *context,
     if (SUCCEEDED(hr))
         wined3d_resource_get_sub_resource_map_pitch(resource, sub_resource_idx,
                 &map_desc->row_pitch, &map_desc->slice_pitch);
+
+    /* WINESKIN: the map (of the whole texture: its pointer is the start) gives the first shadow its contents. */
+    if (SUCCEEDED(hr) && texture_shadow && !box->left && !box->top)
+    {
+        const void *contents = map_desc->data;
+        struct wined3d_cs_unmap *unmap_op;
+        HRESULT unmap_hr;
+
+        if (wined3d_client_map_texture_shadow(resource, sub_resource_idx, map_desc, box, flags, contents))
+        {
+            unmap_op = wined3d_device_context_require_space(context, sizeof(*unmap_op), WINED3D_CS_QUEUE_MAP);
+            unmap_op->opcode = WINED3D_CS_OP_UNMAP;
+            unmap_op->resource = resource;
+            unmap_op->sub_resource_idx = sub_resource_idx;
+            unmap_op->hr = &unmap_hr;
+            wined3d_device_context_submit(context, WINED3D_CS_QUEUE_MAP);
+            wined3d_device_context_finish(context, WINED3D_CS_QUEUE_MAP);
+        }
+    }
     return hr;
 }
 
@@ -2946,6 +2971,18 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
     struct wined3d_context *context;
 
     /* WINESKIN: see map_shadow.c. */
+    if ((op->bo.flags & UPLOAD_BO_SHADOW) && resource->type != WINED3D_RTYPE_BUFFER)
+    {
+        struct upload_bo bo = op->bo;
+
+        bo.flags &= ~UPLOAD_BO_SHADOW;
+        context = context_acquire(cs->c.device, NULL, 0);
+        wined3d_texture_update_sub_resource(texture_from_resource(resource),
+                op->sub_resource_idx, context, &bo, box, op->row_pitch, op->slice_pitch);
+        context_release(context);
+        wined3d_client_end_watched_map(&op->bo);
+        return;
+    }
     if (op->bo.flags & UPLOAD_BO_SHADOW)
     {
         if (wined3d_buffer_upload_map_shadow_cl(buffer_from_resource(resource), box, &op->bo))

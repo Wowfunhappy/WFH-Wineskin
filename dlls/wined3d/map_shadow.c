@@ -36,6 +36,14 @@
  * command stream writes only the range. Write-watched shadows and ordinary
  * ones of the same size are pooled apart.
  *
+ * Small dynamic textures a shader only reads (d3d9 games lock some, of a few
+ * hundred bytes, many times a frame and without DISCARD) have a shadow too,
+ * of the whole texture, kept current by the client thread: every map, whatever
+ * its flags, returns a new shadow with the previous one's contents (copy on
+ * write; the previous one may still wait for its upload), and the unmap queues
+ * the whole texture's upload from it. The first map of such a texture goes
+ * through the command stream and fills the first shadow.
+ *
  * A shadow is reference counted: the buffer holds one, and each queued upload
  * holds one until the command stream has copied it. Anything else that writes
  * the buffer (an update, a copy, a map of another kind) drops the buffer's
@@ -183,6 +191,66 @@ bool wined3d_resource_uses_map_shadow(const struct wined3d_resource *resource)
             && !resource->device->adapter->d3d_info.persistent_map
             && (resource->usage & WINED3DUSAGE_DYNAMIC)
             && !(resource->bind_flags & (WINED3D_BIND_UNORDERED_ACCESS | WINED3D_BIND_STREAM_OUTPUT));
+}
+
+/* Whether maps of the texture use a shadow: a texture of one sub-resource of
+ * at most 64 KiB that is dynamic and that the GPU only reads. */
+bool wined3d_texture_uses_map_shadow(const struct wined3d_resource *resource, unsigned int sub_resource_idx)
+{
+    const struct wined3d_texture *texture;
+    unsigned int row_pitch, slice_pitch;
+
+    if (resource->type != WINED3D_RTYPE_TEXTURE_2D || !wined3d_settings.map_shadows
+            || !(resource->usage & WINED3DUSAGE_DYNAMIC)
+            || resource->bind_flags != WINED3D_BIND_SHADER_RESOURCE
+            || !(resource->access & WINED3D_RESOURCE_ACCESS_MAP_W)
+            || (resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR))
+        return false;
+    texture = texture_from_resource((struct wined3d_resource *)resource);
+    if (texture->level_count * texture->layer_count != 1 || sub_resource_idx)
+        return false;
+    wined3d_resource_get_sub_resource_map_pitch((struct wined3d_resource *)resource, 0, &row_pitch, &slice_pitch);
+    return slice_pitch <= ((size_t)1 << SHADOW_MAX_PLAIN_ORDER);
+}
+
+/* The client thread's map of a texture that uses a shadow
+ * (wined3d_texture_uses_map_shadow()). "contents", when not NULL, is the
+ * texture's contents, read through the command stream, for the texture's
+ * first shadow; without it a map of a texture without a shadow fails, unless
+ * it discards. */
+bool wined3d_client_map_texture_shadow(struct wined3d_resource *resource, unsigned int sub_resource_idx,
+        struct wined3d_map_desc *map_desc, const struct wined3d_box *box, uint32_t flags, const void *contents)
+{
+    struct wined3d_client_resource *client = &resource->client;
+    const struct wined3d_format *format = resource->format;
+    unsigned int row_pitch, slice_pitch;
+    struct wined3d_map_shadow *shadow;
+
+    wined3d_resource_get_sub_resource_map_pitch(resource, sub_resource_idx, &row_pitch, &slice_pitch);
+    if (!client->shadow && !contents && !(flags & WINED3D_MAP_DISCARD))
+        return false;
+    if (!(shadow = wined3d_map_shadow_create(slice_pitch, false)))
+        return false;
+    if (client->shadow && !(flags & WINED3D_MAP_DISCARD))
+        memcpy(shadow->data, client->shadow->data, slice_pitch);
+    else if (contents)
+        memcpy(shadow->data, contents, slice_pitch);
+    wined3d_client_drop_map_shadow(resource);
+    client->shadow = shadow;
+
+    /* The reference the upload at unmap takes over. */
+    InterlockedIncrement(&shadow->refcount);
+
+    map_desc->row_pitch = row_pitch;
+    map_desc->slice_pitch = slice_pitch;
+    map_desc->data = shadow->data + (box->top / format->block_height) * row_pitch
+            + (box->left / format->block_width) * format->block_byte_count;
+    client->mapped_upload.addr.buffer_object = NULL;
+    client->mapped_upload.addr.addr = shadow->data;
+    client->mapped_upload.flags = UPLOAD_BO_UPLOAD_ON_UNMAP | UPLOAD_BO_SHADOW;
+    /* The upload is of the whole texture. */
+    wined3d_box_set(&client->mapped_box, 0, 0, resource->width, resource->height, 0, 1);
+    return true;
 }
 
 /* The client thread's DISCARD or NOOVERWRITE map. Fails for a NOOVERWRITE map
