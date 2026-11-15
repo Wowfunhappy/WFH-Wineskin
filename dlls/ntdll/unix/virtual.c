@@ -134,6 +134,7 @@ struct file_view
 #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
 #define VPROT_PLACEHOLDER      0x0400
 #define VPROT_FREE_PLACEHOLDER 0x0800
+#define VPROT_RELEASED         0x1000  /* WINESKIN: a released view kept for reuse, see keep_released_view() */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -1186,6 +1187,7 @@ static struct file_view *find_view( const void *addr, size_t size )
         if (view->base > addr) ptr = ptr->left;
         else if ((const char *)view->base + view->size <= (const char *)addr) ptr = ptr->right;
         else if ((const char *)view->base + view->size < (const char *)addr + size) break;  /* size too large */
+        else if (view->protect & VPROT_RELEASED) break;  /* WINESKIN: see keep_released_view() */
         else return view;
     }
     return NULL;
@@ -1481,6 +1483,91 @@ static void delete_view( struct file_view *view ) /* [in] View */
 }
 
 
+/* WINESKIN: released views kept for reuse.
+ *
+ * Some programs allocate and release blocks of tens of kilobytes thousands of
+ * times a second with VirtualAlloc() and VirtualFree() (Mirror's Edge: about
+ * 2400 pairs a second). Each pair maps the block and maps it back into the
+ * reserved area, and each page's first write takes a zero-fill fault: 26
+ * microseconds a pair for 80 KiB on macOS, and the threads doing it contend
+ * for virtual_mutex. A released view of committed read-write memory of at most
+ * 256 KiB stays mapped instead, in the views tree but hidden from find_view()
+ * and from queries (as free memory), with its pages' protection cleared; an
+ * allocation of the same size and protection without an address takes it
+ * back and zeroes it. At most 32 are kept; the oldest is released for real
+ * when another comes, and any that a fixed-address mapping overlaps is
+ * released before the mapping. */
+#define RELEASED_VIEW_MAX_SIZE  (256 * 1024)
+#define RELEASED_VIEW_MAX_COUNT 32
+static struct file_view *released_views[RELEASED_VIEW_MAX_COUNT];
+static unsigned int released_view_count;
+
+static void remove_released_view( unsigned int i )
+{
+    memmove( released_views + i, released_views + i + 1, (released_view_count - i - 1) * sizeof(*released_views) );
+    --released_view_count;
+}
+
+/* Keeps a view that is being released whole for reuse, if it qualifies. virtual_mutex must be held. */
+static BOOL keep_released_view( struct file_view *view )
+{
+    const unsigned int vprot = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
+    BYTE page_vprot;
+
+    if (view->protect != vprot || view->size > RELEASED_VIEW_MAX_SIZE || (view->size & host_page_mask)) return FALSE;
+    if (get_vprot_range_size( view->base, view->size, 0xff, &page_vprot ) != view->size || page_vprot != vprot)
+        return FALSE;
+    if (released_view_count == RELEASED_VIEW_MAX_COUNT)
+    {
+        struct file_view *oldest = released_views[0];
+
+        remove_released_view( 0 );
+        delete_view( oldest );
+    }
+    view->protect |= VPROT_RELEASED;
+    set_page_vprot( view->base, view->size, 0 );
+    released_views[released_view_count++] = view;
+    return TRUE;
+}
+
+/* A kept view of "size" bytes for an allocation of "vprot", now allocated again, or NULL. The caller zeroes it.
+ * virtual_mutex must be held. */
+static struct file_view *reuse_released_view( size_t size, unsigned int vprot )
+{
+    unsigned int i;
+
+    if (vprot != (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)) return NULL;
+    for (i = released_view_count; i--;)
+    {
+        struct file_view *view = released_views[i];
+
+        if (view->size != size) continue;
+        remove_released_view( i );
+        view->protect = vprot;
+        set_page_vprot( view->base, size, vprot );
+        return view;
+    }
+    return NULL;
+}
+
+/* Releases for real the kept views that overlap a range. virtual_mutex must be held. */
+static void evict_released_views( const void *base, size_t size )
+{
+    unsigned int i;
+
+    for (i = released_view_count; i--;)
+    {
+        struct file_view *view = released_views[i];
+
+        if ((const char *)view->base >= (const char *)base + size
+                || (const char *)view->base + view->size <= (const char *)base)
+            continue;
+        remove_released_view( i );
+        delete_view( view );
+    }
+}
+
+
 /***********************************************************************
  *           register_view
  *
@@ -1504,6 +1591,8 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
 
     assert( !((UINT_PTR)base & host_page_mask) );
     assert( !(size & page_mask) );
+
+    evict_released_views( base, size ); /* WINESKIN */
 
     /* Check for overlapping views. This can happen if the previous view
      * was a system view that got unmapped behind our back. In that case
@@ -1835,6 +1924,7 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
 
     if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
 
+    evict_released_views( base, size ); /* WINESKIN */
     start_area = find_mem_area( base );
     for (start = base, area = start_area; start < end; start = mem_area_base( ++area ))
         if (mem_area_state( area ) == AREA_BLOCKED) return STATUS_CONFLICTING_ADDRESSES;
@@ -4729,6 +4819,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     void *base;
     unsigned int vprot;
     BOOL is_dos_memory = FALSE;
+    BOOL reused = FALSE; /* WINESKIN */
     struct file_view *view;
     sigset_t sigset;
     SIZE_T size = *size_ptr;
@@ -4801,6 +4892,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+            /* WINESKIN: see keep_released_view() */
+            else if (!base && (type == MEM_COMMIT || type == (MEM_COMMIT | MEM_RESERVE)) && !limit_low
+                     && !limit_high && !align && !attributes && (view = reuse_released_view( size, vprot )))
+            {
+                reused = TRUE;
+                status = STATUS_SUCCESS;
+            }
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
                                     align ? align - 1 : granularity_mask );
 
@@ -4843,6 +4941,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    if (reused) memset( base, 0, size ); /* WINESKIN: see keep_released_view() */
 
     if (status == STATUS_SUCCESS)
     {
@@ -5122,6 +5222,8 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         break;
     case MEM_RELEASE:
         if (!size) size = view->size;
+        /* WINESKIN: see keep_released_view() */
+        if (size == view->size && base == view->base && keep_released_view( view )) break;
         status = free_pages( view, base, size );
         break;
     case MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER:
@@ -5314,7 +5416,15 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
     info->BaseAddress = base;
     info->RegionSize  = alloc_end - base;
 
-    if (!view)
+    if (view && (view->protect & VPROT_RELEASED)) /* WINESKIN: see keep_released_view() */
+    {
+        info->State             = MEM_FREE;
+        info->Protect           = PAGE_NOACCESS;
+        info->AllocationBase    = 0;
+        info->AllocationProtect = 0;
+        info->Type              = 0;
+    }
+    else if (!view)
     {
         if (fake_reserved)
         {
