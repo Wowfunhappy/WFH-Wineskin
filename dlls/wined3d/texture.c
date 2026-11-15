@@ -2035,6 +2035,21 @@ void wined3d_texture_download_from_texture(struct wined3d_texture *dst_texture, 
 
     context = context_acquire(src_texture->resource.device, NULL, 0);
 
+    /* WINESKIN: a download into system memory waits for the GPU to finish everything before it
+     * (glGetTexImage()); one into a buffer object doesn't, and the wait comes only with a map that
+     * needs the data before it is there. A game that reads back through a ring of system memory
+     * textures (Bayonetta: an 8x8 luminance target each frame into one of four, mapped three frames
+     * later) doesn't wait at all then. A texture of one sub-resource that is mapped for reading is
+     * downloaded into a buffer object from its first download on; the download replaces all of it. */
+    if (dst_location == WINED3D_LOCATION_SYSMEM && !dst_texture->resource.map_count
+            && dst_texture->level_count * dst_texture->layer_count == 1
+            && (dst_texture->resource.access & WINED3D_RESOURCE_ACCESS_MAP_R)
+            && wined3d_texture_can_use_pbo(dst_texture, context->d3d_info))
+    {
+        TRACE("Texture %p is downloaded into a buffer object from now on.\n", dst_texture);
+        dst_texture->resource.map_binding = dst_location = WINED3D_LOCATION_BUFFER;
+    }
+
     wined3d_texture_prepare_location(dst_texture, dst_sub_resource_idx, context, dst_location);
     wined3d_texture_get_bo_address(dst_texture, dst_sub_resource_idx, &data, dst_location);
 
