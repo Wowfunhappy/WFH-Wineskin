@@ -1020,6 +1020,9 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
         break;
 
     case SC_KEYMENU:
+#ifdef __APPLE__
+        if (lparam == ' ') break; /* WINESKIN: Alt+Space opens the window menu, which the Mac has none of (see WM_CONTEXTMENU) */
+#endif
         track_keyboard_menu_bar( hwnd, wparam, lparam );
         break;
 
@@ -2588,10 +2591,16 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
             hitcode = handle_nc_hit_test( hwnd, pt );
 
             /* Track system popup if click was in the caption area. */
+#ifdef __APPLE__
+            /* WINESKIN: the Mac has no window menu (Restore, Move, Size, ...); a right click on a title area
+               that a program draws itself (Steam's) shows nothing, as on a Mac window's title bar. */
+            (void)hitcode;
+#else
             if (hitcode == HTCAPTION || hitcode == HTSYSMENU)
                 NtUserTrackPopupMenuEx( NtUserGetSystemMenu( hwnd, FALSE ),
                                         TPM_LEFTBUTTON | TPM_RIGHTBUTTON,
                                         pt.x, pt.y, hwnd, NULL );
+#endif /* WINESKIN */
         }
         break;
 
