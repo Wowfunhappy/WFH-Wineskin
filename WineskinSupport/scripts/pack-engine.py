@@ -5,6 +5,10 @@ place under its own name: a 96-byte header (the magic, the size of the contents,
 of the dictionary) and the contents as a Zstandard frame. ntdll reads such a file from the store of unpacked
 contents that all wrappers share (dlls/ntdll/unix/file.c, "packed files").
 
+The engine's Mac libraries (the .dylib files in lib and lib/gstreamer-1.0) are packed the same way, without a
+dictionary: dyld can't read a packed file, so a wrapper's launcher unpacks them into a folder of
+~/Library/Caches/Wineskin/Libraries before Wine starts (UnpackedLibraries() in wrapper/src/main.m).
+
 The files of one of those directories have much in common, so each directory gets a dictionary, trained on
 its files, that they are compressed against. A dictionary is a packed file too (one without a dictionary):
 lib/wine/dictionaries/<its hash>.
@@ -46,6 +50,16 @@ def packed_dirs(engine):
         directory = os.path.join(engine, 'share', 'wine', name)
         if os.path.isdir(directory):
             yield directory
+
+def mac_libraries(engine):
+    result = []
+    for directory in (os.path.join(engine, 'lib'), os.path.join(engine, 'lib', 'gstreamer-1.0')):
+        if os.path.isdir(directory):
+            for name in sorted(os.listdir(directory)):
+                path = os.path.join(directory, name)
+                if name.endswith(('.dylib', '.so')) and os.path.isfile(path) and not os.path.islink(path):
+                    result.append(path)
+    return result
 
 def files_of(directory):
     result = []
@@ -224,10 +238,25 @@ def pack_file(path):
     replace(path, new)
     return 1, len(data), len(new)
 
+def pack_mac_library(path):
+    """Packs one of the engine's Mac libraries, without a dictionary."""
+    data = read(path)
+    if data[:24] == MAGIC:
+        return 0, 0, 0
+    data = contents(path, data)
+    new = packed(data, zstd(LEVEL + ['-c'], data), NO_DICTIONARY)
+    if len(new) >= len(data):
+        return 0, 0, 0
+    replace(path, new)
+    return 1, len(data), len(new)
+
 def unpack(arguments):
     before = after = count = 0
     for argument in arguments:
-        paths = [argument] if os.path.isfile(argument) else [p for d in packed_dirs(argument) for p in files_of(d)]
+        if os.path.isfile(argument):
+            paths = [argument]
+        else:
+            paths = [p for d in packed_dirs(argument) for p in files_of(d)] + mac_libraries(argument)
         for path in paths:
             data = read(path)
             if data[:24] not in (MAGIC, MAGIC_1):
@@ -254,6 +283,7 @@ def main():
                     results = [pack_file(argument)]
                 else:
                     results = [pack_directory(d, work) for d in packed_dirs(argument)]
+                    results += [pack_mac_library(p) for p in mac_libraries(argument)]
                 for c, b, a in results:
                     count += c; before += b; after += a
         finally:

@@ -19,6 +19,8 @@
  */
 
 #import <Cocoa/Cocoa.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -194,6 +196,114 @@ static void AskToOpenAgain(void)
 - (NSString *)driveCPath;
 @end
 
+/* The Zstandard decoder (zstddeclib.c, compiled with this file). */
+size_t ZSTD_decompress(void *dst, size_t dst_capacity, const void *src, size_t src_size);
+unsigned ZSTD_isError(size_t code);
+
+/* The engine's Mac libraries (the .dylib files in lib and lib/gstreamer-1.0) are stored compressed in a wrapper, as
+   "packed files" (WineskinSupport/scripts/pack-engine.py: a 96-byte header, then a Zstandard frame):
+   dyld can't read them. Before Wine starts, they are unpacked into a folder that all wrappers with the
+   same libraries share, ~/Library/Caches/Wineskin/Libraries/<hash of their names and contents>, and
+   DYLD_FALLBACK_LIBRARY_PATH and GStreamer's plugin path name it. A file missing there, or of the wrong
+   size, is unpacked again; every file's access time is set, so that the cache's pruning (prune_unpacked_files()
+   in server/main.c) leaves what a running wrapper may still load. Returns nil when the engine's libraries
+   are not packed or can't be unpacked. */
+static const char kPackedMagic[24] = "Wineskin packed file 2\n";
+
+static NSString *UnpackedLibraries(NSString *lib)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *names = [NSMutableArray array];
+    NSMutableDictionary *sizes = [NSMutableDictionary dictionary];
+    NSMutableData *key = [NSMutableData data];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    BOOL packed = NO;
+
+    for (NSString *dir in @[ @"", @"gstreamer-1.0" ])
+    {
+        NSString *path = [lib stringByAppendingPathComponent:dir];
+        for (NSString *name in [[fm contentsOfDirectoryAtPath:path error:NULL] sortedArrayUsingSelector:@selector(compare:)])
+        {
+            NSString *rel = dir.length ? [dir stringByAppendingPathComponent:name] : name;
+            NSFileHandle *file;
+            NSData *header;
+            BOOL isDir;
+
+            if (![name hasSuffix:@".dylib"] && ![name hasSuffix:@".so"]) continue;
+            if (![fm fileExistsAtPath:[lib stringByAppendingPathComponent:rel] isDirectory:&isDir] || isDir) continue;
+            file = [NSFileHandle fileHandleForReadingAtPath:[lib stringByAppendingPathComponent:rel]];
+            header = [file readDataOfLength:96];
+            [file closeFile];
+            [names addObject:rel];
+            [key appendData:[rel dataUsingEncoding:NSUTF8StringEncoding]];
+            if (header.length == 96 && !memcmp(header.bytes, kPackedMagic, sizeof(kPackedMagic)))
+            {
+                unsigned long long size;
+
+                packed = YES;
+                [key appendData:[header subdataWithRange:NSMakeRange(24, 40)]];
+                memcpy(&size, (const char *)header.bytes + 24, sizeof(size));
+                sizes[rel] = @(size);
+            }
+            else
+            {
+                NSDictionary *attributes = [fm attributesOfItemAtPath:[lib stringByAppendingPathComponent:rel] error:NULL];
+
+                [key appendData:[attributes.fileModificationDate.description dataUsingEncoding:NSUTF8StringEncoding]];
+                sizes[rel] = @(attributes.fileSize);
+            }
+        }
+    }
+    if (!packed) return nil;
+
+    CC_SHA256(key.bytes, (CC_LONG)key.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < 8; i++) [hex appendFormat:@"%02x", digest[i]];
+    NSString *dest = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/Wineskin/Libraries"]
+                      stringByAppendingPathComponent:hex];
+    [fm createDirectoryAtPath:[dest stringByAppendingPathComponent:@"gstreamer-1.0"]
+  withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    for (NSString *rel in names) @autoreleasepool
+    {
+        NSString *src = [lib stringByAppendingPathComponent:rel], *dst = [dest stringByAppendingPathComponent:rel];
+        unsigned long long size = [sizes[rel] unsignedLongLongValue];
+        struct stat st;
+        NSData *data;
+
+        if (!stat(dst.fileSystemRepresentation, &st) && (unsigned long long)st.st_size == size)
+        {
+            utimes(dst.fileSystemRepresentation, NULL);
+            continue;
+        }
+        if (!(data = [NSData dataWithContentsOfFile:src options:NSDataReadingMappedIfSafe error:NULL])) return nil;
+
+        NSData *contents = data;
+        if (data.length >= 96 && !memcmp(data.bytes, kPackedMagic, sizeof(kPackedMagic)))
+        {
+            static const unsigned char none[32];
+            NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)size];
+            unsigned char sum[CC_SHA256_DIGEST_LENGTH];
+            size_t done;
+
+            if (memcmp((const char *)data.bytes + 64, none, 32)) return nil; /* packed with a dictionary */
+            done = ZSTD_decompress(out.mutableBytes, out.length, (const char *)data.bytes + 96, data.length - 96);
+            if (ZSTD_isError(done) || done != size) return nil;
+            CC_SHA256(out.bytes, (CC_LONG)out.length, sum);
+            if (memcmp(sum, (const char *)data.bytes + 32, sizeof(sum))) return nil;
+            contents = out;
+        }
+        NSString *tmp = [dst stringByAppendingFormat:@".%d", getpid()];
+        /* The folder is made again here: the cache's pruning removes the folders it finds empty. */
+        [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES
+                       attributes:nil error:NULL];
+        if (![contents writeToFile:tmp atomically:NO]) return nil;
+        chmod(tmp.fileSystemRepresentation, 0755);
+        if (rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation)) return nil;
+    }
+    return dest;
+}
+
 @implementation Wrapper
 
 - (instancetype)init
@@ -307,6 +417,12 @@ static void AskToOpenAgain(void)
     env[@"WINESKIN_APP_PID"] = [NSString stringWithFormat:@"%d", getpid()];
     env[@"PATH"] = [NSString stringWithFormat:@"%@:/usr/bin:/bin:/usr/sbin:/sbin", [self binPath]];
     env[@"DYLD_FALLBACK_LIBRARY_PATH"] = [NSString stringWithFormat:@"%@:/usr/lib", lib];
+    NSString *unpacked = UnpackedLibraries(lib);
+    if (unpacked)
+    {
+        env[@"DYLD_FALLBACK_LIBRARY_PATH"] = [NSString stringWithFormat:@"%@:%@:/usr/lib", unpacked, lib];
+        env[@"GST_PLUGIN_SYSTEM_PATH_1_0"] = [unpacked stringByAppendingPathComponent:@"gstreamer-1.0"];
+    }
     /* The wrapper is offline-first: Mono ships in the engine, and Gecko is off, so Wine never offers to
        download either. winemenubuilder is off: a wrapper exports no menu entries or file associations
        to the Mac. */

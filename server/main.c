@@ -243,26 +243,38 @@ static void init_limits(void)
 
 /* WINESKIN: the engine's files are stored compressed, and ntdll keeps what it unpacks in a store that
  * all of the user's wrappers share (~/Library/Caches/Wineskin/Files; "packed files" in
- * dlls/ntdll/unix/file.c). When the last program of a prefix has quit and the server ends
- * (close_socket_timeout() in request.c), the files
- * there that nothing has read for 7 days are removed; ntdll unpacks a file again when it is needed.
- * The removal runs on its own and is not waited for. */
+ * dlls/ntdll/unix/file.c); the wrapper's launcher unpacks the engine's Mac libraries into folders of
+ * ~/Library/Caches/Wineskin/Libraries (UnpackedLibraries() in WineskinSupport/wrapper/src/main.m).
+ * When the last program of a prefix has quit and the server ends (close_socket_timeout() in request.c),
+ * the files there that nothing has read for 7 days are removed, and the folders of Libraries left empty;
+ * ntdll and the launcher unpack a file again when it is needed. The removal runs on its own and is not
+ * waited for. */
 void prune_unpacked_files(void)
 {
 #ifdef __APPLE__
     const char *home = getenv( "HOME" );
-    char *store;
+    char *store, *libraries;
     int fd;
 
-    if (!home || asprintf( &store, "%s/Library/Caches/Wineskin/Files", home ) == -1) return;
-    if (!access( store, F_OK ) && !fork())
+    if (!home) return;
+    if (asprintf( &store, "%s/Library/Caches/Wineskin/Files", home ) == -1) return;
+    if (asprintf( &libraries, "%s/Library/Caches/Wineskin/Libraries", home ) == -1)
+    {
+        free( store );
+        return;
+    }
+    if ((!access( store, F_OK ) || !access( libraries, F_OK )) && !fork())
     {
         setsid();
         for (fd = getdtablesize() - 1; fd >= 0; fd--) close( fd );
         if (open( "/dev/null", O_RDWR ) == 0) { dup2( 0, 1 ); dup2( 0, 2 ); }
-        execl( "/usr/bin/find", "find", store, "-type", "f", "-atime", "+7", "-delete", (char *)NULL );
+        /* find goes on past a folder that isn't there; -delete visits a folder after its files, so a folder
+         * of Libraries that their removal empties goes too. */
+        execl( "/usr/bin/find", "find", store, libraries, "(", "-type", "f", "-atime", "+7", "-delete", ")",
+               "-o", "(", "-type", "d", "-empty", "-path", "*/Libraries/*", "-delete", ")", (char *)NULL );
         _exit(1);
     }
+    free( libraries );
     free( store );
 #endif
 }
