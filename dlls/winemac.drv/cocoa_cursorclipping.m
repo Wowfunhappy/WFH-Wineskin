@@ -25,6 +25,7 @@
 #import "cocoa_app.h"
 #import "cocoa_cursorclipping.h"
 #import "cocoa_window.h"
+#include <libproc.h> /* WINESKIN */
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -259,7 +260,9 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
         // In addition, the fact that mouse moves may have been delivered to a
         // different process means we have to treat the next one we receive as
         // absolute rather than relative.
-        if (CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID) == getpid())
+        /* if (CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID) == getpid()) */
+        if (CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID) == getpid() ||
+            is_same_engine_process((pid_t)CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID))) /* WINESKIN */
             [self clipCursorLocation:&synthesizedLocation];
         else
             [WineApplicationController sharedController].lastSetCursorPositionTime = lastEventTapEventTime;
@@ -270,6 +273,29 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 
         return event;
     }
+
+/* WINESKIN: whether a process is a Wine process of this process's engine (its preloader lives in the same
+ * engine's lib/wine). A window of this process can be a child of such a process's window, which is then
+ * the window the Mac sends the mouse events to (Rez Infinite's Area X, in the window of Rez Infinite's
+ * launcher): those events are this process's to clip, as a cursor clip on Windows holds for every
+ * process. The answer for the last process asked about is kept. */
+static BOOL is_same_engine_process(pid_t pid)
+{
+    static pid_t cached_pid;
+    static BOOL cached;
+    char path[PROC_PIDPATHINFO_MAXSIZE], own[PROC_PIDPATHINFO_MAXSIZE];
+    char *end;
+    size_t len;
+
+    if (pid == cached_pid) return cached;
+    cached_pid = pid;
+    cached = NO;
+    if (proc_pidpath(pid, path, sizeof(path)) <= 0 || proc_pidpath(getpid(), own, sizeof(own)) <= 0) return NO;
+    if (!(end = strstr(own, "/lib/wine/"))) return NO;
+    len = end - own + strlen("/lib/wine/");
+    cached = !strncmp(path, own, len);
+    return cached;
+}
 
     CGEventRef WineAppEventTapCallBack(CGEventTapProxy proxy, CGEventType type,
                                        CGEventRef event, void *refcon)
