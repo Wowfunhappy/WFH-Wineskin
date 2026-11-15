@@ -187,6 +187,7 @@ static void AskToOpenAgain(void)
 - (NSDictionary *)environment;
 - (BOOL)prefixExists;
 - (BOOL)usesWineskinUser;
+- (BOOL)hasOtherUserFolder;
 - (void)save;
 - (NSString *)programUnixPath;
 - (NSString *)storedPathForUnixPath:(NSString *)path;
@@ -255,15 +256,30 @@ static void AskToOpenAgain(void)
 }
 
 /* Whether the prefix's Windows user is kWindowsUser: it has no user folder of another name. */
+/* A folder with the old user name of a migrated wrapper (kProfileAliasKey) does not count: Wine reaches
+   it through the alias, and MigrateUser() merges it again at the next start with no server running. */
 - (BOOL)usesWineskinUser
+{
+    NSString *users = [[self driveCPath] stringByAppendingPathComponent:@"users"];
+    NSString *alias = self.config[kProfileAliasKey];
+
+    for (NSString *user in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:users error:NULL])
+        if (![user isEqual:@"Public"] && ![user isEqual:@"Default"] && ![user isEqual:kWindowsUser] &&
+            ![user hasPrefix:@"."] && !(alias.length && [user isEqual:alias]))
+            return NO;
+    return YES;
+}
+
+/* Whether the C: drive has a user folder other than Wineskin's, Public and Default. */
+- (BOOL)hasOtherUserFolder
 {
     NSString *users = [[self driveCPath] stringByAppendingPathComponent:@"users"];
 
     for (NSString *user in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:users error:NULL])
         if (![user isEqual:@"Public"] && ![user isEqual:@"Default"] && ![user isEqual:kWindowsUser] &&
             ![user hasPrefix:@"."])
-            return NO;
-    return YES;
+            return YES;
+    return NO;
 }
 
 - (NSDictionary *)environment
@@ -729,7 +745,7 @@ static void ApplyDataFolders(Wrapper *w)
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *users = [[w driveCPath] stringByAppendingPathComponent:@"users"];
 
-    if (![w usesWineskinUser]) MigrateUser(w);
+    if ([w hasOtherUserFolder]) MigrateUser(w);
     if ([w usesWineskinUser])
     {
         ApplyProfile(w);
