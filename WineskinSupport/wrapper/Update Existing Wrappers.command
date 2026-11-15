@@ -170,6 +170,31 @@ do
 		# environment.
 		WINEDEBUG=-all "$app_contents/MacOS/Wineskin" --run wineboot --update
 		WINEPREFIX="$prefix" "$engine/bin/wineserver" -w
+
+		# The update installs the engine's Mono, whose installer records the folder it installed
+		# from: the wrapper's engine, which for a wrapper below the home folder names its user. The
+		# saved registry names that engine by its path in /Applications instead, as
+		# build-wrapper.sh writes the blank wrapper's.
+		case "$input_path" in
+		"$HOME"/*)
+			/usr/bin/python - "$prefix" "$input_path" <<'PYTHON'
+import os, sys
+prefix, app = sys.argv[1], sys.argv[2]
+engine = '\\\\Contents\\\\Resources\\\\Engine\\\\'
+here = 'Z:' + app.replace('/', '\\\\') + engine
+there = 'Z:\\\\Applications\\\\' + os.path.basename(app) + engine
+for name in ('system.reg', 'user.reg'):
+    path = os.path.join(prefix, name)
+    with open(path, 'rb') as f:
+        data = f.read()
+    if here not in data:
+        continue
+    with open(path + '.tmp', 'wb') as f:
+        f.write(data.replace(here, there))
+    os.rename(path + '.tmp', path)
+PYTHON
+			;;
+		esac
 	fi
 
 	touch "$app_contents/Resources/Wineskin.icns"
