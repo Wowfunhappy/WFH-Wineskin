@@ -131,6 +131,4 @@
     - (void) wine_updateFullScreenSpace;
     - (void) wine_applicationDidBecomeActive;
 
-    - (void) wineskin_updateShadow; /* WINESKIN */
-
 @end
