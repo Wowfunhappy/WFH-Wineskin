@@ -123,9 +123,23 @@ struct constant_heap
 };
 
 /* GLSL shader private data */
+/* WINESKIN: OpenGL objects made ahead, see shader_glsl_create_object() */
+enum glsl_object_pool
+{
+    GLSL_POOL_VERTEX,
+    GLSL_POOL_FRAGMENT,
+    GLSL_POOL_GEOMETRY,
+    GLSL_POOL_PROGRAM,
+    GLSL_POOL_COUNT,
+};
+#define GLSL_POOL_SIZE 16
+
 struct shader_glsl_priv
 {
     bool use_vkd3d;
+    /* WINESKIN: see shader_glsl_create_object() */
+    GLuint object_pool[GLSL_POOL_COUNT][GLSL_POOL_SIZE];
+    unsigned int object_pool_count[GLSL_POOL_COUNT];
 
     struct wined3d_string_buffer shader_buffer;
     struct wined3d_string_buffer_list string_buffers;
@@ -8731,6 +8745,62 @@ static void shader_glsl_generate_ps_epilogue(const struct wined3d_gl_info *gl_in
 }
 
 /* Context activation is done by the caller. */
+/* WINESKIN: a new shader object of a type (GL_VERTEX_SHADER, GL_FRAGMENT_SHADER, GL_GEOMETRY_SHADER),
+ * or a new program (0). With the multithreaded OpenGL engine of macOS glCreateShader() and
+ * glCreateProgram() wait until the engine has run every queued command; a program that makes shaders
+ * while it plays (Ghostrunner) waited for the engine at each. The objects are made GLSL_POOL_SIZE at a
+ * time, one after the other, when the first has emptied the engine's queue: the others then cost
+ * little. They belong to the device's share group. */
+static GLuint shader_glsl_create_object(struct shader_glsl_priv *priv, const struct wined3d_gl_info *gl_info,
+        GLenum type)
+{
+    enum glsl_object_pool pool;
+    unsigned int i;
+
+    switch (type)
+    {
+        case GL_VERTEX_SHADER: pool = GLSL_POOL_VERTEX; break;
+        case GL_FRAGMENT_SHADER: pool = GLSL_POOL_FRAGMENT; break;
+        case GL_GEOMETRY_SHADER: pool = GLSL_POOL_GEOMETRY; break;
+        case 0: pool = GLSL_POOL_PROGRAM; break;
+        default: return GL_EXTCALL(glCreateShader(type));
+    }
+    if (!priv->object_pool_count[pool])
+    {
+        for (i = 0; i < GLSL_POOL_SIZE; ++i)
+        {
+            GLuint id = type ? GL_EXTCALL(glCreateShader(type)) : GL_EXTCALL(glCreateProgram());
+
+            if (!id)
+                break;
+            priv->object_pool[pool][priv->object_pool_count[pool]++] = id;
+        }
+        checkGLcall("create shader objects");
+        if (!priv->object_pool_count[pool])
+            return 0;
+    }
+    return priv->object_pool[pool][--priv->object_pool_count[pool]];
+}
+
+/* WINESKIN: deletes the objects shader_glsl_create_object() made ahead. */
+static void shader_glsl_free_object_pools(struct shader_glsl_priv *priv, const struct wined3d_gl_info *gl_info)
+{
+    unsigned int pool;
+
+    for (pool = 0; pool < GLSL_POOL_COUNT; ++pool)
+    {
+        while (priv->object_pool_count[pool])
+        {
+            GLuint id = priv->object_pool[pool][--priv->object_pool_count[pool]];
+
+            if (pool == GLSL_POOL_PROGRAM)
+                GL_EXTCALL(glDeleteProgram(id));
+            else
+                GL_EXTCALL(glDeleteShader(id));
+        }
+    }
+}
+
 static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_gl *context_gl,
         struct shader_glsl_priv *priv, const struct wined3d_shader *shader, const struct ps_compile_args *args)
 {
@@ -9006,7 +9076,7 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
 
     shader_addline(buffer, "}\n");
 
-    shader_id = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
+    shader_id = shader_glsl_create_object(priv, gl_info, GL_FRAGMENT_SHADER); /* WINESKIN */
     TRACE("Compiling shader object %u.\n", shader_id);
     shader_glsl_compile(gl_info, shader_id, buffer->buffer);
 
@@ -9164,7 +9234,7 @@ static GLuint shader_glsl_generate_vertex_shader(const struct wined3d_context_gl
 
     shader_addline(buffer, "}\n");
 
-    shader_id = GL_EXTCALL(glCreateShader(GL_VERTEX_SHADER));
+    shader_id = shader_glsl_create_object(priv, gl_info, GL_VERTEX_SHADER); /* WINESKIN */
     TRACE("Compiling shader object %u.\n", shader_id);
     shader_glsl_compile(gl_info, shader_id, buffer->buffer);
 
@@ -9501,7 +9571,7 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
     }
     shader_addline(buffer, "}\n");
 
-    shader_id = GL_EXTCALL(glCreateShader(GL_GEOMETRY_SHADER));
+    shader_id = shader_glsl_create_object(priv, gl_info, GL_GEOMETRY_SHADER); /* WINESKIN */
     TRACE("Compiling shader object %u.\n", shader_id);
     shader_glsl_compile(gl_info, shader_id, buffer->buffer);
 
@@ -9611,7 +9681,7 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
     }
     shader_addline(buffer, "}\n");
 
-    shader_id = GL_EXTCALL(glCreateShader(GL_GEOMETRY_SHADER));
+    shader_id = shader_glsl_create_object(priv, gl_info, GL_GEOMETRY_SHADER); /* WINESKIN */
     TRACE("Compiling shader object %u.\n", shader_id);
     shader_glsl_compile(gl_info, shader_id, buffer->buffer);
 
@@ -11055,7 +11125,7 @@ static GLuint shader_glsl_generate_ffp_fragment_shader(struct shader_glsl_priv *
 
     shader_addline(buffer, "}\n");
 
-    shader_id = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
+    shader_id = shader_glsl_create_object(priv, gl_info, GL_FRAGMENT_SHADER); /* WINESKIN */
     shader_glsl_compile(gl_info, shader_id, buffer->buffer);
 
     string_buffer_release(&priv->string_buffers, tex_reg_name);
@@ -11601,7 +11671,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
 
     /* If we get to this point, then no matching program exists, so we create one */
     hitch_start = wined3d_hitch_log_on ? wined3d_hitch_begin() : 0; /* WINESKIN: see hitch_log.c */
-    program_id = GL_EXTCALL(glCreateProgram());
+    program_id = shader_glsl_create_object(priv, gl_info, 0); /* WINESKIN */
     TRACE("Created new GLSL shader program %u.\n", program_id);
 
     /* Create the entry */
@@ -12543,6 +12613,7 @@ static void shader_glsl_free(struct wined3d_device *device, struct wined3d_conte
     struct shader_glsl_priv *priv = device->shader_priv;
 
     wined3d_shader_precompile_stop(); /* WINESKIN */
+    if (context) shader_glsl_free_object_pools(priv, wined3d_context_gl(context)->gl_info); /* WINESKIN */
     wine_rb_destroy(&priv->program_lookup, NULL, NULL);
     constant_free(&priv->pconst_heap);
     constant_free(&priv->vconst_heap);
