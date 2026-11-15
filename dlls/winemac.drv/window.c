@@ -81,27 +81,6 @@ static struct macdrv_window_features get_window_features_for_style(DWORD style, 
     return wf;
 }
 
-/* WINESKIN: whether a window asks for a frame (a caption or a sizing border) and draws one itself over the
- * whole window, with no non-client area left (WM_NCCALCSIZE): Steam, Chromium and Electron windows. Such a
- * window has the Mac's title bar, buttons and shadow for its style, above the frame it draws, as a window
- * whose frame Windows draws does. Not a window that covers a whole display (a game's borderless full
- * screen), nor a layered one. */
-static BOOL draws_own_frame(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
-{
-    MONITORINFO info = {sizeof(info)};
-    HMONITOR monitor;
-
-    if (!EqualRect(&data->rects.window, &data->rects.visible)) return FALSE;
-    if ((style & WS_CAPTION) != WS_CAPTION && !(style & WS_THICKFRAME)) return FALSE;
-    if (ex_style & WS_EX_LAYERED) return FALSE;
-    if ((monitor = NtUserMonitorFromRect(&data->rects.window, MONITOR_DEFAULTTONULL)) &&
-        NtUserGetMonitorInfo(monitor, &info) &&
-        data->rects.window.left <= info.rcMonitor.left && data->rects.window.top <= info.rcMonitor.top &&
-        data->rects.window.right >= info.rcMonitor.right && data->rects.window.bottom >= info.rcMonitor.bottom)
-        return FALSE;
-    return TRUE;
-}
-
 /***********************************************************************
  *              get_cocoa_window_features
  */
@@ -110,8 +89,11 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     struct macdrv_window_features wf = {0};
 
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
-    /* WINESKIN: see draws_own_frame() */
-    if (draws_own_frame(data, style, ex_style)) return get_window_features_for_style(style, ex_style, data->shaped);
+    /* WINESKIN: a window that draws its own frame over the whole window (no non-client area) but has the
+       style of a framed window (Steam, Chromium) has the desktop's shadow on Windows; it has the Mac's. */
+    if (EqualRect(&data->rects.window, &data->rects.visible) && !(ex_style & WS_EX_LAYERED) &&
+        ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
+        wf.shadow = TRUE;
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);
@@ -1628,6 +1610,92 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
 }
 
 
+/* WINESKIN: the layers a top-level window hosts for other processes' child windows (cocoa_remote_gl.m)
+ * are stacked as Windows paints those children: a child above its parent and above the siblings behind
+ * it. Layers are otherwise stacked in the order they arrive, and a child whose layer is made anew (its
+ * program makes a new swapchain when the window is resized) covered the children in front of it: Steam's
+ * window view, black where its store page goes, covered the store page. */
+static struct remote_layer
+{
+    HWND toplevel, child;
+    unsigned int context_id;
+} remote_layers[64];
+static pthread_mutex_t remote_layers_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Counts the windows painted in front of "target" in the tree of "node": front to back, a window's
+ * children before the window. */
+static BOOL count_windows_in_front(HWND node, HWND target, int *count, int depth)
+{
+    HWND child;
+
+    if (depth < 32)
+        for (child = NtUserGetWindowRelative(node, GW_CHILD); child; child = NtUserGetWindowRelative(child, GW_HWNDNEXT))
+            if (count_windows_in_front(child, target, count, depth + 1)) return TRUE;
+    if (node == target) return TRUE;
+    (*count)++;
+    return FALSE;
+}
+
+/* Stacks the layers a top-level window hosts; remote_layers_mutex is held. */
+static void stack_remote_layers(HWND toplevel, WineWindow *cocoa_window)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(remote_layers); i++)
+    {
+        int in_front = 0;
+
+        if (remote_layers[i].toplevel != toplevel) continue;
+        count_windows_in_front(toplevel, remote_layers[i].child, &in_front, 0);
+        TRACE("toplevel %p child %p context_id %u has %d windows in front\n", toplevel, remote_layers[i].child,
+              remote_layers[i].context_id, in_front);
+        macdrv_window_set_ca_layer_host_z(cocoa_window, remote_layers[i].context_id, -in_front);
+    }
+}
+
+/* Stacks the layers of a child window's top-level window again, when the child's place among its
+ * siblings changes. */
+static void restack_remote_layers(HWND child)
+{
+    HWND toplevel = NtUserGetAncestor(child, GA_ROOT);
+    WineWindow *cocoa_window;
+    unsigned int i, count = 0;
+
+    if (!toplevel || toplevel == child) return;
+    pthread_mutex_lock(&remote_layers_mutex);
+    for (i = 0; i < ARRAY_SIZE(remote_layers); i++) if (remote_layers[i].toplevel == toplevel) count++;
+    pthread_mutex_unlock(&remote_layers_mutex);
+    if (count < 2 || !(cocoa_window = macdrv_get_cocoa_window(toplevel, FALSE))) return;
+    pthread_mutex_lock(&remote_layers_mutex);
+    stack_remote_layers(toplevel, cocoa_window);
+    pthread_mutex_unlock(&remote_layers_mutex);
+}
+
+/* Records (child set) or forgets (child null) a hosted layer, and stacks the top-level window's layers. */
+static void order_remote_layers(HWND toplevel, WineWindow *cocoa_window, HWND child, unsigned int context_id)
+{
+    unsigned int i, free_slot = ARRAY_SIZE(remote_layers);
+
+    pthread_mutex_lock(&remote_layers_mutex);
+    for (i = 0; i < ARRAY_SIZE(remote_layers); i++)
+    {
+        if (remote_layers[i].context_id == context_id && remote_layers[i].toplevel == toplevel)
+            memset(&remote_layers[i], 0, sizeof(remote_layers[i]));
+        if (!remote_layers[i].toplevel && free_slot == ARRAY_SIZE(remote_layers)) free_slot = i;
+    }
+    if (child && cocoa_window)
+    {
+        if (free_slot < ARRAY_SIZE(remote_layers))
+        {
+            remote_layers[free_slot].toplevel = toplevel;
+            remote_layers[free_slot].child = child;
+            remote_layers[free_slot].context_id = context_id;
+        }
+        stack_remote_layers(toplevel, cocoa_window);
+    }
+    pthread_mutex_unlock(&remote_layers_mutex);
+}
+
 /**********************************************************************
  *              WindowMessage   (MACDRV.@)
  */
@@ -1654,7 +1722,11 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if ((data = get_win_data(hwnd)))
         {
             TRACE("WM_MACDRV_CREATE_REMOTE_LAYER context_id %u\n", (unsigned int)lp);
-            if (data->cocoa_window) macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
+            if (data->cocoa_window)
+            {
+                macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
+                order_remote_layers(hwnd, data->cocoa_window, (HWND)wp, (unsigned int)lp); /* WINESKIN */
+            }
             release_win_data(data);
         }
         return 0;
@@ -1663,6 +1735,7 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             TRACE("WM_MACDRV_RELEASE_REMOTE_LAYER context_id %u\n", (unsigned int)lp);
             if (data->cocoa_window) macdrv_window_release_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
+            order_remote_layers(hwnd, NULL, 0, (unsigned int)lp); /* WINESKIN */
             release_win_data(data);
         }
         return 0;
@@ -1682,6 +1755,13 @@ void macdrv_create_remote_layer(void* hwnd_ptr, unsigned int context_id)
 void macdrv_release_remote_layer(void* hwnd_ptr, unsigned int context_id)
 {
     NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_RELEASE_REMOTE_LAYER, 0, context_id);
+}
+
+
+/* WINESKIN: a layer for a child window, which order_remote_layers() stacks */
+void macdrv_create_remote_layer_of_child(void* hwnd_ptr, void* child, unsigned int context_id)
+{
+    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_CREATE_REMOTE_LAYER, (WPARAM)child, context_id);
 }
 
 
@@ -1739,6 +1819,8 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     struct macdrv_win_data *data;
     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     struct window_rects old_rects;
+
+    if (!(swp_flags & SWP_NOZORDER)) restack_remote_layers(hwnd); /* WINESKIN */
 
     if (!(data = get_win_data(hwnd))) return;
 

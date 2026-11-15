@@ -2421,6 +2421,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void)applicationDidBecomeActive:(NSNotification *)notification
     {
+        for (WineWindow* window in [NSApp windows]) /* WINESKIN: see -[WineWindow wineskin_updateShadow] */
+            if ([window isKindOfClass:[WineWindow class]]) [window wineskin_updateShadow];
         NSNumber* displayID;
         NSDictionary* modesToRealize = [latentDisplayModes autorelease];
 
@@ -2484,6 +2486,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         [self invalidateGotFocusEvents];
         macdrv_show_program_gamma(NO); /* WINESKIN */
+        for (WineWindow* window in [NSApp windows]) /* WINESKIN: see -[WineWindow wineskin_updateShadow] */
+            if ([window isKindOfClass:[WineWindow class]]) [window wineskin_updateShadow];
 
         event = macdrv_create_event(APP_DEACTIVATED, nil);
 

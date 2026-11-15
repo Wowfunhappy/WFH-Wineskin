@@ -47,6 +47,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
 typedef uint32_t CGSConnectionID;
 extern CGSConnectionID CGSMainConnectionID(void);
+/* WINESKIN: see -[WineWindow wineskin_updateShadow] */
+extern CGError CGSGetWindowShadowAndRimParameters(CGSConnectionID cid, CGWindowID wid, float *standardDeviation,
+                                                  float *density, int *offsetX, int *offsetY, unsigned int *flags);
+extern CGError CGSSetWindowShadowAndRimParameters(CGSConnectionID cid, CGWindowID wid, float standardDeviation,
+                                                  float density, int offsetX, int offsetY, unsigned int flags);
 
 typedef uint32_t CAContextID;
 
@@ -280,6 +285,7 @@ static BOOL wineskin_layer_views(void)
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
     - (void) removeCALayerHostView:(CAContextID)contextId;
+    - (void) setCALayerHostZ:(int)z forContextId:(CAContextID)contextId; /* WINESKIN */
 
 @end
 
@@ -795,8 +801,16 @@ static BOOL wineskin_layer_views(void)
         // [self.layer addSublayer:host];
         [superlayer addSublayer:host]; /* WINESKIN */
         [_caLayerHosts setObject:host forKey:@(contextId)];
-
         [(WineWindow*)self.window windowDidDrawContent];
+    }
+
+    /* WINESKIN: see order_remote_layers() */
+    - (void) setCALayerHostZ:(int)z forContextId:(CAContextID)contextId
+    {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [[_caLayerHosts objectForKey:@(contextId)] setZPosition:z];
+        [CATransaction commit];
     }
 
     - (void) removeCALayerHostView:(CAContextID)contextId
@@ -1268,6 +1282,28 @@ static BOOL wineskin_layer_views(void)
         }
     }
 
+    /* WINESKIN: the window server gives a titled window a large shadow while it is the key window of the
+       active application and a small one otherwise, and a borderless window one medium shadow always. A
+       borderless window with a shadow (a window that draws its own frame, as Steam's does) has the titled
+       windows' shadows, measured on 10.9: blur 26, density 0.6, 22 points down when active; blur 7,
+       density 0.44, 5 points down when not. Being the main window doesn't count: a window of Wine's stays
+       main when another of the program's windows takes the focus (Steam's friends list). */
+    - (void) wineskin_updateShadow
+    {
+        float sd, density;
+        int x, y;
+        unsigned int flags;
+        BOOL active;
+
+        if (![self hasShadow] || ([self styleMask] & NSTitledWindowMask) || [self windowNumber] <= 0) return;
+        if (CGSGetWindowShadowAndRimParameters(CGSMainConnectionID(), (CGWindowID)[self windowNumber], &sd, &density,
+                                               &x, &y, &flags) != kCGErrorSuccess)
+            return;
+        active = [NSApp isActive] && [self isKeyWindow];
+        CGSSetWindowShadowAndRimParameters(CGSMainConnectionID(), (CGWindowID)[self windowNumber],
+                                           active ? 26 : 7, active ? 0.6 : 0.44, 0, active ? 22 : 5, flags);
+    }
+
     - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
     {
         static const NSUInteger usedStyles = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
@@ -1319,6 +1355,7 @@ static BOOL wineskin_layer_views(void)
         resizable = wf->resizable;
         [self adjustFeaturesForState];
         [self setHasShadow:wf->shadow];
+        [self wineskin_updateShadow]; /* WINESKIN */
     }
 
     // Indicates if the window would be visible if the app were not hidden.
@@ -3155,6 +3192,7 @@ static BOOL wineskin_layer_views(void)
         if (event)
             [self flagsChanged:event];
 
+        [self wineskin_updateShadow]; /* WINESKIN */
         if (causing_becomeKeyWindow == self) return;
 
         [self wine_restoreInFullScreenSpace]; /* WINESKIN */
@@ -3294,6 +3332,7 @@ static BOOL wineskin_layer_views(void)
     {
         macdrv_event* event;
 
+        [self wineskin_updateShadow]; /* WINESKIN */
         if (causing_becomeKeyWindow) return;
 
         event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
@@ -4366,6 +4405,20 @@ void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int co
 
         if ([content_view isKindOfClass:[WineContentView class]])
             [(WineContentView*)content_view addCALayerHostViewWithContextId:context_id];
+    });
+}
+}
+
+/* WINESKIN: see order_remote_layers() */
+void macdrv_window_set_ca_layer_host_z(WineWindow *window, unsigned int context_id, int z)
+{
+@autoreleasepool
+{
+    OnMainThread(^{
+        NSView* content_view = [window contentView];
+
+        if ([content_view isKindOfClass:[WineContentView class]])
+            [(WineContentView*)content_view setCALayerHostZ:z forContextId:context_id];
     });
 }
 }
