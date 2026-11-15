@@ -787,6 +787,10 @@ static BOOL wineskin_layer_views(void)
         // host.frame = self.layer.bounds;
         host.frame = superlayer.bounds; /* WINESKIN */
         host.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        /* WINESKIN: a hosted layer gives its frame in Windows' coordinates, from the top-left corner of
+           the window's content (cocoa_remote_gl.m): a child window below the top stays in its place
+           (Steam's store page, 92 points down, showed 41 points too high with a black band below). */
+        host.geometryFlipped = YES;
 
         // [self.layer addSublayer:host];
         [superlayer addSublayer:host]; /* WINESKIN */
