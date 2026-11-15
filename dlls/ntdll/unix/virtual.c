@@ -1490,20 +1490,30 @@ static void delete_view( struct file_view *view ) /* [in] View */
  * 2400 pairs a second). Each pair maps the block and maps it back into the
  * reserved area, and each page's first write takes a zero-fill fault: 26
  * microseconds a pair for 80 KiB on macOS, and the threads doing it contend
- * for virtual_mutex. A released view of committed read-write memory of at most
- * 256 KiB stays mapped instead, in the views tree but hidden from find_view()
- * and from queries (as free memory), with its pages' protection cleared; an
- * allocation of the same size and protection without an address takes it
- * back and zeroes it. At most 32 are kept; the oldest is released for real
- * when another comes, and any that a fixed-address mapping overlaps is
- * released before the mapping. */
-#define RELEASED_VIEW_MAX_SIZE  (256 * 1024)
+ * for virtual_mutex. The Witness reserves 1.06 MiB, commits all of it and
+ * releases it, 20-40 times a second on its main thread, which spends 8% of
+ * its time in mmap() for it.
+ *
+ * A released view of read-write memory, all of it committed, of at most
+ * 2 MiB stays mapped instead, in the views tree but hidden from find_view()
+ * and from queries (as free memory), with its pages' protection cleared. An
+ * allocation without an address of the same size, committed read-write or
+ * reserved read-write, takes it back and zeroes it. Reserved, its pages stay
+ * accessible to the host until they are committed: made inaccessible, each
+ * would take a fault at its first write after the commit, which costs as much
+ * as the mapping that the reuse saves (192 us for 1.06 MiB). At most 32 views and
+ * 16 MiB are kept; the oldest are released for real to make room, and any
+ * that a fixed-address mapping overlaps is released before the mapping. */
+#define RELEASED_VIEW_MAX_SIZE  (2 * 1024 * 1024)
 #define RELEASED_VIEW_MAX_COUNT 32
+#define RELEASED_VIEW_MAX_TOTAL (16 * 1024 * 1024)
 static struct file_view *released_views[RELEASED_VIEW_MAX_COUNT];
 static unsigned int released_view_count;
+static size_t released_view_total;
 
 static void remove_released_view( unsigned int i )
 {
+    released_view_total -= released_views[i]->size;
     memmove( released_views + i, released_views + i + 1, (released_view_count - i - 1) * sizeof(*released_views) );
     --released_view_count;
 }
@@ -1514,19 +1524,23 @@ static BOOL keep_released_view( struct file_view *view )
     const unsigned int vprot = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
     BYTE page_vprot;
 
-    if (view->protect != vprot || view->size > RELEASED_VIEW_MAX_SIZE || (view->size & host_page_mask)) return FALSE;
+    if ((view->protect & ~VPROT_COMMITTED) != (VPROT_READ | VPROT_WRITE) || view->size > RELEASED_VIEW_MAX_SIZE
+            || (view->size & host_page_mask))
+        return FALSE;
     if (get_vprot_range_size( view->base, view->size, 0xff, &page_vprot ) != view->size || page_vprot != vprot)
         return FALSE;
-    if (released_view_count == RELEASED_VIEW_MAX_COUNT)
+    while (released_view_count == RELEASED_VIEW_MAX_COUNT
+           || (released_view_count && released_view_total + view->size > RELEASED_VIEW_MAX_TOTAL))
     {
         struct file_view *oldest = released_views[0];
 
         remove_released_view( 0 );
         delete_view( oldest );
     }
-    view->protect |= VPROT_RELEASED;
+    view->protect = vprot | VPROT_RELEASED;
     set_page_vprot( view->base, view->size, 0 );
     released_views[released_view_count++] = view;
+    released_view_total += view->size;
     return TRUE;
 }
 
@@ -1536,7 +1550,7 @@ static struct file_view *reuse_released_view( size_t size, unsigned int vprot )
 {
     unsigned int i;
 
-    if (vprot != (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE)) return NULL;
+    if ((vprot & ~VPROT_COMMITTED) != (VPROT_READ | VPROT_WRITE)) return NULL;
     for (i = released_view_count; i--;)
     {
         struct file_view *view = released_views[i];
@@ -4893,7 +4907,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
             /* WINESKIN: see keep_released_view() */
-            else if (!base && (type == MEM_COMMIT || type == (MEM_COMMIT | MEM_RESERVE)) && !limit_low
+            else if (!base && (type == MEM_COMMIT || type == MEM_RESERVE || type == (MEM_COMMIT | MEM_RESERVE)) && !limit_low
                      && !limit_high && !align && !attributes && (view = reuse_released_view( size, vprot )))
             {
                 reused = TRUE;
