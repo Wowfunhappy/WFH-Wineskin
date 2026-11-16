@@ -424,7 +424,8 @@ static DWORD start_local_service(const WCHAR *name, DWORD num, LPCWSTR *params)
 static HRESULT create_local_service(REFCLSID rclsid)
 {
     HRESULT hr;
-    WCHAR buf[CHARS_IN_GUID];
+    /* WCHAR buf[CHARS_IN_GUID]; */
+    WCHAR buf[257]; /* WINESKIN: a service name, up to 256 characters (the Google updater's has 41) */
     HKEY hkey;
     LONG r;
     DWORD type, sz;
@@ -451,12 +452,18 @@ static HRESULT create_local_service(REFCLSID rclsid)
          *        REG_MULTI_SZ here, but it's a REG_SZ for the services
          *        that I'm interested in for the moment.
          */
-        r = RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, NULL, &sz);
+        /* WINESKIN: the value is ServiceParameters (Windows' name; the Google updater's AppID has it) */
+        const WCHAR *params = L"ServiceParameters";
+
+        if (RegQueryValueExW(hkey, params, NULL, &type, NULL, &sz)) params = L"ServiceParams";
+        /* r = RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, NULL, &sz); */
+        r = RegQueryValueExW(hkey, params, NULL, &type, NULL, &sz);
         if (r == ERROR_SUCCESS && type == REG_SZ && sz)
         {
             args[0] = calloc(1, sz);
             num_args++;
-            RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, (LPBYTE)args[0], &sz);
+            /* RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, (LPBYTE)args[0], &sz); */
+            RegQueryValueExW(hkey, params, NULL, &type, (LPBYTE)args[0], &sz);
         }
         r = start_local_service(buf, num_args, (LPCWSTR *)args);
         if (r != ERROR_SUCCESS)
