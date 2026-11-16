@@ -746,9 +746,11 @@ static void shader_glsl_dump_program_source(const struct wined3d_gl_info *gl_inf
     for (i = 0; i < shader_count; ++i)
     {
         const char *ptr, *end, *line;
-        GLint tmp;
+        /* GLint tmp; */
+        GLint tmp = 0; /* WINESKIN: the query leaves it unset for a shader it doesn't know */
 
         GL_EXTCALL(glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &tmp));
+        if (tmp <= 0) continue; /* WINESKIN */
 
         if (source_size < tmp)
         {
@@ -4554,6 +4556,9 @@ static bool shader_glsl_scalar_op_guarded(const struct wined3d_shader_instructio
     const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
 
+    if (ins->handler_idx != WINED3DSIH_LOG && ins->handler_idx != WINED3DSIH_LOGP
+            && ins->handler_idx != WINED3DSIH_RCP && ins->handler_idx != WINED3DSIH_RSQ)
+        return false;
     if (dst_size > 1)
         shader_addline(buffer, "vec%u(", dst_size);
     switch (ins->handler_idx)
