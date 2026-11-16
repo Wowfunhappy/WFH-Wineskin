@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <pthread.h> /* WINESKIN */
 
 #ifdef HAVE_NETINET_IN_H
 # include <netinet/in.h>
@@ -106,7 +107,8 @@ static DNS_STATUS map_h_errno( int error )
     }
 }
 
-static NTSTATUS resolv_get_searchlist( void *args )
+/* static NTSTATUS resolv_get_searchlist( void *args ) */
+static NTSTATUS resolv_get_searchlist_unlocked( void *args ) /* WINESKIN: see resolv_mutex */
 {
     const struct get_searchlist_params *params = args;
     WCHAR *list = params->list;
@@ -147,7 +149,8 @@ static inline int filter( unsigned short sin_family, USHORT family )
 
 #ifdef HAVE_RES_GETSERVERS
 
-static NTSTATUS resolv_get_serverlist( void *args )
+/* static NTSTATUS resolv_get_serverlist( void *args ) */
+static NTSTATUS resolv_get_serverlist_unlocked( void *args ) /* WINESKIN: see resolv_mutex */
 {
     const struct get_serverlist_params *params = args;
     DNS_ADDR_ARRAY *addrs = params->addrs;
@@ -220,7 +223,8 @@ static NTSTATUS resolv_get_serverlist( void *args )
 
 #else
 
-static NTSTATUS resolv_get_serverlist( void *args )
+/* static NTSTATUS resolv_get_serverlist( void *args ) */
+static NTSTATUS resolv_get_serverlist_unlocked( void *args ) /* WINESKIN: see resolv_mutex */
 {
     const struct get_serverlist_params *params = args;
     DNS_ADDR_ARRAY *addrs = params->addrs;
@@ -287,7 +291,8 @@ static NTSTATUS resolv_get_serverlist( void *args )
 }
 #endif
 
-static NTSTATUS resolv_set_serverlist( void *args )
+/* static NTSTATUS resolv_set_serverlist( void *args ) */
+static NTSTATUS resolv_set_serverlist_unlocked( void *args ) /* WINESKIN: see resolv_mutex */
 {
     const IP4_ARRAY *addrs = args;
     int i;
@@ -309,7 +314,8 @@ static NTSTATUS resolv_set_serverlist( void *args )
     return ERROR_SUCCESS;
 }
 
-static NTSTATUS resolv_query( void *args )
+/* static NTSTATUS resolv_query( void *args ) */
+static NTSTATUS resolv_query_unlocked( void *args ) /* WINESKIN: see resolv_mutex */
 {
     const struct query_params *params = args;
     DNS_STATUS ret = ERROR_SUCCESS;
@@ -362,6 +368,26 @@ static NTSTATUS get_hostinfo( void *args )
 
     return ERROR_SUCCESS;
 }
+
+/* WINESKIN: on macOS _res is one structure for the process (glibc has one per thread), and res_init()
+ * fills it in place: a thread reading the search list while another initializes or changes it read
+ * DNS server addresses as string pointers and faulted in strlen() (Chrome asks from 8 threads at once
+ * at startup, through GetAdaptersAddresses()). Every use of _res holds this mutex. */
+static pthread_mutex_t resolv_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#define RESOLV_LOCKED(name) \
+    static NTSTATUS name( void *args ) \
+    { \
+        NTSTATUS status; \
+        pthread_mutex_lock( &resolv_mutex ); \
+        status = name##_unlocked( args ); \
+        pthread_mutex_unlock( &resolv_mutex ); \
+        return status; \
+    }
+RESOLV_LOCKED(resolv_get_searchlist)
+RESOLV_LOCKED(resolv_get_serverlist)
+RESOLV_LOCKED(resolv_set_serverlist)
+RESOLV_LOCKED(resolv_query)
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
