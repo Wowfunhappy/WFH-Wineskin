@@ -35,6 +35,21 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(security);
 
+/* WINESKIN: Chrome registers the SIDs of its AppContainer sandboxes (and CHECKs that it can: its
+ * browser process died minutes after it started). Wine keeps no registry of AppContainers; the
+ * registration only succeeds. */
+HRESULT WINAPI AppContainerRegisterSid( PSID sid, const WCHAR *moniker, const WCHAR *display_name )
+{
+    FIXME( "%p, %s, %s: semi-stub\n", sid, debugstr_w(moniker), debugstr_w(display_name) );
+    return S_OK;
+}
+
+HRESULT WINAPI AppContainerUnregisterSid( PSID sid )
+{
+    FIXME( "%p: semi-stub\n", sid );
+    return S_OK;
+}
+
 
 /******************************************************************************
  * SID functions

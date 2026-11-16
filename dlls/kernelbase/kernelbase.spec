@@ -41,7 +41,9 @@
 # @ stub AppContainerLookupDisplayNameMrtReference
 # @ stub AppContainerLookupMoniker
 # @ stub AppContainerRegisterSid
+@ stdcall AppContainerRegisterSid(ptr wstr wstr) # WINESKIN
 # @ stub AppContainerUnregisterSid
+@ stdcall AppContainerUnregisterSid(ptr) # WINESKIN
 # @ stub AppPolicyGetClrCompat
 # @ stub AppPolicyGetCreateFileAccess
 # @ stub AppPolicyGetLifecycleManagement
