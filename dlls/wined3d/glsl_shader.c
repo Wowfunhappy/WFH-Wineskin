@@ -4437,7 +4437,10 @@ static void PRINTF_ATTR(9, 10) shader_glsl_gen_sample_code(const struct wined3d_
     va_list args;
     int ret;
 
-    shader_glsl_swizzle_to_str(swizzle, FALSE, ins->dst[0].write_mask, dst_swizzle);
+    /* WINESKIN: a scalar destination (oDepth) has no write mask of its own: its component 0, as
+     * shader_glsl_get_write_mask() takes it (PPSSPP's "sample oDepth, ..." gave "texture(...).", a syntax error) */
+    shader_glsl_swizzle_to_str(swizzle, FALSE, shader_is_scalar(&ins->dst[0].reg)
+            ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
 
     /* If ARB_texture_swizzle is supported we don't need to do anything here.
      * We actually rely on it for vertex shaders and SM4+. */
@@ -7142,7 +7145,8 @@ static void shader_glsl_gen_sample_c_lz_emulation(const struct wined3d_shader_in
 
     WARN("Emitting textureGrad() for sample_c_lz.\n");
 
-    shader_glsl_swizzle_to_str(WINED3DSP_NOSWIZZLE, FALSE, ins->dst[0].write_mask, dst_swizzle);
+    shader_glsl_swizzle_to_str(WINED3DSP_NOSWIZZLE, FALSE, shader_is_scalar(&ins->dst[0].reg) /* WINESKIN */
+            ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
     shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, sample_function->data_type);
     shader_addline(buffer, "vec4(textureGrad%s(%s_sampler%u, vec%u(%s, %s), vec%u(0.0), vec%u(0.0)",
             sample_function->offset_size ? "Offset" : "",
@@ -7246,7 +7250,8 @@ static void shader_glsl_gather4(const struct wined3d_shader_instruction *ins)
     }
     shader_glsl_get_coord_size(resource_info->type, &coord_size, &offset_size);
 
-    shader_glsl_swizzle_to_str(ins->src[resource_param_idx].swizzle, FALSE, ins->dst[0].write_mask, dst_swizzle);
+    shader_glsl_swizzle_to_str(ins->src[resource_param_idx].swizzle, FALSE, shader_is_scalar(&ins->dst[0].reg) /* WINESKIN */
+            ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
     shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, resource_info->data_type);
 
     shader_glsl_add_src_param(ins, &ins->src[0], wined3d_mask_from_size(coord_size), &coord_param);
