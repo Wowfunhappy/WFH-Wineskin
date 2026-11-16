@@ -2196,6 +2196,14 @@ NTSTATUS d3dkmt_swapchain_create_remote( HWND hwnd, SIZE *size, D3DKMT_HANDLE *l
 
     if (!(toplevel = NtUserGetAncestor( hwnd, GA_ROOT ))) return STATUS_GRAPHICS_PRESENT_INVALID_WINDOW;
     if (is_current_process_window( hwnd ) && is_current_process_window( toplevel )) return STATUS_NOT_IMPLEMENTED;
+#ifdef __APPLE__
+    /* WINESKIN: a swapchain in the window's process has nothing to show the frames with
+     * (present_opengl_swapchain() is empty), and winemac shows another process's window's frames
+     * itself (cocoa_remote_gl.m). Making one has the owner create a drawable for the window that
+     * nothing draws, waits on the owner's thread at each present, and resizes the framebuffer at the
+     * present, which is after the program has drawn the frame into it. */
+    return STATUS_NOT_IMPLEMENTED;
+#endif
     if (!get_client_rect( hwnd, &rect, get_dpi_for_window( hwnd ) )) return STATUS_GRAPHICS_PRESENT_INVALID_WINDOW;
 
     /* FIXME: Sending a message isn't ideal as some window may not be actively processing messages. Use a timeout to workaround
