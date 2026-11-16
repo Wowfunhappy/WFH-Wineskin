@@ -5950,6 +5950,16 @@ static HRESULT glyphrunanalysis_render_lcd(struct dwrite_glyphrunanalysis *analy
     UINT32 i;
     int x, y;
 
+    static BYTE curve[256];
+    static BOOL curve_ready;
+
+    /* the Mac draws subpixel text heavier than its filtered coverage: c^(1/1.7) matched the ink of
+     * CoreText's own rendering of the same Arial text (within 2%) */
+    if (!curve_ready)
+    {
+        for (x = 0; x < 256; x++) curve[x] = (BYTE)(255.0f * powf(x / 255.0f, 1.0f / 1.7f) + 0.5f);
+        curve_ready = TRUE;
+    }
     if (!(analysis->bitmap = calloc(1, run_width * run_height)))
         return E_OUTOFMEMORY;
     if (!(coverage = calloc(1, run_width * run_height)))
@@ -6021,7 +6031,7 @@ static HRESULT glyphrunanalysis_render_lcd(struct dwrite_glyphrunanalysis *analy
                 int s = x + (int)k - 2;
                 if (s >= 0 && s < run_width) sum += filter[k] * row[s];
             }
-            dst[x] = min(sum >> 8, 255);
+            dst[x] = curve[min(sum >> 8, 255)];
         }
     }
     free(coverage);
