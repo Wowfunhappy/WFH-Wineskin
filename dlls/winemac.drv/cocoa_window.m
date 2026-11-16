@@ -285,7 +285,6 @@ static BOOL wineskin_layer_views(void)
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
     - (void) removeCALayerHostView:(CAContextID)contextId;
-    - (void) setCALayerHostZ:(int)z forContextId:(CAContextID)contextId; /* WINESKIN */
 
 @end
 
@@ -802,15 +801,6 @@ static BOOL wineskin_layer_views(void)
         [superlayer addSublayer:host]; /* WINESKIN */
         [_caLayerHosts setObject:host forKey:@(contextId)];
         [(WineWindow*)self.window windowDidDrawContent];
-    }
-
-    /* WINESKIN: see order_remote_layers() */
-    - (void) setCALayerHostZ:(int)z forContextId:(CAContextID)contextId
-    {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        [[_caLayerHosts objectForKey:@(contextId)] setZPosition:z];
-        [CATransaction commit];
     }
 
     - (void) removeCALayerHostView:(CAContextID)contextId
@@ -4405,20 +4395,6 @@ void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int co
 
         if ([content_view isKindOfClass:[WineContentView class]])
             [(WineContentView*)content_view addCALayerHostViewWithContextId:context_id];
-    });
-}
-}
-
-/* WINESKIN: see order_remote_layers() */
-void macdrv_window_set_ca_layer_host_z(WineWindow *window, unsigned int context_id, int z)
-{
-@autoreleasepool
-{
-    OnMainThread(^{
-        NSView* content_view = [window contentView];
-
-        if ([content_view isKindOfClass:[WineContentView class]])
-            [(WineContentView*)content_view setCALayerHostZ:z forContextId:context_id];
     });
 }
 }

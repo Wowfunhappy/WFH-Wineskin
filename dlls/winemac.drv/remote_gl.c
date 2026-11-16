@@ -69,8 +69,7 @@ void macdrv_remote_gl_update(struct macdrv_client_surface *surface)
         surface->remote_toplevel = client->toplevel;
         TRACE("%s toplevel %p (pid %04x) context id %u\n", debugstr_client_surface(client), client->toplevel,
               (int)pid, macdrv_remote_gl_context_id(surface->remote));
-        /* WINESKIN: with the child window, for the owner to stack the layer (order_remote_layers()) */
-        macdrv_create_remote_layer_of_child(client->toplevel, client->hwnd, macdrv_remote_gl_context_id(surface->remote));
+        macdrv_create_remote_layer(client->toplevel, macdrv_remote_gl_context_id(surface->remote));
     }
 
     width = client->virtual_rect.right - client->virtual_rect.left;

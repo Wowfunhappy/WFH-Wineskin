@@ -896,26 +896,16 @@ static void create_framebuffer( struct opengl_drawable *drawable, GLuint *fbo, S
     ret = funcs->p_glCheckFramebufferStatus( GL_FRAMEBUFFER );
     if (ret != GL_FRAMEBUFFER_COMPLETE) ERR( "glCheckFramebufferStatus returned %#x\n", ret );
 
-    /* WINESKIN: new storage holds whatever the GPU's memory held (other programs' pictures), and a window
-     * can be presented before its program draws all of it; it starts black. */
-    if (ret == GL_FRAMEBUFFER_COMPLETE)
+    /* WINESKIN: a framebuffer object keeps its own draw and read buffers, for every context that binds it
+     * (OS X shares framebuffer objects), and a new one has its first attachment, the front buffer. A
+     * window with a back buffer starts with the back buffer, as its program expects: opengl32 selects a
+     * buffer when the program does or after a swap, so the first frame drawn into a new framebuffer went
+     * to the front buffer and the swap presented the back buffer, which nothing had drawn (a window
+     * presented once, like Chromium's menus, showed undrawn storage). */
+    if (ret == GL_FRAMEBUFFER_COMPLETE && drawable->doublebuffer)
     {
-        funcs->p_glDisable( GL_SCISSOR_TEST );
-        funcs->p_glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
-        funcs->p_glClearColor( 0, 0, 0, 1 );
-        for (GLuint i = 0; i < count; i++)
-        {
-            funcs->p_glDrawBuffer( GL_COLOR_ATTACHMENT0 + i );
-            funcs->p_glClear( GL_COLOR_BUFFER_BIT );
-        }
-        /* A framebuffer object keeps its own draw and read buffers, for every context that binds it
-         * (OS X shares framebuffer objects), and a new one has its first attachment, the front buffer.
-         * A window with a back buffer starts with the back buffer, as its program expects: opengl32
-         * selects a buffer when the program does or after a swap, so the first frame drawn into a new
-         * framebuffer went to the front buffer and the swap presented the empty back buffer (a window
-         * presented once, like Chromium's menus, stayed empty). */
-        funcs->p_glDrawBuffer( drawable->doublebuffer ? GL_COLOR_ATTACHMENT1 : GL_COLOR_ATTACHMENT0 );
-        funcs->p_glReadBuffer( drawable->doublebuffer ? GL_COLOR_ATTACHMENT1 : GL_COLOR_ATTACHMENT0 );
+        funcs->p_glDrawBuffer( GL_COLOR_ATTACHMENT1 );
+        funcs->p_glReadBuffer( GL_COLOR_ATTACHMENT1 );
     }
 }
 

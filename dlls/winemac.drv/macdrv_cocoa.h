@@ -609,8 +609,6 @@ extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned
 extern void macdrv_window_release_ca_layer_host_view(WineWindow *window, unsigned int context_id);
 extern void macdrv_create_remote_layer(void* hwnd, unsigned int context_id);
 extern void macdrv_release_remote_layer(void* hwnd, unsigned int context_id);
-extern void macdrv_window_set_ca_layer_host_z(WineWindow *window, unsigned int context_id, int z); /* WINESKIN */
-extern void macdrv_create_remote_layer_of_child(void* hwnd, void* child, unsigned int context_id); /* WINESKIN */
 /* WINESKIN: OpenGL in a child window of another process's window (cocoa_remote_gl.m) */
 extern WineRemoteGLSurface *macdrv_remote_gl_create(void);
 extern unsigned int macdrv_remote_gl_context_id(WineRemoteGLSurface *remote);
