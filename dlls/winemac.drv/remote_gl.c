@@ -113,7 +113,9 @@ void macdrv_remote_gl_update(struct macdrv_client_surface *surface)
     DWORD pid = 0;
     int width, height;
 
-    if (client->toplevel == client->hwnd || !NtUserGetWindowThread(client->toplevel, &pid) ||
+    /* the top-level window itself too: Chrome's GPU process draws into the browser's window, and into
+     * its pop-ups (with --in-process-gpu, the browser process draws them itself) */
+    if (!NtUserGetWindowThread(client->toplevel, &pid) ||
         pid == HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess))
     {
         remote_gl_release(surface);
