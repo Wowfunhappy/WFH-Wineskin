@@ -4601,15 +4601,43 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
 /***********************************************************************
  *           virtual_locked_recvmsg
  */
+#ifdef __APPLE__
+/* WINESKIN: whether a receive buffer has write-watched pages (a hint: read without the lock) */
+static BOOL iov_has_write_watch( const struct msghdr *hdr )
+{
+    size_t i, j, size;
+    char *addr;
+
+    for (i = 0; i < hdr->msg_iovlen; i++)
+    {
+        if (!hdr->msg_iov[i].iov_len) continue;
+        addr = ROUND_ADDR( hdr->msg_iov[i].iov_base, host_page_mask );
+        size = ROUND_SIZE( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, host_page_mask );
+        for (j = 0; j < size; j += host_page_size)
+            if (get_host_page_vprot( addr + j ) & VPROT_WRITEWATCH) return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
 {
     sigset_t sigset;
     size_t i;
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
+    ssize_t ret; /* WINESKIN: assigned below */
 
-    ssize_t ret = recvmsg( fd, hdr, flags );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+#ifdef __APPLE__
+    /* WINESKIN: macOS's recvmsg into a read-only buffer can fail with EFAULT after taking the data (TCP, a
+     * buffer of some pages), which the retry below then misses for good: a write-watched buffer gets write
+     * access before the first recvmsg. */
+    if (use_kernel_writewatch || !iov_has_write_watch( hdr ))
+#endif
+    {
+        ret = recvmsg( fd, hdr, flags );
+        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+    }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     for (i = 0; i < hdr->msg_iovlen; i++)
