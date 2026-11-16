@@ -34,6 +34,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
 /* WINESKIN: see macdrv_SetWindowText */
 static const WCHAR untitled_propW[] = {'_','_','w','i','n','e','_','m','a','c','_','u','n','t','i','t','l','e','d',0};
+/* WINESKIN: set by dwmapi's DwmExtendFrameIntoClientArea() for a window made all glass; the window gets
+ * per-pixel alpha (see remote_gl.c for windows another process draws into) */
+const WCHAR macdrv_dwm_glass_propW[] = {'_','_','w','i','n','e','_','d','w','m','_','g','l','a','s','s',0};
 
 
 static pthread_mutex_t win_data_mutex;
@@ -282,6 +285,14 @@ static void set_cocoa_window_properties(struct macdrv_win_data *data)
     macdrv_set_cocoa_window_state(data->cocoa_window, &state);
     if (state.minimized_valid)
         data->minimized = state.minimized;
+
+    /* WINESKIN: see macdrv_dwm_glass_propW */
+    if (!data->dwm_glass != !NtUserGetProp(data->hwnd, macdrv_dwm_glass_propW))
+    {
+        data->dwm_glass = !data->dwm_glass;
+        TRACE("window %p/%p glass %d\n", data->hwnd, data->cocoa_window, data->dwm_glass);
+        macdrv_window_use_per_pixel_alpha(data->cocoa_window, data->per_pixel_alpha || data->dwm_glass);
+    }
 }
 
 
@@ -323,7 +334,8 @@ static void sync_window_opacity(struct macdrv_win_data *data, BYTE alpha,
     if (!data->per_pixel_alpha != !per_pixel_alpha)
     {
         TRACE("setting window %p/%p per-pixel-alpha to %d\n", data->hwnd, data->cocoa_window, per_pixel_alpha);
-        macdrv_window_use_per_pixel_alpha(data->cocoa_window, per_pixel_alpha);
+        /* macdrv_window_use_per_pixel_alpha(data->cocoa_window, per_pixel_alpha); */
+        macdrv_window_use_per_pixel_alpha(data->cocoa_window, per_pixel_alpha || data->dwm_glass); /* WINESKIN */
         data->per_pixel_alpha = per_pixel_alpha;
     }
 }

@@ -215,6 +215,26 @@ void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect frame, in
 }
 
 /***********************************************************************
+ *              macdrv_remote_gl_set_opaque
+ *
+ * Whether the layer is opaque, on black, or shows its frames' alpha.
+ */
+void macdrv_remote_gl_set_opaque(WineRemoteGLSurface *remote, bool opaque)
+{
+@autoreleasepool
+{
+    OnMainThread(^{
+        if (remote->layer.opaque == opaque) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        remote->layer.opaque = opaque;
+        remote->layer.backgroundColor = opaque ? CGColorGetConstantColor(kCGColorBlack) : NULL;
+        [CATransaction commit];
+    });
+}
+}
+
+/***********************************************************************
  *              macdrv_remote_gl_make_current
  *
  * Makes the context current, without a drawable, to present to the surface.

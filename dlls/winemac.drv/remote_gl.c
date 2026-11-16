@@ -139,6 +139,8 @@ void macdrv_remote_gl_update(struct macdrv_client_surface *surface)
           wine_dbgstr_rect(&client->monitor_rect), width, height);
     macdrv_remote_gl_set_geometry(surface->remote, cgrect_from_rect(client->monitor_rect), width, height,
                                   !NtUserIsWindowVisible(client->hwnd));
+    /* the frames' alpha shows through in a window made glass (window.c's macdrv_dwm_glass_propW) */
+    macdrv_remote_gl_set_opaque(surface->remote, !NtUserGetProp(client->toplevel, macdrv_dwm_glass_propW));
 }
 
 /***********************************************************************

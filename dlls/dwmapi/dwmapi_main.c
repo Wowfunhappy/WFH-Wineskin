@@ -66,10 +66,30 @@ HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
 /**********************************************************************
  *           DwmExtendFrameIntoClientArea    (DWMAPI.@)
  */
+/* WINESKIN: negative margins make the whole window a "sheet of glass": the alpha of what the program
+ * draws shows the desktop behind it (Chrome's bubbles draw their rounded corners and shadows so; without
+ * it they have a black frame). The window gets the __wine_dwm_glass property, which the Mac driver gives
+ * per-pixel alpha, and a frame change, which makes the driver look at it. Other margins (glass along the
+ * edges, for the frame of the window) are not implemented. */
 HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
 {
-    FIXME("(%p, %p) stub\n", hwnd, margins);
+    /* WINESKIN: see above */
+    static const WCHAR glassW[] = L"__wine_dwm_glass";
+    BOOL glass;
 
+    /* FIXME("(%p, %p) stub\n", hwnd, margins); */
+    if (!margins) return E_INVALIDARG;
+    TRACE("(%p, %d %d %d %d)\n", hwnd, margins->cxLeftWidth, margins->cxRightWidth,
+          margins->cyTopHeight, margins->cyBottomHeight);
+    if (!IsWindow(hwnd)) return E_HANDLE;
+
+    glass = margins->cxLeftWidth < 0 || margins->cxRightWidth < 0 ||
+            margins->cyTopHeight < 0 || margins->cyBottomHeight < 0;
+    if (!glass == !GetPropW(hwnd, glassW)) return S_OK;
+    if (glass) SetPropW(hwnd, glassW, (HANDLE)1);
+    else RemovePropW(hwnd, glassW);
+    SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                 SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     return S_OK;
 }
 
