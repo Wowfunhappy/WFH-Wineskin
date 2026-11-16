@@ -181,6 +181,8 @@ static unsigned int type_memsize(ITypeInfo *typeinfo, TYPEDESC *desc, unsigned i
     case VT_PTR:
     case VT_UNKNOWN:
     case VT_DISPATCH:
+    case VT_LPSTR:  /* WINESKIN: see write_type_tfs() */
+    case VT_LPWSTR:
         size = align = sizeof(void *);
         break;
     case VT_VARIANT:
@@ -806,6 +808,16 @@ static size_t write_type_tfs(ITypeInfo *typeinfo, unsigned char *str,
         return write_pointer_tfs(typeinfo, str, len, desc->lptdesc, toplevel, onstack);
     case VT_CARRAY:
         return write_array_tfs(typeinfo, str, len, desc->lpadesc);
+    case VT_LPSTR:
+    case VT_LPWSTR:
+        /* WINESKIN: a string, as MIDL writes a [unique, string] char or wchar_t pointer (Google's
+         * updater has LPWSTR parameters in the interfaces Chrome's installer calls across processes) */
+        off = *len;
+        WRITE_CHAR(str, *len, FC_UP);
+        WRITE_CHAR(str, *len, FC_SIMPLE_POINTER);
+        WRITE_CHAR(str, *len, desc->vt == VT_LPWSTR ? FC_C_WSTRING : FC_C_CSTRING);
+        WRITE_CHAR(str, *len, FC_PAD);
+        return off;
     case VT_USERDEFINED:
         ITypeInfo_GetRefTypeInfo(typeinfo, desc->hreftype, &refinfo);
         ITypeInfo_GetTypeAttr(refinfo, &attr);
@@ -872,6 +884,8 @@ static unsigned int get_stack_size(ITypeInfo *typeinfo, TYPEDESC *desc, unsigned
     case VT_UNKNOWN:
     case VT_DISPATCH:
     case VT_CARRAY:
+    case VT_LPSTR:  /* WINESKIN: see write_type_tfs() */
+    case VT_LPWSTR:
         byval = 0;
         break;
     case VT_VARIANT:
@@ -1016,6 +1030,8 @@ static HRESULT get_param_info(ITypeInfo *typeinfo, TYPEDESC *tdesc, int is_in,
     case VT_UNKNOWN:
     case VT_DISPATCH:
     case VT_CARRAY:
+    case VT_LPSTR:  /* WINESKIN: see write_type_tfs() */
+    case VT_LPWSTR:
         *flags |= MustFree;
         break;
     case VT_PTR:
