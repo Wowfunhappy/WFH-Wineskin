@@ -298,6 +298,11 @@ struct sock
     unsigned int        reset : 1;   /* did we get a TCP reset? */
     unsigned int        reuseaddr : 1; /* winsock SO_REUSEADDR option value */
     unsigned int        exclusiveaddruse : 1; /* winsock SO_EXCLUSIVEADDRUSE option value */
+    /* WINESKIN: IP_DONTFRAGMENT where the host has no such option (ntdll passes it here) */
+    unsigned int        dontfragment : 1; /* value set */
+    unsigned int        dontfragment_set : 1; /* has it been set? */
+    unsigned int        connect_tried : 1; /* WINESKIN: a connect was attempted (renew_stream_socket) */
+    unsigned int        user_bound : 1; /* WINESKIN: bound by the program (renew_stream_socket) */
 };
 
 static int is_tcp_socket( struct sock *sock )
@@ -1417,6 +1422,9 @@ static void sock_poll_event( struct fd *fd, int event )
             sock->state = SOCK_CONNECTED;
             sock->connect_time = current_time;
             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
+#ifdef __APPLE__
+            allow_fd_caching( sock->fd ); /* WINESKIN: see renew_stream_socket */
+#endif
         }
         break;
 
@@ -1795,6 +1803,10 @@ static struct sock *create_socket(void)
     sock->reset = 0;
     sock->reuseaddr = 0;
     sock->exclusiveaddruse = 0;
+    sock->dontfragment = 0; /* WINESKIN */
+    sock->dontfragment_set = 0; /* WINESKIN */
+    sock->connect_tried = 0; /* WINESKIN */
+    sock->user_bound = 0; /* WINESKIN */
     sock->rcvbuf = 0;
     sock->sndbuf = 0;
     sock->rcvtimeo = 0;
@@ -2048,6 +2060,54 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
     return 0;
 }
 
+#ifdef __APPLE__
+/* WINESKIN: Windows lets a stream socket connect again after a failed connect; on BSD the socket is spent
+ * (connect gives EINVAL), so a retrying program never connects. Such a socket gets a new unix socket, with
+ * the options it had and the address the program bound it to. Its fd is only cached once connected, so no
+ * process keeps the old one. Returns non-zero (error set) on failure. */
+static int renew_stream_socket( struct sock *sock )
+{
+    static const struct { int level, name; } options[] =
+    {
+        {SOL_SOCKET, SO_KEEPALIVE}, {SOL_SOCKET, SO_OOBINLINE}, {SOL_SOCKET, SO_REUSEPORT},
+        {SOL_SOCKET, SO_RCVBUF}, {SOL_SOCKET, SO_SNDBUF}, {IPPROTO_TCP, TCP_NODELAY},
+        {IPPROTO_IP, IP_TOS}, {IPPROTO_IP, IP_TTL}, {IPPROTO_IPV6, IPV6_UNICAST_HOPS},
+    };
+    int values[ARRAY_SIZE(options)], have[ARRAY_SIZE(options)];
+    unsigned int rcvbuf = sock->rcvbuf, sndbuf = sock->sndbuf;
+    union unix_sockaddr bound;
+    socklen_t len, bound_len = sizeof(bound);
+    struct linger linger;
+    int old_fd = get_unix_fd( sock->fd ), have_linger, have_bound = 0, fd;
+    unsigned int i;
+
+    if (old_fd == -1) return -1;
+    for (i = 0; i < ARRAY_SIZE(options); i++)
+    {
+        len = sizeof(values[i]);
+        have[i] = !getsockopt( old_fd, options[i].level, options[i].name, &values[i], &len );
+    }
+    len = sizeof(linger);
+    have_linger = !getsockopt( old_fd, SOL_SOCKET, SO_LINGER, &linger, &len );
+    if (sock->user_bound) have_bound = !getsockname( old_fd, &bound.addr, &bound_len );
+
+    if (init_socket( sock, sock->family, sock->type, sock->proto )) return -1;
+    fd = get_unix_fd( sock->fd );
+    sock->rcvbuf = rcvbuf;
+    sock->sndbuf = sndbuf;
+    for (i = 0; i < ARRAY_SIZE(options); i++)
+        if (have[i]) setsockopt( fd, options[i].level, options[i].name, &values[i], sizeof(values[i]) );
+    if (have_linger) setsockopt( fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) );
+    if (have_bound && bind( fd, &bound.addr, bound_len ) < 0)
+    {
+        set_error( sock_get_ntstatus( errno ) );
+        return -1;
+    }
+    sock->bound = sock->user_bound;
+    return 0;
+}
+#endif
+
 /* accepts a socket and inits it */
 static int accept_new_fd( struct sock *sock )
 {
@@ -2103,6 +2163,8 @@ static struct sock *accept_socket( struct sock *sock )
         acceptsock->message             = sock->message;
         acceptsock->reuseaddr           = sock->reuseaddr;
         acceptsock->exclusiveaddruse    = sock->exclusiveaddruse;
+        acceptsock->dontfragment        = sock->dontfragment; /* WINESKIN */
+        acceptsock->dontfragment_set    = sock->dontfragment_set; /* WINESKIN */
         acceptsock->sndbuf              = sock->sndbuf;
         acceptsock->rcvbuf              = sock->rcvbuf;
         acceptsock->sndtimeo            = sock->sndtimeo;
@@ -2723,6 +2785,15 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             set_error( STATUS_INVALID_ADDRESS );
             return;
         }
+#ifdef __APPLE__
+        /* WINESKIN: see renew_stream_socket */
+        if (sock->type == WS_SOCK_STREAM && sock->connect_tried)
+        {
+            if (renew_stream_socket( sock )) return;
+            unix_fd = get_unix_fd( sock->fd );
+        }
+        if (sock->type == WS_SOCK_STREAM) sock->connect_tried = 1;
+#endif
         if (sock->state == SOCK_UNCONNECTED) /* clear events */
         {
             sock->pending_events &= ~AFD_POLL_CONNECT_ERR;
@@ -2770,6 +2841,10 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
 
         /* a connected or connecting socket can no longer be accepted into */
+#ifdef __APPLE__
+        /* WINESKIN: a stream socket's fd is cached once connected (renew_stream_socket) */
+        if (sock->type != WS_SOCK_STREAM || !ret)
+#endif
         allow_fd_caching( sock->fd );
 
         unix_len = sizeof(unix_addr);
@@ -3123,6 +3198,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
 
         sock->bound = 1;
+        sock->user_bound = 1; /* WINESKIN */
 
         unix_len = sizeof(bind_addr);
         if (!getsockname( unix_fd, &bind_addr.addr, &unix_len ))
@@ -3484,6 +3560,40 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 
         reuse = sock->reuseaddr;
         set_reply_data( &reuse, min( sizeof(reuse), get_reply_max_size() ));
+        return;
+    }
+
+    /* WINESKIN: IP_DONTFRAGMENT on a host without a per-socket option for it (macOS before 10.12: ntdll
+     * passes the ioctls here). Until set, the value is what the host does: TCP sets DF (path MTU discovery),
+     * other sockets don't -- also Windows' defaults. A value set is kept and read back; the host can't apply it. */
+    case IOCTL_AFD_WINE_GET_IP_DONTFRAGMENT:
+    {
+        DWORD value;
+
+        if (get_reply_max_size() < sizeof(value))
+        {
+            set_error( STATUS_BUFFER_TOO_SMALL );
+            return;
+        }
+        value = sock->dontfragment_set ? sock->dontfragment : (sock->type == WS_SOCK_STREAM);
+        set_reply_data( &value, sizeof(value) );
+        return;
+    }
+
+    case IOCTL_AFD_WINE_SET_IP_DONTFRAGMENT:
+    {
+        if (get_req_data_size() < sizeof(DWORD))
+        {
+            set_error( STATUS_BUFFER_TOO_SMALL );
+            return;
+        }
+        sock->dontfragment = !!*(const DWORD *)get_req_data();
+        sock->dontfragment_set = 1;
+        if (sock->dontfragment != (sock->type == WS_SOCK_STREAM))
+        {
+            static int once;
+            if (!once++) fprintf( stderr, "wineserver: IP_DONTFRAGMENT kept for sockets; the host can't apply it\n" );
+        }
         return;
     }
 
@@ -4045,6 +4155,12 @@ DECL_HANDLER(send_socket)
         timeout = (timeout_t)sock->sndtimeo * -10000;
 
     if (bind_errno) status = sock_get_ntstatus( bind_errno );
+#ifdef __APPLE__
+    /* WINESKIN: a stream socket that isn't connected (or connecting) can't send: WSAENOTCONN, as on Windows.
+     * BSD's poll gives such a socket no events at all (Linux: POLLOUT|POLLHUP), so the send would wait forever. */
+    else if (sock->type == WS_SOCK_STREAM && (sock->state == SOCK_UNCONNECTED || sock->state == SOCK_LISTENING))
+        status = STATUS_INVALID_CONNECTION;
+#endif
     else if (sock->wr_shutdown) status = STATUS_PIPE_DISCONNECTED;
     else if (!async_queue_has_waiting_asyncs( &sock->write_q ))
     {

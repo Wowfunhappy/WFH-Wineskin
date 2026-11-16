@@ -1561,6 +1561,78 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
 }
 
 
+#ifdef __APPLE__
+/* WINESKIN: ws2_32 counts on Linux's socket option semantics; BSD's differ:
+ * - a boolean option reads back as its flag bit (SO_KEEPALIVE 8, SO_OOBINLINE 0x100, TCP_NODELAY 4) -- Linux and
+ *   Windows give 1;
+ * - a byte-valued IP option (TTL, TOS, multicast TTL/loop) takes and gives only a byte or an int -- Linux reads
+ *   the low byte of a shorter value and gives a byte to a buffer shorter than an int, as Windows does; Linux
+ *   refuses a TTL above 255 and takes any non-zero multicast loop value as 1 (BSD keeps its low byte);
+ * - an int-valued IPv6 option refuses a longer value -- Linux reads its first int. */
+static BOOL is_flag_option( int level, int option )
+{
+    if (level == SOL_SOCKET)
+        return option == SO_DEBUG || option == SO_ACCEPTCONN || option == SO_REUSEADDR || option == SO_KEEPALIVE
+            || option == SO_DONTROUTE || option == SO_BROADCAST || option == SO_OOBINLINE || option == SO_REUSEPORT;
+    return level == IPPROTO_TCP && option == TCP_NODELAY;
+}
+
+static BOOL is_ip_byte_option( int level, int option )
+{
+    return level == IPPROTO_IP && (option == IP_TTL || option == IP_TOS || option == IP_MULTICAST_TTL
+                                   || option == IP_MULTICAST_LOOP);
+}
+
+static BOOL is_ipv6_int_option( int level, int option )
+{
+    return level == IPPROTO_IPV6 && (option == IPV6_UNICAST_HOPS || option == IPV6_MULTICAST_HOPS
+                                     || option == IPV6_MULTICAST_LOOP || option == IPV6_V6ONLY
+                                     || option == IPV6_RECVTCLASS || option == IPV6_RECVPKTINFO
+                                     || option == IPV6_RECVHOPLIMIT || option == IPV6_DONTFRAG);
+}
+
+static int linux_setsockopt( int fd, int level, int option, const void *optval, socklen_t optlen )
+{
+    int value;
+
+    if (is_ipv6_int_option( level, option ) && optlen > sizeof(int)) optlen = sizeof(int);
+    if (!is_ip_byte_option( level, option ) || optlen < 1) return setsockopt( fd, level, option, optval, optlen );
+    if (optlen < sizeof(int)) value = *(const unsigned char *)optval;
+    else memcpy( &value, optval, sizeof(value) );
+    if ((option == IP_TTL || option == IP_MULTICAST_TTL) && value > 255)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    if (option == IP_MULTICAST_LOOP) value = !!value;
+    return setsockopt( fd, level, option, &value, sizeof(value) );
+}
+
+static int linux_getsockopt( int fd, int level, int option, void *out_buffer, socklen_t *len )
+{
+    BOOL byte = is_ip_byte_option( level, option ) && *len >= 1 && *len < sizeof(int);
+    socklen_t value_len;
+    int value = 0, ret;
+
+    if (!byte && !is_flag_option( level, option )) return getsockopt( fd, level, option, out_buffer, len );
+    value_len = sizeof(value);
+    if ((ret = getsockopt( fd, level, option, &value, &value_len ))) return ret;
+    if (value_len == 1) value = *(unsigned char *)&value;
+    if (is_flag_option( level, option )) value = !!value;
+    if (byte)
+    {
+        *(unsigned char *)out_buffer = value;
+        *len = 1;
+    }
+    else
+    {
+        *len = min( *len, sizeof(value) );
+        memcpy( out_buffer, &value, *len );
+    }
+    return 0;
+}
+#endif
+
 static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
                                int option, void *out_buffer, ULONG out_size )
 {
@@ -1572,7 +1644,11 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
         return status;
 
+#ifdef __APPLE__
+    ret = linux_getsockopt( fd, level, option, out_buffer, &len ); /* WINESKIN */
+#else
     ret = getsockopt( fd, level, option, out_buffer, &len );
+#endif
     if (needs_close) close( fd );
     if (ret) return sock_errno_to_status( errno );
     if (io)
@@ -1594,7 +1670,11 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
         return status;
 
+#ifdef __APPLE__
+    ret = linux_setsockopt( fd, level, option, optval, optlen ); /* WINESKIN */
+#else
     ret = setsockopt( fd, level, option, optval, optlen );
+#endif
     if (needs_close) close( fd );
     if (ret) return sock_errno_to_status( errno );
     if (io) io->Status = STATUS_SUCCESS;
@@ -2144,6 +2224,10 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             socklen_t len = out_size;
             int ret;
 
+#if !defined(IP_DONTFRAG) && !(defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DONT))
+            /* WINESKIN: no host option (macOS before 10.12): wineserver keeps the value */
+            return STATUS_BAD_DEVICE_TYPE;
+#endif
             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
                 return status;
 
@@ -2188,6 +2272,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_setsockopt( handle, io, IPPROTO_IP, IP_MTU_DISCOVER, &value, sizeof(value) );
         }
 #else
+        /* WINESKIN: no host option (macOS before 10.12): wineserver keeps the value */
+        return STATUS_BAD_DEVICE_TYPE;
+#if 0 /* WINESKIN */
         {
             static int once;
 
@@ -2196,6 +2283,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             status = STATUS_SUCCESS; /* fake success */
             break;
         }
+#endif /* WINESKIN */
 #endif
 
         case IOCTL_AFD_WINE_SET_IP_DROP_MEMBERSHIP:
@@ -2366,6 +2454,21 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
 #ifdef IPV6_DONTFRAG
             ret = getsockopt( fd, IPPROTO_IPV6, IPV6_DONTFRAG, out_buffer, &len );
+#ifdef __APPLE__
+            /* WINESKIN: macOS keeps the option for datagram sockets only. TCP over IPv6 isn't fragmented
+             * (segments fit the path MTU), and Windows gives 1 for it. */
+            if (!ret && len >= 1)
+            {
+                int type;
+                socklen_t type_len = sizeof(type);
+
+                if (!getsockopt( fd, SOL_SOCKET, SO_TYPE, &type, &type_len ) && type == SOCK_STREAM)
+                {
+                    memset( out_buffer, 0, len );
+                    *(unsigned char *)out_buffer = 1;
+                }
+            }
+#endif
 #elif defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
             {
                 int value;
