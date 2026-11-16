@@ -2855,10 +2855,25 @@ int macdrv_clip_cursor(CGRect r)
          * pointer at the edge of the screen shows the Dock (or a full screen Space's menu bar): Sable clips
          * its cursor to its full screen window, visible or hidden, and the Dock came up while its camera
          * turned. On Windows such a clip keeps the cursor in the window. It clips, to the rectangle less a
-         * pixel at each side, which keeps the pointer off the edges. */
+         * pixel at the top (the menu bar) and at the Dock's side, which keeps the pointer off those edges
+         * and lets it reach the others (Ghostrunner's menus at the right edge). */
         if (!clipping && !CGRectIsInfinite(rect) && rect.size.width > 2 && rect.size.height > 2)
         {
-            rect = CGRectInset(rect, 1, 1);
+            CFStringRef dock = CFPreferencesCopyAppValue(CFSTR("orientation"), CFSTR("com.apple.dock"));
+
+            /* rect = CGRectInset(rect, 1, 1); */
+            rect.origin.y += 1;
+            rect.size.height -= 1;
+            if (dock && CFGetTypeID(dock) == CFStringGetTypeID() && CFEqual(dock, CFSTR("left")))
+            {
+                rect.origin.x += 1;
+                rect.size.width -= 1;
+            }
+            else if (dock && CFGetTypeID(dock) == CFStringGetTypeID() && CFEqual(dock, CFSTR("right")))
+                rect.size.width -= 1;
+            else
+                rect.size.height -= 1;
+            if (dock) CFRelease(dock);
             clipping = TRUE;
         }
 
