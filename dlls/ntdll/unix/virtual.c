@@ -1550,6 +1550,21 @@ static struct file_view *reuse_released_view( size_t size, unsigned int vprot )
     return NULL;
 }
 
+/* Releases all kept views for real: a change of every view's protection (virtual_set_force_exec(),
+ * virtual_enable_write_exceptions()) would apply the cleared page protection of a kept view to its host
+ * pages, and its next user would get memory it cannot write (Inno Setup, which forces exec permission, then
+ * faulted zeroing a reused view in NtGdiCreateDIBSection). virtual_mutex must be held. */
+static void evict_all_released_views(void)
+{
+    while (released_view_count)
+    {
+        struct file_view *view = released_views[released_view_count - 1];
+
+        remove_released_view( released_view_count - 1 );
+        delete_view( view );
+    }
+}
+
 /* Releases for real the kept views that overlap a range. virtual_mutex must be held. */
 static void evict_released_views( const void *base, size_t size )
 {
@@ -4774,6 +4789,7 @@ void virtual_set_force_exec( BOOL enable )
     if (!force_exec_prot != !enable)  /* change all existing views */
     {
         force_exec_prot = enable;
+        evict_all_released_views(); /* WINESKIN */
 
         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
         {
@@ -4798,6 +4814,7 @@ void virtual_enable_write_exceptions( BOOL enable )
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!enable_write_exceptions && enable)  /* change all existing views */
     {
+        evict_all_released_views(); /* WINESKIN: see evict_all_released_views() */
         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
             if (set_page_vprot_exec_write_protect( view->base, view->size ))
                 mprotect_range( view->base, view->size, 0, 0 );
