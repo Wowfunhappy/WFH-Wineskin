@@ -5814,9 +5814,37 @@ static ULONG WINAPI glyphrunanalysis_Release(IDWriteGlyphRunAnalysis *iface)
     return refcount;
 }
 
+/* WINESKIN: ClearType (3x1) textures with real subpixel coverage. The glyph is rasterized at three
+ * times its horizontal resolution (a horizontal scale added to its transform), placed at a third of a
+ * pixel (its origin is not rounded to a whole pixel), and the subpixel row goes through FreeType's
+ * default LCD filter. Each texture byte is the coverage of one subpixel, as on Windows; the run's
+ * texture was the glyph's grayscale coverage copied to all three channels, which Chrome then draws as
+ * subpixel text: blocky, uneven text next to the Mac's own subpixel-smoothed text. */
+static BOOL glyphrunanalysis_lcd(const struct dwrite_glyphrunanalysis *analysis)
+{
+    return analysis->texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1;
+}
+
+static void glyphrunanalysis_lcd_matrix(const struct dwrite_glyphrunanalysis *analysis, DWRITE_MATRIX *m)
+{
+    *m = (analysis->flags & RUNANALYSIS_USE_TRANSFORM) ? analysis->m : identity;
+    m->m11 *= 3.0f;
+    m->m21 *= 3.0f;
+    m->dx *= 3.0f;
+}
+
+static int lcd_floor_div3(int v) { return v >= 0 ? v / 3 : -((-v + 2) / 3); }
+
+/* the glyph's subpixel offset in the texture: its origin in thirds of a pixel */
+static int glyphrunanalysis_lcd_origin(const struct dwrite_glyphrunanalysis *analysis, UINT32 i)
+{
+    return (int)floorf(analysis->origins[i].x * 3.0f + 0.5f);
+}
+
 static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *analysis, RECT *bounds)
 {
     struct dwrite_glyphbitmap glyph_bitmap;
+    DWRITE_MATRIX m3; /* WINESKIN */
     UINT32 i;
 
     if (analysis->flags & RUNANALYSIS_BOUNDS_READY) {
@@ -5832,6 +5860,11 @@ static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *a
     glyph_bitmap.emsize = analysis->run.fontEmSize;
     if (analysis->flags & RUNANALYSIS_USE_TRANSFORM)
         glyph_bitmap.m = &analysis->m;
+    if (glyphrunanalysis_lcd(analysis)) /* WINESKIN */
+    {
+        glyphrunanalysis_lcd_matrix(analysis, &m3);
+        glyph_bitmap.m = &m3;
+    }
 
     for (i = 0; i < analysis->run.glyphCount; i++) {
         RECT *bbox = &glyph_bitmap.bbox;
@@ -5839,6 +5872,24 @@ static void glyphrunanalysis_get_texturebounds(struct dwrite_glyphrunanalysis *a
 
         glyph_bitmap.glyph = analysis->run.glyphIndices[i];
         dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+
+        if (glyphrunanalysis_lcd(analysis)) /* WINESKIN */
+        {
+            int s = glyphrunanalysis_lcd_origin(analysis, i);
+            RECT px;
+
+            bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
+                (bbox->bottom - bbox->top);
+            if (bitmap_size > analysis->max_glyph_bitmap_size)
+                analysis->max_glyph_bitmap_size = bitmap_size;
+            if (IsRectEmpty(bbox)) continue;
+            px.left = lcd_floor_div3(s + bbox->left - 2);
+            px.right = lcd_floor_div3(s + bbox->right + 2 + 2);
+            px.top = bbox->top + (int)analysis->origins[i].y;
+            px.bottom = bbox->bottom + (int)analysis->origins[i].y;
+            UnionRect(&analysis->bounds, &analysis->bounds, &px);
+            continue;
+        }
 
         bitmap_size = get_glyph_bitmap_pitch(analysis->rendering_mode, bbox->right - bbox->left) *
             (bbox->bottom - bbox->top);
@@ -5885,6 +5936,107 @@ static inline BYTE *get_pixel_ptr(BYTE *ptr, DWRITE_TEXTURE_TYPE type, const REC
             runbounds->left - bounds->left;
 }
 
+/* WINESKIN: see glyphrunanalysis_lcd() */
+static HRESULT glyphrunanalysis_render_lcd(struct dwrite_glyphrunanalysis *analysis)
+{
+    static const unsigned int filter[5] = { 0x08, 0x4d, 0x56, 0x4d, 0x08 };
+    static const BYTE masks[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
+    struct dwrite_fontface *fontface = unsafe_impl_from_IDWriteFontFace(analysis->run.fontFace);
+    int run_width = (analysis->bounds.right - analysis->bounds.left) * 3;
+    int run_height = analysis->bounds.bottom - analysis->bounds.top;
+    struct dwrite_glyphbitmap glyph_bitmap;
+    DWRITE_MATRIX m3;
+    BYTE *coverage;
+    UINT32 i;
+    int x, y;
+
+    if (!(analysis->bitmap = calloc(1, run_width * run_height)))
+        return E_OUTOFMEMORY;
+    if (!(coverage = calloc(1, run_width * run_height)))
+        return E_OUTOFMEMORY;
+
+    memset(&glyph_bitmap, 0, sizeof(glyph_bitmap));
+    glyph_bitmap.simulations = fontface->simulations;
+    glyph_bitmap.emsize = analysis->run.fontEmSize;
+    glyphrunanalysis_lcd_matrix(analysis, &m3);
+    glyph_bitmap.m = &m3;
+    if (!(glyph_bitmap.buf = malloc(max(analysis->max_glyph_bitmap_size, 1))))
+    {
+        free(coverage);
+        return E_OUTOFMEMORY;
+    }
+
+    for (i = 0; i < analysis->run.glyphCount; ++i)
+    {
+        RECT *bbox = &glyph_bitmap.bbox;
+        unsigned int is_1bpp;
+        int width, height, sx, sy;
+        BYTE *src;
+
+        glyph_bitmap.glyph = analysis->run.glyphIndices[i];
+        dwrite_fontface_get_glyph_bbox(analysis->run.fontFace, &glyph_bitmap);
+        if (IsRectEmpty(bbox))
+            continue;
+
+        width = bbox->right - bbox->left;
+        height = bbox->bottom - bbox->top;
+        glyph_bitmap.pitch = get_glyph_bitmap_pitch(analysis->rendering_mode, width);
+        memset(glyph_bitmap.buf, 0, height * glyph_bitmap.pitch);
+        if (FAILED(dwrite_fontface_get_glyph_bitmap(fontface, analysis->rendering_mode, &is_1bpp, &glyph_bitmap)))
+            continue;
+
+        /* the glyph's top-left subpixel in the run */
+        sx = glyphrunanalysis_lcd_origin(analysis, i) + bbox->left - analysis->bounds.left * 3;
+        sy = bbox->top + (int)analysis->origins[i].y - analysis->bounds.top;
+
+        src = glyph_bitmap.buf;
+        for (y = 0; y < height; y++, src += glyph_bitmap.pitch)
+        {
+            BYTE *dst;
+
+            if (sy + y < 0 || sy + y >= run_height) continue;
+            dst = coverage + (sy + y) * run_width;
+            for (x = 0; x < width; x++)
+            {
+                BYTE v = is_1bpp ? ((src[x / 8] & masks[x % 8]) ? DWRITE_ALPHA_MAX : 0) : src[x];
+
+                if (sx + x < 0 || sx + x >= run_width) continue;
+                if (v > dst[sx + x]) dst[sx + x] = v;
+            }
+        }
+    }
+    free(glyph_bitmap.buf);
+
+    for (y = 0; y < run_height; y++)
+    {
+        const BYTE *row = coverage + y * run_width;
+        BYTE *dst = analysis->bitmap + y * run_width;
+
+        for (x = 0; x < run_width; x++)
+        {
+            unsigned int k, sum = 0;
+
+            for (k = 0; k < 5; k++)
+            {
+                int s = x + (int)k - 2;
+                if (s >= 0 && s < run_width) sum += filter[k] * row[s];
+            }
+            dst[x] = min(sum >> 8, 255);
+        }
+    }
+    free(coverage);
+
+    analysis->flags |= RUNANALYSIS_BITMAP_READY;
+    free(analysis->glyphs);
+    free(analysis->origins);
+    IDWriteFontFace_Release(analysis->run.fontFace);
+    analysis->glyphs = NULL;
+    analysis->origins = NULL;
+    analysis->run.glyphIndices = NULL;
+    analysis->run.fontFace = NULL;
+    return S_OK;
+}
+
 static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
 {
     static const BYTE masks[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
@@ -5893,6 +6045,9 @@ static HRESULT glyphrunanalysis_render(struct dwrite_glyphrunanalysis *analysis)
     D2D_POINT_2F origin;
     UINT32 i, size;
     RECT *bbox;
+
+    if (glyphrunanalysis_lcd(analysis)) /* WINESKIN */
+        return glyphrunanalysis_render_lcd(analysis);
 
     size = (analysis->bounds.right - analysis->bounds.left)*(analysis->bounds.bottom - analysis->bounds.top);
     if (analysis->texture_type == DWRITE_TEXTURE_CLEARTYPE_3x1)
