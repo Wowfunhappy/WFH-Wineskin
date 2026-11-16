@@ -28,6 +28,7 @@
 #include "winnls.h"
 #include "sddl.h"
 #include "objbase.h"
+#include "bcrypt.h" /* WINESKIN */
 #include "userenv.h"
 
 #include "wine/debug.h"
@@ -687,6 +688,37 @@ BOOL WINAPI USERENV_138( int csidl, LPCSTR lnk_dir, LPCSTR lnk_filename,
             debugstr_a(comment), debugstr_a(loc_filename_resfile), loc_filename_resid );
 
     return FALSE;
+}
+
+/* WINESKIN: Chrome derives the SIDs of its AppContainer sandboxes; with no such export the browser
+ * process died minutes after it started (delay-load failure, c06d007f). Windows' SID is S-1-15-2 and
+ * seven RIDs, the first 28 bytes of the SHA-256 of the lowercased name (UTF-16). */
+HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR container_name, PSID *container_sid)
+{
+    static SID_IDENTIFIER_AUTHORITY authority = {SECURITY_APP_PACKAGE_AUTHORITY};
+    DWORD rids[8];
+    WCHAR *lower;
+    size_t i, len;
+    NTSTATUS status;
+
+    TRACE("(%s, %p)\n", debugstr_w(container_name), container_sid);
+
+    if (!container_name || !container_sid) return E_INVALIDARG;
+    *container_sid = NULL;
+    len = wcslen(container_name);
+    if (!len || len > 64) return E_INVALIDARG;
+
+    if (!(lower = malloc(len * sizeof(WCHAR)))) return E_OUTOFMEMORY;
+    for (i = 0; i < len; i++) lower[i] = towlower(container_name[i]);
+    status = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (UCHAR *)lower, len * sizeof(WCHAR),
+                        (UCHAR *)rids, sizeof(rids));
+    free(lower);
+    if (status) return HRESULT_FROM_NT(status);
+
+    if (!AllocateAndInitializeSid(&authority, 8, SECURITY_APP_PACKAGE_BASE_RID, rids[0], rids[1], rids[2],
+                                  rids[3], rids[4], rids[5], rids[6], container_sid))
+        return HRESULT_FROM_WIN32(GetLastError());
+    return S_OK;
 }
 
 HRESULT WINAPI CreateAppContainerProfile(PCWSTR container_name, PCWSTR display_name, PCWSTR description,

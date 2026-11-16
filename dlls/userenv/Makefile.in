@@ -1,6 +1,7 @@
 EXTRADEFS = -D_USERENV_
 MODULE    = userenv.dll
-IMPORTS   = advapi32
+# WINESKIN: bcrypt for DeriveAppContainerSidFromAppContainerName
+IMPORTS   = advapi32 bcrypt
 IMPORTLIB = userenv
 
 SOURCES = \
