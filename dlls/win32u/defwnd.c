@@ -998,6 +998,12 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
         break;
 
     case SC_MAXIMIZE:
+        /* WINESKIN: a hidden window stays hidden, see maximize_hidden_window */
+        if (!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE))
+        {
+            maximize_hidden_window( hwnd );
+            break;
+        }
         if (is_iconic(hwnd)) NtUserShowOwnedPopups( hwnd, TRUE );
         NtUserShowWindow( hwnd, SW_MAXIMIZE );
         break;

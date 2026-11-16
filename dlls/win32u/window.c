@@ -4943,6 +4943,23 @@ static UINT window_min_maximize( HWND hwnd, UINT cmd, RECT *rect )
     return swp_flags;
 }
 
+
+/***********************************************************************
+ *           maximize_hidden_window
+ *
+ * WINESKIN: maximizes a hidden window as creation with WS_MAXIMIZE does, without showing or
+ * activating it (DefWindowProc's SC_MAXIMIZE). Chrome sends SC_MAXIMIZE to its hidden browser
+ * window while setting it up, to restore a maximized session; activating the window then runs
+ * its WM_ACTIVATE handler before the setup is done, and the browser crashes on every start.
+ */
+void maximize_hidden_window( HWND hwnd )
+{
+    RECT rect;
+    UINT swp = window_min_maximize( hwnd, SW_MAXIMIZE, &rect );
+
+    NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                        swp | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER );
+}
 /***********************************************************************
  *           NtUserArrangeIconicWindows (win32u.@)
  */
