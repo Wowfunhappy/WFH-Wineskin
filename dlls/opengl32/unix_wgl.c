@@ -839,6 +839,16 @@ GLuint get_default_fbo( TEB *teb, GLenum target )
     struct opengl_context *ctx;
 
     if (!(ctx = get_current_context( teb, &draw, &read, NULL ))) return 0;
+    /* WINESKIN: a window's framebuffer has the window's size when the program draws into it, as a
+     * window's own buffers do. The context is flushed here for that, as it is before glClear(),
+     * glViewport(), glDrawPixels() and glReadPixels(): a program that binds the framebuffer only to
+     * copy a finished frame into it (wined3d) calls none of those on it. */
+    if (target != GL_READ_FRAMEBUFFER && draw->draw_fbo && draw->client)
+    {
+        const struct opengl_funcs *funcs = teb->glTable;
+        if (funcs->p_context_flush) funcs->p_context_flush( ctx, NULL, 0 );
+        if (!(ctx = get_current_context( teb, &draw, &read, NULL ))) return 0;
+    }
     if (target == GL_FRAMEBUFFER) return draw->draw_fbo;
     if (target == GL_DRAW_FRAMEBUFFER) return draw->draw_fbo;
     if (target == GL_READ_FRAMEBUFFER) return read->read_fbo;

@@ -427,13 +427,35 @@ void opengl_drawable_release( struct opengl_drawable *drawable )
     }
 }
 
+/* WINESKIN: a flush of a framebuffer surface that comes after the program has drawn its frame (glFlush(),
+ * glFinish(), the swap) leaves the framebuffer at the size the frame was drawn at. A window's new size
+ * gives the framebuffer new storage, whose contents are undefined (whatever the GPU's memory holds): a
+ * frame is presented from the storage it was drawn into. The size is applied where a frame starts: when
+ * the context takes the drawable, when the program binds the window's framebuffer to draw (opengl32's
+ * get_default_fbo()), and after a swap. */
+#define GL_FLUSH_KEEP_SIZE 0x8000
+
+static const struct opengl_drawable_funcs framebuffer_surface_funcs;
+
 static void opengl_drawable_flush( struct opengl_drawable *drawable, int interval, UINT flags )
 {
+    BOOL framebuffer = drawable->funcs == &framebuffer_surface_funcs; /* WINESKIN */
+    BOOL keep_size = (flags & GL_FLUSH_KEEP_SIZE) && framebuffer; /* WINESKIN */
+    SIZE size = drawable->virtual_size; /* WINESKIN: the size of a framebuffer surface's storage */
+
+    flags &= ~GL_FLUSH_KEEP_SIZE;
     if (!drawable->funcs->flush) return;
 
     if (get_client_surface_window( drawable->client ) != NULL)
     {
-        if (client_surface_get_size( drawable->client, &drawable->virtual_size, &drawable->monitor_size ))
+        /* if (client_surface_get_size( drawable->client, &drawable->virtual_size, &drawable->monitor_size )) */
+        if (!keep_size && /* WINESKIN */
+            client_surface_get_size( drawable->client, &drawable->virtual_size, &drawable->monitor_size ) && !framebuffer)
+            flags |= GL_FLUSH_UPDATED;
+        /* WINESKIN: the client surface says once that its geometry changed, to whichever of its drawables
+         * asks first, and a framebuffer surface and the drawable it presents through are two: a framebuffer
+         * surface has new storage when the window's size isn't its storage's. */
+        if (framebuffer && drawable->read_fbo && memcmp( &size, &drawable->virtual_size, sizeof(size) ))
             flags |= GL_FLUSH_UPDATED;
 
         if (interval != drawable->interval)
@@ -3206,6 +3228,7 @@ static BOOL win32u_context_flush( struct opengl_context *context, void (*flush)(
 
     if (flush) flush();
     if (flush == funcs->p_glFinish) flags |= GL_FLUSH_FINISHED;
+    if (flush || (flags & GL_FLUSH_PRESENT)) flags |= GL_FLUSH_KEEP_SIZE; /* WINESKIN */
     opengl_drawable_flush( draw, interval, flags );
     if (flags & GL_FLUSH_FORCE_SWAP) opengl_drawable_swap( draw );
 
@@ -3232,8 +3255,10 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     if (context) opengl_drawable_add_ref( (draw = context->draw) );
     else if (!(draw = get_window_current_drawable( hwnd ))) return FALSE;
 
-    opengl_drawable_flush( draw, interval, 0 );
+    opengl_drawable_flush( draw, interval, GL_FLUSH_KEEP_SIZE ); /* WINESKIN */
     ret = opengl_drawable_swap( draw );
+    /* WINESKIN: the next frame starts here, at the window's size now (see GL_FLUSH_KEEP_SIZE) */
+    if (draw->funcs == &framebuffer_surface_funcs) opengl_drawable_flush( draw, interval, 0 );
     opengl_drawable_release( draw );
 
     return ret;
