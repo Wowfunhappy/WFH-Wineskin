@@ -463,7 +463,7 @@ static HRESULT create_local_service(REFCLSID rclsid)
             args[0] = calloc(1, sz);
             num_args++;
             /* RegQueryValueExW(hkey, L"ServiceParams", NULL, &type, (LPBYTE)args[0], &sz); */
-            RegQueryValueExW(hkey, params, NULL, &type, (LPBYTE)args[0], &sz);
+            RegQueryValueExW(hkey, params, NULL, &type, (LPBYTE)args[0], &sz); /* WINESKIN */
         }
         r = start_local_service(buf, num_args, (LPCWSTR *)args);
         if (r != ERROR_SUCCESS)
