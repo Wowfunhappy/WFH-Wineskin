@@ -468,6 +468,25 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
 
     pthread_mutex_lock( &surfaces_lock );
 
+    /* WINESKIN: update_client_surfaces() keeps a window's surfaces at the window's geometry, and only
+     * the process that moves the window calls it. A process that draws into another process's window
+     * (Chromium's GPU process, into the browser process's windows) isn't told of the window's moves:
+     * the geometry of such a window is read from the window here, where it is asked for. */
+    if (surface->hwnd)
+    {
+        WND *win = get_win_ptr( surface->hwnd );
+
+        if (win == WND_OTHER_PROCESS)
+        {
+            RECT monitor_rect, virtual_rect;
+
+            virtual_rect = get_client_surface_rects( NtUserGetAncestor( surface->hwnd, GA_ROOT ), surface->hwnd, &monitor_rect );
+            if (!EqualRect( &virtual_rect, &surface->virtual_rect ) || !EqualRect( &monitor_rect, &surface->monitor_rect ))
+                client_surface_update_locked( surface );
+        }
+        else if (win && win != WND_DESKTOP) release_win_ptr( win );
+    }
+
     virtual_size->cx = max( 1, surface->virtual_rect.right - surface->virtual_rect.left );
     virtual_size->cy = max( 1, surface->virtual_rect.bottom - surface->virtual_rect.top );
     monitor_size->cx = max( 1, surface->monitor_rect.right - surface->monitor_rect.left );
