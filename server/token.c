@@ -81,6 +81,8 @@ static const struct sid interactive_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORI
 static const struct sid anonymous_logon_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_ANONYMOUS_LOGON_RID } };
 static const struct sid authenticated_user_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } };
 static const struct sid high_label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_HIGH_RID } };
+/* WINESKIN: OWNER RIGHTS (S-1-3-4), see token_access_check */
+const struct sid owner_rights_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_OWNER_RIGHTS_RID } };
 
 static struct luid prev_luid_value = { 1000, 0 };
 
@@ -925,6 +927,7 @@ static unsigned int token_access_check( struct token *token,
     int dacl_present;
     const struct ace *ace;
     const struct sid *owner;
+    int is_owner, has_owner_rights = 0; /* WINESKIN */
 
     /* assume no access rights */
     *granted_access = 0;
@@ -993,11 +996,19 @@ static unsigned int token_access_check( struct token *token,
     }
     else if (priv_count) *priv_count = 0;
 
+    /* WINESKIN: an ACE for OWNER RIGHTS (S-1-3-4) applies to the object's owner, and a DACL holding one
+     * replaces the owner's implicit rights (PyInstaller creates its temporary folder with
+     * "D:(A;;FA;;;S-1-3-4)": access denied, so every one-file PyInstaller program failed to start). */
+    is_owner = token_sid_present( token, owner, FALSE );
+    for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
+        if (!(ace->flags & INHERIT_ONLY_ACE) && equal_sid( (const struct sid *)(ace + 1), &owner_rights_sid ))
+            has_owner_rights = 1;
+
     /* 3: Check whether the token is the owner */
     /* NOTE: SeTakeOwnershipPrivilege is not checked for here - it is instead
      * checked when a "set owner" call is made, overriding the access rights
      * determined here. */
-    if (token_sid_present( token, owner, FALSE ))
+    if (is_owner && !has_owner_rights) /* WINESKIN */
     {
         current_access |= (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE);
         if (desired_access == current_access)
@@ -1011,13 +1022,14 @@ static unsigned int token_access_check( struct token *token,
     for (i = 0, ace = ace_first( dacl ); i < dacl->count; i++, ace = ace_next( ace ))
     {
         const struct sid *sid = (const struct sid *)(ace + 1);
+        int is_owner_rights = equal_sid( sid, &owner_rights_sid ); /* WINESKIN */
 
         if (ace->flags & INHERIT_ONLY_ACE) continue;
 
         switch (ace->type)
         {
         case ACCESS_DENIED_ACE_TYPE:
-            if (token_sid_present( token, sid, TRUE ))
+            if (is_owner_rights ? is_owner : token_sid_present( token, sid, TRUE )) /* WINESKIN */
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)
@@ -1030,7 +1042,7 @@ static unsigned int token_access_check( struct token *token,
             }
             break;
         case ACCESS_ALLOWED_ACE_TYPE:
-            if (token_sid_present( token, sid, FALSE ))
+            if (is_owner_rights ? is_owner : token_sid_present( token, sid, FALSE )) /* WINESKIN */
             {
                 unsigned int access = map_access( ace->mask, mapping );
                 if (desired_access & MAXIMUM_ALLOWED)
