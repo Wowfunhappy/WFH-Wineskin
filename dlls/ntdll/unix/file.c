@@ -3317,6 +3317,26 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
     if (is_unix && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
         return STATUS_OBJECT_NAME_NOT_FOUND;
 
+    /* WINESKIN: a colon in the last element names an NTFS stream ("file:stream"), which a Mac volume doesn't
+     * have: Chrome's "Zone.Identifier" left a file "download.zip:Zone.Identifier" beside each download. The
+     * file's own stream ("file::$DATA") is the file; another stream is an invalid name, as on a FAT volume.
+     * A Mac file whose name has a colon (a slash in the Finder) was found above by its exact name. */
+    if (!is_unix)
+    {
+        static const WCHAR data_stream[] = {':',':','$','D','A','T','A'};
+        const WCHAR *last = name + name_len, *colon;
+
+        while (last > name && last[-1] != '\\') last--;
+        for (colon = last; colon < name + name_len && *colon != ':'; colon++) /* nothing */;
+        if (colon < name + name_len)
+        {
+            if (colon == last || name + name_len - colon != ARRAY_SIZE(data_stream)
+                    || wcsnicmp( colon, data_stream, ARRAY_SIZE(data_stream) ))
+                return STATUS_OBJECT_NAME_INVALID;
+            name_len = colon - name;
+        }
+    }
+
     /* now do it component by component */
 
     while (name_len)
