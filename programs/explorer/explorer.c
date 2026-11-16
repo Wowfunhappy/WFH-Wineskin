@@ -37,6 +37,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 
+#if 0 /* WINESKIN: the file browser is not built, see wWinMain() */
 #define EXPLORER_INFO_INDEX 0
 
 #define NAV_TOOLBAR_HEIGHT 30
@@ -48,6 +49,7 @@ static int pathbox_height;
 #define DEFAULT_HEIGHT 480
 static int default_width;
 static int default_height;
+#endif /* WINESKIN */
 
 
 HINSTANCE explorer_hInstance;
@@ -58,6 +60,7 @@ typedef struct parametersTAG {
     WCHAR   selection[MAX_PATH];
 } parameters_struct;
 
+#if 0 /* WINESKIN: the file browser is not built, see wWinMain() */
 typedef struct
 {
     IExplorerBrowser *browser;
@@ -784,6 +787,8 @@ static void register_explorer_window_class(void)
     RegisterClassExW(&window_class);
 }
 
+#endif /* WINESKIN */
+
 static WCHAR *copy_path_string(WCHAR *target, WCHAR *source)
 {
     INT i = 0;
@@ -911,6 +916,68 @@ static void parse_command_line(LPWSTR commandline,parameters_struct *parameters)
     }
 }
 
+/* WINESKIN: a wrapper has no Windows file browser: what would open in one opens in the Finder. A folder
+ * opens in a Finder window ("explorer <folder>", ShellExecute of a folder, the "explore" verb), an item
+ * given with /select is revealed and selected (SHOpenFolderAndSelectItems, a browser's "Show in folder"),
+ * and anything else (no folder, a shell namespace object like "::{CLSID}") brings the Finder forward.
+ * explorer.exe stays the desktop process ("/desktop", handled in parse_command_line()). */
+static void run_open( const char *option, const WCHAR *dos_path )
+{
+    static char *(CDECL *get_unix_name)( const WCHAR * );
+    static WCHAR *(CDECL *get_dos_name)( const char * );
+    char *unix_path = NULL;
+    WCHAR *open_path, *command, *unix_wide = NULL;
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    int len;
+
+    if (!get_unix_name)
+    {
+        HMODULE kernel32 = GetModuleHandleW( L"kernel32.dll" );
+        get_unix_name = (void *)GetProcAddress( kernel32, "wine_get_unix_file_name" );
+        get_dos_name = (void *)GetProcAddress( kernel32, "wine_get_dos_file_name" );
+    }
+    if (!get_unix_name || !get_dos_name || !(open_path = get_dos_name( "/usr/bin/open" ))) return;
+    if (dos_path && (unix_path = get_unix_name( dos_path )))
+    {
+        len = MultiByteToWideChar( CP_UTF8, 0, unix_path, -1, NULL, 0 );
+        if ((unix_wide = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
+            MultiByteToWideChar( CP_UTF8, 0, unix_path, -1, unix_wide, len );
+        HeapFree( GetProcessHeap(), 0, unix_path );
+    }
+    len = 32 + strlen( option ) + (unix_wide ? lstrlenW( unix_wide ) : 0);
+    if ((command = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
+    {
+        if (unix_wide) swprintf( command, len, L"open %S \"%s\"", option, unix_wide );
+        else swprintf( command, len, L"open -a Finder" );
+        TRACE( "%s\n", debugstr_w(command) );
+        if (CreateProcessW( open_path, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
+        {
+            WaitForSingleObject( pi.hProcess, 10000 );
+            CloseHandle( pi.hThread );
+            CloseHandle( pi.hProcess );
+        }
+        HeapFree( GetProcessHeap(), 0, command );
+    }
+    HeapFree( GetProcessHeap(), 0, unix_wide );
+    HeapFree( GetProcessHeap(), 0, open_path );
+}
+
+static int show_in_finder( const parameters_struct *parameters )
+{
+    WCHAR path[MAX_PATH];
+
+    if (parameters->selection[0] && GetFullPathNameW( parameters->selection, MAX_PATH, path, NULL )
+            && GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES)
+        run_open( "-R", path );
+    else if (parameters->root[0] && GetFullPathNameW( parameters->root, MAX_PATH, path, NULL )
+             && PathIsDirectoryW( path ))
+        run_open( "", path );
+    else
+        run_open( "", NULL );
+    return EXIT_SUCCESS;
+}
+
 int WINAPI wWinMain(HINSTANCE hinstance,
                     HINSTANCE previnstance,
                     LPWSTR cmdline,
@@ -919,7 +986,9 @@ int WINAPI wWinMain(HINSTANCE hinstance,
 
     parameters_struct   parameters;
     HRESULT hres;
+#if 0 /* WINESKIN: see show_in_finder() */
     INITCOMMONCONTROLSEX init_info;
+#endif /* WINESKIN */
 
     memset(&parameters,0,sizeof(parameters));
     explorer_hInstance = hinstance;
@@ -933,6 +1002,8 @@ int WINAPI wWinMain(HINSTANCE hinstance,
     if(parameters.root[0] && !PathIsDirectoryW(parameters.root))
         if(ShellExecuteW(NULL,NULL,parameters.root,NULL,NULL,SW_SHOWDEFAULT) > (HINSTANCE)32)
             ExitProcess(EXIT_SUCCESS);
+    ExitProcess( show_in_finder( &parameters ) ); /* WINESKIN */
+#if 0 /* WINESKIN: see show_in_finder() */
     init_info.dwSize = sizeof(INITCOMMONCONTROLSEX);
     init_info.dwICC = ICC_USEREX_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES;
     if(!InitCommonControlsEx(&init_info))
@@ -943,4 +1014,5 @@ int WINAPI wWinMain(HINSTANCE hinstance,
     register_explorer_window_class();
     make_explorer_window(&parameters);
     return 0;
+#endif /* WINESKIN */
 }

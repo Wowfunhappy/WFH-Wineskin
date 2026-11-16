@@ -659,6 +659,33 @@ HRESULT WINAPI SHOpenFolderAndSelectItems(PCIDLIST_ABSOLUTE pidlFolder, UINT cid
     if (flags & OFASI_EDIT && cidl > 1)
         flags &= ~OFASI_EDIT;
 
+    /* WINESKIN: explorer.exe has no file browser; it reveals the item in the Finder (programs/explorer,
+     * show_in_finder()). The first item with a file system path is given to it with /select. */
+    {
+        WCHAR path[MAX_PATH], system[MAX_PATH], *command;
+        ITEMIDLIST *item = cidl ? ILCombine(pidlFolder, apidl[0]) : ILClone(pidlFolder);
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        BOOL found = item && SHGetPathFromIDListW(item, path);
+
+        ILFree(item);
+        if (found && GetSystemDirectoryW(system, MAX_PATH)
+                && (command = malloc((lstrlenW(system) + lstrlenW(path) + 32) * sizeof(WCHAR))))
+        {
+            swprintf(command, lstrlenW(system) + lstrlenW(path) + 32, L"\"%s\\explorer.exe\" /select,\"%s\"",
+                     system, path);
+            TRACE("%s\n", debugstr_w(command));
+            found = CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+            free(command);
+            if (found)
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return S_OK;
+            }
+        }
+    }
+
     hr = CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER, &IID_IShellWindows,
                           (void **)&sw);
     if (FAILED(hr))
