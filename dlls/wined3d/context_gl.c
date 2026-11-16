@@ -31,7 +31,34 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_sync);
 
-#define WINED3D_MAX_FBO_ENTRIES 64
+/* #define WINED3D_MAX_FBO_ENTRIES 64 */
+/* WINESKIN: a frame of Unreal Engine 3 (Life is Strange) uses more than 64 combinations of render targets;
+ * the least recently used entry was always the next one needed, so 62% of FBO lookups re-attached an FBO
+ * (1500 glFramebufferTexture2D() calls a frame, each revalidated by the driver). Entries are found through
+ * a hash of their key (fbo_hash), the list keeps their order of use. */
+#define WINED3D_MAX_FBO_ENTRIES 1024
+#define WINED3D_FBO_HASH_SIZE 256
+
+static unsigned int wined3d_fbo_key_hash(const struct wined3d_fbo_entry_key *key)
+{
+    const unsigned char *p = (const unsigned char *)key;
+    unsigned int i, hash = 2166136261u;
+
+    for (i = 0; i < sizeof(*key); ++i)
+        hash = (hash ^ p[i]) * 16777619u;
+    return (hash ^ (hash >> 16)) % WINED3D_FBO_HASH_SIZE;
+}
+
+static void wined3d_context_gl_hash_fbo_entry(struct wined3d_context_gl *context_gl, struct fbo_entry *entry)
+{
+    list_add_head(&context_gl->fbo_hash[wined3d_fbo_key_hash(&entry->key)], &entry->hash_entry);
+}
+
+static void wined3d_context_gl_unhash_fbo_entry(struct fbo_entry *entry)
+{
+    list_remove(&entry->hash_entry);
+    list_init(&entry->hash_entry);
+}
 #define WINED3D_ALL_LAYERS (~0u)
 
 static DWORD wined3d_context_tls_idx;
@@ -606,8 +633,10 @@ static void wined3d_context_gl_reuse_fbo_entry(struct wined3d_context_gl *contex
     wined3d_context_gl_bind_fbo(context_gl, target, entry->id);
     context_clean_fbo_attachments(gl_info, target);
 
+    wined3d_context_gl_unhash_fbo_entry(entry); /* WINESKIN */
     wined3d_context_gl_generate_fbo_key(context_gl, &entry->key,
             render_targets, depth_stencil, color_location, ds_location);
+    wined3d_context_gl_hash_fbo_entry(context_gl, entry); /* WINESKIN */
     entry->flags = 0;
     if (depth_stencil->resource)
     {
@@ -628,6 +657,7 @@ static void wined3d_context_gl_destroy_fbo_entry(struct wined3d_context_gl *cont
     }
     --context_gl->fbo_entry_count;
     list_remove(&entry->entry);
+    list_remove(&entry->hash_entry); /* WINESKIN */
     free(entry);
 }
 
@@ -735,7 +765,8 @@ static struct fbo_entry *wined3d_context_gl_find_fbo_entry(struct wined3d_contex
         }
     }
 
-    LIST_FOR_EACH_ENTRY(entry, &context_gl->fbo_list, struct fbo_entry, entry)
+    /* LIST_FOR_EACH_ENTRY(entry, &context_gl->fbo_list, struct fbo_entry, entry) */
+    LIST_FOR_EACH_ENTRY(entry, &context_gl->fbo_hash[wined3d_fbo_key_hash(&fbo_key)], struct fbo_entry, hash_entry) /* WINESKIN */
     {
         if (memcmp(&fbo_key, &entry->key, sizeof(fbo_key)))
             continue;
@@ -750,6 +781,7 @@ static struct fbo_entry *wined3d_context_gl_find_fbo_entry(struct wined3d_contex
         entry = wined3d_context_gl_create_fbo_entry(context_gl,
                 render_targets, depth_stencil, color_location, ds_location);
         list_add_head(&context_gl->fbo_list, &entry->entry);
+        wined3d_context_gl_hash_fbo_entry(context_gl, entry); /* WINESKIN */
         ++context_gl->fbo_entry_count;
     }
     else
@@ -1132,6 +1164,7 @@ static void wined3d_context_gl_queue_fbo_entry_destruction(struct wined3d_contex
 {
     list_remove(&entry->entry);
     list_add_head(&context_gl->fbo_destroy_list, &entry->entry);
+    wined3d_context_gl_unhash_fbo_entry(entry); /* WINESKIN: not found again */
 }
 
 void context_gl_resource_released(struct wined3d_device *device, GLuint name, BOOL rb_namespace)
@@ -2020,6 +2053,8 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
 
     list_init(&context_gl->fbo_list);
     list_init(&context_gl->fbo_destroy_list);
+    for (i = 0; i < ARRAY_SIZE(context_gl->fbo_hash); ++i) /* WINESKIN */
+        list_init(&context_gl->fbo_hash[i]);
 
     list_init(&context_gl->occlusion_queries);
     list_init(&context_gl->fences);

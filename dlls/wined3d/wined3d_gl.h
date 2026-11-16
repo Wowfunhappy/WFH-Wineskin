@@ -689,6 +689,7 @@ struct wined3d_fbo_resource
 struct fbo_entry
 {
     struct list entry;
+    struct list hash_entry; /* WINESKIN: see WINED3D_FBO_HASH_SIZE */
     uint32_t flags;
     uint32_t rt_mask;
     GLuint id;
@@ -745,6 +746,7 @@ struct wined3d_context_gl
     unsigned int fbo_entry_count;
     struct list fbo_list;
     struct list fbo_destroy_list;
+    struct list fbo_hash[256]; /* WINESKIN: see WINED3D_FBO_HASH_SIZE */
     struct fbo_entry *current_fbo;
     GLuint fbo_read_binding;
     GLuint fbo_draw_binding;
