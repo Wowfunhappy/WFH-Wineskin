@@ -3094,6 +3094,27 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_TYPE ObjectType,
     case SE_WMIGUID_OBJECT:
     case SE_REGISTRY_KEY:
         status = NtSetSecurityObject(handle, SecurityInfo, &sd);
+        /* WINESKIN: Windows sets a key's security through a key it opens itself, with the rights the
+         * change needs, granted by the key's own security descriptor, not by the handle given: Google's
+         * updater creates HKLM\Software\Google\Update\ClientStateMedium with KEY_WRITE and sets its
+         * DACL through that handle (Chrome's installer fails without it). */
+        if (status == STATUS_ACCESS_DENIED && ObjectType == SE_REGISTRY_KEY)
+        {
+            ACCESS_MASK access = 0;
+            OBJECT_ATTRIBUTES attr;
+            UNICODE_STRING empty = RTL_CONSTANT_STRING(L"");
+            HANDLE key;
+
+            if (SecurityInfo & DACL_SECURITY_INFORMATION) access |= WRITE_DAC;
+            if (SecurityInfo & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) access |= WRITE_OWNER;
+            if (SecurityInfo & SACL_SECURITY_INFORMATION) access |= ACCESS_SYSTEM_SECURITY;
+            InitializeObjectAttributes(&attr, &empty, 0, handle, NULL);
+            if (!NtOpenKey(&key, access, &attr))
+            {
+                status = NtSetSecurityObject(key, SecurityInfo, &sd);
+                NtClose(key);
+            }
+        }
         break;
 
     default:
