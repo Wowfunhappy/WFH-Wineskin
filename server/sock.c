@@ -2803,6 +2803,16 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             unix_addr.in.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
 
         memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
+#ifdef __APPLE__
+        /* WINESKIN: Windows connects a datagram socket to port 0 (sends to it succeed; ntdll sends them to the
+         * 'discard' port 9); macOS refuses the connect with EADDRNOTAVAIL. */
+        if (sock->type == WS_SOCK_DGRAM && ((unix_addr.addr.sa_family == AF_INET && !unix_addr.in.sin_port)
+                                            || (unix_addr.addr.sa_family == AF_INET6 && !unix_addr.in6.sin6_port)))
+        {
+            if (unix_addr.addr.sa_family == AF_INET) unix_addr.in.sin_port = htons( 9 );
+            else unix_addr.in6.sin6_port = htons( 9 );
+        }
+#endif
         ret = connect( unix_fd, &unix_addr.addr, unix_len );
         if (ret < 0 && errno == ECONNABORTED)
         {
