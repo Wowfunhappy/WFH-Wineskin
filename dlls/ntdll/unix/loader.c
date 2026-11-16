@@ -1272,6 +1272,11 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
                                    (loadorder == LO_DEFAULT), offset );
         if (status == STATUS_DLL_NOT_FOUND || status == STATUS_NOT_SUPPORTED)
             return STATUS_IMAGE_ALREADY_LOADED;
+        /* WINESKIN: a prefix's system module stands for the engine's (see "engine files" in file.c), so
+         * the builtin is the very file the caller opened; opened without sharing, it can't be opened
+         * again, and the caller's own mapping of it is mapped instead */
+        if (status == STATUS_SHARING_VIOLATION && pe_mapping->image.wine_builtin)
+            return STATUS_IMAGE_ALREADY_LOADED;
         return status;
     }
 }
