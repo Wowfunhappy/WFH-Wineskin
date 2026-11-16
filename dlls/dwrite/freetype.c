@@ -26,6 +26,7 @@
 
 #include <sys/types.h>
 #include <dlfcn.h>
+#include <math.h> /* WINESKIN: darken_coverage() */
 
 #ifdef HAVE_FT2BUILD_H
 #include <ft2build.h>
@@ -46,6 +47,31 @@
 #ifdef SONAME_LIBFREETYPE
 
 WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
+
+/* WINESKIN: glyph outlines are rasterized without hinting, as the Mac draws text: the fonts' own
+ * TrueType instructions (Arial, Times New Roman) snap stems and widths to the pixel grid, which made
+ * text in DirectWrite programs (Chrome) thin and jagged next to the Mac's. The glyph box and the
+ * bitmap are made with the same flags. */
+#define WINESKIN_GLYPH_LOAD_FLAGS FT_LOAD_NO_HINTING
+
+/* WINESKIN: the Mac draws text a little heavier than the outlines' plain coverage, and unhinted
+ * coverage alone looks light next to it (Chrome beside Safari, the same page). An anti-aliased glyph's
+ * coverage goes through c^(1/1.8), which matched Safari's weight best of 1.0, 1.4 and 1.8. */
+static void darken_coverage(FT_Bitmap *bitmap)
+{
+    static unsigned char curve[256];
+    static int ready;
+    unsigned int row, col;
+
+    if (!ready)
+    {
+        for (col = 0; col < 256; col++) curve[col] = (unsigned char)(255.0 * pow(col / 255.0, 1.0 / 1.8) + 0.5);
+        ready = 1;
+    }
+    for (row = 0; row < bitmap->rows; row++)
+        for (col = 0; col < bitmap->width; col++)
+            bitmap->buffer[row * bitmap->pitch + col] = curve[bitmap->buffer[row * bitmap->pitch + col]];
+}
 
 static void *ft_handle = NULL;
 static FT_Library library = 0;
@@ -544,7 +570,8 @@ static NTSTATUS get_glyph_bbox(void *args)
 
     needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(params->simulations, &params->m, &m);
 
-    if (pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
+    /* if (pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0)) */
+    if (pFT_Load_Glyph(face, params->glyph, WINESKIN_GLYPH_LOAD_FLAGS | (needs_transform ? FT_LOAD_NO_BITMAP : 0))) /* WINESKIN */
     {
         WARN("Failed to load glyph %u.\n", params->glyph);
         pFT_Done_Size(size);
@@ -643,6 +670,7 @@ static NTSTATUS freetype_get_aa_glyph_bitmap(struct get_glyph_bitmap_params *par
             pFT_Outline_Translate(&copy, -bbox->left << 6, bbox->bottom << 6);
             pFT_Outline_Get_Bitmap(library, &copy, &ft_bitmap);
             pFT_Outline_Done(library, &copy);
+            darken_coverage(&ft_bitmap); /* WINESKIN */
         }
     }
     else if (glyph->format == FT_GLYPH_FORMAT_BITMAP) {
@@ -685,7 +713,8 @@ static NTSTATUS get_glyph_bitmap(void *args)
 
     needs_transform = FT_IS_SCALABLE(face) && get_glyph_transform(params->simulations, &params->m, &m);
 
-    if (!pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0))
+    /* if (!pFT_Load_Glyph(face, params->glyph, needs_transform ? FT_LOAD_NO_BITMAP : 0)) */
+    if (!pFT_Load_Glyph(face, params->glyph, WINESKIN_GLYPH_LOAD_FLAGS | (needs_transform ? FT_LOAD_NO_BITMAP : 0))) /* WINESKIN */
     {
         pFT_Get_Glyph(face->glyph, &glyph);
 
