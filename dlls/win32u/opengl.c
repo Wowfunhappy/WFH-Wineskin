@@ -970,8 +970,15 @@ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
 
     if (surface->root_context)
     {
+        struct opengl_context *client = NtCurrentTeb()->glContext; /* WINESKIN */
+
         make_thread_context_current( surface->root_context, NULL );
         framebuffer_surface_reset( drawable );
+        /* WINESKIN: the thread's own context is current again when this returns, as after every other
+         * use of the root context here: the program's OpenGL calls belong to its context, and a drawable
+         * is destroyed while that context is current when the program replaces it (a new swapchain for
+         * the window). A context whose drawables are being released has none to make current with. */
+        if (client && client->draw && client->read) make_client_context_current();
     }
     if (surface->swapchain) d3dkmt_swapchain_destroy_remote( surface->swapchain );
     if (surface->target) opengl_drawable_release( surface->target );
