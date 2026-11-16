@@ -8,7 +8,9 @@ DELAYIMPORTS = windowscodecs
 VER_FILEDESCRIPTION_STR = "Wine D3DX11"
 VER_PRODUCTVERSION      = 9,29,952,3111
 
+# WINESKIN: threadpump.c is D3DX11CreateThreadPump.
 SOURCES = \
+	threadpump.c \
 	async.c \
 	d3dx11_43_main.c \
 	d3dx_helpers.c \
