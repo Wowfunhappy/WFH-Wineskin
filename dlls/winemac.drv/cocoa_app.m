@@ -2511,7 +2511,30 @@ static NSString* WineLocalizedString(unsigned int stringID)
         // Note that "flag" is often wrong.  WineWindows are NSPanels and NSPanels
         // don't count as "visible windows" for this purpose.
         [self unminimizeWindowIfNoneVisible];
+        [self wineskin_relaunchIfOnlyBackground]; /* WINESKIN */
         return YES;
+    }
+
+    /* WINESKIN: a background process of a wrapper (a service, explorer) that outlives the wrapper's program
+     * keeps the bundle registered as running, so opening the wrapper in the Finder reopens that process
+     * instead of starting the program, and nothing appears. Reopened when the program it was started for
+     * has exited, it shows no window, and no other process of the wrapper has the Dock icon, it opens the
+     * wrapper as a new instance, which starts the program. */
+    - (void) wineskin_relaunchIfOnlyBackground
+    {
+        const char* app_pid = getenv("WINESKIN_APP_PID");
+        NSURL* bundle = [[NSBundle mainBundle] bundleURL];
+        pid_t pid;
+
+        if (!wineskin_wrapper || !app_pid || !bundle) return;
+        if ([NSApp activationPolicy] == NSApplicationActivationPolicyRegular) return;
+        pid = atoi(app_pid);
+        if (pid > 0 && (pid == getpid() || !kill(pid, 0) || errno != ESRCH)) return;
+        if ([self wineskin_hasVisibleWindow] || [self wineskin_dockOwner]) return;
+        [[NSWorkspace sharedWorkspace] launchApplicationAtURL:bundle
+                                                      options:NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchDefault
+                                                configuration:@{}
+                                                        error:NULL];
     }
 
     - (NSApplicationTerminateReply) applicationShouldTerminate:(NSApplication *)sender
