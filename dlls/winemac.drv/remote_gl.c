@@ -150,3 +150,137 @@ void macdrv_remote_gl_detach(struct macdrv_client_surface *surface)
 {
     remote_gl_release(surface);
 }
+
+
+/* WINESKIN: GDI drawing into a top-level window of another process (win32u dce.c, struct
+ * foreign_surface): a surface whose flushed pixels go to a layer of this process, which the window's
+ * owner hosts as it hosts a remote OpenGL layer. The layer covers the part of the window drawn so far. */
+struct foreign_window_surface
+{
+    struct window_surface header;
+    WineRemoteGLSurface *remote;
+    HWND toplevel;
+    RECT drawn;
+};
+
+static struct foreign_window_surface *get_foreign_surface(struct window_surface *surface)
+{
+    return CONTAINING_RECORD(surface, struct foreign_window_surface, header);
+}
+
+static void foreign_surface_set_clip(struct window_surface *window_surface, const RECT *rects, UINT count)
+{
+}
+
+static BOOL foreign_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                  const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                  const BITMAPINFO *shape_info, const void *shape_bits)
+{
+    struct foreign_window_surface *surface = get_foreign_surface(window_surface);
+    int width = color_info->bmiHeader.biWidth, height = abs(color_info->bmiHeader.biHeight);
+    size_t stride = width * 4; /* 32 bpp (biSizeImage can be 0) */
+    CGColorSpaceRef colorspace;
+    CGDataProviderRef provider;
+    CGImageRef image;
+    CFDataRef data;
+    RECT drawn;
+
+    TRACE("surface %p dirty %s\n", surface, wine_dbgstr_rect(dirty));
+    if (surface->drawn.left >= surface->drawn.right || surface->drawn.top >= surface->drawn.bottom)
+        surface->drawn = *dirty;
+    else
+    {
+        surface->drawn.left = min(surface->drawn.left, dirty->left);
+        surface->drawn.top = min(surface->drawn.top, dirty->top);
+        surface->drawn.right = max(surface->drawn.right, dirty->right);
+        surface->drawn.bottom = max(surface->drawn.bottom, dirty->bottom);
+    }
+    drawn.left = max(surface->drawn.left, 0);
+    drawn.top = max(surface->drawn.top, 0);
+    drawn.right = min(surface->drawn.right, width);
+    drawn.bottom = min(surface->drawn.bottom, height);
+    if (drawn.left >= drawn.right || drawn.top >= drawn.bottom) return TRUE;
+
+    /* a copy of the part drawn: the bits change with the next drawing */
+    {
+        size_t row = (drawn.right - drawn.left) * 4, rows = drawn.bottom - drawn.top, y;
+        CFMutableDataRef copy = CFDataCreateMutable(NULL, row * rows);
+        UInt8 *dst;
+
+        if (!copy) return TRUE;
+        CFDataSetLength(copy, row * rows);
+        dst = CFDataGetMutableBytePtr(copy);
+        for (y = 0; y < rows; y++)
+            memcpy(dst + y * row, (const char *)color_bits + (drawn.top + y) * stride + drawn.left * 4, row);
+        data = copy;
+    }
+    provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return TRUE;
+    colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    image = CGImageCreate(drawn.right - drawn.left, drawn.bottom - drawn.top, 8, 32, (drawn.right - drawn.left) * 4,
+                          colorspace, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, provider, NULL, FALSE,
+                          kCGRenderingIntentDefault);
+    CGColorSpaceRelease(colorspace);
+    CGDataProviderRelease(provider);
+    if (!image) return TRUE;
+
+    macdrv_remote_gl_set_image(surface->remote, image, cgrect_from_rect(drawn));
+    CGImageRelease(image);
+    return TRUE;
+}
+
+static void foreign_surface_destroy(struct window_surface *window_surface)
+{
+    struct foreign_window_surface *surface = get_foreign_surface(window_surface);
+
+    TRACE("freeing %p\n", surface);
+    macdrv_release_remote_layer(surface->toplevel, macdrv_remote_gl_context_id(surface->remote));
+    macdrv_remote_gl_destroy(surface->remote);
+}
+
+static const struct window_surface_funcs foreign_surface_funcs =
+{
+    .size = sizeof(struct foreign_window_surface),
+    .set_clip = foreign_surface_set_clip,
+    .flush = foreign_surface_flush,
+    .destroy = foreign_surface_destroy,
+};
+
+/***********************************************************************
+ *              CreateForeignWindowSurface   (MACDRV.@)
+ */
+BOOL macdrv_CreateForeignWindowSurface(HWND hwnd, const RECT *rect, struct window_surface **ret)
+{
+    char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
+    BITMAPINFO *info = (BITMAPINFO *)buffer;
+    struct foreign_window_surface *surface;
+    struct window_surface *window_surface;
+    WineRemoteGLSurface *remote;
+
+    if (!(remote = macdrv_remote_gl_create())) return FALSE;
+
+    memset(info, 0, sizeof(*info));
+    info->bmiHeader.biSize        = sizeof(info->bmiHeader);
+    info->bmiHeader.biWidth       = rect->right - rect->left;
+    info->bmiHeader.biHeight      = -(rect->bottom - rect->top); /* top-down */
+    info->bmiHeader.biPlanes      = 1;
+    info->bmiHeader.biBitCount    = 32;
+    info->bmiHeader.biSizeImage   = info->bmiHeader.biWidth * 4 * (rect->bottom - rect->top);
+    info->bmiHeader.biCompression = BI_RGB;
+
+    if (!(window_surface = window_surface_create(&foreign_surface_funcs, hwnd, rect, info, 0)))
+    {
+        macdrv_remote_gl_destroy(remote);
+        return FALSE;
+    }
+    surface = get_foreign_surface(window_surface);
+    surface->remote = remote;
+    surface->toplevel = hwnd;
+    SetRectEmpty(&surface->drawn);
+    TRACE("hwnd %p rect %s surface %p context id %u\n", hwnd, wine_dbgstr_rect(rect), surface,
+          macdrv_remote_gl_context_id(remote));
+    macdrv_create_remote_layer(hwnd, macdrv_remote_gl_context_id(remote));
+    *ret = window_surface;
+    return TRUE;
+}

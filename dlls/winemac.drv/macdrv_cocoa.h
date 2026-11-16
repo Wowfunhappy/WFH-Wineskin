@@ -615,6 +615,7 @@ extern unsigned int macdrv_remote_gl_context_id(WineRemoteGLSurface *remote);
 extern void macdrv_remote_gl_destroy(WineRemoteGLSurface *remote);
 extern void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect frame, int width, int height, bool hidden);
 extern void macdrv_remote_gl_set_opaque(WineRemoteGLSurface *remote, bool opaque); /* WINESKIN */
+extern void macdrv_remote_gl_set_image(WineRemoteGLSurface *remote, CGImageRef image, CGRect rect); /* WINESKIN */
 extern void macdrv_remote_gl_make_current(WineOpenGLContext *context, WineRemoteGLSurface *remote);
 extern void macdrv_remote_gl_present(WineOpenGLContext *context);
 extern bool macdrv_remote_gl_context_attached(WineOpenGLContext *context);

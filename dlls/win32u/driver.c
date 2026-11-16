@@ -874,6 +874,12 @@ static BOOL nulldrv_SetWindowMenu( HWND hwnd, HMENU menu )
     return FALSE;
 }
 
+/* WINESKIN */
+static BOOL nulldrv_CreateForeignWindowSurface( HWND hwnd, const RECT *rect, struct window_surface **surface )
+{
+    return FALSE;
+}
+
 static BOOL nulldrv_GetWindowStyleMasks( HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask )
 {
     return FALSE;
@@ -1270,6 +1276,11 @@ static UINT loaderdrv_VulkanInit( UINT version, void *vulkan_handle, const struc
 }
 
 /* WINESKIN */
+static BOOL loaderdrv_CreateForeignWindowSurface( HWND hwnd, const RECT *rect, struct window_surface **surface ) /* WINESKIN */
+{
+    return load_driver()->pCreateForeignWindowSurface( hwnd, rect, surface );
+}
+
 static BOOL loaderdrv_SetWindowMenu( HWND hwnd, HMENU menu )
 {
     return load_driver()->pSetWindowMenu( hwnd, menu );
@@ -1348,6 +1359,7 @@ static const struct user_driver_funcs lazy_load_driver =
     nulldrv_MoveWindowBits,
     nulldrv_WindowPosChanged,
     loaderdrv_SetWindowMenu, /* WINESKIN */
+    loaderdrv_CreateForeignWindowSurface, /* WINESKIN */
     /* system parameters */
     nulldrv_SystemParametersInfo,
     /* wintab support */
@@ -1449,6 +1461,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(MoveWindowBits);
     SET_USER_FUNC(WindowPosChanged);
     SET_USER_FUNC(SetWindowMenu); /* WINESKIN */
+    SET_USER_FUNC(CreateForeignWindowSurface); /* WINESKIN */
     SET_USER_FUNC(SystemParametersInfo);
     SET_USER_FUNC(WintabProc);
     SET_USER_FUNC(VulkanInit);

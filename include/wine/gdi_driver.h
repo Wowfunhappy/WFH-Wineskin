@@ -225,7 +225,8 @@ struct gdi_dc_funcs
 
 /* increment this when you change the DC function table */
 // #define WINE_GDI_DRIVER_VERSION 110
-#define WINE_GDI_DRIVER_VERSION 111 /* WINESKIN: user_driver_funcs.pSetWindowMenu */
+/* #define WINE_GDI_DRIVER_VERSION 111 */ /* WINESKIN: user_driver_funcs.pSetWindowMenu */
+#define WINE_GDI_DRIVER_VERSION 112 /* WINESKIN: user_driver_funcs.pCreateForeignWindowSurface */
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -441,6 +442,8 @@ struct user_driver_funcs
     void    (*pMoveWindowBits)(HWND,const struct window_rects *,const struct window_rects *,const RECT *);
     void    (*pWindowPosChanged)(HWND,HWND,HWND,UINT,const struct window_rects*,struct window_surface*);
     BOOL    (*pSetWindowMenu)(HWND,HMENU); /* WINESKIN: TRUE if the driver shows the menu bar */
+    /* WINESKIN: a surface for drawing into a top-level window of another process (dce.c) */
+    BOOL    (*pCreateForeignWindowSurface)(HWND,const RECT *,struct window_surface**);
     /* system parameters */
     BOOL    (*pSystemParametersInfo)(UINT,UINT,void*,UINT);
     /* wintab support */

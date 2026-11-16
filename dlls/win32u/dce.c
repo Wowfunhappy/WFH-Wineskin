@@ -815,6 +815,97 @@ static void dump_rdw_flags(UINT flags)
  * Set the visible region and X11 drawable for the DC associated to
  * a given window.
  */
+/* WINESKIN: surfaces for drawing into top-level windows of other processes.
+ *
+ * Without a surface, what a process draws into another process's window is lost: Chrome's
+ * software compositing (graphics acceleration off) has its GPU process draw each frame into the
+ * browser's window with GDI, and the window would stay white. Such a DC gets a surface of
+ * the driver's (pCreateForeignWindowSurface; winemac shows it in a layer that the window's owner
+ * hosts), one per window and process, flushed when the DC is released. The drawing covers the
+ * owner's own until the window goes, so only the windows of Chromium's widget class
+ * ("Chrome_WidgetWin_*": Chrome, Electron, CEF, Steam), whose compositor draws the whole window
+ * so, get one. */
+struct foreign_surface
+{
+    struct list entry;
+    HWND hwnd;
+    struct window_surface *surface;
+};
+static struct list foreign_surfaces = LIST_INIT( foreign_surfaces );
+static pthread_mutex_t foreign_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL is_foreign_surface_class( HWND hwnd )
+{
+    static const WCHAR prefix[] = {'C','h','r','o','m','e','_','W','i','d','g','e','t','W','i','n','_'};
+    WCHAR buffer[64];
+    UNICODE_STRING name = { .Buffer = buffer, .MaximumLength = sizeof(buffer) };
+    INT len = NtUserGetClassName( hwnd, FALSE, &name );
+
+    return len >= ARRAY_SIZE(prefix) && !memcmp( buffer, prefix, sizeof(prefix) );
+}
+
+static struct window_surface *get_foreign_surface( HWND hwnd, const RECT *top_rect )
+{
+    RECT rect = { 0, 0, top_rect->right - top_rect->left, top_rect->bottom - top_rect->top };
+    struct foreign_surface *entry, *next;
+    struct window_surface *surface = NULL;
+
+    if (IsRectEmpty( &rect ) || !is_foreign_surface_class( hwnd )) return NULL;
+
+    pthread_mutex_lock( &foreign_surfaces_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &foreign_surfaces, struct foreign_surface, entry )
+    {
+        if (entry->hwnd == hwnd && EqualRect( &entry->surface->rect, &rect ))
+        {
+            surface = entry->surface;
+            continue;
+        }
+        if (entry->hwnd != hwnd && is_window( entry->hwnd )) continue;
+        /* another size, or a window that is gone */
+        list_remove( &entry->entry );
+        window_surface_release( entry->surface );
+        free( entry );
+    }
+    if (!surface && user_driver->pCreateForeignWindowSurface( hwnd, &rect, &surface ) && surface)
+    {
+        if ((entry = malloc( sizeof(*entry) )))
+        {
+            entry->hwnd = hwnd;
+            entry->surface = surface;
+            list_add_tail( &foreign_surfaces, &entry->entry );
+        }
+        else
+        {
+            window_surface_release( surface );
+            surface = NULL;
+        }
+    }
+    if (surface) window_surface_add_ref( surface );
+    pthread_mutex_unlock( &foreign_surfaces_lock );
+    return surface;
+}
+
+static void flush_foreign_surface( HWND hwnd )
+{
+    struct foreign_surface *entry;
+    struct window_surface *surface = NULL;
+    HWND top;
+
+    if (list_empty( &foreign_surfaces ) || !(top = NtUserGetAncestor( hwnd, GA_ROOT ))) return;
+    pthread_mutex_lock( &foreign_surfaces_lock );
+    LIST_FOR_EACH_ENTRY( entry, &foreign_surfaces, struct foreign_surface, entry )
+    {
+        if (entry->hwnd != top) continue;
+        surface = entry->surface;
+        window_surface_add_ref( surface );
+        break;
+    }
+    pthread_mutex_unlock( &foreign_surfaces_lock );
+    if (!surface) return;
+    window_surface_flush( surface );
+    window_surface_release( surface );
+}
+
 static void update_visible_region( struct dce *dce )
 {
     struct window_surface *surface = NULL;
@@ -877,6 +968,8 @@ static void update_visible_region( struct dce *dce )
             if (surface) window_surface_add_ref( surface );
             release_win_ptr( win );
         }
+        else if (win == WND_OTHER_PROCESS) /* WINESKIN: see struct foreign_surface */
+            surface = get_foreign_surface( top_win, &top_rect );
     }
 
     if (!surface) SetRectEmpty( &top_rect );
@@ -1253,6 +1346,7 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
     user_unlock();
 
     release_opengl_drawables( &drawables );
+    if (ret) flush_foreign_surface( hwnd ); /* WINESKIN: see struct foreign_surface */
     return ret;
 }
 

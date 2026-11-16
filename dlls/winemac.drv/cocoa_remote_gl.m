@@ -215,6 +215,29 @@ void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect frame, in
 }
 
 /***********************************************************************
+ *              macdrv_remote_gl_set_image
+ *
+ * WINESKIN: shows an image (GDI drawing of another process's window, see remote_gl.c) in the
+ * layer; rect is where it goes in the window, in Windows' raw coordinates (top-left origin).
+ */
+void macdrv_remote_gl_set_image(WineRemoteGLSurface *remote, CGImageRef image, CGRect rect)
+{
+@autoreleasepool
+{
+    CALayer *layer = remote->layer;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contents = (id)image;
+    layer.position = cgrect_mac_from_win(rect).origin;
+    layer.bounds = (CGRect){CGPointZero, cgrect_mac_from_win(rect).size};
+    layer.hidden = NO;
+    [CATransaction commit];
+    [CATransaction flush];
+}
+}
+
+/***********************************************************************
  *              macdrv_remote_gl_set_opaque
  *
  * Whether the layer is opaque, on black, or shows its frames' alpha.
