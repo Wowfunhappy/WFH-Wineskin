@@ -204,7 +204,10 @@ void macdrv_remote_gl_set_geometry(WineRemoteGLSurface *remote, CGRect frame, in
     OnMainThread(^{
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        remote->layer.frame = cgrect_mac_from_win(frame);
+        /* The layer has the size of the frame it shows (macdrv_remote_gl_present()): the window's size
+           gives it its place, and its size until it has a frame. */
+        if (remote->layer.contents) remote->layer.position = cgrect_mac_from_win(frame).origin;
+        else remote->layer.frame = cgrect_mac_from_win(frame);
         if (hidden || remote->layer.contents) remote->layer.hidden = hidden;
         [CATransaction commit];
     });
@@ -319,6 +322,37 @@ static BOOL create_gl_objects(WineRemoteGLSurface *remote, CGLContextObj cgl)
     return ok;
 }
 
+/* The size of the read framebuffer's first color attachment. */
+static BOOL read_framebuffer_size(int *width, int *height)
+{
+    GLint type = GL_NONE, name = 0, binding = 0, w = 0, h = 0;
+
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+    if (type == GL_TEXTURE)
+    {
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+        glBindTexture(GL_TEXTURE_2D, name);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+        glBindTexture(GL_TEXTURE_2D, binding);
+    }
+    else if (type == GL_RENDERBUFFER)
+    {
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &binding);
+        glBindRenderbuffer(GL_RENDERBUFFER, name);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &w);
+        glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &h);
+        glBindRenderbuffer(GL_RENDERBUFFER, binding);
+    }
+    if (w <= 0 || h <= 0) return FALSE;
+    *width = w;
+    *height = h;
+    return TRUE;
+}
+
 /***********************************************************************
  *              macdrv_remote_gl_present
  *
@@ -352,6 +386,10 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
     /* the frame is in the framebuffer win32u has bound for reading; the context has no other */
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
     if (!read_fbo) return;
+
+    /* The frame has the size of the framebuffer it was drawn into, which is the window's size when the
+       program started the frame: the window can have another by now. */
+    if (!read_framebuffer_size(&width, &height)) return;
 
     if (remote->surfaceWidth != width || remote->surfaceHeight != height)
         create_surfaces(remote, width, height);
@@ -393,6 +431,7 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.contents = (id)remote->surfaces[i];
+    layer.bounds = (CGRect){CGPointZero, cgrect_mac_from_win(CGRectMake(0, 0, width, height)).size};
     layer.hidden = hidden;
     [CATransaction commit];
     [CATransaction flush];
