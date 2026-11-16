@@ -58,8 +58,12 @@ CGImageRef create_cgimage_from_icon_bitmaps(HDC hdc, HANDLE icon, HBITMAP hbmCol
     for (i = 0, ptr = (DWORD*)color_bits; i < width * height; i++, ptr++)
         if ((has_alpha = (*ptr & 0xff000000) != 0)) break;
 
+    /* WINESKIN: DrawIconEx() blends the frame onto the zeroed buffer, which leaves its colors multiplied
+     * by its alpha; described as not premultiplied, every edge pixel was darkened twice, a dark jagged
+     * rim on the Dock icon (Chrome's) and on cursors */
     if (has_alpha)
-        alpha_format = kCGImageAlphaFirst;
+        /* alpha_format = kCGImageAlphaFirst; */
+        alpha_format = kCGImageAlphaPremultipliedFirst; /* WINESKIN */
     else
         alpha_format = kCGImageAlphaNoneSkipFirst;
 
@@ -249,26 +253,34 @@ CFArrayRef create_app_icon_images(void)
 {
     struct dispatch_callback_params params = {.callback = app_icon_callback};
     CFMutableArrayRef images = NULL;
-    struct app_icon_entry *entries;
+    struct app_icon_entry *entries, *returned; /* WINESKIN: returned */
     ULONG ret_len;
     unsigned count;
     int i;
 
     TRACE("()\n");
 
-    if (KeUserDispatchCallback(&params, sizeof(params), (void**)&entries, &ret_len) ||
+    /* if (KeUserDispatchCallback(&params, sizeof(params), (void**)&entries, &ret_len) || */
+    if (KeUserDispatchCallback(&params, sizeof(params), (void**)&returned, &ret_len) || /* WINESKIN */
         (ret_len % sizeof(*entries)))
     {
         WARN("incorrect callback result\n");
         return NULL;
     }
     count = ret_len / sizeof(*entries);
-    if (!count || !entries) return NULL;
+    /* if (!count || !entries) return NULL; */
+    /* WINESKIN: the entries are on the stack of the callback that returned them, and drawing an icon
+     * calls into the client again, which reuses that stack: they are copied first (Chrome's 48- and
+     * 256-pixel icons were read as garbage, and the Dock showed its 32-pixel icon enlarged) */
+    if (!count || !returned) return NULL;
+    if (!(entries = malloc(count * sizeof(*entries)))) return NULL;
+    memcpy(entries, returned, count * sizeof(*entries));
 
     images = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
     if (!images)
     {
         WARN("failed to create images array\n");
+        free(entries); /* WINESKIN */
         return NULL;
     }
 
@@ -286,6 +298,7 @@ CFArrayRef create_app_icon_images(void)
             CGImageRelease(cgimage);
         }
     }
+    free(entries); /* WINESKIN */
 
     if (images && !CFArrayGetCount(images))
     {
