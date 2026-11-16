@@ -544,6 +544,38 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
         task_resume( process_port );
     }
 
+    /* WINESKIN: Windows writes up to the first page that isn't writable and gives STATUS_PARTIAL_COPY with the
+     * size written (debuggers, trainers and mod loaders count on it); mach_vm_write writes nothing then. */
+    if (ret == KERN_PROTECTION_FAILURE && !is_rosetta())
+    {
+        mach_vm_address_t current_address = (mach_vm_address_t)ptr, region_address;
+        mach_vm_size_t region_size, write_size;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t info_count;
+        mach_port_t object_name;
+        data_size_t done = 0;
+
+        while (done < size)
+        {
+            region_address = current_address;
+            info_count = VM_REGION_BASIC_INFO_COUNT_64;
+            if (mach_vm_region( process_port, &region_address, &region_size, VM_REGION_BASIC_INFO_64,
+                                (vm_region_info_t)&info, &info_count, &object_name ) != KERN_SUCCESS) break;
+            if (region_address > current_address || !(info.protection & VM_PROT_WRITE)) break;
+            write_size = region_size - (current_address - region_address);
+            if (write_size > size - done) write_size = size - done;
+            if (mach_vm_write( process_port, current_address, data + done,
+                               (mach_msg_type_number_t)write_size ) != KERN_SUCCESS) break;
+            done += write_size;
+            current_address += write_size;
+        }
+        free( (void *)data );
+        if (written) *written = done;
+        if (done == size) return 1;
+        set_error( STATUS_PARTIAL_COPY );
+        return 0;
+    }
+
 out:
     free( (void *)data );
     mach_set_error( ret );
