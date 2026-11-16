@@ -290,6 +290,32 @@ static void dump_value( const struct key_value *value, FILE *f )
 }
 
 /* find the named child of a given key and return its index */
+static struct key *find_subkey( const struct key *key, struct unicode_str name, int *index );
+
+/* WINESKIN: Windows shares Software\Classes\AppID and Software\Classes\TypeLib between the 32-bit and
+ * 64-bit views. In Wine a 32-bit lookup below Software\Classes goes to Wow6432Node, which has its own
+ * AppID and TypeLib keys (Wine's 32-bit registrations), so what a program wrote to the shared key was
+ * not found there (Google's updater: the AppID that starts its service, the type library its
+ * interfaces are marshalled with). For a subkey of Wow6432Node\AppID or Wow6432Node\TypeLib that
+ * isn't there, a 32-bit lookup looks in the 64-bit key. Returns that key, or NULL. */
+static struct key *get_wow_shared_classes_key( const struct key *key )
+{
+    static const WCHAR appidW[] = {'A','p','p','I','D'};
+    static const WCHAR typelibW[] = {'T','y','p','e','L','i','b'};
+    struct key *wow6432node = get_parent( key ), *classes;
+    struct unicode_str name;
+    int index;
+
+    if (!wow6432node || !(wow6432node->flags & KEY_WOWSHARE)) return NULL;
+    if (!(classes = get_parent( wow6432node ))) return NULL;
+    name.str = key->obj.name->name;
+    name.len = key->obj.name->len;
+    if (!(name.len == sizeof(appidW) && !memicmp_strW( name.str, appidW, name.len )) &&
+        !(name.len == sizeof(typelibW) && !memicmp_strW( name.str, typelibW, name.len )))
+        return NULL;
+    return find_subkey( classes, name, &index );
+}
+
 static struct key *find_subkey( const struct key *key, struct unicode_str name, int *index )
 {
     int i, min, max, res;
@@ -587,6 +613,12 @@ static struct object *key_lookup_name( struct object *obj, struct unicode_str *n
             /* try in the 64-bit parent */
             key = get_parent( key );
             if (!(found = find_subkey( key, tmp, &index ))) return grab_object( key );
+        }
+        else if (attr & OBJ_KEY_WOW64) /* WINESKIN: see get_wow_shared_classes_key() */
+        {
+            struct key *shared = get_wow_shared_classes_key( key );
+
+            if (shared) found = find_subkey( shared, tmp, &index );
         }
     }
 
