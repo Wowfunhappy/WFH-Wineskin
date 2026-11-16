@@ -382,6 +382,29 @@ static int link_window( struct window *win, struct window *previous )
     return old_prev != win->entry.prev;
 }
 
+/* WINESKIN: children have their top-level window's monitor DPIs (set_parent_window()); a change of the
+ * top-level window's reaches them too. A child that kept the DPIs of the monitor before an emulated display
+ * mode mapped its OpenGL surface unscaled (FEZ: OpenTK draws into a child; its 1280x720 picture sat in the
+ * top-left of the 1920x1080 screen). */
+static void set_children_monitor_dpi( struct window *win )
+{
+    struct window *child;
+
+    LIST_FOR_EACH_ENTRY( child, &win->children, struct window, entry )
+    {
+        if (!memcmp( &child->shared->dpi, &win->shared->dpi, sizeof(win->shared->dpi) ) &&
+            !memcmp( &child->shared->raw_dpi, &win->shared->raw_dpi, sizeof(win->shared->raw_dpi) ))
+            continue;
+        SHARED_WRITE_BEGIN( child->shared, window_shm_t )
+        {
+            shared->dpi     = win->shared->dpi;
+            shared->raw_dpi = win->shared->raw_dpi;
+        }
+        SHARED_WRITE_END;
+        set_children_monitor_dpi( child );
+    }
+}
+
 static void set_window_monitor_dpi( struct window *win )
 {
     struct monitor_info *info;
@@ -394,6 +417,7 @@ static void set_window_monitor_dpi( struct window *win )
         shared->raw_dpi = info->raw_dpi;
     }
     SHARED_WRITE_END;
+    set_children_monitor_dpi( win ); /* WINESKIN */
 }
 
 /* attach or detach the parent window thread input if necessary */
