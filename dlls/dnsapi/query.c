@@ -762,6 +762,32 @@ DNS_STATUS WINAPI DnsQuery_A( const char *name, WORD type, DWORD options, void *
     return status;
 }
 
+/* WINESKIN: the Unix side holds a mutex while it uses the resolver (libresolv.c's resolv_mutex), and a fault
+ * on a caller's pointer there would end the call with it held: the Unix calls only get dnsapi's own memory,
+ * and the caller's is read and written here, where a bad pointer faults as it would on Windows. */
+static DNS_STATUS get_config_copy( unsigned int code, USHORT family, void *buffer, DWORD *len )
+{
+    DWORD tmp_len = *len;
+    void *tmp = NULL;
+    DNS_STATUS ret;
+
+    if (buffer && !(tmp = malloc( max( tmp_len, 1 ) ))) return ERROR_NOT_ENOUGH_MEMORY;
+    if (code == unix_get_searchlist)
+    {
+        struct get_searchlist_params params = { tmp, &tmp_len };
+        ret = RESOLV_CALL( get_searchlist, &params );
+    }
+    else
+    {
+        struct get_serverlist_params params = { family, tmp, &tmp_len };
+        ret = RESOLV_CALL( get_serverlist, &params );
+    }
+    if (!ret && tmp) memcpy( buffer, tmp, tmp_len );
+    *len = tmp_len;
+    free( tmp );
+    return ret;
+}
+
 static DNS_STATUS do_query_dns( const char *name, WORD type, DWORD options, void *servers, DNS_RECORDA **result )
 {
     DNS_STATUS ret;
@@ -769,7 +795,18 @@ static DNS_STATUS do_query_dns( const char *name, WORD type, DWORD options, void
     DWORD len = sizeof(answer);
     struct query_params query_params = { name, type, options, answer, &len };
 
-    if ((ret = RESOLV_CALL( set_serverlist, servers ))) return ret;
+    /* if ((ret = RESOLV_CALL( set_serverlist, servers ))) return ret; */
+    /* WINESKIN: see get_config_copy() */
+    if (servers && ((IP4_ARRAY *)servers)->AddrCount)
+    {
+        struct { DWORD AddrCount; IP4_ADDRESS AddrArray[16]; } copy;
+        const IP4_ARRAY *src = servers;
+
+        copy.AddrCount = min( src->AddrCount, ARRAY_SIZE(copy.AddrArray) );
+        memcpy( copy.AddrArray, src->AddrArray, copy.AddrCount * sizeof(copy.AddrArray[0]) );
+        if ((ret = RESOLV_CALL( set_serverlist, &copy ))) return ret;
+    }
+    else if ((ret = RESOLV_CALL( set_serverlist, NULL ))) return ret;
 
     if (!(ret = RESOLV_CALL( query, &query_params )))
     {
@@ -1113,24 +1150,28 @@ DNS_STATUS WINAPI DnsQueryConfig( DNS_CONFIG_TYPE config, DWORD flag, const WCHA
 
     case DnsConfigDnsServersUnspec:
     {
-        struct get_serverlist_params params = { AF_UNSPEC, buffer, len };
-        return RESOLV_CALL( get_serverlist, &params );
+        /* struct get_serverlist_params params = { AF_UNSPEC, buffer, len };
+        return RESOLV_CALL( get_serverlist, &params ); */
+        return get_config_copy( unix_get_serverlist, AF_UNSPEC, buffer, len ); /* WINESKIN */
     }
     case DnsConfigDnsServersIpv4:
     {
-        struct get_serverlist_params params = { AF_INET, buffer, len };
-        return RESOLV_CALL( get_serverlist, &params );
+        /* struct get_serverlist_params params = { AF_INET, buffer, len };
+        return RESOLV_CALL( get_serverlist, &params ); */
+        return get_config_copy( unix_get_serverlist, AF_INET, buffer, len ); /* WINESKIN */
     }
     case DnsConfigDnsServersIpv6:
     {
-        struct get_serverlist_params params = { AF_INET6, buffer, len };
-        return RESOLV_CALL( get_serverlist, &params );
+        /* struct get_serverlist_params params = { AF_INET6, buffer, len };
+        return RESOLV_CALL( get_serverlist, &params ); */
+        return get_config_copy( unix_get_serverlist, AF_INET6, buffer, len ); /* WINESKIN */
     }
     /* Windows does not implement this, but we need it in iphlpapi. */
     case DnsConfigSearchList:
     {
-        struct get_searchlist_params params = { buffer, len };
-        return RESOLV_CALL( get_searchlist, &params );
+        /* struct get_searchlist_params params = { buffer, len };
+        return RESOLV_CALL( get_searchlist, &params ); */
+        return get_config_copy( unix_get_searchlist, 0, buffer, len ); /* WINESKIN */
     }
     default:
         WARN( "unknown config type: %d\n", config );
