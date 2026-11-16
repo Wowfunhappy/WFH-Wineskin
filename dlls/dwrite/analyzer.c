@@ -3090,6 +3090,60 @@ static void system_fallback_parse_families(WCHAR *str, WCHAR **families, unsigne
     *ret = count;
 }
 
+/* WINESKIN: the fonts of macOS for the scripts of system_fallback_config, which names Noto fonts that a
+ * Mac doesn't have (the system font collection includes the Mac's fonts). They follow the entry's own
+ * families, so a Noto font that is installed still comes first. Without them DirectWrite found no font
+ * for Japanese, Chinese, Korean, Hebrew, Arabic, Thai, Indic scripts and symbols: a program relying on
+ * the system fallback (Chrome's text) showed boxes. Keyed by the entry's first family. */
+static const struct
+{
+    const WCHAR *first;
+    const WCHAR *mac;
+}
+system_fallback_mac[] =
+{
+    { L"Noto Sans Armenian",    L"Mshtakan" },
+    { L"Noto Sans Hebrew",      L"Arial Hebrew" },
+    { L"Noto Sans Arabic",      L"Geeza Pro" },
+    { L"Noto Sans Devanagari",  L"Devanagari MT" },
+    { L"Noto Sans Gurmukhi",    L"Gurmukhi MN" },
+    { L"Noto Sans Gujarati",    L"Gujarati MT" },
+    { L"Noto Sans Tamil",       L"Tamil MN" },
+    { L"Noto Sans Telugu",      L"Telugu MN" },
+    { L"Noto Sans Kannada",     L"Kannada MN" },
+    { L"Noto Sans Malayalam",   L"Malayalam MN" },
+    { L"Noto Sans Sinhala",     L"Sinhala MN" },
+    { L"Noto Sans Thai",        L"Thonburi" },
+    { L"Noto Sans Lao",         L"Lao MN" },
+    { L"Noto Sans Myanmar",     L"Myanmar MN" },
+    { L"Noto Sans Symbols",     L"Apple Symbols" },
+    { L"Noto Sans Symbols2",    L"Apple Symbols" },
+    { L"Noto Sans CJK KR",      L"Apple SD Gothic Neo, Arial Unicode MS" },
+    { L"Noto Sans CJK SC",      L"Heiti SC, Arial Unicode MS" },
+    { L"Noto Sans CJK TC",      L"Heiti TC, Arial Unicode MS" },
+    { L"Noto Sans CJK JP",      L"Hiragino Kaku Gothic ProN W3, Arial Unicode MS" },
+};
+
+/* WINESKIN: an entry's families with the Mac's (system_fallback_mac) after them; free() the result */
+static WCHAR *system_fallback_families(const WCHAR *families)
+{
+    size_t i, len = wcscspn(families, L",");
+    WCHAR *ret;
+
+    for (i = 0; i < ARRAY_SIZE(system_fallback_mac); ++i)
+    {
+        if (wcslen(system_fallback_mac[i].first) != len || wcsncmp(families, system_fallback_mac[i].first, len))
+            continue;
+        if (!(ret = malloc((wcslen(families) + wcslen(system_fallback_mac[i].mac) + 3) * sizeof(WCHAR))))
+            break;
+        wcscpy(ret, families);
+        wcscat(ret, L", ");
+        wcscat(ret, system_fallback_mac[i].mac);
+        return ret;
+    }
+    return wcsdup(families);
+}
+
 static INIT_ONCE init_system_fallback_once = INIT_ONCE_STATIC_INIT;
 
 /* Particular factory instance used for initialization is not important, it won't be referenced by
@@ -3101,7 +3155,8 @@ static BOOL WINAPI dwrite_system_fallback_initonce(INIT_ONCE *once, void *param,
     unsigned int range_count, families_count;
     IDWriteFactory7 *factory = param;
     DWRITE_UNICODE_RANGE ranges[16];
-    WCHAR *families[4], *str;
+    /* WCHAR *families[4], *str; */
+    WCHAR *families[6], *str; /* WINESKIN: see system_fallback_mac */
     HRESULT hr;
     size_t i;
 
@@ -3115,7 +3170,8 @@ static BOOL WINAPI dwrite_system_fallback_initonce(INIT_ONCE *once, void *param,
         system_fallback_parse_ranges(entry->ranges, ranges, ARRAY_SIZE(ranges), &range_count);
 
         /* TODO: reuse the buffer */
-        str = wcsdup(entry->families);
+        /* str = wcsdup(entry->families); */
+        str = system_fallback_families(entry->families); /* WINESKIN */
         system_fallback_parse_families(str, families, ARRAY_SIZE(families), &families_count);
 
         if (FAILED(hr = IDWriteFontFallbackBuilder_AddMapping(builder_iface, ranges, range_count,
