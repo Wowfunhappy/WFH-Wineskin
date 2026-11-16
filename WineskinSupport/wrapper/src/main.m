@@ -84,6 +84,8 @@ static NSString *const kDataFolderKey = @"DataFolder";
 static NSString *const kLCDFontSmoothingKey = @"LCDFontSmoothing";
 /* The program (as stored in kProgramKey) the bundle's icon was last made from. */
 static NSString *const kIconProgramKey = @"IconProgram";
+/* The bundle's path when its identifier was last set (IdentifierForWrapper()). */
+static NSString *const kIdentifierPathKey = @"IdentifierPath";
 
 @class Wrapper;
 static NSString *DataFolderPath(Wrapper *w);
@@ -104,7 +106,8 @@ static NSString *const kConfigureArgument = @"--configure";
 /* A wrapper's bundle identifier comes from its program, so no two wrappers share one and Launch
    Services never opens one wrapper for another: the program's file name, then a hash of its path in
    the prefix, which tells apart programs with the same name (launcher.exe, setup.exe). A wrapper with
-   no program has no identifier. */
+   no program has no identifier. Two wrappers of the same program (a copy of a wrapper) are told apart
+   by IdentifierForWrapper(). */
 static NSString *IdentifierForProgram(NSString *storedProgram)
 {
     if (!storedProgram.length) return nil;
@@ -126,18 +129,55 @@ static NSString *IdentifierForProgram(NSString *storedProgram)
     return [NSString stringWithFormat:@"%@.%@-%08x", kBundleIdentifierBase, component, hash];
 }
 
+/* The identifier for this wrapper: its program's (IdentifierForProgram()), or that identifier with a hash
+   of this bundle's path after it for a copy of a wrapper, which would otherwise share the original's and
+   be opened for it, or the original for it. A copy is a wrapper whose settings name another path (they
+   came with it), where a wrapper with the same identifier still is; a wrapper that was moved has none
+   there. An identifier made so is kept while the program stays the same. */
+static NSString *IdentifierForWrapper(NSDictionary *config, NSString *current, NSURL *bundleURL)
+{
+    NSString *identifier = IdentifierForProgram(config[kProgramKey]);
+    NSString *path = [[bundleURL path] stringByStandardizingPath], *recorded = config[kIdentifierPathKey];
+
+    if (!identifier) return nil;
+    if ([current hasPrefix:[identifier stringByAppendingString:@"-"]]) return current;
+    if (recorded.length && ![recorded isEqualToString:path])
+    {
+        NSString *plist = [recorded stringByAppendingPathComponent:@"Contents/Info.plist"];
+        NSString *other = [NSDictionary dictionaryWithContentsOfFile:plist][@"CFBundleIdentifier"];
+
+        if ([other isEqualToString:current.length ? current : identifier])
+        {
+            const char *p = [path lowercaseString].UTF8String;
+            uint32_t hash = 2166136261u;
+            for (; *p; p++) hash = (hash ^ (uint8_t)*p) * 16777619u;
+            return [identifier stringByAppendingFormat:@"-%08x", hash];
+        }
+    }
+    return identifier;
+}
+
 typedef enum { IdentityUnchanged, IdentityNameChanged, IdentityIdentifierChanged } IdentityChange;
 
 /* Gives the bundle the name its file name calls for and the identifier its program calls for, and
    says what changed: this launch was registered under the old identity. */
-static IdentityChange UpdateIdentity(NSString *storedProgram)
+static IdentityChange UpdateIdentity(NSMutableDictionary *config, BOOL *configChanged)
 {
     NSURL *bundleURL = [[NSBundle mainBundle] bundleURL];
     NSString *name = [[bundleURL lastPathComponent] stringByDeletingPathExtension];
-    NSString *identifier = IdentifierForProgram(storedProgram);
     NSString *plistPath = [[bundleURL path] stringByAppendingPathComponent:@"Contents/Info.plist"];
     NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
+    *configChanged = NO;
     if (!info) return IdentityUnchanged;
+    NSString *identifier = IdentifierForWrapper(config, info[@"CFBundleIdentifier"], bundleURL);
+    NSString *path = [[bundleURL path] stringByStandardizingPath];
+
+    /* a wrapper with no program (the blank one) has nothing to record */
+    if (identifier && ![config[kIdentifierPathKey] isEqualToString:path])
+    {
+        config[kIdentifierPathKey] = path;
+        *configChanged = YES;
+    }
     BOOL sameIdentifier = identifier ? [info[@"CFBundleIdentifier"] isEqualToString:identifier] : !info[@"CFBundleIdentifier"];
     if (sameIdentifier && [info[@"CFBundleName"] isEqualToString:name]) return IdentityUnchanged;
     info[@"CFBundleName"] = name;
@@ -1594,7 +1634,10 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     self.wrapper.config[kProgramKey] = [self.wrapper storedPathForUnixPath:path];
     [self.wrapper save];
     MatchBundleIcon(self.wrapper);
-    if (UpdateIdentity(self.wrapper.config[kProgramKey]) == IdentityIdentifierChanged)
+    BOOL configChanged;
+    IdentityChange change = UpdateIdentity(self.wrapper.config, &configChanged);
+    if (configChanged) [self.wrapper save];
+    if (change == IdentityIdentifierChanged)
         AskToOpenAgain();
     [self refresh];
     self.status.stringValue = [NSString stringWithFormat:@"%@ will run when this app opens.", path.lastPathComponent];
@@ -1937,7 +1980,9 @@ int main(int argc, const char *argv[])
         for (int i = 1; i < argc; i++)
             if (!strcmp(argv[i], kConfigureArgument.UTF8String)) optionHeld = YES;
         Wrapper *wrapper = [[Wrapper alloc] init];
-        IdentityChange change = UpdateIdentity(wrapper.config[kProgramKey]);
+        BOOL configChanged;
+        IdentityChange change = UpdateIdentity(wrapper.config, &configChanged);
+        if (configChanged) [wrapper save];
         if (change == IdentityIdentifierChanged)
             AskToOpenAgain();
         if (change == IdentityNameChanged && Relaunch(optionHeld))
