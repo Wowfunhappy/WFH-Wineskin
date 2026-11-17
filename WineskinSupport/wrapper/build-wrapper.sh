@@ -13,7 +13,7 @@ APP="$WS_REPO/build/WFH Wineskin.app"
 echo "### wrapper"
 mkdir -p "$HERE/build"
 "$WS_HOST_CC" $(ws_host_cflags x86_64) $(ws_host_ldflags x86_64) -fobjc-arc -O2 -Wall -Wno-deprecated-declarations \
-    "$HERE/src/main.m" "$WS_REPO/dlls/ntdll/unix/zstddeclib.c" -framework Cocoa -framework ApplicationServices \
+    "$HERE/src/main.m" "$HERE/src/profiles.m" "$WS_REPO/dlls/ntdll/unix/zstddeclib.c" -framework Cocoa -framework ApplicationServices \
     -o "$HERE/build/Wineskin"
 # Nothing in the launcher names the tree it was built in or the person who built it.
 /usr/bin/python "$HERE/../scripts/scrub-paths.py" "$HERE/build/Wineskin" > /dev/null

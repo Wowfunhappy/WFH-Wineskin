@@ -19,6 +19,7 @@
  */
 
 #import <Cocoa/Cocoa.h>
+#import "profiles.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -1331,12 +1332,17 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     NSString *argString = w.config[kArgumentsKey];
     if (argString.length)
         [args addObjectsFromArray:[argString componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]];
+    /* the profiles that match the program (profiles.m) */
+    NSMutableArray *profileArgs = [NSMutableArray array], *profileLog = [NSMutableArray array];
+    ApplyProfiles(w.enginePath, w.config, program, env, profileArgs, profileLog);
+    [args addObjectsFromArray:profileArgs];
     [args addObjectsFromArray:extraArgs];
     [args removeObject:@""];
 
     chdir([[program stringByDeletingLastPathComponent] fileSystemRepresentation]);
     int fd = open([log fileSystemRepresentation], O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+    for (NSString *line in profileLog) fprintf(stderr, "WFH Wineskin: %s\n", line.UTF8String);
 
     for (NSString *key in [[[NSProcessInfo processInfo] environment] allKeys])
         if (!env[key]) unsetenv([key UTF8String]);

@@ -104,6 +104,18 @@ static CRITICAL_SECTION_DEBUG bridge_cs_debug =
 };
 static CRITICAL_SECTION bridge_cs = { &bridge_cs_debug, -1, 0, 0, 0, 0 };
 
+/* Whether an integration is on: WINESKIN_INTEGRATION_<NAME> = 0 turns it off (an app profile sets it, see
+   WineskinSupport/wrapper/src/profiles.m); on otherwise. */
+static BOOL integration_enabled(const WCHAR *name)
+{
+    WCHAR variable[64] = L"WINESKIN_INTEGRATION_", value[8];
+    DWORD len;
+
+    lstrcatW(variable, name);
+    len = GetEnvironmentVariableW(variable, value, ARRAY_SIZE(value));
+    return !(len == 1 && value[0] == '0');
+}
+
 static void *grow(void *array, UINT *capacity, UINT count, SIZE_T size)
 {
     UINT new_capacity;
@@ -295,7 +307,7 @@ static void *gtk_find_menu_bar(HWND hwnd)
 {
     void *window, *widget = NULL;
 
-    if (!load_gtk()) return NULL;
+    if (!integration_enabled(L"GTKMENU") || !load_gtk()) return NULL;
     if (!(window = gtk.handle_table_lookup(hwnd))) return NULL;
     gtk.window_get_user_data(window, &widget);
     return gtk_find_menu_bar_in(widget, 0);
@@ -773,7 +785,7 @@ static void *qt_find_menu_bar_in(void *object, int depth)
 
 static void *qt_find_menu_bar(HWND hwnd)
 {
-    if (!load_qt()) return NULL;
+    if (!integration_enabled(L"QTMENU") || !load_qt()) return NULL;
     return qt_find_menu_bar_in(qt.widget_find((ULONG_PTR)hwnd), 0);
 }
 
@@ -1599,7 +1611,8 @@ static void *cr_find_menu_bar(HWND hwnd)
     WCHAR class[64];
     LONG count;
 
-    if (electron < 0) electron = GetProcAddress(GetModuleHandleW(NULL), "napi_module_register") != NULL;
+    if (electron < 0)
+        electron = GetProcAddress(GetModuleHandleW(NULL), "napi_module_register") && integration_enabled(L"ELECTRONMENU");
     if (!electron || !GetClassNameW(hwnd, class, ARRAY_SIZE(class)) ||
         wcsncmp(class, chromium_classW, ARRAY_SIZE(chromium_classW) - 1))
         return NULL;

@@ -53,6 +53,11 @@ for pair in 64:x86_64 32:i386; do
     cp "$tree/macopen.exe" "$out/notepad.exe"
     cp "$tree/macopen.exe" "$out/wordpad.exe"
 done
+# The app profiles (WineskinSupport/profiles, applied by the launcher: wrapper/src/profiles.m).
+mkdir -p "$ENGINE/Contents/Resources/Engine/share/wineskin/profiles"
+for profile in "$WS_SUPPORT/profiles/"*.plist; do
+    if [ -f "$profile" ]; then cp "$profile" "$ENGINE/Contents/Resources/Engine/share/wineskin/profiles/"; fi
+done
 # The Windows modules without their debug information, which is three quarters of their size and which
 # a prefix would hold a second time; the build trees keep the modules that have it.
 /usr/bin/python "$HERE/strip-pe.py" "$ENGINE/Contents/Resources/Engine/lib/wine/x86_64-windows" \
