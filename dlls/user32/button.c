@@ -386,11 +386,11 @@ LRESULT ButtonWndProc_common(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
 
     case WM_UPDATEUISTATE: /* WINESKIN: repaint when the access key underline shows or hides */
     {
-        LRESULT ui_state = SendMessageW( hWnd, WM_QUERYUISTATE, 0, 0 );
+        LRESULT ui_state = DefWindowProcW( hWnd, WM_QUERYUISTATE, 0, 0 );
 
         if (unicode) DefWindowProcW( hWnd, uMsg, wParam, lParam );
         else DefWindowProcA( hWnd, uMsg, wParam, lParam );
-        if ((ui_state ^ SendMessageW( hWnd, WM_QUERYUISTATE, 0, 0 )) & UISF_HIDEACCEL)
+        if ((ui_state ^ DefWindowProcW( hWnd, WM_QUERYUISTATE, 0, 0 )) & UISF_HIDEACCEL)
             NtUserInvalidateRect( hWnd, NULL, FALSE );
         break;
     }
@@ -698,7 +698,7 @@ static void BUTTON_DrawLabel(HWND hwnd, HDC hdc, UINT dtFlags, const RECT *rc)
     * I don't have Win31 on hand to verify that, so I leave it as is.
     */
 
-   if (SendMessageW( hwnd, WM_QUERYUISTATE, 0, 0 ) & UISF_HIDEACCEL) dtFlags |= DT_HIDEPREFIX; /* WINESKIN */
+   if (DefWindowProcW( hwnd, WM_QUERYUISTATE, 0, 0 ) & UISF_HIDEACCEL) dtFlags |= DT_HIDEPREFIX; /* WINESKIN: the UI state, read without a message through the window procedure */
 
    if ((style & BS_PUSHLIKE) && (state & BST_INDETERMINATE))
    {
