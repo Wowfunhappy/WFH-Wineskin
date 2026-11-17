@@ -3316,6 +3316,12 @@ static BOOL wineskin_layer_views(void)
 
         [self wineskin_updateShadow]; /* WINESKIN */
         if (causing_becomeKeyWindow) return;
+        /* WINESKIN: the menu of another process (a menu bar extra such as the Script menu) takes the key
+           status while it is open, and the application stays active: as for the application's own menus,
+           its window keeps the Windows focus. While the menu takes it, the application reports no key
+           window or still this one. Deactivation (APP_DEACTIVATED) or another window of the application
+           becoming key (WINDOW_GOT_FOCUS) still ends it. */
+        if ([NSApp isActive] && (![NSApp keyWindow] || [NSApp keyWindow] == self)) return;
 
         event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
         [queue postEvent:event];
