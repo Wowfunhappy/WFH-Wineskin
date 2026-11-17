@@ -1254,6 +1254,27 @@ INT macdrv_GetKeyNameText(LONG lparam, LPWSTR buffer, INT size)
         }
     }
 
+    /* WINESKIN: Keys of a PC keyboard that no Mac keyboard has: Windows names them from the layout,
+       whatever keyboard is attached. */
+    {
+        static const struct { int scan; const char *name; } pc_keys[] =
+        {
+            { 0x137, "Prnt Scrn" }, { 0x045, "Pause" }, { 0x145, "Num Lock" },
+            { 0x046, "Scroll Lock" }, { 0x146, "Break" },
+        };
+        int i, len;
+
+        for (i = 0; i < ARRAY_SIZE(pc_keys); i++)
+        {
+            if (pc_keys[i].scan != scan || size <= 0) continue;
+            len = min(strlen(pc_keys[i].name) + 1, size);
+            ascii_to_unicode(buffer, pc_keys[i].name, len);
+            buffer[--len] = 0;
+            TRACE("lparam 0x%08x -> %s\n", (unsigned int)lparam, debugstr_w(buffer));
+            return len;
+        }
+    }
+
     WARN("found no name for lparam 0x%08x\n", (unsigned int)lparam);
     return 0;
 }
@@ -1570,10 +1591,13 @@ INT macdrv_ToUnicodeEx(UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
         modifierKeyState |= (shiftKey >> 8);
     if (lpKeyState[VK_CAPITAL] & 0x01)
         modifierKeyState |= (alphaLock >> 8);
-    if (lpKeyState[VK_CONTROL] & 0x80)
-        modifierKeyState |= (controlKey >> 8);
-    if (lpKeyState[VK_MENU] & 0x80)
-        modifierKeyState |= (cmdKey >> 8);
+    /* WINESKIN: Control is applied after the translation, as Windows does (see below) */
+    // if (lpKeyState[VK_CONTROL] & 0x80)
+    //     modifierKeyState |= (controlKey >> 8);
+    /* WINESKIN: Alt does not change the character a key types on Windows (Shift+Alt+A types "A"); with
+       Command, a Mac layout types the unshifted character. The Mac's AltGr, Option, is below. */
+    // if (lpKeyState[VK_MENU] & 0x80)
+    //     modifierKeyState |= (cmdKey >> 8);
     if (thread_data->last_modifiers & (NX_ALTERNATEMASK | NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK))
         modifierKeyState |= (optionKey >> 8);
 
@@ -1643,6 +1667,30 @@ INT macdrv_ToUnicodeEx(UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
         len = strip_apple_private_chars(bufW, len);
 
     ret = dead ? -len : len;
+
+    /* WINESKIN: As on Windows, Control turns a letter key into its control character in any layout
+       (Control-A is 0x01) and the character a key types into a control character when it is one of
+       @ [ \ ] ^ _ (Control-Shift-2 is NUL), keeps control characters and space, and types nothing for
+       other keys (a Mac layout types "4" for Control-4). Control-Alt, which is AltGr on Windows, types
+       nothing: the Mac's AltGr is the Option key, translated above. */
+    if (ret > 0 && (lpKeyState[VK_CONTROL] & 0x80))
+    {
+        WCHAR c = bufW[0];
+
+        if (lpKeyState[VK_MENU] & 0x80)
+            ret = len = 0;
+        else if (virtKey >= 'A' && virtKey <= 'Z')
+        {
+            bufW[0] = virtKey & 0x1f;
+            ret = len = 1;
+        }
+        else if (len != 1)
+            ret = len = 0;
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c && c < 0x80 && strchr("@[\\]^_", c)))
+            bufW[0] = c & 0x1f;
+        else if (c >= 0x20 && c != 0x7f && c != ' ')
+            ret = len = 0;
+    }
 
     /* Control-Return produces line feed instead of carriage return. */
     if (ret > 0 && (lpKeyState[VK_CONTROL] & 0x80) && virtKey == VK_RETURN)
