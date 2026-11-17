@@ -285,7 +285,6 @@ static const struct user_driver_funcs macdrv_funcs =
     .pGetWindowStyleMasks = macdrv_GetWindowStyleMasks,
     .pCreateClientSurface = macdrv_CreateClientSurface,
     .pCreateWindowSurface = macdrv_CreateWindowSurface,
-    .pCreateForeignWindowSurface = macdrv_CreateForeignWindowSurface, /* WINESKIN */
     .pVulkanInit = macdrv_VulkanInit,
     .pOpenGLInit = macdrv_OpenGLInit,
 };

@@ -226,7 +226,7 @@ struct gdi_dc_funcs
 /* increment this when you change the DC function table */
 // #define WINE_GDI_DRIVER_VERSION 110
 /* #define WINE_GDI_DRIVER_VERSION 111 */ /* WINESKIN: user_driver_funcs.pSetWindowMenu */
-#define WINE_GDI_DRIVER_VERSION 112 /* WINESKIN: user_driver_funcs.pCreateForeignWindowSurface */
+#define WINE_GDI_DRIVER_VERSION 113 /* WINESKIN: window_surface.shared */
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -329,6 +329,7 @@ struct window_surface
     HRGN                               shape_region; /* shape of the window surface, unshaped if 0 */
     HBITMAP                            shape_bitmap; /* bitmap for the surface shape (1bpp) */
     HBITMAP                            color_bitmap; /* bitmap for the surface colors */
+    struct shared_surface             *shared;       /* WINESKIN: colors shared with other processes, or NULL */
     /* driver-specific fields here */
 };
 
@@ -337,6 +338,10 @@ W32KAPI struct window_surface *window_surface_create( const struct window_surfac
 W32KAPI void window_surface_add_ref( struct window_surface *surface );
 W32KAPI void window_surface_release( struct window_surface *surface );
 W32KAPI void window_surface_set_shape( struct window_surface *surface, HRGN shape_region );
+/* WINESKIN: the colors of a surface whose bitmap win32u allocated (NULL otherwise); they stay mapped,
+ * on any thread, until window_surface_release_bits( cookie ) */
+W32KAPI void *window_surface_get_bits( struct window_surface *surface, void **cookie );
+W32KAPI void window_surface_release_bits( void *cookie );
 
 /* display manager interface, used to initialize display device registry data */
 
@@ -442,8 +447,6 @@ struct user_driver_funcs
     void    (*pMoveWindowBits)(HWND,const struct window_rects *,const struct window_rects *,const RECT *);
     void    (*pWindowPosChanged)(HWND,HWND,HWND,UINT,const struct window_rects*,struct window_surface*);
     BOOL    (*pSetWindowMenu)(HWND,HMENU); /* WINESKIN: TRUE if the driver shows the menu bar */
-    /* WINESKIN: a surface for drawing into a top-level window of another process (dce.c) */
-    BOOL    (*pCreateForeignWindowSurface)(HWND,const RECT *,struct window_surface**);
     /* system parameters */
     BOOL    (*pSystemParametersInfo)(UINT,UINT,void*,UINT);
     /* wintab support */

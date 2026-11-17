@@ -190,6 +190,12 @@ void macdrv_window_surface_set_offset(struct window_surface *window_surface, con
     InterlockedExchange(&surface->offset_y, letterboxed ? data->rects.window.top - data->rects.visible.top : 0);
 }
 
+/* WINESKIN: CGDataProvider release callback of the surface colors (see create_surface) */
+static void release_surface_bits(void *info, const void *data, size_t size)
+{
+    window_surface_release_bits(info);
+}
+
 /***********************************************************************
  *              create_surface
  */
@@ -197,15 +203,11 @@ static struct window_surface *create_surface(HWND hwnd, WineWindow *window, cons
 {
     struct macdrv_window_surface *surface;
     int width = rect->right - rect->left, height = rect->bottom - rect->top;
-    DWORD window_background;
-    D3DKMT_CREATEDCFROMMEMORY desc = {.Format = D3DDDIFMT_A8R8G8B8};
     char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     struct window_surface *window_surface;
     CGDataProviderRef provider;
-    HBITMAP bitmap = 0;
-    UINT status;
-    void *bits;
+    void *bits, *cookie;
 
     memset(info, 0, sizeof(*info));
     info->bmiHeader.biSize        = sizeof(info->bmiHeader);
@@ -216,37 +218,24 @@ static struct window_surface *create_surface(HWND hwnd, WineWindow *window, cons
     info->bmiHeader.biSizeImage   = get_dib_image_size(info);
     info->bmiHeader.biCompression = BI_RGB;
 
-    if (!(provider = data_provider_create(info->bmiHeader.biSizeImage, &bits))) return NULL;
-    window_background = macdrv_window_background_color();
-    memset_pattern4(bits, &window_background, info->bmiHeader.biSizeImage);
-
-    /* wrap the data in a HBITMAP so we can write to the surface pixels directly */
-    desc.Width = info->bmiHeader.biWidth;
-    desc.Height = abs(info->bmiHeader.biHeight);
-    desc.Pitch = info->bmiHeader.biSizeImage / abs(info->bmiHeader.biHeight);
-    desc.pMemory = bits;
-    desc.hDeviceDc = NtUserGetDCEx(hwnd, 0, DCX_CACHE | DCX_WINDOW);
-    if ((status = NtGdiDdDDICreateDCFromMemory(&desc)))
-        ERR("Failed to create HBITMAP, status %#x\n", status);
-    else
+    /* WINESKIN: win32u allocates the colors, which other processes drawing into the window share;
+       the data provider keeps them mapped for the images made from it. */
+    if (!(window_surface = window_surface_create(&macdrv_surface_funcs, hwnd, rect, info, 0))) return NULL;
+    if (!(bits = window_surface_get_bits(window_surface, &cookie)))
     {
-        bitmap = desc.hBitmap;
-        NtGdiDeleteObjectApp(desc.hDc);
+        window_surface_release(window_surface);
+        return NULL;
     }
-    if (desc.hDeviceDc) NtUserReleaseDC(hwnd, desc.hDeviceDc);
-
-    if (!(window_surface = window_surface_create(&macdrv_surface_funcs, hwnd, rect, info, bitmap)))
+    if (!(provider = CGDataProviderCreateWithData(cookie, bits, info->bmiHeader.biSizeImage, release_surface_bits)))
     {
-        if (bitmap) NtGdiDeleteObjectApp(bitmap);
-        CGDataProviderRelease(provider);
-    }
-    else
-    {
-        surface = get_mac_surface(window_surface);
-        surface->window = window;
-        surface->provider = provider;
+        window_surface_release_bits(cookie);
+        window_surface_release(window_surface);
+        return NULL;
     }
 
+    surface = get_mac_surface(window_surface);
+    surface->window = window;
+    surface->provider = provider;
     return window_surface;
 }
 
