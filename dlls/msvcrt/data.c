@@ -335,11 +335,9 @@ void msvcrt_init_args(void)
   MSVCRT__acmdln = _strdup( GetCommandLineA() );
   MSVCRT__wcmdln = _wcsdup( GetCommandLineW() );
   initial_wargv  = cmdline_to_argv( GetCommandLineW(), &initial_argc );
-#if _MSVCR_VER < 140 /* WINESKIN: ucrtbase sets them in _configure_narrow_argv() and _configure_wide_argv() */
   MSVCRT___argc  = initial_argc;
   MSVCRT___wargv = initial_wargv;
   MSVCRT___argv  = build_argv( initial_wargv );
-#endif
 
   TRACE("got %s, wide = %s argc=%d\n", debugstr_a(MSVCRT__acmdln),
         debugstr_w(MSVCRT__wcmdln),MSVCRT___argc);
@@ -600,25 +598,6 @@ void CDECL __set_app_type(int app_type)
 int CDECL _configure_narrow_argv(int mode)
 {
   TRACE("(%d)\n", mode);
-  /* WINESKIN: the arguments exist only once a program asks for them, as in the Universal CRT: a
-   * program with a CRT of its own never does, and leaves __argc 0 and __argv NULL for the DLLs that
-   * use ucrtbase (Qt compares the arguments it is given with them) */
-  if (mode == 2 /* _crt_argv_expanded_arguments */)
-  {
-      HeapFree(GetProcessHeap(), 0, wargv_expand);
-      if ((wargv_expand = HeapAlloc(GetProcessHeap(), 0, build_expanded_wargv(&wargc_expand, NULL))))
-      {
-          build_expanded_wargv(&wargc_expand, wargv_expand);
-          MSVCRT___argc = wargc_expand;
-          MSVCRT___argv = build_argv( wargv_expand );
-          return 0;
-      }
-  }
-  if (mode)
-  {
-      MSVCRT___argc = initial_argc;
-      MSVCRT___argv = build_argv( initial_wargv );
-  }
   return 0;
 }
 
@@ -646,24 +625,7 @@ char** CDECL _get_initial_narrow_environment(void)
  */
 int CDECL _configure_wide_argv(int mode)
 {
-  TRACE("(%d)\n", mode);
-  /* WINESKIN: see _configure_narrow_argv() */
-  if (mode == 2 /* _crt_argv_expanded_arguments */)
-  {
-      HeapFree(GetProcessHeap(), 0, wargv_expand);
-      if ((wargv_expand = HeapAlloc(GetProcessHeap(), 0, build_expanded_wargv(&wargc_expand, NULL))))
-      {
-          build_expanded_wargv(&wargc_expand, wargv_expand);
-          MSVCRT___argc = wargc_expand;
-          MSVCRT___wargv = wargv_expand;
-          return 0;
-      }
-  }
-  if (mode)
-  {
-      MSVCRT___argc = initial_argc;
-      MSVCRT___wargv = initial_wargv;
-  }
+  WARN("(%d) stub\n", mode);
   return 0;
 }
 
