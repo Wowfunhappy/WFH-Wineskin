@@ -199,6 +199,26 @@ static const struct {
 };
 
 
+/* WINESKIN: Keys of a PC keyboard that no Mac keyboard has. Windows maps and names them from the
+   layout, whatever keyboard is attached. Scan codes are as MAPVK_*_EX gives them (0xe0 / 0xe1 prefix);
+   a vkey maps to the first scan code listed for it. */
+static const struct { UINT vkey; UINT scan; } pc_key_scans[] =
+{
+    { VK_NUMLOCK,  0x45 },
+    { VK_SCROLL,   0x46 },
+    { VK_SNAPSHOT, 0x54 },
+    { VK_SNAPSHOT, 0xe037 },
+    { VK_CANCEL,   0xe046 },
+    { VK_PAUSE,    0xe11d },
+};
+
+/* Names by GetKeyNameText's scan code (0x100 is the extended bit) */
+static const struct { int scan; const char *name; } pc_key_names[] =
+{
+    { 0x137, "Prnt Scrn" }, { 0x045, "Pause" }, { 0x145, "Num Lock" },
+    { 0x046, "Scroll Lock" }, { 0x146, "Break" },
+};
+
 static const struct {
     DWORD       vkey;
     const char *name;
@@ -1254,21 +1274,15 @@ INT macdrv_GetKeyNameText(LONG lparam, LPWSTR buffer, INT size)
         }
     }
 
-    /* WINESKIN: Keys of a PC keyboard that no Mac keyboard has: Windows names them from the layout,
-       whatever keyboard is attached. */
+    /* WINESKIN: see pc_key_names */
     {
-        static const struct { int scan; const char *name; } pc_keys[] =
-        {
-            { 0x137, "Prnt Scrn" }, { 0x045, "Pause" }, { 0x145, "Num Lock" },
-            { 0x046, "Scroll Lock" }, { 0x146, "Break" },
-        };
         int i, len;
 
-        for (i = 0; i < ARRAY_SIZE(pc_keys); i++)
+        for (i = 0; i < ARRAY_SIZE(pc_key_names); i++)
         {
-            if (pc_keys[i].scan != scan || size <= 0) continue;
-            len = min(strlen(pc_keys[i].name) + 1, size);
-            ascii_to_unicode(buffer, pc_keys[i].name, len);
+            if (pc_key_names[i].scan != scan || size <= 0) continue;
+            len = min(strlen(pc_key_names[i].name) + 1, size);
+            ascii_to_unicode(buffer, pc_key_names[i].name, len);
             buffer[--len] = 0;
             TRACE("lparam 0x%08x -> %s\n", (unsigned int)lparam, debugstr_w(buffer));
             return len;
@@ -1349,10 +1363,43 @@ UINT macdrv_MapVirtualKeyEx(UINT wCode, UINT wMapType, HKL hkl)
             if (wMapType == MAPVK_VK_TO_VSC_EX &&
                 (wCode == VK_RCONTROL || wCode == VK_RMENU))
                 ret |= 0xe000;
+
+            /* WINESKIN */
+            if (keyc == ARRAY_SIZE(thread_data->keyc2vkey))
+            {
+                int i;
+                for (i = 0; i < ARRAY_SIZE(pc_key_scans); i++)
+                    if (pc_key_scans[i].vkey == wCode)
+                    {
+                        ret = pc_key_scans[i].scan;
+                        if (wMapType == MAPVK_VK_TO_VSC) ret = (ret >> 8) == 0xe1 ? 0 : ret & 0xff;
+                        break;
+                    }
+            }
             break;
 
         case MAPVK_VSC_TO_VK: /* scan-code to vkey-code */
         case MAPVK_VSC_TO_VK_EX:
+            /* WINESKIN: With MAPVK_VSC_TO_VK_EX, a 0xe0 prefix is the extended key with that scan code
+               (0xe037 is Print Screen, not Num *) and a 0xe1 prefix is Pause; keys no Mac has are in
+               pc_key_scans. */
+            if (wMapType == MAPVK_VSC_TO_VK_EX || wCode >> 8 == 0)
+            {
+                int i;
+                for (i = 0; i < ARRAY_SIZE(pc_key_scans); i++)
+                    if (pc_key_scans[i].scan == wCode) ret = pc_key_scans[i].vkey;
+                if (ret) break;
+            }
+            if (wMapType == MAPVK_VSC_TO_VK_EX && (wCode >> 8 == 0xe0 || wCode >> 8 == 0xe1))
+            {
+                for (keyc = 0; keyc < ARRAY_SIZE(thread_data->keyc2vkey); keyc++)
+                    if (wCode >> 8 == 0xe0 && thread_data->keyc2scan[keyc] == (0x100 | (wCode & 0xff)))
+                    {
+                        ret = thread_data->keyc2vkey[keyc];
+                        break;
+                    }
+                break;
+            }
             /* scan -> keycode -> vkey */
             for (keyc = 0; keyc < ARRAY_SIZE(thread_data->keyc2vkey); keyc++)
                 if ((thread_data->keyc2scan[keyc] & 0xFF) == (wCode & 0xFF))
