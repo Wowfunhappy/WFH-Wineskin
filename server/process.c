@@ -568,16 +568,16 @@ void shutdown_master_socket(void)
  * works for it. The entry of such a process stays: an icon in the Dock that nothing quits, and logging out
  * and shutting down wait for it without end. A helper that outlives the server waits for the process to be
  * gone and tells LaunchServices that the application of that pid, if there is one, has quit ("lsappinfo
- * quit", which is _LSApplicationQuitting()), with a line in the system log. WINESKIN_NO_DOCK_CLEANUP=1
- * turns this off. */
+ * quit", which is _LSApplicationQuitting()), with a line in the system log. It reads at most 20000 lines of
+ * the listing. WINESKIN_NO_DOCK_CLEANUP=1 turns this off. */
 static void remove_application_entry( int unix_pid )
 {
     static const char script[] =
         "sleep 2; n=0; "
         "while kill -0 %d 2>/dev/null; do n=$((n+1)); [ $n -gt 30 ] && exit 0; sleep 1; done; "
-        "asn=$(/usr/bin/lsappinfo list 2>/dev/null | /usr/bin/awk -v pid=%d '"
+        "asn=$(/usr/bin/lsappinfo list 2>/dev/null | /usr/bin/head -n 20000 | /usr/bin/awk -v pid=%d '"
         "/^ *[0-9]+\\) \".*ASN:/ { asn = $0; sub(/.*ASN:/, \"ASN:\", asn); sub(/:[^:]*$/, \":\", asn) } "
-        "/^ *pid = / && $3 == pid { print asn; exit }'); "
+        "/^ *pid = / && $3 == pid && !found { print asn; found = 1 }'); "
         "[ -n \"$asn\" ] || exit 0; "
         "/usr/bin/logger -t wineserver \"process %d is gone and LaunchServices still lists it as $asn: removing it\"; "
         "exec /usr/bin/lsappinfo quit -asn \"$asn\"";
@@ -599,6 +599,17 @@ static void remove_application_entry( int unix_pid )
         /* the helper is a grandchild, so that it belongs to launchd and the server has no one to wait for */
         if (fork()) _exit(0);
         setsid();
+        /* the helper's commands get the default signal handling, not the server's (SIGPIPE ignored), so
+           that a listing cut off by head ends by SIGPIPE; lsappinfo and awk have been seen busy for hours
+           on one listing */
+        {
+            sigset_t none;
+            int sig;
+
+            for (sig = 1; sig < NSIG; sig++) signal( sig, SIG_DFL );
+            sigemptyset( &none );
+            sigprocmask( SIG_SETMASK, &none, NULL );
+        }
         for (fd = getdtablesize() - 1; fd >= 0; fd--) close( fd );
         if (open( "/dev/null", O_RDWR ) == 0) { dup2( 0, 1 ); dup2( 0, 2 ); }
         execl( "/bin/sh", "sh", "-c", command, (char *)NULL );
