@@ -547,6 +547,16 @@ static void update_invalid_menu_bar_layout( struct menu *menu, HWND hwnd )
     NtUserReleaseDC( hwnd, hdc );
 }
 
+/* WINESKIN: Recompute a menu bar's invalidated layout before the menu is grabbed: the layout sends
+   WM_MEASUREITEM for owner-drawn and HBMMENU_CALLBACK items, which must not happen with the user
+   lock held (the grabbed menu holds it). A menu bar the user driver shows (the Mac menu bar) is
+   never drawn in its window, so its layout is always invalid there. */
+static void update_menu_bar_layout_unlocked( HMENU handle )
+{
+    struct menu *menu = unsafe_menu_ptr( handle );
+    if (menu && menu->hWnd) update_invalid_menu_bar_layout( menu, menu->hWnd );
+}
+
 /***********************************************************************
  *           find_item_by_coords
  *
@@ -876,6 +886,7 @@ BOOL WINAPI NtUserGetMenuItemRect( HWND hwnd, HMENU handle, UINT item, RECT *rec
     if (!rect)
         return FALSE;
 
+    update_menu_bar_layout_unlocked( handle ); /* WINESKIN */
     if (!(menu = find_menu_item( handle, item, MF_BYPOSITION, &pos )))
         return FALSE;
 
@@ -1632,6 +1643,7 @@ INT WINAPI NtUserMenuItemFromPoint( HWND hwnd, HMENU handle, int x, int y )
     struct menu *menu;
     UINT pos;
 
+    update_menu_bar_layout_unlocked( handle ); /* WINESKIN */
     if (!(menu = grab_menu_ptr(handle))) return -1;
     if (find_item_by_coords( menu, pt, &pos ) != ht_item) pos = -1;
     release_menu_ptr(menu);
