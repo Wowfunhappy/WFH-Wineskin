@@ -337,7 +337,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
             mainMenuBuilt = YES; /* WINESKIN */
             [[WineMenuBarController sharedController] mainMenuDidChange]; /* WINESKIN */
 
-            [NSApp setApplicationIconImage:self.applicationIcon];
+            /* WINESKIN: a wrapper's Dock icon is the wrapper's own (Wineskin.icns, which the launcher
+               makes from the program), not its windows' */
+            // [NSApp setApplicationIconImage:self.applicationIcon];
+            if (!wineskin_wrapper)
+                [NSApp setApplicationIconImage:self.applicationIcon];
         }
     }
 
