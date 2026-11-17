@@ -20,6 +20,8 @@
 
 #import "config.h"
 #import "macdrv.h"
+#include <spawn.h> /* WINESKIN */
+#include <sys/wait.h> /* WINESKIN */
 
 #import "cocoa_app.h"
 #import "cocoa_cursorclipping.h"
@@ -2537,6 +2539,28 @@ static NSString* WineLocalizedString(unsigned int stringID)
                                                         error:NULL];
     }
 
+    /* WINESKIN: quitting a wrapper ends its whole Windows session, as a Windows logoff does. Every process
+       of the wrapper is an application of its bundle, and a quit can reach any of them (the Dock icon's
+       process, the active one, or whichever an AppleScript "quit" finds), so the one it reaches runs
+       wineboot, which asks every program of the session to end it (WM_QUERYENDSESSION, WM_ENDSESSION) and
+       then ends every process. A program that refuses keeps the session, and so the wrapper, running. */
+    - (void) wineskin_endSession
+    {
+        static pid_t wineboot;
+        char* argv[] = { (char*)"wine", (char*)"wineboot", (char*)"--end-session", (char*)"--force",
+                         (char*)"--kill", (char*)"--shutdown", NULL };
+        extern char** environ;
+        pid_t pid;
+
+        if (wineboot > 0 && !waitpid(wineboot, NULL, WNOHANG)) return; /* already ending */
+        if (posix_spawnp(&pid, "wine", NULL, NULL, argv, environ))
+        {
+            fprintf(stderr, "winemac: could not start wineboot to end the session\n");
+            return;
+        }
+        wineboot = pid;
+    }
+
     - (NSApplicationTerminateReply) applicationShouldTerminate:(NSApplication *)sender
     {
         NSApplicationTerminateReply ret = NSTerminateNow;
@@ -2544,6 +2568,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSAppleEventDescriptor* desc = [m currentAppleEvent];
         macdrv_event* event;
         WineEventQueue* queue;
+
+        if (wineskin_wrapper) /* WINESKIN */
+        {
+            [self wineskin_endSession];
+            return NSTerminateCancel;
+        }
 
         event = macdrv_create_event(APP_QUIT_REQUESTED, nil);
         event->deliver = 1;

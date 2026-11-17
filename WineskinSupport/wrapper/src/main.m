@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/event.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -1187,6 +1188,92 @@ static void MatchFontSmoothing(Wrapper *w)
     }
 }
 
+/* The argument that makes the launcher a session watcher (WatchSession) for the process given after it. */
+static const char *const kSessionWatchArgument = "--session-watch";
+static const int kSessionGraceSeconds = 10;
+
+/* Whether a process of this bundle is an application in the Dock or has a window on screen. */
+static BOOL BundleApplicationShowing(void)
+{
+    NSString *bundle = [[[NSBundle mainBundle] bundlePath] stringByStandardizingPath];
+    NSString *identifier = [[NSBundle mainBundle] bundleIdentifier];
+    NSMutableSet *pids = [NSMutableSet set];
+    BOOL showing = NO;
+
+    if (!identifier) return NO;
+    for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier])
+    {
+        if (app.terminated || ![[app.bundleURL.path stringByStandardizingPath] isEqualToString:bundle]) continue;
+        if (app.activationPolicy == NSApplicationActivationPolicyRegular) return YES;
+        [pids addObject:@(app.processIdentifier)];
+    }
+    if (!pids.count) return NO;
+    CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                                                    kCGNullWindowID);
+    for (NSDictionary *info in (__bridge NSArray *)windows)
+        if ([pids containsObject:info[(__bridge NSString *)kCGWindowOwnerPID]]) { showing = YES; break; }
+    if (windows) CFRelease(windows);
+    return showing;
+}
+
+/* The wrapper's Windows session ends with its application, however that ends (the program exits or
+   crashes, or closes its last window and exits). Once the process the launcher became (ExecProgram) has
+   exited and, for kSessionGraceSeconds, no process of the wrapper is in the Dock or has a window on screen
+   (a program it started may still take over, as from a game's launcher), wineboot ends the session as a
+   Windows logoff does: it asks the programs left to end it (WM_QUERYENDSESSION, WM_ENDSESSION) and ends
+   every process. wineserver -k then ends anything still running. A session that ends by itself ends the
+   watch. Quitting the wrapper (Cmd-Q, the Dock, AppleScript) ends the session through winemac. */
+static int WatchSession(pid_t app)
+{
+    Wrapper *w = [[Wrapper alloc] init];
+    __block volatile BOOL serverGone = NO;
+    struct kevent change, event;
+    int kq = kqueue(), idle = 0;
+
+    if (kq < 0) return 1;
+    EV_SET(&change, app, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    while (kevent(kq, &change, 1, &event, 1, NULL) < 0 && errno == EINTR) {}
+    close(kq);
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        WaitForWineserver(w);
+        serverGone = YES;
+    });
+    while (!serverGone)
+    {
+        @autoreleasepool {
+            idle = BundleApplicationShowing() ? 0 : idle + 1;
+        }
+        if (idle > kSessionGraceSeconds)
+        {
+            NSTask *task = StartWine(w, @[ @"wineboot", @"--end-session", @"--force", @"--kill", @"--shutdown" ],
+                                     nil, @"Session End");
+            for (int i = 0; i < 300 && task.isRunning; i++) usleep(100000);
+            if (task.isRunning) [task terminate];
+            KillWine(w);
+            return 0;
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+    }
+    return 0;
+}
+
+/* Start a session watcher for this process, which is about to become the wrapper's program. */
+static void StartSessionWatcher(void)
+{
+    char pid[16];
+    const char *exe = [[[NSBundle mainBundle] executablePath] fileSystemRepresentation];
+    pid_t child;
+
+    snprintf(pid, sizeof(pid), "%d", getpid());
+    if ((child = fork()) == 0)
+    {
+        setsid();
+        execl(exe, exe, kSessionWatchArgument, pid, (char *)NULL);
+        _exit(1);
+    }
+}
+
 /* Replace this process with Wine running the configured program. */
 static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 {
@@ -1216,6 +1303,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 
     char **argv = calloc(args.count + 1, sizeof(char *));
     for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup([args[i] fileSystemRepresentation]);
+    StartSessionWatcher();
     execv(argv[0], argv);
     perror("execv");
     _exit(1);
@@ -1946,6 +2034,7 @@ static void InstallMainMenu(void)
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
+        if (argc == 3 && !strcmp(argv[1], kSessionWatchArgument)) return WatchSession(atoi(argv[2]));
         /* Command-line use: Wineskin --run <program args...> runs a program in this wrapper's prefix. */
         if (argc > 2 && !strcmp(argv[1], "--run")) {
             Wrapper *w = [[Wrapper alloc] init];

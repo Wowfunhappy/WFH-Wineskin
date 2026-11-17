@@ -1599,6 +1599,59 @@ void process_exit_wrapper( int status )
 }
 
 
+#ifdef __APPLE__
+#include <sys/event.h>
+
+/* WINESKIN: a process ends when its server does. A thread of the process learns that the server is
+ * gone only from a server call; one blocked in another wait (an msync wait, a Unix wait of a library)
+ * never makes one, and a process whose threads are all so blocked would run on with no server, which
+ * nothing could end through Wine. This thread, outside Wine's threads and with every signal blocked,
+ * ends the process when the server's end of the process's main socket closes. */
+static void *server_watch_thread( void *arg )
+{
+    const struct timespec interval = { 2, 0 };
+    int kq = (int)(INT_PTR)arg;
+    struct kevent event;
+    char c;
+
+    for (;;)
+    {
+        /* the event wakes the thread at once; the look every two seconds does not depend on it */
+        int ret = kevent( kq, NULL, 0, &event, 1, &interval );
+
+        if (ret > 0 && (event.flags & EV_EOF)) abort_process( 0 );
+        if (ret < 0 && errno != EINTR) nanosleep( &interval, NULL );
+        if (!recv( fd_socket, &c, 1, MSG_PEEK | MSG_DONTWAIT )) abort_process( 0 );
+    }
+}
+
+static void start_server_watch(void)
+{
+    sigset_t all, old;
+    struct kevent change;
+    pthread_attr_t attr;
+    pthread_t thread;
+    int kq;
+
+    if ((kq = kqueue()) == -1) return;
+    fcntl( kq, F_SETFD, FD_CLOEXEC );
+    EV_SET( &change, fd_socket, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL );
+    if (kevent( kq, &change, 1, NULL, 0, NULL ) == -1)
+    {
+        close( kq );
+        return;
+    }
+    sigfillset( &all );
+    pthread_sigmask( SIG_SETMASK, &all, &old );
+    pthread_attr_init( &attr );
+    pthread_attr_setstacksize( &attr, 64 * 1024 );
+    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+    if (pthread_create( &thread, &attr, server_watch_thread, (void *)(INT_PTR)kq )) close( kq );
+    pthread_attr_destroy( &attr );
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+}
+#endif
+
 /***********************************************************************
  *           server_init_process
  *
@@ -1705,6 +1758,9 @@ void server_init_process( struct thread_data *data )
     close( reply_pipe );
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
+#ifdef __APPLE__
+    start_server_watch(); /* WINESKIN */
+#endif
 
     if (!supported_machines_count)
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
