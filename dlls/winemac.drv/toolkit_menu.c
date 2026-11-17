@@ -1,16 +1,17 @@
 /*
- * WINESKIN: Mac menu bar menus for GTK and Qt programs
+ * WINESKIN: Mac menu bar menus for GTK, Qt and Electron programs
  *
- * GTK (2 and 3) and Qt (4, 5 and 6) draw their menu bars themselves; a window of theirs has no Win32 menu for the Mac
- * menu bar to show. When such a window is activated, macdrv_toolkit_menu_check (menu.c) asks
+ * GTK (2 and 3), Qt (4, 5 and 6) and Electron draw their menu bars themselves; a window of theirs has no Win32 menu for
+ * the Mac menu bar to show. When such a window is activated, macdrv_toolkit_menu_check (menu.c) asks
  * this code to look for the toolkit's menu bar in it. If there is one, the window is given a
- * Win32 menu bar made from it and the toolkit's own bar is hidden. The window is subclassed:
- * WM_INITMENUPOPUP, which the Mac menu bar sends as a menu opens, refills that menu from the
- * toolkit's, so it shows the items' current text and state, and WM_COMMAND activates the
- * toolkit's item.
+ * Win32 menu bar made from it and the toolkit's own bar is hidden where the toolkit has a way to.
+ * The window is subclassed: WM_INITMENUPOPUP, which the Mac menu bar sends as a menu opens,
+ * refills that menu from the toolkit's, so it shows the items' current text and state, and
+ * WM_COMMAND activates the toolkit's item.
  *
- * The toolkits are reached through the functions their DLLs export, looked up when a window is
- * first examined, so nothing is loaded into a program that does not use them.
+ * GTK and Qt are reached through the functions their DLLs export, looked up when a window is
+ * first examined, so nothing is loaded into a program that does not use them; Electron through
+ * Chromium's accessibility tree (see below).
  *
  * Copyright 2026 WFH Wineskin
  *
@@ -35,6 +36,9 @@
 #include "winbase.h"
 #include "winuser.h"
 #include "winnls.h"
+#define COBJMACROS
+#include "ole2.h"
+#include "oleacc.h"
 #include "unixlib.h"
 #include "wine/debug.h"
 
@@ -63,6 +67,12 @@ struct toolkit
     void (*keep_item)(void *item);
     void (*activate)(void *item);
     void (*hide_menu_bar)(void *bar);
+    /* optional: the Mac menu bar has opened the menu (after it was filled) */
+    void (*popup_opened)(HWND hwnd, void *menu);
+    /* optional: the window enters or leaves a menu loop of the Mac menu bar */
+    void (*menu_loop)(HWND hwnd, void *bar, BOOL entering);
+    /* optional: the window has been activated */
+    void (*refresh)(HWND hwnd, void *bar);
 };
 
 struct popup
@@ -76,6 +86,7 @@ struct bridged_window
     struct bridged_window *next;
     HWND hwnd;
     const struct toolkit *toolkit;
+    void *bar;
     WNDPROC old_proc;
     void **items;               /* by command ID - FIRST_COMMAND_ID */
     UINT item_count, item_capacity;
@@ -867,10 +878,901 @@ static const struct toolkit qt_toolkit =
 };
 
 /***********************************************************************
+ *              Chromium
+ *
+ * Electron's Menu API gives a window a menu bar that Chromium's views draw in the window, with
+ * nothing exported to reach it by. A program is taken for Electron when its executable exports
+ * Node-API (napi_module_register, for native modules), which Chromium alone does not: asking a
+ * Chromium window for its accessibility tree turns on Chromium's accessibility support, which
+ * costs a browser time on every page, and a browser has no such menu bar. It is read through its accessibility tree, as a screen reader
+ * reads it (MSAA): a menu bar holding a menu button for each menu. A menu's items exist only while
+ * the menu is open, in a popup window of its own, and Chromium opens it in its message loop after
+ * the call that asks for it has returned; it does not open one while the window is in a menu loop
+ * (the user is in the Mac menu bar). So the menus are read ahead: when the window is activated each
+ * menu is opened with its popup kept off screen (see show_window in window.c) and its items are
+ * read, and a menu the user has looked at is read again when the menu loop ends. The Mac menu bar
+ * shows what was read last. Keys and mouse buttons that come while a menu is open off screen are
+ * held back and sent again once it has closed, so they never reach it. An item is chosen the same
+ * way: its menus are opened off screen and the item's default action is done.
+ *
+ * Chromium's menu bar is a strip at the top of the window's client area, and the accessibility
+ * interface has no way to hide it. The window is told to leave the strip out of what it shows
+ * (see get_visible_rect in win32u): the Mac window is that much shorter at the top. The window's
+ * Win32 rect stays as it is, as the program saves and restores it.
+ */
+
+#define CR_ROLE_MENUBAR     2
+#define CR_ROLE_MENUPOPUP   11
+#define CR_ROLE_MENUITEM    12
+#define CR_ROLE_SEPARATOR   21
+#define CR_ROLE_BUTTONMENU  57
+#define CR_STATE_UNAVAILABLE 0x00000001
+#define CR_STATE_CHECKED     0x00000010
+#define CR_STATE_INVISIBLE   0x00008000
+#define CR_STATE_HASPOPUP    0x40000000
+
+/* the longest wait for a menu to open, and to close */
+#define CR_OPEN_TIMEOUT  1500
+#define CR_CLOSE_TIMEOUT 1000
+#define CR_STEP_INTERVAL 15
+/* A menu button that opens nothing (as while the program starts, or just after its menu closed) is
+   pressed again after a delay that doubles each time. */
+#define CR_RETRY_DELAY   250
+#define CR_MAX_TRIES     5
+/* a menu button opens no window this long after the press: it ignored the press */
+#define CR_NO_WINDOW_TIMEOUT 300
+/* the wait after menus closed before a menu button is pressed again, which Chromium ignores sooner */
+#define CR_SETTLE_DELAY  150
+
+static const GUID cr_IID_IAccessible = {0x618736e0, 0x3c3d, 0x11cf, {0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static const WCHAR cr_unseen_propW[] = {'_','_','w','i','n','e','_','m','a','c','_','u','n','s','e','e','n',0};
+static const WCHAR cr_hidden_top_propW[] =
+    {'_','_','w','i','n','e','_','h','i','d','d','e','n','_','c','l','i','e','n','t','_','t','o','p',0};
+
+static struct
+{
+    BOOL tried, ok;
+    HRESULT (WINAPI *AccessibleObjectFromWindow)(HWND, DWORD, REFIID, void **);
+    HRESULT (WINAPI *AccessibleChildren)(IAccessible *, LONG, LONG, VARIANT *, LONG *);
+    void (WINAPI *SysFreeString)(BSTR);
+    HRESULT (WINAPI *VariantClear)(VARIANT *);
+} cr;
+
+/* A menu bar, a menu or an item as last read. The nodes live as long as the process: the bridge
+   keeps them as its items, and a reading updates them in place. */
+struct cr_node
+{
+    struct cr_node *parent;
+    HWND hwnd;              /* the window, for the menu bar */
+    WCHAR *name;            /* the accessible name, by which the item is found again */
+    WCHAR *text;            /* label and accelerator text, as make_item_text makes them */
+    DWORD state;
+    BOOL separator;
+    BOOL submenu;           /* a menu button of the menu bar, or an item with a submenu */
+    BOOL seen;              /* the user opened it in the Mac menu bar in this menu loop */
+    BOOL read;              /* its items have been read */
+    struct cr_node **kids;
+    UINT count, capacity;
+};
+
+enum cr_op_kind { CR_READ, CR_INVOKE };
+
+struct cr_op
+{
+    struct cr_op *next;
+    enum cr_op_kind kind;
+    struct cr_node *node;   /* the menu to read, or the item to choose */
+    UINT tries;             /* presses of the menu button that opened nothing */
+};
+
+/* The operation that runs. It opens path[0] (a menu button) and each next menu of the path, then
+   reads the last menu or chooses the last item. */
+static struct
+{
+    struct cr_op *op;
+    struct cr_node *path[MAX_DEPTH + 1];
+    UINT depth;             /* nodes in path */
+    UINT menus;             /* menus to open: depth for reading, depth - 1 for choosing */
+    UINT opened;            /* menus open so far */
+    UINT popup_seen;        /* popups created when the last menu was asked to open */
+    HWND popups[16];        /* the top-level windows created on this thread while it runs */
+    UINT popup_count;
+    HHOOK hook;
+    HHOOK key_hook, mouse_hook;
+    INPUT held[64];         /* the input held back */
+    UINT held_count;
+    DWORD thread;
+    DWORD deadline;
+    DWORD no_window_deadline;
+    BOOL closing, done;
+    BOOL changed;           /* the menu read shows something new */
+} cr_run;
+
+static struct cr_op *cr_queue;
+static BOOL cr_in_menu_loop;
+static UINT_PTR cr_kick_timer;
+
+static void toolkit_menu_changed(HWND hwnd, void *menu);
+
+static BOOL load_cr(void)
+{
+    HMODULE oleacc, oleaut32;
+
+    if (cr.tried) return cr.ok;
+    cr.tried = TRUE;
+    if (!(oleacc = LoadLibraryW(L"oleacc.dll")) || !(oleaut32 = LoadLibraryW(L"oleaut32.dll"))) return FALSE;
+    cr.AccessibleObjectFromWindow = (void *)GetProcAddress(oleacc, "AccessibleObjectFromWindow");
+    cr.AccessibleChildren = (void *)GetProcAddress(oleacc, "AccessibleChildren");
+    cr.SysFreeString = (void *)GetProcAddress(oleaut32, "SysFreeString");
+    cr.VariantClear = (void *)GetProcAddress(oleaut32, "VariantClear");
+    cr.ok = cr.AccessibleObjectFromWindow && cr.AccessibleChildren && cr.SysFreeString && cr.VariantClear;
+    return cr.ok;
+}
+
+static VARIANT cr_self(void)
+{
+    VARIANT v;
+    V_VT(&v) = VT_I4;
+    V_I4(&v) = CHILDID_SELF;
+    return v;
+}
+
+static LONG cr_role(IAccessible *acc)
+{
+    VARIANT role;
+    LONG ret = 0;
+
+    V_VT(&role) = VT_EMPTY;
+    if (SUCCEEDED(IAccessible_get_accRole(acc, cr_self(), &role)) && V_VT(&role) == VT_I4) ret = V_I4(&role);
+    cr.VariantClear(&role);
+    return ret;
+}
+
+static DWORD cr_state(IAccessible *acc)
+{
+    VARIANT state;
+    DWORD ret = 0;
+
+    V_VT(&state) = VT_EMPTY;
+    if (SUCCEEDED(IAccessible_get_accState(acc, cr_self(), &state)) && V_VT(&state) == VT_I4) ret = V_I4(&state);
+    cr.VariantClear(&state);
+    return ret;
+}
+
+/* a HeapAlloc'ed copy of a BSTR property, freeing the BSTR; "" for none */
+static WCHAR *cr_take_string(HRESULT hr, BSTR str)
+{
+    WCHAR *ret = HeapAlloc(GetProcessHeap(), 0, ((SUCCEEDED(hr) && str ? lstrlenW(str) : 0) + 1) * sizeof(WCHAR));
+
+    if (ret) lstrcpyW(ret, SUCCEEDED(hr) && str ? str : L"");
+    if (str) cr.SysFreeString(str);
+    return ret;
+}
+
+static WCHAR *cr_name(IAccessible *acc)
+{
+    BSTR name = NULL;
+    HRESULT hr = IAccessible_get_accName(acc, cr_self(), &name);
+    return cr_take_string(hr, name);
+}
+
+/* the accessible children of an object that are objects themselves; release them with cr_release_children */
+static IAccessible **cr_children(IAccessible *acc, LONG *count)
+{
+    IAccessible **ret;
+    VARIANT *kids;
+    LONG total = 0, got = 0, i;
+
+    *count = 0;
+    if (FAILED(IAccessible_get_accChildCount(acc, &total)) || total <= 0 || total > 1000) return NULL;
+    if (!(kids = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total * sizeof(*kids)))) return NULL;
+    if (!(ret = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total * sizeof(*ret))))
+    {
+        HeapFree(GetProcessHeap(), 0, kids);
+        return NULL;
+    }
+    if (SUCCEEDED(cr.AccessibleChildren(acc, 0, total, kids, &got)))
+    {
+        for (i = 0; i < got; i++)
+        {
+            if (V_VT(&kids[i]) == VT_DISPATCH && V_DISPATCH(&kids[i]) &&
+                SUCCEEDED(IDispatch_QueryInterface(V_DISPATCH(&kids[i]), &cr_IID_IAccessible, (void **)&ret[*count])))
+                (*count)++;
+            cr.VariantClear(&kids[i]);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, kids);
+    return ret;
+}
+
+static void cr_release_children(IAccessible **kids, LONG count)
+{
+    LONG i;
+    for (i = 0; i < count; i++) IAccessible_Release(kids[i]);
+    HeapFree(GetProcessHeap(), 0, kids);
+}
+
+/* The first object with the role, depth first, whose children include one with child_role (0 for any
+   children). Release it. */
+static IAccessible *cr_find_role(IAccessible *acc, LONG role, LONG child_role, int depth)
+{
+    IAccessible **kids, *ret = NULL;
+    LONG count, i;
+
+    if (!(kids = cr_children(acc, &count))) return NULL;
+    if (cr_role(acc) == role)
+    {
+        for (i = 0; i < count && !ret; i++)
+            if (!child_role || cr_role(kids[i]) == child_role) ret = acc;
+        if (ret)
+        {
+            IAccessible_AddRef(ret);
+            cr_release_children(kids, count);
+            return ret;
+        }
+    }
+    for (i = 0; i < count && !ret && depth < 12; i++) ret = cr_find_role(kids[i], role, child_role, depth + 1);
+    cr_release_children(kids, count);
+    return ret;
+}
+
+/* the child with the name, released by the caller */
+static IAccessible *cr_find_child(IAccessible *parent, const WCHAR *name)
+{
+    IAccessible **kids, *ret = NULL;
+    LONG count, i;
+
+    if (!(kids = cr_children(parent, &count))) return NULL;
+    for (i = 0; i < count && !ret; i++)
+    {
+        WCHAR *kid_name = cr_name(kids[i]);
+        if (kid_name && !lstrcmpW(kid_name, name))
+        {
+            ret = kids[i];
+            IAccessible_AddRef(ret);
+        }
+        HeapFree(GetProcessHeap(), 0, kid_name);
+    }
+    cr_release_children(kids, count);
+    return ret;
+}
+
+static IAccessible *cr_window_object(HWND hwnd)
+{
+    IAccessible *acc;
+    if (FAILED(cr.AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, &cr_IID_IAccessible, (void **)&acc))) return NULL;
+    return acc;
+}
+
+/* the window's menu bar (with menu buttons), released by the caller */
+static IAccessible *cr_menu_bar_object(HWND hwnd)
+{
+    IAccessible *root, *bar;
+    if (!(root = cr_window_object(hwnd))) return NULL;
+    bar = cr_find_role(root, CR_ROLE_MENUBAR, CR_ROLE_BUTTONMENU, 0);
+    IAccessible_Release(root);
+    return bar;
+}
+
+/* Whether text is an accelerator: modifiers and a key joined by '+' ("Ctrl+Shift+R", "Ctrl++"), or
+   a function key. */
+static BOOL cr_is_accelerator(const WCHAR *text)
+{
+    static const WCHAR *modifiers[] = { L"ctrl", L"control", L"ctl", L"strg", L"shift", L"umschalt", L"umsch",
+                                        L"maj", L"alt" };
+    const WCHAR *p = text, *plus;
+    UINT i, count = 0;
+
+    if ((text[0] == 'F' || text[0] == 'f') && text[1] >= '1' && text[1] <= '9' &&
+        (!text[2] || (text[2] >= '0' && text[2] <= '9' && !text[3])))
+        return TRUE;
+    while ((plus = wcschr(p, '+')) && plus[1])
+    {
+        BOOL known = FALSE;
+        for (i = 0; i < ARRAY_SIZE(modifiers); i++)
+            if ((size_t)(plus - p) == wcslen(modifiers[i]) && !_wcsnicmp(p, modifiers[i], plus - p)) known = TRUE;
+        if (!known) return FALSE;
+        count++;
+        p = plus + 1;
+    }
+    return count && *p && !wcschr(p, ' ');
+}
+
+/* the accelerator text at the end of a menu item's accessible name, after a space; HeapFree it */
+static WCHAR *cr_accelerator_suffix(const WCHAR *name)
+{
+    const WCHAR *space = wcsrchr(name, ' ');
+    WCHAR *ret;
+
+    if (!space || space == name || !cr_is_accelerator(space + 1)) return NULL;
+    if ((ret = HeapAlloc(GetProcessHeap(), 0, (lstrlenW(space + 1) + 1) * sizeof(WCHAR)))) lstrcpyW(ret, space + 1);
+    return ret;
+}
+
+static struct cr_node *cr_new_node(struct cr_node *parent, const WCHAR *name)
+{
+    struct cr_node *node = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*node));
+
+    if (!node) return NULL;
+    node->parent = parent;
+    if ((node->name = HeapAlloc(GetProcessHeap(), 0, (lstrlenW(name) + 1) * sizeof(WCHAR))))
+        lstrcpyW(node->name, name);
+    return node;
+}
+
+/* Sets the children of a node from the objects in a menu bar or menu, keeping the nodes of items
+   that are still there. Returns whether anything they show changed. */
+static BOOL cr_update_kids(struct cr_node *node, IAccessible **kids, LONG count)
+{
+    struct cr_node **old = node->kids, **new;
+    UINT old_count = node->count, i, j;
+    BOOL changed = FALSE;
+    LONG k;
+
+    if (!(new = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (count ? count : 1) * sizeof(*new)))) return FALSE;
+    node->kids = new;
+    node->count = 0;
+    node->capacity = count;
+    for (k = 0; k < count; k++)
+    {
+        LONG role = cr_role(kids[k]);
+        struct cr_node *kid = NULL;
+        WCHAR *name, *label, *accel = NULL, *text;
+        BSTR shortcut = NULL;
+        HRESULT hr;
+        SIZE_T len;
+
+        if (role != CR_ROLE_MENUITEM && role != CR_ROLE_SEPARATOR && role != CR_ROLE_BUTTONMENU) continue;
+        name = cr_name(kids[k]);
+        if (!name) continue;
+        for (i = 0; i < old_count && !kid; i++)
+        {
+            if (old[i] && old[i]->name && !lstrcmpW(old[i]->name, name))
+            {
+                kid = old[i];
+                old[i] = NULL;
+                if (i != node->count) changed = TRUE;  /* moved */
+            }
+        }
+        if (!kid) changed = TRUE;  /* new */
+        if (!kid && !(kid = cr_new_node(node, name)))
+        {
+            HeapFree(GetProcessHeap(), 0, name);
+            continue;
+        }
+        if (kid->state != cr_state(kids[k])) changed = TRUE;
+        kid->separator = role == CR_ROLE_SEPARATOR;
+        kid->state = cr_state(kids[k]);
+        kid->submenu = role == CR_ROLE_BUTTONMENU || (kid->state & CR_STATE_HASPOPUP);
+
+        /* the name is the label followed by the accelerator text, which is the keyboard shortcut
+           when Chromium gives one */
+        hr = IAccessible_get_accKeyboardShortcut(kids[k], cr_self(), &shortcut);
+        accel = cr_take_string(hr, shortcut);
+        if (accel && !*accel)
+        {
+            HeapFree(GetProcessHeap(), 0, accel);
+            accel = cr_accelerator_suffix(name);
+        }
+        label = name;
+        len = lstrlenW(name);
+        if (accel && *accel && len > (SIZE_T)lstrlenW(accel) &&
+            !lstrcmpW(name + len - lstrlenW(accel), accel) && name[len - lstrlenW(accel) - 1] == ' ')
+        {
+            if ((label = HeapAlloc(GetProcessHeap(), 0, (len + 1) * sizeof(WCHAR))))
+            {
+                lstrcpyW(label, name);
+                label[len - lstrlenW(accel) - 1] = 0;
+            }
+            else label = name;
+        }
+        text = make_item_text(label, 0, kid->submenu ? NULL : accel);
+        if (!text || !kid->text || lstrcmpW(text, kid->text)) changed = TRUE;
+        HeapFree(GetProcessHeap(), 0, kid->text);
+        kid->text = text;
+        if (label != name) HeapFree(GetProcessHeap(), 0, label);
+        HeapFree(GetProcessHeap(), 0, accel);
+        HeapFree(GetProcessHeap(), 0, name);
+        node->kids[node->count++] = kid;
+    }
+    /* items the menu has dropped stay allocated: the bridge may still hold them as commands */
+    for (j = 0; j < old_count; j++)
+    {
+        if (!old[j]) continue;
+        old[j]->parent = NULL;
+        changed = TRUE;
+    }
+    HeapFree(GetProcessHeap(), 0, old);
+    return changed;
+}
+
+static struct cr_node *cr_root(struct cr_node *node)
+{
+    while (node->parent) node = node->parent;
+    return node;
+}
+
+/* the popup menu in the last window created since the last menu was asked to open, or NULL */
+static IAccessible *cr_new_popup(void)
+{
+    IAccessible *root, *popup;
+    HWND hwnd;
+
+    if (cr_run.popup_count <= cr_run.popup_seen) return NULL;
+    hwnd = cr_run.popups[cr_run.popup_count - 1];
+    if (!IsWindow(hwnd) || !(root = cr_window_object(hwnd))) return NULL;
+    popup = cr_find_role(root, CR_ROLE_MENUPOPUP, 0, 0);
+    IAccessible_Release(root);
+    return popup;
+}
+
+static LRESULT CALLBACK cr_cbt_hook(int code, WPARAM wparam, LPARAM lparam)
+{
+    if (code == HCBT_CREATEWND && !(((CBT_CREATEWNDW *)lparam)->lpcs->style & WS_CHILD))
+    {
+        HWND hwnd = (HWND)wparam;
+        TRACE("popup %p stays off screen\n", hwnd);
+        SetPropW(hwnd, cr_unseen_propW, (HANDLE)1);
+        if (cr_run.popup_count < ARRAY_SIZE(cr_run.popups)) cr_run.popups[cr_run.popup_count++] = hwnd;
+    }
+    return CallNextHookEx(cr_run.hook, code, wparam, lparam);
+}
+
+static void hold_input(const INPUT *input)
+{
+    if (cr_run.held_count < ARRAY_SIZE(cr_run.held)) cr_run.held[cr_run.held_count++] = *input;
+}
+
+static LRESULT CALLBACK cr_key_hook(int code, WPARAM wparam, LPARAM lparam)
+{
+    INPUT input = { .type = INPUT_KEYBOARD };
+
+    if (code != HC_ACTION) return CallNextHookEx(cr_run.key_hook, code, wparam, lparam);
+    input.ki.wVk = wparam;
+    input.ki.wScan = (lparam >> 16) & 0xff;
+    if (lparam & 0x01000000) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (lparam & 0x80000000) input.ki.dwFlags |= KEYEVENTF_KEYUP;
+    hold_input(&input);
+    TRACE("holding key %Ix\n", wparam);
+    return 1;
+}
+
+static LRESULT CALLBACK cr_mouse_hook(int code, WPARAM wparam, LPARAM lparam)
+{
+    const MOUSEHOOKSTRUCT *info = (const MOUSEHOOKSTRUCT *)lparam;
+    INPUT input = { .type = INPUT_MOUSE };
+
+    if (code != HC_ACTION) return CallNextHookEx(cr_run.mouse_hook, code, wparam, lparam);
+    switch (wparam)
+    {
+    case WM_MOUSEMOVE: case WM_NCMOUSEMOVE: return 1;  /* the next move puts the pointer where it is */
+    case WM_LBUTTONDOWN: case WM_NCLBUTTONDOWN: input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; break;
+    case WM_LBUTTONUP: case WM_NCLBUTTONUP: input.mi.dwFlags = MOUSEEVENTF_LEFTUP; break;
+    case WM_RBUTTONDOWN: case WM_NCRBUTTONDOWN: input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN; break;
+    case WM_RBUTTONUP: case WM_NCRBUTTONUP: input.mi.dwFlags = MOUSEEVENTF_RIGHTUP; break;
+    case WM_MBUTTONDOWN: case WM_NCMBUTTONDOWN: input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN; break;
+    case WM_MBUTTONUP: case WM_NCMBUTTONUP: input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
+    case WM_LBUTTONDBLCLK: case WM_NCLBUTTONDBLCLK: input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; break;
+    case WM_RBUTTONDBLCLK: case WM_NCRBUTTONDBLCLK: input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN; break;
+    case WM_MBUTTONDBLCLK: case WM_NCMBUTTONDBLCLK: input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN; break;
+    default: return 1;  /* the wheel: not worth sending again */
+    }
+    input.mi.dx = MulDiv(info->pt.x, 65535, GetSystemMetrics(SM_CXSCREEN) - 1);
+    input.mi.dy = MulDiv(info->pt.y, 65535, GetSystemMetrics(SM_CYSCREEN) - 1);
+    input.mi.dwFlags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
+    hold_input(&input);
+    TRACE("holding mouse message %Ix\n", wparam);
+    return 1;
+}
+
+static void cr_unhook(void)
+{
+    if (cr_run.hook) UnhookWindowsHookEx(cr_run.hook);
+    if (cr_run.key_hook) UnhookWindowsHookEx(cr_run.key_hook);
+    if (cr_run.mouse_hook) UnhookWindowsHookEx(cr_run.mouse_hook);
+    cr_run.hook = cr_run.key_hook = cr_run.mouse_hook = NULL;
+}
+
+static void CALLBACK cr_step(HWND hwnd, UINT msg, UINT_PTR id, DWORD time);
+static void cr_start_next(void);
+
+static void CALLBACK cr_kick_proc(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
+{
+    KillTimer(NULL, id);
+    cr_kick_timer = 0;
+    cr_start_next();
+}
+
+/* starts the next operation after a delay */
+static void cr_kick(UINT delay)
+{
+    if (cr_kick_timer) KillTimer(NULL, cr_kick_timer);
+    cr_kick_timer = SetTimer(NULL, 0, delay, cr_kick_proc);
+}
+
+static void cr_schedule(UINT delay)
+{
+    SetTimer(NULL, 0, delay, cr_step);
+}
+
+static void cr_start_next(void)
+{
+    struct cr_op *op = cr_queue;
+    struct cr_node *node;
+    UINT i;
+
+    if (cr_run.op || !op || cr_in_menu_loop) return;
+    cr_queue = op->next;
+    memset(&cr_run, 0, sizeof(cr_run));
+    cr_run.op = op;
+    cr_run.thread = GetCurrentThreadId();
+
+    /* the path from the menu button down; a node whose menu is gone is not looked for */
+    for (node = op->node; node && node->parent; node = node->parent) cr_run.depth++;
+    if (!node || !node->hwnd || cr_run.depth > ARRAY_SIZE(cr_run.path))
+    {
+        cr_run.depth = 0;
+        cr_run.done = TRUE;
+    }
+    for (node = op->node, i = cr_run.depth; i; node = node->parent) cr_run.path[--i] = node;
+    cr_run.menus = op->kind == CR_READ ? cr_run.depth : cr_run.depth - 1;
+    if (!cr_run.menus) cr_run.done = TRUE;
+
+    TRACE("%s %s, %u menus\n", op->kind == CR_READ ? "reading" : "choosing",
+          op->node->name ? debugstr_w(op->node->name) : "?", cr_run.menus);
+    if (!cr_run.done)
+    {
+        IAccessible *bar = cr_menu_bar_object(cr_root(op->node)->hwnd), *button = NULL;
+        VARIANT self = cr_self();
+
+        if (bar && (button = cr_find_child(bar, cr_run.path[0]->name)))
+        {
+            cr_run.hook = SetWindowsHookExW(WH_CBT, cr_cbt_hook, NULL, cr_run.thread);
+            cr_run.key_hook = SetWindowsHookExW(WH_KEYBOARD, cr_key_hook, NULL, cr_run.thread);
+            cr_run.mouse_hook = SetWindowsHookExW(WH_MOUSE, cr_mouse_hook, NULL, cr_run.thread);
+            cr_run.popup_seen = cr_run.popup_count;
+            IAccessible_accDoDefaultAction(button, self);
+            cr_run.deadline = GetTickCount() + CR_OPEN_TIMEOUT;
+            cr_run.no_window_deadline = GetTickCount() + CR_NO_WINDOW_TIMEOUT;
+        }
+        else
+        {
+            TRACE("menu button %s not found\n", debugstr_w(cr_run.path[0]->name));
+            cr_run.done = TRUE;
+        }
+        if (button) IAccessible_Release(button);
+        if (bar) IAccessible_Release(bar);
+    }
+    cr_schedule(CR_STEP_INTERVAL);
+}
+
+static void cr_queue_op(enum cr_op_kind kind, struct cr_node *node)
+{
+    struct cr_op *op, **p;
+
+    for (p = &cr_queue; *p; p = &(*p)->next)
+        if ((*p)->kind == kind && (*p)->node == node) return;
+    if (kind == CR_READ && cr_run.op && cr_run.op->kind == kind && cr_run.op->node == node && !cr_run.closing) return;
+    if (!(op = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*op)))) return;
+    op->kind = kind;
+    op->node = node;
+    *p = op;
+    if (!cr_kick_timer) cr_start_next();
+}
+
+/* reads the menu bar's menus ahead */
+static void cr_read_all(struct cr_node *bar)
+{
+    UINT i;
+    for (i = 0; i < bar->count; i++) cr_queue_op(CR_READ, bar->kids[i]);
+}
+
+static void cr_update_bar(HWND hwnd, struct cr_node *root, BOOL read_all);
+
+static void cr_finish(void)
+{
+    struct cr_op *op = cr_run.op;
+    BOOL read = op->kind == CR_READ && cr_run.done && cr_run.opened == cr_run.menus && cr_run.changed;
+    BOOL retry = cr_run.menus && !cr_run.popup_count && ++op->tries < CR_MAX_TRIES;
+    struct cr_node *root = cr_root(op->node);
+    UINT i;
+
+    cr_unhook();
+    if (cr_run.held_count)
+    {
+        TRACE("sending %u held inputs\n", cr_run.held_count);
+        SendInput(cr_run.held_count, cr_run.held, sizeof(INPUT));
+    }
+    /* a popup that would not close is shown after all */
+    for (i = 0; i < cr_run.popup_count; i++)
+        if (IsWindow(cr_run.popups[i])) RemovePropW(cr_run.popups[i], cr_unseen_propW);
+    TRACE("%s %s: %s\n", op->kind == CR_READ ? "read" : "chose", debugstr_w(op->node->name),
+          cr_run.done && cr_run.opened == cr_run.menus ? "done" : "failed");
+    cr_run.op = NULL;
+    if (read) toolkit_menu_changed(root->hwnd, op->node);
+    if (retry)
+    {
+        op->next = cr_queue;
+        cr_queue = op;
+        cr_kick(CR_RETRY_DELAY << (op->tries - 1));
+    }
+    else
+    {
+        HeapFree(GetProcessHeap(), 0, op);
+        cr_kick(cr_run.popup_count ? CR_SETTLE_DELAY : 0);
+    }
+    /* Chromium may know where its menu bar is, and what is in it, only once it has laid it out */
+    if (root->hwnd) cr_update_bar(root->hwnd, root, FALSE);
+}
+
+/* Opens the next menu of the path, reads the last one or chooses the item, or closes the menus. */
+static void CALLBACK cr_step(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
+{
+    IAccessible *popup, *item, **kids;
+    VARIANT self = cr_self();
+    LONG count;
+    UINT i;
+
+    KillTimer(NULL, id);
+    if (!cr_run.op) return;
+
+    if (!cr_run.done && !cr_run.closing)
+    {
+        if (!(popup = cr_new_popup()))
+        {
+            if ((int)(GetTickCount() - cr_run.deadline) > 0 ||
+                (!cr_run.opened && !cr_run.popup_count && (int)(GetTickCount() - cr_run.no_window_deadline) > 0))
+            {
+                TRACE("menu %u did not open\n", cr_run.opened);
+                cr_run.closing = TRUE;
+                cr_run.deadline = GetTickCount() + CR_CLOSE_TIMEOUT;
+            }
+            cr_schedule(CR_STEP_INTERVAL);
+            return;
+        }
+        cr_run.opened++;
+        if (cr_run.opened < cr_run.menus || cr_run.op->kind == CR_INVOKE)
+        {
+            struct cr_node *next = cr_run.path[cr_run.opened];
+
+            if ((item = cr_find_child(popup, next->name)) && !(cr_state(item) & CR_STATE_UNAVAILABLE))
+            {
+                cr_run.popup_seen = cr_run.popup_count;
+                cr_run.deadline = GetTickCount() + CR_OPEN_TIMEOUT;
+                if (cr_run.opened == cr_run.menus)
+                {
+                    /* the item: what it opens or does is the program's, and is shown */
+                    UnhookWindowsHookEx(cr_run.hook);
+                    cr_run.hook = NULL;
+                    TRACE("choosing %s\n", debugstr_w(next->name));
+                    IAccessible_accDoDefaultAction(item, self);
+                    cr_run.done = TRUE;
+                }
+                else IAccessible_accDoDefaultAction(item, self);
+            }
+            else
+            {
+                TRACE("item %s not found or disabled\n", debugstr_w(next->name));
+                cr_run.closing = TRUE;
+                cr_run.deadline = GetTickCount() + CR_CLOSE_TIMEOUT;
+            }
+            if (item) IAccessible_Release(item);
+        }
+        else
+        {
+            kids = cr_children(popup, &count);
+            cr_run.changed = cr_update_kids(cr_run.op->node, kids, count);
+            cr_run.op->node->read = TRUE;
+            if (kids) cr_release_children(kids, count);
+            cr_run.done = TRUE;
+        }
+        IAccessible_Release(popup);
+        if (cr_run.done)
+        {
+            cr_run.closing = TRUE;
+            cr_run.deadline = GetTickCount() + CR_CLOSE_TIMEOUT;
+        }
+        cr_schedule(CR_STEP_INTERVAL);
+        return;
+    }
+
+    /* closing: Escape closes the innermost open menu */
+    for (i = cr_run.popup_count; i; i--)
+    {
+        HWND popup_hwnd = cr_run.popups[i - 1];
+        if (!IsWindow(popup_hwnd) || !IsWindowVisible(popup_hwnd)) continue;
+        if ((int)(GetTickCount() - cr_run.deadline) > 0) break;
+        PostMessageW(popup_hwnd, WM_KEYDOWN, VK_ESCAPE, 0x00010001);
+        PostMessageW(popup_hwnd, WM_KEYUP, VK_ESCAPE, 0xc0010001);
+        cr_schedule(CR_STEP_INTERVAL * 2);
+        return;
+    }
+    cr_finish();
+}
+
+static void *cr_find_menu_bar(HWND hwnd)
+{
+    static const WCHAR chromium_classW[] = L"Chrome_WidgetWin_";
+    static int electron = -1;
+    struct cr_node *root;
+    IAccessible *bar, **kids;
+    WCHAR class[64];
+    LONG count;
+
+    if (electron < 0) electron = GetProcAddress(GetModuleHandleW(NULL), "napi_module_register") != NULL;
+    if (!electron || !GetClassNameW(hwnd, class, ARRAY_SIZE(class)) ||
+        wcsncmp(class, chromium_classW, ARRAY_SIZE(chromium_classW) - 1))
+        return NULL;
+    if (!load_cr() || !(bar = cr_menu_bar_object(hwnd))) return NULL;
+    if ((root = cr_new_node(NULL, L"")))
+    {
+        root->hwnd = hwnd;
+        if ((kids = cr_children(bar, &count)))
+        {
+            cr_update_kids(root, kids, count);
+            cr_release_children(kids, count);
+        }
+    }
+    IAccessible_Release(bar);
+    if (root) cr_read_all(root);
+    return root;
+}
+
+static void **cr_get_items(void *menu, UINT *count)
+{
+    struct cr_node *node = menu;
+    void **items = HeapAlloc(GetProcessHeap(), 0, (node->count ? node->count : 1) * sizeof(*items));
+
+    *count = 0;
+    if (!items) return NULL;
+    memcpy(items, node->kids, node->count * sizeof(*items));
+    *count = node->count;
+    return items;
+}
+
+static WCHAR *cr_item_text(void *item)
+{
+    struct cr_node *node = item;
+    WCHAR *ret;
+
+    if (node->separator || !node->text) return NULL;
+    if ((ret = HeapAlloc(GetProcessHeap(), 0, (lstrlenW(node->text) + 1) * sizeof(WCHAR)))) lstrcpyW(ret, node->text);
+    return ret;
+}
+
+static void *cr_item_submenu(void *item)
+{
+    struct cr_node *node = item;
+    return node->submenu ? node : NULL;
+}
+
+static BOOL cr_item_visible(void *item)
+{
+    return !(((struct cr_node *)item)->state & CR_STATE_INVISIBLE);
+}
+
+static BOOL cr_item_enabled(void *item)
+{
+    return !(((struct cr_node *)item)->state & CR_STATE_UNAVAILABLE);
+}
+
+static UINT cr_item_check(void *item)
+{
+    return ((struct cr_node *)item)->state & CR_STATE_CHECKED ? MF_CHECKED : 0;
+}
+
+static void cr_keep_item(void *item)
+{
+}
+
+static void cr_activate(void *item)
+{
+    cr_queue_op(CR_INVOKE, item);
+}
+
+/* leaves the strip of the menu bar object (NULL: none) out of what the window shows */
+static void cr_hide_strip(HWND hwnd, IAccessible *bar_object)
+{
+    LONG x, y, cx, cy;
+    UINT height = 0, old;
+    POINT pt;
+
+    if (bar_object && SUCCEEDED(IAccessible_accLocation(bar_object, &x, &y, &cx, &cy, cr_self())) && cy > 0)
+    {
+        pt.x = x;
+        pt.y = y + cy;
+        if (ScreenToClient(hwnd, &pt) && pt.y > 0) height = pt.y;
+    }
+    old = HandleToUlong(GetPropW(hwnd, cr_hidden_top_propW));
+    if (height == old) return;
+
+    TRACE("win %p: hiding %u pixels of the client area\n", hwnd, height);
+    if (height) SetPropW(hwnd, cr_hidden_top_propW, ULongToHandle(height));
+    else RemovePropW(hwnd, cr_hidden_top_propW);
+    SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static void cr_hide_menu_bar(void *bar)
+{
+    HWND hwnd = ((struct cr_node *)bar)->hwnd;
+    IAccessible *bar_object = cr_menu_bar_object(hwnd);
+
+    cr_hide_strip(hwnd, bar_object);
+    if (bar_object) IAccessible_Release(bar_object);
+}
+
+static void cr_popup_opened(HWND hwnd, void *menu)
+{
+    ((struct cr_node *)menu)->seen = TRUE;
+}
+
+static void cr_mark_seen_read(struct cr_node *node)
+{
+    UINT i;
+    if (node->seen)
+    {
+        node->seen = FALSE;
+        cr_queue_op(CR_READ, node);
+    }
+    for (i = 0; i < node->count; i++) cr_mark_seen_read(node->kids[i]);
+}
+
+static void cr_menu_loop(HWND hwnd, void *bar, BOOL entering)
+{
+    cr_in_menu_loop = entering;
+    if (!entering)
+    {
+        cr_mark_seen_read(bar);
+        cr_start_next();
+    }
+}
+
+/* Reads the window's menu buttons again and hides the menu bar's strip; reads all the menus, or
+   only those never read. */
+static void cr_update_bar(HWND hwnd, struct cr_node *root, BOOL read_all)
+{
+    IAccessible *bar_object, **kids;
+    BOOL changed = FALSE;
+    LONG count = 0;
+    UINT i;
+
+    bar_object = cr_menu_bar_object(hwnd);
+    cr_hide_strip(hwnd, bar_object);
+    if (!bar_object) return;
+    if ((kids = cr_children(bar_object, &count)))
+    {
+        changed = cr_update_kids(root, kids, count);
+        cr_release_children(kids, count);
+    }
+    IAccessible_Release(bar_object);
+    if (changed)
+    {
+        TRACE("win %p: menu buttons changed\n", hwnd);
+        toolkit_menu_changed(hwnd, root);
+    }
+    for (i = 0; i < root->count; i++)
+        if (read_all || !root->kids[i]->read) cr_queue_op(CR_READ, root->kids[i]);
+}
+
+/* the window is active: its menu buttons are read again, and its menus */
+static void cr_refresh(HWND hwnd, void *bar)
+{
+    cr_update_bar(hwnd, bar, TRUE);
+}
+
+static const struct toolkit chromium_toolkit =
+{
+    "Electron", cr_find_menu_bar, cr_get_items, gtk_free_items, cr_item_text, cr_item_submenu,
+    cr_item_visible, cr_item_enabled, cr_item_check, cr_keep_item, cr_activate, cr_hide_menu_bar,
+    cr_popup_opened, cr_menu_loop, cr_refresh,
+};
+
+
+/***********************************************************************
  *              building the Win32 menus
  */
 
-static const struct toolkit *toolkits[] = { &gtk_toolkit, &qt_toolkit };
+static const struct toolkit *toolkits[] = { &gtk_toolkit, &qt_toolkit, &chromium_toolkit };
 
 static struct bridged_window *find_bridged_window(HWND hwnd)
 {
@@ -1004,9 +1906,17 @@ static LRESULT WINAPI bridged_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
         if ((menu = menu_for_popup(win, (HMENU)wparam)))
         {
             fill_menu(win, (HMENU)wparam, menu, 0);
+            if (win->toolkit->popup_opened) win->toolkit->popup_opened(hwnd, menu);
             LeaveCriticalSection(&bridge_cs);
             return 0;
         }
+        break;
+    case WM_ENTERMENULOOP:
+    case WM_EXITMENULOOP:
+        if (win->toolkit->menu_loop) win->toolkit->menu_loop(hwnd, win->bar, msg == WM_ENTERMENULOOP);
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(wparam) != WA_INACTIVE && win->toolkit->refresh) win->toolkit->refresh(hwnd, win->bar);
         break;
     case WM_COMMAND:
         if (!lparam && LOWORD(wparam) >= FIRST_COMMAND_ID &&
@@ -1042,6 +1952,32 @@ static LRESULT WINAPI bridged_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
     return CallWindowProcW(old_proc, hwnd, msg, wparam, lparam);
 }
 
+/* The toolkit's menu has changed: the Win32 menu made from it is filled again, and the Mac menu
+   bar shows it even while the menu is open. */
+static void toolkit_menu_changed(HWND hwnd, void *menu)
+{
+    struct bridged_window *win;
+    UINT i;
+
+    EnterCriticalSection(&bridge_cs);
+    if ((win = find_bridged_window(hwnd)) && menu == win->bar)
+    {
+        fill_menu(win, GetMenu(hwnd), menu, 0);
+        DrawMenuBar(hwnd);
+    }
+    else if (win)
+    {
+        for (i = 0; i < win->popup_count; i++)
+        {
+            if (win->popups[i].menu != menu) continue;
+            fill_menu(win, win->popups[i].hmenu, menu, 0);
+            DrawMenuBar(hwnd);
+            break;
+        }
+    }
+    LeaveCriticalSection(&bridge_cs);
+}
+
 static void bridge_window(HWND hwnd)
 {
     const struct toolkit *tk = NULL;
@@ -1063,6 +1999,7 @@ static void bridge_window(HWND hwnd)
     if (!(win = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*win)))) return;
     win->hwnd = hwnd;
     win->toolkit = tk;
+    win->bar = bar;
 
     hbar = CreateMenu();
     fill_menu(win, hbar, bar, 0);

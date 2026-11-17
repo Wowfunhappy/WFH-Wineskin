@@ -35,6 +35,7 @@
     WineWindow* pendingWindow;  /* a window whose menu bar changed during tracking */
     NSArray* pendingItems;      /* its new items and their snapshot's hash */
     NSNumber* pendingHash;
+    NSMutableArray* openMenus;  /* WINESKIN: the WineMenus open in this tracking session */
 }
 
     + (WineMenuBarController*) sharedController;

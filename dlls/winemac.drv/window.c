@@ -37,6 +37,9 @@ static const WCHAR untitled_propW[] = {'_','_','w','i','n','e','_','m','a','c','
 /* WINESKIN: set by dwmapi's DwmExtendFrameIntoClientArea() for a window made all glass; the window gets
  * per-pixel alpha (see remote_gl.c for windows another process draws into) */
 const WCHAR macdrv_dwm_glass_propW[] = {'_','_','w','i','n','e','_','d','w','m','_','g','l','a','s','s',0};
+/* WINESKIN: set by toolkit_menu.c on a toolkit's menu that it opens only to read it; the window stays
+ * off screen while Win32 sees it shown */
+static const WCHAR unseen_propW[] = {'_','_','w','i','n','e','_','m','a','c','_','u','n','s','e','e','n',0};
 
 
 static pthread_mutex_t win_data_mutex;
@@ -696,6 +699,12 @@ static void show_window(struct macdrv_win_data *data)
     WineWindow *next_window = NULL;
     BOOL activate = FALSE;
     GUITHREADINFO info;
+
+    if (NtUserGetProp(data->hwnd, unseen_propW)) /* WINESKIN */
+    {
+        TRACE("win %p stays off screen\n", data->hwnd);
+        return;
+    }
 
     /* find window that this one must be after */
     prev = NtUserGetWindowRelative(data->hwnd, GW_HWNDPREV);

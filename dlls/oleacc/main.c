@@ -139,7 +139,12 @@ HRESULT WINAPI ObjectFromLresult( LRESULT result, REFIID riid, WPARAM wParam, vo
     if(*p != 0)
         return E_FAIL;
 
-    server_proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, proc_id);
+    /* WINESKIN: the object of this process needs no access to the process itself, which a program
+     * may deny (Chromium does) */
+    if(proc_id == GetCurrentProcessId())
+        server_proc = GetCurrentProcess();
+    else
+        server_proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, proc_id);
     if(!server_proc)
         return E_FAIL;
 

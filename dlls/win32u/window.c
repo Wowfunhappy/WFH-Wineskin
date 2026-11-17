@@ -2161,13 +2161,39 @@ done:
 }
 
 
+static RECT get_frame_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects );
+
+/* WINESKIN: the height of a strip at the top of the client area that the user driver shows elsewhere
+   (a toolkit's menu bar that is in the Mac menu bar), set by the driver as a window property; the
+   window shows what is below it */
+static const WCHAR hidden_client_top_propW[] =
+    {'_','_','w','i','n','e','_','h','i','d','d','e','n','_','c','l','i','e','n','t','_','t','o','p',0};
+
 static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+{
+    RECT visible_rect, rect;
+    UINT hidden;
+
+    if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
+    visible_rect = get_frame_visible_rect( hwnd, shaped, style, ex_style, rects );
+    if ((hidden = HandleToUlong( NtUserGetProp( hwnd, hidden_client_top_propW ) )) &&
+        rects->client.top + (int)hidden > visible_rect.top && rects->client.top + (int)hidden < visible_rect.bottom)
+    {
+        visible_rect.top = rects->client.top + hidden;
+        TRACE( "hwnd %p: %u pixels of the client area hidden -> visible_rect %s\n", hwnd, hidden,
+               wine_dbgstr_rect( &visible_rect ) );
+    }
+    return visible_rect;
+}
+
+static RECT get_frame_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
 {
     struct ratio dpi = get_dpi_for_window( hwnd );
     UINT style_mask, ex_style_mask;
     RECT visible_rect, rect = {0};
 
-    if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
+    /* WINESKIN: see get_visible_rect */
+    // if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
     if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || shaped || !decorated_mode) return rects->window;
     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
     if (!adjust_window_rect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, round_dpi( dpi ) )) return rects->window;

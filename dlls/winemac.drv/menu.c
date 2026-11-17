@@ -116,6 +116,9 @@ static UniChar key_from_name(const WCHAR *name, UINT len)
         { "space", ' ' }, { "spacebar", ' ' },
         { "backspace", 0x08 }, { "back", 0x08 }, { "bksp", 0x08 },
         { "plus", '+' }, { "minus", '-' },
+        { "comma", ',' }, { "period", '.' }, { "slash", '/' }, { "backslash", '\\' },
+        { "semicolon", ';' }, { "quote", '\'' }, { "backquote", '`' }, { "equal", '=' },
+        { "bracketleft", '[' }, { "bracketright", ']' },
     };
     UINT i;
 
