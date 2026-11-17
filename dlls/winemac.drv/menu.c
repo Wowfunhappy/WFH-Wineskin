@@ -390,6 +390,7 @@ static struct macdrv_menu *create_menu_snapshot(HMENU handle, HMENU parent, UINT
             if (info.fState & MFS_CHECKED) item->flags |= MACDRV_MENU_ITEM_CHECKED;
             if (info.fType & MFT_RADIOCHECK) item->flags |= MACDRV_MENU_ITEM_RADIO;
             if (info.fState & MFS_DEFAULT) item->flags |= MACDRV_MENU_ITEM_DEFAULT;
+            if (!depth && (info.fType & MFT_RIGHTJUSTIFY)) item->flags |= MACDRV_MENU_ITEM_HELP; /* WINESKIN */
 
             if (info.hSubMenu && depth < MAX_MENU_DEPTH)
                 item->submenu = create_menu_snapshot(info.hSubMenu, handle, i, depth + 1);

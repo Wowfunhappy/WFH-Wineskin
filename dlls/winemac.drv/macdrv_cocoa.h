@@ -453,6 +453,7 @@ enum {
     MACDRV_MENU_ITEM_CHECKED    = 1 << 2,
     MACDRV_MENU_ITEM_RADIO      = 1 << 3,
     MACDRV_MENU_ITEM_DEFAULT    = 1 << 4,
+    MACDRV_MENU_ITEM_HELP       = 1 << 5, /* WINESKIN: a menu bar item Windows puts at the right (MFT_RIGHTJUSTIFY) */
 };
 
 enum {

@@ -44,6 +44,7 @@ static const NSTimeInterval WineMenuPopupQueryTimeout = 0.5;
 /* Associated objects of a WineWindow: the NSArray of its menu bar items, and the NSNumber hash
    of the snapshot they were built from (NSNull once a popup has been refreshed since). */
 static char WineMenuItemsKey;
+static char WineHelpMenuKey; /* WINESKIN: see -menuBarItemsFromSnapshot: */
 static char WineMenuHashKey;
 
 
@@ -304,6 +305,31 @@ static NSImage* WineMenuRadioImage(void)
             [items addObject:item];
         }
 
+        /* WINESKIN: a Mac application's Help menu comes after its Window menu. The last menu of the menu bar
+           is the Help menu when Windows puts it at the right, or by its name. */
+        if ([items count])
+        {
+            static NSArray* help_titles;
+            NSMenuItem* last = [items lastObject];
+            NSString* title = [[last title] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            BOOL help = FALSE;
+
+            if (!help_titles)
+                help_titles = [@[@"Help", @"?", @"Hilfe", @"Aide", @"Ayuda", @"Aiuto", @"Ajuda", @"Hulp", @"Hj\u00e4lp",
+                                 @"Hjelp", @"Hj\u00e6lp", @"Ohje", @"Pomoc", @"S\u00fag\u00f3", @"Yard\u0131m",
+                                 @"\u0421\u043f\u0440\u0430\u0432\u043a\u0430", @"\u041f\u043e\u043c\u043e\u0449\u044c",
+                                 @"\u30d8\u30eb\u30d7", @"\u5e2e\u52a9", @"\u8aaa\u660e", @"\ub3c4\uc6c0\ub9d0"] retain];
+            for (i = 0; i < snapshot->count && !help; i++)
+            {
+                if (snapshot->items[i].title && CFEqual(snapshot->items[i].title, (CFStringRef)[last title]))
+                    help = !!(snapshot->items[i].flags & MACDRV_MENU_ITEM_HELP);
+            }
+            for (NSString* name in help_titles)
+                if (!help && [title caseInsensitiveCompare:name] == NSOrderedSame) help = TRUE;
+            if (help)
+                objc_setAssociatedObject(last, &WineHelpMenuKey, @YES, OBJC_ASSOCIATION_RETAIN);
+        }
+
         return items;
     }
 
@@ -349,6 +375,13 @@ static NSImage* WineMenuRadioImage(void)
         {
             if ([item menu])
                 [[item menu] removeItem:item];
+            /* WINESKIN: the Help menu goes after the Window menu, see -menuBarItemsFromSnapshot: */
+            if (item == [items lastObject] && objc_getAssociatedObject(item, &WineHelpMenuKey) &&
+                index < [mainMenu numberOfItems])
+            {
+                [mainMenu insertItem:item atIndex:index + 1];
+                continue;
+            }
             [mainMenu insertItem:item atIndex:index++];
         }
     }
