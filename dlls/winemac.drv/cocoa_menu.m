@@ -45,6 +45,8 @@ static const NSTimeInterval WineMenuPopupQueryTimeout = 0.5;
    of the snapshot they were built from (NSNull once a popup has been refreshed since). */
 static char WineMenuItemsKey;
 static char WineHelpMenuKey; /* WINESKIN: see -menuBarItemsFromSnapshot: */
+/* WINESKIN: associated object of the WineMenu of a program's Window menu, see -appendMacWindowItemsTo: */
+static char WineWindowMenuKey;
 static char WineMenuHashKey;
 /* WINESKIN: associated object of a WineMenu: the NSNumber hash of what its items show, see
    -refreshOpenMenusFromSnapshot: */
@@ -310,6 +312,63 @@ static NSImage* WineMenuRadioImage(void)
 
             [menu addItem:[self itemFromSnapshot:snapshotItem inMenu:snapshot]];
         }
+
+        if (objc_getAssociatedObject(menu, &WineWindowMenuKey)) [self appendMacWindowItemsTo:menu]; /* WINESKIN */
+    }
+
+    /* WINESKIN: A program with a Window menu of its own gets one Window menu in the menu bar, as a Mac
+       application has: its own, which also holds the Mac Window menu's items (Zoom, Enter Full Screen,
+       Bring All to Front and the list of windows); the Mac Window menu itself is hidden while it is
+       there (see -installItemsForWindow:). A Mac item that the program's menu has already, by its
+       title or its key equivalent, is left out: the program's command is the one that counts. */
+    - (void) appendMacWindowItemsTo:(NSMenu*)menu
+    {
+        NSMenu* macMenu = [NSApp windowsMenu];
+        NSArray* ownItems = [[[menu itemArray] copy] autorelease];
+        BOOL separatorPending = [ownItems count] > 0;
+
+        if (!macMenu || macMenu == menu) return;
+        for (NSMenuItem* macItem in [macMenu itemArray])
+        {
+            BOOL duplicate = NO;
+
+            if ([macItem isSeparatorItem])
+            {
+                separatorPending = [menu numberOfItems] > 0;
+                continue;
+            }
+            if ([macItem isHidden]) continue;
+            for (NSMenuItem* own in ownItems)
+            {
+                if ([own isSeparatorItem]) continue;
+                if ([[own title] caseInsensitiveCompare:[macItem title]] == NSOrderedSame ||
+                    ([[macItem keyEquivalent] length] && [[own keyEquivalent] isEqualToString:[macItem keyEquivalent]] &&
+                     [own keyEquivalentModifierMask] == [macItem keyEquivalentModifierMask]))
+                    duplicate = YES;
+            }
+            if (duplicate) continue;
+            if (separatorPending) [menu addItem:[NSMenuItem separatorItem]];
+            separatorPending = NO;
+            [menu addItem:[[macItem copy] autorelease]];
+        }
+    }
+
+    /* WINESKIN: whether a menu bar title is "Window" in the Mac's language or one of the usual ones */
+    static BOOL is_window_menu_title(NSString* title)
+    {
+        static NSArray* titles;
+        NSString* macTitle = [[NSApp windowsMenu] title];
+
+        if (!titles)
+            titles = [@[@"Window", @"Windows", @"Fenster", @"Fenêtre", @"Fenêtres", @"Ventana", @"Finestra",
+                        @"Janela", @"Venster", @"Fönster", @"Vindu", @"Vindue", @"Ikkuna", @"Okno", @"Ablak",
+                        @"Pencere", @"Окно", @"ウインドウ",
+                        @"ウィンドウ", @"窗口", @"視窗", @"창"] retain];
+        title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (macTitle && [title caseInsensitiveCompare:macTitle] == NSOrderedSame) return YES;
+        for (NSString* name in titles)
+            if ([title caseInsensitiveCompare:name] == NSOrderedSame) return YES;
+        return NO;
     }
 
     /* WINESKIN: give an open menu that shows the same items as the snapshot the snapshot's handles,
@@ -394,7 +453,15 @@ static NSImage* WineMenuRadioImage(void)
                 continue;
 
             if (snapshotItem->submenu)
+            {
                 item = [self itemFromSnapshot:snapshotItem inMenu:snapshot];
+                /* WINESKIN: see -appendMacWindowItemsTo: */
+                if (is_window_menu_title(title) && [[item submenu] isKindOfClass:[WineMenu class]])
+                {
+                    objc_setAssociatedObject([item submenu], &WineWindowMenuKey, @YES, OBJC_ASSOCIATION_RETAIN);
+                    [self appendMacWindowItemsTo:[item submenu]];
+                }
+            }
             else
             {
                 /* The Mac menu bar opens menus; a command directly in the Win32 menu bar
@@ -444,11 +511,15 @@ static NSImage* WineMenuRadioImage(void)
      */
     - (void) uninstallItems
     {
+        NSMenu* mainMenu = [NSApp mainMenu];
+        NSInteger index = mainMenu ? [mainMenu indexOfItemWithSubmenu:[NSApp windowsMenu]] : -1;
+
         for (NSMenuItem* item in installedItems)
         {
             if ([item menu])
                 [[item menu] removeItem:item];
         }
+        if (index >= 0) [[mainMenu itemAtIndex:index] setHidden:NO]; /* WINESKIN: see -appendMacWindowItemsTo: */
         [installedItems release];
         installedItems = nil;
         [menuWindow release];
@@ -488,6 +559,10 @@ static NSImage* WineMenuRadioImage(void)
                 continue;
             }
             [mainMenu insertItem:item atIndex:index++];
+            /* WINESKIN: see -appendMacWindowItemsTo: */
+            if (objc_getAssociatedObject([item submenu], &WineWindowMenuKey) && index < [mainMenu numberOfItems] &&
+                [[mainMenu itemAtIndex:index] submenu] == [NSApp windowsMenu])
+                [[mainMenu itemAtIndex:index] setHidden:YES];
         }
     }
 
