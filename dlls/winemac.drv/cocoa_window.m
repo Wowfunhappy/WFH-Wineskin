@@ -1243,7 +1243,7 @@ static BOOL wineskin_layer_views(void)
     {
         NSUInteger style = [self styleMask];
 
-        if ((wantsFullScreenSpace || ownsFullScreen) && !self.parentWindow) /* WINESKIN */
+        if ((wantsFullScreenSpace || ownsFullScreen || maximizedFullScreen) && !self.parentWindow) /* WINESKIN */
         {
             behavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             behavior &= ~NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -1343,6 +1343,7 @@ static BOOL wineskin_layer_views(void)
         }
 
         resizable = wf->resizable;
+        maximizeToFullScreen = wf->maximize_to_full_screen; /* WINESKIN */
         [self adjustFeaturesForState];
         [self setHasShadow:wf->shadow];
         [self wineskin_updateShadow]; /* WINESKIN */
@@ -1519,6 +1520,7 @@ static BOOL wineskin_layer_views(void)
 
             if (!maximized && [self inLiveResize])
                 [self sendResizeStartQuery];
+            [self wine_maximizeToFullScreen]; /* WINESKIN */
         }
 
         behavior = NSWindowCollectionBehaviorDefault;
@@ -2059,6 +2061,7 @@ static BOOL wineskin_layer_views(void)
         }
 
         [self wine_updateFullScreenSpace]; /* WINESKIN */
+        [self wine_maximizeToFullScreen]; /* WINESKIN: a window shown maximized */
     }
 
     /* WINESKIN: a visible top-level window whose content covers a screen, as a fullscreen game's does,
@@ -2179,6 +2182,31 @@ static BOOL wineskin_layer_views(void)
             [self wine_cancelFullScreenSpace];
     }
 
+    /* WINESKIN: A window that draws its own title bar and maximize button (Chrome, Steam) has no green
+       button; when Windows maximizes it, it goes full screen, as a Mac window does with the green
+       button, and covers the screen (Windows' maximize keeps it inside the work area, which leaves out
+       the menu bar and the Dock). It stays maximized for Windows. When Windows restores it, it leaves
+       full screen for the rect Windows gives it; when the user takes it out, Windows restores it. */
+    - (void) wine_maximizeToFullScreen
+    {
+        BOOL inFullScreen = ([self styleMask] & NSWindowStyleMaskFullScreen) || enteringFullScreen;
+
+        if (maximized && maximizeToFullScreen && full_screen_space && !maximizedFullScreen && !ownsFullScreen &&
+            !inFullScreen && !exitingFullScreen && [self isVisible] && !self.parentWindow && ![self isMiniaturized])
+        {
+            maximizedFullScreen = TRUE;
+            restoringFromWine = FALSE;
+            [self adjustFullScreenBehavior:[self collectionBehavior]];
+            [super toggleFullScreen:nil];
+        }
+        else if (!maximized && maximizedFullScreen && ([self styleMask] & NSWindowStyleMaskFullScreen) &&
+                 !enteringFullScreen && !exitingFullScreen)
+        {
+            restoringFromWine = TRUE;
+            [super toggleFullScreen:nil];
+        }
+    }
+
     /* Windows minimizes a fullscreen game when it loses the foreground, as when the user switches
        to another app. Its Space is already in the background then, so the window stays in it, as a
        Mac app's does, and is restored when the user comes back. Minimized in the foreground, it
@@ -2245,12 +2273,17 @@ static BOOL wineskin_layer_views(void)
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_FRAME_CHANGED)
                                forWindow:self];
 
-        /* WINESKIN: see -wine_updateFullScreenSpace. */
-        if (ownsFullScreen && !NSIsEmptyRect(contentRect))
+        /* WINESKIN: see -wine_updateFullScreenSpace and -wine_maximizeToFullScreen. */
+        if ((ownsFullScreen || maximizedFullScreen) && !NSIsEmptyRect(contentRect))
         {
             NSUInteger style = [self styleMask] & ~NSWindowStyleMaskFullScreen;
             nonFullscreenFrame = [[self class] frameRectForContentRect:contentRect styleMask:style];
             [self wine_updateFullScreenSpace];
+            /* a maximized window in full screen keeps the screen's frame (Windows may set its maximized,
+               work-area frame after it went full screen) */
+            if (maximizedFullScreen && maximized && ([self styleMask] & NSWindowStyleMaskFullScreen) &&
+                !enteringFullScreen && !exitingFullScreen)
+                [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
             return;
         }
 
@@ -2758,7 +2791,9 @@ static BOOL wineskin_layer_views(void)
 
         if ([menuItem action] == @selector(makeKeyAndOrderFront:))
             ret = [self isKeyWindow] || (!self.disabled && !self.noForeground);
-        if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || maximized))
+        /* WINESKIN: see -toggleFullScreen: */
+        // if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || maximized))
+        if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || (maximized && !maximizedFullScreen)))
             ret = NO;
 
         return ret;
@@ -2897,7 +2932,9 @@ static BOOL wineskin_layer_views(void)
 
     - (void) toggleFullScreen:(id)sender
     {
-        if (!self.disabled && !maximized)
+        /* WINESKIN: maximizedFullScreen: the user takes it out (see -windowWillExitFullScreen:) */
+        // if (!self.disabled && !maximized)
+        if (!self.disabled && (!maximized || maximizedFullScreen))
             [super toggleFullScreen:sender];
     }
 
@@ -3243,15 +3280,25 @@ static BOOL wineskin_layer_views(void)
             if (!wantsFullScreenSpace)
                 [super toggleFullScreen:nil];
         }
+        /* WINESKIN: Windows restored it while it entered */
+        else if (maximizedFullScreen && !maximized)
+        {
+            restoringFromWine = TRUE;
+            [super toggleFullScreen:nil];
+        }
+        /* WINESKIN: the screen's frame, whatever Windows set while it entered */
+        else if (maximizedFullScreen)
+            [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
     }
 
     - (void) windowDidExitFullScreen:(NSNotification*)notification
     {
-        BOOL owned = ownsFullScreen; /* WINESKIN */
+        BOOL owned = ownsFullScreen || maximizedFullScreen; /* WINESKIN */
 
         exitingFullScreen = FALSE;
-        /* WINESKIN: see -wine_updateFullScreenSpace. */
+        /* WINESKIN: see -wine_updateFullScreenSpace and -wine_maximizeToFullScreen. */
         ownsFullScreen = wantsFullScreenSpace = FALSE;
+        maximizedFullScreen = restoringFromWine = FALSE;
         if (owned)
             [self adjustFullScreenBehavior:[self collectionBehavior]];
         [self setFrameAndWineFrame:nonFullscreenFrame];
@@ -3429,6 +3476,13 @@ static BOOL wineskin_layer_views(void)
         }
         exitingFullScreen = TRUE;
         [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
+        /* WINESKIN: the user takes a maximized window out: Windows restores it, as from its own button */
+        if (maximizedFullScreen && !restoringFromWine && maximized)
+        {
+            macdrv_event* event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
+            [queue postEvent:event];
+            macdrv_release_event(event);
+        }
     }
 
     - (void)windowWillMiniaturize:(NSNotification *)notification

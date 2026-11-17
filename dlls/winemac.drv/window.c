@@ -100,6 +100,11 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     if (EqualRect(&data->rects.window, &data->rects.visible) && !(ex_style & WS_EX_LAYERED) &&
         ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
         wf.shadow = TRUE;
+    /* WINESKIN: such a window draws its own maximize button; maximized, it goes full screen, as a Mac
+       window does with its green button (see -wine_maximizeToFullScreen in cocoa_window.m) */
+    if (EqualRect(&data->rects.window, &data->rects.visible) && (style & WS_MAXIMIZEBOX) && (style & WS_THICKFRAME) &&
+        !(style & WS_CHILD))
+        wf.maximize_to_full_screen = TRUE;
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);

@@ -95,6 +95,10 @@
     BOOL minimizedForWine;          /* Windows has it minimized */
     BOOL minimizedInFullScreenSpace; /* minimized by Windows while its Space was in the background */
     BOOL miniaturizeAfterFullScreen;
+    /* WINESKIN: see -wine_maximizeToFullScreen. */
+    BOOL maximizeToFullScreen;      /* its maximize goes full screen */
+    BOOL maximizedFullScreen;       /* full screen because Windows maximized it */
+    BOOL restoringFromWine;         /* leaving because Windows restored it */
 }
 
 @property (retain, readonly, nonatomic) WineEventQueue* queue;

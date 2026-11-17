@@ -549,6 +549,7 @@ struct macdrv_window_features {
     unsigned int    utility:1;
     unsigned int    shadow:1;
     unsigned int    prevents_app_activation:1;
+    unsigned int    maximize_to_full_screen:1;  /* WINESKIN: see -wine_maximizeToFullScreen */
 };
 
 struct macdrv_window_state {
