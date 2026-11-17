@@ -36,6 +36,11 @@
 #ifdef HAVE_SYS_INOTIFY_H
 #include <sys/inotify.h>
 #endif
+#if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
+#include <string.h>
+#include <strings.h>
+#include "fsevents_mac.h"
+#endif
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -94,8 +99,18 @@ struct dir
     struct process *client_process;  /* client process that has a cache for this directory */
     int             client_entry;    /* entry in client process cache */
     struct list    kernel_object;    /* list of kernel object pointers */
+#if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN: see fsevents_poll_event */
+    void          *fsevents_stream;  /* FSEvents stream watching the directory */
+    int            fsevents_id;      /* the stream's id in the events */
+    char          *fsevents_path;    /* the directory's path, as the events give it */
+    unsigned int   rename_cookie;    /* cookie of a FILE_ACTION_RENAMED_OLD_NAME awaiting its new name */
+    struct list   *known;            /* the items known to exist, by name (hash buckets) */
+#endif
 };
 
+#if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
+static void free_known( struct dir *dir );
+#endif
 static struct fd *dir_get_fd( struct object *obj );
 static struct security_descriptor *dir_get_sd( struct object *obj );
 static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
@@ -423,6 +438,11 @@ static void dir_destroy( struct object *obj )
         list_remove( &dir->in_entry );
         free_inode( dir->inode );
     }
+#if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
+    if (dir->fsevents_stream) mac_fsevents_unwatch( dir->fsevents_stream );
+    free( dir->fsevents_path );
+    free_known( dir );
+#endif
 
     while ((record = get_first_change_record( dir ))) free( record );
 
@@ -1094,6 +1114,374 @@ static void dir_add_to_existing_notify( struct dir *dir )
     }
     free( name );
     free( link );
+}
+
+#elif defined(__APPLE__)
+
+/* WINESKIN: macOS has no inotify; FSEvents (fsevents_mac.c) reports the changes. Each watched
+ * directory has a stream of its own, covering the directory and everything below it; changes below
+ * the directory's own entries count only for a subtree watch. An FSEvents event names an item whose
+ * state changed, with flags that tell its history rather than one change (created and removed, over
+ * and over, for a name reused), and events from just before the stream started can still arrive. So
+ * the directory keeps what it knows of its items (its entries when the watch starts, then every item
+ * an event showed), and an event is judged by the item's state now against that: an item that
+ * appears is added, one that disappears is removed, one whose inode changed is replaced, one that
+ * stays is modified if the flags say so. FSEvents gives a rename as its old name and then its new
+ * one; the pair shares a cookie. When FSEvents dropped events, the directory's entries are compared
+ * afresh. */
+
+#define FSEVENTS_HASH_SIZE 64
+
+struct known_item
+{
+    struct list  entry;
+    ino_t        ino;
+    unsigned int scan;   /* the rescan that last saw the entry */
+    size_t       len;
+    char         name[1];
+};
+
+static struct fd *fsevents_fd;
+static int fsevents_next_id;
+static unsigned int fsevents_next_cookie;
+static unsigned int fsevents_scan;
+static char fsevents_buffer[PIPE_BUF];
+static size_t fsevents_buffered;
+
+static int fsevents_get_poll_events( struct fd *fd )
+{
+    return POLLIN;
+}
+
+static struct list *known_bucket( struct dir *dir, const char *name, size_t len )
+{
+    unsigned int hash = 0;
+    size_t i;
+
+    for (i = 0; i < len; i++) hash = hash * 31 + (unsigned char)name[i];
+    return &dir->known[hash % FSEVENTS_HASH_SIZE];
+}
+
+static struct known_item *find_known( struct dir *dir, const char *name, size_t len )
+{
+    struct list *bucket = known_bucket( dir, name, len );
+    struct known_item *item;
+
+    LIST_FOR_EACH_ENTRY( item, bucket, struct known_item, entry )
+        if (item->len == len && !memcmp( item->name, name, len )) return item;
+    return NULL;
+}
+
+static struct known_item *add_known( struct dir *dir, const char *name, size_t len, ino_t ino )
+{
+    struct known_item *item;
+
+    if (!(item = malloc( offsetof(struct known_item, name[len]) ))) return NULL;
+    item->ino = ino;
+    item->scan = fsevents_scan;
+    item->len = len;
+    memcpy( item->name, name, len );
+    list_add_tail( known_bucket( dir, name, len ), &item->entry );
+    return item;
+}
+
+/* forget an item and, for a directory gone, everything known below it */
+static void remove_known( struct dir *dir, struct known_item *gone )
+{
+    struct known_item *item, *next;
+    size_t len = gone->len;
+    char prefix[PATH_MAX];
+    unsigned int i;
+
+    memcpy( prefix, gone->name, len );
+    list_remove( &gone->entry );
+    free( gone );
+    if (!dir->subtree) return;
+    for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
+        LIST_FOR_EACH_ENTRY_SAFE( item, next, &dir->known[i], struct known_item, entry )
+            if (item->len > len && item->name[len] == '/' && !memcmp( item->name, prefix, len ))
+            {
+                list_remove( &item->entry );
+                free( item );
+            }
+}
+
+static void free_known( struct dir *dir )
+{
+    struct known_item *item, *next;
+    unsigned int i;
+
+    if (!dir->known) return;
+    for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
+        LIST_FOR_EACH_ENTRY_SAFE( item, next, &dir->known[i], struct known_item, entry ) free( item );
+    free( dir->known );
+    dir->known = NULL;
+}
+
+static void fsevents_change_notify( struct dir *dir, unsigned int action, unsigned int cookie,
+                                    const char *relpath, size_t len )
+{
+    struct change_record *record;
+
+    if (dir->want_data)
+    {
+        if (!(record = malloc( offsetof(struct change_record, event.name[len]) ))) return;
+        record->cookie = cookie;
+        record->event.action = action;
+        memcpy( record->event.name, relpath, len );
+        record->event.len = len;
+        list_add_tail( &dir->change_records, &record->entry );
+    }
+    fd_async_wake_up( dir->fd, ASYNC_TYPE_WAIT, STATUS_ALERTED );
+}
+
+static unsigned int name_filter( int is_dir )
+{
+    return is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+}
+
+/* compares the directory's entries with what is known of them, and reports the difference */
+static void fsevents_rescan( struct dir *dir, int notify )
+{
+    struct known_item *item, *next;
+    struct dirent *de;
+    struct stat st;
+    char path[PATH_MAX];
+    unsigned int i;
+    size_t len;
+    DIR *d;
+
+    if (!(d = opendir( dir->fsevents_path ))) return;
+    fsevents_scan++;
+    while ((de = readdir( d )))
+    {
+        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+        len = strlen( de->d_name );
+        if ((item = find_known( dir, de->d_name, len )))
+        {
+            item->scan = fsevents_scan;
+            continue;
+        }
+        if (!add_known( dir, de->d_name, len, de->d_ino ) || !notify) continue;
+        snprintf( path, sizeof(path), "%s/%s", dir->fsevents_path, de->d_name );
+        if (!lstat( path, &st ) && (dir->filter & (name_filter( S_ISDIR(st.st_mode) ) | FILE_NOTIFY_CHANGE_CREATION)))
+            fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, de->d_name, len );
+    }
+    closedir( d );
+
+    for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
+        LIST_FOR_EACH_ENTRY_SAFE( item, next, &dir->known[i], struct known_item, entry )
+        {
+            if (item->scan == fsevents_scan || memchr( item->name, '/', item->len )) continue;
+            if (notify && (dir->filter & (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME)))
+                fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, item->name, item->len );
+            remove_known( dir, item );
+        }
+}
+
+static void fsevents_dispatch( const struct mac_fsevent *event, const char *path )
+{
+    unsigned int flags = event->flags, modify_filter = 0, cookie;
+    struct known_item *known;
+    const char *relpath;
+    char item[PATH_MAX + 1];
+    struct stat st;
+    struct dir *dir;
+    size_t dir_len, len;
+    int exists, is_dir;
+
+    LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+        if (dir->fsevents_stream && dir->fsevents_id == event->id) break;
+    if (&dir->entry == &change_list || !dir->fsevents_path || !dir->known) return;
+
+    dir_len = strlen( dir->fsevents_path );
+    if (event->len < dir_len || (memcmp( path, dir->fsevents_path, dir_len ) &&
+                                 strncasecmp( path, dir->fsevents_path, dir_len )))
+        return;  /* outside the directory */
+    if (event->len == dir_len || (event->len == dir_len + 1 && path[dir_len] == '/'))
+    {
+        if (flags & MAC_FSEVENT_MUST_SCAN_SUBDIRS) fsevents_rescan( dir, 1 );
+        return;  /* the directory itself */
+    }
+    if (path[dir_len] != '/') return;
+    relpath = path + dir_len + 1;
+    len = event->len - dir_len - 1;
+    if (!dir->subtree && memchr( relpath, '/', len )) return;
+
+    memcpy( item, path, event->len );
+    item[event->len] = 0;
+    exists = !lstat( item, &st );
+    known = find_known( dir, relpath, len );
+    is_dir = exists ? S_ISDIR(st.st_mode) : !!(flags & MAC_FSEVENT_ITEM_IS_DIR);
+
+    if (flags & MAC_FSEVENT_ITEM_MODIFIED)
+        modify_filter |= FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_LAST_ACCESS;
+    if (flags & (MAC_FSEVENT_ITEM_INODE_META | MAC_FSEVENT_ITEM_FINDER_INFO | MAC_FSEVENT_ITEM_CHANGE_OWNER |
+                 MAC_FSEVENT_ITEM_XATTR))
+        modify_filter |= FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY;
+    if (is_dir) modify_filter &= ~(FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+
+    if (!exists)
+    {
+        if (!known && !(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_REMOVED | MAC_FSEVENT_ITEM_RENAMED)))
+            return;
+        /* An entry neither known nor there came and went before the event was read, or the event
+           is from before the watch: fseventsd numbers events as it reads them, so changes made just
+           before a stream starts still reach it. The two look the same; neither is reported. */
+        if (!known && !memchr( relpath, '/', len )) return;
+        /* an item below the directory's own entries that no event showed may still have existed */
+        if (known) remove_known( dir, known );
+        if (!(dir->filter & name_filter( is_dir ))) return;
+        if (flags & MAC_FSEVENT_ITEM_RENAMED)
+        {
+            if (!++fsevents_next_cookie) ++fsevents_next_cookie;
+            dir->rename_cookie = fsevents_next_cookie;
+            fsevents_change_notify( dir, FILE_ACTION_RENAMED_OLD_NAME, dir->rename_cookie, relpath, len );
+        }
+        else fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, relpath, len );
+        return;
+    }
+
+    if (known && known->ino == st.st_ino)
+    {
+        if (modify_filter & dir->filter) fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
+        return;
+    }
+
+    if (known)  /* replaced by another item of the same name */
+    {
+        known->ino = st.st_ino;
+        if (dir->filter & name_filter( is_dir ))
+        {
+            fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, relpath, len );
+            fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, relpath, len );
+        }
+        return;
+    }
+
+    add_known( dir, relpath, len, st.st_ino );
+    if (memchr( relpath, '/', len ) && !(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_RENAMED)))
+    {
+        /* first seen below the directory's own entries, but not new */
+        if (modify_filter & dir->filter) fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
+        return;
+    }
+    if (flags & MAC_FSEVENT_ITEM_RENAMED)
+    {
+        if (dir->filter & name_filter( is_dir ))
+        {
+            /* a new name without its old one (moved in from elsewhere) keeps a cookie of its own and
+               reads as added */
+            if (!(cookie = dir->rename_cookie) && !(cookie = ++fsevents_next_cookie)) cookie = ++fsevents_next_cookie;
+            fsevents_change_notify( dir, FILE_ACTION_RENAMED_NEW_NAME, cookie, relpath, len );
+        }
+        dir->rename_cookie = 0;
+        return;
+    }
+    dir->rename_cookie = 0;
+    if (dir->filter & (name_filter( is_dir ) | FILE_NOTIFY_CHANGE_CREATION))
+        fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, relpath, len );
+    if (modify_filter & dir->filter & ~(FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY))
+        fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
+}
+
+static void fsevents_rescan_all( void )
+{
+    struct dir *dir;
+
+    LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+        if (dir->fsevents_stream && dir->known) fsevents_rescan( dir, 1 );
+}
+
+static void fsevents_poll_event( struct fd *fd, int event )
+{
+    struct mac_fsevent header;
+    ssize_t ret;
+    size_t size;
+
+    for (;;)
+    {
+        if (mac_fsevents_overflowed()) fsevents_rescan_all();
+        ret = read( get_unix_fd( fd ), fsevents_buffer + fsevents_buffered,
+                    sizeof(fsevents_buffer) - fsevents_buffered );
+        if (ret <= 0) return;
+        fsevents_buffered += ret;
+
+        while (fsevents_buffered >= sizeof(header))
+        {
+            memcpy( &header, fsevents_buffer, sizeof(header) );
+            size = sizeof(header) + header.len;
+            if (fsevents_buffered < size) break;
+            if (header.id == MAC_FSEVENT_RESCAN_ID) fsevents_rescan_all();
+            else fsevents_dispatch( &header, fsevents_buffer + sizeof(header) );
+            memmove( fsevents_buffer, fsevents_buffer + size, fsevents_buffered - size );
+            fsevents_buffered -= size;
+        }
+    }
+}
+
+static const struct fd_ops fsevents_fd_ops =
+{
+    .get_poll_events = fsevents_get_poll_events,
+    .poll_event      = fsevents_poll_event,
+};
+
+static int init_inotify( void )
+{
+    int unix_fd;
+
+    if (fsevents_fd) return 1;
+    if ((unix_fd = mac_fsevents_init()) == -1) return 0;
+    if (!(fsevents_fd = create_anonymous_fd( &fsevents_fd_ops, dup( unix_fd ), NULL, 0 ))) return 0;
+    set_fd_events( fsevents_fd, POLLIN );
+    return 1;
+}
+
+static int inotify_adjust_changes( struct dir *dir )
+{
+    unsigned int i;
+    char *path;
+
+    if (!fsevents_fd) return 0;
+    if (dir->fsevents_stream) return 1;
+    if (!(path = malloc( PATH_MAX ))) return 0;
+    if (fcntl( get_unix_fd( dir->fd ), F_GETPATH, path ) == -1)
+    {
+        free( path );
+        return 0;
+    }
+    dir->fsevents_id = ++fsevents_next_id;
+    if (!(dir->known = malloc( FSEVENTS_HASH_SIZE * sizeof(*dir->known) )))
+    {
+        free( path );
+        return 0;
+    }
+    for (i = 0; i < FSEVENTS_HASH_SIZE; i++) list_init( &dir->known[i] );
+    dir->fsevents_path = path;
+    /* the stream first: an item made between the two is then both known and reported */
+    if (!(dir->fsevents_stream = mac_fsevents_watch( path, dir->fsevents_id )))
+    {
+        free_known( dir );
+        free( path );
+        dir->fsevents_path = NULL;
+        return 0;
+    }
+    fsevents_rescan( dir, 0 );
+    return 1;
+}
+
+static void free_inode( struct inode *inode )
+{
+    assert( 0 );
+}
+
+static void dir_add_to_existing_notify( struct dir *dir )
+{
+    dir->fsevents_stream = NULL;
+    dir->fsevents_path = NULL;
+    dir->fsevents_id = 0;
+    dir->rename_cookie = 0;
+    dir->known = NULL;
 }
 
 #else

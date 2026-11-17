@@ -17,6 +17,7 @@ SOURCES = \
 	directory.c \
 	event.c \
 	fd.c \
+	fsevents_mac.c \
 	file.c \
 	handle.c \
 	hook.c \
