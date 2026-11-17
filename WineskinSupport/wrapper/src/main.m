@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/event.h>
+#include <libproc.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -1216,13 +1217,51 @@ static BOOL BundleApplicationShowing(void)
     return showing;
 }
 
+/* Processes running this bundle's engine (its Wine programs and wineserver), not this one. */
+static NSArray *EngineProcesses(BOOL *serverRunning)
+{
+    NSString *engine = [[[[NSBundle mainBundle] bundlePath] stringByStandardizingPath]
+                        stringByAppendingPathComponent:@"Contents/Resources/Engine/"];
+    NSMutableArray *pids = [NSMutableArray array];
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    int count = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0) / sizeof(pid_t) + 64;
+    pid_t *all = calloc(count, sizeof(pid_t));
+
+    *serverRunning = NO;
+    count = all ? proc_listpids(PROC_ALL_PIDS, 0, all, count * sizeof(pid_t)) / sizeof(pid_t) : 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (all[i] <= 0 || all[i] == getpid() || proc_pidpath(all[i], path, sizeof(path)) <= 0) continue;
+        NSString *exe = @(path);
+        if (![exe hasPrefix:engine]) continue;
+        if ([exe hasSuffix:@"/wineserver"]) *serverRunning = YES;
+        [pids addObject:@(all[i])];
+    }
+    free(all);
+    return pids;
+}
+
+/* A Wine process outlives its session only when it never learned that the server is gone (one that was
+   starting while the session ended): once no wineserver of this bundle runs, any process of its engine left
+   after a few seconds is ended. A session started anew has a wineserver, and nothing is ended then. */
+static void EndOrphans(void)
+{
+    BOOL server;
+
+    sleep(3);
+    NSArray *pids = EngineProcesses(&server);
+    if (server) return;
+    for (NSNumber *pid in pids) kill(pid.intValue, SIGKILL);
+}
+
 /* The wrapper's Windows session ends with its application, however that ends (the program exits or
    crashes, or closes its last window and exits). Once the process the launcher became (ExecProgram) has
    exited and, for kSessionGraceSeconds, no process of the wrapper is in the Dock or has a window on screen
    (a program it started may still take over, as from a game's launcher), wineboot ends the session as a
    Windows logoff does: it asks the programs left to end it (WM_QUERYENDSESSION, WM_ENDSESSION) and ends
    every process. wineserver -k then ends anything still running. A session that ends by itself ends the
-   watch. Quitting the wrapper (Cmd-Q, the Dock, AppleScript) ends the session through winemac. */
+   watch. Either way, Wine processes left without a server are ended (EndOrphans). Quitting the wrapper
+   (Cmd-Q, the Dock, AppleScript) ends the session through winemac. */
 static int WatchSession(pid_t app)
 {
     Wrapper *w = [[Wrapper alloc] init];
@@ -1251,10 +1290,12 @@ static int WatchSession(pid_t app)
             for (int i = 0; i < 300 && task.isRunning; i++) usleep(100000);
             if (task.isRunning) [task terminate];
             KillWine(w);
+            EndOrphans();
             return 0;
         }
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
     }
+    EndOrphans();
     return 0;
 }
 
