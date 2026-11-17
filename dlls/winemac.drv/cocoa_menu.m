@@ -512,14 +512,16 @@ static NSImage* WineMenuRadioImage(void)
     - (void) uninstallItems
     {
         NSMenu* mainMenu = [NSApp mainMenu];
-        NSInteger index = mainMenu ? [mainMenu indexOfItemWithSubmenu:[NSApp windowsMenu]] : -1;
+        NSInteger index;
 
         for (NSMenuItem* item in installedItems)
         {
             if ([item menu])
                 [[item menu] removeItem:item];
         }
-        if (index >= 0) [[mainMenu itemAtIndex:index] setHidden:NO]; /* WINESKIN: see -appendMacWindowItemsTo: */
+        /* WINESKIN: see -appendMacWindowItemsTo: */
+        index = mainMenu && [NSApp windowsMenu] ? [mainMenu indexOfItemWithSubmenu:[NSApp windowsMenu]] : -1;
+        if (index >= 0) [[mainMenu itemAtIndex:index] setHidden:NO];
         [installedItems release];
         installedItems = nil;
         [menuWindow release];
