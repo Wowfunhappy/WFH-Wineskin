@@ -2063,8 +2063,8 @@ static BOOL wineskin_layer_views(void)
 
     /* WINESKIN: a visible top-level window whose content covers a screen, as a fullscreen game's does,
        goes full screen in a Space of its own (FullScreenSpace, on unless set off), as a Mac app's
-       window does with the green button: the menu bar and Dock stay hidden there, and other apps
-       are a Command-Tab or a swipe away. It enters once it has covered the screen for
+       window does with the green button: the menu bar and Dock show when the pointer reaches them, as
+       in any full-screen window, and other apps are a Command-Tab or a swipe away. It enters once it has covered the screen for
        FULL_SCREEN_SPACE_DELAY seconds, since engines resize and recreate their windows as they
        start, and leaves when Windows makes it stop covering the screen. Its Win32 rect stays what
        the program set: frame changes during the Space are kept in nonFullscreenFrame, not posted. */
@@ -3165,14 +3165,6 @@ static BOOL wineskin_layer_views(void)
         if (proposedSize.height < size.height)
             size.height = proposedSize.height;
         return size;
-    }
-
-    /* WINESKIN: see -wine_updateFullScreenSpace. */
-    - (NSApplicationPresentationOptions) window:(NSWindow*)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions
-    {
-        if (!ownsFullScreen) return proposedOptions;
-        return NSApplicationPresentationFullScreen | NSApplicationPresentationHideDock |
-               NSApplicationPresentationHideMenuBar;
     }
 
     - (void)windowDidBecomeKey:(NSNotification *)notification
