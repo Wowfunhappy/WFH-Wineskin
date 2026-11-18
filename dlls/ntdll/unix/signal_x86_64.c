@@ -2809,7 +2809,12 @@ static void *mac_thread_gsbase(void)
  * %gs:0x30 the TEB (slot 6), %gs:0x58 the TLS pointer (slot 11, libc's ttyname key), %gs:0x60 the
  * PEB (slot 12, libc's localtime key), %gs:0x1780 the TLS expansion slots (slot 752, a pthread key
  * reserved at startup; the PE loader sets it). The Unix loader replaces ttyname() and localtime()
- * with versions that use no key. Any other TEB field read straight from %gs is pthread data.
+ * with versions that use no key. %gs:0x8, the stack base (slot 1), is libc's pointer to the thread's
+ * errno: a thread with a native stack has a page of its own directly above the stack (its address is
+ * the stack base; Instrumentation[3], from virtual_alloc_thread_stack), errno moves to that page, and
+ * the slot holds the stack base (Chromium's blink tells the main thread from others by the stack range
+ * it finds there). The pthread's own errno pointer waits in Instrumentation[2] for
+ * pthread_exit_wrapper(). Any other TEB field read straight from %gs is pthread data.
  * A program that loads the %gs selector loses the base; the next access faults, and the signal
  * handler's entry (init_handler) sets the pthread base again, as it does when the base is switched.
  */
@@ -2820,6 +2825,15 @@ static void wineskin_init_teb_slots( TEB *teb, struct amd64_thread_data *thread_
     __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->Peb), "n" (FIELD_OFFSET(TEB, Peb)));
     /* the PE loader sets the TLS pointer of other threads; it finds their pthread base here */
     teb->Instrumentation[0] = thread_data->pthread_teb;
+    if (teb->Instrumentation[3] && teb->Instrumentation[3] == teb->Tib.StackBase)
+    {
+        int *errno_ptr;
+
+        __asm__ volatile ("movq %%gs:%c1,%0" : "=r" (errno_ptr) : "n" (FIELD_OFFSET(TEB, Tib.StackBase)));
+        teb->Instrumentation[2] = errno_ptr;
+        *(int *)teb->Tib.StackBase = *errno_ptr;
+        __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->Tib.StackBase), "n" (FIELD_OFFSET(TEB, Tib.StackBase)));
+    }
 }
 #endif
 

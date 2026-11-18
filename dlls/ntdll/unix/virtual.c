@@ -3970,6 +3970,13 @@ void virtual_free_thread_data( struct thread_data *data )
         size = 0;
         NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
     }
+#if defined(__APPLE__) && defined(__x86_64__)
+    if ((ptr = teb->Instrumentation[3])) /* WINESKIN: the errno page (see virtual_alloc_thread_stack) */
+    {
+        size = 0;
+        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+    }
+#endif
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo)
     {
@@ -4188,13 +4195,15 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
 /***********************************************************************
  *           virtual_alloc_thread_stack
  */
-NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
+NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, void **errno_page, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                      SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page )
 {
     struct file_view *view;
     NTSTATUS status;
     sigset_t sigset;
     SIZE_T size;
+
+    if (errno_page) *errno_page = NULL;
 
     if (!reserve_size) reserve_size = main_image_info.MaximumStackSize;
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
@@ -4205,8 +4214,29 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
-                       limit_low, limit_high, 0 );
+    /* WINESKIN: errno_page asks for a page of its own directly above the stack, an allocation separate from
+       it (see wineskin_init_teb_slots). The range of both is found first, then mapped as two views; with
+       virtual_mutex held, nothing else in Wine maps into it in between. */
+    status = STATUS_UNSUCCESSFUL;
+    if (errno_page &&
+        !map_view( &view, NULL, size + granularity_mask + 1, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                   limit_low, limit_high, 0 ))
+    {
+        char *base = view->base;
+        struct file_view *page_view;
+
+        delete_view( view );
+        if (!(status = map_view( &view, base, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                                 limit_low, limit_high, 0 )))
+        {
+            if (!map_view( &page_view, base + size, page_size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                           limit_low, limit_high, 0 ))
+                *errno_page = page_view->base;
+        }
+    }
+    if (status)
+        status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                           limit_low, limit_high, 0 );
     if (status != STATUS_SUCCESS) goto done;
 
 #ifdef VALGRIND_STACK_REGISTER

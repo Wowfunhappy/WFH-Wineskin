@@ -1171,6 +1171,10 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
     {
         __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (NULL), "n" (FIELD_OFFSET(TEB, Peb)));
         __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (NULL), "n" (FIELD_OFFSET(TEB, ThreadLocalStoragePointer)));
+        /* libc's errno goes back to the pthread: another thread frees the errno page after this one ends */
+        if (NtCurrentTeb()->Instrumentation[2])
+            __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (NtCurrentTeb()->Instrumentation[2]),
+                              "n" (FIELD_OFFSET(TEB, Tib.StackBase)));
     }
 #endif
 
@@ -1254,7 +1258,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
             ((get_machine_context_size( main_image_info.Machine ) + 7) & ~7) + sizeof(ULONG64);
 
         /* 64-bit stack */
-        if ((status = virtual_alloc_thread_stack( &stack, limit_4g, 0, 0x40000, 0x40000, TRUE ))) return status;
+        if ((status = virtual_alloc_thread_stack( &stack, NULL, limit_4g, 0, 0x40000, 0x40000, TRUE ))) return status;
         cpu = (WOW64_CPURESERVED *)(((ULONG_PTR)stack.StackBase - cpusize) & ~15);
         cpu->Machine = main_image_info.Machine;
 
@@ -1265,7 +1269,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
 
         /* 32-bit stack */
         if (!limit || limit > user_space_wow_limit) limit = user_space_wow_limit;
-        if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
+        if ((status = virtual_alloc_thread_stack( &stack, NULL, 0, limit, reserve_size, commit_size, TRUE )))
             return status;
         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
@@ -1285,7 +1289,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
         const SIZE_T chpev2_stack_size = 0x40000;
 
         /* emulator stack */
-        if ((status = virtual_alloc_thread_stack( &stack, limit_4g, 0, chpev2_stack_size, chpev2_stack_size, FALSE )))
+        if ((status = virtual_alloc_thread_stack( &stack, NULL, limit_4g, 0, chpev2_stack_size, chpev2_stack_size, FALSE )))
             return status;
 
         cpu_area = stack.DeallocationStack;
@@ -1297,8 +1301,15 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
 #endif
 
     /* native stack */
-    if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
+#if defined(__APPLE__) && defined(__x86_64__)
+    /* WINESKIN: the thread's errno goes to a page above the stack (see wineskin_init_teb_slots) */
+    if ((status = virtual_alloc_thread_stack( &stack, wineskin_gsbase_switch ? NULL : &teb->Instrumentation[3],
+                                              0, limit, reserve_size, commit_size, TRUE )))
         return status;
+#else
+    if ((status = virtual_alloc_thread_stack( &stack, NULL, 0, limit, reserve_size, commit_size, TRUE )))
+        return status;
+#endif
     teb->Tib.StackBase = stack.StackBase;
     teb->Tib.StackLimit = stack.StackLimit;
     teb->DeallocationStack = stack.DeallocationStack;
