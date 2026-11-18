@@ -333,6 +333,9 @@ void wined3d_gl_limits_get_uniform_block_range(const struct wined3d_gl_limits *g
 #define WINED3D_QUIRK_SAMPLER_SRGB_DECODE_IGNORED 0x00000800
 /* WINESKIN: gl_VertexID leaves out glDrawElementsBaseVertex()'s base vertex (wined3d_gl_vertex_id_has_base_vertex()). */
 #define WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX  0x00001000
+/* WINESKIN: the GLSL linker crashes on a tessellation evaluation shader that reads some elements of an input block's
+ * array; the control points go from the hull to the domain shader in plain arrays (shader_glsl_generate_hull_shader()). */
+#define WINED3D_QUIRK_NO_TESS_IO_BLOCKS         0x00002000
 
 typedef void (WINE_GLAPI *wined3d_generic_attrib_func)(GLuint idx, const void *data);
 

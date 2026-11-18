@@ -3454,6 +3454,27 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                 break;
             }
 
+            /* WINESKIN: see shader_glsl_generate_domain_shader() */
+            if (version->type == WINED3D_SHADER_TYPE_DOMAIN && (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS))
+            {
+                if (reg->idx[1].rel_addr)
+                {
+                    if (reg->idx[0].rel_addr)
+                        string_buffer_sprintf(register_name, "hs_ds_in_reg(%s + %u, %s + %u)",
+                                rel_param0.param_str, reg->idx[0].offset,
+                                rel_param1.param_str, reg->idx[1].offset);
+                    else
+                        string_buffer_sprintf(register_name, "hs_ds_in_reg(%u, %s + %u)",
+                                reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
+                }
+                else if (reg->idx[0].rel_addr)
+                    string_buffer_sprintf(register_name, "hs_ds_reg%u[%s + %u]", reg->idx[1].offset,
+                            rel_param0.param_str, reg->idx[0].offset);
+                else
+                    string_buffer_sprintf(register_name, "hs_ds_reg%u[%u]", reg->idx[1].offset,
+                            reg->idx[0].offset);
+                break;
+            }
             if (version->type == WINED3D_SHADER_TYPE_HULL
                     || version->type == WINED3D_SHADER_TYPE_DOMAIN
                     || version->type == WINED3D_SHADER_TYPE_GEOMETRY)
@@ -3831,6 +3852,27 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             break;
 
         case WINED3DSPR_OUTCONTROLPOINT:
+            /* WINESKIN: see shader_glsl_generate_hull_shader() */
+            if (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS)
+            {
+                if (reg->idx[1].rel_addr)
+                {
+                    if (reg->idx[0].rel_addr)
+                        string_buffer_sprintf(register_name, "hs_ds_out_reg(%s + %u, %s + %u)",
+                                rel_param0.param_str, reg->idx[0].offset,
+                                rel_param1.param_str, reg->idx[1].offset);
+                    else
+                        string_buffer_sprintf(register_name, "hs_ds_out_reg(%u, %s + %u)",
+                                reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
+                }
+                else if (reg->idx[0].rel_addr)
+                    string_buffer_sprintf(register_name, "hs_ds_reg%u[%s + %u]", reg->idx[1].offset,
+                            rel_param0.param_str, reg->idx[0].offset);
+                else
+                    string_buffer_sprintf(register_name, "hs_ds_reg%u[%u]", reg->idx[1].offset,
+                            reg->idx[0].offset);
+                break;
+            }
             if (reg->idx[0].rel_addr)
             {
                 if (reg->idx[1].rel_addr)
@@ -9255,10 +9297,56 @@ static GLuint shader_glsl_generate_vertex_shader(const struct wined3d_context_gl
     return shader_id;
 }
 
-static void shader_glsl_generate_default_control_point_phase(const struct wined3d_shader *shader,
-        struct wined3d_string_buffer *buffer, const struct wined3d_shader_reg_maps *reg_maps)
+/* WINESKIN: the registers (below 32) a signature has elements in, for WINED3D_QUIRK_NO_TESS_IO_BLOCKS. */
+static uint32_t shader_glsl_signature_registers(const struct wined3d_shader_signature *signature)
+{
+    uint32_t mask = 0;
+    unsigned int i;
+
+    for (i = 0; i < signature->element_count; ++i)
+    {
+        if (!signature->elements[i].stream_idx && signature->elements[i].register_idx < 32)
+            mask |= 1u << signature->elements[i].register_idx;
+    }
+    return mask;
+}
+
+/* WINESKIN: setup_hs_output()'s body with WINED3D_QUIRK_NO_TESS_IO_BLOCKS (see shader_glsl_generate_hull_shader()). */
+static void shader_glsl_setup_hs_ds_output(struct wined3d_string_buffer *buffer, const struct wined3d_shader *shader)
 {
     const struct wined3d_shader_signature *output_signature = &shader->output_signature;
+    unsigned int count = min(shader->limits->packed_output, 32);
+    uint32_t written = 0;
+    char reg_mask[6];
+    unsigned int i;
+
+    for (i = 0; i < output_signature->element_count; ++i)
+    {
+        const struct wined3d_shader_signature_element *output = &output_signature->elements[i];
+
+        if (!(shader->reg_maps.output_registers & (1u << output->register_idx)))
+            continue;
+        if (output->stream_idx || output->register_idx >= count)
+            continue;
+        written |= 1u << output->register_idx;
+        shader_glsl_write_mask_to_str(output->mask, reg_mask);
+        shader_addline(buffer, "hs_ds_reg%u[gl_InvocationID]%s = outputs[%u]%s;\n",
+                output->register_idx, reg_mask, output->register_idx, reg_mask);
+    }
+    for (i = 0; i < count; ++i)
+    {
+        if ((shader_glsl_signature_registers(output_signature) & (1u << i)) && !(written & (1u << i)))
+            shader_addline(buffer, "hs_ds_reg%u[gl_InvocationID] = vec4(0.0);\n", i);
+    }
+}
+
+static void shader_glsl_generate_default_control_point_phase(const struct wined3d_shader *shader,
+        struct wined3d_string_buffer *buffer, const struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_gl_info *gl_info)
+{
+    const struct wined3d_shader_signature *output_signature = &shader->output_signature;
+    BOOL no_blocks = !!(gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS); /* WINESKIN */
+    uint32_t written = 0; /* WINESKIN */
     char reg_mask[6];
     unsigned int i;
 
@@ -9267,8 +9355,23 @@ static void shader_glsl_generate_default_control_point_phase(const struct wined3
         const struct wined3d_shader_signature_element *output = &output_signature->elements[i];
 
         shader_glsl_write_mask_to_str(output->mask, reg_mask);
+        if (no_blocks) /* WINESKIN: see shader_glsl_generate_hull_shader() */
+        {
+            if (output->register_idx >= shader->limits->packed_output)
+                continue;
+            written |= 1u << output->register_idx;
+            shader_addline(buffer, "hs_ds_reg%u[gl_InvocationID]%s = shader_in[gl_InvocationID].reg[%u]%s;\n",
+                    output->register_idx, reg_mask, output->register_idx, reg_mask);
+            continue;
+        }
         shader_addline(buffer, "shader_out[gl_InvocationID].reg[%u]%s = shader_in[gl_InvocationID].reg[%u]%s;\n",
                 output->register_idx, reg_mask, output->register_idx, reg_mask);
+    }
+    if (no_blocks)
+    {
+        for (i = 0; i < min(shader->limits->packed_output, 32); ++i)
+            if ((shader_glsl_signature_registers(output_signature) & (1u << i)) && !(written & (1u << i)))
+                shader_addline(buffer, "hs_ds_reg%u[gl_InvocationID] = vec4(0.0);\n", i);
     }
 }
 
@@ -9334,6 +9437,27 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     shader_addline(buffer, "layout(vertices = %u) out;\n", hs->output_vertex_count);
 
     shader_addline(buffer, "in shader_in_out { vec4 reg[%u]; } shader_in[];\n", shader->limits->packed_input);
+    /* WINESKIN: with WINED3D_QUIRK_NO_TESS_IO_BLOCKS the control points go to the domain shader in one plain
+       array per register, hs_ds_reg<n>[], for the registers of the output signature, each written (zero for
+       an element no phase writes): the linker refuses an input the stage before it doesn't write. Only
+       those: all 32 and gl_Position are more than the stage's 128 output components, which macOS runs as
+       a draw emulated on the CPU, minutes for a large shader. hs_ds_out_reg() reads a control point's
+       register by a computed index. */
+    if (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS)
+    {
+        uint32_t registers = shader_glsl_signature_registers(&shader->output_signature);
+        unsigned int count = min(shader->limits->packed_output, 32);
+
+        for (i = 0; i < count; ++i)
+            if (registers & (1u << i))
+                shader_addline(buffer, "out vec4 hs_ds_reg%u[];\n", i);
+        shader_addline(buffer, "vec4 hs_ds_out_reg(int v, int r)\n{\nswitch (r)\n{\ndefault: break;\n");
+        for (i = 0; i < count; ++i)
+            if (registers & (1u << i))
+                shader_addline(buffer, "case %u: return hs_ds_reg%u[v];\n", i, i);
+        shader_addline(buffer, "}\nreturn vec4(0.0);\n}\n");
+    }
+    else
     shader_addline(buffer, "out shader_in_out { vec4 reg[%u]; } shader_out[];\n", shader->limits->packed_output);
 
     shader_glsl_generate_patch_constant_setup(buffer, &shader->patch_constant_signature, FALSE);
@@ -9342,6 +9466,9 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     {
         shader_addline(buffer, "void setup_hs_output(in vec4 outputs[%u])\n{\n",
                 shader->limits->packed_output);
+        if (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS) /* WINESKIN */
+            shader_glsl_setup_hs_ds_output(buffer, shader);
+        else
         shader_glsl_setup_sm4_shader_output(priv, shader->limits->packed_output, &shader->output_signature,
                 &shader->reg_maps, "shader_out[gl_InvocationID]", FALSE);
         shader_addline(buffer, "}\n");
@@ -9358,7 +9485,7 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     }
     else
     {
-        shader_glsl_generate_default_control_point_phase(shader, buffer, reg_maps);
+        shader_glsl_generate_default_control_point_phase(shader, buffer, reg_maps, gl_info);
     }
     shader_addline(buffer, "}\n");
 
@@ -9412,6 +9539,7 @@ static GLuint shader_glsl_generate_domain_shader(const struct wined3d_context_gl
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_string_buffer *buffer = &priv->shader_buffer;
     struct shader_glsl_ctx_priv priv_ctx;
+    unsigned int i; /* WINESKIN */
     GLuint shader_id;
 
     if (priv->use_vkd3d)
@@ -9471,6 +9599,22 @@ static GLuint shader_glsl_generate_domain_shader(const struct wined3d_context_gl
     }
     shader_addline(buffer, ") in;\n");
 
+    /* WINESKIN: see shader_glsl_generate_hull_shader(); the input signature's registers, which the domain
+       shader's code reads as hs_ds_reg<n>[v], and hs_ds_in_reg() for a computed register index. */
+    if (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS)
+    {
+        uint32_t registers = shader_glsl_signature_registers(&shader->input_signature);
+
+        for (i = 0; i < min(shader->limits->packed_input, 32); ++i)
+            if (registers & (1u << i))
+                shader_addline(buffer, "in vec4 hs_ds_reg%u[];\n", i);
+        shader_addline(buffer, "vec4 hs_ds_in_reg(int v, int r)\n{\nswitch (r)\n{\ndefault: break;\n");
+        for (i = 0; i < min(shader->limits->packed_input, 32); ++i)
+            if (registers & (1u << i))
+                shader_addline(buffer, "case %u: return hs_ds_reg%u[v];\n", i, i);
+        shader_addline(buffer, "}\nreturn vec4(0.0);\n}\n");
+    }
+    else
     shader_addline(buffer, "in shader_in_out { vec4 reg[%u]; } shader_in[];\n", shader->limits->packed_input);
 
     if (args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL && !gl_info->supported[ARB_CLIP_CONTROL])

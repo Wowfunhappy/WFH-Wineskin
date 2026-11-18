@@ -1015,6 +1015,27 @@ static void quirk_vertex_id_no_base_vertex(struct wined3d_gl_info *gl_info)
     gl_info->quirks |= WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX;
 }
 
+/* WINESKIN: Apple's GLSL linker (libGLProgrammability, under every macOS GL driver) segfaults linking a
+ * program whose tessellation evaluation shader reads elements of an input block's array but not the first,
+ * and with the first, the shader reads wrong values (Kena: Bridge of Spirits; probe/gl/tesslink). A probe of the behaviour would crash, so this goes by the
+ * implementation: macOS names every renderer "<GPU> OpenGL Engine" or "Apple Software Renderer". (match_apple()
+ * looks for Apple extensions that a core profile context through opengl32 doesn't report.) */
+static BOOL match_apple_renderer(const struct wined3d_gl_info *gl_info, struct wined3d_caps_gl_ctx *ctx,
+        const char *gl_renderer, enum wined3d_gl_vendor gl_vendor,
+        enum wined3d_pci_vendor card_vendor, enum wined3d_pci_device device)
+{
+    size_t len = strlen(gl_renderer);
+
+    if (gl_vendor == GL_VENDOR_APPLE || strstr(gl_renderer, "Apple Software Renderer"))
+        return TRUE;
+    return len >= 14 && !strcmp(gl_renderer + len - 14, " OpenGL Engine");
+}
+
+static void quirk_no_tess_io_blocks(struct wined3d_gl_info *gl_info)
+{
+    gl_info->quirks |= WINED3D_QUIRK_NO_TESS_IO_BLOCKS;
+}
+
 static const struct wined3d_gpu_description *query_gpu_description(const struct wined3d_gl_info *gl_info,
         UINT64 *vram_bytes)
 {
@@ -1152,6 +1173,11 @@ static void fixup_extensions(struct wined3d_gl_info *gl_info, struct wined3d_cap
             match_vertex_id_no_base_vertex,
             quirk_vertex_id_no_base_vertex,
             "gl_VertexID leaves out the base vertex"
+        },
+        {
+            match_apple_renderer,
+            quirk_no_tess_io_blocks,
+            "Tessellation control to evaluation interface blocks crash the GLSL linker"
         },
     };
 
