@@ -2427,6 +2427,22 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void)applicationDidBecomeActive:(NSNotification *)notification
     {
+        /* WINESKIN: an Apple event that activates the wrapper ("tell application id ... to activate")
+           reaches any process of its bundle, often an agent with no window (explorer), which then
+           became the active application with nothing to show while the program stayed behind. An agent
+           activated without a visible window hands the activation to the wrapper's application. */
+        if (wineskin_wrapper && [NSApp activationPolicy] != NSApplicationActivationPolicyRegular &&
+            ![self wineskin_hasVisibleWindow])
+        {
+            NSRunningApplication* owner = [self wineskin_dockOwner];
+
+            if (owner)
+            {
+                [owner activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                return;
+            }
+        }
+
         for (WineWindow* window in [NSApp windows]) /* WINESKIN: see -[WineWindow wineskin_updateShadow] */
             if ([window isKindOfClass:[WineWindow class]]) [window wineskin_updateShadow];
         NSNumber* displayID;
