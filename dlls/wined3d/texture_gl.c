@@ -1084,6 +1084,15 @@ static void texture2d_depth_blt_fbo(const struct wined3d_device *device, struct 
     gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
     context_invalidate_state(context, STATE_RASTERIZER);
 
+    /* WINESKIN: macOS 10.9's NVIDIA driver copies nothing in a depth or stencil glBlitFramebuffer() while
+     * GL_FRAMEBUFFER_SRGB is enabled (~/WineskinTests/d3d11tools/probe/dscopy.c), and a draw to an sRGB
+     * target leaves it enabled. sRGB conversion applies to colour only. */
+    if (gl_info->supported[ARB_FRAMEBUFFER_SRGB])
+    {
+        gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
+        context_invalidate_state(context, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
+    }
+
     gl_info->fbo_ops.glBlitFramebuffer(src_rect->left, src_rect->top, src_rect->right, src_rect->bottom,
             dst_rect->left, dst_rect->top, dst_rect->right, dst_rect->bottom, gl_mask, GL_NEAREST);
     checkGLcall("glBlitFramebuffer()");

@@ -952,6 +952,12 @@ DWORD wined3d_texture_gl_blit_depth(struct wined3d_context_gl *context_gl,
         context_invalidate_state(&context_gl->c, STATE_DEPTH_STENCIL);
         gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
         context_invalidate_state(&context_gl->c, STATE_RASTERIZER);
+        /* with GL_FRAMEBUFFER_SRGB enabled the blit copies nothing (texture2d_depth_blt_fbo()) */
+        if (gl_info->supported[ARB_FRAMEBUFFER_SRGB])
+        {
+            gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
+            context_invalidate_state(&context_gl->c, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
+        }
         gl_info->fbo_ops.glBlitFramebuffer(src_rect->left, src_rect->top, src_rect->right, src_rect->bottom,
                 dst_rect->left, dst_rect->top, dst_rect->right, dst_rect->bottom, mask, GL_NEAREST);
     }
