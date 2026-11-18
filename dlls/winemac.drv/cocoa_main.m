@@ -142,7 +142,12 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
     mach_timebase_info(&mach_timebase);
     startup_info.uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
 
-    timeLimit = [NSDate dateWithTimeIntervalSinceNow:5];
+    /* WINESKIN: a process whose Cocoa application hasn't started by the limit has no display driver and can
+       never create a window. NSApplication's start (the window server connection, the check-in with Launch
+       Services) takes several seconds while the window server reconfigures displays after a mode change or
+       while the system is loaded, so the limit only bounds a start that can't happen at all. */
+    // timeLimit = [NSDate dateWithTimeIntervalSinceNow:5];
+    timeLimit = [NSDate dateWithTimeIntervalSinceNow:30];
 
     source_context.info = &startup_info;
     source_context.perform = run_cocoa_app;
@@ -158,6 +163,10 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
         {
             [startup_info.lock unlock];
             ret = !startup_info.success;
+            /* WINESKIN: see timeLimit */
+            if ([timeLimit timeIntervalSinceNow] < 25)
+                fprintf(stderr, "winemac: the Cocoa application took %.1f s to start\n",
+                        30 - [timeLimit timeIntervalSinceNow]);
         }
     }
 
