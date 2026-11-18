@@ -1134,8 +1134,11 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
 
     TRACE("hkl %p flags %04x\n", hkl, flags);
 
+    /* WINESKIN: activating the layout that is active leaves the input context's open status alone */
     if (hkl == thread_data->active_keyboard_layout)
-        goto done;
+        return TRUE;
+    // if (hkl == thread_data->active_keyboard_layout)
+    //     goto done;
 
     pthread_mutex_lock(&layout_list_mutex);
     update_layout_list();
@@ -1165,7 +1168,6 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
 
     if (!ret) return FALSE;
 
-done:
     NtUserPostMessage( NULL, WM_WINE_IME_NOTIFY, IMN_WINE_SET_OPEN_STATUS, thread_data->ime_open );
     return TRUE;
 }
