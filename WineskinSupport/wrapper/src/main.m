@@ -497,12 +497,13 @@ static NSString *LogFilePath(Wrapper *w, NSString *name)
 }
 
 static void ApplyDataFolders(Wrapper *w);
-static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSString *logName)
+static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *directory, NSString *logName,
+                                        NSDictionary *environment)
 {
     NSTask *task = [[NSTask alloc] init];
     task.launchPath = [w wineBinary];
     task.arguments = args;
-    task.environment = [w environment];
+    task.environment = environment;
     if ([w prefixExists] && !keepUserFolderInPrefix) ApplyDataFolders(w);
     NSString *support = [w.prefixPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:support withIntermediateDirectories:YES attributes:nil error:NULL];
@@ -514,6 +515,11 @@ static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSStrin
     task.standardError = fh;
     [task launch];
     return task;
+}
+
+static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSString *logName)
+{
+    return StartWineWithEnvironment(w, args, directory, logName, [w environment]);
 }
 
 static void WaitForWineserver(Wrapper *w)
@@ -1286,8 +1292,12 @@ static int WatchSession(pid_t app)
         }
         if (idle > kSessionGraceSeconds)
         {
-            NSTask *task = StartWine(w, @[ @"wineboot", @"--end-session", @"--force", @"--kill", @"--shutdown" ],
-                                     nil, @"Session End");
+            /* as a plain Wine process, not an application of the bundle (see wineskin_endSession in
+               winemac's cocoa_app.m) */
+            NSMutableDictionary *env = [[w environment] mutableCopy];
+            [env removeObjectsForKeys:@[ @"CFProcessPath", @"WINESKIN_APP_PID" ]];
+            NSTask *task = StartWineWithEnvironment(w, @[ @"wineboot", @"--end-session", @"--force", @"--kill",
+                                                          @"--shutdown" ], nil, @"Session End", env);
             for (int i = 0; i < 300 && task.isRunning; i++) usleep(100000);
             if (task.isRunning) [task terminate];
             KillWine(w);

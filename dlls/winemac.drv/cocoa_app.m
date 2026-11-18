@@ -2547,17 +2547,37 @@ static NSString* WineLocalizedString(unsigned int stringID)
        of the wrapper is an application of its bundle, and a quit can reach any of them (the Dock icon's
        process, the active one, or whichever an AppleScript "quit" finds), so the one it reaches runs
        wineboot, which asks every program of the session to end it (WM_QUERYENDSESSION, WM_ENDSESSION) and
-       then ends every process. A program that refuses keeps the session, and so the wrapper, running. */
+       then ends every process. A program that refuses keeps the session, and so the wrapper, running.
+
+       wineboot runs without the wrapper's identity (CFProcessPath, WINESKIN_APP_PID): it is a plain Wine
+       process, not an application of the bundle. Taken for one, it would be an application of the wrapper
+       starting as the session ends, and whatever answers an application's start (an agent that sends it an
+       Apple event, as SIMBL does) would reach the wrapper once no process of it runs, which Launch Services
+       answers by opening the wrapper again. */
     - (void) wineskin_endSession
     {
         static pid_t wineboot;
         char* argv[] = { (char*)"wine", (char*)"wineboot", (char*)"--end-session", (char*)"--force",
                          (char*)"--kill", (char*)"--shutdown", NULL };
         extern char** environ;
+        char** env;
+        size_t count = 0, i, n = 0;
         pid_t pid;
+        int ret;
 
         if (wineboot > 0 && !waitpid(wineboot, NULL, WNOHANG)) return; /* already ending */
-        if (posix_spawnp(&pid, "wine", NULL, NULL, argv, environ))
+        while (environ[count]) count++;
+        if (!(env = malloc((count + 1) * sizeof(*env)))) return;
+        for (i = 0; i < count; i++)
+        {
+            if (!strncmp(environ[i], "CFProcessPath=", 14) || !strncmp(environ[i], "WINESKIN_APP_PID=", 17))
+                continue;
+            env[n++] = environ[i];
+        }
+        env[n] = NULL;
+        ret = posix_spawnp(&pid, "wine", NULL, NULL, argv, env);
+        free(env);
+        if (ret)
         {
             fprintf(stderr, "winemac: could not start wineboot to end the session\n");
             return;
