@@ -2579,9 +2579,32 @@ static NSString* WineLocalizedString(unsigned int stringID)
        Apple event, as SIMBL does) would reach the wrapper once no process of it runs, which Launch Services
        answers by opening the wrapper again. Its "end task" dialog, for a program that takes more than five
        seconds to answer, comes up as an application of its own. */
-    - (void) wineskin_endSession
+    /* WINESKIN: the quit Apple events (an AppleScript "quit", the Dock's Quit) waiting for the session to end,
+       as suspension IDs in NSValues (see applicationShouldTerminate:) */
+    static NSMutableArray* wineskin_pending_quits;
+
+    - (void) wineskin_resumePendingQuits
+    {
+        NSAppleEventManager* m = [NSAppleEventManager sharedAppleEventManager];
+
+        for (NSValue* value in wineskin_pending_quits)
+        {
+            NSAppleEventManagerSuspensionID suspension = (NSAppleEventManagerSuspensionID)[value pointerValue];
+
+            /* the reply of an application that declines to quit */
+            [[m replyAppleEventForSuspensionID:suspension]
+                setParamDescriptor:[NSAppleEventDescriptor descriptorWithInt32:userCanceledErr]
+                        forKeyword:keyErrorNumber];
+            [m resumeWithSuspensionID:suspension];
+        }
+        [wineskin_pending_quits removeAllObjects];
+    }
+
+    /* Returns whether wineboot runs (started here or before). */
+    - (BOOL) wineskin_endSession
     {
         static pid_t wineboot;
+        dispatch_source_t exit_source;
         char* argv[] = { (char*)"wine", (char*)"wineboot", (char*)"--end-session", (char*)"--force",
                          (char*)"--kill", (char*)"--shutdown", NULL };
         extern char** environ;
@@ -2590,9 +2613,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
         pid_t pid;
         int ret;
 
-        if (wineboot > 0 && !waitpid(wineboot, NULL, WNOHANG)) return; /* already ending */
+        if (wineboot > 0 && !waitpid(wineboot, NULL, WNOHANG)) return TRUE; /* already ending */
         while (environ[count]) count++;
-        if (!(env = malloc((count + 1) * sizeof(*env)))) return;
+        if (!(env = malloc((count + 1) * sizeof(*env)))) return FALSE;
         for (i = 0; i < count; i++)
         {
             if (!strncmp(environ[i], "CFProcessPath=", 14) || !strncmp(environ[i], "WINESKIN_APP_PID=", 17))
@@ -2605,9 +2628,28 @@ static NSString* WineLocalizedString(unsigned int stringID)
         if (ret)
         {
             fprintf(stderr, "winemac: could not start wineboot to end the session\n");
-            return;
+            return FALSE;
         }
         wineboot = pid;
+
+        /* A session that ends ends this process, and a quit event waiting for it gets no reply, which
+           AppleScript takes as the application having quit. A process still running a moment after
+           wineboot is done is in a session that a program kept: the waiting quit events get their reply,
+           canceled. */
+        exit_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid, DISPATCH_PROC_EXIT,
+                                             dispatch_get_main_queue());
+        if (exit_source)
+        {
+            dispatch_source_set_event_handler(exit_source, ^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    [self wineskin_resumePendingQuits];
+                });
+                dispatch_source_cancel(exit_source);
+                dispatch_release(exit_source);
+            });
+            dispatch_resume(exit_source);
+        }
+        return TRUE;
     }
 
     - (NSApplicationTerminateReply) applicationShouldTerminate:(NSApplication *)sender
@@ -2620,7 +2662,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if (wineskin_wrapper) /* WINESKIN */
         {
-            [self wineskin_endSession];
+            /* the event waits for the session to end (see wineskin_endSession) */
+            if (desc)
+            {
+                if (!wineskin_pending_quits) wineskin_pending_quits = [[NSMutableArray alloc] init];
+                [wineskin_pending_quits addObject:[NSValue valueWithPointer:[m suspendCurrentAppleEvent]]];
+            }
+            if (![self wineskin_endSession])
+                [self wineskin_resumePendingQuits];
             return NSTerminateCancel;
         }
 
