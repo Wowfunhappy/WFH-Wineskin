@@ -35,7 +35,11 @@
  * same vertex shader list their details too. WINESKIN_D3D_FRAME_DUMP_DETAILS
  * lists them for every draw with the byte code of its shaders (gs-<pointer>.dxbc
  * too), and writes for each pass's first draw the pixel shader's constant
- * buffers (dNNNN-ps-cbK.bin). A target of
+ * buffers (dNNNN-ps-cbK.bin). WINESKIN_D3D_FRAME_DUMP_DETAILS=2 also writes the
+ * pixel shader's textures (ps-tNNN, and each level and layer of a view that is a
+ * texture of its own), each pass's depth/stencil buffer (pNNNN-depth), and each
+ * copy's destination and source as the copy left them (copyNNNN-dst,
+ * copyNNNN-src, with the locations and OpenGL formats in frame.txt). A target of
  * at most 65536 texels is also written with its values ("name"-WxHxC.f32).
  * Reading the targets back waits for the GPU; nothing runs when the variable
  * is not set.
@@ -79,10 +83,13 @@ static struct
     unsigned int frames_left; /* frames still to capture after the current one */
     bool ps_textures;
     FILE *log;
-    unsigned int pass, draw, dispatch;
+    unsigned int pass, draw, dispatch, copy;
     struct dump_target target;
     /* The pass's other render targets. */
     struct dump_target targets[WINED3D_MAX_RENDER_TARGETS];
+    /* The pass's depth/stencil buffer, when it has render targets too (written with
+       WINESKIN_D3D_FRAME_DUMP_DETAILS=2) */
+    struct dump_target depth_target;
     const struct wined3d_shader *last_ps;
     GLuint query;
     bool query_active;
@@ -145,8 +152,10 @@ static void dump_get_target(struct dump_target *target, struct wined3d_resource 
     target->layer = layer;
     target->width = wined3d_texture_get_level_width(&texture_gl->t, level);
     target->height = wined3d_texture_get_level_height(&texture_gl->t, level);
-    target->depth = format->depth_size || format->stencil_size;
-    target->integer = !!(format->attrs & WINED3D_FORMAT_ATTR_INTEGER);
+    /* a view that reads a depth texture's depth as a colour (R32_FLOAT_X8X24_TYPELESS) reads a depth image */
+    target->depth = format->depth_size || format->stencil_size
+            || resource->format->depth_size || resource->format->stencil_size;
+    target->integer = !target->depth && (format->attrs & WINED3D_FORMAT_ATTR_INTEGER);
     target->format = format->id;
 }
 
@@ -320,7 +329,8 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
         }
     }
 
-    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    /* the read framebuffer wined3d has bound, which its framebuffer blits take as bound */
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, context_gl->fbo_read_binding);
     gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
     while (gl_info->gl_ops.gl.p_glGetError());
     context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
@@ -404,8 +414,14 @@ static void dump_end_pass(struct wined3d_context_gl *context_gl)
         sprintf(name, "p%04u-%u", dump.pass, i);
         dump_write(context_gl, &dump.targets[i], name);
     }
+    if (dump.ps_textures)
+    {
+        sprintf(name, "p%04u-depth", dump.pass);
+        dump_write(context_gl, &dump.depth_target, name);
+    }
     memset(&dump.target, 0, sizeof(dump.target));
     memset(dump.targets, 0, sizeof(dump.targets));
+    memset(&dump.depth_target, 0, sizeof(dump.depth_target));
     ++dump.pass;
 }
 
@@ -665,6 +681,8 @@ void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const str
                         wined3d_texture_gl(texture_from_resource(view->resource))->texture_rgb.name,
                         debug_d3dformat(view->format->id));
         }
+        if (state->fb.render_targets[0])
+            dump_view_target(&dump.depth_target, state->fb.depth_stencil);
         if ((view = state->fb.depth_stencil) && view->resource->type != WINED3D_RTYPE_BUFFER)
             fprintf(dump.log, " depth:%u(%s)",
                     wined3d_texture_gl(texture_from_resource(view->resource))->texture_rgb.name,
@@ -836,12 +854,17 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
     dump_shader_code(state);
 
     /* With WINESKIN_D3D_FRAME_DUMP_DETAILS=2, the pixel shader's first textures too (ps-t<name>.ppm, once a
-     * capture for each OpenGL texture), and the vertex shader's constant buffers (dNNNN-vs-cbK.bin). */
-    for (i = 0; dump.ps_textures && i < 4; ++i)
+     * capture for each OpenGL texture), and the vertex shader's constant buffers (dNNNN-vs-cbK.bin). A view
+     * that is a texture of its own (view_copy_gl.c) has each of its levels and layers written, and the
+     * texture's level and layer it is copied from beside it (ps-v<view>-L<level>-F<layer> and
+     * ps-t<texture>-L<level>-F<layer>). */
+    for (i = 0; dump.ps_textures && i < 8; ++i)
     {
         const struct wined3d_shader_resource_view *view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][i];
-        struct dump_target target;
-        char name[32];
+        const struct wined3d_gl_view *gl_view;
+        struct dump_target target, copy_target;
+        unsigned int level, layer;
+        char name[48];
 
         if (!view || view->resource->type == WINED3D_RTYPE_BUFFER)
             continue;
@@ -854,6 +877,26 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             continue;
         }
         dump_write(context_gl, &target, name);
+
+        gl_view = &wined3d_shader_resource_view_gl((struct wined3d_shader_resource_view *)view)->gl_view;
+        if (!gl_view->name || !gl_view->copy)
+            continue;
+        for (level = 0; level < view->desc.u.texture.level_count; ++level)
+        {
+            for (layer = 0; layer < (gl_view->target == GL_TEXTURE_3D ? 1 : view->desc.u.texture.layer_count); ++layer)
+            {
+                dump_get_target(&copy_target, view->resource, view->desc.u.texture.level_idx + level,
+                        view->desc.u.texture.layer_idx + layer, view->format);
+                sprintf(name, "ps-t%u-L%u-F%u", copy_target.name, copy_target.level, copy_target.layer);
+                dump_write(context_gl, &copy_target, name);
+                copy_target.name = gl_view->name;
+                copy_target.target = gl_view->target;
+                copy_target.level = level;
+                copy_target.layer = layer;
+                sprintf(name, "ps-v%u-L%u-F%u", gl_view->name, level, layer);
+                dump_write(context_gl, &copy_target, name);
+            }
+        }
     }
     if (!files)
         return;
@@ -1212,9 +1255,69 @@ void wined3d_gl_frame_dump_copy(const struct wined3d_resource *dst, unsigned int
 {
     if (!dump.active || !dump.log || dst->type == WINED3D_RTYPE_BUFFER)
         return;
-    fprintf(dump.log, "copy: texture %u (%s) sub-resource %u <- texture %u (%s) sub-resource %u, flags %#x\n",
-            dump_resource_name(dst), debug_d3dformat(dst->format->id), dst_sub_resource_idx,
-            dump_resource_name(src), debug_d3dformat(src->format->id), src_sub_resource_idx, flags);
+    /* with each texture's OpenGL internal format, its bind flags and whether its format can be a depth
+       attachment (the copy's way depends on these) */
+    fprintf(dump.log, "copy: texture %u (%s, internal %#x, bind %#x%s) sub-resource %u <- texture %u (%s, internal %#x,"
+            " bind %#x%s) sub-resource %u, flags %#x\n",
+            dump_resource_name(dst), debug_d3dformat(dst->format->id), wined3d_format_gl(dst->format)->internal,
+            dst->bind_flags, dst->format->caps[WINED3D_GL_RES_TYPE_TEX_2D] & WINED3D_FORMAT_CAP_DEPTH_STENCIL
+            ? ", depth/stencil" : "", dst_sub_resource_idx,
+            dump_resource_name(src), debug_d3dformat(src->format->id), wined3d_format_gl(src->format)->internal,
+            src->bind_flags, src->format->caps[WINED3D_GL_RES_TYPE_TEX_2D] & WINED3D_FORMAT_CAP_DEPTH_STENCIL
+            ? ", depth/stencil" : "", src_sub_resource_idx, flags);
+}
+
+/* With WINESKIN_D3D_FRAME_DUMP_DETAILS=2, a copy's source and destination as the copy left them
+ * (copyNNNN-src, copyNNNN-dst). */
+void wined3d_gl_frame_dump_copied(struct wined3d_resource *dst, unsigned int dst_sub_resource_idx,
+        struct wined3d_resource *src, unsigned int src_sub_resource_idx)
+{
+    struct wined3d_context *context;
+    struct dump_target target;
+    struct wined3d_texture *texture;
+    char name[32];
+
+    if (!dump.active || !dump.log || !dump.ps_textures || dst->type != WINED3D_RTYPE_TEXTURE_2D
+            || src->type != WINED3D_RTYPE_TEXTURE_2D)
+        return;
+    context = context_acquire(dst->device, NULL, 0);
+    texture = texture_from_resource(dst);
+    fprintf(dump.log, "  copy %u: destination locations %s (draw binding %s), source locations %s, OpenGL error %#x\n",
+            dump.copy, wined3d_debug_location(texture->sub_resources[dst_sub_resource_idx].locations),
+            wined3d_debug_location(dst->draw_binding),
+            wined3d_debug_location(texture_from_resource(src)->sub_resources[src_sub_resource_idx].locations),
+            wined3d_context_gl(context)->gl_info->gl_ops.gl.p_glGetError());
+    dump_get_target(&target, dst, dst_sub_resource_idx % texture->level_count,
+            dst_sub_resource_idx / texture->level_count, dst->format);
+    {
+        const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
+        struct wined3d_texture_gl *src_gl = wined3d_texture_gl(texture_from_resource(src));
+        struct wined3d_texture_gl *dst_gl = wined3d_texture_gl(texture);
+        GLint dst_internal = 0, src_internal = 0, dst_w = 0, src_w = 0;
+
+        /* what OpenGL holds: the internal formats and widths of the two textures' first images */
+        wined3d_context_gl_bind_texture(wined3d_context_gl(context), dst_gl->target, target.name);
+        gl_info->gl_ops.gl.p_glGetTexLevelParameteriv(dst_gl->target, target.level, GL_TEXTURE_INTERNAL_FORMAT, &dst_internal);
+        gl_info->gl_ops.gl.p_glGetTexLevelParameteriv(dst_gl->target, target.level, GL_TEXTURE_WIDTH, &dst_w);
+        wined3d_context_gl_bind_texture(wined3d_context_gl(context), src_gl->target, src_gl->texture_rgb.name);
+        gl_info->gl_ops.gl.p_glGetTexLevelParameteriv(src_gl->target, src_sub_resource_idx % src_gl->t.level_count,
+                GL_TEXTURE_INTERNAL_FORMAT, &src_internal);
+        gl_info->gl_ops.gl.p_glGetTexLevelParameteriv(src_gl->target, src_sub_resource_idx % src_gl->t.level_count,
+                GL_TEXTURE_WIDTH, &src_w);
+        fprintf(dump.log, "  copy %u: OpenGL destination %u internal %#x width %d, source %u internal %#x width %d\n",
+                dump.copy, target.name, dst_internal, dst_w, src_gl->texture_rgb.name, src_internal, src_w);
+        context_invalidate_state(context, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
+        context_invalidate_compute_state(context, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
+    }
+    sprintf(name, "copy%04u-dst", dump.copy);
+    dump_write(wined3d_context_gl(context), &target, name);
+    texture = texture_from_resource(src);
+    dump_get_target(&target, src, src_sub_resource_idx % texture->level_count,
+            src_sub_resource_idx / texture->level_count, src->format);
+    sprintf(name, "copy%04u-src", dump.copy);
+    dump_write(wined3d_context_gl(context), &target, name);
+    context_release(context);
+    ++dump.copy;
 }
 
 /* Prints a clear. */

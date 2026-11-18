@@ -1559,6 +1559,8 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
         const RECT *src_rect, const RECT *dst_rect);
 void wined3d_gl_frame_dump_copy(const struct wined3d_resource *dst, unsigned int dst_sub_resource_idx,
         const struct wined3d_resource *src, unsigned int src_sub_resource_idx, uint32_t flags);
+void wined3d_gl_frame_dump_copied(struct wined3d_resource *dst, unsigned int dst_sub_resource_idx,
+        struct wined3d_resource *src, unsigned int src_sub_resource_idx);
 void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int rt_count, uint32_t flags,
         const struct wined3d_color *colour, float depth, unsigned int stencil);
 

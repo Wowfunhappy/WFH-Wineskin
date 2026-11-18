@@ -2924,6 +2924,9 @@ static void wined3d_cs_exec_blt_sub_resource(struct wined3d_cs *cs, const void *
                 &op->dst_box, texture_from_resource(op->src_resource), op->src_sub_resource_idx,
                 &op->src_box, op->flags, &op->fx, op->filter)))
             FIXME("Blit failed.\n");
+        if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
+            wined3d_gl_frame_dump_copied(op->dst_resource, op->dst_sub_resource_idx,
+                    op->src_resource, op->src_sub_resource_idx);
     }
 }
 
