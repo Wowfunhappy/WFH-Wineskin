@@ -1388,14 +1388,38 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         }
     }
 
+#ifdef __APPLE__
+    /* WINESKIN: one listing of the file's extended attributes for both names (xattr_fget lists them for
+       each); a file without any, the usual case, needs no more */
+    {
+        char names[1024];
+        ssize_t len = flistxattr( fd, names, sizeof(names), 0 ), i;
+        BOOL has_reparse = FALSE, has_dos = FALSE;
+
+        if (len == -1 && errno == ERANGE) has_reparse = has_dos = TRUE;
+        for (i = 0; i < len; i += strlen( &names[i] ) + 1)
+        {
+            if (!strcmp( &names[i], XATTR_REPARSE )) has_reparse = TRUE;
+            else if (!strcmp( &names[i], SAMBA_XATTR_DOS_ATTRIB )) has_dos = TRUE;
+        }
+        if (has_reparse && (attr_len = fgetxattr( fd, XATTR_REPARSE, buffer, sizeof(buffer), 0, 0 )) >= 0 &&
+            attr_len >= sizeof(ULONG))
+        {
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+            if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
+        }
+        if (!has_dos) return ret;
+    }
+    attr_len = fgetxattr( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1, 0, 0 );
+#else
     attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
-
     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#endif
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
@@ -5445,11 +5469,14 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         {
             FILE_STANDARD_INFORMATION *info = ptr;
 
-            if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+            /* WINESKIN: the class has no attributes, so the file's own (its extended attributes, slow to
+               read on macOS) are not looked up: programs ask for it at every GetFileSize() */
+            // if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+            if (fstat( fd, &st ) == -1)
                 status = errno_to_status( errno );
             else
             {
-                fill_file_info( &st, attr, info, class );
+                fill_file_info( &st, 0, info, class );
                 info->DeletePending = FALSE; /* FIXME */
             }
         }
