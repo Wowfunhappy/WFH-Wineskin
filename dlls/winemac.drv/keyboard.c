@@ -1690,8 +1690,15 @@ INT macdrv_ToUnicodeEx(UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
         else
             thread_data->dead_key_state = deadKeyState;
 
+        /* WINESKIN: a key release types nothing; the buffer holds an empty string, as win32u's own
+           translation leaves it */
         if (keyAction == kUCKeyActionUp)
+        {
+            len = 0;
             goto done;
+        }
+        // if (keyAction == kUCKeyActionUp)
+        //     goto done;
     }
 
     if (len == 0 && deadKeyState)
