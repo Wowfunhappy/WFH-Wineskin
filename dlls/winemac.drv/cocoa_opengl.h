@@ -43,6 +43,6 @@
 @property uint64_t lastFlushTime;
 
 /* WINESKIN: see cocoa_opengl.m */
-- (void) wine_paceToDisplay:(NSWindow*)window;
+- (void) wine_paceToDisplay:(CGDirectDisplayID)display;
 
 @end

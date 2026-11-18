@@ -384,6 +384,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return nil;
     }
 
+    /* WINESKIN: any visible window that can become key, a Wine window or one of AppKit's (a file panel) */
+    - (BOOL) wineskin_hasVisibleKeyableWindow
+    {
+        for (NSWindow* window in [NSApp windows])
+            if ([window isVisible] && [window canBecomeKeyWindow]) return YES;
+        return [NSApp modalWindow] != nil;
+    }
+
     - (BOOL) wineskin_hasVisibleWindow
     {
         for (NSWindow* window in [NSApp windows])
@@ -2428,11 +2436,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
     - (void)applicationDidBecomeActive:(NSNotification *)notification
     {
         /* WINESKIN: an Apple event that activates the wrapper ("tell application id ... to activate")
-           reaches any process of its bundle, often an agent with no window (explorer), which then
-           became the active application with nothing to show while the program stayed behind. An agent
-           activated without a visible window hands the activation to the wrapper's application. */
+           reaches any process of its bundle, often an agent with no window (explorer). An agent activated
+           with no visible window that can take the keyboard (a Wine window, a file panel) hands the
+           activation to the wrapper's application, so the program comes forward. */
         if (wineskin_wrapper && [NSApp activationPolicy] != NSApplicationActivationPolicyRegular &&
-            ![self wineskin_hasVisibleWindow])
+            ![self wineskin_hasVisibleKeyableWindow])
         {
             NSRunningApplication* owner = [self wineskin_dockOwner];
 
@@ -2569,7 +2577,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
        process, not an application of the bundle. Taken for one, it would be an application of the wrapper
        starting as the session ends, and whatever answers an application's start (an agent that sends it an
        Apple event, as SIMBL does) would reach the wrapper once no process of it runs, which Launch Services
-       answers by opening the wrapper again. */
+       answers by opening the wrapper again. Its "end task" dialog, for a program that takes more than five
+       seconds to answer, comes up as an application of its own. */
     - (void) wineskin_endSession
     {
         static pid_t wineboot;

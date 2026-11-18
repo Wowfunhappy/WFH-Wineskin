@@ -65,6 +65,7 @@
 
     BOOL enteringFullScreen;
     BOOL exitingFullScreen;
+    CGDirectDisplayID fullScreenTransitionDisplay; /* WINESKIN: see wine_fullScreenTransitionDisplay */
     NSRect nonFullscreenFrame;
     NSTimeInterval enteredFullScreenTime;
 
@@ -133,8 +134,9 @@
 
     /* WINESKIN: a top-level window that covers a screen goes full screen in a Space of its own. */
     - (void) wine_updateFullScreenSpace;
-    /* WINESKIN: whether the window is entering or leaving full screen (its Space animation runs). Any thread. */
-    - (BOOL) wine_inFullScreenTransition;
+    /* WINESKIN: the display of a window entering or leaving full screen (its Space animation runs), taken
+       on the main thread as the transition starts; 0 when no transition runs. Any thread. */
+    - (CGDirectDisplayID) wine_fullScreenTransitionDisplay;
     - (void) wine_applicationDidBecomeActive;
 
     - (void) wineskin_updateShadow; /* WINESKIN */

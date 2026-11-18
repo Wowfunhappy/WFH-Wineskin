@@ -2950,9 +2950,16 @@ static BOOL wineskin_layer_views(void)
     }
 
     /* WINESKIN: see cocoa_window.h. */
-    - (BOOL) wine_inFullScreenTransition
+    - (CGDirectDisplayID) wine_fullScreenTransitionDisplay
     {
-        return enteringFullScreen || exitingFullScreen;
+        return (enteringFullScreen || exitingFullScreen) ? fullScreenTransitionDisplay : 0;
+    }
+
+    /* WINESKIN: the display the window is on, for wine_fullScreenTransitionDisplay; main thread */
+    - (void) wine_noteFullScreenTransitionDisplay
+    {
+        NSNumber* number = [[[self screen] deviceDescription] objectForKey:@"NSScreenNumber"];
+        fullScreenTransitionDisplay = number ? [number unsignedIntValue] : CGMainDisplayID();
     }
 
     /* WINESKIN: see cocoa_window.h. */
@@ -3467,6 +3474,7 @@ static BOOL wineskin_layer_views(void)
 
     - (void) windowWillEnterFullScreen:(NSNotification*)notification
     {
+        [self wine_noteFullScreenTransitionDisplay]; /* WINESKIN */
         enteringFullScreen = TRUE;
         nonFullscreenFrame = self.wine_fractionalFrame;
         [self wine_cancelFullScreenSpace]; /* WINESKIN */
@@ -3480,6 +3488,7 @@ static BOOL wineskin_layer_views(void)
             wantsFullScreenSpace = FALSE;
             fullScreenSpaceDeclined = TRUE;
         }
+        [self wine_noteFullScreenTransitionDisplay]; /* WINESKIN */
         exitingFullScreen = TRUE;
         [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
         /* WINESKIN: the user takes a maximized window out: Windows restores it, as from its own button */

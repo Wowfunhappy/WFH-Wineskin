@@ -162,12 +162,10 @@
        vertical sync runs at thousands of frames a second for the second and a half the animation takes. A
        context with a swap interval waits then until its interval of display refreshes has passed since its
        last swap, as a presentation with vertical sync does on Windows. */
-    - (void) wine_paceToDisplay:(NSWindow*)window
+    - (void) wine_paceToDisplay:(CGDirectDisplayID)display
     {
         GLint interval = 0;
         double refresh = 0;
-        CGDirectDisplayID display = CGMainDisplayID();
-        NSNumber *number = [[[window screen] deviceDescription] objectForKey:@"NSScreenNumber"];
         CGDisplayModeRef mode;
         mach_timebase_info_data_t timebase;
         uint64_t period, elapsed;
@@ -175,7 +173,6 @@
         if (!self.lastFlushTime || CGLGetParameter(self.CGLContextObj, kCGLCPSwapInterval, &interval) != kCGLNoError ||
             interval <= 0)
             return;
-        if (number) display = [number unsignedIntValue];
         if ((mode = CGDisplayCopyDisplayMode(display)))
         {
             refresh = CGDisplayModeGetRefreshRate(mode);
@@ -429,7 +426,9 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
         if ([window isKindOfClass:[WineWindow class]])
         {
             [window wine_openGLContentDrawn];
-            if ([window wine_inFullScreenTransition]) [context wine_paceToDisplay:window];
+            CGDirectDisplayID display = [window wine_fullScreenTransitionDisplay];
+
+            if (display) [context wine_paceToDisplay:display];
         }
         context.lastFlushTime = mach_absolute_time();
     }

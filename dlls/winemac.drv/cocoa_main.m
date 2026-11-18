@@ -123,7 +123,11 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
 {
     int ret = -1;
     CFRunLoopSourceRef source;
-    struct cocoa_app_startup_info startup_info;
+    /* WINESKIN: the record lives on the heap: run_cocoa_app() can still be starting on the main thread when
+       the limit passes, and it uses the record and its lock after that (see the end). */
+    /* struct cocoa_app_startup_info startup_info; */
+    struct cocoa_app_startup_info* startup_info = calloc(1, sizeof(*startup_info));
+    BOOL started = FALSE;
     uint64_t uptime_mach = mach_absolute_time();
     mach_timebase_info_data_t mach_timebase;
     NSDate* timeLimit;
@@ -135,12 +139,13 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
                              toTarget:[NSThread class]
                            withObject:nil];
 
-    startup_info.lock = [[NSConditionLock alloc] initWithCondition:COCOA_APP_NOT_RUNNING];
-    startup_info.tickcount = tickcount;
-    startup_info.success = FALSE;
+    if (!startup_info) return -1; /* WINESKIN */
+    startup_info->lock = [[NSConditionLock alloc] initWithCondition:COCOA_APP_NOT_RUNNING];
+    startup_info->tickcount = tickcount;
+    startup_info->success = FALSE;
 
     mach_timebase_info(&mach_timebase);
-    startup_info.uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
+    startup_info->uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
 
     /* WINESKIN: a process whose Cocoa application hasn't started by the limit has no display driver and can
        never create a window. NSApplication's start (the window server connection, the check-in with Launch
@@ -149,20 +154,21 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
     // timeLimit = [NSDate dateWithTimeIntervalSinceNow:5];
     timeLimit = [NSDate dateWithTimeIntervalSinceNow:30];
 
-    source_context.info = &startup_info;
+    source_context.info = startup_info;
     source_context.perform = run_cocoa_app;
     source = CFRunLoopSourceCreate(NULL, 0, &source_context);
 
-    if (source && startup_info.lock && timeLimit)
+    if (source && startup_info->lock && timeLimit)
     {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
         CFRunLoopSourceSignal(source);
         CFRunLoopWakeUp(CFRunLoopGetMain());
 
-        if ([startup_info.lock lockWhenCondition:COCOA_APP_RUNNING beforeDate:timeLimit])
+        if ([startup_info->lock lockWhenCondition:COCOA_APP_RUNNING beforeDate:timeLimit])
         {
-            [startup_info.lock unlock];
-            ret = !startup_info.success;
+            [startup_info->lock unlock];
+            ret = !startup_info->success;
+            started = TRUE;
             /* WINESKIN: see timeLimit */
             if ([timeLimit timeIntervalSinceNow] < 25)
                 fprintf(stderr, "winemac: the Cocoa application took %.1f s to start\n",
@@ -170,9 +176,17 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
         }
     }
 
+    /* WINESKIN: past the limit, an invalidated source no longer runs run_cocoa_app(); one already running
+       keeps the record and its lock, which stay allocated. */
+    if (source && !started)
+        CFRunLoopSourceInvalidate(source);
     if (source)
         CFRelease(source);
-    [startup_info.lock release];
+    if (started)
+    {
+        [startup_info->lock release];
+        free(startup_info);
+    }
     return ret;
 }
 }

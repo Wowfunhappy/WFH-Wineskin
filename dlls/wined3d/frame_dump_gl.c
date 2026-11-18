@@ -1412,7 +1412,7 @@ void wined3d_gl_frame_dump_present(struct wined3d_context_gl *context_gl, const 
     sprintf(path, "%s\\frame.txt", dump.dir);
     if (!(dump.log = fopen(path, "w")))
         return;
-    dump.pass = dump.draw = dump.dispatch = 0;
+    dump.pass = dump.draw = dump.dispatch = dump.copy = 0;
     dump.near_counts = !!getenv("WINESKIN_D3D_FRAME_DUMP_NEAR");
     if (dump.near_counts)
         dump.near_depth = atof(getenv("WINESKIN_D3D_FRAME_DUMP_NEAR"));
