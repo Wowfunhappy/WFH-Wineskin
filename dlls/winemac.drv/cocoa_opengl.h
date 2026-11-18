@@ -33,10 +33,16 @@
      * finish what it was given. */
     BOOL backingSizeEnabled;
     BOOL mpEngine, mpEngineKnown; /* WINESKIN: kCGLCEMPEngine is enabled; whether that was asked */
+    uint64_t lastFlushTime; /* WINESKIN */
 }
 
 @property BOOL needsUpdate;
 @property BOOL needsReattach;
 @property BOOL backingSizeEnabled; /* WINESKIN */
+/* WINESKIN: mach_absolute_time() of the context's last buffer swap (see wine_paceToDisplay:) */
+@property uint64_t lastFlushTime;
+
+/* WINESKIN: see cocoa_opengl.m */
+- (void) wine_paceToDisplay:(NSWindow*)window;
 
 @end

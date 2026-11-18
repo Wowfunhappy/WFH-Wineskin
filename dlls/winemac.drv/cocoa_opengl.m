@@ -22,6 +22,7 @@
 #import "macdrv.h"
 
 #import "cocoa_opengl.h"
+#include <mach/mach_time.h> /* WINESKIN */
 #import "cocoa_window.h" /* WINESKIN */
 
 #include "cocoa_app.h"
@@ -45,6 +46,7 @@
 @dynamic view;
 @synthesize latentView, needsUpdate, needsReattach;
 @synthesize backingSizeEnabled; /* WINESKIN */
+@synthesize lastFlushTime; /* WINESKIN */
 
     - (void) dealloc
     {
@@ -153,6 +155,39 @@
                CGLDisable(self.CGLContextObj, kCGLCESurfaceBackingSize);
             backingSizeEnabled = NO; /* WINESKIN */
         }
+    }
+
+    /* WINESKIN: while a window animates into or out of its full-screen Space, macOS shows a picture of it and
+       a buffer swap doesn't wait for the display, whatever the swap interval: a program presenting with
+       vertical sync runs at thousands of frames a second for the second and a half the animation takes. A
+       context with a swap interval waits then until its interval of display refreshes has passed since its
+       last swap, as a presentation with vertical sync does on Windows. */
+    - (void) wine_paceToDisplay:(NSWindow*)window
+    {
+        GLint interval = 0;
+        double refresh = 0;
+        CGDirectDisplayID display = CGMainDisplayID();
+        NSNumber *number = [[[window screen] deviceDescription] objectForKey:@"NSScreenNumber"];
+        CGDisplayModeRef mode;
+        mach_timebase_info_data_t timebase;
+        uint64_t period, elapsed;
+
+        if (!self.lastFlushTime || CGLGetParameter(self.CGLContextObj, kCGLCPSwapInterval, &interval) != kCGLNoError ||
+            interval <= 0)
+            return;
+        if (number) display = [number unsignedIntValue];
+        if ((mode = CGDisplayCopyDisplayMode(display)))
+        {
+            refresh = CGDisplayModeGetRefreshRate(mode);
+            CGDisplayModeRelease(mode);
+        }
+        if (refresh <= 0) refresh = 60;
+
+        mach_timebase_info(&timebase);
+        period = (uint64_t)(interval / refresh * 1e9) * timebase.denom / timebase.numer;
+        elapsed = mach_absolute_time() - self.lastFlushTime;
+        if (elapsed < period)
+            usleep((useconds_t)((period - elapsed) * timebase.numer / timebase.denom / 1000));
     }
 
     - (void) setView:(NSView*)newView
@@ -388,10 +423,15 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
     macdrv_remote_gl_present(context); /* WINESKIN: see cocoa_remote_gl.m */
     [context flushBuffer];
 
-    /* WINESKIN: see -[WineWindow wine_openGLContentDrawn]. */
+    /* WINESKIN: see -[WineWindow wine_openGLContentDrawn] and -[WineOpenGLContext wine_paceToDisplay:]. */
     {
         WineWindow *window = (WineWindow*)[context.view window];
-        if ([window isKindOfClass:[WineWindow class]]) [window wine_openGLContentDrawn];
+        if ([window isKindOfClass:[WineWindow class]])
+        {
+            [window wine_openGLContentDrawn];
+            if ([window wine_inFullScreenTransition]) [context wine_paceToDisplay:window];
+        }
+        context.lastFlushTime = mach_absolute_time();
     }
 }
 }

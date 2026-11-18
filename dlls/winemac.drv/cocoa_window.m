@@ -2950,6 +2950,12 @@ static BOOL wineskin_layer_views(void)
     }
 
     /* WINESKIN: see cocoa_window.h. */
+    - (BOOL) wine_inFullScreenTransition
+    {
+        return enteringFullScreen || exitingFullScreen;
+    }
+
+    /* WINESKIN: see cocoa_window.h. */
     - (void) wine_openGLContentDrawn
     {
         if (drawnSinceShown) return;

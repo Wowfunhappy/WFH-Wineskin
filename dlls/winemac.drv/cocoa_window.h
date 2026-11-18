@@ -133,6 +133,8 @@
 
     /* WINESKIN: a top-level window that covers a screen goes full screen in a Space of its own. */
     - (void) wine_updateFullScreenSpace;
+    /* WINESKIN: whether the window is entering or leaving full screen (its Space animation runs). Any thread. */
+    - (BOOL) wine_inFullScreenTransition;
     - (void) wine_applicationDidBecomeActive;
 
     - (void) wineskin_updateShadow; /* WINESKIN */
