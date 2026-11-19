@@ -159,8 +159,11 @@ struct func_device
     HIDP_VALUE_CAPS ry_caps;
     HIDP_VALUE_CAPS rt_caps;
     HIDP_DEVICE_DESC device_desc;
-    /* WINESKIN: a DualShock 4 or DualSense: right stick on Z/Rz, triggers on Rx/Ry, PlayStation button order */
+    /* WINESKIN: a DualShock 4 or DualSense: right stick on Z/Rz, triggers on Rx/Ry, PlayStation button order;
+       an 8BitDo pad in D-input mode (eightbitdo_layout too): right stick on Z/Rz, digital triggers as
+       buttons 9 and 10, 8BitDo's button order */
     BOOL sony_layout;
+    BOOL eightbitdo_layout;
 
     /* everything below requires holding the cs */
     CRITICAL_SECTION cs;
@@ -196,8 +199,9 @@ static LONG scale_value(ULONG value, const HIDP_VALUE_CAPS *caps, LONG min, LONG
 static void translate_report_to_xinput_state(struct func_device *fdo)
 {
     ULONG lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, hat = 0;
+    BOOL lt_pressed = FALSE, rt_pressed = FALSE; /* WINESKIN: see eightbitdo_layout */
     PHIDP_PREPARSED_DATA preparsed;
-    USAGE usages[10];
+    USAGE usages[16];
     NTSTATUS status;
     ULONG i, count;
 
@@ -243,9 +247,18 @@ static void translate_report_to_xinput_state(struct func_device *fdo)
         /* WINESKIN: PlayStation buttons (Square, Cross, Circle, Triangle, L1, R1, L2, R2, Share, Options,
            L3, R3) to the XInput order (A, B, X, Y, LB, RB, Back, Start, LS, RS); L2/R2 are the triggers */
         static const BYTE sony_to_xinput[] = {0, 3, 1, 2, 4, 5, 6, 0, 0, 7, 8, 9, 10};
+        /* B, A, -, X, Y, -, L, R, ZL, ZR, Select, Start, Home, L3, R3 */
+        static const BYTE eightbitdo_to_xinput[] = {0, 2, 1, 0, 4, 3, 0, 5, 6, 0, 0, 7, 8, 0, 9, 10};
         USAGE usage = usages[i];
 
-        if (fdo->sony_layout)
+        if (fdo->eightbitdo_layout)
+        {
+            if (usage == 9) lt_pressed = TRUE;
+            if (usage == 10) rt_pressed = TRUE;
+            if (usage < 1 || usage > 15 || !eightbitdo_to_xinput[usage]) continue;
+            usage = eightbitdo_to_xinput[usage];
+        }
+        else if (fdo->sony_layout)
         {
             if (usage < 1 || usage > 12 || !sony_to_xinput[usage]) continue;
             usage = sony_to_xinput[usage];
@@ -259,6 +272,11 @@ static void translate_report_to_xinput_state(struct func_device *fdo)
     fdo->xinput_state.ry_axis = 65535 - scale_value(ry, &fdo->ry_caps, 0, 65535);
     rt = scale_value(rt, &fdo->rt_caps, 0, 255);
     lt = scale_value(lt, &fdo->lt_caps, 0, 255);
+    if (fdo->eightbitdo_layout) /* WINESKIN */
+    {
+        lt = lt_pressed ? 255 : 0;
+        rt = rt_pressed ? 255 : 0;
+    }
     fdo->xinput_state.trigger = 0x8000 + (lt - rt) * 128;
 }
 
@@ -913,6 +931,7 @@ static NTSTATUS WINAPI add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *bus_devi
         WORD pid = wcstoul(device_id + 13, NULL, 16);
         fdo->sony_layout = pid == 0x05c4 || pid == 0x09cc || pid == 0x0ba0 || pid == 0x0ce6 || pid == 0x0df2;
     }
+    if (!wcsnicmp(device_id, L"VID_2DC8&", 9)) fdo->sony_layout = fdo->eightbitdo_layout = TRUE;
 
     fdo->bus_device = bus_device;
     wcscpy(fdo->instance_id, instance_id);

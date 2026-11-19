@@ -62,6 +62,9 @@ struct xinput_controller
     /* WINESKIN: a DualShock 4 or DualSense (winexinput passes its own reports): right stick on Z/Rz,
        triggers on Rx/Ry, PlayStation button order, hat 0-7 */
     BOOL sony_layout;
+    /* WINESKIN: an 8BitDo pad in D-input mode: sticks as sony_layout, digital triggers as buttons 9 and 10,
+       8BitDo's button order (B, A, -, X, Y, -, L, R, ZL, ZR, Select, Start, Home, L3, R3) */
+    BOOL eightbitdo_layout;
 
     struct
     {
@@ -398,6 +401,12 @@ static BOOL controller_init(struct xinput_controller *controller, PHIDP_PREPARSE
 
     controller->hid.caps = *caps;
     controller->sony_layout = is_sony_layout_path(device_path); /* WINESKIN */
+    {
+        WCHAR upper[MAX_PATH];
+        lstrcpynW(upper, device_path, MAX_PATH);
+        wcsupr(upper);
+        if (wcsstr(upper, L"VID_2DC8&")) controller->sony_layout = controller->eightbitdo_layout = TRUE;
+    }
     if (!(controller->hid.feature_report_buf = calloc(1, controller->hid.caps.FeatureReportByteLength))) goto failed;
     if (!controller_check_caps(controller, device, preparsed)) goto failed;
 
@@ -646,7 +655,8 @@ static void read_controller_state(struct xinput_controller *controller)
     char *report_buf = controller->hid.input_report_buf;
     XINPUT_STATE state;
     NTSTATUS status;
-    USAGE buttons[11];
+    USAGE buttons[16];
+    BOOL lt_pressed = FALSE, rt_pressed = FALSE; /* WINESKIN: see eightbitdo_layout */
     ULONG i, button_length, value;
     BOOL ret;
 
@@ -674,7 +684,15 @@ static void read_controller_state(struct xinput_controller *controller)
         /* WINESKIN: Square, Cross, Circle, Triangle, L1, R1, L2, R2, Share, Options, L3, R3, PS to the order
            below (L2/R2 are the triggers) */
         static const BYTE sony_buttons[] = {0, 3, 1, 2, 4, 5, 6, 0, 0, 7, 8, 9, 10};
-        if (controller->sony_layout)
+        static const BYTE eightbitdo_buttons[] = {0, 2, 1, 0, 4, 3, 0, 5, 6, 0, 0, 7, 8, 0, 9, 10};
+        if (controller->eightbitdo_layout)
+        {
+            if (buttons[i] == 9) lt_pressed = TRUE;
+            if (buttons[i] == 10) rt_pressed = TRUE;
+            if (buttons[i] == 13) state.Gamepad.wButtons |= XINPUT_GAMEPAD_GUIDE;
+            buttons[i] = buttons[i] < ARRAY_SIZE(eightbitdo_buttons) ? eightbitdo_buttons[buttons[i]] : 0;
+        }
+        else if (controller->sony_layout)
         {
             if (buttons[i] == 13) state.Gamepad.wButtons |= XINPUT_GAMEPAD_GUIDE;
             buttons[i] = buttons[i] < ARRAY_SIZE(sony_buttons) ? sony_buttons[buttons[i]] : 0;
@@ -742,6 +760,11 @@ static void read_controller_state(struct xinput_controller *controller)
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_RX : HID_USAGE_GENERIC_Z, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_Z returned %#lx\n", status);
     else state.Gamepad.bLeftTrigger = scale_value(value, &controller->hid.lt_caps, 0, 255);
+    if (controller->eightbitdo_layout) /* WINESKIN */
+    {
+        state.Gamepad.bLeftTrigger = lt_pressed ? 255 : 0;
+        state.Gamepad.bRightTrigger = rt_pressed ? 255 : 0;
+    }
 
     if (controller->enabled)
     {

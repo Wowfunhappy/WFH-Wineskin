@@ -444,7 +444,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
            (8BitDo's) present themselves as a DualShock 4 on the Mac */
         // if (is_xbox_gamepad(desc.vid, desc.pid))
         if (is_xbox_gamepad(desc.vid, desc.pid) || is_dualshock4_gamepad(desc.vid, desc.pid) ||
-            is_dualsense_gamepad(desc.vid, desc.pid))
+            is_dualsense_gamepad(desc.vid, desc.pid) || desc.vid == 0x2dc8 /* 8BitDo, D-input mode */)
             desc.is_gamepad = TRUE;
     }
 
