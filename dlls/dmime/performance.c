@@ -644,9 +644,16 @@ static BOOL message_needs_flushing(struct message *message, IDirectMusicSegmentS
     return TRUE;
 }
 
-static void performance_flush_messages(struct performance *This, IDirectMusicSegmentState *state)
+/* static void performance_flush_messages(struct performance *This, IDirectMusicSegmentState *state) */
+/* WINESKIN: notes_off: a flushed note whose note-on is played (the message waits for its note-off) is
+ * turned off at music time notes_off_time, as native's output tool turns off the notes of flushed
+ * messages; a segment stopped while it plays leaves no notes sounding (Game Maker 8 stops a room's
+ * music for the next one's, and the old music's held notes went on under it) */
+static void performance_flush_messages(struct performance *This, IDirectMusicSegmentState *state,
+        BOOL notes_off, MUSIC_TIME notes_off_time)
 {
     IDirectMusicPerformance8 *iface = (IDirectMusicPerformance8 *)&This->IDirectMusicPerformance8_iface;
+    struct list sounding = LIST_INIT(sounding); /* WINESKIN */
     struct message *message, *next;
     HRESULT hr;
 
@@ -657,6 +664,30 @@ static void performance_flush_messages(struct performance *This, IDirectMusicSeg
         list_remove(&message->entry);
         list_init(&message->entry);
 
+        /* WINESKIN: see above */
+        if (notes_off && message->msg.dwType == DMUS_PMSGT_NOTE
+                && !(((DMUS_NOTE_PMSG *)&message->msg)->bFlags & DMUS_NOTEF_NOTEON))
+        {
+            list_add_tail(&sounding, &message->entry);
+            continue;
+        }
+
+        if (FAILED(hr = IDirectMusicPerformance8_FreePMsg(iface, &message->msg)))
+            ERR("Failed to free message %p, hr %#lx\n", message, hr);
+    }
+
+    /* WINESKIN: see above */
+    LIST_FOR_EACH_ENTRY_SAFE(message, next, &sounding, struct message, entry)
+    {
+        DMUS_NOTE_PMSG *note = (DMUS_NOTE_PMSG *)&message->msg;
+
+        list_remove(&message->entry);
+        list_init(&message->entry);
+
+        note->mtTime = notes_off_time;
+        if (FAILED(hr = performance_send_midi_pmsg(This, (DMUS_PMSG *)note,
+                DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE, MIDI_NOTE_OFF, note->bMidiValue, 0)))
+            WARN("Failed to turn off a flushed note, hr %#lx\n", hr);
         if (FAILED(hr = IDirectMusicPerformance8_FreePMsg(iface, &message->msg)))
             ERR("Failed to free message %p, hr %#lx\n", message, hr);
     }
@@ -702,9 +733,11 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
     }
 
     if (!segment && !state)
-        performance_flush_messages(This, NULL);
+        /* performance_flush_messages(This, NULL); */
+        performance_flush_messages(This, NULL, FALSE, 0); /* WINESKIN: the MIDI reset below turns notes off */
     else LIST_FOR_EACH_ENTRY(entry, &states, struct state_entry, entry)
-        performance_flush_messages(This, entry->state);
+        /* performance_flush_messages(This, entry->state); */
+        performance_flush_messages(This, entry->state, TRUE, music_time); /* WINESKIN */
 
     LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
     {
@@ -1466,7 +1499,8 @@ static HRESULT WINAPI performance_CloseDown(IDirectMusicPerformance8 *iface)
     This->notification_segment = FALSE;
 
     enum_segment_states(This, NULL, &states);
-    performance_flush_messages(This, NULL);
+    /* performance_flush_messages(This, NULL); */
+    performance_flush_messages(This, NULL, FALSE, 0); /* WINESKIN */
 
     LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
     {
@@ -1653,10 +1687,46 @@ static HRESULT WINAPI performance_StopEx(IDirectMusicPerformance8 *iface, IUnkno
         __int64 i64StopTime, DWORD dwFlags)
 {
         struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+        /* WINESKIN: a segment state, a segment, or everything (no object) is stopped as Stop()
+           stops it; Game Maker 8 stops its music and sounds by segment */
+        IDirectMusicSegmentState *state;
+        IDirectMusicSegment *segment;
+        IDirectMusicAudioPath *path;
+        MUSIC_TIME music_time = i64StopTime;
+        HRESULT hr;
 
-	FIXME("(%p, %p, 0x%s, %ld): stub\n", This, pObjectToStop,
+	/* FIXME("(%p, %p, 0x%s, %ld): stub\n", This, pObjectToStop, */
+	TRACE("(%p, %p, 0x%s, %ld)\n", This, pObjectToStop, /* WINESKIN */
 	    wine_dbgstr_longlong(i64StopTime), dwFlags);
-	return S_OK;
+	/* return S_OK; */
+
+        /* WINESKIN: see above */
+        if (i64StopTime && (dwFlags & DMUS_SEGF_REFTIME)
+                && FAILED(hr = IDirectMusicPerformance8_ReferenceToMusicTime(iface, i64StopTime, &music_time)))
+            return hr;
+        dwFlags &= ~DMUS_SEGF_REFTIME;
+
+        if (!pObjectToStop)
+            return IDirectMusicPerformance8_Stop(iface, NULL, NULL, music_time, dwFlags);
+        if (SUCCEEDED(IUnknown_QueryInterface(pObjectToStop, &IID_IDirectMusicSegmentState, (void **)&state)))
+        {
+            hr = IDirectMusicPerformance8_Stop(iface, NULL, state, music_time, dwFlags);
+            IDirectMusicSegmentState_Release(state);
+            return hr;
+        }
+        if (SUCCEEDED(IUnknown_QueryInterface(pObjectToStop, &IID_IDirectMusicSegment, (void **)&segment)))
+        {
+            hr = IDirectMusicPerformance8_Stop(iface, segment, NULL, music_time, dwFlags);
+            IDirectMusicSegment_Release(segment);
+            return hr;
+        }
+        if (SUCCEEDED(IUnknown_QueryInterface(pObjectToStop, &IID_IDirectMusicAudioPath, (void **)&path)))
+        {
+            FIXME("stopping audio path %p not implemented\n", path);
+            IDirectMusicAudioPath_Release(path);
+            return S_OK;
+        }
+        return E_INVALIDARG;
 }
 
 static HRESULT WINAPI performance_ClonePMsg(IDirectMusicPerformance8 *iface, DMUS_PMSG *msg, DMUS_PMSG **clone)
