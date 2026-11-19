@@ -712,6 +712,8 @@ static void performance_flush_messages(struct performance *This, IDirectMusicSeg
     }
 }
 
+static void performance_reset_controllers(struct performance *This, MUSIC_TIME music_time); /* WINESKIN */
+
 static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectMusicSegment *segment,
         IDirectMusicSegmentState *state, MUSIC_TIME music_time, DWORD flags)
 {
@@ -719,6 +721,7 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
     struct list states = LIST_INIT(states);
     struct state_entry *entry, *next;
     DMUS_PMSG msg = {.mtTime = -1};
+    BOOL primary_stopped = FALSE; /* WINESKIN */
     HRESULT hr;
 
     FIXME("(%p, %p, %p, %ld, %ld): semi-stub\n", This, segment, state, music_time, flags);
@@ -749,6 +752,9 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
 
     LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
     {
+        /* WINESKIN: see below */
+        if (This->primary_segment && segment_state_has_segment(entry->state, This->primary_segment))
+            primary_stopped = TRUE;
         if (FAILED(hr = performance_send_notification_pmsg(This, music_time, This->notification_segment,
                 GUID_NOTIFICATION_SEGMENT, DMUS_NOTIFICATION_SEGABORT, (IUnknown *)entry->state)))
             ERR("Failed to send DMUS_NOTIFICATION_SEGABORT, hr %#lx\n", hr);
@@ -759,6 +765,11 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
         list_remove(&entry->entry);
         free(entry);
     }
+
+    /* WINESKIN: a stopped primary segment leaves the PChannels with their controllers reset, the sustain pedal
+       up first: its sounding notes are turned off above, and a note held by the pedal would ring on until the
+       next primary segment (performance_reset_controllers()) */
+    if (primary_stopped && (state || segment)) performance_reset_controllers(This, music_time);
 
     if (!state && !segment)
     {
@@ -2521,6 +2532,11 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
         return S_OK;
 
     case DMUS_PMSGT_INTERNAL_SEGMENT_END:
+        /* WINESKIN: a primary segment that plays to its end leaves the PChannels with their controllers reset,
+           as a stopped one does (performance_Stop()): a piece that ends with its sustain pedal down */
+        if (This->primary_segment && !segment_state_was_stopped((IDirectMusicSegmentState *)msg->punkUser)
+                && segment_state_has_segment((IDirectMusicSegmentState *)msg->punkUser, This->primary_segment))
+            performance_reset_controllers(This, msg->mtTime);
         if (FAILED(hr = segment_state_end_play((IDirectMusicSegmentState *)msg->punkUser,
                 (IDirectMusicPerformance8 *)performance)))
             WARN("Failed to end segment state %p, hr %#lx\n", msg->punkUser, hr);

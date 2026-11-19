@@ -575,6 +575,13 @@ BOOL segment_state_is_playing(IDirectMusicSegmentState *iface)
     return !This->stopped && (This->actual_repeats || This->played < This->end_point);
 }
 
+/* WINESKIN: whether the segment state was stopped (Stop, StopEx) rather than played to its end */
+BOOL segment_state_was_stopped(IDirectMusicSegmentState *iface)
+{
+    struct segment_state *This = impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface);
+    return This->stopped;
+}
+
 BOOL segment_state_has_segment(IDirectMusicSegmentState *iface, IDirectMusicSegment *segment)
 {
     struct segment_state *This = impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface);
