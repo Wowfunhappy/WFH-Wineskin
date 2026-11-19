@@ -66,7 +66,7 @@ NTSYSAPI void ntdll_add_terminate_drain( void (*func)(void) );
 /* WINESKIN: on macOS setjmp() also saves the signal mask and the alternate stack's state, two system
  * calls at every __TRY (each NtWriteFile has one); the signal handler returns to the jump after the
  * kernel has restored them (signal_x86_64.c, signal_i386.c), so _setjmp() and _longjmp() are enough. */
-#ifdef __APPLE__
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__))
 #define __wine_unix_setjmp _setjmp
 #else
 #define __wine_unix_setjmp setjmp
