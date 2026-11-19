@@ -544,6 +544,25 @@ static BOOL create_or_open_setupapi_device_info(HDEVINFO set, const WCHAR *devic
     return SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, sp_device );
 }
 
+/* WINESKIN: whether the IDs the bus reports differ from those stored for the device (see enumerate_new_device) */
+static BOOL device_ids_changed( DEVICE_OBJECT *device, HDEVINFO set, SP_DEVINFO_DATA *sp_device,
+                                BUS_QUERY_ID_TYPE type, DWORD property )
+{
+    WCHAR stored[1024];
+    DWORD size = 0, len;
+    BOOL changed;
+    WCHAR *ids;
+
+    if (get_device_id( device, type, &ids ) || !ids) return FALSE;
+    len = sizeof_multiszW( ids ) * sizeof(WCHAR);
+    if (!SetupDiGetDeviceRegistryPropertyW( set, sp_device, property, NULL, (BYTE *)stored, sizeof(stored), &size ))
+        changed = GetLastError() != ERROR_INSUFFICIENT_BUFFER;
+    else
+        changed = size != len || memcmp( stored, ids, len );
+    ExFreePool( ids );
+    return changed;
+}
+
 static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OBJECT *parent_device )
 {
     static const WCHAR infpathW[] = {'I','n','f','P','a','t','h',0};
@@ -621,6 +640,15 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OB
         if (!RegQueryValueExW( key, infpathW, NULL, NULL, NULL, NULL ))
             need_driver = FALSE;
         RegCloseKey( key );
+    }
+    /* WINESKIN: a device whose bus reports other hardware or compatible IDs than those its driver was
+       chosen for is installed again, as Windows does (a newer bus driver that makes a controller an
+       XInput gamepad: the driver for the new compatible ID takes over) */
+    if (!need_driver && (device_ids_changed( device, set, &sp_device, BusQueryHardwareIDs, SPDRP_HARDWAREID ) ||
+                         device_ids_changed( device, set, &sp_device, BusQueryCompatibleIDs, SPDRP_COMPATIBLEIDS )))
+    {
+        TRACE( "IDs of device %s changed, installing its driver again.\n", debugstr_w(device_instance_id) );
+        need_driver = TRUE;
     }
 
     if (!SetupDiGetDeviceRegistryPropertyW( set, &sp_device, SPDRP_CAPABILITIES, NULL, (BYTE *)&cm_devcaps_prev,
