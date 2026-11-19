@@ -1333,8 +1333,18 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         mouse_device_create();
         keyboard_device_create();
 
+        /* WINESKIN: a bus that can't start (macOS has neither SDL nor udev) counts as disabled, so that
+           gamepads come from the bus that runs (is_hidraw_enabled prefers hidraw when both are off): on
+           macOS a gamepad the IOHID bus finds was ignored unless it was on a list of known devices */
+        // if (!sdl_driver_init()) options.disable_input = TRUE;
+        // udev_driver_init();
         if (!sdl_driver_init()) options.disable_input = TRUE;
-        udev_driver_init();
+        else if (!options.disable_sdl)
+        {
+            sdl_bus_free_mappings(&options);
+            options.disable_sdl = TRUE;
+        }
+        if (udev_driver_init()) options.disable_input = TRUE;
         iohid_driver_init();
 
         irp->IoStatus.Status = STATUS_SUCCESS;
