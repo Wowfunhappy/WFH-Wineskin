@@ -86,6 +86,7 @@ extern HRESULT segment_state_tick(IDirectMusicSegmentState *iface, IDirectMusicP
 extern HRESULT segment_state_stop(IDirectMusicSegmentState *iface, IDirectMusicPerformance8 *performance);
 extern HRESULT segment_state_end_play(IDirectMusicSegmentState *iface, IDirectMusicPerformance8 *performance);
 extern BOOL segment_state_has_segment(IDirectMusicSegmentState *iface, IDirectMusicSegment *segment);
+extern BOOL segment_state_is_playing(IDirectMusicSegmentState *iface); /* WINESKIN */
 extern BOOL segment_state_has_track(IDirectMusicSegmentState *iface, DWORD track_id);
 
 extern HRESULT wave_track_create_from_chunk(IStream *stream, struct chunk_entry *parent,

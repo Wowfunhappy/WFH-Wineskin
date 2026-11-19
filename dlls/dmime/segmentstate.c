@@ -58,6 +58,7 @@ struct segment_state
     MUSIC_TIME actual_start_time;
     MUSIC_TIME end_point;
     MUSIC_TIME played;
+    BOOL stopped; /* WINESKIN: see segment_state_is_playing() */
 
     BOOL auto_download;
     DWORD repeats, actual_repeats;
@@ -504,6 +505,7 @@ HRESULT segment_state_stop(IDirectMusicSegmentState *iface, IDirectMusicPerforma
     TRACE("%p %p\n", iface, performance);
 
     This->played = This->end_point;
+    This->stopped = TRUE; /* WINESKIN */
     return performance_send_segment_end(performance, This->actual_start_time + This->played, iface, TRUE);
 }
 
@@ -524,6 +526,14 @@ HRESULT segment_state_end_play(IDirectMusicSegmentState *iface, IDirectMusicPerf
         ERR("Failed to unload segment from performance, hr %#lx\n", hr);
 
     return S_OK;
+}
+
+/* WINESKIN: whether the segment state has more to play: not stopped, with repeats left or a part of the
+ * segment not yet queued (a state whose last part is queued counts as done, as native doesn't abort it) */
+BOOL segment_state_is_playing(IDirectMusicSegmentState *iface)
+{
+    struct segment_state *This = impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface);
+    return !This->stopped && (This->actual_repeats || This->played < This->end_point);
 }
 
 BOOL segment_state_has_segment(IDirectMusicSegmentState *iface, IDirectMusicSegment *segment)

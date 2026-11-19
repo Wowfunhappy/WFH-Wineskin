@@ -1650,6 +1650,24 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
 
     EnterCriticalSection(&This->safe);
 
+    /* WINESKIN: a primary segment takes the place of the one playing, which stops (unless the new one
+       is queued after it): Game Maker 8 starts a room's music as a primary segment, and the previous
+       room's music went on under it */
+    if (primary && !(segment_flags & DMUS_SEGF_QUEUE) && This->primary_segment)
+    {
+        struct list states = LIST_INIT(states);
+        struct state_entry *entry, *next;
+
+        enum_segment_states(This, This->primary_segment, &states);
+        LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
+        {
+            if (segment_state_is_playing(entry->state)
+                    && FAILED(hr = IDirectMusicPerformance8_Stop(iface, NULL, entry->state, 0, 0)))
+                WARN("Failed to stop primary segment state %p, hr %#lx\n", entry->state, hr);
+            state_entry_destroy(entry);
+        }
+    }
+
     if (primary) performance_set_primary_segment(This, segment);
     if (control) performance_set_control_segment(This, segment);
 
