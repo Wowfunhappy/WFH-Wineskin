@@ -173,6 +173,7 @@ static HRESULT WINAPI band_Download(IDirectMusicBand *iface,
 {
     struct band *This = impl_from_IDirectMusicBand(iface);
     struct instrument_entry *entry;
+    BOOL partial = FALSE; /* WINESKIN */
     HRESULT hr = S_OK;
 
     TRACE("(%p, %p)\n", This, performance);
@@ -185,7 +186,17 @@ static HRESULT WINAPI band_Download(IDirectMusicBand *iface,
         if (FAILED(hr = instrument_entry_unload(entry))) break;
         if (!(collection = entry->collection) && !(collection = This->collection)) continue;
 
-        if (SUCCEEDED(hr = IDirectMusicCollection_GetInstrument(collection, entry->instrument.dwPatch, &instrument)))
+        /* WINESKIN: an instrument the collection doesn't have (a GS drum kit missing from the default
+           collection) is left out and the band's others are downloaded, DMUS_S_PARTIALDOWNLOAD as native
+           returns; the synthesizer plays a missing drum kit with the standard one */
+        if (FAILED(hr = IDirectMusicCollection_GetInstrument(collection, entry->instrument.dwPatch, &instrument)))
+        {
+            WARN("Instrument %#lx is not in the collection\n", entry->instrument.dwPatch);
+            partial = TRUE;
+            hr = S_OK;
+            continue;
+        }
+        /* if (SUCCEEDED(hr = IDirectMusicCollection_GetInstrument(collection, entry->instrument.dwPatch, &instrument))) */
         {
             hr = IDirectMusicPerformance_DownloadInstrument(performance, instrument, entry->instrument.dwPChannel,
                         &entry->download, NULL, 0, &entry->download_port, NULL, NULL);
@@ -196,6 +207,7 @@ static HRESULT WINAPI band_Download(IDirectMusicBand *iface,
     }
 
     if (FAILED(hr)) WARN("Failed to download instruments, hr %#lx\n", hr);
+    if (SUCCEEDED(hr) && partial) hr = DMUS_S_PARTIALDOWNLOAD; /* WINESKIN */
     return hr;
 }
 

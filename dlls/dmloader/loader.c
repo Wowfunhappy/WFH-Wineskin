@@ -24,6 +24,8 @@ static const WCHAR *system_default_gm_paths[] =
 {
     L"/usr/share/sounds/sf2/default-GM.sf2",
     L"/usr/share/soundfonts/default.sf2",
+    /* WINESKIN: the General MIDI instruments of macOS's own synthesizer (a DLS collection) */
+    L"/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls",
 };
 
 static HRESULT get_system_default_gm_path(WCHAR *path, UINT max_len)

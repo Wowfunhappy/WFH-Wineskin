@@ -1807,8 +1807,22 @@ static HRESULT WINAPI performance_CreateStandardAudioPath(IDirectMusicPerformanc
         params.dwValidParams = DMUS_PORTPARAMS_CHANNELGROUPS | DMUS_PORTPARAMS_AUDIOCHANNELS;
         params.dwChannelGroups = (pchannel_count + 15) / 16;
         params.dwAudioChannels = format.nChannels;
-        if (FAILED(hr = perf_dmport_create(This, &params)))
+        /* WINESKIN: audio paths share the performance's port, as native's standard audio paths share its
+           synthesizer: a port of its own for each would map the performance's PChannels to the newest port,
+           and the instruments segments download through the performance (Game Maker 8 makes an audio path
+           and downloads a segment for each of its MIDI pieces, then plays one) would sit in the earlier
+           ports' synthesizers while every segment plays on the last one. A port is made while the
+           PChannels the path needs aren't mapped yet. */
+        {
+            DWORD block;
+
+            for (block = 0; block < params.dwChannelGroups; block++)
+                if (!wine_rb_get(&This->channel_blocks, &block)) break;
+            if (block < params.dwChannelGroups && FAILED(hr = perf_dmport_create(This, &params)))
                 return hr;
+        }
+        /* if (FAILED(hr = perf_dmport_create(This, &params)))
+                return hr; */
 
         hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
 	if (FAILED(hr))
