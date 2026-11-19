@@ -59,6 +59,9 @@ struct xinput_controller
     WCHAR device_path[MAX_PATH];
     HANDLE read_event;
     BOOL enabled;
+    /* WINESKIN: a DualShock 4 or DualSense (winexinput passes its own reports): right stick on Z/Rz,
+       triggers on Rx/Ry, PlayStation button order, hat 0-7 */
+    BOOL sony_layout;
 
     struct
     {
@@ -124,8 +127,34 @@ static BOOL get_current_state(UINT index, XINPUT_STATE *state)
     return state->dwPacketNumber;
 }
 
+/* WINESKIN: see sony_layout */
+static BOOL is_sony_layout_path(const WCHAR *path)
+{
+    WCHAR upper[MAX_PATH], *id;
+    WORD pid;
+
+    lstrcpynW(upper, path, MAX_PATH);
+    wcsupr(upper);
+    if (!(id = wcsstr(upper, L"VID_054C&PID_"))) return FALSE;
+    pid = wcstoul(id + 13, NULL, 16);
+    return pid == 0x05c4 || pid == 0x09cc || pid == 0x0ba0 || pid == 0x0ce6 || pid == 0x0df2;
+}
+
 static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)
 {
+    if (controller->sony_layout) /* WINESKIN */
+    {
+        switch (usage)
+        {
+        case HID_USAGE_GENERIC_X: controller->hid.lx_caps = *caps; break;
+        case HID_USAGE_GENERIC_Y: controller->hid.ly_caps = *caps; break;
+        case HID_USAGE_GENERIC_Z: controller->hid.rx_caps = *caps; break;
+        case HID_USAGE_GENERIC_RZ: controller->hid.ry_caps = *caps; break;
+        case HID_USAGE_GENERIC_RX: controller->hid.lt_caps = *caps; break;
+        case HID_USAGE_GENERIC_RY: controller->hid.rt_caps = *caps; break;
+        }
+        return;
+    }
     switch (usage)
     {
     case HID_USAGE_GENERIC_X: controller->hid.lx_caps = *caps; break;
@@ -368,6 +397,7 @@ static BOOL controller_init(struct xinput_controller *controller, PHIDP_PREPARSE
     XINPUT_STATE state = {0};
 
     controller->hid.caps = *caps;
+    controller->sony_layout = is_sony_layout_path(device_path); /* WINESKIN */
     if (!(controller->hid.feature_report_buf = calloc(1, controller->hid.caps.FeatureReportByteLength))) goto failed;
     if (!controller_check_caps(controller, device, preparsed)) goto failed;
 
@@ -641,6 +671,14 @@ static void read_controller_state(struct xinput_controller *controller)
     state.Gamepad.wButtons = 0;
     for (i = 0; i < button_length; i++)
     {
+        /* WINESKIN: Square, Cross, Circle, Triangle, L1, R1, L2, R2, Share, Options, L3, R3, PS to the order
+           below (L2/R2 are the triggers) */
+        static const BYTE sony_buttons[] = {0, 3, 1, 2, 4, 5, 6, 0, 0, 7, 8, 9, 10};
+        if (controller->sony_layout)
+        {
+            if (buttons[i] == 13) state.Gamepad.wButtons |= XINPUT_GAMEPAD_GUIDE;
+            buttons[i] = buttons[i] < ARRAY_SIZE(sony_buttons) ? sony_buttons[buttons[i]] : 0;
+        }
         switch (buttons[i])
         {
         case 1: state.Gamepad.wButtons |= XINPUT_GAMEPAD_A; break;
@@ -663,7 +701,7 @@ static void read_controller_state(struct xinput_controller *controller)
 
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_HATSWITCH returned %#lx\n", status);
-    else switch (value)
+    else switch (controller->sony_layout ? (value <= 7 ? value + 1 : 0) : value) /* WINESKIN: see sony_layout */
     {
     /* 8 1 2
      * 7 0 3
@@ -686,20 +724,22 @@ static void read_controller_state(struct xinput_controller *controller)
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Y, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_Y returned %#lx\n", status);
     else state.Gamepad.sThumbLY = scale_value(value, &controller->hid.ly_caps, -32768, 32767);
+    if (controller->sony_layout) state.Gamepad.sThumbLY = -1 - state.Gamepad.sThumbLY; /* WINESKIN: Sony Y grows down */
 
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RX, &value, controller->hid.preparsed, report_buf, report_len);
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_Z : HID_USAGE_GENERIC_RX, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_RX returned %#lx\n", status);
     else state.Gamepad.sThumbRX = scale_value(value, &controller->hid.rx_caps, -32768, 32767);
 
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RY, &value, controller->hid.preparsed, report_buf, report_len);
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_RZ : HID_USAGE_GENERIC_RY, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_RY returned %#lx\n", status);
     else state.Gamepad.sThumbRY = scale_value(value, &controller->hid.ry_caps, -32768, 32767);
+    if (controller->sony_layout) state.Gamepad.sThumbRY = -1 - state.Gamepad.sThumbRY; /* WINESKIN: Sony Y grows down */
 
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RZ, &value, controller->hid.preparsed, report_buf, report_len);
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_RY : HID_USAGE_GENERIC_RZ, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_RZ returned %#lx\n", status);
     else state.Gamepad.bRightTrigger = scale_value(value, &controller->hid.rt_caps, 0, 255);
 
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Z, &value, controller->hid.preparsed, report_buf, report_len);
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_RX : HID_USAGE_GENERIC_Z, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_Z returned %#lx\n", status);
     else state.Gamepad.bLeftTrigger = scale_value(value, &controller->hid.lt_caps, 0, 255);
 

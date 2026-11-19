@@ -159,6 +159,8 @@ struct func_device
     HIDP_VALUE_CAPS ry_caps;
     HIDP_VALUE_CAPS rt_caps;
     HIDP_DEVICE_DESC device_desc;
+    /* WINESKIN: a DualShock 4 or DualSense: right stick on Z/Rz, triggers on Rx/Ry, PlayStation button order */
+    BOOL sony_layout;
 
     /* everything below requires holding the cs */
     CRITICAL_SECTION cs;
@@ -214,25 +216,42 @@ static void translate_report_to_xinput_state(struct func_device *fdo)
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Y,
                                 &ly, preparsed, fdo->report_buf, fdo->report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue y returned %#lx\n", status);
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Z,
+    /* WINESKIN: see sony_layout */
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0,
+                                fdo->sony_layout ? HID_USAGE_GENERIC_RX : HID_USAGE_GENERIC_Z,
                                 &lt, preparsed, fdo->report_buf, fdo->report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue z returned %#lx\n", status);
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RX,
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0,
+                                fdo->sony_layout ? HID_USAGE_GENERIC_Z : HID_USAGE_GENERIC_RX,
                                 &rx, preparsed, fdo->report_buf, fdo->report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue rx returned %#lx\n", status);
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RY,
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0,
+                                fdo->sony_layout ? HID_USAGE_GENERIC_RZ : HID_USAGE_GENERIC_RY,
                                 &ry, preparsed, fdo->report_buf, fdo->report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue ry returned %#lx\n", status);
-    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_RZ,
+    status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0,
+                                fdo->sony_layout ? HID_USAGE_GENERIC_RY : HID_USAGE_GENERIC_RZ,
                                 &rt, preparsed, fdo->report_buf, fdo->report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue rz returned %#lx\n", status);
 
+    /* WINESKIN: a PlayStation hat counts 0 (up) to 7, 8 when centred */
+    if (fdo->sony_layout) hat = hat <= 7 ? hat + 1 : 0;
     if (hat < 1 || hat > 8) fdo->xinput_state.buttons = 0;
     else fdo->xinput_state.buttons = hat << 10;
     for (i = 0; i < count; i++)
     {
-        if (usages[i] < 1 || usages[i] > 10) continue;
-        fdo->xinput_state.buttons |= (1 << (usages[i] - 1));
+        /* WINESKIN: PlayStation buttons (Square, Cross, Circle, Triangle, L1, R1, L2, R2, Share, Options,
+           L3, R3) to the XInput order (A, B, X, Y, LB, RB, Back, Start, LS, RS); L2/R2 are the triggers */
+        static const BYTE sony_to_xinput[] = {0, 3, 1, 2, 4, 5, 6, 0, 0, 7, 8, 9, 10};
+        USAGE usage = usages[i];
+
+        if (fdo->sony_layout)
+        {
+            if (usage < 1 || usage > 12 || !sony_to_xinput[usage]) continue;
+            usage = sony_to_xinput[usage];
+        }
+        if (usage < 1 || usage > 10) continue;
+        fdo->xinput_state.buttons |= (1 << (usage - 1));
     }
     fdo->xinput_state.lx_axis = scale_value(lx, &fdo->lx_caps, 0, 65535);
     fdo->xinput_state.ly_axis = 65535 - scale_value(ly, &fdo->ly_caps, 0, 65535);
@@ -634,6 +653,19 @@ static NTSTATUS sync_ioctl(DEVICE_OBJECT *device, DWORD code, void *in_buf, DWOR
 
 static void check_value_caps(struct func_device *fdo, USHORT usage, HIDP_VALUE_CAPS *caps)
 {
+    if (fdo->sony_layout) /* WINESKIN */
+    {
+        switch (usage)
+        {
+        case HID_USAGE_GENERIC_X: fdo->lx_caps = *caps; break;
+        case HID_USAGE_GENERIC_Y: fdo->ly_caps = *caps; break;
+        case HID_USAGE_GENERIC_Z: fdo->rx_caps = *caps; break;
+        case HID_USAGE_GENERIC_RZ: fdo->ry_caps = *caps; break;
+        case HID_USAGE_GENERIC_RX: fdo->lt_caps = *caps; break;
+        case HID_USAGE_GENERIC_RY: fdo->rt_caps = *caps; break;
+        }
+        return;
+    }
     switch (usage)
     {
     case HID_USAGE_GENERIC_X: fdo->lx_caps = *caps; break;
@@ -875,6 +907,12 @@ static NTSTATUS WINAPI add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *bus_devi
     fdo = device->DeviceExtension;
     fdo->base.is_fdo = TRUE;
     swprintf(fdo->base.device_id, MAX_DEVICE_ID_LEN, L"WINEXINPUT\\%s", device_id);
+    /* WINESKIN: see sony_layout */
+    if (!wcsnicmp(device_id, L"VID_054C&PID_", 13))
+    {
+        WORD pid = wcstoul(device_id + 13, NULL, 16);
+        fdo->sony_layout = pid == 0x05c4 || pid == 0x09cc || pid == 0x0ba0 || pid == 0x0ce6 || pid == 0x0df2;
+    }
 
     fdo->bus_device = bus_device;
     wcscpy(fdo->instance_id, instance_id);

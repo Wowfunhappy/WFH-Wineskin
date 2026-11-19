@@ -439,7 +439,12 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
     if (IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad) ||
        IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick))
     {
-        if (is_xbox_gamepad(desc.vid, desc.pid))
+        /* WINESKIN: a DualShock 4 or DualSense is an XInput gamepad too (winexinput maps its layout):
+           macOS has no Xbox controller driver, and controllers with an XInput mode on Windows
+           (8BitDo's) present themselves as a DualShock 4 on the Mac */
+        // if (is_xbox_gamepad(desc.vid, desc.pid))
+        if (is_xbox_gamepad(desc.vid, desc.pid) || is_dualshock4_gamepad(desc.vid, desc.pid) ||
+            is_dualsense_gamepad(desc.vid, desc.pid))
             desc.is_gamepad = TRUE;
     }
 
