@@ -1719,6 +1719,29 @@ static void add_voice_connections(fluid_voice_t *fluid_voice, const CONNECTIONLI
     }
 }
 
+/* WINESKIN: native keeps its own concave key-on velocity to gain curve whatever an instrument's
+ * articulation says (tests/dmsynth.c, "velocity -> gain"). macOS's DLS collection states that
+ * connection in its DLS level 1 articulations (-96 dB, concave), which as a FluidSynth modulator
+ * became a linear gain boost: every note played at the voice gain limit and the mix clipped. */
+static void add_downloaded_voice_connections(fluid_voice_t *fluid_voice, const CONNECTIONLIST *list,
+        const CONNECTION *connections)
+{
+    UINT i;
+
+    for (i = 0; i < list->cConnections; i++)
+    {
+        const CONNECTION *conn = connections + i;
+
+        if (conn->usSource == CONN_SRC_KEYONVELOCITY && conn->usControl == CONN_SRC_NONE
+                && conn->usDestination == CONN_DST_GAIN)
+            continue;
+
+        if (set_gen_from_connection(fluid_voice, conn)) continue;
+
+        add_mod_from_connection(fluid_voice, conn);
+    }
+}
+
 static void set_default_voice_connections(fluid_voice_t *fluid_voice)
 {
     const CONNECTION connections[] =
@@ -1932,9 +1955,11 @@ static int play_region(struct synth *synth, struct instrument *instrument, struc
     fluid_voice_gen_set(fluid_voice, GEN_OVERRIDEROOTKEY, region->wave_sample.usUnityNote);
     fluid_voice_gen_set(fluid_voice, GEN_FINETUNE, region->wave_sample.sFineTune);
     LIST_FOR_EACH_ENTRY(articulation, &instrument->articulations, struct articulation, entry)
-        add_voice_connections(fluid_voice, &articulation->list, articulation->connections);
+        /* add_voice_connections(fluid_voice, &articulation->list, articulation->connections); */
+        add_downloaded_voice_connections(fluid_voice, &articulation->list, articulation->connections); /* WINESKIN */
     LIST_FOR_EACH_ENTRY(articulation, &region->articulations, struct articulation, entry)
-        add_voice_connections(fluid_voice, &articulation->list, articulation->connections);
+        /* add_voice_connections(fluid_voice, &articulation->list, articulation->connections); */
+        add_downloaded_voice_connections(fluid_voice, &articulation->list, articulation->connections); /* WINESKIN */
     fluid_voice_gen_incr(voice->fluid_voice, GEN_ATTENUATION,
             region->wave_sample.lAttenuation / -65536.);
     /* Unlike FluidSynth, native applies the gain limit after the panning. At

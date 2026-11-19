@@ -2691,7 +2691,8 @@ static void test_dls(void)
     midi.messages[0] = make_note_on(0, 0, 60, 64);
     envelope = default_volume_envelope;
     envelope.gain -= 119.;
-    check_volume_envelope(synth, &download, &midi, &envelope, TRUE);
+    /* check_volume_envelope(synth, &download, &midi, &envelope, TRUE); */
+    check_volume_envelope(synth, &download, &midi, &envelope, FALSE); /* WINESKIN */
 
     /* CC7 -> gain */
 
