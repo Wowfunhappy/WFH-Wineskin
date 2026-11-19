@@ -1729,6 +1729,43 @@ static HRESULT WINAPI performance_InitAudio(IDirectMusicPerformance8 *iface, IDi
     return S_OK;
 }
 
+/* WINESKIN: the PChannels start a primary segment with their controllers reset (sustain pedal up, then
+ * Reset All Controllers: modulation, expression, pitch bend...), sent to the ports just before the segment's
+ * start. Native gives each audio path PChannels of its own, and a piece starts on channels nothing has
+ * touched; the audio paths here share theirs, and a piece stopped with its sustain pedal down (one of
+ * Kirby's) or a pitch bend held would leave it on the next piece's notes. */
+static void performance_reset_controllers(struct performance *This, MUSIC_TIME music_time)
+{
+    static const UINT event_size = sizeof(DMUS_EVENTHEADER) + sizeof(DWORD);
+    DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = 2 * event_size};
+    struct channel_block *block;
+    REFERENCE_TIME time;
+    UINT i;
+
+    if (!This->dmusic || FAILED(IDirectMusicPerformance8_MusicToReferenceTime(&This->IDirectMusicPerformance8_iface,
+            music_time, &time)))
+        return;
+    time -= 1;
+
+    WINE_RB_FOR_EACH_ENTRY(block, &This->channel_blocks, struct channel_block, entry)
+    {
+        for (i = 0; i < ARRAY_SIZE(block->channels); i++)
+        {
+            struct channel *channel = &block->channels[i];
+            IDirectMusicBuffer *buffer;
+
+            if (!channel->port) continue;
+            if (FAILED(IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL))) return;
+            if (SUCCEEDED(IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
+                    MIDI_CONTROL_CHANGE | channel->midi_channel | (0x40 << 8))) /* sustain pedal up */
+                    && SUCCEEDED(IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
+                    MIDI_CONTROL_CHANGE | channel->midi_channel | (0x79 << 8)))) /* reset all controllers */
+                IDirectMusicPort_PlayBuffer(channel->port, buffer);
+            IDirectMusicBuffer_Release(buffer);
+        }
+    }
+}
+
 static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface, IUnknown *source,
         WCHAR *segment_name, IUnknown *transition, DWORD segment_flags, INT64 start_time,
         IDirectMusicSegmentState **segment_state, IUnknown *from, IUnknown *audio_path)
@@ -1773,8 +1810,14 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
     if (primary) performance_set_primary_segment(This, segment);
     if (control) performance_set_control_segment(This, segment);
 
-    if ((!(music_time = start_time) && FAILED(hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time)))
-            || FAILED(hr = segment_state_create(segment, music_time, iface, &state)))
+    /* if ((!(music_time = start_time) && FAILED(hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time)))
+            || FAILED(hr = segment_state_create(segment, music_time, iface, &state))) */
+    /* WINESKIN: see performance_reset_controllers() */
+    hr = S_OK;
+    if (!(music_time = start_time)) hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time);
+    if (SUCCEEDED(hr) && primary && !(segment_flags & DMUS_SEGF_QUEUE))
+        performance_reset_controllers(This, music_time);
+    if (FAILED(hr) || FAILED(hr = segment_state_create(segment, music_time, iface, &state)))
     {
         if (primary) performance_set_primary_segment(This, NULL);
         if (control) performance_set_control_segment(This, NULL);
