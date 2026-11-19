@@ -361,6 +361,37 @@ static int midi_seqtrack_item_compare(const void *a, const void *b)
     return item_a->mtTime > item_b->mtTime ? 1 : -1;
 }
 
+/* WINESKIN: sorts the items by time keeping the file's order of the items at one time (qsort doesn't): a
+ * MIDI file sets a registered parameter with control changes at one time, CC 101 and 100 selecting it
+ * before CC 6 and 38 give its value, and in another order the value goes to the previous selection (Kirby's
+ * music sets its pitch bend range to 12 semitones that way; without it, its bends would play at the
+ * 2 semitone default) */
+static void midi_seqtrack_items_sort(DMUS_IO_SEQ_ITEM *items, UINT count)
+{
+    DMUS_IO_SEQ_ITEM *tmp, *src = items, *dst;
+    UINT width, i;
+
+    if (count < 2 || !(tmp = malloc(count * sizeof(*tmp)))) return;
+    dst = tmp;
+
+    for (width = 1; width < count; width *= 2)
+    {
+        for (i = 0; i < count; i += 2 * width)
+        {
+            UINT left = i, mid = min(i + width, count), right = min(i + 2 * width, count), l = left, r = mid, k = left;
+
+            while (l < mid && r < right)
+                dst[k++] = midi_seqtrack_item_compare(&src[r], &src[l]) < 0 ? src[r++] : src[l++];
+            while (l < mid) dst[k++] = src[l++];
+            while (r < right) dst[k++] = src[r++];
+        }
+        { DMUS_IO_SEQ_ITEM *swap = src; src = dst; dst = swap; }
+    }
+
+    if (src != items) memcpy(items, src, count * sizeof(*items));
+    free(tmp);
+}
+
 static HRESULT midi_parser_parse(struct midi_parser *parser, IDirectMusicSegment8 *segment)
 {
     WORD i = 0;
@@ -490,7 +521,8 @@ static HRESULT midi_parser_parse(struct midi_parser *parser, IDirectMusicSegment
     LIST_FOR_EACH_ENTRY(item, &parser->seqtrack_items, struct midi_seqtrack_item, entry)
         seq_items[i++] = item->item;
     sequence_track_set_items(parser->seqtrack, seq_items, parser->seqtrack_items_count);
-    qsort(seq_items, parser->seqtrack_items_count, sizeof(DMUS_IO_SEQ_ITEM), midi_seqtrack_item_compare);
+    /* qsort(seq_items, parser->seqtrack_items_count, sizeof(DMUS_IO_SEQ_ITEM), midi_seqtrack_item_compare); */
+    midi_seqtrack_items_sort(seq_items, parser->seqtrack_items_count); /* WINESKIN */
 
     music_length = (ULONGLONG)music_length * DMUS_PPQ / parser->division + 1;
     if (collection)
