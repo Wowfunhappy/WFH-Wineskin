@@ -1884,7 +1884,13 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
         *(--stack) = (DWORD)data->jmp_buf;
         *(--stack) = 0xdeadbabe;  /* return address */
         ESP_sig(sigcontext) = (DWORD)stack;
+#ifdef __APPLE__
+        /* WINESKIN: __TRY saves no signal state on macOS (wine/unixlib.h); returning from the handler
+           restores the thread's */
+        EIP_sig(sigcontext) = (DWORD)_longjmp;
+#else
         EIP_sig(sigcontext) = (DWORD)longjmp;
+#endif
         data->jmp_buf = NULL;
         return TRUE;
     }

@@ -2073,7 +2073,13 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
         TRACE_(seh)( "returning to handler\n" );
         RDI_sig(sigcontext) = (ULONG_PTR)data->jmp_buf;
         RSI_sig(sigcontext) = 1;
+#ifdef __APPLE__
+        /* WINESKIN: __TRY saves no signal state on macOS (wine/unixlib.h); returning from the handler
+           restores the thread's */
+        RIP_sig(sigcontext) = (ULONG_PTR)_longjmp;
+#else
         RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
+#endif
         data->jmp_buf = NULL;
         return TRUE;
     }
