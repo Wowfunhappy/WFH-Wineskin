@@ -3916,10 +3916,21 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetFilePointerEx( HANDLE file, LARGE_INTEGER dista
         pos = info.CurrentByteOffset.QuadPart + distance.QuadPart;
         break;
     case FILE_END:
+    {
+        /* WINESKIN: one call to ntdll (one system call) for a seek that the file system can do directly;
+           programs that append to a log seek to its end before each write. Anything it refuses (a
+           negative result, a handle without a seekable fd) takes the general path below. */
+        info.CurrentByteOffset.QuadPart = distance.QuadPart;
+        if (!NtSetInformationFile( file, &io, &info, sizeof(info), FileWineskinPositionFromEnd ))
+        {
+            if (newpos) newpos->QuadPart = info.CurrentByteOffset.QuadPart;
+            return TRUE;
+        }
         if (NtQueryInformationFile( file, &io, &eof, sizeof(eof), FileStandardInformation ))
             goto error;
         pos = eof.EndOfFile.QuadPart + distance.QuadPart;
         break;
+    }
     default:
         SetLastError( ERROR_INVALID_PARAMETER );
         return FALSE;

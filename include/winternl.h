@@ -1413,7 +1413,9 @@ typedef enum _FILE_INFORMATION_CLASS {
     FileMupProviderInfo = 83,
     FileMaximumInformation,
 #ifdef __WINESRC__
-    WineFileUnixNameInformation = 1000
+    WineFileUnixNameInformation = 1000,
+    /* WINESKIN: NtSetInformationFile, a FILE_POSITION_INFORMATION counted from the end of the file */
+    FileWineskinPositionFromEnd = 1001
 #endif
 } FILE_INFORMATION_CLASS, *PFILE_INFORMATION_CLASS;
 
