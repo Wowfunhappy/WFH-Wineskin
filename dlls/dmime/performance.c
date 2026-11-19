@@ -688,11 +688,15 @@ static void performance_flush_messages(struct performance *This, IDirectMusicSeg
     LIST_FOR_EACH_ENTRY_SAFE(message, next, &sounding, struct message, entry)
     {
         DMUS_NOTE_PMSG *note = (DMUS_NOTE_PMSG *)&message->msg;
+        /* the note-on went to the port with its time, which can be after the flush: a note-off before it
+           would leave the note sounding for good (Kirby's music stopped at a room change) */
+        MUSIC_TIME note_on_time = note->mtTime - max(1, note->mtDuration - 1) + note->nOffset;
 
         list_remove(&message->entry);
         list_init(&message->entry);
 
-        note->mtTime = notes_off_time;
+        /* note->mtTime = notes_off_time; */
+        note->mtTime = max(notes_off_time, note_on_time + 1);
         if (FAILED(hr = performance_send_midi_pmsg(This, (DMUS_PMSG *)note,
                 DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE, MIDI_NOTE_OFF, note->bMidiValue, 0)))
             WARN("Failed to turn off a flushed note, hr %#lx\n", hr);
