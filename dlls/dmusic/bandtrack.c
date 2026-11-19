@@ -134,8 +134,13 @@ static HRESULT WINAPI band_track_InitPlay(IDirectMusicTrack8 *iface,
         {
             if (entry->std_midi && !This->std_midi)
                 continue;
+            /* if (FAILED(hr = IDirectMusicBand_Download(entry->band, performance)))
+                return hr; */
+            /* WINESKIN: a band that can't be downloaded doesn't keep its segment from playing, as on
+               native (the band track test plays a segment on a performance that has no port to
+               download to); with no port or a missing instrument, the notes play on what's there */
             if (FAILED(hr = IDirectMusicBand_Download(entry->band, performance)))
-                return hr;
+                WARN("Failed to download band %p, hr %#lx\n", entry->band, hr);
         }
     }
 
