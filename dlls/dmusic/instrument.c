@@ -303,8 +303,31 @@ static HRESULT parse_art1_chunk(struct instrument *This, IStream *stream, struct
     articulation->list = list;
 
     size = sizeof(CONNECTION) * list.cConnections;
+    /* if (FAILED(hr = stream_read(stream, articulation->connections, size))) free(articulation);
+    else list_add_tail(articulations, &articulation->entry); */
     if (FAILED(hr = stream_read(stream, articulation->connections, size))) free(articulation);
-    else list_add_tail(articulations, &articulation->entry);
+    else
+    {
+        /* WINESKIN: macOS's DLS collection (gs_instruments.dls) gives the destinations in tenths of a
+           percent (pan, sustain levels) unscaled: 1000 for a sustain of 100%, -267 for a pan of -26.7%,
+           where the format, and Microsoft's gm.dls, has them 16.16 (65536000, -17498112). Read as
+           16.16, its organs, strings and brass would fall silent after the attack and every instrument
+           would sit in the middle. A value of at most 1000 tenths of a percent in magnitude is taken
+           unscaled: 16.16, it would be under 0.016%. */
+        UINT i;
+
+        for (i = 0; i < list.cConnections; i++)
+        {
+            CONNECTION *conn = &articulation->connections[i];
+
+            if ((conn->usDestination == CONN_DST_PAN || conn->usDestination == CONN_DST_EG1_SUSTAINLEVEL
+                    || conn->usDestination == CONN_DST_EG2_SUSTAINLEVEL)
+                    && conn->lScale && conn->lScale >= -1000 && conn->lScale <= 1000)
+                conn->lScale *= 65536;
+        }
+
+        list_add_tail(articulations, &articulation->entry);
+    }
 
     return hr;
 }

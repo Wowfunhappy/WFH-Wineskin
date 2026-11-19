@@ -1722,7 +1722,7 @@ static void add_voice_connections(fluid_voice_t *fluid_voice, const CONNECTIONLI
 /* WINESKIN: native keeps its own concave key-on velocity to gain curve whatever an instrument's
  * articulation says (tests/dmsynth.c, "velocity -> gain"). macOS's DLS collection states that
  * connection in its DLS level 1 articulations (-96 dB, concave), which as a FluidSynth modulator
- * became a linear gain boost: every note played at the voice gain limit and the mix clipped. */
+ * would be a linear gain boost: every note at the voice gain limit and the mix clipping. */
 static void add_downloaded_voice_connections(fluid_voice_t *fluid_voice, const CONNECTIONLIST *list,
         const CONNECTION *connections)
 {

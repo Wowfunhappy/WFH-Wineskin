@@ -648,7 +648,7 @@ static BOOL message_needs_flushing(struct message *message, IDirectMusicSegmentS
 /* WINESKIN: notes_off: a flushed note whose note-on is played (the message waits for its note-off) is
  * turned off at music time notes_off_time, as native's output tool turns off the notes of flushed
  * messages; a segment stopped while it plays leaves no notes sounding (Game Maker 8 stops a room's
- * music for the next one's, and the old music's held notes went on under it) */
+ * music for the next one's, and a held note of the old music would sound under the new) */
 static void performance_flush_messages(struct performance *This, IDirectMusicSegmentState *state,
         BOOL notes_off, MUSIC_TIME notes_off_time)
 {
@@ -1651,8 +1651,8 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
     EnterCriticalSection(&This->safe);
 
     /* WINESKIN: a primary segment takes the place of the one playing, which stops (unless the new one
-       is queued after it): Game Maker 8 starts a room's music as a primary segment, and the previous
-       room's music went on under it */
+       is queued after it): Game Maker 8 starts a room's music as a primary segment and relies on the
+       previous room's music stopping */
     if (primary && !(segment_flags & DMUS_SEGF_QUEUE) && This->primary_segment)
     {
         struct list states = LIST_INIT(states);
