@@ -539,6 +539,12 @@ HRESULT segment_state_stop(IDirectMusicSegmentState *iface, IDirectMusicPerforma
 
     This->played = This->end_point;
     This->stopped = TRUE; /* WINESKIN */
+    {
+        /* WINESKIN: see wave_track_stop() */
+        struct track_entry *entry;
+        LIST_FOR_EACH_ENTRY(entry, &This->tracks, struct track_entry, entry)
+            wave_track_stop(entry->track);
+    }
     return performance_send_segment_end(performance, This->actual_start_time + This->played, iface, TRUE);
 }
 

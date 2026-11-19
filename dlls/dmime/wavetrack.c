@@ -435,6 +435,29 @@ static const IDirectMusicTrack8Vtbl dmtrack8_vtbl = {
     wave_track_Join
 };
 
+/* WINESKIN: a segment state stopped (Stop, StopEx) stops the waves of its wave tracks, rewound: Game Maker 8
+ * stops a sound with StopEx, and the sound's wave would otherwise play on to its end */
+void wave_track_stop(IDirectMusicTrack *iface)
+{
+    struct wave_track *This;
+    struct wave_part *part;
+    struct wave_item *item;
+
+    if (!iface || iface->lpVtbl != (void *)&dmtrack8_vtbl) return;
+    This = impl_from_IDirectMusicTrack8((IDirectMusicTrack8 *)iface);
+
+    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
+    {
+        LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
+        {
+            if (!item->buffer) continue;
+            IDirectSoundBuffer_Stop(item->buffer);
+            IDirectSoundBuffer_SetCurrentPosition(item->buffer, 0);
+        }
+    }
+}
+
+
 static HRESULT parse_wave_item(struct wave_part *part, IStream *stream, struct chunk_entry *wavi)
 {
     struct chunk_entry wave = {.parent = wavi};

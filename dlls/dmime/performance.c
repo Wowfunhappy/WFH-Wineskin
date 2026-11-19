@@ -2456,6 +2456,8 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
     }
 
     case DMUS_PMSGT_WAVE:
+        /* WINESKIN: a wave plays from its start, a wave played again while it plays too */
+        IDirectSoundBuffer_SetCurrentPosition((IDirectSoundBuffer *)msg->punkUser, 0);
         if (FAILED(hr = IDirectSoundBuffer_Play((IDirectSoundBuffer *)msg->punkUser, 0, 0, 0)))
             WARN("Failed to play wave buffer, hr %#lx\n", hr);
         break;
