@@ -479,13 +479,15 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
  * target, the time the command stream took to issue its runs: a query's time runs from the GPU
  * reaching its start to the GPU reaching its end, so a run the command stream issues slowly, waiting
  * in between, shows that wait as GPU time. Clears and copies between the runs are in
- * no query; each OpenCL batch is a run of its own. */
-#define GPU_TIMES_MAX_PASSES 256
+ * no query; each OpenCL batch is a run of its own. WINESKIN_GPU_TIMES=draws times each draw on its own
+ * and adds the times up by vertex and pixel shader instead, naming the shaders by the pointers a frame
+ * dump names their byte code by (vs-<pointer>.dxbc, ps-<pointer>.dxbc). */
+#define GPU_TIMES_MAX_PASSES 4096
 #define GPU_TIMES_INTERVAL 240
 
 static struct
 {
-    int enabled; /* 0: not looked up, 1: on, -1: off */
+    int enabled; /* 0: not looked up, 1: on, 2: by draw, -1: off */
     unsigned int frame, pass_count;
     bool query_open;
     LONGLONG frame_start;
@@ -495,6 +497,7 @@ static struct
         unsigned int level, layer, width, height, draws;
         enum wined3d_format_id format;
         LONGLONG cpu_start, cpu_time; /* when the run's first draw was issued, and how long until the next run's */
+        const void *vs, *ps; /* with WINESKIN_GPU_TIMES=draws */
     } passes[GPU_TIMES_MAX_PASSES];
 } gpu_times;
 
@@ -519,7 +522,7 @@ void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const stru
         view = state->fb.depth_stencil;
     dump_view_target(&target, view);
     i = gpu_times.pass_count;
-    if (i && gpu_times.query_open && gpu_times.passes[i - 1].name == target.name
+    if (gpu_times.enabled != 2 && i && gpu_times.query_open && gpu_times.passes[i - 1].name == target.name
             && gpu_times.passes[i - 1].level == target.level && gpu_times.passes[i - 1].layer == target.layer)
     {
         ++gpu_times.passes[i - 1].draws;
@@ -544,6 +547,8 @@ void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const stru
     gpu_times.passes[i].draws = 1;
     gpu_times.passes[i].cpu_start = gpu_times_now();
     gpu_times.passes[i].cpu_time = 0;
+    gpu_times.passes[i].vs = state->shader[WINED3D_SHADER_TYPE_VERTEX];
+    gpu_times.passes[i].ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
     GL_EXTCALL(glBeginQuery(GL_TIME_ELAPSED, gpu_times.passes[i].query));
     gpu_times.query_open = true;
     ++gpu_times.pass_count;
@@ -583,7 +588,11 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
     LONGLONG now;
 
     if (!gpu_times.enabled)
-        gpu_times.enabled = getenv("WINESKIN_GPU_TIMES") ? 1 : -1;
+    {
+        const char *env = getenv("WINESKIN_GPU_TIMES");
+
+        gpu_times.enabled = !env ? -1 : !strcmp(env, "draws") ? 2 : 1;
+    }
     if (gpu_times.enabled < 0)
         return;
     now = gpu_times_now();
@@ -603,12 +612,15 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
             GL_EXTCALL(glGetQueryObjectui64v(gpu_times.passes[i].query, GL_QUERY_RESULT, &ns[i]));
             total += ns[i];
         }
-        /* A target's runs are added to its first. */
+        /* A target's runs are added to its first (by draw: a pair of shaders' draws, to the first). */
         for (i = 0; i < count; ++i)
         {
             for (j = 0; j < i; ++j)
             {
-                if (gpu_times.passes[j].name == gpu_times.passes[i].name && gpu_times.passes[j].draws)
+                if (gpu_times.passes[j].draws && (gpu_times.enabled == 2
+                        ? gpu_times.passes[j].name && gpu_times.passes[i].name
+                        && gpu_times.passes[j].vs == gpu_times.passes[i].vs && gpu_times.passes[j].ps == gpu_times.passes[i].ps
+                        : gpu_times.passes[j].name == gpu_times.passes[i].name))
                 {
                     ns[j] += ns[i];
                     gpu_times.passes[j].cpu_time += gpu_times.passes[i].cpu_time;
@@ -635,6 +647,11 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
             if (!gpu_times.passes[j].name)
                 MESSAGE("GPUTIMES   GPU %6.2f ms, issued in %6.2f ms: %4u OpenCL batches\n", ns[j] / 1e6,
                         gpu_times.passes[j].cpu_time * 1000.0 / freq.QuadPart, gpu_times.passes[j].draws);
+            else if (gpu_times.enabled == 2)
+                MESSAGE("GPUTIMES   GPU %6.2f ms, issued in %6.2f ms: %4u draws  vs %p ps %p, first into texture %u %s %ux%u\n",
+                        ns[j] / 1e6, gpu_times.passes[j].cpu_time * 1000.0 / freq.QuadPart, gpu_times.passes[j].draws,
+                        gpu_times.passes[j].vs, gpu_times.passes[j].ps, gpu_times.passes[j].name,
+                        debug_d3dformat(gpu_times.passes[j].format), gpu_times.passes[j].width, gpu_times.passes[j].height);
             else
             MESSAGE("GPUTIMES   GPU %6.2f ms, issued in %6.2f ms: %4u draws  texture %u %s %ux%u\n", ns[j] / 1e6,
                     gpu_times.passes[j].cpu_time * 1000.0 / freq.QuadPart, gpu_times.passes[j].draws,
