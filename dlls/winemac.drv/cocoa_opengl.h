@@ -34,6 +34,7 @@
     BOOL backingSizeEnabled;
     BOOL mpEngine, mpEngineKnown; /* WINESKIN: kCGLCEMPEngine is enabled; whether that was asked */
     uint64_t lastFlushTime; /* WINESKIN */
+    int swapInterval; /* WINESKIN */
 }
 
 @property BOOL needsUpdate;
@@ -41,6 +42,8 @@
 @property BOOL backingSizeEnabled; /* WINESKIN */
 /* WINESKIN: mach_absolute_time() of the context's last buffer swap (see wine_paceToDisplay:) */
 @property uint64_t lastFlushTime;
+/* WINESKIN: the swap interval Windows asked for (see wine_paceToDisplay:) */
+@property int swapInterval;
 
 /* WINESKIN: see cocoa_opengl.m */
 - (void) wine_paceToDisplay:(CGDirectDisplayID)display;

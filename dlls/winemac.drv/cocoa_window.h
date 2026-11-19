@@ -66,6 +66,8 @@
     BOOL enteringFullScreen;
     BOOL exitingFullScreen;
     CGDirectDisplayID fullScreenTransitionDisplay; /* WINESKIN: see wine_fullScreenTransitionDisplay */
+    CGDirectDisplayID wine_display; /* WINESKIN: see wine_display */
+    NSWindow* compositingOverlay; /* WINESKIN: see -wine_updateCompositingOverlay */
     NSRect nonFullscreenFrame;
     NSTimeInterval enteredFullScreenTime;
 
@@ -138,6 +140,9 @@
        on the main thread as the transition starts; 0 when no transition runs. Any thread. */
     - (CGDirectDisplayID) wine_fullScreenTransitionDisplay;
     - (void) wine_applicationDidBecomeActive;
+    /* WINESKIN: the display the window is on, noted on the main thread when it is shown and when its screen
+       or frame changes; 0 before it is first noted. Any thread. */
+    @property (readonly) CGDirectDisplayID wine_display;
 
     - (void) wineskin_updateShadow; /* WINESKIN */
 

@@ -328,6 +328,9 @@ static BOOL wineskin_layer_views(void)
 
     - (void) windowDidDrawContent;
 
+    - (void) wine_noteDisplay; /* WINESKIN */
+    - (void) wine_updateCompositingOverlay; /* WINESKIN */
+
 @end
 
 
@@ -1096,6 +1099,7 @@ static BOOL wineskin_layer_views(void)
     static WineWindow* causing_becomeKeyWindow;
 
     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+    @synthesize wine_display; /* WINESKIN */
     @synthesize drawnSinceShown;
     @synthesize shapeChangedSinceLastDraw;
     @synthesize usePerPixelAlpha;
@@ -1191,6 +1195,7 @@ static BOOL wineskin_layer_views(void)
         [contentViewMaskLayer release];
         CGPathRelease(wineskinShape); /* WINESKIN */
         [wineskinLayerHostView release]; /* WINESKIN */
+        [compositingOverlay release]; /* WINESKIN */
         [super dealloc];
     }
 
@@ -1958,6 +1963,8 @@ static BOOL wineskin_layer_views(void)
                     [controller updateFullscreenWindows];
                 [controller adjustWindowLevels];
             }
+            [self wine_noteDisplay]; /* WINESKIN */
+            [self wine_updateCompositingOverlay]; /* WINESKIN */
 
             if (pendingMinimize)
             {
@@ -2033,6 +2040,7 @@ static BOOL wineskin_layer_views(void)
         if (wasVisible && wasOnActiveSpace && fullscreen)
             [controller updateFullscreenWindows];
         [controller adjustWindowLevels];
+        [self wine_updateCompositingOverlay]; /* WINESKIN */
         [NSApp removeWindowsItem:self];
 
         [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
@@ -2062,6 +2070,8 @@ static BOOL wineskin_layer_views(void)
 
         [self wine_updateFullScreenSpace]; /* WINESKIN */
         [self wine_maximizeToFullScreen]; /* WINESKIN: a window shown maximized */
+        [self wine_noteDisplay]; /* WINESKIN */
+        [self wine_updateCompositingOverlay]; /* WINESKIN */
     }
 
     /* WINESKIN: a visible top-level window whose content covers a screen, as a fullscreen game's does,
@@ -2962,6 +2972,56 @@ static BOOL wineskin_layer_views(void)
         fullScreenTransitionDisplay = number ? [number unsignedIntValue] : CGMainDisplayID();
     }
 
+    /* WINESKIN: see wine_display; main thread */
+    - (void) wine_noteDisplay
+    {
+        NSNumber* number = [[[self screen] deviceDescription] objectForKey:@"NSScreenNumber"];
+        if (number) wine_display = [number unsignedIntValue];
+    }
+
+    - (void) windowDidChangeScreen:(NSNotification*)notification /* WINESKIN */
+    {
+        [self wine_noteDisplay];
+    }
+
+    /* WINESKIN: an OpenGL surface that covers its screen in a window with nothing above it is flipped to
+       the display instead of composited by the window server; then a buffer swap with swap interval 0 can
+       show part of a frame (tearing), and one with an interval waits for the display inside the
+       multithreaded OpenGL engine (see -[WineOpenGLContext wine_paceToDisplay:]). A visible window that
+       covers its screen, full screen in a Space or not, keeps a transparent one-point child window above it
+       that takes no mouse events, so the window server composites it, while PacedVerticalSync is on. Main
+       thread. */
+    - (void) wine_updateCompositingOverlay
+    {
+        BOOL covers = paced_vertical_sync && [self isVisible] && ![self isMiniaturized] &&
+                      (fullscreen || ([self styleMask] & NSWindowStyleMaskFullScreen));
+
+        if (covers && !compositingOverlay)
+        {
+            NSRect frame = [self frame];
+
+            compositingOverlay = [[NSWindow alloc] initWithContentRect:NSMakeRect(NSMinX(frame), NSMinY(frame), 1, 1)
+                                                             styleMask:NSWindowStyleMaskBorderless
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:NO];
+            [compositingOverlay setReleasedWhenClosed:NO];
+            [compositingOverlay setOpaque:NO];
+            [compositingOverlay setBackgroundColor:[NSColor clearColor]];
+            [compositingOverlay setHasShadow:NO];
+            [compositingOverlay setIgnoresMouseEvents:YES];
+            [compositingOverlay setCollectionBehavior:NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                                      NSWindowCollectionBehaviorIgnoresCycle];
+            [self addChildWindow:compositingOverlay ordered:NSWindowAbove];
+        }
+        else if (!covers && compositingOverlay)
+        {
+            [self removeChildWindow:compositingOverlay];
+            [compositingOverlay orderOut:nil];
+            [compositingOverlay release];
+            compositingOverlay = nil;
+        }
+    }
+
     /* WINESKIN: see cocoa_window.h. */
     - (void) wine_openGLContentDrawn
     {
@@ -3236,6 +3296,7 @@ static BOOL wineskin_layer_views(void)
     {
         WineApplicationController* controller = [WineApplicationController sharedController];
 
+        [self wine_updateCompositingOverlay]; /* WINESKIN */
         if (!ignore_windowDeminiaturize)
             /* [self postDidUnminimizeEvent]; */
             [self postDidUnminimizeEventFocusing:!self.disabled && !self.noForeground]; /* WINESKIN */
@@ -3302,6 +3363,8 @@ static BOOL wineskin_layer_views(void)
         /* WINESKIN: the screen's frame, whatever Windows set while it entered */
         else if (maximizedFullScreen)
             [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
+        [self wine_noteDisplay]; /* WINESKIN */
+        [self wine_updateCompositingOverlay]; /* WINESKIN */
     }
 
     - (void) windowDidExitFullScreen:(NSNotification*)notification
@@ -3357,6 +3420,7 @@ static BOOL wineskin_layer_views(void)
     {
         macdrv_event* event;
 
+        [self wine_updateCompositingOverlay]; /* WINESKIN */
         if (fullscreen && [self isOnActiveSpace])
             [[WineApplicationController sharedController] updateFullscreenWindows];
 

@@ -57,6 +57,7 @@ bool enable_app_nap = false;
 bool native_menu_bar = true; /* WINESKIN */
 bool native_file_dialogs = true; /* WINESKIN */
 bool full_screen_space = true; /* WINESKIN */
+bool paced_vertical_sync = true; /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:] */
 
 pthread_key_t macdrv_thread_data_key = 0;
 UINT64 app_icon_callback = 0;
@@ -342,6 +343,10 @@ static void setup_options(void)
     /* WINESKIN: see macdrv_context_create(). */
     if (!get_config_key(hkey, appkey, "MultithreadedOpenGL", buffer, sizeof(buffer)))
         multithreaded_opengl = IS_OPTION_TRUE(buffer[0]);
+
+    /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:]. */
+    if (!get_config_key(hkey, appkey, "PacedVerticalSync", buffer, sizeof(buffer)))
+        paced_vertical_sync = IS_OPTION_TRUE(buffer[0]);
 
     if (!get_config_key(hkey, appkey, "AllowImmovableWindows", buffer, sizeof(buffer)))
         allow_immovable_windows = IS_OPTION_TRUE(buffer[0]);

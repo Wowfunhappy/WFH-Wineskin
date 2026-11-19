@@ -125,6 +125,7 @@ struct macdrv_query;
 extern int topmost_float_inactive;
 extern bool capture_displays_for_fullscreen;
 extern bool full_screen_space; /* WINESKIN */
+extern bool paced_vertical_sync; /* WINESKIN */
 extern bool left_option_is_alt;
 extern bool right_option_is_alt;
 extern bool left_command_is_ctrl;
@@ -661,6 +662,7 @@ extern void macdrv_context_backing_size_disabled(WineOpenGLContext *c); /* WINES
 extern void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *view, CGRect r);
 extern void macdrv_update_opengl_context(WineOpenGLContext *context);
 extern void macdrv_flush_opengl_context(WineOpenGLContext *context);
+extern void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int interval); /* WINESKIN */
 
 
 /* file panels (WINESKIN) */

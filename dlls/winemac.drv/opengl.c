@@ -1208,7 +1208,15 @@ static BOOL set_swap_interval(struct macdrv_context *context, long interval)
     if (interval && !pixel_formats[context->base.attrs.format - 1].double_buffer)
         interval = 0;
 
-    err = CGLSetParameter(context->base.host_context, kCGLCPSwapInterval, (GLint*)&interval);
+    /* WINESKIN: with PacedVerticalSync the buffer swap itself doesn't wait for the display: the context
+       paces its swaps to it (-[WineOpenGLContext wine_paceToDisplay:]). */
+    macdrv_set_opengl_context_swap_interval(context->context, interval);
+    {
+        GLint host_interval = paced_vertical_sync ? 0 : interval;
+
+        err = CGLSetParameter(context->base.host_context, kCGLCPSwapInterval, &host_interval);
+    }
+    /* err = CGLSetParameter(context->base.host_context, kCGLCPSwapInterval, (GLint*)&interval); */
     if (err != kCGLNoError)
         WARN("CGLSetParameter(kCGLCPSwapInterval) failed; error %d %s\n", err, CGLErrorString(err));
     context->swap_interval = interval;

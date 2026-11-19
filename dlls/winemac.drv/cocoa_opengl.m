@@ -23,12 +23,87 @@
 
 #import "cocoa_opengl.h"
 #include <mach/mach_time.h> /* WINESKIN */
+#include <pthread.h> /* WINESKIN */
+#include <CoreVideo/CoreVideo.h> /* WINESKIN */
 #import "cocoa_window.h" /* WINESKIN */
 
 #include "cocoa_app.h"
 #include "cocoa_event.h"
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+
+WINE_DEFAULT_DEBUG_CHANNEL(macdrv); /* WINESKIN */
+
+
+/* WINESKIN: the time of a display's latest refresh, kept by a display link of its own that runs from
+   the first paced buffer swap on the display (-[WineOpenGLContext wine_paceToDisplay:]) on. */
+struct display_refresh
+{
+    CGDirectDisplayID display;
+    CVDisplayLinkRef link;
+    uint64_t last;   /* mach_absolute_time() of the latest refresh, 0 until the first */
+    uint64_t period; /* the refresh period in mach_absolute_time() units */
+};
+
+#define MAX_REFRESH_DISPLAYS 16
+static struct display_refresh display_refreshes[MAX_REFRESH_DISPLAYS];
+static unsigned int display_refresh_count;
+static pthread_mutex_t display_refresh_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static CVReturn display_refresh_callback(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *output,
+                                         CVOptionFlags flags, CVOptionFlags *flags_out, void *context)
+{
+    struct display_refresh *refresh = context;
+
+    if (now->videoTimeScale > 0 && now->videoRefreshPeriod > 0)
+    {
+        static mach_timebase_info_data_t timebase;
+        uint64_t period;
+
+        if (!timebase.denom) mach_timebase_info(&timebase);
+        period = (uint64_t)((double)now->videoRefreshPeriod / now->videoTimeScale * 1e9 * timebase.denom / timebase.numer);
+        __atomic_store_n(&refresh->period, period, __ATOMIC_RELAXED);
+        __atomic_store_n(&refresh->last, now->hostTime, __ATOMIC_RELEASE);
+    }
+    return kCVReturnSuccess;
+}
+
+/* The latest refresh of a display and the refresh period; FALSE while they aren't known. */
+static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint64_t *period)
+{
+    struct display_refresh *refresh = NULL;
+    unsigned int i;
+
+    pthread_mutex_lock(&display_refresh_mutex);
+    for (i = 0; i < display_refresh_count; i++)
+    {
+        if (display_refreshes[i].display == display)
+        {
+            refresh = &display_refreshes[i];
+            break;
+        }
+    }
+    if (!refresh && display_refresh_count < MAX_REFRESH_DISPLAYS)
+    {
+        CVDisplayLinkRef link;
+
+        if (CVDisplayLinkCreateWithCGDisplay(display, &link) == kCVReturnSuccess)
+        {
+            refresh = &display_refreshes[display_refresh_count++];
+            refresh->display = display;
+            refresh->link = link;
+            if (CVDisplayLinkSetOutputCallback(link, display_refresh_callback, refresh) != kCVReturnSuccess ||
+                CVDisplayLinkStart(link) != kCVReturnSuccess)
+                WARN("couldn't start a display link for display %u\n", display);
+        }
+    }
+    pthread_mutex_unlock(&display_refresh_mutex);
+
+    if (!refresh) return FALSE;
+    *last = __atomic_load_n(&refresh->last, __ATOMIC_ACQUIRE);
+    *period = __atomic_load_n(&refresh->period, __ATOMIC_RELAXED);
+    return *last && *period;
+}
 
 
 @interface WineOpenGLContext ()
@@ -47,6 +122,7 @@
 @synthesize latentView, needsUpdate, needsReattach;
 @synthesize backingSizeEnabled; /* WINESKIN */
 @synthesize lastFlushTime; /* WINESKIN */
+@synthesize swapInterval; /* WINESKIN */
 
     - (void) dealloc
     {
@@ -157,34 +233,56 @@
         }
     }
 
-    /* WINESKIN: while a window animates into or out of its full-screen Space, macOS shows a picture of it and
-       a buffer swap doesn't wait for the display, whatever the swap interval: a program presenting with
-       vertical sync runs at thousands of frames a second for the second and a half the animation takes. A
-       context with a swap interval waits then until its interval of display refreshes has passed since its
-       last swap, as a presentation with vertical sync does on Windows. */
+    /* WINESKIN: a context with a swap interval swaps its buffers at most once in that many refreshes of the
+       display, as a presentation with vertical sync does on Windows: before a swap it waits, if need be,
+       until that many refreshes have begun since the refresh during which it last swapped.
+
+       With PacedVerticalSync (on unless set off) this is how a swap interval works: the context's own swap
+       interval is 0. A swap with an interval makes the multithreaded OpenGL engine wait for the display
+       inside the swap, and every call that waits for the engine (glFlush() before OpenCL takes OpenGL
+       objects, queries, maps) waits with it: Sable, whose frame takes ~21 ms, runs at 30 frames a second
+       when its swaps wait for the display and at 47 paced. Paced, a frame that takes longer than a refresh
+       is shown at the next refresh after it is done. The window server composites the window (see -[WineWindow
+       wine_updateCompositingOverlay]), so a swap between refreshes shows whole frames.
+
+       Without it, the swap waits for the display itself, except while a window animates into or out of its
+       full-screen Space: macOS shows a picture of it then and a buffer swap returns at once, so a program
+       presenting with vertical sync would run at thousands of frames a second for the second and a half
+       the animation takes. */
     - (void) wine_paceToDisplay:(CGDirectDisplayID)display
     {
-        GLint interval = 0;
-        double refresh = 0;
-        CGDisplayModeRef mode;
+        int interval = self.swapInterval;
+        uint64_t last, period, allowed, now;
         mach_timebase_info_data_t timebase;
-        uint64_t period, elapsed;
 
-        if (!self.lastFlushTime || CGLGetParameter(self.CGLContextObj, kCGLCPSwapInterval, &interval) != kCGLNoError ||
-            interval <= 0)
-            return;
-        if ((mode = CGDisplayCopyDisplayMode(display)))
-        {
-            refresh = CGDisplayModeGetRefreshRate(mode);
-            CGDisplayModeRelease(mode);
-        }
-        if (refresh <= 0) refresh = 60;
+        if (interval <= 0 || !self.lastFlushTime) return;
 
         mach_timebase_info(&timebase);
-        period = (uint64_t)(interval / refresh * 1e9) * timebase.denom / timebase.numer;
-        elapsed = mach_absolute_time() - self.lastFlushTime;
-        if (elapsed < period)
-            usleep((useconds_t)((period - elapsed) * timebase.numer / timebase.denom / 1000));
+        if (get_display_refresh(display, &last, &period))
+        {
+            /* the start of the refresh during which the context last swapped */
+            int64_t since = (int64_t)(self.lastFlushTime - last);
+            int64_t refreshes = since >= 0 ? since / (int64_t)period : -((-since + (int64_t)period - 1) / (int64_t)period);
+
+            /* a quarter of a millisecond into the refresh: the swap is shown at the refresh after */
+            allowed = last + (refreshes + interval) * period + 250000ull * timebase.denom / timebase.numer;
+        }
+        else
+        {
+            double refresh = 0;
+            CGDisplayModeRef mode;
+
+            if ((mode = CGDisplayCopyDisplayMode(display)))
+            {
+                refresh = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+            }
+            if (refresh <= 0) refresh = 60;
+            allowed = self.lastFlushTime + (uint64_t)(interval / refresh * 1e9) * timebase.denom / timebase.numer;
+        }
+
+        now = mach_absolute_time();
+        if (now < allowed) mach_wait_until(allowed);
     }
 
     - (void) setView:(NSView*)newView
@@ -416,21 +514,33 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
 {
 @autoreleasepool
 {
+    WineWindow *window; /* WINESKIN */
+
     macdrv_update_opengl_context(context);
     macdrv_remote_gl_present(context); /* WINESKIN: see cocoa_remote_gl.m */
+
+    /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:]. */
+    window = (WineWindow*)[context.view window];
+    if ([window isKindOfClass:[WineWindow class]])
+    {
+        CGDirectDisplayID display = [window wine_fullScreenTransitionDisplay];
+
+        if (!display && paced_vertical_sync && !(display = window.wine_display)) display = CGMainDisplayID();
+        if (display) [context wine_paceToDisplay:display];
+    }
+    else
+        window = nil;
+
     [context flushBuffer];
 
-    /* WINESKIN: see -[WineWindow wine_openGLContentDrawn] and -[WineOpenGLContext wine_paceToDisplay:]. */
-    {
-        WineWindow *window = (WineWindow*)[context.view window];
-        if ([window isKindOfClass:[WineWindow class]])
-        {
-            [window wine_openGLContentDrawn];
-            CGDirectDisplayID display = [window wine_fullScreenTransitionDisplay];
-
-            if (display) [context wine_paceToDisplay:display];
-        }
-        context.lastFlushTime = mach_absolute_time();
-    }
+    /* WINESKIN: see -[WineWindow wine_openGLContentDrawn]. */
+    if (window) [window wine_openGLContentDrawn];
+    context.lastFlushTime = mach_absolute_time();
 }
+}
+
+/* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:]. */
+void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int interval)
+{
+    context.swapInterval = interval;
 }
