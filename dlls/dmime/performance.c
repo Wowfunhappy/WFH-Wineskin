@@ -543,17 +543,13 @@ static HRESULT WINAPI performance_Init(IDirectMusicPerformance8 *iface, IDirectM
         return hr;
     }
 
-    if (FAILED(hr = IDirectMusic_GetMasterClock(This->dmusic, NULL, &This->master_clock))
-            || FAILED(hr = IDirectMusicPerformance8_GetTime(iface, &This->init_time, NULL)))
+    /* if (FAILED(hr = IDirectMusic_GetMasterClock(This->dmusic, NULL, &This->master_clock))
+            || FAILED(hr = IDirectMusicPerformance8_GetTime(iface, &This->init_time, NULL))) */
+    if (FAILED(hr = IDirectMusic_GetMasterClock(This->dmusic, NULL, &This->master_clock))) /* WINESKIN */
     {
         IDirectMusicPerformance8_CloseDown(iface);
         return hr;
     }
-    /* WINESKIN: see performance_set_tempo() */
-    This->tempo_changes[0].music_time = 0;
-    This->tempo_changes[0].time = This->init_time;
-    This->tempo_changes[0].tempo = 120.0;
-    This->tempo_change_count = 1;
 
     if (!(This->message_thread = CreateThread(NULL, 0, message_thread_proc, This, 0, NULL)))
     {
@@ -561,6 +557,19 @@ static HRESULT WINAPI performance_Init(IDirectMusicPerformance8 *iface, IDirectM
         IDirectMusicPerformance8_CloseDown(iface);
         return HRESULT_FROM_WIN32(GetLastError());
     }
+
+    /* WINESKIN: music time 0 is when the performance is ready, after its message thread starts (which waits for
+       messages): a segment played right after Init starts at music time 0 as on native, its tempo changes at
+       their times (the tempo track test); see performance_set_tempo() */
+    if (FAILED(hr = IDirectMusicPerformance8_GetTime(iface, &This->init_time, NULL)))
+    {
+        IDirectMusicPerformance8_CloseDown(iface);
+        return hr;
+    }
+    This->tempo_changes[0].music_time = 0;
+    This->tempo_changes[0].time = This->init_time;
+    This->tempo_changes[0].tempo = 120.0;
+    This->tempo_change_count = 1;
 
     if (dmusic && !*dmusic)
     {
