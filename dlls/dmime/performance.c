@@ -75,6 +75,9 @@ struct performance
 
     IReferenceClock *master_clock;
     REFERENCE_TIME init_time;
+    /* WINESKIN: the tempo map, see performance_set_tempo() */
+    struct tempo_change { MUSIC_TIME music_time; REFERENCE_TIME time; double tempo; } tempo_changes[64];
+    UINT tempo_change_count;
     struct list messages;
 
     struct list notifications;
@@ -546,6 +549,11 @@ static HRESULT WINAPI performance_Init(IDirectMusicPerformance8 *iface, IDirectM
         IDirectMusicPerformance8_CloseDown(iface);
         return hr;
     }
+    /* WINESKIN: see performance_set_tempo() */
+    This->tempo_changes[0].music_time = 0;
+    This->tempo_changes[0].time = This->init_time;
+    This->tempo_changes[0].tempo = 120.0;
+    This->tempo_change_count = 1;
 
     if (!(This->message_thread = CreateThread(NULL, 0, message_thread_proc, This, 0, NULL)))
     {
@@ -884,14 +892,107 @@ done:
     return hr;
 }
 
+/* static HRESULT WINAPI performance_MusicToReferenceTime(IDirectMusicPerformance8 *iface, */
+/*         MUSIC_TIME music_time, REFERENCE_TIME *time) */
+/* { */
+/*     struct performance *This = impl_from_IDirectMusicPerformance8(iface); */
+/*     MUSIC_TIME tempo_time, next = 0; */
+/*     DMUS_TEMPO_PARAM param; */
+/*     double tempo, duration; */
+/*     HRESULT hr; */
+
+/*     TRACE("(%p, %ld, %p)\n", This, music_time, time); */
+
+/*     if (!time) return E_POINTER; */
+/*     *time = 0; */
+
+/*     if (!This->master_clock) return DMUS_E_NO_MASTER_CLOCK; */
+
+/*     EnterCriticalSection(&This->safe); */
+
+/*     for (tempo = 120.0, duration = tempo_time = 0; music_time > 0; tempo_time += next) */
+/*     { */
+/*         if (FAILED(hr = IDirectMusicPerformance8_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS, */
+/*                 tempo_time, &next, &param))) */
+/*             break; */
+
+/*         if (!next) next = music_time; */
+/*         else next = min(next, music_time); */
+
+/*         if (param.mtTime <= 0) tempo = param.dblTempo; */
+/*         duration += (600000000.0 * next) / (tempo * DMUS_PPQ); */
+/*         music_time -= next; */
+/*     } */
+
+/*     duration += (600000000.0 * music_time) / (tempo * DMUS_PPQ); */
+/*     *time = This->init_time + duration; */
+
+/*     LeaveCriticalSection(&This->safe); */
+
+/*     return S_OK; */
+/* } */
+
+/* static HRESULT WINAPI performance_ReferenceToMusicTime(IDirectMusicPerformance8 *iface, */
+/*         REFERENCE_TIME time, MUSIC_TIME *music_time) */
+/* { */
+/*     struct performance *This = impl_from_IDirectMusicPerformance8(iface); */
+/*     MUSIC_TIME tempo_time, next = 0; */
+/*     double tempo, duration, step; */
+/*     DMUS_TEMPO_PARAM param; */
+/*     HRESULT hr; */
+
+/*     TRACE("(%p, %I64d, %p)\n", This, time, music_time); */
+
+/*     if (!music_time) return E_POINTER; */
+/*     *music_time = 0; */
+
+/*     if (!This->master_clock) return DMUS_E_NO_MASTER_CLOCK; */
+
+/*     EnterCriticalSection(&This->safe); */
+
+/*     duration = time - This->init_time; */
+
+/*     for (tempo = 120.0, tempo_time = 0; duration > 0; tempo_time += next, duration -= step) */
+/*     { */
+/*         if (FAILED(hr = IDirectMusicPerformance8_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS, */
+/*                 tempo_time, &next, &param))) */
+/*             break; */
+
+/*         if (param.mtTime <= 0) tempo = param.dblTempo; */
+/*         step = (600000000.0 * next) / (tempo * DMUS_PPQ); */
+/*         if (!next || duration < step) break; */
+/*         *music_time = *music_time + next; */
+/*     } */
+
+/*     *music_time = *music_time + round((duration * tempo * DMUS_PPQ) / 600000000.0); */
+
+/*     LeaveCriticalSection(&This->safe); */
+
+/*     return S_OK; */
+/* } */
+
+/* WINESKIN: the conversions follow the tempo map, the tempos the control or primary segments play from the
+ * music time they play them (performance_set_tempo()): a segment's tempo track is in the segment's time,
+ * and a piece started minutes into a game has its tempo changes at its own times */
+static const struct tempo_change *performance_tempo_at_music_time(struct performance *This, MUSIC_TIME music_time)
+{
+    UINT i = This->tempo_change_count;
+    while (i > 1 && This->tempo_changes[i - 1].music_time > music_time) i--;
+    return &This->tempo_changes[i - 1];
+}
+
+static const struct tempo_change *performance_tempo_at_time(struct performance *This, REFERENCE_TIME time)
+{
+    UINT i = This->tempo_change_count;
+    while (i > 1 && This->tempo_changes[i - 1].time > time) i--;
+    return &This->tempo_changes[i - 1];
+}
+
 static HRESULT WINAPI performance_MusicToReferenceTime(IDirectMusicPerformance8 *iface,
         MUSIC_TIME music_time, REFERENCE_TIME *time)
 {
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
-    MUSIC_TIME tempo_time, next = 0;
-    DMUS_TEMPO_PARAM param;
-    double tempo, duration;
-    HRESULT hr;
+    const struct tempo_change *change;
 
     TRACE("(%p, %ld, %p)\n", This, music_time, time);
 
@@ -901,24 +1002,8 @@ static HRESULT WINAPI performance_MusicToReferenceTime(IDirectMusicPerformance8 
     if (!This->master_clock) return DMUS_E_NO_MASTER_CLOCK;
 
     EnterCriticalSection(&This->safe);
-
-    for (tempo = 120.0, duration = tempo_time = 0; music_time > 0; tempo_time += next)
-    {
-        if (FAILED(hr = IDirectMusicPerformance8_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
-                tempo_time, &next, &param)))
-            break;
-
-        if (!next) next = music_time;
-        else next = min(next, music_time);
-
-        if (param.mtTime <= 0) tempo = param.dblTempo;
-        duration += (600000000.0 * next) / (tempo * DMUS_PPQ);
-        music_time -= next;
-    }
-
-    duration += (600000000.0 * music_time) / (tempo * DMUS_PPQ);
-    *time = This->init_time + duration;
-
+    change = performance_tempo_at_music_time(This, music_time);
+    *time = change->time + (600000000.0 * (music_time - change->music_time)) / (change->tempo * DMUS_PPQ);
     LeaveCriticalSection(&This->safe);
 
     return S_OK;
@@ -928,10 +1013,7 @@ static HRESULT WINAPI performance_ReferenceToMusicTime(IDirectMusicPerformance8 
         REFERENCE_TIME time, MUSIC_TIME *music_time)
 {
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
-    MUSIC_TIME tempo_time, next = 0;
-    double tempo, duration, step;
-    DMUS_TEMPO_PARAM param;
-    HRESULT hr;
+    const struct tempo_change *change;
 
     TRACE("(%p, %I64d, %p)\n", This, time, music_time);
 
@@ -941,26 +1023,46 @@ static HRESULT WINAPI performance_ReferenceToMusicTime(IDirectMusicPerformance8 
     if (!This->master_clock) return DMUS_E_NO_MASTER_CLOCK;
 
     EnterCriticalSection(&This->safe);
-
-    duration = time - This->init_time;
-
-    for (tempo = 120.0, tempo_time = 0; duration > 0; tempo_time += next, duration -= step)
-    {
-        if (FAILED(hr = IDirectMusicPerformance8_GetParam(iface, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
-                tempo_time, &next, &param)))
-            break;
-
-        if (param.mtTime <= 0) tempo = param.dblTempo;
-        step = (600000000.0 * next) / (tempo * DMUS_PPQ);
-        if (!next || duration < step) break;
-        *music_time = *music_time + next;
-    }
-
-    *music_time = *music_time + round((duration * tempo * DMUS_PPQ) / 600000000.0);
-
+    change = performance_tempo_at_time(This, time);
+    *music_time = change->music_time + round(((time - change->time) * change->tempo * DMUS_PPQ) / 600000000.0);
     LeaveCriticalSection(&This->safe);
 
     return S_OK;
+}
+
+/* WINESKIN: a control or primary segment plays its tempo from a music time: later changes in the map are
+ * replaced (a segment stopped, or one replaced, before its queued changes); the map keeps its latest 64 */
+void performance_set_tempo(IDirectMusicPerformance8 *iface, MUSIC_TIME music_time, double tempo)
+{
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    REFERENCE_TIME time;
+
+    if (!This->master_clock || tempo <= 0) return;
+
+    EnterCriticalSection(&This->safe);
+    IDirectMusicPerformance8_MusicToReferenceTime(iface, music_time, &time);
+    while (This->tempo_change_count > 1 && This->tempo_changes[This->tempo_change_count - 1].music_time >= music_time)
+        This->tempo_change_count--;
+    if (This->tempo_change_count == 1 && This->tempo_changes[0].music_time >= music_time)
+        This->tempo_change_count = 0;
+    if (This->tempo_change_count == ARRAY_SIZE(This->tempo_changes))
+    {
+        memmove(This->tempo_changes, This->tempo_changes + 1, (ARRAY_SIZE(This->tempo_changes) - 1) * sizeof(*This->tempo_changes));
+        This->tempo_change_count--;
+    }
+    This->tempo_changes[This->tempo_change_count].music_time = music_time;
+    This->tempo_changes[This->tempo_change_count].time = time;
+    This->tempo_changes[This->tempo_change_count].tempo = tempo;
+    This->tempo_change_count++;
+    TRACE("tempo %f from music time %ld (%I64d), %u changes\n", tempo, music_time, time, This->tempo_change_count);
+    LeaveCriticalSection(&This->safe);
+}
+
+/* WINESKIN: whether the segment's tempo is the performance's (the control segment, or the primary) */
+BOOL performance_is_tempo_segment(IDirectMusicPerformance8 *iface, IDirectMusicSegment *segment)
+{
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    return segment && (segment == This->control_segment || segment == This->primary_segment);
 }
 
 static HRESULT WINAPI performance_IsPlaying(IDirectMusicPerformance8 *iface,
@@ -2422,6 +2524,8 @@ HRESULT create_dmperformance(REFIID iid, void **ret_iface)
     obj->IDirectMusicGraph_iface.lpVtbl = &performance_graph_vtbl;
     obj->IDirectMusicTool_iface.lpVtbl = &performance_tool_vtbl;
     obj->ref = 1;
+    obj->tempo_changes[0].tempo = 120.0; /* WINESKIN: see performance_set_tempo() */
+    obj->tempo_change_count = 1;
 
     obj->pDefaultPath = NULL;
     InitializeCriticalSectionEx(&obj->safe, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);

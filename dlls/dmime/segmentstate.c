@@ -59,6 +59,7 @@ struct segment_state
     MUSIC_TIME end_point;
     MUSIC_TIME played;
     BOOL stopped; /* WINESKIN: see segment_state_is_playing() */
+    MUSIC_TIME tempo_played; /* WINESKIN: see segment_state_play_tempo() */
 
     BOOL auto_download;
     DWORD repeats, actual_repeats;
@@ -284,6 +285,7 @@ HRESULT create_dmsegmentstate(REFIID riid, void **ret_iface)
     obj->IDirectMusicGraph_iface.lpVtbl = &segment_state_graph_vtbl;
     obj->ref = 1;
     obj->start_time = -1;
+    obj->tempo_played = INT_MIN; /* WINESKIN */
     list_init(&obj->tracks);
 
     TRACE("Created IDirectMusicSegmentState %p\n", obj);
@@ -386,6 +388,35 @@ HRESULT segment_state_create(IDirectMusicSegment *segment, MUSIC_TIME start_time
     return hr;
 }
 
+/* WINESKIN: the tempo changes of the segment from music time start to end go to the performance's tempo
+ * map at their music times, when the segment is the control or primary segment; a part played gives the
+ * changes to the end of the segment, as the conversions of later times follow them before they play (the
+ * tempo track test), each once per repeat */
+static void segment_state_play_tempo(struct segment_state *This, IDirectMusicPerformance8 *performance,
+        MUSIC_TIME start, MUSIC_TIME end)
+{
+    MUSIC_TIME time = start, next;
+    DMUS_TEMPO_PARAM param;
+
+    if (!performance_is_tempo_segment(performance, This->segment)) return;
+
+    while (time <= end)
+    {
+        if (FAILED(IDirectMusicSegment_GetParam(This->segment, &GUID_TempoParam, -1, DMUS_SEG_ALLTRACKS,
+                time, &next, &param)))
+            break;
+        /* a tempo applies from the time the track gives it at, as the tempo of a later time (mtTime > 0)
+           applies when that time comes */
+        if (param.mtTime <= 0 && This->actual_start_time + time > This->tempo_played)
+        {
+            This->tempo_played = This->actual_start_time + time;
+            performance_set_tempo(performance, This->tempo_played, param.dblTempo);
+        }
+        if (!next || time + next >= end) break;
+        time += next;
+    }
+}
+
 static HRESULT segment_state_play_until(struct segment_state *This, IDirectMusicPerformance8 *performance,
         MUSIC_TIME end_time, DWORD track_flags)
 {
@@ -395,6 +426,8 @@ static HRESULT segment_state_play_until(struct segment_state *This, IDirectMusic
     MUSIC_TIME played;
 
     played = min(end_time - This->actual_start_time, This->end_point);
+
+    segment_state_play_tempo(This, performance, This->played, This->end_point); /* WINESKIN */
 
     LIST_FOR_EACH_ENTRY(entry, &This->tracks, struct track_entry, entry)
     {
