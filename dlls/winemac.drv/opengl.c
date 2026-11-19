@@ -41,11 +41,20 @@ struct gl_info {
 static struct gl_info gl_info;
 
 
+/* WINESKIN: with the multithreaded OpenGL engine glGenBuffers() waits for the engine to finish what it was
+   given, as every call that returns something does: Life is Strange, which makes new buffers each frame,
+   spends 36% of its command stream thread there when each name comes from the host. A context takes buffer
+   names from the host this many at a time and gives them out itself (macdrv_glGenBuffers). A name the host gave and nobody bound yet names no
+   buffer, so names left when the context goes are only names. */
+#define BUFFER_NAME_BATCH 256
+
 struct macdrv_context
 {
     struct opengl_context   base;
     WineOpenGLContext      *context;
     int                     swap_interval;
+    GLuint                  buffer_names[BUFFER_NAME_BATCH]; /* WINESKIN: see BUFFER_NAME_BATCH */
+    unsigned int            buffer_name_count; /* WINESKIN */
 };
 
 static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_context *base)
@@ -65,6 +74,7 @@ static const GLubyte *(*pglGetString)(GLenum name);
 static PFN_glGetIntegerv pglGetIntegerv;
 static void (*pglReadPixels)(GLint x, GLint y, GLsizei width, GLsizei height,
                              GLenum format, GLenum type, void *pixels);
+static void (*pglGenBuffers)(GLsizei n, GLuint *buffers); /* WINESKIN */
 
 
 struct color_mode {
@@ -1736,6 +1746,28 @@ static void macdrv_glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
 }
 
 
+/* WINESKIN: see BUFFER_NAME_BATCH */
+static void macdrv_glGenBuffers(GLsizei n, GLuint *buffers)
+{
+    struct opengl_context *base = NtCurrentTeb()->glReserved2;
+    struct macdrv_context *context;
+
+    if (!base || n <= 0 || n > BUFFER_NAME_BATCH)
+    {
+        pglGenBuffers(n, buffers);
+        return;
+    }
+    context = macdrv_context_from_opengl_context(base);
+    if (context->buffer_name_count < n)
+    {
+        pglGenBuffers(BUFFER_NAME_BATCH - context->buffer_name_count, context->buffer_names + context->buffer_name_count);
+        context->buffer_name_count = BUFFER_NAME_BATCH;
+    }
+    context->buffer_name_count -= n;
+    memcpy(buffers, context->buffer_names + context->buffer_name_count, n * sizeof(*buffers));
+}
+
+
 /***********************************************************************
  *              macdrv_wglCreateContextAttribsARB
  *
@@ -2156,6 +2188,7 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
     LOAD_FUNCPTR(glGetString);
     LOAD_FUNCPTR(glReadPixels);
     LOAD_FUNCPTR(glCopyColorTable);
+    LOAD_FUNCPTR(glGenBuffers); /* WINESKIN */
 
     /* WINESKIN: see has_accelerated_renderer. */
     if ((software_only = !has_accelerated_renderer()))
@@ -2290,6 +2323,8 @@ static void *macdrv_get_proc_address(const char *name)
 
     /* redirect some OpenGL extension functions */
     if (!strcmp(name, "glCopyColorTable")) return macdrv_glCopyColorTable;
+    /* WINESKIN: see BUFFER_NAME_BATCH */
+    if (!strcmp(name, "glGenBuffers") || !strcmp(name, "glGenBuffersARB")) return macdrv_glGenBuffers;
     return dlsym(opengl_handle, name);
 }
 
