@@ -35,6 +35,7 @@
     BOOL mpEngine, mpEngineKnown; /* WINESKIN: kCGLCEMPEngine is enabled; whether that was asked */
     uint64_t lastFlushTime; /* WINESKIN */
     int swapInterval; /* WINESKIN */
+    BOOL pacesSwaps; /* WINESKIN */
 }
 
 @property BOOL needsUpdate;
@@ -44,6 +45,9 @@
 @property uint64_t lastFlushTime;
 /* WINESKIN: the swap interval Windows asked for (see wine_paceToDisplay:) */
 @property int swapInterval;
+/* WINESKIN: whether the context paces its swaps with its swap interval, its own being 0 (see
+ * wine_paceToDisplay:) */
+@property BOOL pacesSwaps;
 
 /* WINESKIN: see cocoa_opengl.m */
 - (void) wine_paceToDisplay:(CGDirectDisplayID)display;

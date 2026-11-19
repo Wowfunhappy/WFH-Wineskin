@@ -122,6 +122,7 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
 @synthesize latentView, needsUpdate, needsReattach;
 @synthesize backingSizeEnabled; /* WINESKIN */
 @synthesize lastFlushTime; /* WINESKIN */
+@synthesize pacesSwaps; /* WINESKIN */
 @synthesize swapInterval; /* WINESKIN */
 
     - (void) dealloc
@@ -525,7 +526,8 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
     {
         CGDirectDisplayID display = [window wine_fullScreenTransitionDisplay];
 
-        if (!display && paced_vertical_sync && !(display = window.wine_display)) display = CGMainDisplayID();
+        /* if (!display && paced_vertical_sync && !(display = window.wine_display)) display = CGMainDisplayID(); */
+        if (!display && context.pacesSwaps && !(display = window.wine_display)) display = CGMainDisplayID(); /* WINESKIN */
         if (display) [context wine_paceToDisplay:display];
     }
     else
@@ -540,7 +542,8 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
 }
 
 /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:]. */
-void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int interval)
+void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int interval, int paced)
 {
     context.swapInterval = interval;
+    context.pacesSwaps = paced;
 }

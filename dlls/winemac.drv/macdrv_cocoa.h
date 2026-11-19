@@ -662,7 +662,7 @@ extern void macdrv_context_backing_size_disabled(WineOpenGLContext *c); /* WINES
 extern void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *view, CGRect r);
 extern void macdrv_update_opengl_context(WineOpenGLContext *context);
 extern void macdrv_flush_opengl_context(WineOpenGLContext *context);
-extern void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int interval); /* WINESKIN */
+extern void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int interval, int paced); /* WINESKIN */
 
 
 /* file panels (WINESKIN) */

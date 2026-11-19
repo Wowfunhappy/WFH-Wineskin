@@ -1219,10 +1219,15 @@ static BOOL set_swap_interval(struct macdrv_context *context, long interval)
         interval = 0;
 
     /* WINESKIN: with PacedVerticalSync the buffer swap itself doesn't wait for the display: the context
-       paces its swaps to it (-[WineOpenGLContext wine_paceToDisplay:]). */
-    macdrv_set_opengl_context_swap_interval(context->context, interval);
+       paces its swaps to it (-[WineOpenGLContext wine_paceToDisplay:]). Not a context with a backing store
+       (a copy swap, D3DSWAPEFFECT_COPY: Game Maker 8): its swap copies the frame into the surface the window
+       server shows, between two refreshes it is seen half copied (tearing, composited too), and the copy
+       waits for the display. */
     {
-        GLint host_interval = paced_vertical_sync ? 0 : interval;
+        BOOL paced = paced_vertical_sync && !pixel_formats[context->base.attrs.format - 1].backing_store;
+        GLint host_interval = paced ? 0 : interval;
+
+        macdrv_set_opengl_context_swap_interval(context->context, interval, paced);
 
         err = CGLSetParameter(context->base.host_context, kCGLCPSwapInterval, &host_interval);
     }
