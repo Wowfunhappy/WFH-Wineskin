@@ -284,6 +284,16 @@ static void set_cocoa_window_properties(struct macdrv_win_data *data)
     if (owner)
         owner = NtUserGetAncestor(owner, GA_ROOT);
     owner_win = macdrv_get_cocoa_window(owner, TRUE);
+    /* WINESKIN: an owner with an empty window rect shows nothing (a Delphi program's TApplication
+       window owns every form, Game Maker 8's game window too): the window it owns isn't made its child
+       window, which couldn't go full screen in a Space of its own */
+    if (owner_win)
+    {
+        RECT owner_rect;
+
+        if (NtUserGetWindowRect(owner, &owner_rect, NtUserGetDpiForWindow(owner)) && IsRectEmpty(&owner_rect))
+            owner_win = NULL;
+    }
     macdrv_set_cocoa_parent_window(data->cocoa_window, owner_win);
 
     wf = get_cocoa_window_features(data, style, ex_style);

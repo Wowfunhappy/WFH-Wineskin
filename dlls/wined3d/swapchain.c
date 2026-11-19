@@ -528,6 +528,32 @@ static void swapchain_blit(const struct wined3d_swapchain *swapchain,
     wined3d_texture_invalidate_location(texture, 0, WINED3D_LOCATION_DRAWABLE);
 }
 
+/* WINESKIN: whether a presentation leaves part of the drawable out (Game Maker 8 presents its 320x256
+ * back buffer into the middle of a window that covers the screen). On Windows the rest of the window
+ * keeps what was drawn there (the black a game paints around its picture); a buffer swap leaves it
+ * undefined, and macOS shows earlier frames' or other textures' memory there. */
+static bool swapchain_present_leaves_drawable_uncovered(struct wined3d_swapchain *swapchain, const RECT *dst_rect)
+{
+    const struct wined3d_swapchain_desc *desc = &swapchain->state.desc;
+    unsigned int width, height;
+
+    if (!desc->windowed)
+    {
+        width = desc->backbuffer_width;
+        height = desc->backbuffer_height;
+    }
+    else
+    {
+        RECT client_rect;
+
+        GetClientRect(swapchain->win_handle, &client_rect);
+        width = client_rect.right - client_rect.left;
+        height = client_rect.bottom - client_rect.top;
+    }
+
+    return dst_rect->left > 0 || dst_rect->top > 0 || dst_rect->right < (LONG)width || dst_rect->bottom < (LONG)height;
+}
+
 static void swapchain_gl_set_swap_interval(struct wined3d_swapchain *swapchain,
         struct wined3d_context_gl *context_gl, unsigned int swap_interval)
 {
@@ -671,6 +697,16 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         swapchain_gl_set_swap_interval(swapchain, context_gl, swap_interval);
 
         wined3d_texture_load_location(back_buffer, 0, context, back_buffer->resource.draw_binding);
+
+        /* WINESKIN: see swapchain_present_leaves_drawable_uncovered(); the rest of the drawable is black */
+        if (swapchain_present_leaves_drawable_uncovered(swapchain, dst_rect))
+        {
+            context_gl_apply_texture_draw_state(context_gl, back_buffer, 0, WINED3D_LOCATION_DRAWABLE);
+            wined3d_context_gl_apply_blit_state(context_gl, swapchain->device);
+            gl_info->gl_ops.gl.p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            gl_info->gl_ops.gl.p_glClear(GL_COLOR_BUFFER_BIT);
+            checkGLcall("clear the drawable around the presentation");
+        }
 
         swapchain_blit(swapchain, context, src_rect, dst_rect);
 
