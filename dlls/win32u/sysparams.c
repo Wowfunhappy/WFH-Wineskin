@@ -325,9 +325,26 @@ static UINT gcd( UINT a, UINT b )
 static struct ratio make_ratio( UINT num, UINT den )
 {
     UINT d = gcd( num, den );
-    struct ratio r = { num / d, den / d };
-    assert( num / d < 65536 );
-    assert( den / d < 65536 );
+    /* struct ratio r = { num / d, den / d }; */
+    /* assert( num / d < 65536 ); */
+    /* assert( den / d < 65536 ); */
+    struct ratio r;
+
+    /* WINESKIN: a ratio with a term that doesn't fit struct ratio's 16 bits (a 1x1 mode, as macOS
+     * lists for the virtual display it uses while no monitor is connected, scales 96 dpi by 1280/1)
+     * is scaled so its larger term is 65535, rounding the other; a nonzero term stays nonzero */
+    num /= d;
+    den /= d;
+    if (num >= 65536 || den >= 65536)
+    {
+        UINT64 larger = max( num, den );
+        UINT scaled_num = (num * (UINT64)65535 + larger / 2) / larger;
+        UINT scaled_den = (den * (UINT64)65535 + larger / 2) / larger;
+        num = num ? max( scaled_num, 1 ) : 0;
+        den = den ? max( scaled_den, 1 ) : 0;
+    }
+    r.num = num;
+    r.den = den;
     return r;
 }
 
