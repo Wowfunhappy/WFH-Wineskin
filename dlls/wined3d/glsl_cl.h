@@ -1488,13 +1488,7 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
 
         shader_cl_use_levels(ins, resource_idx);
         priv->cl_lod_samplers |= 1u << sampler_idx;
-        /* A view of one level is read as it is: the level of detail selects nothing. */
-        c = string_buffer_get(priv->string_buffers);
-        shader_cl_append_image_coord(c, resource_type, kind, "wf", info, true);
-        shader_addline(buffer, "uint4 wv;\nif (%s.s3 <= 1u)\n{\nwv = ", info);
-        shader_cl_append_image_read(buffer, name, kind, sampler, c->buffer, NULL);
-        shader_addline(buffer, ";\n}\nelse\n{\n");
-        string_buffer_release(priv->string_buffers, c);
+        shader_addline(buffer, "uint4 wv;\n");
         if (ins->handler_idx == WINED3DSIH_SAMPLE_LOD)
         {
             struct glsl_src_param lod;
@@ -1518,6 +1512,14 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
         shader_addline(buffer, "wlod = fmin(fmax(wlod + cs_s%u_lod.w, fmax(cs_s%u_lod.y, 0.0f)), "
                 "fmin(cs_s%u_lod.z, (float)wlc));\n", sampler_idx, sampler_idx, sampler_idx);
         shader_addline(buffer, "wlod = fmax(wlod, 0.0f);\n");
+        /* Level 0 alone is read as it is: a view of one level, or a level of detail of 0 (the
+         * selection below would take level 0 at these coordinates and blend nothing). */
+        c = string_buffer_get(priv->string_buffers);
+        shader_cl_append_image_coord(c, resource_type, kind, "wf", info, true);
+        shader_addline(buffer, "if (%s.s3 <= 1u || wlod == 0.0f)\n{\nwv = ", info);
+        shader_cl_append_image_read(buffer, name, kind, sampler, c->buffer, NULL);
+        shader_addline(buffer, ";\n}\nelse\n{\n");
+        string_buffer_release(priv->string_buffers, c);
         if (blend)
             shader_addline(buffer, "int wl = cs_s%u_lod.x != 0.0f ? (int)wlod : (int)(wlod + 0.5f);\n"
                     "float wt = cs_s%u_lod.x != 0.0f ? wlod - (float)wl : 0.0f;\n", sampler_idx, sampler_idx);
