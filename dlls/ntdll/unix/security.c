@@ -50,6 +50,9 @@ NTSTATUS WINAPI NtCreateToken( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIB
     void *groups_info;
     BYTE *p;
     SID *sid;
+    /* WINESKIN: user, owner and primary group SIDs packed into one request data piece */
+    data_size_t user_size, owner_size, group_size;
+    BYTE *sids_info;
 
     TRACE( "(%p,0x%08x,%p,%d,%p,%p,%p,%p,%p,%p,%p,%p,%p)\n", handle, access, attr,
             type, auth_id, expire, user, groups, privs, owner, group, dacl, source );
@@ -92,6 +95,24 @@ NTSTATUS WINAPI NtCreateToken( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIB
         p += size;
     }
 
+    /* WINESKIN: a request carries at most __SERVER_MAX_DATA (5) data pieces; objattr, the three
+     * SIDs, the groups, the privileges and the default DACL are seven, so the SIDs go in one */
+    sid = user->User.Sid;
+    user_size = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
+    sid = owner->Owner;
+    owner_size = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
+    sid = group->PrimaryGroup;
+    group_size = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
+    if (!(sids_info = malloc( user_size + owner_size + group_size )))
+    {
+        free( groups_info );
+        free( objattr );
+        return STATUS_NO_MEMORY;
+    }
+    memcpy( sids_info, user->User.Sid, user_size );
+    memcpy( sids_info + user_size, owner->Owner, owner_size );
+    memcpy( sids_info + user_size + owner_size, group->PrimaryGroup, group_size );
+
     SERVER_START_REQ( create_token )
     {
         req->auth_id.low_part = auth_id->LowPart;
@@ -103,14 +124,15 @@ NTSTATUS WINAPI NtCreateToken( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIB
 
         wine_server_add_data( req, objattr, objattr_size );
 
-        sid = user->User.Sid;
-        wine_server_add_data( req, sid, offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) );
+        /* sid = user->User.Sid; */
+        /* wine_server_add_data( req, sid, offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) ); */
 
-        sid = owner->Owner;
-        wine_server_add_data( req, sid, offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) );
+        /* sid = owner->Owner; */
+        /* wine_server_add_data( req, sid, offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) ); */
 
-        sid = group->PrimaryGroup;
-        wine_server_add_data( req, sid, offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) );
+        /* sid = group->PrimaryGroup; */
+        /* wine_server_add_data( req, sid, offsetof( SID, SubAuthority[sid->SubAuthorityCount] ) ); */
+        wine_server_add_data( req, sids_info, user_size + owner_size + group_size ); /* WINESKIN */
 
         req->group_count = groups->GroupCount;
         wine_server_add_data( req, groups_info, groups_size );
@@ -126,6 +148,7 @@ NTSTATUS WINAPI NtCreateToken( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIB
     }
     SERVER_END_REQ;
 
+    free( sids_info ); /* WINESKIN */
     free( groups_info );
     free( objattr );
 
