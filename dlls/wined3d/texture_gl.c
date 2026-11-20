@@ -1818,8 +1818,22 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
                 src_format->upload(src_mem, converted_mem, src_row_pitch, src_slice_pitch,
                         dst_row_pitch, dst_slice_pitch, update_w, update_h, 1);
 
-            wined3d_texture_gl_upload_bo(src_format, target, level, dst_row_pitch, dst_slice_pitch, dst_x,
-                    dst_y, dst_z + z, update_w, update_h, 1, converted_mem, srgb, dst_texture, gl_info);
+            /* wined3d_texture_gl_upload_bo(src_format, target, level, dst_row_pitch, dst_slice_pitch, dst_x,
+                    dst_y, dst_z + z, update_w, update_h, 1, converted_mem, srgb, dst_texture, gl_info); */
+            /* WINESKIN: the converted slice goes through the pixel buffer too (see below) */
+            if (gl_info->supported[ARB_PIXEL_BUFFER_OBJECT] && wined3d_texture_gl_stage_upload(context_gl,
+                    src_format, dst_row_pitch, dst_slice_pitch, update_w, update_h, 1, converted_mem))
+            {
+                wined3d_texture_gl_upload_bo(src_format, target, level, dst_row_pitch, dst_slice_pitch, dst_x,
+                        dst_y, dst_z + z, update_w, update_h, 1, NULL, srgb, dst_texture, gl_info);
+                GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
+                checkGLcall("glBindBuffer");
+            }
+            else
+            {
+                wined3d_texture_gl_upload_bo(src_format, target, level, dst_row_pitch, dst_slice_pitch, dst_x,
+                        dst_y, dst_z + z, update_w, update_h, 1, converted_mem, srgb, dst_texture, gl_info);
+            }
         }
         wined3d_texture_pool_invalidate(dst_texture); /* WINESKIN: texture_pool_gl.c */
 
