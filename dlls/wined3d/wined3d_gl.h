@@ -1104,6 +1104,8 @@ bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
 bool wined3d_gl_vertex_id_has_base_vertex(const struct wined3d_gl_info *gl_info); /* WINESKIN */
 /* WINESKIN: buffer_convert_gl.c */
 struct wined3d_format_gl;
+unsigned int wined3d_gl_buffer_view_snorm_max(const struct wined3d_gl_info *gl_info,
+        const struct wined3d_format_gl *format_gl, GLenum *internal);
 bool wined3d_gl_buffer_view_format_convertible(const struct wined3d_gl_info *gl_info,
         const struct wined3d_format_gl *format_gl);
 void wined3d_context_gl_convert_buffer_elements(struct wined3d_context_gl *context_gl,

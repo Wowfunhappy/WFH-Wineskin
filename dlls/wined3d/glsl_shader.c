@@ -276,6 +276,8 @@ struct glsl_shader_prog_link
     bool link_failed;
     /* WINESKIN: see shader_glsl_load_level_counts(). */
     GLint levels_location[WINED3D_SHADER_TYPE_COUNT];
+    GLint snorm_location[WINED3D_SHADER_TYPE_COUNT];
+    bool uses_snorm;
     bool uses_levels;
     /* WINESKIN: the program that streams out without transform feedback; see so_emu_gl.c. */
     GLuint so_emu_id;
@@ -2740,6 +2742,54 @@ static void shader_glsl_declare_generic_vertex_attribute(struct wined3d_string_b
                 component_type_info[type].glsl_scalar_type, index);
 }
 
+
+/* WINESKIN: whether a shader declares "<stage>_snorm[sampler]"
+ * (shader_glsl_load_snorm_buffers()): it has a buffer resource it reads as
+ * floats. */
+static bool shader_glsl_has_snorm_buffer_uniform(const struct wined3d_gl_info *gl_info,
+        const struct wined3d_shader_reg_maps *reg_maps)
+{
+    unsigned int i;
+
+    if (reg_maps->shader_version.major < 4 || reg_maps->shader_version.type == WINED3D_SHADER_TYPE_COMPUTE
+            || gl_info->supported[ARB_TEXTURE_BUFFER_RANGE] || gl_info->glsl_version < MAKEDWORD_VERSION(3, 30))
+        return false;
+    for (i = 0; i < reg_maps->sampler_map.count; ++i)
+    {
+        const struct wined3d_shader_resource_info *info
+                = &reg_maps->resource_info[reg_maps->sampler_map.entries[i].resource_idx];
+
+        if (info->type == WINED3D_SHADER_RESOURCE_BUFFER && (info->data_type == WINED3D_DATA_FLOAT
+                || info->data_type == WINED3D_DATA_UNORM || info->data_type == WINED3D_DATA_SNORM))
+            return true;
+    }
+    return false;
+}
+
+/* WINESKIN: whether an instruction's fetch from a sampler goes through wsn()
+ * (shader_glsl_load_snorm_buffers()): an ld from a buffer read as floats. */
+static bool shader_glsl_is_snorm_buffer_load(const struct wined3d_shader_instruction *ins,
+        unsigned int sampler_bind_idx)
+{
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
+    const struct wined3d_shader_resource_info *info;
+    unsigned int i;
+
+    if (ins->handler_idx != WINED3DSIH_LD || priv->cl_key
+            || !shader_glsl_has_snorm_buffer_uniform(priv->gl_info, reg_maps))
+        return false;
+    for (i = 0; i < reg_maps->sampler_map.count; ++i)
+    {
+        if (reg_maps->sampler_map.entries[i].bind_idx != sampler_bind_idx)
+            continue;
+        info = &reg_maps->resource_info[reg_maps->sampler_map.entries[i].resource_idx];
+        return info->type == WINED3D_SHADER_RESOURCE_BUFFER && (info->data_type == WINED3D_DATA_FLOAT
+                || info->data_type == WINED3D_DATA_UNORM || info->data_type == WINED3D_DATA_SNORM);
+    }
+    return false;
+}
+
 /** Generate the variable & register declarations for the GLSL output target */
 /* WINESKIN: macOS's OpenGL 4.1 lacks several GLSL extensions that shader model
  * 4 and 5 instructions are translated to. Each missing built-in is declared in
@@ -3145,6 +3195,20 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
     /* WINESKIN: see shader_glsl_load_level_counts(). */
     if (version->major >= 4 && !gl_info->supported[ARB_TEXTURE_QUERY_LEVELS] && reg_maps->sampler_map.count)
         shader_addline(buffer, "uniform int %s_levels[%u];\n", prefix, (unsigned int)reg_maps->sampler_map.count);
+
+    /* WINESKIN: see shader_glsl_load_snorm_buffers(). */
+    if (shader_glsl_has_snorm_buffer_uniform(gl_info, reg_maps))
+    {
+        shader_addline(buffer, "uniform float %s_snorm[%u];\n", prefix, (unsigned int)reg_maps->sampler_map.count);
+        shader_addline(buffer, "vec4 wsn(vec4 v, float m)\n{\n");
+        shader_addline(buffer, "    if (m == 0.0) return v;\n");
+        shader_addline(buffer, "    float a = abs(m);\n");
+        shader_addline(buffer, "    vec4 s = round(v * a);\n");
+        shader_addline(buffer, "    s -= step((a + 1.0) * 0.5, s) * (a + 1.0);\n");
+        shader_addline(buffer, "    s = max(s / ((a - 1.0) * 0.5), -1.0);\n");
+        shader_addline(buffer, "    if (m < 0.0) s.w = v.w;\n");
+        shader_addline(buffer, "    return s;\n}\n");
+    }
 
     /* Declare images */
     for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
@@ -4478,6 +4542,7 @@ static void PRINTF_ATTR(9, 10) shader_glsl_gen_sample_code(const struct wined3d_
     const struct wined3d_shader_version *version = &ins->ctx->reg_maps->shader_version;
     char dst_swizzle[6];
     struct color_fixup_desc fixup;
+    bool snorm = shader_glsl_is_snorm_buffer_load(ins, sampler_bind_idx); /* WINESKIN */
     va_list args;
     int ret;
 
@@ -4503,7 +4568,10 @@ static void PRINTF_ATTR(9, 10) shader_glsl_gen_sample_code(const struct wined3d_
     if (sample_function->output_single_component)
         shader_addline(ins->ctx->buffer, "vec4(");
 
-    shader_addline(ins->ctx->buffer, "%s(%s_sampler%u, ",
+    /* shader_addline(ins->ctx->buffer, "%s(%s_sampler%u, ",
+            sample_function->name->buffer, shader_glsl_get_prefix(version->type), sampler_bind_idx); */
+    /* WINESKIN: see shader_glsl_load_snorm_buffers(). */
+    shader_addline(ins->ctx->buffer, "%s%s(%s_sampler%u, ", snorm ? "wsn(" : "",
             sample_function->name->buffer, shader_glsl_get_prefix(version->type), sampler_bind_idx);
 
     for (;;)
@@ -4531,6 +4599,9 @@ static void PRINTF_ATTR(9, 10) shader_glsl_gen_sample_code(const struct wined3d_
     }
 
     shader_addline(ins->ctx->buffer, ")");
+
+    if (snorm) /* WINESKIN */
+        shader_addline(ins->ctx->buffer, ", %s_snorm[%u])", shader_glsl_get_prefix(version->type), sampler_bind_idx);
 
     if (sample_function->output_single_component)
         shader_addline(ins->ctx->buffer, ")");
@@ -11703,6 +11774,65 @@ static void shader_glsl_load_level_counts(const struct wined3d_context_gl *conte
     checkGLcall("load level counts");
 }
 
+/* WINESKIN: OpenGL 4.1 has no buffer textures of signed normalised formats.
+ * A view of one is attached with the unsigned format of the same layout
+ * (wined3d_gl_buffer_view_snorm_max()), and a shader that reads a buffer as
+ * floats passes what it fetches through wsn() with the uniform
+ * "<stage>_snorm[sampler]": 0 for a view that needs nothing, else the largest
+ * unsigned component value, from which wsn() restores the signed value,
+ * negative for a format without alpha, whose fetched alpha of 1 stays.
+ * Loaded for each draw of a program that has the uniform. */
+static void shader_glsl_init_snorm_buffer_locations(const struct wined3d_gl_info *gl_info,
+        struct glsl_shader_prog_link *entry)
+{
+    unsigned int i;
+    char name[16];
+
+    entry->uses_snorm = false;
+    for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
+    {
+        entry->snorm_location[i] = -1;
+        if (i == WINED3D_SHADER_TYPE_COMPUTE)
+            continue;
+        snprintf(name, sizeof(name), "%s_snorm", shader_glsl_get_prefix(i));
+        if ((entry->snorm_location[i] = GL_EXTCALL(glGetUniformLocation(entry->id, name))) != -1)
+            entry->uses_snorm = true;
+    }
+}
+
+static void shader_glsl_load_snorm_buffers(const struct wined3d_context_gl *context_gl,
+        const struct glsl_shader_prog_link *entry, const struct wined3d_state *state)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_shader_sampler_map_entry *map_entry;
+    const struct wined3d_shader_resource_view *view;
+    GLfloat snorm[WINED3D_MAX_COMBINED_SAMPLERS];
+    const struct wined3d_shader *shader;
+    unsigned int i, j, count;
+
+    for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
+    {
+        if (entry->snorm_location[i] == -1 || !(shader = state->shader[i]))
+            continue;
+        count = min(shader->reg_maps.sampler_map.count, ARRAY_SIZE(snorm));
+        memset(snorm, 0, count * sizeof(*snorm));
+        for (j = 0; j < count; ++j)
+        {
+            map_entry = &shader->reg_maps.sampler_map.entries[j];
+            if (map_entry->bind_idx < count && (view = state->shader_resource_view[i][map_entry->resource_idx])
+                    && view->resource->type == WINED3D_RTYPE_BUFFER)
+            {
+                snorm[map_entry->bind_idx] = wined3d_gl_buffer_view_snorm_max(gl_info,
+                        wined3d_format_gl(view->format), NULL);
+                if (view->format->component_count < 4)
+                    snorm[map_entry->bind_idx] = -snorm[map_entry->bind_idx];
+            }
+        }
+        GL_EXTCALL(glUniform1fv(entry->snorm_location[i], count, snorm));
+    }
+    checkGLcall("load signed normalised buffer flags");
+}
+
 /* WINESKIN: a fragment shader that writes nothing, for programs of draws
  * without a pixel shader (Direct3D 10's depth-only draws). macOS's core
  * profile fails every draw of a program that has no fragment shader with
@@ -12040,6 +12170,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     if (hitch_start) /* WINESKIN: see hitch_log.c */
         wined3d_hitch_end(WINED3D_HITCH_PROGRAM, hitch_start, program_id);
     shader_glsl_init_level_count_locations(gl_info, entry); /* WINESKIN */
+    shader_glsl_init_snorm_buffer_locations(gl_info, entry); /* WINESKIN */
     /* WINESKIN: see shader_precompile.h. */
     if (!hs_id && !ds_id)
     {
@@ -12381,6 +12512,8 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
 
         if (ctx_data->glsl_program && ctx_data->glsl_program->uses_levels)
             shader_glsl_load_level_counts(context_gl, ctx_data->glsl_program, state);
+        if (ctx_data->glsl_program && ctx_data->glsl_program->uses_snorm)
+            shader_glsl_load_snorm_buffers(context_gl, ctx_data->glsl_program, state);
         if (ctx_data->glsl_program && ctx_data->glsl_program->cb_uniforms.count)
             wined3d_cb_uniforms_load(&ctx_data->glsl_program->cb_uniforms, context_gl,
                     ctx_data->glsl_program->id, state);
@@ -12848,7 +12981,8 @@ GLuint wined3d_glsl_so_emu_program(struct wined3d_context_gl *context_gl, const 
         entry->so_emu_state = 2;
         /* Uniforms of the draw's program other than buffers, samplers and
          * immediate constants would have to be loaded here too. */
-        if (entry->hs.id || entry->ds.id || entry->vs.base_vertex_id_location != -1 || entry->uses_levels)
+        if (entry->hs.id || entry->ds.id || entry->vs.base_vertex_id_location != -1 || entry->uses_levels
+                || entry->uses_snorm)
             return 0;
         if (!(id = wined3d_so_emu_build_program(context_gl, entry->vs.id, vshader,
                 state->shader[WINED3D_SHADER_TYPE_GEOMETRY], state->primitive_type,
