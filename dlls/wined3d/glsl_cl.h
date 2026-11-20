@@ -1488,6 +1488,13 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
 
         shader_cl_use_levels(ins, resource_idx);
         priv->cl_lod_samplers |= 1u << sampler_idx;
+        /* A view of one level is read as it is: the level of detail selects nothing. */
+        c = string_buffer_get(priv->string_buffers);
+        shader_cl_append_image_coord(c, resource_type, kind, "wf", info, true);
+        shader_addline(buffer, "uint4 wv;\nif (%s.s3 <= 1u)\n{\nwv = ", info);
+        shader_cl_append_image_read(buffer, name, kind, sampler, c->buffer, NULL);
+        shader_addline(buffer, ";\n}\nelse\n{\n");
+        string_buffer_release(priv->string_buffers, c);
         if (ins->handler_idx == WINED3DSIH_SAMPLE_LOD)
         {
             struct glsl_src_param lod;
@@ -1516,7 +1523,7 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
                     "float wt = cs_s%u_lod.x != 0.0f ? wlod - (float)wl : 0.0f;\n", sampler_idx, sampler_idx);
         else
             shader_addline(buffer, "int wl = (int)(wlod + 0.5f);\nfloat wt = 0.0f;\n");
-        shader_addline(buffer, "float4 wfl = wf + wo * (float)((1 << wl) - 1);\nuint4 wv;\n");
+        shader_addline(buffer, "float4 wfl = wf + wo * (float)((1 << wl) - 1);\n");
         shader_cl_append_level_read(ins, resource_idx, resource_type, kind, sampler, "wv", "wl", "wfl");
         if (blend)
         {
@@ -1525,6 +1532,7 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
             shader_cl_append_level_read(ins, resource_idx, resource_type, kind, sampler, "wb", "wl", "wfl");
             shader_addline(buffer, "wv = as_uint4(mix(as_float4(wv), as_float4(wb), wt));\n}\n");
         }
+        shader_addline(buffer, "}\n");
     }
     else
     {
