@@ -478,6 +478,7 @@ struct amd64_thread_data
     DWORD                 fs;            /* 0338 WOW TEB selector */
     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
     char                  syscall_dispatch; /* 0340 */
+    void                 *tsd_semaphore_cache; /* 0348 WINESKIN: libsystem's TSD slot 9 while Windows code runs */
 };
 
 C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
@@ -487,6 +488,7 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, ins
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fs ) == 0x338 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxcsr ) == 0x33c );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_dispatch ) == 0x340 );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, tsd_semaphore_cache ) == 0x348 ); /* WINESKIN */
 
 static inline struct amd64_thread_data *amd64_thread_data( struct thread_data *data )
 {
@@ -742,6 +744,34 @@ __ASM_GLOBAL_FUNC( clear_alignment_flag,
 /***********************************************************************
  *           init_handler
  */
+#ifdef __APPLE__
+/* WINESKIN: TSD slot 9 (%gs:0x48, where Windows code reads TEB.ClientId.UniqueThread) is libsystem's
+ * semaphore cache (os_once, libdispatch, pthread_join). While Windows code runs, the slot holds the
+ * thread ID and the cache waits in amd64_thread_data's tsd_semaphore_cache; the dispatchers and the
+ * signal handlers swap them. A thread ID is a multiple of 4 and a Mach port name is not, so the slot
+ * tells which it holds. */
+C_ASSERT( offsetof( TEB, ClientId.UniqueThread ) == 0x48 );
+
+static inline void wineskin_tid_slot_to_unix( TEB *teb, struct amd64_thread_data *amd64_data )
+{
+    ULONG_PTR value;
+
+    __asm__ volatile ("movq %%gs:0x48,%0" : "=r" (value));
+    if (value == (ULONG_PTR)teb->ClientId.UniqueThread)
+        __asm__ volatile ("movq %0,%%gs:0x48" :: "r" (amd64_data->tsd_semaphore_cache) : "memory");
+}
+
+static inline void wineskin_tid_slot_to_windows( TEB *teb, struct amd64_thread_data *amd64_data )
+{
+    ULONG_PTR value;
+
+    __asm__ volatile ("movq %%gs:0x48,%0" : "=r" (value));
+    if (value == (ULONG_PTR)teb->ClientId.UniqueThread) return;
+    amd64_data->tsd_semaphore_cache = (void *)value;
+    __asm__ volatile ("movq %0,%%gs:0x48" :: "r" (teb->ClientId.UniqueThread) : "memory");
+}
+#endif
+
 static inline struct thread_data *init_handler( void *sigcontext )
 {
     struct thread_data *data = get_current_thread_data();
@@ -755,6 +785,7 @@ static inline struct thread_data *init_handler( void *sigcontext )
     if (fs32_sel) arch_prctl( ARCH_SET_FS, amd64_data->pthread_teb );
 #elif defined __APPLE__
     _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
+    if (!wineskin_gsbase_switch) wineskin_tid_slot_to_unix( data->teb, amd64_data );  /* WINESKIN */
 
     /* When in a syscall, CS will be the kernel's selector (0x07, SYSCALL_CS in xnu source)
      * instead of the user selector (cs64_sel: 0x2b, USER64_CS).
@@ -785,10 +816,15 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
         if (fs32_sel) __asm__ volatile( "movw %0,%%fs" :: "r" (fs32_sel) );
     }
 #elif defined __APPLE__
-    if (!wineskin_gsbase_switch) {} else  /* WINESKIN */
-    if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
+    /* if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) && */
+    /*     !is_inside_syscall( data, RSP_sig(sigcontext ))) */
+    /*     _thread_set_tsd_base( (uint64_t)data->teb ); */
+    if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&  /* WINESKIN */
         !is_inside_syscall( data, RSP_sig(sigcontext )))
-        _thread_set_tsd_base( (uint64_t)data->teb );
+    {
+        if (wineskin_gsbase_switch) _thread_set_tsd_base( (uint64_t)data->teb );
+        else wineskin_tid_slot_to_windows( data->teb, amd64_data );
+    }
 #endif
     if (is_16bit( sigcontext )) return;
 #ifdef DS_sig
@@ -1647,13 +1683,22 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "1:\n\t"
 #elif defined __APPLE__
                    "cmpb $0," __ASM_NAME("wineskin_gsbase_switch") "(%rip)\n\t"  /* WINESKIN */
-                   "je 7f\n\t"
+                   "je 6f\n\t"
                    "movq %rcx,%r10\n\t"
                    "movq %r13,%rdi\n\t"
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"  /* _thread_set_tsd_base */
                    "syscall\n\t"
                    "movq %r10,%rcx\n\t"
+                   "jmp 7f\n\t"
+                   /* WINESKIN: on the way to Windows code, TSD slot 9 (%gs:0x48) gets the thread ID, as
+                    * TEB.ClientId.UniqueThread at %gs:0x48 on Windows; libsystem's semaphore cache waits in the TEB */
+                   "6:\tmovq %gs:0x48,%rdi\n\t"
+                   "cmpq 0x48(%r13),%rdi\n\t"     /* teb->ClientId.UniqueThread */
+                   "je 7f\n\t"
+                   "movq %rdi,0x348(%r13)\n\t"    /* amd64_thread_data()->tsd_semaphore_cache */
+                   "movq 0x48(%r13),%rdi\n\t"
+                   "movq %rdi,%gs:0x48\n"
                    "7:\n\t"  /* WINESKIN */
 #endif
                    "movq 0x330(%r13),%r10\n\t" /* amd64_thread_data()->instrumentation_callback */
@@ -3222,12 +3267,20 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "2:\n\t"
 #elif defined __APPLE__
                    "cmpb $0," __ASM_NAME("wineskin_gsbase_switch") "(%rip)\n\t"  /* WINESKIN */
-                   "je 7f\n\t"
+                   "je 5f\n\t"
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
                    "syscall\n\t"
                    "leaq -0x98(%rbp),%rcx\n"
+                   "jmp 7f\n\t"
+                   /* WINESKIN: TSD slot 9 (%gs:0x48) holds the thread ID while Windows code runs; libsystem's
+                    * semaphore cache, kept in the TEB meanwhile, goes back in on the way into Unix code */
+                   "5:\tmovq %gs:0x48,%rdi\n\t"
+                   "cmpq 0x48(%r13),%rdi\n\t"     /* teb->ClientId.UniqueThread */
+                   "jne 7f\n\t"
+                   "movq 0x348(%r13),%rdi\n\t"    /* amd64_thread_data()->tsd_semaphore_cache */
+                   "movq %rdi,%gs:0x48\n"
                    "7:\n\t"  /* WINESKIN */
 #endif
                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
@@ -3283,7 +3336,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "1:\n\t"
 #elif defined __APPLE__
                    "cmpb $0," __ASM_NAME("wineskin_gsbase_switch") "(%rip)\n\t"  /* WINESKIN */
-                   "je 7f\n\t"
+                   "je 6f\n\t"
                    "movq %rax,%r8\n\t"
                    "movq %rcx,%rdx\n\t"
                    "movq %r13,%rdi\n\t"            /* teb */
@@ -3292,6 +3345,15 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "syscall\n\t"
                    "movq %rdx,%rcx\n\t"
                    "movq %r8,%rax\n\t"
+                   "jmp 7f\n\t"
+                   /* WINESKIN: on the way to Windows code, TSD slot 9 (%gs:0x48) gets the thread ID, as
+                    * TEB.ClientId.UniqueThread at %gs:0x48 on Windows; libsystem's semaphore cache waits in the TEB */
+                   "6:\tmovq %gs:0x48,%rdi\n\t"
+                   "cmpq 0x48(%r13),%rdi\n\t"     /* teb->ClientId.UniqueThread */
+                   "je 7f\n\t"
+                   "movq %rdi,0x348(%r13)\n\t"    /* amd64_thread_data()->tsd_semaphore_cache */
+                   "movq 0x48(%r13),%rdi\n\t"
+                   "movq %rdi,%gs:0x48\n"
                    "7:\n\t"  /* WINESKIN */
 #endif
                    "movl 0xb4(%rcx),%edx\n\t"      /* frame->restore_flags */
@@ -3559,11 +3621,19 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "2:\n\t"
 #elif defined __APPLE__
                    "cmpb $0," __ASM_NAME("wineskin_gsbase_switch") "(%rip)\n\t"  /* WINESKIN */
-                   "je 7f\n\t"
+                   "je 5f\n\t"
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "xorl %esi,%esi\n\t"
                    "movl $0x3000003,%eax\n\t"      /* _thread_set_tsd_base */
                    "syscall\n\t"
+                   "jmp 7f\n\t"
+                   /* WINESKIN: TSD slot 9 (%gs:0x48) holds the thread ID while Windows code runs; libsystem's
+                    * semaphore cache, kept in the TEB meanwhile, goes back in on the way into Unix code */
+                   "5:\tmovq %gs:0x48,%rdi\n\t"
+                   "cmpq 0x48(%r13),%rdi\n\t"     /* teb->ClientId.UniqueThread */
+                   "jne 7f\n\t"
+                   "movq 0x348(%r13),%rdi\n\t"    /* amd64_thread_data()->tsd_semaphore_cache */
+                   "movq %rdi,%gs:0x48\n"
                    "7:\n\t"  /* WINESKIN */
 #endif
                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
@@ -3600,7 +3670,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "1:\n\t"
 #elif defined __APPLE__
                    "cmpb $0," __ASM_NAME("wineskin_gsbase_switch") "(%rip)\n\t"  /* WINESKIN */
-                   "je 7f\n\t"
+                   "je 6f\n\t"
                    "movq %rax,%rdx\n\t"
                    "movq %rcx,%r14\n\t"
                    "movq %r13,%rdi\n\t"            /* teb */
@@ -3610,6 +3680,15 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "movq %r14,%rcx\n\t"
                    "movq %rdx,%rax\n\t"
                    "movq 0x60(%rcx),%r14\n\t"
+                   "jmp 7f\n\t"
+                   /* WINESKIN: on the way to Windows code, TSD slot 9 (%gs:0x48) gets the thread ID, as
+                    * TEB.ClientId.UniqueThread at %gs:0x48 on Windows; libsystem's semaphore cache waits in the TEB */
+                   "6:\tmovq %gs:0x48,%rdi\n\t"
+                   "cmpq 0x48(%r13),%rdi\n\t"     /* teb->ClientId.UniqueThread */
+                   "je 7f\n\t"
+                   "movq %rdi,0x348(%r13)\n\t"    /* amd64_thread_data()->tsd_semaphore_cache */
+                   "movq 0x48(%r13),%rdi\n\t"
+                   "movq %rdi,%gs:0x48\n"
                    "7:\n\t"  /* WINESKIN */
 #endif
                    "movq 0x58(%rcx),%r13\n\t"
