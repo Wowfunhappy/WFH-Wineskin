@@ -4708,6 +4708,29 @@ static void shader_glsl_relop(const struct wined3d_shader_instruction *ins)
     unsigned int mask_size;
     DWORD write_mask;
     const char *op;
+    /* WINESKIN: NVIDIA's OpenCL compiler on OS X 10.9 gets an integer comparison wrong when its
+     * operand is a single bit taken from a value just before (x = id & 1; x == 1, or
+     * x = (id & 1) << 31; x < 0), in the scalar and the vector form: true in one work group, it
+     * stays true in the work groups that follow (~/WineskinTests/d3d11tools/probe/csindirect.c
+     * and clforms). It is right when something the compiler cannot see through comes between the
+     * two, so a kernel's integer comparisons take their first operand xor a zero from
+     * get_global_offset() (wzi, wzu; shader_glsl_generate_cl_kernel()). */
+    const char *opaque = "";
+
+    if (((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cl_key)
+    {
+        switch (ins->handler_idx)
+        {
+            case WINED3DSIH_IEQ: case WINED3DSIH_INE: case WINED3DSIH_IGE: case WINED3DSIH_ILT:
+                opaque = " ^ wzi";
+                break;
+            case WINED3DSIH_UGE: case WINED3DSIH_ULT:
+                opaque = " ^ wzu";
+                break;
+            default:
+                break;
+        }
+    }
 
     write_mask = shader_glsl_append_dst(buffer, ins);
     mask_size = shader_glsl_get_write_mask_size(write_mask);
@@ -4734,8 +4757,10 @@ static void shader_glsl_relop(const struct wined3d_shader_instruction *ins)
                 break;
         }
 
-        shader_addline(buffer, "uvec%u(%s(%s, %s)) * 0xffffffffu);\n",
-                mask_size, op, src0_param.param_str, src1_param.param_str);
+        /* shader_addline(buffer, "uvec%u(%s(%s, %s)) * 0xffffffffu);\n",
+                mask_size, op, src0_param.param_str, src1_param.param_str); */
+        shader_addline(buffer, "uvec%u(%s(%s%s, %s)) * 0xffffffffu);\n",
+                mask_size, op, src0_param.param_str, opaque, src1_param.param_str); /* WINESKIN */
     }
     else
     {
@@ -4759,15 +4784,8 @@ static void shader_glsl_relop(const struct wined3d_shader_instruction *ins)
 
         /* shader_addline(buffer, "%s %s %s ? 0xffffffffu : 0u);\n",
                 src0_param.param_str, op, src1_param.param_str); */
-        /* WINESKIN: NVIDIA's OpenCL compiler on OS X 10.9 gets "x == 1 ? 0xffffffffu : 0u" wrong when
-         * x is known to be one of two values (x = id & 1): true in one work group, it stays true in
-         * the work groups that follow (~/WineskinTests/d3d11tools/probe/csindirect.c). The negated
-         * comparison, an int 1 or 0 in OpenCL C, is the same mask. */
-        if (((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cl_key)
-            shader_addline(buffer, "(uint)-(%s %s %s));\n", src0_param.param_str, op, src1_param.param_str);
-        else
-            shader_addline(buffer, "%s %s %s ? 0xffffffffu : 0u);\n",
-                    src0_param.param_str, op, src1_param.param_str);
+        shader_addline(buffer, "(%s%s) %s %s ? 0xffffffffu : 0u);\n",
+                src0_param.param_str, opaque, op, src1_param.param_str); /* WINESKIN */
     }
 }
 

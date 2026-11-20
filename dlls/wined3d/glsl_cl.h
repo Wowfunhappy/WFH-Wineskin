@@ -2000,6 +2000,8 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     if (first)
         shader_addline(buffer, "void");
     shader_addline(buffer, ")\n{\n");
+    /* WINESKIN: a zero the compiler does not know, for shader_glsl_relop() */
+    shader_addline(buffer, "const int wzi = (int)get_global_offset(0);\nconst uint wzu = (uint)get_global_offset(0);\n");
 
     /* WINESKIN: an indirect dispatch's kernel. The group counts are read here, on the GPU, so
      * nothing waits to read them back. The kernel is launched with any number of work groups in
