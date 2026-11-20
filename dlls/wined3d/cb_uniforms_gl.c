@@ -346,7 +346,14 @@ bool wined3d_bo_gl_mirror_write(struct wined3d_bo_gl *bo_gl, uint32_t old_serial
     return true;
 }
 
-/* Loads a stale OpenGL buffer from the copy, which is current while the buffer is stale. */
+/* Loads a stale OpenGL buffer from the copy, which is current while the buffer is stale.
+ *
+ * The whole buffer is replaced. A buffer larger than one constant buffer binding (Direct3D 11.1
+ * binds ranges of it) that has an OpenGL buffer of its own and isn't mapped gets new storage with
+ * glBufferData() instead of being written over with glBufferSubData(): written over, Heavy Rain's
+ * 1 MB constant buffer makes macOS 10.9's NVIDIA driver fault the GPU at the next submission
+ * ("Graphics Engine Error"). Smaller buffers are written over, which costs less than new storage
+ * (Sable). OpenCL memory objects follow new storage (see get_gl_entry() in cl.c). */
 void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo_gl)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
@@ -355,7 +362,11 @@ void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wi
         return;
     bo_gl->gl_stale = false;
     wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, bo_gl->id);
-    GL_EXTCALL(glBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset, bo_gl->size, bo_gl->b.cl_mirror));
+    if (bo_gl->size > WINED3D_MAX_CONSTANT_BUFFER_SIZE * sizeof(struct wined3d_vec4)
+            && !bo_gl->memory && !bo_gl->b.buffer_offset && !bo_gl->b.map_ptr)
+        GL_EXTCALL(glBufferData(bo_gl->binding, bo_gl->size, bo_gl->b.cl_mirror, bo_gl->usage));
+    else
+        GL_EXTCALL(glBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset, bo_gl->size, bo_gl->b.cl_mirror));
     checkGLcall("stale constant buffer load");
     wined3d_context_gl_reference_bo(context_gl, bo_gl);
 }
