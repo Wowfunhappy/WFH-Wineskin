@@ -2226,6 +2226,17 @@ static struct opengl_drawable *get_window_current_drawable( HWND hwnd )
     return drawable;
 }
 
+#ifdef __APPLE__
+/* WINESKIN: whether the window's top-level window belongs to another process. A window that has been
+   destroyed has no top-level window and belongs to none. */
+static BOOL is_other_process_window_tree( HWND hwnd )
+{
+    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+
+    return root && !is_current_process_window( root );
+}
+#endif
+
 static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format, BOOL raw )
 {
     struct opengl_drawable *drawable = NULL;
@@ -2269,7 +2280,7 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
 #ifdef __APPLE__
             /* WINESKIN: see above; a child of another process's window draws into a framebuffer
                surface, whose frames winemac copies to the other process (winemac's cocoa_remote_gl.m). */
-            else if (!is_current_process_window( NtUserGetAncestor( hwnd, GA_ROOT ) ) &&
+            else if (is_other_process_window_tree( hwnd ) &&
                      drawable->funcs != &framebuffer_surface_funcs)
 #else
             else if (!raw && emulate_modeset && drawable->funcs != &framebuffer_surface_funcs)
