@@ -720,7 +720,8 @@ static GLuint shader_glsl_compile_or_take(const struct wined3d_gl_info *gl_info,
 {
     GLuint ready;
 
-    if ((ready = wined3d_shader_precompile_take(gl_info, shader, src)))
+    /* a dump (WINESKIN_D3D_GLSL_DUMP) gets every shader's source: each is compiled here */
+    if (!shader_glsl_dump_directory() && (ready = wined3d_shader_precompile_take(gl_info, shader, src)))
         return ready;
     shader_glsl_compile(gl_info, shader, src);
     return shader;
