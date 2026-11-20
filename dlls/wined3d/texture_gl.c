@@ -1647,6 +1647,40 @@ static void wined3d_fixup_alpha(const struct wined3d_format *format, const uint8
     }
 }
 
+/* WINESKIN: copies the bytes an upload of update_w x update_h x update_d texels
+ * with these pitches reads from "data" to the start of the context's upload
+ * pixel buffer, and leaves that buffer bound to GL_PIXEL_UNPACK_BUFFER. */
+static bool wined3d_texture_gl_stage_upload(struct wined3d_context_gl *context_gl,
+        const struct wined3d_format *format, unsigned int row_pitch, unsigned int slice_pitch,
+        unsigned int update_w, unsigned int update_h, unsigned int update_d, const uint8_t *data)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int row_bytes, row_count;
+    size_t size;
+
+    if (format->attrs & WINED3D_FORMAT_ATTR_BLOCKS)
+    {
+        row_bytes = ((update_w + format->block_width - 1) / format->block_width) * format->block_byte_count;
+        row_count = (update_h + format->block_height - 1) / format->block_height;
+    }
+    else
+    {
+        row_bytes = update_w * format->byte_count;
+        row_count = update_h;
+    }
+    if (!row_bytes || !row_count || !update_d)
+        return false;
+    size = (size_t)(update_d - 1) * slice_pitch + (size_t)(row_count - 1) * row_pitch + row_bytes;
+
+    if (!context_gl->upload_pbo)
+        GL_EXTCALL(glGenBuffers(1, &context_gl->upload_pbo));
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, context_gl->upload_pbo));
+    GL_EXTCALL(glBufferData(GL_PIXEL_UNPACK_BUFFER, size, NULL, GL_STREAM_DRAW));
+    GL_EXTCALL(glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, size, data));
+    checkGLcall("stage texture upload");
+    return true;
+}
+
 static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
         const struct wined3d_const_bo_address *src_bo_addr, const struct wined3d_format *src_format,
         const struct wined3d_box *src_box, unsigned int src_row_pitch, unsigned int src_slice_pitch,
@@ -1795,12 +1829,23 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
     else
     {
         const uint8_t *offset = bo.addr;
+        bool staged = false; /* WINESKIN */
 
         if (bo.buffer_object)
         {
             GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, wined3d_bo_gl(bo.buffer_object)->id));
             checkGLcall("glBindBuffer");
             offset += bo.buffer_object->buffer_offset;
+        }
+        /* WINESKIN: an upload from client memory goes through a pixel buffer. With
+         * macOS's multithreaded OpenGL engine, glTexSubImage*() from client memory
+         * waits until the engine's thread has run every command before it;
+         * glBufferSubData() copies the data and queues the upload. */
+        else if (gl_info->supported[ARB_PIXEL_BUFFER_OBJECT]
+                && (staged = wined3d_texture_gl_stage_upload(context_gl, src_format, src_row_pitch,
+                src_slice_pitch, update_w, update_h, update_d, offset)))
+        {
+            offset = NULL;
         }
         else
         {
@@ -1825,6 +1870,11 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
         {
             GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
             wined3d_context_gl_reference_bo(context_gl, wined3d_bo_gl(bo.buffer_object));
+            checkGLcall("glBindBuffer");
+        }
+        else if (staged) /* WINESKIN */
+        {
+            GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
             checkGLcall("glBindBuffer");
         }
     }

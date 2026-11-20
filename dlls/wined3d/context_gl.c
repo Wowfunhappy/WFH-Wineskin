@@ -1406,6 +1406,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
 
         if (context_gl->blit_vbo)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
+        if (context_gl->upload_pbo) /* WINESKIN */
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbo));
         wined3d_context_gl_so_emu_cleanup(context_gl); /* WINESKIN */
 
         for (i = 0; i < context_gl->free_pipeline_statistics_query_count; ++i)

@@ -755,6 +755,9 @@ struct wined3d_context_gl
     GLuint fbo_draw_binding;
     /* WINESKIN: the framebuffer objects of texture_copy_gl.c, see copy_get_fbo() */
     GLuint copy_fbos[2];
+    /* WINESKIN: the pixel buffer a texture upload from client memory goes through
+     * (wined3d_texture_gl_upload_data()) */
+    GLuint upload_pbo;
     /* WINESKIN: texture_pool_gl.c: the pixel shader's sampler map entries that read texture copies with
      * the bindings applied last, wined3d_texture_pool_generation then, and whether the shader's uniforms
      * for them are to be loaded. */
