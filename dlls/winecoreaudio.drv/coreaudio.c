@@ -1747,7 +1747,10 @@ static NTSTATUS unix_start(void *args)
     }
 
     os_unfair_lock_unlock(&stream->lock);
-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
+    /* if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream ); */
+    /* WINESKIN: only a stream that started; the timer signals the event (as winealsa's start does) */
+    if (params->result == S_OK && !stream->timer_thread)
+        create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
 
     return STATUS_SUCCESS;
 }
