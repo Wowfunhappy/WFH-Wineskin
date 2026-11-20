@@ -904,6 +904,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self adjustWindowLevels];
         [self wine_updateFullScreenSpaces]; /* WINESKIN */
         [self wine_reassertCursorHidden]; /* WINESKIN */
+        [self wine_postCursorPositionToWindow:(WineWindow*)[NSApp keyWindow]]; /* WINESKIN */
     }
 
     /* WINESKIN: see -[WineWindow wine_updateFullScreenSpace]. */
@@ -1175,6 +1176,40 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
+
+    /* WINESKIN: Windows sends a mouse move when the window under the cursor changes while the mouse
+     * doesn't move (a window shown, raised or put in full screen under it), and that window then sets
+     * the cursor. macOS sends nothing then, and the server takes the window the mouse last moved over
+     * as the one under the cursor; a cursor the program under the cursor hides or changes stays as it
+     * was until the mouse moves (Sable, played with the keyboard or a controller, hides the cursor when
+     * play starts). This posts the cursor's position, without motion, to a window that was shown, made
+     * key or put in full screen while the cursor is over it. */
+    - (void) wine_postCursorPositionToWindow:(WineWindow*)window
+    {
+        CGEventRef cgevent;
+        macdrv_event* event;
+        CGPoint point;
+
+        if (![window isKindOfClass:[WineWindow class]] || ![window isVisible] || !(cgevent = CGEventCreate(NULL)))
+            return;
+        point = CGEventGetLocation(cgevent);
+        CFRelease(cgevent);
+        if (!NSMouseInRect([self flippedMouseLocation:NSPointFromCGPoint(point)],
+                           [window contentRectForFrameRect:[window frame]], NO))
+            return;
+
+        if (self.clippingCursor)
+            [clipCursorHandler clipCursorLocation:&point];
+        point = cgpoint_win_from_mac(point);
+
+        event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, window);
+        event->mouse_moved.x = floor(point.x);
+        event->mouse_moved.y = floor(point.y);
+        event->mouse_moved.time_ms = [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+        event->mouse_moved.position_only = TRUE;
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+    }
 
     - (void) setCursor:(NSCursor*)newCursor
     {

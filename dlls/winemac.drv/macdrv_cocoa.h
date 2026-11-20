@@ -365,6 +365,7 @@ typedef struct macdrv_event {
             unsigned long   time_ms;
             int             raw_x;  /* WINESKIN: the mouse's own motion, for raw input */
             int             raw_y;  /* WINESKIN */
+            bool            position_only; /* WINESKIN: see -[WineApplicationController wine_postCursorPositionToWindow:] */
         }                                           mouse_moved;
         struct {
             int             x_scroll;

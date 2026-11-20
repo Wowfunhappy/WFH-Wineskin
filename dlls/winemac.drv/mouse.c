@@ -918,6 +918,10 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
         input.mi.dwFlags     = flags | MOUSEEVENTF_MOVE_NOCOALESCE;
         input.mi.time        = event->mouse_moved.time_ms;
         input.mi.dwExtraInfo = 0;
+        /* WINESKIN: a position the cursor was already at is no motion of the mouse: no raw input. */
+        if (event->mouse_moved.position_only)
+            NtUserSendHardwareInput(hwnd, 0, &input, 0);
+        else
         NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, (LPARAM)&raw);
     }
 }

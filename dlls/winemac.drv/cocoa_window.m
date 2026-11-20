@@ -1986,6 +1986,8 @@ static BOOL wineskin_layer_views(void)
 
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
+
+            [controller wine_postCursorPositionToWindow:self]; /* WINESKIN */
         }
     }
 
@@ -3290,6 +3292,7 @@ static BOOL wineskin_layer_views(void)
         [self wine_restoreInFullScreenSpace]; /* WINESKIN */
 
         [controller windowGotFocus:self];
+        [controller wine_postCursorPositionToWindow:self]; /* WINESKIN */
     }
 
     - (void)windowDidDeminiaturize:(NSNotification *)notification
@@ -3343,6 +3346,7 @@ static BOOL wineskin_layer_views(void)
     - (void) windowDidEnterFullScreen:(NSNotification*)notification
     {
         [[WineApplicationController sharedController] wine_reassertCursorHidden]; /* WINESKIN */
+        [[WineApplicationController sharedController] wine_postCursorPositionToWindow:self]; /* WINESKIN */
         enteringFullScreen = FALSE;
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
         if (pendingOrderOut)
