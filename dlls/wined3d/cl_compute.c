@@ -667,7 +667,8 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
 
     /* A pixel unpack buffer left bound (a mapped texture's) would be read as the image. */
     wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_UNPACK_BUFFER, 0);
-    gl_info->gl_ops.gl.p_glGenTextures(1, &shadow->name);
+    /* gl_info->gl_ops.gl.p_glGenTextures(1, &shadow->name); */
+    shadow->name = wined3d_context_gl_gen_texture(context_gl); /* WINESKIN: without the engine's wait */
     wined3d_context_gl_bind_texture(context_gl, target, shadow->name);
     gl_info->gl_ops.gl.p_glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 0);
     gl_info->gl_ops.gl.p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
