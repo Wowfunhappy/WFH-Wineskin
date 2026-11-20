@@ -3239,8 +3239,9 @@ void wined3d_context_gl_destroy_bo(struct wined3d_context_gl *context_gl, struct
     TRACE("Destroying GL buffer %u.\n", bo->id);
 
     wined3d_context_gl_unbind_buffer_textures(context_gl); /* WINESKIN */
-    wined3d_cl_forget_gl_object(false, bo->id); /* WINESKIN */
-    GL_EXTCALL(glDeleteBuffers(1, &bo->id));
+    /* GL_EXTCALL(glDeleteBuffers(1, &bo->id)); */
+    if (!wined3d_cl_forget_gl_object(false, bo->id)) /* WINESKIN: or OpenCL deletes it later */
+        GL_EXTCALL(glDeleteBuffers(1, &bo->id));
     checkGLcall("buffer object destruction");
     bo->id = 0;
 }

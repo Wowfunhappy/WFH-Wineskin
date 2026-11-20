@@ -1464,6 +1464,10 @@ struct wined3d_cl_kernel_key
 {
     uint8_t srv[MAX_SHADER_RESOURCE_VIEWS];
     uint8_t uav[MAX_UNORDERED_ACCESS_VIEWS];
+    /* WINESKIN: the kernel takes its group counts from the buffer of an indirect dispatch
+     * (WINED3D_CL_BINDING_INDIRECT) and runs every thread group in the work groups it is launched
+     * with; see shader_glsl_generate_cl_kernel(). */
+    uint8_t indirect;
 };
 
 enum wined3d_cl_binding_type
@@ -1480,6 +1484,8 @@ enum wined3d_cl_binding_type
     WINED3D_CL_BINDING_UAV_COUNTER,
     WINED3D_CL_BINDING_SRV_LEVEL,
     WINED3D_CL_BINDING_SAMPLER_LOD,
+    WINED3D_CL_BINDING_INDIRECT,        /* WINESKIN: the buffer of an indirect dispatch's arguments */
+    WINED3D_CL_BINDING_INDIRECT_OFFSET, /* WINESKIN: and where they are in it */
 };
 
 /* OpenCL 1.2 images have one level: a texture view that a kernel samples
@@ -1544,7 +1550,7 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
 void wined3d_cl_finish(void);
 GLuint wined3d_cl_get_shadow_name(const struct wined3d_device *device, GLuint source, unsigned int level,
         GLenum *target);
-void wined3d_cl_forget_gl_object(bool texture, GLuint name);
+bool wined3d_cl_forget_gl_object(bool texture, GLuint name);
 void wined3d_cl_release_device(struct wined3d_context_gl *context_gl);
 /* WINESKIN: see struct wined3d_bo. */
 uint32_t wined3d_cl_new_serial(void);

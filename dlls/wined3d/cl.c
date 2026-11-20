@@ -1965,13 +1965,58 @@ static NTSTATUS cl_finish(void *args)
     return STATUS_SUCCESS;
 }
 
+/* WINESKIN: the memory objects of OpenGL objects that were to be deleted while OpenCL work that
+ * may use them was running. Waiting for that work there stopped the command stream until the
+ * GPU had caught up (Stray: 48% of its time). A marker after the work tells when it is over;
+ * until unix_cl_collect reports the entry, its OpenGL object is kept. */
+struct cl_deferred
+{
+    struct cl_deferred *next;
+    UINT32 id;
+    cl_event marker;
+    struct cl_mem_entry *entry;
+};
+static struct cl_deferred *cl_deferred_list;
+static UINT32 cl_deferred_id;
+
+static NTSTATUS cl_collect(void *args)
+{
+    struct wined3d_cl_collect_params *params = args;
+    struct cl_deferred *deferred, **prev;
+    cl_int status;
+
+    params->count = 0;
+    pthread_mutex_lock(&cl_mutex);
+    for (prev = &cl_deferred_list; (deferred = *prev) && params->count < ARRAY_SIZE(params->ids);)
+    {
+        if (params->wait)
+            clWaitForEvents(1, &deferred->marker);
+        /* An event that cannot be asked is not waited for. */
+        if (!params->wait && !clGetEventInfo(deferred->marker, CL_EVENT_COMMAND_EXECUTION_STATUS,
+                sizeof(status), &status, NULL) && status > CL_COMPLETE)
+        {
+            prev = &deferred->next;
+            continue;
+        }
+        *prev = deferred->next;
+        params->ids[params->count++] = deferred->id;
+        clReleaseEvent(deferred->marker);
+        release_mem_entry(deferred->entry);
+        free(deferred);
+    }
+    pthread_mutex_unlock(&cl_mutex);
+    return STATUS_SUCCESS;
+}
+
 /* Releases the memory objects of an OpenGL object that is being deleted. */
 static NTSTATUS cl_forget(void *args)
 {
-    const struct wined3d_cl_forget_params *params = args;
+    /* const struct wined3d_cl_forget_params *params = args; */
+    struct wined3d_cl_forget_params *params = args; /* WINESKIN */
     struct cl_mem_entry *entry, **prev;
     struct cl_device_context *ctx;
 
+    params->deferred = 0; /* WINESKIN */
     pthread_mutex_lock(&cl_mutex);
     for (ctx = cl_contexts; ctx; ctx = ctx->next)
     {
@@ -1984,6 +2029,29 @@ static NTSTATUS cl_forget(void *args)
                 TRACE("Releasing OpenCL memory %p for %s %u.\n", entry->mem,
                         params->type == WINED3D_CL_OBJECT_BUFFER ? "buffer" : "texture", params->name);
                 batch_flush(ctx);
+                /* WINESKIN: see struct cl_deferred; one entry of an object is deferred, a
+                 * further one (another context's) waits */
+                if (ctx->pending && !params->deferred)
+                {
+                    struct cl_deferred *deferred;
+                    cl_event marker;
+
+                    if ((deferred = malloc(sizeof(*deferred)))
+                            && !clEnqueueMarkerWithWaitList(ctx->queue, 0, NULL, &marker))
+                    {
+                        clFlush(ctx->queue);
+                        if (!++cl_deferred_id)
+                            ++cl_deferred_id;
+                        deferred->id = params->deferred = cl_deferred_id;
+                        deferred->marker = marker;
+                        deferred->entry = entry;
+                        deferred->next = cl_deferred_list;
+                        cl_deferred_list = deferred;
+                        *prev = entry->next;
+                        continue;
+                    }
+                    free(deferred);
+                }
                 if (ctx->pending)
                 {
                     cl_finish_bounded(ctx, "memory object release", TRUE);
@@ -2080,6 +2148,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     [unix_cl_release_context] = cl_release_context,
     [unix_cl_register] = cl_register,
     [unix_cl_flush] = cl_flush,
+    [unix_cl_collect] = cl_collect,
 };
 
 /* The parameter structures hold no pointer-sized fields. */
@@ -2098,6 +2167,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     [unix_cl_release_context] = cl_release_context,
     [unix_cl_register] = cl_register,
     [unix_cl_flush] = cl_flush,
+    [unix_cl_collect] = cl_collect,
 };
 
 #endif

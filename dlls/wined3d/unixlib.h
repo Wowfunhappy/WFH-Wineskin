@@ -202,6 +202,17 @@ struct wined3d_cl_forget_params
     UINT64 group; /* 0: the name in every group */
     UINT32 type; /* enum wined3d_cl_object_type */
     UINT32 name;
+    /* WINESKIN: out: not 0 when OpenCL work that may use the object is still running. The object
+     * must then live until unix_cl_collect returns this number. */
+    UINT32 deferred;
+};
+
+/* WINESKIN: the objects of unix_cl_forget that may be deleted now. */
+struct wined3d_cl_collect_params
+{
+    UINT32 wait; /* until every one may be */
+    UINT32 count; /* out */
+    UINT32 ids[64]; /* out */
 };
 
 /* The names wined3d has for OpenGL objects are opengl32's, which gives each
@@ -239,6 +250,7 @@ enum unix_funcs
     unix_cl_release_context, /* WINESKIN */
     unix_cl_register, /* WINESKIN */
     unix_cl_flush, /* WINESKIN */
+    unix_cl_collect, /* WINESKIN */
 };
 
 #endif

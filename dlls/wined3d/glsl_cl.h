@@ -1803,6 +1803,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     priv_ctx.gl_info = context_gl->gl_info;
     priv_ctx.string_buffers = &priv->string_buffers;
     priv_ctx.cl_key = key;
+    priv_ctx.cl_indirect = key->indirect;
 
     if (reg_maps->labels)
     {
@@ -1982,13 +1983,39 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
             shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV_COUNTER, i);
         }
     }
+    if (key->indirect)
+    {
+        if (kernel->split[0] * kernel->split[1] * kernel->split[2] > 1)
+        {
+            FIXME_(d3d_cl)("Compute shader %p: no kernel that reads its group counts for split thread groups.\n", shader);
+            string_buffer_free(&body);
+            return false;
+        }
+        CL_ARG("__global const uchar *cs_indirect_base");
+        shader_cl_add_binding(kernel, WINED3D_CL_BINDING_INDIRECT, 0);
+        CL_ARG("uint cs_indirect_off");
+        shader_cl_add_binding(kernel, WINED3D_CL_BINDING_INDIRECT_OFFSET, 0);
+    }
 #undef CL_ARG
     if (first)
         shader_addline(buffer, "void");
     shader_addline(buffer, ")\n{\n");
 
+    /* WINESKIN: an indirect dispatch's kernel. The group counts are read here, on the GPU, so
+     * nothing waits to read them back. The kernel is launched with any number of work groups in
+     * a row; work group w runs thread groups w, w + n, w + 2n, ... of the dispatch (n: the work
+     * groups launched), numbered x first, so each thread group runs once whatever n is. The
+     * declarations of a group's own variables, and the body, are in the loop; "ret" goes to
+     * wined3d_next_group. */
+    if (key->indirect)
+        shader_addline(buffer, "__global const uint *wia = (__global const uint *)(cs_indirect_base + cs_indirect_off);\n"
+                "uint3 wic = (uint3)(wia[0], wia[1], wia[2]);\n"
+                "ulong wit = (ulong)wic.x * wic.y * wic.z, wig = get_num_groups(0), wiv;\n");
+    else
     shader_addline(buffer, "uint3 gl_GlobalInvocationID = (uint3)(get_global_id(0), get_global_id(1), get_global_id(2));\n");
-    if (kernel->split[0] * kernel->split[1] * kernel->split[2] > 1)
+    if (key->indirect)
+        ;
+    else if (kernel->split[0] * kernel->split[1] * kernel->split[2] > 1)
     {
         shader_addline(buffer, "uint3 gl_LocalInvocationID = gl_GlobalInvocationID %% (uint3)(%uu, %uu, %uu);\n",
                 group_size->x, group_size->y, group_size->z);
@@ -2037,6 +2064,16 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         if (reg_maps->tgsm[i].size)
             shader_addline(buffer, "__local uint cs_g%u[%u];\n", i, reg_maps->tgsm[i].size);
     }
+    if (key->indirect)
+    {
+        shader_addline(buffer, "for (wiv = get_group_id(0); wiv < wit; wiv += wig)\n{\n"
+                "uint3 gl_WorkGroupID = (uint3)((uint)(wiv %% wic.x), (uint)((wiv / wic.x) %% wic.y),"
+                " (uint)(wiv / ((ulong)wic.x * wic.y)));\n"
+                "uint3 gl_LocalInvocationID = (uint3)(get_local_id(0), get_local_id(1), get_local_id(2));\n"
+                "uint3 gl_GlobalInvocationID = gl_WorkGroupID * (uint3)(%uu, %uu, %uu) + gl_LocalInvocationID;\n"
+                "uint gl_LocalInvocationIndex = (get_local_id(2) * %uu + get_local_id(1)) * %uu + get_local_id(0);\n",
+                group_size->x, group_size->y, group_size->z, group_size->y, group_size->x);
+    }
     for (i = 0; i < reg_maps->temporary_count; ++i)
         shader_addline(buffer, "float4 R%u = 0.0f;\n", i);
     LIST_FOR_EACH_ENTRY(idx_temp_reg, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
@@ -2045,7 +2082,8 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     }
     shader_addline(buffer, "float4 tmp0 = 0.0f, tmp1 = 0.0f, tmp_precise[2];\n");
 
-    shader_addline(buffer, "%s}\n", body.buffer);
+    /* shader_addline(buffer, "%s}\n", body.buffer); */
+    shader_addline(buffer, key->indirect ? "%swined3d_next_group: ;\n}\n}\n" : "%s}\n", body.buffer); /* WINESKIN */
     string_buffer_free(&body);
     return true;
 }

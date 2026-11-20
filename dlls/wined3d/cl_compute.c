@@ -567,8 +567,9 @@ static void cl_shadow_destroy(struct wined3d_context_gl *context_gl, struct cl_s
     if (shadow->copy_back)
         wined3d_cl_flush_batch(shadow->device);
 
-    wined3d_cl_forget_gl_object(true, shadow->name);
-    gl_info->gl_ops.gl.p_glDeleteTextures(1, &shadow->name);
+    /* gl_info->gl_ops.gl.p_glDeleteTextures(1, &shadow->name); */
+    if (!wined3d_cl_forget_gl_object(true, shadow->name)) /* WINESKIN */
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &shadow->name);
     if (shadow->pbo)
         GL_EXTCALL(glDeleteBuffers(1, &shadow->pbo));
     EnterCriticalSection(&cl_shadows_cs);
@@ -911,12 +912,71 @@ static void cl_shadow_copy_gl(struct wined3d_context_gl *context_gl, struct cl_s
     checkGLcall("shadow texture copy");
 }
 
-void wined3d_cl_forget_gl_object(bool texture, GLuint name)
+/* WINESKIN: OpenGL objects whose deletion waits for OpenCL work (unix_cl_forget's "deferred"):
+ * deleted, with a context of their device current, once unix_cl_collect has reported them. */
+struct cl_deferred_delete
 {
+    struct list entry;
+    struct wined3d_device *device;
+    UINT32 id;
+    GLuint name;
+    bool texture, collected;
+};
+static struct list cl_deferred_deletes = LIST_INIT(cl_deferred_deletes);
+
+static void cl_collect_deferred(struct wined3d_context_gl *context_gl, bool wait)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct cl_deferred_delete *deferred, *next;
+    struct wined3d_cl_collect_params params;
+    unsigned int i;
+
+    EnterCriticalSection(&cl_shadows_cs);
+    if (list_empty(&cl_deferred_deletes))
+    {
+        LeaveCriticalSection(&cl_shadows_cs);
+        return;
+    }
+    do
+    {
+        params.wait = wait;
+        params.count = 0;
+        WINE_UNIX_CALL(unix_cl_collect, &params);
+        for (i = 0; i < params.count; ++i)
+        {
+            LIST_FOR_EACH_ENTRY(deferred, &cl_deferred_deletes, struct cl_deferred_delete, entry)
+            {
+                if (deferred->id == params.ids[i])
+                    deferred->collected = true;
+            }
+        }
+    } while (params.count == ARRAY_SIZE(params.ids));
+    LIST_FOR_EACH_ENTRY_SAFE(deferred, next, &cl_deferred_deletes, struct cl_deferred_delete, entry)
+    {
+        if (!deferred->collected || deferred->device != context_gl->c.device)
+            continue;
+        if (deferred->texture)
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &deferred->name);
+        else
+            GL_EXTCALL(glDeleteBuffers(1, &deferred->name));
+        list_remove(&deferred->entry);
+        free(deferred);
+    }
+    checkGLcall("delete deferred objects");
+    LeaveCriticalSection(&cl_shadows_cs);
+}
+
+/* Returns whether the object's deletion has been taken over (see struct cl_deferred_delete): the
+ * caller then leaves the object alone. */
+bool wined3d_cl_forget_gl_object(bool texture, GLuint name)
+{
+    struct wined3d_context_gl *current_gl;
     struct wined3d_cl_forget_params params;
 
     if (!cl_used || !name)
-        return;
+        return false;
+    if ((current_gl = wined3d_context_gl_get_current()))
+        cl_collect_deferred(current_gl, false);
     /* The caller's context is current; "name" is its device's. */
     if (texture)
     {
@@ -945,7 +1005,32 @@ void wined3d_cl_forget_gl_object(bool texture, GLuint name)
     params.group = cl_current_group();
     params.type = texture ? WINED3D_CL_OBJECT_TEXTURE : WINED3D_CL_OBJECT_BUFFER;
     params.name = name;
+    params.deferred = 0;
     WINE_UNIX_CALL(unix_cl_forget, &params);
+    if (params.deferred)
+    {
+        struct cl_deferred_delete *deferred;
+
+        if (current_gl && (deferred = calloc(1, sizeof(*deferred))))
+        {
+            deferred->device = current_gl->c.device;
+            deferred->id = params.deferred;
+            deferred->name = name;
+            deferred->texture = texture;
+            EnterCriticalSection(&cl_shadows_cs);
+            list_add_tail(&cl_deferred_deletes, &deferred->entry);
+            LeaveCriticalSection(&cl_shadows_cs);
+            return true;
+        }
+        /* Nothing to keep the object with: wait for the work now. */
+        {
+            struct wined3d_cl_collect_params collect = {.wait = 1};
+
+            do WINE_UNIX_CALL(unix_cl_collect, &collect);
+            while (collect.count == ARRAY_SIZE(collect.ids));
+        }
+    }
+    return false;
 }
 
 /* Releases the shadows, kernels and OpenCL memory objects of the device whose
@@ -965,6 +1050,7 @@ void wined3d_cl_release_device(struct wined3d_context_gl *context_gl)
         if (shadow->device == context_gl->c.device)
             cl_shadow_destroy(context_gl, shadow);
     }
+    cl_collect_deferred(context_gl, true); /* WINESKIN: the device's objects go before its contexts */
     if ((clear = cl_get_clear_kernels(context_gl->c.device, false)))
     {
         for (i = 0; i < ARRAY_SIZE(clear->kernels); ++i)
@@ -1301,8 +1387,51 @@ static void cl_flush_for_texture(struct wined3d_context_gl *context_gl, const st
     }
 }
 
+/* WINESKIN: indirect dispatches without reading the group counts back. Reading them waits for
+ * the GPU to finish everything queued (Stray's command stream spent 38% of its time there, CPU and
+ * GPU taking turns). A kernel built for it (wined3d_cl_kernel_key.indirect) reads the counts
+ * itself and runs every thread group in however many work groups it is launched with, so the
+ * number launched only sets how parallel the dispatch is: twice the total a read-back last saw
+ * for the shader, between 16 and 4096. A shader's dispatch reads the counts back, as a direct
+ * dispatch, the first time and every CL_INDIRECT_REFRESH dispatches after that, and whenever
+ * the kernel is not there to run. Thread groups above 512 threads may be split into several work
+ * groups (shader_cl_split_groups()); those always read back. */
+#define CL_INDIRECT_REFRESH 64
+static struct
+{
+    const struct wined3d_shader *shader;
+    unsigned int total, age;
+}
+cl_indirect_seen[16];
+
+static unsigned int cl_indirect_slot(const struct wined3d_shader *shader)
+{
+    unsigned int i, oldest = 0;
+
+    for (i = 0; i < ARRAY_SIZE(cl_indirect_seen); ++i)
+    {
+        if (cl_indirect_seen[i].shader == shader)
+            return i;
+        if (cl_indirect_seen[i].age > cl_indirect_seen[oldest].age || !cl_indirect_seen[i].shader)
+            oldest = i;
+    }
+    cl_indirect_seen[oldest].shader = shader;
+    cl_indirect_seen[oldest].total = 0;
+    cl_indirect_seen[oldest].age = CL_INDIRECT_REFRESH;
+    return oldest;
+}
+
+static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
+        const struct wined3d_dispatch_parameters *parameters, bool read_back);
+
 bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         const struct wined3d_dispatch_parameters *parameters)
+{
+    return cl_dispatch_compute(context_gl, state, parameters, false);
+}
+
+static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
+        const struct wined3d_dispatch_parameters *parameters, bool read_back)
 {
     struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_COMPUTE];
     struct wined3d_unordered_access_view * const *uavs = state->unordered_access_view[WINED3D_PIPELINE_COMPUTE];
@@ -1318,10 +1447,13 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     uint32_t counts[3];
     unsigned int i;
     NTSTATUS status;
+    bool gpu_counts = false; /* WINESKIN: see cl_indirect_seen */
+    unsigned int seen = 0;
 
     if (!wined3d_cl_available(context_gl))
         return false;
     cl_used = true;
+    cl_collect_deferred(context_gl, false); /* WINESKIN */
     if (wined3d_gl_frame_dump_active)
         wined3d_cl_flush_batch(context_gl->c.device);
 
@@ -1330,8 +1462,31 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
 
     if (parameters->indirect)
     {
-        if (!cl_read_indirect_args(context_gl, state, &parameters->u.indirect, counts))
-            return true;
+        seen = cl_indirect_slot(shader);
+        if (!read_back && group_size->x * group_size->y * group_size->z <= 512
+                && cl_batch_enabled() && cl_indirect_seen[seen].age < CL_INDIRECT_REFRESH)
+        {
+            unsigned int launch = 16;
+
+            ++cl_indirect_seen[seen].age;
+            while (launch < 4096 && launch < 2 * cl_indirect_seen[seen].total)
+                launch *= 2;
+            counts[0] = launch;
+            counts[1] = counts[2] = 1;
+            gpu_counts = true;
+        }
+        else
+        {
+            if (!cl_read_indirect_args(context_gl, state, &parameters->u.indirect, counts))
+                return true;
+            if (!read_back)
+            {
+                UINT64 total = (UINT64)counts[0] * counts[1] * counts[2];
+
+                cl_indirect_seen[seen].total = min(total, 0x7fffffff);
+                cl_indirect_seen[seen].age = 0;
+            }
+        }
     }
     else
     {
@@ -1347,6 +1502,16 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     /* Load the resources into their OpenGL locations, and choose the kernel
      * for the image kinds bound. */
     memset(&key, 0, sizeof(key));
+    key.indirect = gpu_counts; /* WINESKIN */
+    if (gpu_counts)
+    {
+        buffer = parameters->u.indirect.buffer;
+        cl_flush_for_buffer(context_gl, buffer, false);
+        wined3d_buffer_load_location(buffer, &context_gl->c, WINED3D_LOCATION_BUFFER);
+        if (!buffer->buffer_object)
+            return cl_dispatch_compute(context_gl, state, parameters, true);
+        wined3d_context_gl_reference_buffer(context_gl, buffer);
+    }
     memset(srv_images, 0, sizeof(srv_images));
     memset(uav_images, 0, sizeof(uav_images));
     memset(words_current, 0, sizeof(words_current)); /* WINESKIN */
@@ -1434,7 +1599,12 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     }
 
     if (!(kernel = wined3d_glsl_get_cl_kernel(context_gl, shader, &key)))
+    {
+        /* WINESKIN: without the kernel that reads its counts, they are read back */
+        if (gpu_counts)
+            return cl_dispatch_compute(context_gl, state, parameters, true);
         return true;
+    }
 
     if (!(args = calloc(kernel->binding_count, sizeof(*args))))
         return true;
@@ -1692,6 +1862,20 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
                 break;
             }
 
+            /* WINESKIN: see cl_indirect_seen */
+            case WINED3D_CL_BINDING_INDIRECT:
+                cl_arg_gl_buffer(arg, wined3d_bo_gl(parameters->u.indirect.buffer->buffer_object));
+                break;
+
+            case WINED3D_CL_BINDING_INDIRECT_OFFSET:
+            {
+                uint32_t offset = parameters->u.indirect.buffer->buffer_object->buffer_offset
+                        + parameters->u.indirect.offset;
+
+                cl_arg_value(arg, &offset, sizeof(offset));
+                break;
+            }
+
             default:
                 ERR("Unhandled binding type %u.\n", binding->type);
                 break;
@@ -1715,6 +1899,12 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     {
         /* The kernel's build is still running in the background, or failed. */
         TRACE("Compute shader %p: no kernel to run yet.\n", shader);
+        /* WINESKIN: the kernel of a direct dispatch may be there */
+        if (gpu_counts)
+        {
+            free(args);
+            return cl_dispatch_compute(context_gl, state, parameters, true);
+        }
     }
     else if (status)
     {
@@ -1749,6 +1939,9 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
                 case WINED3D_CL_BINDING_SRV_LEVEL:
                     cl_batch_add_resource(device,
                             state->shader_resource_view[WINED3D_SHADER_TYPE_COMPUTE][binding->slot]->resource);
+                    break;
+                case WINED3D_CL_BINDING_INDIRECT: /* WINESKIN */
+                    cl_batch_add_resource(device, &parameters->u.indirect.buffer->resource);
                     break;
                 default:
                     cl_batch_add_resource(device, uavs[binding->slot]->resource);

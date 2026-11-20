@@ -307,6 +307,7 @@ struct shader_glsl_ctx_priv
     /* WINESKIN: an OpenCL kernel is being generated (glsl_cl.h); set when
      * the shader has no OpenCL translation. */
     const struct wined3d_cl_kernel_key *cl_key;
+    bool cl_indirect; /* WINESKIN: the kernel's body is a loop over thread groups (wined3d_cl_kernel_key.indirect) */
     bool cl_failed;
     /* WINESKIN: the texture views and samplers the kernel reads at levels
      * beyond the first (glsl_cl.h shader_cl_append_level_read()). */
@@ -6177,8 +6178,12 @@ static void shader_glsl_ret(const struct wined3d_shader_instruction *ins)
 
     if (version->major >= 4 && !ins->ctx->state->in_subroutine)
     {
+        const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+
         shader_glsl_generate_shader_epilogue(ins->ctx);
-        shader_addline(ins->ctx->buffer, "return;\n");
+        /* shader_addline(ins->ctx->buffer, "return;\n"); */
+        /* WINESKIN: in an OpenCL kernel that loops over thread groups, the thread goes on to its next group */
+        shader_addline(ins->ctx->buffer, priv && priv->cl_indirect ? "goto wined3d_next_group;\n" : "return;\n");
     }
 }
 

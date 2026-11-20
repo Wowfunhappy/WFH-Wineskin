@@ -164,8 +164,9 @@ void wined3d_device_gl_destroy_bo_pool(struct wined3d_device_gl *device_gl, stru
         bucket = &pool->buckets[b];
         for (i = bucket->start; i < bucket->start + bucket->count; ++i)
         {
-            wined3d_cl_forget_gl_object(false, bucket->entries[i].id);
-            GL_EXTCALL(glDeleteBuffers(1, &bucket->entries[i].id));
+            /* GL_EXTCALL(glDeleteBuffers(1, &bucket->entries[i].id)); */
+            if (!wined3d_cl_forget_gl_object(false, bucket->entries[i].id)) /* WINESKIN: or OpenCL deletes it later */
+                GL_EXTCALL(glDeleteBuffers(1, &bucket->entries[i].id));
         }
         free(bucket->entries);
     }
