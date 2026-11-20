@@ -1485,7 +1485,8 @@ HRESULT wined3d_texture_init(struct wined3d_texture *texture, const struct wined
         {
             WARN("Format doesn't support mipmaps generation, "
                     "ignoring WINED3D_TEXTURE_CREATE_GENERATE_MIPMAPS flag.\n");
-            texture->resource.usage &= WINED3DUSAGE_GENERATE_MIPMAPS;
+            /* texture->resource.usage &= WINED3DUSAGE_GENERATE_MIPMAPS; */
+            texture->resource.usage &= ~WINED3DUSAGE_GENERATE_MIPMAPS; /* WINESKIN */
         }
     }
 
