@@ -1523,6 +1523,7 @@ bool wined3d_texture_gl_pool_begin_upload(struct wined3d_texture_gl *texture_gl,
 void wined3d_texture_gl_pool_release(struct wined3d_texture_gl *texture_gl);
 void wined3d_device_gl_destroy_texture_pool(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
 uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+void wined3d_texture_pool_end_frame(void);
 void wined3d_context_gl_bind_pool_texture(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl);
 void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);

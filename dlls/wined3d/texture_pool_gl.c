@@ -29,6 +29,13 @@
  * completed with the layer (uniform ps_pool<n>, wined3d_texture_pool_get_params()).
  * A texture that keeps being uploaded whole gives its copy up: each upload
  * waits for the multithreaded OpenGL engine.
+ * Reading a copy costs the GPU the clamping and scaling of each sample, and
+ * saves the cost of changing textures, which grows with how many distinct
+ * textures a frame binds: shaders read copies while a frame's draws bind at
+ * least POOL_SAMPLING_ON distinct textures that have one, and stop below
+ * POOL_SAMPLING_OFF (wined3d_texture_pool_end_frame()). The Witness binds
+ * some 2100 a frame (53 fps reading copies, 20-24 without); Abzu binds 6
+ * (59.5 fps not reading them, 58.4 reading them).
  * WINESKIN_NO_TEXTURE_POOL=1 turns this off.
  *
  * This library is free software; you can redistribute it and/or
@@ -71,6 +78,15 @@ struct wined3d_texture_pool_array
 
 /* Accessed from the command stream thread only. */
 static struct list pool_arrays = LIST_INIT(pool_arrays);
+
+#define POOL_SAMPLING_ON 256
+#define POOL_SAMPLING_OFF 128
+#define POOL_FRAME_SET_SIZE 4096
+/* Whether shaders read copies, and the distinct textures with a copy the
+ * current frame's draws have bound (command stream thread only). */
+static bool pool_sampling = true;
+static const struct wined3d_texture *pool_frame_set[POOL_FRAME_SET_SIZE];
+static unsigned int pool_frame_count;
 /* Changes whenever a texture's copy becomes valid or stops being so. */
 uint32_t wined3d_texture_pool_generation;
 
@@ -339,6 +355,25 @@ static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *s
 }
 
 /* The sampler map entries of the state's pixel shader that read a texture's copy, as a mask. */
+/* Counts "texture" among the distinct textures with a copy the frame binds;
+ * the count stops growing once the set is full, beyond POOL_SAMPLING_ON. */
+static void pool_frame_add(const struct wined3d_texture *texture)
+{
+    unsigned int i = (unsigned int)(((ULONG_PTR)texture >> 4) * 2654435761u) % POOL_FRAME_SET_SIZE, n;
+
+    for (n = 0; n < POOL_FRAME_SET_SIZE / 2; ++n, i = (i + 1) % POOL_FRAME_SET_SIZE)
+    {
+        if (pool_frame_set[i] == texture)
+            return;
+        if (!pool_frame_set[i])
+        {
+            pool_frame_set[i] = texture;
+            ++pool_frame_count;
+            return;
+        }
+    }
+}
+
 uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
 {
     const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
@@ -355,10 +390,35 @@ uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *contex
     count = min(count, WINED3D_MAX_POOL_SAMPLERS);
     for (i = 0; i < count; ++i)
     {
-        if (pool_entry_texture(shader, state, i, pool_stats_enabled))
+        const struct wined3d_texture *texture;
+
+        if ((texture = pool_entry_texture(shader, state, i, pool_stats_enabled)))
+        {
+            pool_frame_add(texture);
             mask |= 1u << i;
+        }
     }
-    return mask;
+    return pool_sampling ? mask : 0;
+}
+
+/* The end of a frame: whether the next one's shaders read copies follows how
+ * many distinct textures with a copy this one bound. */
+void wined3d_texture_pool_end_frame(void)
+{
+    bool sampling = pool_frame_count >= POOL_SAMPLING_ON || (pool_sampling && pool_frame_count >= POOL_SAMPLING_OFF);
+
+    if (sampling != pool_sampling)
+    {
+        TRACE("Shaders %s texture copies (%u textures with one bound in a frame).\n",
+                sampling ? "read" : "no longer read", pool_frame_count);
+        pool_sampling = sampling;
+        ++wined3d_texture_pool_generation;
+    }
+    if (pool_frame_count)
+    {
+        memset(pool_frame_set, 0, sizeof(pool_frame_set));
+        pool_frame_count = 0;
+    }
 }
 
 /* What the shader variant needs for entry "idx" of the mask: the texture's size and its layer. */
