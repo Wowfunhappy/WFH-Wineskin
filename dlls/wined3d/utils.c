@@ -3046,8 +3046,15 @@ static void query_internal_format(struct wined3d_adapter *adapter,
                 | WINED3D_FORMAT_ATTR_NORMALISED)))
             format_set_caps(&format->f, WINED3D_FORMAT_CAP_UNORDERED_ACCESS);
 
+        /* WINESKIN: integer formats are never filtered (OpenGL and Direct3D alike); with filtering they
+         * would get WINED3D_FORMAT_CAP_GEN_MIPMAP, and glGenerateMipmap() on an integer texture writes
+         * undefined data into its lower levels on macOS 10.9's NVIDIA driver. */
         if (!(gl_info->quirks & WINED3D_QUIRK_LIMITED_TEX_FILTERING))
-            format_set_caps(&format->f, WINED3D_FORMAT_CAP_FILTERING);
+        {
+            /* format_set_caps(&format->f, WINED3D_FORMAT_CAP_FILTERING); */
+            if (!(format->f.attrs & WINED3D_FORMAT_ATTR_INTEGER)) /* WINESKIN */
+                format_set_caps(&format->f, WINED3D_FORMAT_CAP_FILTERING);
+        }
         else if (format->f.id != WINED3DFMT_R32G32B32A32_FLOAT && format->f.id != WINED3DFMT_R32_FLOAT)
             format_clear_caps(&format->f, WINED3D_FORMAT_CAP_VTF);
 
