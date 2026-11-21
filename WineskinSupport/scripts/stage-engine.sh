@@ -32,7 +32,7 @@ done < "$MEDIA"
 cp -R "$WS_DEPS/lib/gstreamer-1.0" "$ENGINE/Contents/Resources/Engine/lib/"
 mkdir -p "$ENGINE/Contents/Resources/Engine/libexec/gstreamer-1.0"
 cp "$WS_DEPS/libexec/gstreamer-1.0/gst-plugin-scanner" "$ENGINE/Contents/Resources/Engine/libexec/gstreamer-1.0/"
-# notepad.exe and wordpad.exe are a small program that has macOS open the document
+# notepad.exe, wordpad.exe, wmplayer.exe and winefile.exe are a small program that has macOS open the document
 # (wrapper/src/macopen.c): built here with the build trees' tools, without the C runtime, and marked
 # as one of Wine's own modules.
 for pair in 64:x86_64 32:i386; do
@@ -50,8 +50,7 @@ for pair in 64:x86_64 32:i386; do
           "$tree/macopen.o" dlls/user32/$arch-windows/libuser32.a dlls/kernel32/$arch-windows/libkernel32.a \
           --no-default-config
       "$tools/winebuild/winebuild" --builtin "$tree/macopen.exe" )
-    cp "$tree/macopen.exe" "$out/notepad.exe"
-    cp "$tree/macopen.exe" "$out/wordpad.exe"
+    for name in notepad wordpad wmplayer winefile; do cp "$tree/macopen.exe" "$out/$name.exe"; done
 done
 # The app profiles (WineskinSupport/profiles, applied by the launcher: wrapper/src/profiles.m).
 mkdir -p "$ENGINE/Contents/Resources/Engine/share/wineskin/profiles"

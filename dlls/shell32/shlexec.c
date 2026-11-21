@@ -1635,6 +1635,37 @@ static WCHAR *expand_environment( const WCHAR *str )
 /*************************************************************************
  *	SHELL_execute [Internal]
  */
+/* WINESKIN: opens a file that no Windows program is registered for, when it
+ * is asked to be opened, in the application the Mac has for it: winebrowser
+ * hands the file to macOS. FALSE for another verb, for a file that does not
+ * exist and for a program. */
+static BOOL SHELL_open_in_mac_application( const WCHAR *file, const WCHAR *keyname, const WCHAR *application,
+        WCHAR *env, SHELLEXECUTEINFOW *sei_tmp, SHELLEXECUTEINFOW *sei, SHELL_ExecuteW32 execfunc,
+        UINT_PTR *retval )
+{
+    WCHAR browser[MAX_PATH + 16], *quoted;
+    DWORD attrs, type;
+    UINT_PTR ret;
+
+    if (sei_tmp->lpVerb && *sei_tmp->lpVerb && wcsicmp( sei_tmp->lpVerb, L"open" )) return FALSE;
+    attrs = GetFileAttributesW( file );
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+    if (GetBinaryTypeW( file, &type )) return FALSE;
+    if (!(quoted = malloc( (lstrlenW( file ) + 3) * sizeof(WCHAR) ))) return FALSE;
+
+    GetSystemDirectoryW( browser, MAX_PATH );
+    lstrcatW( browser, L"\\winebrowser.exe" );
+    lstrcpyW( quoted, L"\"" );
+    lstrcatW( quoted, file );
+    lstrcatW( quoted, L"\"" );
+    TRACE( "no association for %s, giving it to %s\n", debugstr_w(file), debugstr_w(browser) );
+    ret = SHELL_quote_and_execute( browser, quoted, keyname, application, env, sei_tmp, sei, execfunc );
+    free( quoted );
+    if (ret <= 32) return FALSE;
+    *retval = ret;
+    return TRUE;
+}
+
 static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
 {
     static const DWORD unsupportedFlags =
@@ -1934,6 +1965,15 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
         lstrcatW(lpstrTmpFile, lpFile);
         retval = (UINT_PTR)ShellExecuteW(sei_tmp.hwnd, sei_tmp.lpVerb, lpstrTmpFile, NULL, NULL, 0);
     }
+    /* WINESKIN: a document Windows has no program for opens in the Mac's
+     * application for it; see SHELL_open_in_mac_application(). A file with
+     * no extension is tried as a Unix program first, below. */
+    else if (retval == SE_ERR_NOASSOC && *PathFindExtensionW(wcmd)
+            && SHELL_open_in_mac_application( wcmd, wszKeyname, wszApplicationName, env, &sei_tmp, sei,
+                                              execfunc, &retval ))
+    {
+        /* nothing */
+    }
     else if (retval == SE_ERR_NOASSOC && SHGetFileInfoW(wcmd, 0, NULL, 0, SHGFI_EXETYPE) == 0)
     {
         /* File found, but no association. And no other cases fit, this could be a
@@ -1949,6 +1989,10 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
         TRACE("Unix binary returned %u\n", exec_retval);
         if (exec_retval > 32)
             retval = exec_retval;
+        /* WINESKIN */
+        else
+            SHELL_open_in_mac_application( wcmd, wszKeyname, wszApplicationName, env, &sei_tmp, sei,
+                                           execfunc, &retval );
     }
 
 end:

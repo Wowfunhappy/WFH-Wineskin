@@ -240,9 +240,15 @@ struct InternetExplorer {
     HWND toolbar_hwnd;
     HMENU menu;
     BOOL nohome;
+    /* WINESKIN: the browser was made visible: see ie_open_in_mac_browser() */
+    BOOL mac_browser;
+    WCHAR *mac_url;
 
     struct list entry;
 };
+
+void ie_open_in_mac_browser(InternetExplorer*,const WCHAR*);
+void open_mac_browser(const WCHAR*);
 
 void WebBrowser_OleObject_Init(WebBrowser*);
 void WebBrowser_ViewObject_Init(WebBrowser*);

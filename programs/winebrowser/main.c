@@ -95,6 +95,20 @@ static int launch_app( const WCHAR *candidates, const WCHAR *argv1 )
     return 1;
 }
 
+/* WINESKIN: opens the application macOS has for http URLs, with no page. The
+ * system's Python asks Launch Services for it; Safari without an answer. */
+static int open_mac_browser_app(void)
+{
+    static const char script[] =
+        "id=$(/usr/bin/python -c \"from LaunchServices import LSCopyDefaultHandlerForURLScheme as f; "
+        "print f('http')\" 2>/dev/null); exec /usr/bin/open -b \"${id:-com.apple.Safari}\"";
+    const char *argv_new[] = { "/bin/sh", "-c", script, NULL };
+
+    if (!__wine_unix_spawnvp( (char **)argv_new, FALSE )) return 0;
+    WINE_ERR( "could not open the browser\n" );
+    return 1;
+}
+
 static LSTATUS get_commands( HKEY key, const WCHAR *value, WCHAR *buffer, DWORD size )
 {
     DWORD type;
@@ -392,10 +406,12 @@ int wmain(int argc, WCHAR *argv[])
     if (url && !wcsicmp( url, L"-nohome" ))
         url = argc > 2 ? argv[2] : get_url_from_dde();
 
-    if (!url) {
+    /* if (!url) {
         WINE_ERR( "Usage: winebrowser URL\n" );
         return -1;
-    }
+    } */
+    /* WINESKIN: with no URL, the user's browser itself. */
+    if (!url) return open_mac_browser_app();
 
     hres = CreateUri(url, Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME|Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri);
     if(FAILED(hres)) {

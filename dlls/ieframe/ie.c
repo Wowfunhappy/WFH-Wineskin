@@ -92,6 +92,7 @@ static ULONG WINAPI InternetExplorer_Release(IWebBrowser2 *iface)
         if(This->frame_hwnd)
             DestroyWindow(This->frame_hwnd);
         list_remove(&This->entry);
+        free(This->mac_url); /* WINESKIN */
         free(This);
 
         released_obj();
@@ -184,6 +185,9 @@ static HRESULT WINAPI InternetExplorer_GoHome(IWebBrowser2 *iface)
 {
     InternetExplorer *This = impl_from_IWebBrowser2(iface);
     TRACE("(%p)\n", This);
+    /* WINESKIN: see open_mac_browser() */
+    if(This->mac_browser)
+        open_mac_browser(NULL);
     return go_home(&This->doc_host);
 }
 
@@ -202,6 +206,10 @@ static HRESULT WINAPI InternetExplorer_Navigate(IWebBrowser2 *iface, BSTR szUrl,
 
     TRACE("(%p)->(%s %s %s %s %s)\n", This, debugstr_w(szUrl), debugstr_variant(Flags),
           debugstr_variant(TargetFrameName), debugstr_variant(PostData), debugstr_variant(Headers));
+
+    /* WINESKIN: see open_mac_browser() */
+    if(This->mac_browser)
+        ie_open_in_mac_browser(This, szUrl);
 
     return navigate_url(&This->doc_host, szUrl, Flags, TargetFrameName, PostData, Headers);
 }
@@ -420,7 +428,8 @@ static HRESULT WINAPI InternetExplorer_get_Visible(IWebBrowser2 *iface, VARIANT_
 
     TRACE("(%p)->(%p)\n", This, pBool);
 
-    *pBool = IsWindowVisible(This->frame_hwnd) ? VARIANT_TRUE : VARIANT_FALSE;
+    /* *pBool = IsWindowVisible(This->frame_hwnd) ? VARIANT_TRUE : VARIANT_FALSE; */
+    *pBool = This->mac_browser ? VARIANT_TRUE : VARIANT_FALSE; /* WINESKIN: see open_mac_browser() */
     return S_OK;
 }
 
@@ -429,7 +438,13 @@ static HRESULT WINAPI InternetExplorer_put_Visible(IWebBrowser2 *iface, VARIANT_
     InternetExplorer *This = impl_from_IWebBrowser2(iface);
     TRACE("(%p)->(%x)\n", This, Value);
 
-    ShowWindow(This->frame_hwnd, Value ? SW_SHOW : SW_HIDE);
+    /* ShowWindow(This->frame_hwnd, Value ? SW_SHOW : SW_HIDE); */
+    /* WINESKIN: see open_mac_browser() */
+    This->mac_browser = !!Value;
+    if(Value)
+        ie_open_in_mac_browser(This, This->doc_host.url);
+    else
+        ShowWindow(This->frame_hwnd, SW_HIDE);
 
     return S_OK;
 }
@@ -530,6 +545,10 @@ static HRESULT WINAPI InternetExplorer_Navigate2(IWebBrowser2 *iface, VARIANT *U
         FIXME("Unsupported V_VT(URL) %d\n", V_VT(URL));
         return E_INVALIDARG;
     }
+
+    /* WINESKIN: see open_mac_browser() */
+    if(This->mac_browser)
+        ie_open_in_mac_browser(This, V_BSTR(URL));
 
     return navigate_url(&This->doc_host, V_BSTR(URL), Flags, TargetFrameName, PostData, Headers);
 }

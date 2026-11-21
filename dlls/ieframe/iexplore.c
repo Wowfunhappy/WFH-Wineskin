@@ -768,6 +768,76 @@ static void DocHostContainer_on_command_state_change(DocHost *iface, LONG comman
     }
 }
 
+/* WINESKIN: Internet Explorer has no window of its own in a wrapper: pages
+ * open in the Mac's browser. open_mac_browser() gives a URL to winebrowser,
+ * which has macOS open it; with no URL, winebrowser opens the browser itself.
+ * A URL on iexplore.exe's command line, a DDE WWW_OpenURL request and the
+ * InternetExplorer automation object all end here: the object's window stays
+ * hidden, and from the moment a client makes the object visible, the page it
+ * shows or is sent to opens in the Mac's browser (ie_open_in_mac_browser()).
+ * The object goes on navigating unseen, so its client gets the events and
+ * the document it waits for. The WebBrowser control inside a program's own
+ * window is not concerned. */
+void open_mac_browser(const WCHAR *url)
+{
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    WCHAR *command, *p;
+    size_t len;
+
+    if(url && (!*url || !wcsicmp(url, L"about:blank")))
+        url = NULL;
+
+    len = MAX_PATH + 32 + (url ? 3 * wcslen(url) : 0);
+    if(!(command = malloc(len * sizeof(WCHAR))))
+        return;
+    command[0] = '"';
+    GetSystemDirectoryW(command + 1, MAX_PATH);
+    wcscat(command, L"\\winebrowser.exe\"");
+    if(url) {
+        p = command + wcslen(command);
+        *p++ = ' ';
+        *p++ = '"';
+        for(; *url; url++) {
+            if(*url == '"') {
+                memcpy(p, L"%22", 3 * sizeof(WCHAR));
+                p += 3;
+            }else {
+                *p++ = *url;
+            }
+        }
+        *p++ = '"';
+        *p = 0;
+    }
+
+    TRACE("%s\n", debugstr_w(command));
+
+    if(CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }else {
+        ERR("could not start %s\n", debugstr_w(command));
+    }
+    free(command);
+}
+
+/* WINESKIN: opens a page of a visible browser object in the Mac's browser,
+ * once for each URL in a row. */
+void ie_open_in_mac_browser(InternetExplorer *This, const WCHAR *url)
+{
+    const WCHAR *orig_url;
+
+    if(!url || !*url || !wcsicmp(url, L"about:blank"))
+        return;
+    if((orig_url = error_url_frag(url)))
+        url = orig_url;
+    if(This->mac_url && !wcscmp(This->mac_url, url))
+        return;
+    free(This->mac_url);
+    This->mac_url = wcsdup(url);
+    open_mac_browser(url);
+}
+
 static void DocHostContainer_set_url(DocHost* iface, const WCHAR *url)
 {
     InternetExplorer *This = impl_from_DocHost(iface);
@@ -933,6 +1003,23 @@ static BOOL create_ie_window(BOOL nohome, const WCHAR *cmdline)
     InternetExplorer *ie;
     HRESULT hres;
 
+    /* WINESKIN: see open_mac_browser(). FALSE ends the program. */
+    {
+        WCHAR *url = wcsdup(cmdline);
+        size_t len = url ? wcslen(url) : 0;
+
+        while(len && (url[len - 1] == ' ' || url[len - 1] == '\t'))
+            url[--len] = 0;
+        if(len > 2 && url[0] == '"' && url[len - 1] == '"') {
+            url[len - 1] = 0;
+            open_mac_browser(url + 1);
+        }else {
+            open_mac_browser(url);
+        }
+        free(url);
+        return FALSE;
+    }
+
     hres = create_ie(&ie);
     if(FAILED(hres))
         return FALSE;
@@ -992,6 +1079,13 @@ static HDDEDATA open_dde_url(WCHAR *dde_url)
             *url_end = 0;
         else
             url_end = url + lstrlenW(url);
+    }
+
+    /* WINESKIN: see open_mac_browser(). */
+    if(url_end > url) {
+        *url_end = 0;
+        open_mac_browser(url);
+        return ULongToHandle(DDE_FACK);
     }
 
     LIST_FOR_EACH_ENTRY(iter, &ie_list, InternetExplorer, entry) {
@@ -1177,8 +1271,15 @@ DWORD WINAPI IEWinMain(const WCHAR *cmdline, int nShowWindow)
 
     if (!embedding)
     {
-        if(!create_ie_window(nohome, cmdline))
+        /* if(!create_ie_window(nohome, cmdline))
+            goto done; */
+        /* WINESKIN: the page is the Mac browser's from here; see open_mac_browser() */
+        if(!create_ie_window(nohome, cmdline)) {
+            ret = 0;
+            CoRevokeClassObject(reg_cookie);
+            release_dde();
             goto done;
+        }
     }
 
     /* run the message loop for this thread */
