@@ -5525,6 +5525,10 @@ static void get_text_metr_size( HDC hdc, LOGFONTW *lf, TEXTMETRICW *metric, UINT
         if (hfont) NtGdiDeleteObjectApp( hfont );
         return;
     }
+    /* WINESKIN: get_char_dimensions() leaves the metrics alone when the font has none to give (no font
+     * library); the caption and menu heights derived from them must not be whatever was in memory. */
+    metric->tmHeight = -1;
+    metric->tmExternalLeading = 0;
     ret = get_char_dimensions( hdc, metric, NULL );
     if (psz) *psz = ret ? ret : 10;
     NtGdiSelectFont( hdc, hfontsav );

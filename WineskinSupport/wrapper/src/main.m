@@ -497,6 +497,19 @@ static NSString *LogFilePath(Wrapper *w, NSString *name)
 }
 
 static void ApplyDataFolders(Wrapper *w);
+/* Launches a task; NO when its program can't be started (NSTask raises an exception for that: the engine is
+   gone when the wrapper was moved or deleted while it ran). */
+static BOOL LaunchTask(NSTask *task)
+{
+    @try { [task launch]; }
+    @catch (NSException *exception)
+    {
+        NSLog(@"Could not start %@: %@", task.launchPath, exception.reason);
+        return NO;
+    }
+    return YES;
+}
+
 static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *directory, NSString *logName,
                                         NSDictionary *environment)
 {
@@ -513,7 +526,7 @@ static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *dir
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:log];
     task.standardOutput = fh;
     task.standardError = fh;
-    [task launch];
+    if (!LaunchTask(task)) return nil;
     return task;
 }
 
@@ -528,7 +541,7 @@ static void WaitForWineserver(Wrapper *w)
     task.launchPath = [w wineserverBinary];
     task.arguments = @[ @"-w" ];
     task.environment = [w environment];
-    [task launch];
+    if (!LaunchTask(task)) return;
     [task waitUntilExit];
 }
 
@@ -538,7 +551,7 @@ static void KillWine(Wrapper *w)
     task.launchPath = [w wineserverBinary];
     task.arguments = @[ @"-k" ];
     task.environment = [w environment];
-    [task launch];
+    if (!LaunchTask(task)) return;
     [task waitUntilExit];
 }
 
