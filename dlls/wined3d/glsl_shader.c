@@ -12163,7 +12163,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         const struct wined3d_rendertarget_view *view = state->fb.render_targets[0]
                 ? state->fb.render_targets[0] : state->fb.depth_stencil;
 
-        wined3d_shader_precompile_program(vs_id, gs_id, ps_id ? ps_id : priv->empty_ps_id,
+        wined3d_shader_precompile_program(vs_id, gs_id, ps_id ? ps_id : priv->empty_ps_id, reorder_shader_id,
                 view ? view->resource->multisample_type : 0, state->primitive_type);
     }
     wined3d_cb_uniforms_init(&entry->cb_uniforms, gl_info, program_id, vshader, pshader); /* WINESKIN */

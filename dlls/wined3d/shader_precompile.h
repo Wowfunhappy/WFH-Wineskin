@@ -65,7 +65,7 @@
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 
 #define PRECOMPILE_MAGIC        0x43505357  /* "WSPC" */
-#define PRECOMPILE_VERSION      2
+#define PRECOMPILE_VERSION      3
 #define PRECOMPILE_MAX_FILE     (64 * 1024 * 1024)
 #define PRECOMPILE_MAX_SOURCE   (1024 * 1024)
 
@@ -86,7 +86,9 @@ struct precompile_record
 
 struct precompile_program_data
 {
-    UINT64 shaders[3];          /* source hashes: vertex, geometry, pixel; 0 for none */
+    UINT64 shaders[4];          /* source hashes: vertex, geometry, pixel, and the second vertex stage object
+                                 * of a program for shaders before version 4 (the one that passes the vertex
+                                 * shader's outputs on); 0 for none */
     DWORD samples;              /* of the framebuffer of its first draw, 0 for one sample */
     DWORD primitive;            /* GL_POINTS, GL_LINES, GL_TRIANGLES or an adjacency kind */
 };
@@ -455,13 +457,13 @@ static GLuint precompile_compile(const struct wined3d_gl_info *gl_info, GLenum t
 static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, const struct precompile_program_data *data,
         GLuint fbo[2], GLuint vao, unsigned int *compiled)
 {
-    GLuint ids[3] = {0}, own[3] = {0}, program;
-    int held[3] = {-1, -1, -1};
+    GLuint ids[4] = {0}, own[4] = {0}, program;
+    int held[4] = {-1, -1, -1, -1};
     BOOL ok = FALSE;
     GLint status = 0;
     unsigned int i;
 
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
     {
         struct precompile_entry *entry;
         const char *source;
@@ -518,16 +520,16 @@ static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, const
 
     if (!(program = GL_EXTCALL(glCreateProgram())))
         goto done;
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
         if (ids[i]) GL_EXTCALL(glAttachShader(program, ids[i]));
     GL_EXTCALL(glLinkProgram(program));
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
         if (ids[i]) GL_EXTCALL(glDetachShader(program, ids[i]));
     GL_EXTCALL(glGetProgramiv(program, GL_LINK_STATUS, &status));
 
     /* the shaders are free for the command stream thread to take */
     EnterCriticalSection(&precompile_cs);
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
     {
         if (held[i] >= 0)
             precompile.entries[held[i]].state = PRECOMPILE_READY;
@@ -551,12 +553,12 @@ static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, const
 
 done:
     EnterCriticalSection(&precompile_cs);
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
         if (held[i] >= 0) precompile.entries[held[i]].state = PRECOMPILE_READY;
     SetEvent(precompile.progress);
     LeaveCriticalSection(&precompile_cs);
     while (gl_info->gl_ops.gl.p_glGetError() != GL_NO_ERROR);
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < 4; ++i)
         if (own[i]) GL_EXTCALL(glDeleteShader(own[i]));
     return ok;
 }
@@ -814,9 +816,10 @@ static GLuint wined3d_shader_precompile_take(const struct wined3d_gl_info *gl_in
     return id;
 }
 
-/* The command stream linked a program from these shader objects, for a draw
+/* The command stream linked a program from these shader objects ("vs2": see
+ * struct precompile_program_data), for a draw
  * into a framebuffer of "samples" samples, of primitives of "primitive". */
-static void wined3d_shader_precompile_program(GLuint vs, GLuint gs, GLuint ps, unsigned int samples,
+static void wined3d_shader_precompile_program(GLuint vs, GLuint gs, GLuint ps, GLuint vs2, unsigned int samples,
         enum wined3d_primitive_type primitive)
 {
     struct precompile_program_data data;
@@ -841,8 +844,9 @@ static void wined3d_shader_precompile_program(GLuint vs, GLuint gs, GLuint ps, u
     data.shaders[0] = get_object_hash(vs);
     data.shaders[1] = get_object_hash(gs);
     data.shaders[2] = get_object_hash(ps);
+    data.shaders[3] = get_object_hash(vs2);
     hash = hash_bytes(HASH_INIT, &data, sizeof(data));
-    if ((!vs || data.shaders[0]) && (!gs || data.shaders[1]) && (!ps || data.shaders[2])
+    if ((!vs || data.shaders[0]) && (!gs || data.shaders[1]) && (!ps || data.shaders[2]) && (!vs2 || data.shaders[3])
             && !find_program(hash) && add_program(hash, &data))
         append_record_data(0, hash, &data, sizeof(data));
     LeaveCriticalSection(&precompile_cs);
