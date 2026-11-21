@@ -45,7 +45,12 @@
  * through the command stream and fills the first shadow.
  *
  * A shadow is reference counted: the buffer holds one, and each queued upload
- * holds one until the command stream has copied it. Anything else that writes
+ * holds one until the command stream has copied it. A game can discard a
+ * buffer of megabytes thousands of times a second (Ori and the Blind Forest),
+ * so while the command stream thread is held up, by a shader it compiles for
+ * one, the shadows waiting for it would take the address space of a 32-bit
+ * process in a second or two: beyond SHADOW_LIVE_BYTES of shadows in use, a
+ * map that needs a new one first waits for the command stream to drain. Anything else that writes
  * the buffer (an update, a copy, a map of another kind) drops the buffer's
  * shadow, and the next NOOVERWRITE map then goes through the command stream.
  * Freed shadows return to per-size pools.
@@ -72,6 +77,7 @@
 #include "wined3d_gl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
+WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 
 /* Shadows come from pools of power-of-two sizes, 256 bytes and up. Those of
  * more than 64 KiB (constant buffers are at most that) are write-watched; a
@@ -81,12 +87,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 #define SHADOW_MAX_ORDER 24
 #define SHADOW_POOL_BYTES (4u << 20)
 #define SHADOW_PAGE_SIZE 0x1000u
+#define SHADOW_LIVE_BYTES (sizeof(void *) == 4 ? (size_t)128 << 20 : (size_t)1024 << 20)
 
 struct wined3d_map_shadow
 {
     SLIST_ENTRY entry;
     LONG refcount;
     unsigned int order;
+    LONG pages;
     /* The size of a write-watched shadow's data, which starts on a page of its
      * own; 0 for a shadow in ordinary memory. */
     size_t watched_size;
@@ -96,6 +104,8 @@ struct wined3d_map_shadow
 /* By whether the shadows are write-watched, then by order. */
 static SLIST_HEADER shadow_pools[2][SHADOW_MAX_ORDER + 1];
 static LONG shadow_pool_counts[2][SHADOW_MAX_ORDER + 1];
+/* Pages of the shadows in use: those not in a pool. */
+static LONG shadow_live_pages;
 
 static unsigned int shadow_order(size_t size)
 {
@@ -122,6 +132,7 @@ static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size, bool wa
             InterlockedDecrement(&shadow_pool_counts[watch][order]);
             shadow = CONTAINING_RECORD(entry, struct wined3d_map_shadow, entry);
             shadow->refcount = 1;
+            InterlockedExchangeAdd(&shadow_live_pages, shadow->pages);
             if (shadow->watched_size)
                 ResetWriteWatch(shadow->data, shadow->watched_size);
             return shadow;
@@ -141,6 +152,8 @@ static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size, bool wa
         shadow->refcount = 1;
         shadow->order = order;
         shadow->watched_size = size;
+        shadow->pages = size / SHADOW_PAGE_SIZE + 1;
+        InterlockedExchangeAdd(&shadow_live_pages, shadow->pages);
         return shadow;
     }
 
@@ -149,6 +162,8 @@ static struct wined3d_map_shadow *wined3d_map_shadow_create(size_t size, bool wa
     shadow->refcount = 1;
     shadow->order = order;
     shadow->watched_size = 0;
+    shadow->pages = size / SHADOW_PAGE_SIZE + 1;
+    InterlockedExchangeAdd(&shadow_live_pages, shadow->pages);
     return shadow;
 }
 
@@ -159,6 +174,7 @@ static void wined3d_map_shadow_release(struct wined3d_map_shadow *shadow)
 
     if (InterlockedDecrement(&shadow->refcount))
         return;
+    InterlockedExchangeAdd(&shadow_live_pages, -shadow->pages);
 
     if (order <= SHADOW_MAX_ORDER
             && InterlockedIncrement(&shadow_pool_counts[watched][order]) <= max(2, SHADOW_POOL_BYTES >> order))
@@ -172,6 +188,18 @@ static void wined3d_map_shadow_release(struct wined3d_map_shadow *shadow)
         VirtualFree(shadow->data - SHADOW_PAGE_SIZE, 0, MEM_RELEASE);
     else
         _aligned_free(shadow);
+}
+
+/* Called by the client thread before it takes a new shadow for a resource. */
+static void wined3d_map_shadow_throttle(const struct wined3d_resource *resource)
+{
+    struct wined3d_device_context *context = &resource->device->cs->c;
+
+    if ((size_t)ReadNoFence(&shadow_live_pages) * SHADOW_PAGE_SIZE <= SHADOW_LIVE_BYTES)
+        return;
+    TRACE_(d3d_perf)("%lu pages of shadows in use, waiting for the command stream.\n",
+            ReadNoFence(&shadow_live_pages));
+    context->ops->finish(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
 static struct wined3d_map_shadow *wined3d_map_shadow_from_data(const void *data)
@@ -229,6 +257,7 @@ bool wined3d_client_map_texture_shadow(struct wined3d_resource *resource, unsign
     wined3d_resource_get_sub_resource_map_pitch(resource, sub_resource_idx, &row_pitch, &slice_pitch);
     if (!client->shadow && !contents && !(flags & WINED3D_MAP_DISCARD))
         return false;
+    wined3d_map_shadow_throttle(resource);
     if (!(shadow = wined3d_map_shadow_create(slice_pitch, false)))
         return false;
     if (client->shadow && !(flags & WINED3D_MAP_DISCARD))
@@ -264,6 +293,7 @@ bool wined3d_client_map_shadow(struct wined3d_resource *resource, struct wined3d
 
     if (flags & WINED3D_MAP_DISCARD)
     {
+        wined3d_map_shadow_throttle(resource);
         if (!(shadow = wined3d_map_shadow_create(resource->size, !range)))
             return false;
         wined3d_client_drop_map_shadow(resource);
