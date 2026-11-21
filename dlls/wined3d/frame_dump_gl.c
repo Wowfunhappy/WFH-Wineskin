@@ -182,6 +182,7 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
     GLenum attachment, status;
     double sum[4] = {0};
     uint8_t *row;
+    bool by_image;
     GLuint fbo;
     FILE *f;
 
@@ -219,7 +220,9 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
     }
     gl_info->gl_ops.gl.p_glReadBuffer(target->depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
     status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
-    if (status != GL_FRAMEBUFFER_COMPLETE)
+    /* A 2D texture that can't be a framebuffer attachment (a compressed one) is read with glGetTexImage(). */
+    by_image = status != GL_FRAMEBUFFER_COMPLETE && target->target == GL_TEXTURE_2D && !target->depth && !target->integer;
+    if (status != GL_FRAMEBUFFER_COMPLETE && !by_image)
     {
         fprintf(dump.log, "  %s: texture %u (target %#x, level %u, layer %u) is not readable, status %#x\n",
                 name, target->name, target->target, target->level, target->layer, status);
@@ -229,7 +232,16 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
         wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
         gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
         gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-        if (target->depth)
+        if (by_image)
+        {
+            GLint bound = 0;
+
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, target->name);
+            gl_info->gl_ops.gl.p_glGetTexImage(GL_TEXTURE_2D, target->level, GL_RGBA, GL_FLOAT, data);
+            gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, bound);
+        }
+        else if (target->depth)
         {
             gl_info->gl_ops.gl.p_glReadPixels(0, 0, target->width, target->height,
                     GL_DEPTH_COMPONENT, GL_FLOAT, data);
@@ -1113,6 +1125,36 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
             gl_info->gl_ops.gl.p_glIsEnabled(GL_STENCIL_TEST), gl_info->gl_ops.gl.p_glIsEnabled(GL_BLEND),
             gl_info->gl_ops.gl.p_glIsEnabled(GL_RASTERIZER_DISCARD),
             gl_info->gl_ops.gl.p_glIsEnabled(GL_FRAMEBUFFER_SRGB));
+    /* With the details: what OpenGL has bound on the unit of each of the program's samplers, after the draw. */
+    if (dump.all_details && program)
+    {
+        GLint count = 0, active = 0, u;
+
+        GL_EXTCALL(glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count));
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        for (u = 0; u < count; ++u)
+        {
+            GLint size = 0, unit = -1, texture = 0, array = 0, sampler = 0, location;
+            GLenum type = 0;
+            char name[64];
+
+            name[0] = 0;
+            GL_EXTCALL(glGetActiveUniform(program, u, sizeof(name), NULL, &size, &type, name));
+            if (type != GL_SAMPLER_2D && type != GL_SAMPLER_2D_ARRAY && type != GL_SAMPLER_CUBE && type != GL_SAMPLER_3D
+                    && type != GL_SAMPLER_2D_SHADOW)
+                continue;
+            if ((location = GL_EXTCALL(glGetUniformLocation(program, name))) == -1)
+                continue;
+            GL_EXTCALL(glGetUniformiv(program, location, &unit));
+            GL_EXTCALL(glActiveTexture(GL_TEXTURE0 + unit));
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &array);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+            fprintf(dump.log, "\n      GL %s (type %#x): unit %d, 2D texture %d, 2D array %d, sampler %d", name, type, unit,
+                    texture, array, sampler);
+        }
+        GL_EXTCALL(glActiveTexture(active));
+    }
     i = 0;
     while ((error = gl_info->gl_ops.gl.p_glGetError()))
     {
