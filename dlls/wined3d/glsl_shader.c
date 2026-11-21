@@ -155,6 +155,9 @@ struct shader_glsl_priv
     struct wine_rb_tree ffp_fragment_shaders;
     BOOL legacy_lighting;
     GLuint empty_ps_id; /* WINESKIN: see shader_glsl_get_empty_fragment_shader() */
+    /* WINESKIN: see struct glsl_shared_shader */
+    struct wine_rb_tree shared_by_hash;
+    struct wine_rb_tree shared_by_id;
 };
 
 struct glsl_vs_program
@@ -717,14 +720,127 @@ static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint sh
  * one (shader_precompile.h), so "shader" is assigned to. */
 #include "shader_precompile.h"
 
+/* WINESKIN: one shader object for every shader with the same GLSL source.
+ *
+ * A game can hold thousands of Direct3D shaders at once (Ori and the Blind
+ * Forest draws once with each of ~4200 pairs before its title screen), and
+ * macOS's OpenGL keeps each shader object's parsed source and each program's
+ * code in the process: ~245 KB a pair (~/WineskinTests/perf/tools/progmem.c),
+ * of the address space a 32-bit process shares with the game. About half of
+ * those shaders generate GLSL that another already generated. Such shaders
+ * get the same shader object, counted here by source hash, and so, as
+ * programs are found by their shader objects, the same programs. A program
+ * is deleted with the first Direct3D shader it was linked for; another
+ * shader that shares the objects links it again at its next draw. Shader
+ * objects made by shader_glsl_compile() are deleted with
+ * shader_glsl_release_object(). */
+struct glsl_shared_shader
+{
+    struct wine_rb_entry hash_entry, id_entry;
+    UINT64 hash;
+    GLuint id;
+    GLint type;                 /* 0 until a second shader asked for the source */
+    unsigned int refs;
+};
+
+static int glsl_shared_shader_compare_hash(const void *key, const struct wine_rb_entry *entry)
+{
+    const struct glsl_shared_shader *shared = WINE_RB_ENTRY_VALUE(entry, const struct glsl_shared_shader, hash_entry);
+    const UINT64 *hash = key;
+
+    return *hash < shared->hash ? -1 : *hash > shared->hash;
+}
+
+static int glsl_shared_shader_compare_id(const void *key, const struct wine_rb_entry *entry)
+{
+    const struct glsl_shared_shader *shared = WINE_RB_ENTRY_VALUE(entry, const struct glsl_shared_shader, id_entry);
+    const GLuint *id = key;
+
+    return *id < shared->id ? -1 : *id > shared->id;
+}
+
+static void glsl_shared_shader_free(struct wine_rb_entry *entry, void *context)
+{
+    free(WINE_RB_ENTRY_VALUE(entry, struct glsl_shared_shader, hash_entry));
+}
+
+/* The GLSL backend's data of the device whose context is current. */
+static struct shader_glsl_priv *shader_glsl_current_priv(void)
+{
+    const struct wined3d_context_gl *context_gl = wined3d_context_gl_get_current();
+
+    if (!context_gl || !context_gl->c.device || context_gl->c.device->shader_backend != &glsl_shader_backend)
+        return NULL;
+    return context_gl->c.device->shader_priv;
+}
+
+/* Deletes a shader object, or gives up one use of a shared one. */
+static void shader_glsl_release_object(const struct wined3d_gl_info *gl_info, GLuint id)
+{
+    struct shader_glsl_priv *priv = shader_glsl_current_priv();
+    struct wine_rb_entry *entry;
+
+    if (priv && (entry = wine_rb_get(&priv->shared_by_id, &id)))
+    {
+        struct glsl_shared_shader *shared = WINE_RB_ENTRY_VALUE(entry, struct glsl_shared_shader, id_entry);
+
+        if (--shared->refs)
+            return;
+        wine_rb_remove(&priv->shared_by_id, &shared->id_entry);
+        wine_rb_remove(&priv->shared_by_hash, &shared->hash_entry);
+        free(shared);
+    }
+    GL_EXTCALL(glDeleteShader(id));
+}
+
 static GLuint shader_glsl_compile_or_take(const struct wined3d_gl_info *gl_info, GLuint shader, const char *src)
 {
+    struct shader_glsl_priv *priv = shader_glsl_current_priv();
+    struct glsl_shared_shader *shared = NULL;
+    struct wine_rb_entry *entry;
+    BOOL share = !!priv;
+    UINT64 hash = 0;
     GLuint ready;
+
+    if (priv)
+    {
+        hash = hash_bytes(HASH_INIT, src, strlen(src));
+        if ((entry = wine_rb_get(&priv->shared_by_hash, &hash)))
+        {
+            GLint type = 0;
+
+            shared = WINE_RB_ENTRY_VALUE(entry, struct glsl_shared_shader, hash_entry);
+            if (!shared->type)
+                GL_EXTCALL(glGetShaderiv(shared->id, GL_SHADER_TYPE, &shared->type));
+            GL_EXTCALL(glGetShaderiv(shader, GL_SHADER_TYPE, &type));
+            if (type && type == shared->type)
+            {
+                TRACE("Shader object %u has the source of %u.\n", shared->id, shader);
+                GL_EXTCALL(glDeleteShader(shader));
+                ++shared->refs;
+                return shared->id;
+            }
+            share = FALSE;
+        }
+    }
 
     /* a dump (WINESKIN_D3D_GLSL_DUMP) gets every shader's source: each is compiled here */
     if (!shader_glsl_dump_directory() && (ready = wined3d_shader_precompile_take(gl_info, shader, src)))
-        return ready;
-    shader_glsl_compile(gl_info, shader, src);
+        shader = ready;
+    else
+        shader_glsl_compile(gl_info, shader, src);
+
+    if (share && (shared = malloc(sizeof(*shared))))
+    {
+        shared->hash = hash;
+        shared->id = shader;
+        shared->type = 0;
+        shared->refs = 1;
+        if (wine_rb_put(&priv->shared_by_id, &shared->id, &shared->id_entry) == -1)
+            free(shared);
+        else
+            wine_rb_put(&priv->shared_by_hash, &shared->hash, &shared->hash_entry);
+    }
     return shader;
 }
 #define shader_glsl_compile(gl_info, shader, src) \
@@ -11909,7 +12025,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
             checkGLcall("glAttachShader");
             /* Flag the reorder function for deletion, it will be freed
              * automatically when the program is destroyed. */
-            GL_EXTCALL(glDeleteShader(reorder_shader_id));
+            /* GL_EXTCALL(glDeleteShader(reorder_shader_id)); */
+            shader_glsl_release_object(gl_info, reorder_shader_id); /* WINESKIN */
         }
     }
     else
@@ -12515,7 +12632,10 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
 
     TRACE("Deleting linked programs.\n");
     linked_programs = &shader->linked_programs;
-    if (!list_empty(linked_programs))
+    /* WINESKIN: the shader objects of a shader no program was linked for are
+     * deleted too: such a shader holds a use of the objects it shares (struct
+     * glsl_shared_shader). */
+    /* if (!list_empty(linked_programs)) */
     {
         struct glsl_shader_prog_link *entry, *entry2;
         UINT i;
@@ -12529,7 +12649,8 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                 for (i = 0; i < shader_data->num_gl_shaders; ++i)
                 {
                     TRACE("Deleting pixel shader %u.\n", gl_shaders[i].id);
-                    GL_EXTCALL(glDeleteShader(gl_shaders[i].id));
+                    /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
+                    shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
                 }
                 free(shader_data->gl_shaders.ps);
@@ -12551,7 +12672,8 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                 for (i = 0; i < shader_data->num_gl_shaders; ++i)
                 {
                     TRACE("Deleting vertex shader %u.\n", gl_shaders[i].id);
-                    GL_EXTCALL(glDeleteShader(gl_shaders[i].id));
+                    /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
+                    shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
                 }
                 free(shader_data->gl_shaders.vs);
@@ -12573,7 +12695,8 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                 for (i = 0; i < shader_data->num_gl_shaders; ++i)
                 {
                     TRACE("Deleting hull shader %u.\n", gl_shaders[i].id);
-                    GL_EXTCALL(glDeleteShader(gl_shaders[i].id));
+                    /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
+                    shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
                 }
                 free(shader_data->gl_shaders.hs);
@@ -12595,7 +12718,8 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                 for (i = 0; i < shader_data->num_gl_shaders; ++i)
                 {
                     TRACE("Deleting domain shader %u.\n", gl_shaders[i].id);
-                    GL_EXTCALL(glDeleteShader(gl_shaders[i].id));
+                    /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
+                    shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
                 }
                 free(shader_data->gl_shaders.ds);
@@ -12617,7 +12741,8 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                 for (i = 0; i < shader_data->num_gl_shaders; ++i)
                 {
                     TRACE("Deleting geometry shader %u.\n", gl_shaders[i].id);
-                    GL_EXTCALL(glDeleteShader(gl_shaders[i].id));
+                    /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
+                    shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
                 }
                 free(shader_data->gl_shaders.gs);
@@ -12639,7 +12764,8 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                 for (i = 0; i < shader_data->num_gl_shaders; ++i)
                 {
                     TRACE("Deleting compute shader %u.\n", gl_shaders[i].id);
-                    GL_EXTCALL(glDeleteShader(gl_shaders[i].id));
+                    /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
+                    shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
                 }
                 free(shader_data->gl_shaders.cs);
@@ -12775,6 +12901,9 @@ static HRESULT shader_glsl_alloc(struct wined3d_device *device, const struct win
     }
 
     wine_rb_init(&priv->program_lookup, glsl_program_key_compare);
+    /* WINESKIN: see struct glsl_shared_shader */
+    wine_rb_init(&priv->shared_by_hash, glsl_shared_shader_compare_hash);
+    wine_rb_init(&priv->shared_by_id, glsl_shared_shader_compare_id);
 
     priv->next_constant_version = 1;
     priv->vertex_pipe = vertex_pipe;
@@ -12806,6 +12935,9 @@ static void shader_glsl_free(struct wined3d_device *device, struct wined3d_conte
     wined3d_shader_precompile_stop(); /* WINESKIN */
     if (context) shader_glsl_free_object_pools(priv, wined3d_context_gl(context)->gl_info); /* WINESKIN */
     wine_rb_destroy(&priv->program_lookup, NULL, NULL);
+    /* WINESKIN: see struct glsl_shared_shader */
+    wine_rb_destroy(&priv->shared_by_id, NULL, NULL);
+    wine_rb_destroy(&priv->shared_by_hash, glsl_shared_shader_free, NULL);
     constant_free(&priv->pconst_heap);
     constant_free(&priv->vconst_heap);
     free(priv->stack);
@@ -13355,7 +13487,8 @@ static void shader_glsl_free_ffp_vertex_shader(struct wine_rb_entry *entry, void
     {
         delete_glsl_program_entry(ctx->priv, gl_info, program);
     }
-    GL_EXTCALL(glDeleteShader(shader->id));
+    /* GL_EXTCALL(glDeleteShader(shader->id)); */
+    shader_glsl_release_object(gl_info, shader->id); /* WINESKIN */
     free(shader);
 }
 
@@ -13583,7 +13716,8 @@ static void shader_glsl_free_ffp_fragment_shader(struct wine_rb_entry *entry, vo
     {
         delete_glsl_program_entry(ctx->priv, gl_info, program);
     }
-    GL_EXTCALL(glDeleteShader(shader->id));
+    /* GL_EXTCALL(glDeleteShader(shader->id)); */
+    shader_glsl_release_object(gl_info, shader->id); /* WINESKIN */
     free(shader);
 }
 
@@ -14251,7 +14385,8 @@ static GLuint glsl_blitter_generate_program(struct wined3d_glsl_blitter *blitter
     ptr = buffer->buffer;
     GL_EXTCALL(glShaderSource(vshader_id, 1, &ptr, NULL));
     GL_EXTCALL(glAttachShader(program, vshader_id));
-    GL_EXTCALL(glDeleteShader(vshader_id));
+    /* GL_EXTCALL(glDeleteShader(vshader_id)); */
+    shader_glsl_release_object(gl_info, vshader_id); /* WINESKIN */
 
     fshader_id = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
 
@@ -14295,7 +14430,8 @@ static GLuint glsl_blitter_generate_program(struct wined3d_glsl_blitter *blitter
     GL_EXTCALL(glShaderSource(fshader_id, 1, &ptr, NULL));
     string_buffer_release(&blitter->string_buffers, buffer);
     GL_EXTCALL(glAttachShader(program, fshader_id));
-    GL_EXTCALL(glDeleteShader(fshader_id));
+    /* GL_EXTCALL(glDeleteShader(fshader_id)); */
+    shader_glsl_release_object(gl_info, fshader_id); /* WINESKIN */
 
     GL_EXTCALL(glBindAttribLocation(program, 0, "pos"));
     GL_EXTCALL(glBindAttribLocation(program, 1, "texcoord"));
