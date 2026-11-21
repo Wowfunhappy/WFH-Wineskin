@@ -334,50 +334,12 @@ static bool gl_buffer_texture_format_supported(GLenum internal)
     }
 }
 
-/* WINESKIN: a view of a signed normalised format whose unsigned sibling is a
- * buffer texture format is attached with the sibling, and the shader turns
- * what it fetches into the signed value (shader_glsl_load_snorm_buffers()).
- * Returns the largest unsigned value of a component, and the sibling in
- * "internal"; 0 for other formats. */
-unsigned int wined3d_gl_buffer_view_snorm_max(const struct wined3d_gl_info *gl_info,
-        const struct wined3d_format_gl *format_gl, GLenum *internal)
-{
-    static const struct
-    {
-        GLenum snorm, unorm;
-        unsigned int max;
-    }
-    siblings[] =
-    {
-        {GL_R8_SNORM,     GL_R8,     0xff},
-        {GL_RG8_SNORM,    GL_RG8,    0xff},
-        {GL_RGBA8_SNORM,  GL_RGBA8,  0xff},
-        {GL_R16_SNORM,    GL_R16,    0xffff},
-        {GL_RG16_SNORM,   GL_RG16,   0xffff},
-        {GL_RGBA16_SNORM, GL_RGBA16, 0xffff},
-    };
-    unsigned int i;
-
-    if (gl_info->supported[ARB_TEXTURE_BUFFER_RANGE] || gl_info->glsl_version < MAKEDWORD_VERSION(3, 30))
-        return 0;
-    for (i = 0; i < ARRAY_SIZE(siblings); ++i)
-    {
-        if (format_gl->internal != siblings[i].snorm)
-            continue;
-        if (internal)
-            *internal = siblings[i].unorm;
-        return siblings[i].max;
-    }
-    return 0;
-}
-
 static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl,
         struct wined3d_buffer *buffer, const struct wined3d_format_gl *view_format_gl,
         unsigned int offset, unsigned int size)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     const struct wined3d_bo_gl *bo_gl;
-    GLenum internal = view_format_gl->internal; /* WINESKIN */
     bool convert; /* WINESKIN */
 
     if (!gl_info->supported[ARB_TEXTURE_BUFFER_OBJECT])
@@ -398,9 +360,8 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
     }
 
     /* WINESKIN: see buffer_convert_gl.c. */
-    wined3d_gl_buffer_view_snorm_max(gl_info, view_format_gl, &internal);
     convert = !gl_info->supported[ARB_TEXTURE_BUFFER_RANGE]
-            && !gl_buffer_texture_format_supported(internal);
+            && !gl_buffer_texture_format_supported(view_format_gl->internal);
     if (convert && (!size || offset + size > bo_gl->size || !view_format_gl->f.byte_count
             || !wined3d_gl_buffer_view_format_convertible(gl_info, view_format_gl)))
     {
@@ -448,16 +409,14 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
         view->range_source = bo_gl->id;
         view->range_offset = offset;
         view->range_size = size;
-        /* GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, view_format_gl->internal, view->range_bo)); */
-        GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, internal, view->range_bo)); /* WINESKIN */
+        GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, view_format_gl->internal, view->range_bo));
         wined3d_gl_view_load_buffer_range(view, &bo_gl->b, true, context_gl);
     }
     else
     {
         /* if (offset || size != buffer->resource.size)
             FIXME("OpenGL implementation does not support ARB_texture_buffer_range.\n"); (WINESKIN) */
-        /* GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, view_format_gl->internal, bo_gl->id)); */
-        GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, internal, bo_gl->id)); /* WINESKIN */
+        GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, view_format_gl->internal, bo_gl->id));
     }
     checkGLcall("Create buffer texture");
 
