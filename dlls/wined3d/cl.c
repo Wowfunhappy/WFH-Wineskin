@@ -759,7 +759,12 @@ static NTSTATUS cl_init(void *args)
  * end). A build still running then goes on in the background, and the
  * kernel's dispatches do nothing until it has finished. The driver's compile
  * server keeps finished builds by source, so a later run has them at once. */
-static const char cl_build_options[] = "-cl-single-precision-constant -cl-denorms-are-zero";
+/* -cl-unsafe-math-optimizations lets the compiler rearrange float arithmetic
+ * and contract multiply-adds, as the OpenGL drivers' GLSL compilers do with
+ * the shaders of draws (NVIDIA, GeForce GTX TITAN Black: Abzu's fog kernel
+ * 1.59 -> 1.44 ms). */
+static const char cl_build_options[] = "-cl-single-precision-constant -cl-denorms-are-zero"
+        " -cl-unsafe-math-optimizations";
 
 struct cl_build_job
 {
