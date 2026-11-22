@@ -2528,7 +2528,8 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
  */
 static void *get_host_addr_space_limit(void)
 {
-#ifdef __APPLE__
+/* #ifdef __APPLE__ */
+#if defined(__APPLE__) && defined(_WIN64) /* WINESKIN: a 32-bit process has 4 GB, found by the code for other systems below */
     /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h */
     return (void *)0x7ffffe000000;
 #elif defined _WIN64
