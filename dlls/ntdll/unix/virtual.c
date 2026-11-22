@@ -663,6 +663,51 @@ static void reserve_area( void *addr, void *end )
 #endif /* __APPLE__ */
 }
 
+#if defined(__APPLE__) && defined(__i386__)
+/* WINESKIN: reserves the unmapped parts of the address range of the system's shared library cache
+ * (0x90000000-0xb0000000) for the Windows program.
+ *
+ * OS X places no allocation there: mmap() without MAP_FIXED, malloc() and the OpenGL driver's buffers
+ * all go elsewhere, and a fixed mach_vm_map() fails with KERN_NO_SPACE, so the range's unmapped parts
+ * (464 MB of the 512 MB on 10.9.5) stay empty in every 32-bit process while the rest of the 4 GB fills.
+ * mmap() with MAP_FIXED does map them. As reserved areas they serve the allocations of a large address
+ * aware program, which may lie above 2 GB, and leave what those would take elsewhere to the Mac's side. */
+static void reserve_shared_region_gaps(void)
+{
+    const mach_vm_address_t start = 0x90000000, end = 0xb0000000, block = granularity_mask + 1;
+    mach_vm_address_t address, gap = 0;
+
+    for (address = start; address <= end; address += block)
+    {
+        BOOL mapped = TRUE;
+
+        if (address < end)
+        {
+            /* a block is mapped when the region found for it is no map of its own and overlaps it:
+             * for an address with nothing below it in the cache's map, the answer is that map's entry */
+            vm_region_submap_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+            mach_vm_address_t region = address;
+            mach_vm_size_t size = 0;
+            natural_t depth = 64;
+
+            mapped = !mach_vm_region_recurse( mach_task_self(), &region, &size, &depth,
+                                              (vm_region_recurse_info_t)&info, &count )
+                     && !info.is_submap && region < address + block;
+        }
+        if (!mapped)
+        {
+            if (!gap) gap = address;
+            continue;
+        }
+        if (gap && mmap( (void *)(UINT_PTR)gap, address - gap, PROT_NONE,
+                         MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0 ) != MAP_FAILED)
+            set_mem_area_state( (void *)(UINT_PTR)gap, address - gap, AREA_RESERVED );
+        gap = 0;
+    }
+}
+#endif /* WINESKIN */
+
 /***********************************************************************
  *           get_wow_user_space_limit
  */
@@ -3399,6 +3444,9 @@ void virtual_init(void)
         reserve_area( (void *)0x00010000, (void *)0x40000000 );
         reserve_area( (void *)0x7f000000, (void *)0x7fff0000 );
     }
+#if defined(__APPLE__) && defined(__i386__)
+    reserve_shared_region_gaps(); /* WINESKIN */
+#endif
 
 #ifdef _WIN64
     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
