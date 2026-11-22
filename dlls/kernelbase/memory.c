@@ -1436,6 +1436,17 @@ BOOL WINAPI DECLSPEC_HOTPATCH GlobalMemoryStatusEx( MEMORYSTATUSEX *status )
     status->ullAvailPageFile = status->ullTotalPageFile - perf_info.TotalCommittedPages;
     status->ullTotalVirtual  = (ULONG_PTR)basic_info.HighestUserAddress - (ULONG_PTR)basic_info.LowestUserAddress + 1;
     status->ullAvailVirtual  = status->ullTotalVirtual - (ULONGLONG)vmc.WorkingSetSize /* approximate */;
+#ifndef _WIN64
+    {
+        /* WINESKIN: what a 32-bit program can still allocate, where ntdll knows it: its address space is
+         * also the Mac's libraries' and the OpenGL driver's, which the working set does not show. */
+        SIZE_T user_free;
+
+        if (!NtQueryInformationProcess( GetCurrentProcess(), ProcessWineskinUserFreeSpace,
+                                        &user_free, sizeof(user_free), NULL ))
+            status->ullAvailVirtual = user_free;
+    }
+#endif
     status->ullAvailExtendedVirtual = 0;
 
     status->ullTotalPhys     *= basic_info.PageSize;

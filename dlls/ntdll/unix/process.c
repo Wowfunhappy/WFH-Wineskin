@@ -1190,6 +1190,13 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
 
     switch (class)
     {
+    case ProcessWineskinUserFreeSpace: /* WINESKIN */
+        if (size != sizeof(SIZE_T)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (handle != NtCurrentProcess()) return STATUS_NOT_SUPPORTED;
+        ret = virtual_get_user_free_space( (SIZE_T *)info );
+        if (!ret && ret_len) *ret_len = size;
+        return ret;
+
     case ProcessWineskinHostFreeSpace: /* WINESKIN */
         if (size != 2 * sizeof(SIZE_T)) return STATUS_INFO_LENGTH_MISMATCH;
         if (handle != NtCurrentProcess()) return STATUS_NOT_SUPPORTED;

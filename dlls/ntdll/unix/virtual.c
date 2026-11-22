@@ -708,17 +708,15 @@ static void reserve_shared_region_gaps(void)
 }
 #endif /* WINESKIN */
 
-/* WINESKIN: the address space left to the Mac's side of a 32-bit process, that is to its libraries,
- * malloc() and the OpenGL driver: the unmapped ranges, without those in the shared library cache's range
- * (see reserve_shared_region_gaps()), in all and the largest of them. Reserved areas are mapped and so not
- * counted: they are the Windows program's. STATUS_NOT_SUPPORTED where this is not known. */
-NTSTATUS virtual_get_host_free_space( SIZE_T *free_size, SIZE_T *largest )
-{
 #if defined(__APPLE__) && defined(__i386__)
-    mach_vm_address_t address = 0x1000, end = (mach_vm_address_t)(UINT_PTR)host_addr_space_limit;
+/* WINESKIN: the unmapped address space of a 32-bit process below "limit", without the unmapped parts of
+ * the shared library cache's range (see reserve_shared_region_gaps()): in all, and the largest piece. */
+static void get_unmapped_space( mach_vm_address_t limit, SIZE_T *free_size, SIZE_T *largest )
+{
+    mach_vm_address_t address = 0x1000;
 
     *free_size = *largest = 0;
-    while (address < end)
+    while (address < limit)
     {
         mach_vm_address_t gap = address, gap_end;
         vm_region_basic_info_data_64_t info;
@@ -727,9 +725,9 @@ NTSTATUS virtual_get_host_free_space( SIZE_T *free_size, SIZE_T *largest )
         mach_vm_size_t size = 0;
 
         if (mach_vm_region( mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
-                            (vm_region_info_t)&info, &count, &object_name ) || address > end)
+                            (vm_region_info_t)&info, &count, &object_name ) || address > limit)
         {
-            address = end;
+            address = limit;
             size = 0;
         }
         /* the region found may begin below the address asked about */
@@ -749,6 +747,53 @@ NTSTATUS virtual_get_host_free_space( SIZE_T *free_size, SIZE_T *largest )
         }
         address = max( address + size, gap + 0x1000 );
     }
+}
+#endif
+
+/* WINESKIN: the address space left to the Mac's side of a 32-bit process, that is to its libraries,
+ * malloc() and the OpenGL driver: the unmapped ranges, in all and the largest of them. Reserved areas are
+ * mapped and so not counted: they are the Windows program's. STATUS_NOT_SUPPORTED where this is not known. */
+NTSTATUS virtual_get_host_free_space( SIZE_T *free_size, SIZE_T *largest )
+{
+#if defined(__APPLE__) && defined(__i386__)
+    get_unmapped_space( (mach_vm_address_t)(UINT_PTR)host_addr_space_limit, free_size, largest );
+    return STATUS_SUCCESS;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+/* WINESKIN: the address space a 32-bit Windows program can still allocate: what is not in use of the
+ * reserved areas below its user space limit, and the unmapped ranges below that limit.
+ * STATUS_NOT_SUPPORTED where this is not known. */
+NTSTATUS virtual_get_user_free_space( SIZE_T *free_size )
+{
+#if defined(__APPLE__) && defined(__i386__)
+    SIZE_T reserved = 0, used = 0, unmapped, largest;
+    struct file_view *view;
+    unsigned int area;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (area = 0; area + 1 < mem_areas_count; ++area)  /* the last one has no end */
+    {
+        char *base = mem_area_base( area ), *end = mem_area_end( area );
+
+        if (mem_area_state( area ) != AREA_RESERVED || base >= (char *)user_space_limit) continue;
+        reserved += min( end, (char *)user_space_limit ) - base;
+    }
+    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+    {
+        /* a released view kept for reuse is free memory to the program */
+        if (view->protect & VPROT_RELEASED) continue;
+        if ((char *)view->base < (char *)user_space_limit
+            && mem_area_state( find_mem_area( view->base )) == AREA_RESERVED)
+            used += view->size;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    get_unmapped_space( (mach_vm_address_t)(UINT_PTR)user_space_limit, &unmapped, &largest );
+    *free_size = reserved - min( used, reserved ) + unmapped;
     return STATUS_SUCCESS;
 #else
     return STATUS_NOT_SUPPORTED;
