@@ -22,7 +22,9 @@
  * launch's loading time.
  *
  * The file is ~/Library/Caches/Wineskin/Shaders/<hash of the program's
- * path>.glsl-cache: a header naming this build of wined3d and the OpenGL
+ * path and the device's feature level>.glsl-cache (a game's Direct3D 9 and
+ * Direct3D 11 renderers need different shaders, and each would compile the
+ * other's): a header naming this build of wined3d and the OpenGL
  * renderer (a different one starts an empty file), then one record per
  * source. Shaders are keyed by their GLSL text, so the generator runs as it
  * always does and whatever selects a variant is part of the key. Programs are
@@ -278,14 +280,22 @@ static UINT64 get_object_hash(GLuint id)
 
 static BOOL get_cache_path(WCHAR *path, unsigned int size)
 {
+    const struct wined3d_context_gl *context_gl;
     WCHAR module[MAX_PATH], dir[MAX_PATH];
+    UINT64 hash, plain_hash;
     unsigned int len, i;
-    UINT64 hash;
 
     if (!(len = GetModuleFileNameW(NULL, module, ARRAY_SIZE(module))) || len == ARRAY_SIZE(module))
         return FALSE;
     CharLowerBuffW(module, len);
     hash = hash_bytes(HASH_INIT, module, len * sizeof(*module));
+    plain_hash = hash;
+    if ((context_gl = wined3d_context_gl_get_current()) && context_gl->c.device && context_gl->c.device->cs)
+    {
+        DWORD level = context_gl->c.device->cs->c.state->feature_level;
+
+        hash = hash_bytes(hash, &level, sizeof(level));
+    }
 
     /* WINEHOMEDIR is the Mac home folder as an NT path, \??\Z:\Users\<name> */
     if (!(len = GetEnvironmentVariableW(L"WINEHOMEDIR", dir, ARRAY_SIZE(dir))) || len > ARRAY_SIZE(dir) - 64
@@ -298,9 +308,17 @@ static BOOL get_cache_path(WCHAR *path, unsigned int size)
     CreateDirectoryW(dir, NULL);
     if (wcslen(dir) + 32 > size)
         return FALSE;
+    /* a file named after the path alone belongs to no device */
     wcscpy(path, dir);
     len = wcslen(path);
     path[len++] = '\\';
+    for (i = 0; i < 16; ++i)
+        path[len++] = L"0123456789abcdef"[(plain_hash >> (60 - 4 * i)) & 0xf];
+    wcscpy(path + len, L".glsl-cache");
+    if (plain_hash != hash)
+        DeleteFileW(path);
+
+    len -= 16;
     for (i = 0; i < 16; ++i)
         path[len++] = L"0123456789abcdef"[(hash >> (60 - 4 * i)) & 0xf];
     wcscpy(path + len, L".glsl-cache");
