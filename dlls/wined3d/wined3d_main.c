@@ -1047,11 +1047,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
 
 /* WINESKIN: the highest DirectX version the graphics card is said to do: HKCU\Software\Wine\Direct3D
  * "MaxDirectXVersion" (a dword; also per program under AppDefaults, and in WINE_D3D_CONFIG), anything when
- * it is not set. Under 10, Direct3D 10 and 11 make no device on the hardware: creating one fails with
- * DXGI_ERROR_UNSUPPORTED, as it does under Windows on a card of the DirectX 9 generation, and as
- * Direct3D 12 fails on a card that does not do it. The libraries stay, and so do their software devices
- * (WARP, the reference device), which Direct2D falls back to. A program that can draw with Direct3D 9
- * then does. Feature levels under 11 are another matter: see "MaxShaderModelVS" and the rest. */
+ * it is not set. A version of Direct3D above it makes no device on the hardware: under 11,
+ * D3D11CreateDevice fails with DXGI_ERROR_UNSUPPORTED, and under 10 D3D10CreateDevice and
+ * D3D10CreateDevice1 do too, as Direct3D 12 fails on a card that does not do it. The libraries stay, and
+ * so do their software devices (WARP, the reference device), which Direct2D falls back to. A program
+ * that can draw with a version that is left then does. This is a limit on the versions of the interface,
+ * not on feature levels: for those see "MaxShaderModelVS" and the rest. */
 unsigned int CDECL wined3d_get_max_directx_version(void)
 {
     return wined3d_settings.max_directx_version;
