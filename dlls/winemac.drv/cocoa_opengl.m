@@ -62,8 +62,12 @@ static CVReturn display_refresh_callback(CVDisplayLinkRef link, const CVTimeStam
 
         if (!timebase.denom) mach_timebase_info(&timebase);
         period = (uint64_t)((double)now->videoRefreshPeriod / now->videoTimeScale * 1e9 * timebase.denom / timebase.numer);
-        __atomic_store_n(&refresh->period, period, __ATOMIC_RELAXED);
-        __atomic_store_n(&refresh->last, now->hostTime, __ATOMIC_RELEASE);
+        /* under the mutex: a 64-bit atomic store is a library call in a 32-bit process, and with OS X 10.9's
+           library the values never arrived (the pacing then ran on its timer, at 58 frames a second) */
+        pthread_mutex_lock(&display_refresh_mutex);
+        refresh->period = period;
+        refresh->last = now->hostTime;
+        pthread_mutex_unlock(&display_refresh_mutex);
     }
     return kCVReturnSuccess;
 }
@@ -97,12 +101,14 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
                 WARN("couldn't start a display link for display %u\n", display);
         }
     }
+    if (refresh)
+    {
+        *last = refresh->last;
+        *period = refresh->period;
+    }
     pthread_mutex_unlock(&display_refresh_mutex);
 
-    if (!refresh) return FALSE;
-    *last = __atomic_load_n(&refresh->last, __ATOMIC_ACQUIRE);
-    *period = __atomic_load_n(&refresh->period, __ATOMIC_RELAXED);
-    return *last && *period;
+    return refresh && *last && *period;
 }
 
 
