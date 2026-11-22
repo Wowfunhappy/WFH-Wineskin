@@ -708,6 +708,53 @@ static void reserve_shared_region_gaps(void)
 }
 #endif /* WINESKIN */
 
+/* WINESKIN: the address space left to the Mac's side of a 32-bit process, that is to its libraries,
+ * malloc() and the OpenGL driver: the unmapped ranges, without those in the shared library cache's range
+ * (see reserve_shared_region_gaps()), in all and the largest of them. Reserved areas are mapped and so not
+ * counted: they are the Windows program's. STATUS_NOT_SUPPORTED where this is not known. */
+NTSTATUS virtual_get_host_free_space( SIZE_T *free_size, SIZE_T *largest )
+{
+#if defined(__APPLE__) && defined(__i386__)
+    mach_vm_address_t address = 0x1000, end = (mach_vm_address_t)(UINT_PTR)host_addr_space_limit;
+
+    *free_size = *largest = 0;
+    while (address < end)
+    {
+        mach_vm_address_t gap = address, gap_end;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+        mach_vm_size_t size = 0;
+
+        if (mach_vm_region( mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                            (vm_region_info_t)&info, &count, &object_name ) || address > end)
+        {
+            address = end;
+            size = 0;
+        }
+        /* the region found may begin below the address asked about */
+        gap_end = max( address, gap );
+        /* the part of the gap below the cache's range, and the part above it */
+        if (gap < 0x90000000 && gap_end > gap)
+        {
+            mach_vm_size_t part = min( gap_end, 0x90000000 ) - gap;
+            *free_size += part;
+            *largest = max( *largest, part );
+        }
+        if (gap_end > 0xb0000000 && gap_end > gap)
+        {
+            mach_vm_size_t part = gap_end - max( gap, 0xb0000000 );
+            *free_size += part;
+            *largest = max( *largest, part );
+        }
+        address = max( address + size, gap + 0x1000 );
+    }
+    return STATUS_SUCCESS;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 /***********************************************************************
  *           get_wow_user_space_limit
  */
