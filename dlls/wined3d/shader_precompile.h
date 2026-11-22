@@ -614,12 +614,16 @@ static int find_entry_index(UINT64 hash)
 /* Compile "source" on the worker's context; 0 when it fails. */
 static GLuint precompile_compile(const struct wined3d_gl_info *gl_info, GLenum type, const char *source)
 {
-    GLint status = 0;
+    const char *strings[3];
+    GLint lengths[3], status = 0;
+    unsigned int count;
     GLuint id;
 
     if (!(id = GL_EXTCALL(glCreateShader(type))))
         return 0;
-    GL_EXTCALL(glShaderSource(id, 1, &source, NULL));
+    /* without the declarations the source does not use, as shader_glsl_compile() compiles it */
+    count = shader_glsl_used_source(source, strings, lengths);
+    GL_EXTCALL(glShaderSource(id, count, strings, lengths));
     GL_EXTCALL(glCompileShader(id));
     GL_EXTCALL(glGetShaderiv(id, GL_COMPILE_STATUS, &status));
     if (!status)
