@@ -172,6 +172,114 @@ static void dump_view_target(struct dump_target *target, const struct wined3d_re
             : view->sub_resource_idx / texture->level_count, view->format);
 }
 
+/* Reads a level of a 2D texture the way a draw sees it: a shader fetches each texel into a float
+ * framebuffer, which is read. The state it touches is put back. Returns whether "data" was filled. */
+static bool dump_fetch_level(const struct wined3d_gl_info *gl_info, GLuint name, unsigned int level,
+        unsigned int width, unsigned int height, float *data)
+{
+    static const char *vs_source = "#version 150\nvoid main()\n{\n"
+            "    gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);\n}\n";
+    static const char *ps_source = "#version 150\nuniform sampler2D s;\nuniform int level;\nout vec4 o;\n"
+            "void main()\n{\n    o = texelFetch(s, ivec2(gl_FragCoord.xy), level);\n}\n";
+    GLint program = 0, draw_fbo = 0, read_fbo = 0, vao = 0, texture = 0, sampler = 0, viewport[4], status = 0;
+    GLboolean blend, depth, scissor, stencil, cull, srgb, discard, mask[4];
+    GLuint vs, ps, fetch, target, fbo, array;
+    bool ok = false;
+    GLint location;
+
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+    gl_info->gl_ops.gl.p_glGetIntegerv(GL_VIEWPORT, viewport);
+    GL_EXTCALL(glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask));
+    blend = gl_info->gl_ops.gl.p_glIsEnabled(GL_BLEND);
+    depth = gl_info->gl_ops.gl.p_glIsEnabled(GL_DEPTH_TEST);
+    scissor = gl_info->gl_ops.gl.p_glIsEnabled(GL_SCISSOR_TEST);
+    stencil = gl_info->gl_ops.gl.p_glIsEnabled(GL_STENCIL_TEST);
+    cull = gl_info->gl_ops.gl.p_glIsEnabled(GL_CULL_FACE);
+    srgb = gl_info->gl_ops.gl.p_glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    discard = gl_info->gl_ops.gl.p_glIsEnabled(GL_RASTERIZER_DISCARD);
+
+    vs = GL_EXTCALL(glCreateShader(GL_VERTEX_SHADER));
+    GL_EXTCALL(glShaderSource(vs, 1, &vs_source, NULL));
+    GL_EXTCALL(glCompileShader(vs));
+    ps = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
+    GL_EXTCALL(glShaderSource(ps, 1, &ps_source, NULL));
+    GL_EXTCALL(glCompileShader(ps));
+    fetch = GL_EXTCALL(glCreateProgram());
+    GL_EXTCALL(glAttachShader(fetch, vs));
+    GL_EXTCALL(glAttachShader(fetch, ps));
+    GL_EXTCALL(glLinkProgram(fetch));
+    GL_EXTCALL(glGetProgramiv(fetch, GL_LINK_STATUS, &status));
+
+    gl_info->gl_ops.gl.p_glGenTextures(1, &target);
+    gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, target);
+    gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, width, height, 0, GL_RGBA, GL_FLOAT, NULL);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_info->fbo_ops.glGenFramebuffers(1, &fbo);
+    gl_info->fbo_ops.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+    GL_EXTCALL(glGenVertexArrays(1, &array));
+
+    if (status && gl_info->fbo_ops.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+    {
+        gl_info->gl_ops.gl.p_glDisable(GL_BLEND);
+        gl_info->gl_ops.gl.p_glDisable(GL_DEPTH_TEST);
+        gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
+        gl_info->gl_ops.gl.p_glDisable(GL_STENCIL_TEST);
+        gl_info->gl_ops.gl.p_glDisable(GL_CULL_FACE);
+        gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
+        gl_info->gl_ops.gl.p_glDisable(GL_RASTERIZER_DISCARD);
+        GL_EXTCALL(glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE));
+        gl_info->gl_ops.gl.p_glViewport(0, 0, width, height);
+        GL_EXTCALL(glUseProgram(fetch));
+        location = GL_EXTCALL(glGetUniformLocation(fetch, "level"));
+        GL_EXTCALL(glUniform1i(location, level));
+        GL_EXTCALL(glBindVertexArray(array));
+        GL_EXTCALL(glBindSampler(0, 0));
+        gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, name);
+        {
+            GLint active = 0;
+
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+            GL_EXTCALL(glBindSampler(active - GL_TEXTURE0, 0));
+            location = GL_EXTCALL(glGetUniformLocation(fetch, "s"));
+            GL_EXTCALL(glUniform1i(location, active - GL_TEXTURE0));
+            gl_info->gl_ops.gl.p_glDrawArrays(GL_TRIANGLES, 0, 3);
+            gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0);
+            gl_info->gl_ops.gl.p_glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, data);
+            GL_EXTCALL(glBindSampler(active - GL_TEXTURE0, sampler));
+        }
+        ok = true;
+
+        if (blend) gl_info->gl_ops.gl.p_glEnable(GL_BLEND);
+        if (depth) gl_info->gl_ops.gl.p_glEnable(GL_DEPTH_TEST);
+        if (scissor) gl_info->gl_ops.gl.p_glEnable(GL_SCISSOR_TEST);
+        if (stencil) gl_info->gl_ops.gl.p_glEnable(GL_STENCIL_TEST);
+        if (cull) gl_info->gl_ops.gl.p_glEnable(GL_CULL_FACE);
+        if (srgb) gl_info->gl_ops.gl.p_glEnable(GL_FRAMEBUFFER_SRGB);
+        if (discard) gl_info->gl_ops.gl.p_glEnable(GL_RASTERIZER_DISCARD);
+        GL_EXTCALL(glColorMaski(0, mask[0], mask[1], mask[2], mask[3]));
+        gl_info->gl_ops.gl.p_glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    }
+
+    GL_EXTCALL(glUseProgram(program));
+    GL_EXTCALL(glBindVertexArray(vao));
+    gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, texture);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    GL_EXTCALL(glDeleteVertexArrays(1, &array));
+    gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
+    gl_info->gl_ops.gl.p_glDeleteTextures(1, &target);
+    GL_EXTCALL(glDeleteProgram(fetch));
+    GL_EXTCALL(glDeleteShader(vs));
+    GL_EXTCALL(glDeleteShader(ps));
+    return ok;
+}
+
 /* Reads a texture level's layer back and writes it as "name".ppm. */
 static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_target *target, const char *name)
 {
@@ -220,8 +328,11 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
     }
     gl_info->gl_ops.gl.p_glReadBuffer(target->depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
     status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
-    /* A 2D texture that can't be a framebuffer attachment (a compressed one) is read with glGetTexImage(). */
-    by_image = status != GL_FRAMEBUFFER_COMPLETE && target->target == GL_TEXTURE_2D && !target->depth && !target->integer;
+    /* A 2D texture that can't be a framebuffer attachment (a compressed one) is read through a shader, or
+     * with glGetTexImage() when that fails. With WINESKIN_D3D_FRAME_DUMP_FETCH set every 2D colour texture
+     * is read through a shader, which shows what a draw samples. */
+    by_image = target->target == GL_TEXTURE_2D && !target->depth && !target->integer
+            && (status != GL_FRAMEBUFFER_COMPLETE || getenv("WINESKIN_D3D_FRAME_DUMP_FETCH"));
     if (status != GL_FRAMEBUFFER_COMPLETE && !by_image)
     {
         fprintf(dump.log, "  %s: texture %u (target %#x, level %u, layer %u) is not readable, status %#x\n",
@@ -232,7 +343,11 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
         wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
         gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
         gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-        if (by_image)
+        if (by_image && dump_fetch_level(gl_info, target->name, target->level, target->width, target->height, data))
+        {
+            fprintf(dump.log, "  %s: read through a shader\n", name);
+        }
+        else if (by_image)
         {
             GLint bound = 0;
 
@@ -906,6 +1021,14 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             continue;
         }
         dump_write(context_gl, &target, name);
+        /* With WINESKIN_D3D_FRAME_DUMP_FETCH, the view's further levels too (ps-t<name>-m<level>). */
+        for (level = 1; getenv("WINESKIN_D3D_FRAME_DUMP_FETCH") && level < view->desc.u.texture.level_count; ++level)
+        {
+            dump_get_target(&copy_target, view->resource, view->desc.u.texture.level_idx + level,
+                    view->desc.u.texture.layer_idx, view->format);
+            sprintf(name, "ps-t%u-m%u", copy_target.name, level);
+            dump_write(context_gl, &copy_target, name);
+        }
 
         gl_view = &wined3d_shader_resource_view_gl((struct wined3d_shader_resource_view *)view)->gl_view;
         if (!gl_view->name || !gl_view->copy)
