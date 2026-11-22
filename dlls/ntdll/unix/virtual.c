@@ -1428,11 +1428,15 @@ static void free_reserved_memory( void *start, void *end )
 static void virtual_release_address_space(void)
 {
 #ifdef __APPLE__
-    /* WINESKIN: the range stays reserved for the Windows program. The Mac maps at the lowest free
-     * address, so its libraries, heaps and the OpenGL driver's buffers fill a released range from the
-     * bottom and take about 1 GB of a 2 GB program's address space, while the space above 2 GB that
-     * only they can use stays empty. */
-    return;
+    /* WINESKIN: for a program that is not large address aware the range stays reserved. The Mac maps
+     * at the lowest free address, so its libraries, heaps and the OpenGL driver's buffers fill a
+     * released range from the bottom and take about 1 GB of such a program's 2 GB, while the space
+     * above 2 GB that only they can use stays empty.
+     * A large address aware program allocates above 2 GB too, so nothing is gained by keeping the two
+     * apart, and much is lost: what the program leaves unused of a reserved range is of no use to the
+     * Mac's side when that runs out (Ori and the Blind Forest on Direct3D 11: 750 MB reserved and
+     * empty, 95 MB left for the OpenGL driver). */
+    if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE)) return;
 #endif /* WINESKIN */
     free_reserved_memory( (char *)0x20000000, (char *)0x7f000000 );
 }
