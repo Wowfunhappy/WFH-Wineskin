@@ -1536,8 +1536,8 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
         @"which speeds up many games. Takes effect the next time the program starts with no other program "
         @"of this app running.";
     y -= 30;
-    [self label:@"Highest DirectX version:" frame:NSMakeRect(20, y, 160, 20) bold:NO];
-    self.directXPopUp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(180, y - 3, 150, 26) pullsDown:NO];
+    [self label:@"Maximum supported DirectX:" frame:NSMakeRect(20, y, 190, 20) bold:NO];
+    self.directXPopUp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(208, y - 3, 150, 26) pullsDown:NO];
     for (NSNumber *version in @[ @11, @10, @9 ])
     {
         [self.directXPopUp addItemWithTitle:[NSString stringWithFormat:@"DirectX %@", version]];
