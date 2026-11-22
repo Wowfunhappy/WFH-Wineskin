@@ -43,6 +43,19 @@
  * program from its own copies of them and draws once with it into a tiny
  * framebuffer of that sample count.
  *
+ * A 32-bit process can run out of address space, and a compiled shader
+ * object that waits to be taken holds about 120 KB of it. There the worker
+ * stays after its pass and looks once a second at what is left to the Mac's
+ * side of the process (ProcessWineskinHostFreeSpace); under
+ * PRECOMPILE_LOW_SPACE it deletes waiting shader objects, those of the
+ * sources used least recently first, and those sources are not compiled
+ * ahead at later launches either, so that the set that is settles on one
+ * that fits. Which launch last used a source, and whether it was given up,
+ * is kept beside the cache in <name>.glsl-cache.use; a source given up that
+ * the program uses again is compiled when it is drawn with, like one never
+ * seen, and is compiled ahead from then on. Nothing is given up for its age
+ * or number alone.
+ *
  * HKCU\Software\Wine\Direct3D\ShaderPrecompile "n" (or WINE_D3D_CONFIG
  * "ShaderPrecompile=n") turns it off. WINEDEBUG=+d3d_perf reports what the
  * worker compiled and what was taken.
@@ -70,6 +83,9 @@ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 #define PRECOMPILE_VERSION      3
 #define PRECOMPILE_MAX_FILE     (64 * 1024 * 1024)
 #define PRECOMPILE_MAX_SOURCE   (1024 * 1024)
+#define PRECOMPILE_USE_MAGIC    0x55505357  /* "WSPU" */
+#define PRECOMPILE_LOW_SPACE    (160u * 1024 * 1024)
+#define PRECOMPILE_EVICT_BATCH  256
 
 struct precompile_header
 {
@@ -116,6 +132,22 @@ struct precompile_entry
     GLenum type;
     GLuint id;
     char *source;               /* until the device stops */
+    DWORD last_launch;          /* the launch that last used the source (32-bit processes) */
+    BOOL dropped;               /* given up for want of address space: not compiled ahead */
+};
+
+/* <name>.glsl-cache.use: this header, then a record for each source */
+struct precompile_use_header
+{
+    DWORD magic;
+    DWORD launch;               /* the number of the launch that wrote the file */
+};
+
+struct precompile_use_record
+{
+    UINT64 hash;
+    DWORD last_launch;
+    DWORD dropped;
 };
 
 /* the shader object the command stream attached for a source */
@@ -154,6 +186,9 @@ static struct
     BOOL stop;
     HGLRC share_ctx;
     int pixel_format;
+    DWORD launch;               /* this launch's number in the .use file */
+    BOOL use_changed;           /* since the .use file was written */
+    WCHAR use_path[MAX_PATH + 72];
 }
 precompile = { .file = INVALID_HANDLE_VALUE };
 
@@ -214,6 +249,8 @@ static struct precompile_entry *add_entry(UINT64 hash, GLenum type, enum precomp
     entry->type = type;
     entry->id = 0;
     entry->source = source;
+    entry->last_launch = precompile.launch;
+    entry->dropped = FALSE;
     return entry;
 }
 
@@ -325,6 +362,130 @@ static BOOL get_cache_path(WCHAR *path, unsigned int size)
     return TRUE;
 }
 
+#ifndef _WIN64
+/* Reads which launch last used each source and which sources were given up. precompile_cs is held. */
+static void load_use_file(const WCHAR *cache_path)
+{
+    struct precompile_use_header header;
+    struct precompile_use_record record;
+    struct precompile_entry *entry;
+    unsigned int i;
+    HANDLE file;
+    DWORD read;
+
+    wcscpy(precompile.use_path, cache_path);
+    wcscat(precompile.use_path, L".use");
+    precompile.launch = 1;
+    file = CreateFileW(precompile.use_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file != INVALID_HANDLE_VALUE && ReadFile(file, &header, sizeof(header), &read, NULL)
+            && read == sizeof(header) && header.magic == PRECOMPILE_USE_MAGIC)
+        precompile.launch = header.launch + 1;
+    else if (file != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+    }
+    /* a source the file does not have was recorded by the launch before this one */
+    for (i = 0; i < precompile.count; ++i)
+        precompile.entries[i].last_launch = precompile.launch - 1;
+    while (file != INVALID_HANDLE_VALUE && ReadFile(file, &record, sizeof(record), &read, NULL)
+            && read == sizeof(record))
+    {
+        if (!(entry = find_entry(record.hash)))
+            continue;
+        entry->last_launch = record.last_launch;
+        if ((entry->dropped = !!record.dropped) && entry->state == PRECOMPILE_PENDING)
+            entry->state = PRECOMPILE_DONE;
+    }
+    if (file != INVALID_HANDLE_VALUE)
+        CloseHandle(file);
+}
+
+/* precompile_cs is held. */
+static void save_use_file(void)
+{
+    struct precompile_use_header *header;
+    struct precompile_use_record *records;
+    WCHAR tmp[MAX_PATH + 80];
+    unsigned int i;
+    DWORD written;
+    HANDLE file;
+    size_t size;
+
+    if (!precompile.use_path[0] || !precompile.count)
+        return;
+    size = sizeof(*header) + precompile.count * sizeof(*records);
+    if (!(header = malloc(size)))
+        return;
+    header->magic = PRECOMPILE_USE_MAGIC;
+    header->launch = precompile.launch;
+    records = (struct precompile_use_record *)(header + 1);
+    for (i = 0; i < precompile.count; ++i)
+    {
+        records[i].hash = precompile.entries[i].hash;
+        records[i].last_launch = precompile.entries[i].last_launch;
+        records[i].dropped = precompile.entries[i].dropped;
+    }
+    precompile.use_changed = FALSE;
+    wcscpy(tmp, precompile.use_path);
+    wcscat(tmp, L".tmp");
+    file = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        BOOL ok = WriteFile(file, header, size, &written, NULL) && written == size;
+
+        CloseHandle(file);
+        if (!ok || !MoveFileExW(tmp, precompile.use_path, MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tmp);
+    }
+    free(header);
+}
+
+/* Whether little address space is left to the Mac's side of the process. */
+static BOOL precompile_space_low(void)
+{
+    SIZE_T space[2];
+
+    return !NtQueryInformationProcess(GetCurrentProcess(), ProcessWineskinHostFreeSpace, space, sizeof(space), NULL)
+            && space[0] < PRECOMPILE_LOW_SPACE;
+}
+
+/* Deletes up to PRECOMPILE_EVICT_BATCH shader objects that wait to be taken, those of the sources used least
+ * recently first (of equally recent ones, those recorded first), and gives those sources up. On the worker
+ * thread, with its context current. Returns how many. */
+static unsigned int precompile_evict(const struct wined3d_gl_info *gl_info)
+{
+    unsigned int i, count = 0;
+
+    EnterCriticalSection(&precompile_cs);
+    while (count < PRECOMPILE_EVICT_BATCH)
+    {
+        struct precompile_entry *oldest = NULL;
+
+        for (i = 0; i < precompile.loaded; ++i)
+        {
+            struct precompile_entry *entry = &precompile.entries[i];
+
+            if (entry->state == PRECOMPILE_READY && (!oldest || entry->last_launch < oldest->last_launch))
+                oldest = entry;
+        }
+        if (!oldest)
+            break;
+        GL_EXTCALL(glDeleteShader(oldest->id));
+        oldest->id = 0;
+        oldest->state = PRECOMPILE_DONE;
+        oldest->dropped = TRUE;
+        ++count;
+    }
+    if (count)
+        save_use_file();
+    LeaveCriticalSection(&precompile_cs);
+    if (count)
+        gl_info->gl_ops.gl.p_glFlush();
+    return count;
+}
+#endif /* _WIN64 */
+
 /* Open the program's file and read its records. The file is left open, positioned at its end. */
 static void load_cache(const struct wined3d_gl_info *gl_info)
 {
@@ -408,6 +569,9 @@ static void load_cache(const struct wined3d_gl_info *gl_info)
     precompile.file_size = offset;
     precompile.loaded = precompile.count;
     precompile.programs_loaded = precompile.program_count;
+#ifndef _WIN64
+    load_use_file(path);
+#endif
     TRACE_(d3d_perf)("Shader cache %s: %u sources, %u programs.\n", debugstr_w(path), precompile.loaded,
             precompile.programs_loaded);
 }
@@ -491,7 +655,8 @@ static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, const
         if (!data->shaders[i])
             continue;
         EnterCriticalSection(&precompile_cs);
-        if ((idx = find_entry_index(data->shaders[i])) < 0 || !precompile.entries[idx].source)
+        if ((idx = find_entry_index(data->shaders[i])) < 0 || !precompile.entries[idx].source
+                || precompile.entries[idx].dropped)
         {
             LeaveCriticalSection(&precompile_cs);
             goto done;
@@ -665,6 +830,13 @@ static DWORD WINAPI precompile_thread(void *arg)
         LeaveCriticalSection(&precompile_cs);
         if (data.samples > 1 && data.samples != samples)
             continue;
+#ifndef _WIN64
+        if (!(i & 31) && precompile_space_low() && !precompile_evict(gl_info))
+        {
+            TRACE_(d3d_perf)("Little address space is left: no more programs are drawn with.\n");
+            break;
+        }
+#endif
         if (precompile_warm_program(gl_info, &data, fbo, vao, &compiled))
             ++warmed;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
@@ -686,6 +858,13 @@ static DWORD WINAPI precompile_thread(void *arg)
         GLenum type;
         GLuint id;
 
+#ifndef _WIN64
+        if (!(i & 31) && precompile_space_low() && !precompile_evict(gl_info))
+        {
+            TRACE_(d3d_perf)("Little address space is left: no more shaders are compiled ahead.\n");
+            break;
+        }
+#endif
         EnterCriticalSection(&precompile_cs);
         entry = &precompile.entries[i];
         if (entry->state != PRECOMPILE_PENDING)
@@ -716,6 +895,39 @@ static DWORD WINAPI precompile_thread(void *arg)
     QueryPerformanceCounter(&now);
     TRACE_(d3d_perf)("Precompiled %u shaders in %u ms, %u failed.\n", compiled,
             (unsigned int)((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart), failed);
+
+#ifndef _WIN64
+    /* The pass is over: nothing is busy, whoever waits for an entry looks again. The thread stays to give
+     * waiting shader objects back when address space runs short; see the top of the file. */
+    EnterCriticalSection(&precompile_cs);
+    for (i = 0; i < precompile.loaded; ++i)
+    {
+        if (precompile.entries[i].state == PRECOMPILE_PENDING || precompile.entries[i].state == PRECOMPILE_BUSY)
+            precompile.entries[i].state = PRECOMPILE_DONE;
+    }
+    save_use_file();
+    SetEvent(precompile.progress);
+    LeaveCriticalSection(&precompile_cs);
+    for (i = 1; !precompile.stop; ++i)
+    {
+        unsigned int count;
+
+        Sleep(250);
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+            DispatchMessageW(&msg);
+        if (i & 3)
+            continue;
+        /* the program may end without stopping the device: what it used is written every 10 s */
+        if (!(i % 40) && precompile.use_changed)
+        {
+            EnterCriticalSection(&precompile_cs);
+            save_use_file();
+            LeaveCriticalSection(&precompile_cs);
+        }
+        if (precompile_space_low() && (count = precompile_evict(gl_info)))
+            TRACE_(d3d_perf)("Little address space is left: gave up %u compiled shaders.\n", count);
+    }
+#endif
 
 done:
     wglMakeCurrent(NULL, NULL);
@@ -822,6 +1034,12 @@ static GLuint wined3d_shader_precompile_take(const struct wined3d_gl_info *gl_in
         /* this thread got here first */
         entry->state = PRECOMPILE_DONE;
     }
+    if (entry && (entry->last_launch != precompile.launch || entry->dropped))
+    {
+        entry->last_launch = precompile.launch;
+        entry->dropped = FALSE;
+        precompile.use_changed = TRUE;
+    }
     if (!precompile.disabled)
         set_object_hash(id ? id : shader, hash);
     LeaveCriticalSection(&precompile_cs);
@@ -888,6 +1106,10 @@ static void wined3d_shader_precompile_stop(void)
     }
 
     EnterCriticalSection(&precompile_cs);
+#ifndef _WIN64
+    save_use_file();
+    precompile.use_path[0] = 0;
+#endif
     for (i = 0; i < precompile.count; ++i)
     {
         if (precompile.entries[i].id)
