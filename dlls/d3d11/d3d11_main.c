@@ -171,6 +171,14 @@ static HRESULT d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver
     if (immediate_context)
         *immediate_context = NULL;
 
+    /* WINESKIN: see wined3d_get_max_directx_version() */
+    if ((adapter || driver_type == D3D_DRIVER_TYPE_HARDWARE) && wined3d_get_max_directx_version() < 10)
+    {
+        WARN("The graphics card is set to do DirectX %u at most, returning DXGI_ERROR_UNSUPPORTED.\n",
+                wined3d_get_max_directx_version());
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
     if (adapter)
     {
         hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory);

@@ -21,6 +21,7 @@
 
 #define COBJMACROS
 #include "d3d10_1.h"
+#include "wine/wined3d.h" /* WINESKIN */
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d10);
 
@@ -83,6 +84,14 @@ static HRESULT d3d10_create_device1(IDXGIAdapter *adapter, D3D10_DRIVER_TYPE dri
 
     if (!hw_level)
         return E_INVALIDARG;
+
+    /* WINESKIN: see wined3d_get_max_directx_version() */
+    if ((adapter || driver_type == D3D10_DRIVER_TYPE_HARDWARE) && wined3d_get_max_directx_version() < 10)
+    {
+        WARN("The graphics card is set to do DirectX %u at most, returning DXGI_ERROR_UNSUPPORTED.\n",
+                wined3d_get_max_directx_version());
+        return DXGI_ERROR_UNSUPPORTED;
+    }
 
     if (adapter)
     {

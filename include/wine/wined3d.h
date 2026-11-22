@@ -2359,6 +2359,7 @@ HRESULT __cdecl wined3d_check_device_type(const struct wined3d *wined3d,
         BOOL windowed);
 struct wined3d * __cdecl wined3d_create(uint32_t flags);
 ULONG __cdecl wined3d_decref(struct wined3d *wined3d);
+unsigned int __cdecl wined3d_get_max_directx_version(void); /* WINESKIN */
 struct wined3d_adapter * __cdecl wined3d_get_adapter(const struct wined3d *wined3d,
         unsigned int idx);
 UINT __cdecl wined3d_get_adapter_count(const struct wined3d *wined3d);

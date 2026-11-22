@@ -573,9 +573,10 @@ static void KillWine(Wrapper *w)
    The highest DirectX version (MaxDirectX) is Wine's own settings too:
    - 10: Direct3D reports shader model 4 at most (MaxShaderModel*), which is feature level 10.1, as a
      graphics card of that generation does under Windows;
-   - 9: the Direct3D 10, 11 and 12 libraries are not there to be loaded (disabled in DllOverrides), as on a
-     Windows that has DirectX 9 only. A Direct3D 11 device at feature level 9 is not offered instead:
-     programs take that for Direct3D 11.
+   - 9: Direct3D 10 and 11 make no device on the graphics card (MaxDirectXVersion, wined3d's
+     wined3d_get_max_directx_version()): creating one fails as on a card of the DirectX 9 generation, and
+     the program draws with Direct3D 9 if it can. A Direct3D 11 device at feature level 9 is not offered
+     instead: programs take that for Direct3D 11.
    - 11: neither, and the values the other two set are deleted. */
 static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
 {
@@ -595,9 +596,7 @@ static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
     reg = [reg stringByAppendingString:@"\n[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]\n"];
     for (NSString *stage in @[ @"VS", @"HS", @"DS", @"GS", @"PS", @"CS" ])
         reg = [reg stringByAppendingFormat:@"\"MaxShaderModel%@\"=%@\n", stage, directX == 10 ? @"dword:00000004" : @"-"];
-    reg = [reg stringByAppendingString:@"\n[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\n"];
-    for (NSString *dll in @[ @"d3d10", @"d3d10_1", @"d3d10core", @"d3d11", @"d3d12", @"d3d12core" ])
-        reg = [reg stringByAppendingFormat:@"\"%@\"=%@\n", dll, directX == 9 ? @"\"\"" : @"-"];
+    reg = [reg stringByAppendingFormat:@"\"MaxDirectXVersion\"=%@\n", directX == 9 ? @"dword:00000009" : @"-"];
     if (setDPI)
         reg = [reg stringByAppendingFormat:@"\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n\"LogPixels\"=dword:%08x\n",
                [w.config[kRetinaModeKey] boolValue] ? 192 : 96];

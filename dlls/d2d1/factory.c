@@ -388,6 +388,11 @@ static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D10Device1
     if (!factory->device && FAILED(hr = D3D10CreateDevice1(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, D3D10_CREATE_DEVICE_BGRA_SUPPORT,
             D3D10_FEATURE_LEVEL_10_0, D3D10_1_SDK_VERSION, &factory->device)))
         WARN("Failed to create device, hr %#lx.\n", hr);
+    /* WINESKIN: on a graphics card without Direct3D 10 (see wined3d_get_max_directx_version()), the software
+     * device, as Direct2D uses under Windows there */
+    if (!factory->device && FAILED(hr) && FAILED(hr = D3D10CreateDevice1(NULL, D3D10_DRIVER_TYPE_WARP, NULL,
+            D3D10_CREATE_DEVICE_BGRA_SUPPORT, D3D10_FEATURE_LEVEL_10_0, D3D10_1_SDK_VERSION, &factory->device)))
+        WARN("Failed to create a software device, hr %#lx.\n", hr);
 
     *device = factory->device;
     return hr;

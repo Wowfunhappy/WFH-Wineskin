@@ -131,6 +131,7 @@ struct wined3d_settings wined3d_settings =
     .max_sm_hs = UINT_MAX,
     .max_sm_gs = UINT_MAX,
     .max_sm_cs = UINT_MAX,
+    .max_directx_version = UINT_MAX, /* WINESKIN */
     .renderer = WINED3D_RENDERER_AUTO,
     .shader_backend = WINED3D_SHADER_BACKEND_AUTO,
     .decoder_backend = WINED3D_DECODER_BACKEND_AUTO,
@@ -472,6 +473,9 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
             TRACE("Limiting PS shader model to %u.\n", wined3d_settings.max_sm_ps);
         if (!get_config_key_dword(hkey, appkey, env, "MaxShaderModelCS", &wined3d_settings.max_sm_cs))
             TRACE("Limiting CS shader model to %u.\n", wined3d_settings.max_sm_cs);
+        /* WINESKIN */
+        if (!get_config_key_dword(hkey, appkey, env, "MaxDirectXVersion", &wined3d_settings.max_directx_version))
+            TRACE("The graphics card does DirectX %u at most.\n", wined3d_settings.max_directx_version);
         if (!get_config_key(hkey, appkey, env, "renderer", buffer, size))
         {
             if (!strcmp(buffer, "vulkan"))
@@ -1039,4 +1043,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
             return TRUE;
     }
     return TRUE;
+}
+
+/* WINESKIN: the highest DirectX version the graphics card is said to do: HKCU\Software\Wine\Direct3D
+ * "MaxDirectXVersion" (a dword; also per program under AppDefaults, and in WINE_D3D_CONFIG), anything when
+ * it is not set. Under 10, Direct3D 10 and 11 make no device on the hardware: creating one fails with
+ * DXGI_ERROR_UNSUPPORTED, as it does under Windows on a card of the DirectX 9 generation, and as
+ * Direct3D 12 fails on a card that does not do it. The libraries stay, and so do their software devices
+ * (WARP, the reference device), which Direct2D falls back to. A program that can draw with Direct3D 9
+ * then does. Feature levels under 11 are another matter: see "MaxShaderModelVS" and the rest. */
+unsigned int CDECL wined3d_get_max_directx_version(void)
+{
+    return wined3d_settings.max_directx_version;
 }

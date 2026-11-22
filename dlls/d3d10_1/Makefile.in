@@ -1,6 +1,6 @@
 MODULE    = d3d10_1.dll
 IMPORTLIB = d3d10_1
-IMPORTS   = dxguid d3d10core dxgi
+IMPORTS   = dxguid d3d10core dxgi wined3d
 
 VER_FILEDESCRIPTION_STR = "Wine Direct3D"
 VER_PRODUCTVERSION      = 6,2,9200,16492

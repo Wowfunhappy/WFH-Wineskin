@@ -9,6 +9,7 @@
 @ cdecl wined3d_check_device_type(ptr ptr long long long long)
 @ cdecl wined3d_create(long)
 @ cdecl wined3d_decref(ptr)
+@ cdecl wined3d_get_max_directx_version()
 @ cdecl wined3d_get_adapter(ptr long)
 @ cdecl wined3d_get_adapter_count(ptr)
 @ cdecl wined3d_get_device_caps(ptr long ptr)
