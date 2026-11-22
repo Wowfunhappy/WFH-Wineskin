@@ -44,6 +44,17 @@ static BOOL CommandAsControl(NSDictionary *config)
     return config[kCommandAsControlKey] ? [config[kCommandAsControlKey] boolValue] : YES;
 }
 static NSString *const kWineDebugKey = @"WineDebug";
+/* The highest DirectX version the wrapper offers its program: 11 unless set to 10 or 9. A program that can
+   draw with several picks the highest it finds, which is not always the one that runs best here; this is
+   the choice a command line option of the program's own (-force-d3d9) otherwise makes. See
+   ApplyRegistryOptions(). */
+static NSString *const kMaxDirectXKey = @"MaxDirectX";
+
+static int MaxDirectX(NSDictionary *config)
+{
+    int version = [config[kMaxDirectXKey] intValue];
+    return version == 9 || version == 10 ? version : 11;
+}
 
 /* On unless set off: a fullscreen program's window goes full screen in a Space of its own, and its
    display mode changes are emulated, so the display keeps its own mode (winemac's FullScreenSpace and
@@ -557,7 +568,15 @@ static void KillWine(Wrapper *w)
 
 /* Mac driver options live in the prefix's registry. In Retina mode, Windows has two pixels per point
    each way, so the system DPI (LogPixels) is 192, as on Windows scaled to 200%; it is set when Retina
-   mode is turned on or off (setDPI), leaving a DPI chosen in Wine's configuration alone otherwise. */
+   mode is turned on or off (setDPI), leaving a DPI chosen in Wine's configuration alone otherwise.
+
+   The highest DirectX version (MaxDirectX) is Wine's own settings too:
+   - 10: Direct3D reports shader model 4 at most (MaxShaderModel*), which is feature level 10.1, as a
+     graphics card of that generation does under Windows;
+   - 9: the Direct3D 10, 11 and 12 libraries are not there to be loaded (disabled in DllOverrides), as on a
+     Windows that has DirectX 9 only. A Direct3D 11 device at feature level 9 is not offered instead:
+     programs take that for Direct3D 11.
+   - 11: neither, and the values the other two set are deleted. */
 static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
 {
     NSString *reg = [NSString stringWithFormat:
@@ -572,6 +591,13 @@ static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
         CommandAsControl(w.config) ? @"y" : @"n",
         FullScreenSpace(w.config) ? @"y" : @"n",
         FullScreenSpace(w.config) ? @"y" : @"n"];
+    int directX = MaxDirectX(w.config);
+    reg = [reg stringByAppendingString:@"\n[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]\n"];
+    for (NSString *stage in @[ @"VS", @"HS", @"DS", @"GS", @"PS", @"CS" ])
+        reg = [reg stringByAppendingFormat:@"\"MaxShaderModel%@\"=%@\n", stage, directX == 10 ? @"dword:00000004" : @"-"];
+    reg = [reg stringByAppendingString:@"\n[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\n"];
+    for (NSString *dll in @[ @"d3d10", @"d3d10_1", @"d3d10core", @"d3d11", @"d3d12", @"d3d12core" ])
+        reg = [reg stringByAppendingFormat:@"\"%@\"=%@\n", dll, directX == 9 ? @"\"\"" : @"-"];
     if (setDPI)
         reg = [reg stringByAppendingFormat:@"\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n\"LogPixels\"=dword:%08x\n",
                [w.config[kRetinaModeKey] boolValue] ? 192 : 96];
@@ -1394,6 +1420,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 @property (strong) NSButton *documentsBox;
 @property (strong) NSButton *fullScreenSpaceBox;
 @property (strong) NSButton *msyncBox;
+@property (strong) NSPopUpButton *directXPopUp;
 @property (strong) NSTextField *status;
 @property (strong) NSProgressIndicator *spinner;
 @property (strong) NSMutableArray *busyControls;
@@ -1442,14 +1469,14 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 - (void)show
 {
     self.busyControls = [NSMutableArray array];
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 478)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 508)
                                               styleMask:NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
                                                 backing:NSBackingStoreBuffered defer:NO];
     self.window.title = [NSString stringWithFormat:@"%@ — WFH Wineskin", [self.wrapper name]];
     self.window.delegate = self;
     [self.window center];
 
-    CGFloat y = 438;
+    CGFloat y = 468;
     [self label:@"Program" frame:NSMakeRect(20, y, 520, 20) bold:YES];
     y -= 28;
     self.programField = [[NSTextField alloc] initWithFrame:NSMakeRect(20, y, 410, 22)];
@@ -1509,6 +1536,21 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.msyncBox.toolTip = @"Wine's events, semaphores and mutexes work without a round trip to the wineserver, "
         @"which speeds up many games. Takes effect the next time the program starts with no other program "
         @"of this app running.";
+    y -= 30;
+    [self label:@"Highest DirectX version:" frame:NSMakeRect(20, y, 160, 20) bold:NO];
+    self.directXPopUp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(180, y - 3, 150, 26) pullsDown:NO];
+    for (NSNumber *version in @[ @11, @10, @9 ])
+    {
+        [self.directXPopUp addItemWithTitle:[NSString stringWithFormat:@"DirectX %@", version]];
+        self.directXPopUp.lastItem.tag = version.intValue;
+    }
+    [self.directXPopUp selectItemWithTag:MaxDirectX(self.wrapper.config)];
+    self.directXPopUp.target = self;
+    self.directXPopUp.action = @selector(optionChanged:);
+    self.directXPopUp.toolTip = @"The newest DirectX the program is offered. A program that can use several picks the "
+        @"newest it finds; choose an older one here if it runs better with that.";
+    [self.window.contentView addSubview:self.directXPopUp];
+    [self.busyControls addObject:self.directXPopUp];
 
     self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 18, 16, 16)];
     self.spinner.style = NSProgressIndicatorSpinningStyle;
@@ -1953,12 +1995,14 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     BOOL registryChanged = [c[kOptionAsAltKey] boolValue] != (self.optionAltBox.state == NSOnState) ||
                            *retinaChanged ||
                            CommandAsControl(c) != (self.commandCtrlBox.state == NSOnState) ||
-                           FullScreenSpace(c) != (self.fullScreenSpaceBox.state == NSOnState);
+                           FullScreenSpace(c) != (self.fullScreenSpaceBox.state == NSOnState) ||
+                           MaxDirectX(c) != (int)self.directXPopUp.selectedTag;
     c[kOptionAsAltKey] = @(self.optionAltBox.state == NSOnState);
     c[kRetinaModeKey] = @(self.retinaBox.state == NSOnState);
     c[kCommandAsControlKey] = @(self.commandCtrlBox.state == NSOnState);
     c[kFullScreenSpaceKey] = @(self.fullScreenSpaceBox.state == NSOnState);
     c[kMsyncKey] = @(self.msyncBox.state == NSOnState);
+    c[kMaxDirectXKey] = @((int)self.directXPopUp.selectedTag);
     BOOL foldersChanged = AppDataInSupport(c) != (self.appDataBox.state == NSOnState) ||
                           [c[kDocumentsInSupportKey] boolValue] != (self.documentsBox.state == NSOnState);
     c[kAppDataInSupportKey] = @(self.appDataBox.state == NSOnState);
