@@ -2078,8 +2078,11 @@ static BOOL wineskin_layer_views(void)
 
     /* WINESKIN: a visible top-level window whose content covers a screen, as a fullscreen game's does,
        goes full screen in a Space of its own (FullScreenSpace, on unless set off), as a Mac app's
-       window does with the green button: the menu bar and Dock show when the pointer reaches them, as
-       in any full-screen window, and other apps are a Command-Tab or a swipe away. It enters once it has covered the screen for
+       window does with the green button, and other apps are a Command-Tab or a swipe away. The menu
+       bar and the Dock stay hidden there (-window:willUseFullScreenPresentationOptions:) and the
+       Window menu's full screen item does nothing: the program has made itself full screen and goes on
+       believing it is, so its user is given no way to take the window out from under it. A maximized
+       window shown full screen (maximizedFullScreen) keeps both: taking it out restores it. It enters once it has covered the screen for
        FULL_SCREEN_SPACE_DELAY seconds, since engines resize and recreate their windows as they
        start, and leaves when Windows makes it stop covering the screen. Its Win32 rect stays what
        the program set: frame changes during the Space are kept in nonFullscreenFrame, not posted. */
@@ -2807,6 +2810,10 @@ static BOOL wineskin_layer_views(void)
         // if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || maximized))
         if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || (maximized && !maximizedFullScreen)))
             ret = NO;
+        /* WINESKIN: see -toggleFullScreen: */
+        if ([menuItem action] == @selector(toggleFullScreen:) && ownsFullScreen && wantsFullScreenSpace &&
+            !maximizedFullScreen)
+            ret = NO;
 
         return ret;
     }
@@ -2944,10 +2951,25 @@ static BOOL wineskin_layer_views(void)
 
     - (void) toggleFullScreen:(id)sender
     {
+        /* WINESKIN: a window the program made full screen is not the user's to take out (see
+           -wine_updateFullScreenSpace) */
+        if (ownsFullScreen && wantsFullScreenSpace && !maximizedFullScreen) return;
         /* WINESKIN: maximizedFullScreen: the user takes it out (see -windowWillExitFullScreen:) */
         // if (!self.disabled && !maximized)
         if (!self.disabled && (!maximized || maximizedFullScreen))
             [super toggleFullScreen:sender];
+    }
+
+    /* WINESKIN: the full screen Space of a window the program made full screen has no menu bar and no Dock,
+       not ones that show when the pointer reaches the screen's edge: with the menu bar comes the title
+       bar and its button that leaves full screen. Hiding the menu bar takes hiding the Dock. */
+    - (NSApplicationPresentationOptions) window:(NSWindow*)window
+          willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions
+    {
+        if (ownsFullScreen && wantsFullScreenSpace && !maximizedFullScreen)
+            return NSApplicationPresentationFullScreen | NSApplicationPresentationHideMenuBar |
+                   NSApplicationPresentationHideDock;
+        return proposedOptions;
     }
 
     - (void) windowDidDrawContent
