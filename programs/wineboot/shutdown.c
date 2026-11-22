@@ -31,6 +31,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
 
 #define MESSAGE_TIMEOUT     5000
+#define HUNG_TIMEOUTS       4       /* WINESKIN: see send_messages_with_timeout_dialog() */
 
 struct window_info
 {
@@ -123,6 +124,7 @@ struct endtask_dlg_data
     BOOL terminated;
 };
 
+#if 0 /* WINESKIN: no "end task" dialog exists; see send_messages_with_timeout_dialog() */
 static INT_PTR CALLBACK endtask_dlg_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
     struct endtask_dlg_data *data;
@@ -156,6 +158,23 @@ static INT_PTR CALLBACK endtask_dlg_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
     }
     return FALSE;
 }
+#endif /* WINESKIN */
+
+/* WINESKIN: whether one of the windows belongs to a thread that has stopped handling its messages: it
+ * does not answer a message that asks nothing of it. (IsHungAppWindow() takes a thread for hung only
+ * while messages wait in its queue, which a thread that sleeps in a handler may not have.) */
+static BOOL is_process_hung( const struct window_info *win, UINT count )
+{
+    DWORD_PTR result;
+    UINT i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!IsWindow( win[i].hwnd )) continue;
+        if (!SendMessageTimeoutW( win[i].hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, &result )) return TRUE;
+    }
+    return FALSE;
+}
 
 /* Sends a message to a set of windows, displaying a dialog if the window
  * doesn't respond to the message within a set amount of time.
@@ -173,6 +192,7 @@ static LRESULT send_messages_with_timeout_dialog(
     HWND hwnd_endtask = NULL;
     struct endtask_dlg_data dlg_data;
     LRESULT result;
+    unsigned int hung_timeouts = 0; /* WINESKIN */
 
     cb_data = malloc( sizeof(*cb_data) );
     if (!cb_data)
@@ -233,12 +253,36 @@ static LRESULT send_messages_with_timeout_dialog(
                 goto cleanup;
             }
         }
-        else if ((ret == WAIT_TIMEOUT) && !hwnd_endtask)
+        /* else if ((ret == WAIT_TIMEOUT) && !hwnd_endtask)
         {
             hwnd_endtask = CreateDialogParamW( GetModuleHandleW(NULL),
                                                MAKEINTRESOURCEW(IDD_ENDTASK),
                                                NULL, endtask_dlg_proc,
                                                (LPARAM)&dlg_data );
+        } */
+        else if (ret == WAIT_TIMEOUT)
+        {
+            /* WINESKIN: Windows's "end task" dialog is shown for no program: a wrapper is a Mac
+             * application, and quitting one brings up no window of Wine's. A program that has not
+             * answered and has handled none of its messages for HUNG_TIMEOUTS timeouts in a row (20 s,
+             * what Windows gives a program at a logoff) is ended, as that dialog's "Terminate Process"
+             * does, since nothing it could be asked would reach it. One that handles them is busy with
+             * the question (showing its own "save changes?" window, say) and is waited for, however
+             * long its user takes. */
+            if (!is_process_hung( win, count )) hung_timeouts = 0;
+            else if (++hung_timeouts >= HUNG_TIMEOUTS)
+            {
+                HANDLE handle = OpenProcess( PROCESS_TERMINATE, FALSE, win[0].pid );
+
+                if (handle)
+                {
+                    WINE_TRACE( "terminating process %04lx, which does not respond\n", win[0].pid );
+                    TerminateProcess( handle, 0 );
+                    CloseHandle( handle );
+                    dlg_data.terminated = TRUE;
+                }
+            }
+            start_time = GetTickCount();
         }
         else break;
     }
