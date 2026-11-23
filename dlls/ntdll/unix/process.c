@@ -468,6 +468,16 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 }
 
 
+/* WINESKIN: a wrapper's Wine processes take the wrapper's bundle as their own (CFProcessPath) and know its
+ * application's process (WINESKIN_APP_PID). A program of the Mac's that one of them starts is no part of
+ * the wrapper: with CFProcessPath, /usr/bin/open fails to launch an application (LSOpenURLsWithRole error
+ * -10810). Called in the child, before it becomes that program. */
+static void wineskin_leave_wrapper_identity(void)
+{
+    unsetenv( "CFProcessPath" );
+    unsetenv( "WINESKIN_APP_PID" );
+}
+
 /***********************************************************************
  *           __wine_unix_spawnvp
  */
@@ -490,6 +500,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
         /* in child */
         close( fd[0] );
         signal( SIGPIPE, SIG_DFL );
+        wineskin_leave_wrapper_identity();  /* WINESKIN */
         if (!wait)
         {
             if (!(pid = fork())) execvp( argv[0], argv ); /* in grandchild */
@@ -706,6 +717,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
                 fchdir( unixdir );
                 close( unixdir );
             }
+            wineskin_leave_wrapper_identity();  /* WINESKIN */
             execv( unix_name, argv );
         }
 
