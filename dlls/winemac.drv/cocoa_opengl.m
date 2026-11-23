@@ -129,6 +129,7 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
 @synthesize backingSizeEnabled; /* WINESKIN */
 @synthesize lastFlushTime; /* WINESKIN */
 @synthesize pacesSwaps; /* WINESKIN */
+@synthesize hostSwapInterval; /* WINESKIN */
 @synthesize swapInterval; /* WINESKIN */
 
     - (void) dealloc
@@ -244,13 +245,15 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
        display, as a presentation with vertical sync does on Windows: before a swap it waits, if need be,
        until that many refreshes have begun since the refresh during which it last swapped.
 
-       With PacedVerticalSync (on unless set off) this is how a swap interval works: the context's own swap
-       interval is 0. A swap with an interval makes the multithreaded OpenGL engine wait for the display
-       inside the swap, and every call that waits for the engine (glFlush() before OpenCL takes OpenGL
-       objects, queries, maps) waits with it: Sable, whose frame takes ~21 ms, runs at 30 frames a second
-       when its swaps wait for the display and at 47 paced. Paced, a frame that takes longer than a refresh
-       is shown at the next refresh after it is done. The window server composites the window (see -[WineWindow
-       wine_updateCompositingOverlay]), so a swap between refreshes shows whole frames.
+       With PacedVerticalSync (on unless set off) this is how a swap interval works in a window the window
+       server composites: the context's own swap interval is 0. A swap with an interval makes the
+       multithreaded OpenGL engine wait for the display inside the swap, and every call that waits for the
+       engine (glFlush() before OpenCL takes OpenGL objects, queries, maps) waits with it. Paced, a frame
+       that takes longer than a refresh is shown at the next refresh after it is done; the window server
+       shows whole frames, so a swap between refreshes does not tear. A window that covers its screen
+       (-[WineWindow wine_updateCoversScreen]) is not composited: its surface goes to the display as it is
+       swapped, and a swap between refreshes shows two frames at once. There the context swaps with its
+       swap interval and the swap waits for the display (macdrv_flush_opengl_context()).
 
        Without it, the swap waits for the display itself, except while a window animates into or out of its
        full-screen Space: macOS shows a picture of it then and a buffer swap returns at once, so a program
@@ -532,8 +535,17 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
     {
         CGDirectDisplayID display = [window wine_fullScreenTransitionDisplay];
 
-        /* if (!display && paced_vertical_sync && !(display = window.wine_display)) display = CGMainDisplayID(); */
-        if (!display && context.pacesSwaps && !(display = window.wine_display)) display = CGMainDisplayID(); /* WINESKIN */
+        /* a paced context in a window that covers its screen swaps with its swap interval */
+        if (context.pacesSwaps)
+        {
+            GLint interval = window.wine_coversScreen ? context.swapInterval : 0;
+
+            if (interval != context.hostSwapInterval &&
+                CGLSetParameter([context CGLContextObj], kCGLCPSwapInterval, &interval) == kCGLNoError)
+                context.hostSwapInterval = interval;
+        }
+        if (!display && context.pacesSwaps && !context.hostSwapInterval && !(display = window.wine_display))
+            display = CGMainDisplayID();
         if (display) [context wine_paceToDisplay:display];
     }
     else
@@ -552,4 +564,5 @@ void macdrv_set_opengl_context_swap_interval(WineOpenGLContext *context, int int
 {
     context.swapInterval = interval;
     context.pacesSwaps = paced;
+    context.hostSwapInterval = paced ? 0 : interval;
 }

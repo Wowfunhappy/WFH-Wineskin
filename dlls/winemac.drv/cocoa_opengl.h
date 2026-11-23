@@ -36,6 +36,7 @@
     uint64_t lastFlushTime; /* WINESKIN */
     int swapInterval; /* WINESKIN */
     BOOL pacesSwaps; /* WINESKIN */
+    int hostSwapInterval; /* WINESKIN: the CGL context's own swap interval */
 }
 
 @property BOOL needsUpdate;
@@ -48,6 +49,7 @@
 /* WINESKIN: whether the context paces its swaps with its swap interval, its own being 0 (see
  * wine_paceToDisplay:) */
 @property BOOL pacesSwaps;
+@property int hostSwapInterval;
 
 /* WINESKIN: see cocoa_opengl.m */
 - (void) wine_paceToDisplay:(CGDirectDisplayID)display;
