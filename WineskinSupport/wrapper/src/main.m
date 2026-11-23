@@ -34,6 +34,7 @@ static NSString *const kProgramKey = @"Program";
 static NSString *const kArgumentsKey = @"Arguments";
 static NSString *const kDebugLogKey = @"DebugLog";
 static NSString *const kOptionAsAltKey = @"OptionAsAlt";
+/* Whether the prefix is set up for a Retina display (see ApplyDisplayScale()). */
 static NSString *const kRetinaModeKey = @"RetinaMode";
 /* On unless set off: the Command keys act as Control, as a Mac user's shortcuts expect (Command-C copies,
    Command-S saves), and the app menu has the Mac's own Command-H and Command-Q. */
@@ -568,7 +569,7 @@ static void KillWine(Wrapper *w)
 
 /* Mac driver options live in the prefix's registry. In Retina mode, Windows has two pixels per point
    each way, so the system DPI (LogPixels) is 192, as on Windows scaled to 200%; it is set when Retina
-   mode is turned on or off (setDPI), leaving a DPI chosen in Wine's configuration alone otherwise.
+   mode changes (setDPI), leaving a DPI chosen in Wine's configuration alone otherwise.
 
    The highest DirectX version (MaxDirectX) is wined3d's MaxDirectXVersion there (see
    wined3d_get_max_directx_version()): set to 10 or 9, the versions of Direct3D above it make no device on
@@ -601,6 +602,26 @@ static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
     NSTask *task = StartWine(w, @[ @"regedit", @"/S", file ], nil, @"Registry");
     [task waitUntilExit];
     [[NSFileManager defaultManager] removeItemAtPath:file error:NULL];
+}
+
+/* A Retina display is to Windows a display scaled to 200%: the Mac driver's Retina mode gives Windows
+   the display's real pixels, and at a system DPI of 192 a program that declares itself DPI-aware draws
+   sharp at twice the size while Wine scales the windows of one that does not, as Windows does. The prefix
+   is set up for the main display as it is when a program starts, like Windows, which takes its system
+   DPI at sign-in; the registry is written only when that differs from how the prefix is set up. */
+static BOOL MainDisplayIsRetina(void)
+{
+    NSScreen *screen = [NSScreen screens].firstObject;
+    return screen && screen.backingScaleFactor > 1;
+}
+
+static void ApplyDisplayScale(Wrapper *w)
+{
+    BOOL retina = MainDisplayIsRetina();
+    if (![w prefixExists] || (w.config[kRetinaModeKey] && [w.config[kRetinaModeKey] boolValue] == retina)) return;
+    w.config[kRetinaModeKey] = @(retina);
+    [w save];
+    ApplyRegistryOptions(w, YES);
 }
 
 /* The command that starts Wine on a program, for the program's architecture. Started on a program
@@ -1368,6 +1389,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 
     KeepDesktopInPrefix(w);
     ApplyDataFolders(w);
+    ApplyDisplayScale(w);
     MatchFontSmoothing(w);
     MatchBundleIcon(w);
     NSMutableArray *args = [LoaderCommandForProgram(w, program, env) mutableCopy];
@@ -1408,7 +1430,6 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 @property (strong) NSTextField *argumentsField;
 @property (strong) NSButton *debugLogBox;
 @property (strong) NSButton *optionAltBox;
-@property (strong) NSButton *retinaBox;
 @property (strong) NSButton *commandCtrlBox;
 @property (strong) NSButton *appDataBox;
 @property (strong) NSButton *documentsBox;
@@ -1509,11 +1530,8 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     [self label:@"Options" frame:NSMakeRect(20, y, 520, 20) bold:YES];
     y -= 24;
     self.optionAltBox = [self checkbox:@"Option keys act as Alt" key:kOptionAsAltKey frame:NSMakeRect(20, y, 250, 20)];
-    self.retinaBox = [self checkbox:@"Retina mode" key:kRetinaModeKey frame:NSMakeRect(290, y, 250, 20)];
-    y -= 24;
-    self.commandCtrlBox = [self checkbox:@"Command keys act as Control" key:kCommandAsControlKey frame:NSMakeRect(20, y, 250, 20)];
+    self.commandCtrlBox = [self checkbox:@"Command keys act as Control" key:kCommandAsControlKey frame:NSMakeRect(290, y, 250, 20)];
     self.commandCtrlBox.state = CommandAsControl(self.wrapper.config) ? NSOnState : NSOffState;
-    self.debugLogBox = [self checkbox:@"Write a debug log of each run" key:kDebugLogKey frame:NSMakeRect(290, y, 250, 20)];
     y -= 24;
     self.appDataBox = [self checkbox:@"AppData in Application Support" key:kAppDataInSupportKey frame:NSMakeRect(20, y, 250, 20)];
     self.appDataBox.state = AppDataInSupport(self.wrapper.config) ? NSOnState : NSOffState;
@@ -1530,6 +1548,8 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.msyncBox.toolTip = @"Wine's events, semaphores and mutexes work without a round trip to the wineserver, "
         @"which speeds up many games. Takes effect the next time the program starts with no other program "
         @"of this app running.";
+    y -= 24;
+    self.debugLogBox = [self checkbox:@"Write a debug log of each run" key:kDebugLogKey frame:NSMakeRect(20, y, 250, 20)];
     y -= 30;
     [self label:@"Maximum supported DirectX:" frame:NSMakeRect(20, y, 190, 20) bold:NO];
     self.directXPopUp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(208, y - 3, 150, 26) pullsDown:NO];
@@ -1652,7 +1672,9 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
         if (old) RecoverIncompletePrefix(old, prefix);
         KeepDesktopInPrefix(self.wrapper);
         ApplyDataFolders(self.wrapper);
-        ApplyRegistryOptions(self.wrapper, [self.wrapper.config[kRetinaModeKey] boolValue]);
+        self.wrapper.config[kRetinaModeKey] = @(MainDisplayIsRetina());
+        [self.wrapper save];
+        ApplyRegistryOptions(self.wrapper, YES);
         self.status.stringValue = @"Ready.";
     }];
 }
@@ -1978,21 +2000,17 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     [self importIntoWrapper:path];
 }
 
-/* Saves the window's options; YES when the Mac driver options in the registry need applying, and
-   *retinaChanged YES when Retina mode was turned on or off. */
-- (BOOL)saveOptions:(BOOL *)retinaChanged
+/* Saves the window's options; YES when the Mac driver options in the registry need applying. */
+- (BOOL)saveOptions
 {
     NSMutableDictionary *c = self.wrapper.config;
     c[kArgumentsKey] = self.argumentsField.stringValue ?: @"";
     c[kDebugLogKey] = @(self.debugLogBox.state == NSOnState);
-    *retinaChanged = [c[kRetinaModeKey] boolValue] != (self.retinaBox.state == NSOnState);
     BOOL registryChanged = [c[kOptionAsAltKey] boolValue] != (self.optionAltBox.state == NSOnState) ||
-                           *retinaChanged ||
                            CommandAsControl(c) != (self.commandCtrlBox.state == NSOnState) ||
                            FullScreenSpace(c) != (self.fullScreenSpaceBox.state == NSOnState) ||
                            MaxDirectX(c) != (int)self.directXPopUp.selectedTag;
     c[kOptionAsAltKey] = @(self.optionAltBox.state == NSOnState);
-    c[kRetinaModeKey] = @(self.retinaBox.state == NSOnState);
     c[kCommandAsControlKey] = @(self.commandCtrlBox.state == NSOnState);
     c[kFullScreenSpaceKey] = @(self.fullScreenSpaceBox.state == NSOnState);
     c[kMsyncKey] = @(self.msyncBox.state == NSOnState);
@@ -2008,10 +2026,9 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 
 - (void)optionChanged:(id)sender
 {
-    BOOL retinaChanged;
-    if ([self saveOptions:&retinaChanged]) {
+    if ([self saveOptions]) {
         Wrapper *w = self.wrapper;
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ ApplyRegistryOptions(w, retinaChanged); });
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ ApplyRegistryOptions(w, NO); });
     }
 }
 
@@ -2022,8 +2039,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
    again, the program does replace this process. */
 - (void)runProgram:(id)sender
 {
-    BOOL retinaChanged;
-    if ([self saveOptions:&retinaChanged]) ApplyRegistryOptions(self.wrapper, retinaChanged);
+    if ([self saveOptions]) ApplyRegistryOptions(self.wrapper, NO);
     if (![self.wrapper programUnixPath]) { [self chooseProgram:nil]; return; }
     if (Relaunch(NO)) exit(0);
     ExecProgram(self.wrapper, @[]);
@@ -2169,7 +2185,9 @@ int main(int argc, const char *argv[])
             WaitForWineserver(w);
             if (![w prefixExists]) return 1;
             KeepDesktopInPrefix(w);
-            ApplyRegistryOptions(w, [w.config[kRetinaModeKey] boolValue]);
+            w.config[kRetinaModeKey] = @(MainDisplayIsRetina());
+            [w save];
+            ApplyRegistryOptions(w, YES);
             WaitForWineserver(w);
             return 0;
         }

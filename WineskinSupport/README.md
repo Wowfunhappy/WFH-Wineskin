@@ -749,14 +749,19 @@ Space, and a mode left behind by a game that quits or crashes is the user's to f
 
 ### Retina mode
 
-In Retina mode (the wrapper's "Retina mode", `RetinaMode`), Windows sees two pixels per point each way on
+In Retina mode (the Mac driver's `RetinaMode`), Windows sees two pixels per point each way on
 a display in the mode it had when Wine started: a Retina display's real pixels, and on a 1x display
 twice its pixels, which the window server draws at half size. Each display's DPI is
 96 per pixel per point, 192 for those (`display_dpi` in `winemac.drv/display.c`), so DPI-aware programs
-draw at 200% and win32u scales DPI-unaware windows up, as on Windows at 200%. The wrapper sets the system
-DPI (`HKCU\Control Panel\Desktop\LogPixels`) to 192 when Retina mode is turned on and 96 when it is
-turned off. Out of Retina mode, displays are in points at the system DPI. A game's native mode in Retina
-mode is the display's pixel size.
+draw at 200% and win32u scales DPI-unaware windows up, as on Windows at 200%. Out of Retina mode,
+displays are in points at the system DPI. A game's native mode in Retina mode is the display's pixel
+size.
+
+The wrapper turns Retina mode on by itself: when a program starts, it looks at the main display
+(`ApplyDisplayScale` in the wrapper's `main.m`), and if that is a Retina display and the prefix is not
+set up for one, or the reverse, it writes `RetinaMode` and the system DPI
+(`HKCU\Control Panel\Desktop\LogPixels`, 192 or 96) before the program runs. A DPI chosen in Wine's
+configuration stays until the main display changes kind.
 
 ## Audio
 
