@@ -217,8 +217,9 @@ static INT macdrv_GetDeviceCaps(PHYSDEV dev, INT cap)
         pthread_mutex_unlock(&device_data_mutex);
         dev = GET_NEXT_PHYSDEV( dev, pGetDeviceCaps );
         ret = dev->funcs->pGetDeviceCaps( dev, cap );
-        if ((cap == HORZRES || cap == VERTRES) && retina_on)
-            ret *= 2;
+        /* WINESKIN: the display's rectangle, which win32u answers with, is in Windows pixels in Retina mode too */
+        // if ((cap == HORZRES || cap == VERTRES) && retina_on)
+        //     ret *= 2;
         return ret;
     }
 
