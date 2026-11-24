@@ -25,6 +25,7 @@
 #include <mach/mach_time.h> /* WINESKIN */
 #include <pthread.h> /* WINESKIN */
 #include <CoreVideo/CoreVideo.h> /* WINESKIN */
+#include <OpenGL/CGLContext.h> /* WINESKIN */
 #import "cocoa_window.h" /* WINESKIN */
 
 #include "cocoa_app.h"
@@ -453,6 +454,7 @@ void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *vi
         }
 
         [context makeCurrentContext];
+        macdrv_update_opengl_context(context); /* WINESKIN: its waiting view; see there */
     }
     else
     {
@@ -478,9 +480,25 @@ void macdrv_update_opengl_context(WineOpenGLContext *context)
 {
 @autoreleasepool
 {
+    /* WINESKIN: a context gets its waiting view on the thread it is current on (the next time it is
+     * made current or flushed there), where its viewport can be kept; see below. */
+    if (context.needsUpdate && context.latentView && [NSOpenGLContext currentContext] != context)
+        return;
     if (context.needsUpdate)
     {
         BOOL reattach = context.needsReattach;
+        /* WINESKIN: the GL sets a context's viewport and scissor box to the size of a drawable it gets
+         * anew, and a drawable can come after the program began to use the context: both stay as the
+         * program (or the context's initialization, for the window's size in Windows pixels) left
+         * them. The drawable's own size differs from the window's in an emulated display mode. */
+        CGLContextObj cgl = [NSOpenGLContext currentContext] == context ? [context CGLContextObj] : NULL;
+        GLint viewport[4], scissor[4];
+
+        if (cgl)
+        {
+            cgl->disp.get_integerv(cgl->rend, 0x0BA2 /* GL_VIEWPORT */, viewport);
+            cgl->disp.get_integerv(cgl->rend, 0x0C10 /* GL_SCISSOR_BOX */, scissor);
+        }
         context.needsUpdate = FALSE;
         context.needsReattach = FALSE;
         if (context.latentView)
@@ -509,6 +527,11 @@ void macdrv_update_opengl_context(WineOpenGLContext *context)
             /* WINESKIN: an update may leave the drawable without the backing size (see backingSizeEnabled). */
             context.backingSizeEnabled = NO;
             [context resetSurfaceIfBackingSizeChanged];
+        }
+        if (cgl)
+        {
+            cgl->disp.viewport(cgl->rend, viewport[0], viewport[1], viewport[2], viewport[3]);
+            cgl->disp.scissor(cgl->rend, scissor[0], scissor[1], scissor[2], scissor[3]);
         }
     }
 }
