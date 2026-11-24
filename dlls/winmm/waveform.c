@@ -2010,7 +2010,12 @@ static LRESULT MXD_GetControlDetails(WINMM_ControlDetails *details)
         }
     }
 
-    if(control->dwControlID == 0){
+    /* WINESKIN: the source line's volume and mute controls (2 and 3) are the program's own audio
+     * session's too, as the destination line's (0 and 1) are: a program's wave output is all there
+     * is to either line. A program that keeps its volume settings in the mixer (M&M's The Lost
+     * Formulas) reads the session's volume, not whatever its buffer held. */
+    // if(control->dwControlID == 0){
+    if(control->dwControlID == 0 || control->dwControlID == 2){
         float vol;
         MIXERCONTROLDETAILS_UNSIGNED *udet;
 
@@ -2029,7 +2034,8 @@ static LRESULT MXD_GetControlDetails(WINMM_ControlDetails *details)
 
         udet = (MIXERCONTROLDETAILS_UNSIGNED*)control->paDetails;
         udet->dwValue = vol * ((unsigned int)0xFFFF);
-    }else if(control->dwControlID == 1){
+    // }else if(control->dwControlID == 1){
+    }else if(control->dwControlID == 1 || control->dwControlID == 3){
         BOOL mute;
         MIXERCONTROLDETAILS_BOOLEAN *bdet;
 
@@ -2048,8 +2054,8 @@ static LRESULT MXD_GetControlDetails(WINMM_ControlDetails *details)
 
         bdet = (MIXERCONTROLDETAILS_BOOLEAN*)control->paDetails;
         bdet->fValue = mute;
-    }else if(control->dwControlID == 2 || control->dwControlID == 3){
-        FIXME("What should the sw-side mixer controls map to?\n");
+    // }else if(control->dwControlID == 2 || control->dwControlID == 3){
+    //     FIXME("What should the sw-side mixer controls map to?\n");
     }else{
         LeaveCriticalSection(&mmdevice->lock);
         return MIXERR_INVALCONTROL;
@@ -2084,7 +2090,12 @@ static LRESULT MXD_SetControlDetails(WINMM_ControlDetails *details)
         }
     }
 
-    if(control->dwControlID == 0){
+    /* WINESKIN: the source line's volume and mute controls (2 and 3) are the program's own audio
+     * session's too, as the destination line's (0 and 1) are: a program's wave output is all there
+     * is to either line. A program that keeps its volume settings in the mixer (M&M's The Lost
+     * Formulas) reads the session's volume, not whatever its buffer held. */
+    // if(control->dwControlID == 0){
+    if(control->dwControlID == 0 || control->dwControlID == 2){
         float vol;
         MIXERCONTROLDETAILS_UNSIGNED *udet;
 
@@ -2109,7 +2120,8 @@ static LRESULT MXD_SetControlDetails(WINMM_ControlDetails *details)
             LeaveCriticalSection(&mmdevice->lock);
             return MMSYSERR_ERROR;
         }
-    }else if(control->dwControlID == 1){
+    // }else if(control->dwControlID == 1){
+    }else if(control->dwControlID == 1 || control->dwControlID == 3){
         BOOL mute;
         MIXERCONTROLDETAILS_BOOLEAN *bdet;
 
@@ -2128,8 +2140,8 @@ static LRESULT MXD_SetControlDetails(WINMM_ControlDetails *details)
             LeaveCriticalSection(&mmdevice->lock);
             return MMSYSERR_ERROR;
         }
-    }else if(control->dwControlID == 2 || control->dwControlID == 3){
-        FIXME("What should the sw-side mixer controls map to?\n");
+    // }else if(control->dwControlID == 2 || control->dwControlID == 3){
+    //     FIXME("What should the sw-side mixer controls map to?\n");
     }else{
         LeaveCriticalSection(&mmdevice->lock);
         return MIXERR_INVALCONTROL;
