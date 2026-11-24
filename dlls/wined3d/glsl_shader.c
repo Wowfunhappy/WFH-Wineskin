@@ -272,6 +272,7 @@ struct glsl_shader_prog_link
     GLuint id;
     DWORD constant_update_mask;
     unsigned int constant_version;
+    unsigned int draw_serial, draws; /* WINESKIN: see shader_glsl_count_program_draw() */
     DWORD shader_controlled_clip_distances : 1;
     DWORD clip_distance_mask : 8; /* WINED3D_MAX_CLIP_DISTANCES, 8 */
     DWORD padding : 23;
@@ -11984,6 +11985,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     /* Create the entry */
     entry = malloc(sizeof(*entry));
     entry->id = program_id;
+    entry->draw_serial = entry->draws = 0; /* WINESKIN */
     entry->vs.id = vs_id;
     entry->hs.id = hs_id;
     entry->ds.id = ds_id;
@@ -12457,11 +12459,48 @@ void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const stru
     checkGLcall("load texture pool uniforms");
 }
 
+/* WINESKIN: the NVIDIA driver of OS X 10.9 cannot take some number of draws, between 129 and 256, that
+ * use one program with the same uniform values in the commands it submits to the GPU at a time: small
+ * draws fit that many into a submission, the GPU's channel then takes an error ("NVDA(OpenGL): Channel
+ * exception! ... DMA Engine Error (FIFO Error 8)") and every later call that waits for the GPU hangs.
+ * Psychonauts 2 draws its first level's interface that way, some 890 rectangles of four vertices with
+ * one pair of shaders and nothing loaded in between, a few other draws among them; it hung there on
+ * every run. Flushing every 128 draws survives, every 256 does not; flushing after other kinds of
+ * draws, after uploads or after a number of textures does not help. Draws that load uniforms for
+ * themselves come by the thousand in other programs (The Witness, Sable, Abzu) and do no harm.
+ *
+ * "loaded" says that the draw loaded uniforms of the program. A draw that did not, with a program that
+ * WINED3D_PROGRAM_DRAWS_MAX such draws have used since it last loaded any, the last flush made here and
+ * the last buffer swap, flushes the queued commands first. */
+#define WINED3D_PROGRAM_DRAWS_MAX 100
+
+static void shader_glsl_count_program_draw(struct wined3d_context_gl *context_gl,
+        struct glsl_shader_prog_link *program, bool loaded)
+{
+    if (!program)
+        return;
+    if (loaded || program->draw_serial != context_gl->program_draw_serial)
+    {
+        program->draw_serial = context_gl->program_draw_serial;
+        program->draws = 0;
+        if (loaded)
+            return;
+    }
+    if (++program->draws <= WINED3D_PROGRAM_DRAWS_MAX)
+        return;
+
+    TRACE_(d3d_perf)("Flushing after %u draws with one program.\n", WINED3D_PROGRAM_DRAWS_MAX);
+    context_gl->gl_info->gl_ops.gl.p_glFlush();
+    program->draw_serial = ++context_gl->program_draw_serial;
+    program->draws = 1;
+}
+
 static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_context *context,
         const struct wined3d_state *state)
 {
     struct wined3d_context_gl *context_gl = wined3d_context_gl(context);
     struct shader_glsl_priv *priv = shader_priv;
+    bool uniforms_loaded; /* WINESKIN */
 
     shader_glsl_update_legacy_states(context_gl, state);
 
@@ -12489,6 +12528,7 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
     if (context->shader_update_mask & ~(1u << WINED3D_SHADER_TYPE_COMPUTE))
         shader_glsl_update_graphics_program(priv, context_gl, state);
 
+    uniforms_loaded = !!context->constant_update_mask; /* WINESKIN */
     if (context->constant_update_mask)
         shader_glsl_load_constants(priv, context, state);
 
@@ -12498,11 +12538,13 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
 
         if (ctx_data->glsl_program && ctx_data->glsl_program->uses_levels)
             shader_glsl_load_level_counts(context_gl, ctx_data->glsl_program, state);
-        if (ctx_data->glsl_program && ctx_data->glsl_program->cb_uniforms.count)
-            wined3d_cb_uniforms_load(&ctx_data->glsl_program->cb_uniforms, context_gl,
-                    ctx_data->glsl_program->id, state);
+        if (ctx_data->glsl_program && ctx_data->glsl_program->cb_uniforms.count
+                && wined3d_cb_uniforms_load(&ctx_data->glsl_program->cb_uniforms, context_gl,
+                    ctx_data->glsl_program->id, state))
+            uniforms_loaded = true;
         wined3d_cb_uniforms_update_blocks(ctx_data->glsl_program ? &ctx_data->glsl_program->cb_uniforms : NULL,
                 context_gl, state);
+        shader_glsl_count_program_draw(context_gl, ctx_data->glsl_program, uniforms_loaded);
     }
 }
 

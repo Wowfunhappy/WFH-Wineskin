@@ -197,8 +197,8 @@ static const BYTE *cb_bo_contents(struct wined3d_context_gl *context_gl, struct 
 }
 
 /* Load the constant buffers bound for a draw into the uniform arrays of
- * "program" that hold other contents. */
-void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
+ * "program" that hold other contents. Returns whether any were loaded. */
+bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
         GLuint program, const struct wined3d_state *state)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
@@ -207,6 +207,7 @@ void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
     struct wined3d_bo_gl *bo_gl;
     struct wined3d_buffer *buffer;
     unsigned int i, offset, size;
+    bool loaded = false;
     const BYTE *data;
 
     for (i = 0; i < u->count; ++i)
@@ -224,6 +225,7 @@ void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
                     min(uniform->count, ARRAY_SIZE(padded)), (const GLuint *)padded));
             uniform->bo = NULL;
             uniform->loaded = true;
+            loaded = true;
             continue;
         }
 
@@ -244,6 +246,7 @@ void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
             continue;
         }
         data += offset;
+        loaded = true;
 
         if (size >= uniform->count * sizeof(struct wined3d_vec4))
         {
@@ -267,6 +270,7 @@ void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
         uniform->loaded = true;
     }
     checkGLcall("load constant buffer uniforms");
+    return loaded;
 }
 
 /* A new buffer object: one for a constant buffer gets a copy of its contents in

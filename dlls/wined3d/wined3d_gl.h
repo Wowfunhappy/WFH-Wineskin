@@ -762,6 +762,7 @@ struct wined3d_context_gl
      * the bindings applied last, wined3d_texture_pool_generation then, and whether the shader's uniforms
      * for them are to be loaded. */
     uint32_t ps_pool_mask, ps_pool_generation;
+    unsigned int program_draw_serial; /* WINESKIN: see shader_glsl_count_program_draw() */
     bool ps_pool_dirty;
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
      * ps_compile_args). */
@@ -1062,7 +1063,7 @@ bool wined3d_shader_cb_is_uniform(const struct wined3d_gl_info *gl_info,
         const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx);
 void wined3d_cb_uniforms_init(struct wined3d_cb_uniforms *u, const struct wined3d_gl_info *gl_info,
         GLuint program, const struct wined3d_shader *vs, const struct wined3d_shader *ps);
-void wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
+bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
         GLuint program, const struct wined3d_state *state);
 void wined3d_cb_uniforms_cleanup(struct wined3d_cb_uniforms *u);
 
