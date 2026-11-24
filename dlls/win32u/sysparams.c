@@ -2099,6 +2099,14 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
 {
     static SIZE default_sizes[] =
     {
+        /* WINESKIN: the low resolutions that display drivers for Windows 9x / XP list. Programs of that
+         * time ask for them, and some only offer larger modes after one of these passes CDS_TEST
+         * (the configuration tool of M&M's The Lost Formulas). */
+        { 320,  200},
+        { 320,  240},
+        { 400,  300},
+        { 512,  384},
+        { 640,  400},
         /* 4:3 */
         { 640,  480},
         { 800,  600},
