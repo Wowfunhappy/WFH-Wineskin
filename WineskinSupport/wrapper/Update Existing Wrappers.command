@@ -11,6 +11,8 @@
 #   Update Existing Wrappers.command                        choose wrappers in a dialog
 #   Update Existing Wrappers.command A.app B.app ...        update the named wrappers
 #   Update Existing Wrappers.command --update-apps-folder   update every wrapper in /Applications
+#
+# The wrappers are updated eight at a time.
 
 set -e
 cd "`dirname "$0"`"
@@ -27,7 +29,6 @@ fi
 
 selected_apps=()
 interactive_mode=false
-current_app=
 
 # alert <title> [message] [critical]: an alert whose text reaches AppleScript as arguments, so names
 # with quotes in them show as they are.
@@ -41,9 +42,6 @@ alert()
 	          -e 'end if' \
 	          -e 'end run' "$1" "${2:-}" "${3:-}" > /dev/null
 }
-
-# A command that fails stops the script (set -e); in dialog mode, say so instead of quitting silently.
-trap 'if [ "$interactive_mode" = true ] && [ -n "$current_app" ]; then alert "$current_app could not be updated." "A step of the update failed. Run this script from Terminal with the wrapper as its argument to see why." critical; fi' ERR
 
 if [ "$1" = "--update-apps-folder" ]
 then
@@ -98,6 +96,7 @@ fi
 
 updated_apps=()
 invalid_apps=()
+failed_apps=()
 # What belongs to the wrapper rather than to the template: the Windows environment, settings and
 # logs; the icon made from its program; and Info.plist, which carries its name and identifier.
 user_items=(
@@ -108,15 +107,17 @@ user_items=(
 
 template_path=$(cd "$template_app" && pwd -P)
 
-for input_app in "${selected_apps[@]}"
-do
+# update_wrapper <app>: updates one wrapper. Returns 2 for an app that is not a wrapper; a command
+# that fails ends it with that command's status (it runs in a subshell under set -e).
+update_wrapper()
+{
+	local input_app="$1" input_path app_contents prefix engine exclude_options item name identifier
+
 	if [ ! -d "$input_app/Contents" ]
 	then
-		invalid_apps+=("$(basename "$input_app")")
-		continue
+		return 2
 	fi
 
-	current_app=$(basename "$input_app")
 	input_path=$(cd "$input_app" && pwd -P)
 	app_contents="$input_path/Contents"
 	if [ "$input_path" = "$template_path" ] ||
@@ -124,8 +125,7 @@ do
 	   [ ! -f "$app_contents/Info.plist" ] ||
 	   [ ! -f "$app_contents/SharedSupport/Wineskin.plist" ]
 	then
-		invalid_apps+=("$(basename "$input_app")")
-		continue
+		return 2
 	fi
 
 	prefix="$app_contents/SharedSupport/prefix"
@@ -200,9 +200,41 @@ PYTHON
 
 	touch "$app_contents/Resources/Wineskin.icns"
 	touch "$input_path"
-	updated_apps+=("$(basename "$input_app")")
-	current_app=
+}
+
+# Eight wrappers are updated at a time. One update has about 650 files open and runs about 25
+# processes at its peak (Wine's own, while it updates the prefix); OS X 10.9 lets the whole system
+# have 12288 open files and one user 709 processes, and past either no program can open a file or
+# start another. Seventeen at a time ran the system out of files.
+max_jobs=8
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/wineskin-update.XXXXXX")
+for i in "${!selected_apps[@]}"
+do
+	while [ "$(jobs -r | wc -l)" -ge $max_jobs ]
+	do
+		sleep 0.2
+	done
+	(
+		# set -e holds in the inner subshell only when its failure is not itself tested
+		set +e
+		( set -e; update_wrapper "${selected_apps[$i]}" ) > "$work/$i.log" 2>&1
+		echo $? > "$work/$i.status"
+	) &
 done
+wait
+
+for i in "${!selected_apps[@]}"
+do
+	app_name=$(basename "${selected_apps[$i]}")
+	[ "$interactive_mode" = true ] || cat "$work/$i.log"
+	case "$(cat "$work/$i.status" 2>/dev/null)" in
+	0) updated_apps+=("$app_name") ;;
+	2) invalid_apps+=("$app_name") ;;
+	*) failed_apps+=("$app_name") ;;
+	esac
+done
+rm -rf "$work"
 
 if [ "$interactive_mode" = true ]
 then
@@ -214,6 +246,15 @@ then
 		alert "These apps were not modified because they are not WFH Wineskin wrappers:" "$(printf "%s\n" "${invalid_apps[@]}")" critical
 	fi
 
+	if [ ${#failed_apps[@]} -eq 1 ]
+	then
+		alert "${failed_apps[0]} could not be updated." "A step of the update failed. Run this script from Terminal with the wrapper as its argument to see why." critical
+	elif [ ${#failed_apps[@]} -gt 1 ]
+	then
+		alert "These wrappers could not be updated:" "$(printf "%s\n" "${failed_apps[@]}")
+A step of the update failed. Run this script from Terminal with a wrapper as its argument to see why." critical
+	fi
+
 	if [ ${#updated_apps[@]} -eq 1 ]
 	then
 		alert "${updated_apps[0]} updated successfully."
@@ -222,9 +263,18 @@ then
 		alert "Wrappers updated successfully:" "$(printf "%s\n" "${updated_apps[@]}")"
 	fi
 else
-	printf "Updated: %s\n" "${updated_apps[@]}"
+	if [ ${#updated_apps[@]} -gt 0 ]
+	then
+		printf "Updated: %s\n" "${updated_apps[@]}"
+	fi
 	if [ ${#invalid_apps[@]} -gt 0 ]
 	then
 		printf "Skipped: %s\n" "${invalid_apps[@]}"
 	fi
+	if [ ${#failed_apps[@]} -gt 0 ]
+	then
+		printf "Failed: %s\n" "${failed_apps[@]}"
+	fi
 fi
+
+[ ${#failed_apps[@]} -eq 0 ]
