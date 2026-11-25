@@ -6719,6 +6719,69 @@ static void shader_glsl_ld_uav(const struct wined3d_shader_instruction *ins)
             shader_glsl_get_prefix(version->type), uav_idx, image_coord_param.param_str, dst_swizzle);
 }
 
+/* WINESKIN: ld_structured from a resource read as texels of four words (struct wined3d_gl_view): one
+ * fetch for the words of a texel, where a fetch a word is four for a vector. The structure is whole
+ * texels, so with a constant offset the texels and the components are known here; otherwise the
+ * components are chosen from two texels at run time. */
+static void shader_glsl_ld_structured_words4(const struct wined3d_shader_instruction *ins,
+        const char *prefix, unsigned int bind_idx, unsigned int stride)
+{
+    const struct wined3d_shader_src_param *src = &ins->src[ins->src_count - 1];
+    const struct wined3d_shader_src_param *offset_src = &ins->src[1];
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    struct glsl_src_param structure_idx, offset;
+    struct wined3d_shader_dst_param dst;
+    unsigned int i, word, first = 0;
+    bool constant;
+
+    shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0, &structure_idx);
+    constant = offset_src->reg.type == WINED3DSPR_IMMCONST && !offset_src->reg.idx[0].rel_addr;
+    if (constant)
+        first = offset_src->reg.u.immconst_data[0] / 4;
+    else
+        shader_glsl_add_src_param(ins, offset_src, WINED3DSP_WRITEMASK_0, &offset);
+
+    /* The fetches come before the first write: the destination may be a source. */
+    shader_addline(buffer, "{\n");
+    if (constant)
+    {
+        unsigned int last = 0;
+
+        for (i = 0; i < 4; ++i)
+        {
+            if (ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << i))
+                last = max(last, first % 4 + shader_glsl_swizzle_get_component(src->swizzle, i));
+        }
+        shader_addline(buffer, "uvec4 ld0 = texelFetch(%s_sampler%u, %s * %u + %u);\n",
+                prefix, bind_idx, structure_idx.param_str, stride / 4, first / 4);
+        if (last >= 4)
+            shader_addline(buffer, "uvec4 ld1 = texelFetch(%s_sampler%u, %s * %u + %u);\n",
+                    prefix, bind_idx, structure_idx.param_str, stride / 4, first / 4 + 1);
+    }
+    else
+    {
+        shader_addline(buffer, "int lda = %s * %u + %s / 4;\n", structure_idx.param_str, stride, offset.param_str);
+        shader_addline(buffer, "uvec4 ld0 = texelFetch(%s_sampler%u, lda >> 2);\n", prefix, bind_idx);
+        shader_addline(buffer, "uvec4 ld1 = texelFetch(%s_sampler%u, (lda >> 2) + 1);\n", prefix, bind_idx);
+        shader_addline(buffer, "uint ldw[8] = uint[8](ld0.x, ld0.y, ld0.z, ld0.w, ld1.x, ld1.y, ld1.z, ld1.w);\n");
+    }
+
+    dst = ins->dst[0];
+    for (i = 0; i < 4; ++i)
+    {
+        dst.write_mask = ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << i);
+        if (!shader_glsl_append_dst_ext(buffer, ins, &dst, 0, dst.reg.data_type))
+            continue;
+
+        word = shader_glsl_swizzle_get_component(src->swizzle, i);
+        if (constant)
+            shader_addline(buffer, "ld%u.%c);\n", (first % 4 + word) / 4, "xyzw"[(first % 4 + word) % 4]);
+        else
+            shader_addline(buffer, "ldw[(lda & 3) + %u]);\n", word);
+    }
+    shader_addline(buffer, "}\n");
+}
+
 static void shader_glsl_ld_raw_structured(const struct wined3d_shader_instruction *ins)
 {
     const char *prefix = shader_glsl_get_prefix(ins->ctx->reg_maps->shader_version.type);
@@ -6744,6 +6807,12 @@ static void shader_glsl_ld_raw_structured(const struct wined3d_shader_instructio
         bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, WINED3D_SAMPLER_DEFAULT);
         function = "texelFetch";
         resource = "sampler";
+        /* WINESKIN */
+        if (ins->handler_idx == WINED3DSIH_LD_STRUCTURED && wined3d_shader_resource_words4(reg_maps, resource_idx))
+        {
+            shader_glsl_ld_structured_words4(ins, prefix, bind_idx, stride);
+            return;
+        }
     }
     else if (src->reg.type == WINED3DSPR_UAV)
     {
@@ -6990,6 +7059,11 @@ static void shader_glsl_bufinfo(const struct wined3d_shader_instruction *ins)
     {
         shader_addline(buffer, "imageSize(%s_image%u)", prefix, resource_idx);
     }
+    /* WINESKIN: the size of a resource read as texels of four words is in such texels. */
+    if (ins->src[0].reg.type == WINED3DSPR_RESOURCE
+            && wined3d_shader_resource_words4(ins->ctx->reg_maps, resource_idx))
+        shader_addline(buffer, " / %u", resource_info->stride / 4);
+    else
     if (resource_info->stride)
         shader_addline(buffer, " / %u", resource_info->stride);
     else if (resource_info->flags & WINED3D_VIEW_BUFFER_RAW)

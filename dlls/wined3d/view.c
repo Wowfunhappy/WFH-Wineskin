@@ -334,13 +334,18 @@ static bool gl_buffer_texture_format_supported(GLenum internal)
     }
 }
 
+/* WINESKIN: "words4": the view is of a structured buffer; see struct wined3d_gl_view. */
 static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl,
         struct wined3d_buffer *buffer, const struct wined3d_format_gl *view_format_gl,
-        unsigned int offset, unsigned int size)
+        unsigned int offset, unsigned int size, bool words4)
+// static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl,
+//         struct wined3d_buffer *buffer, const struct wined3d_format_gl *view_format_gl,
+//         unsigned int offset, unsigned int size)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     const struct wined3d_bo_gl *bo_gl;
     bool convert; /* WINESKIN */
+    GLuint words4_bo = 0; /* WINESKIN: what the texture of four words a texel is attached to */
 
     if (!gl_info->supported[ARB_TEXTURE_BUFFER_OBJECT])
     {
@@ -411,14 +416,34 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
         view->range_size = size;
         GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, view_format_gl->internal, view->range_bo));
         wined3d_gl_view_load_buffer_range(view, &bo_gl->b, true, context_gl);
+        if (!(size % 16)) /* WINESKIN */
+            words4_bo = view->range_bo;
     }
     else
     {
         /* if (offset || size != buffer->resource.size)
             FIXME("OpenGL implementation does not support ARB_texture_buffer_range.\n"); (WINESKIN) */
         GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, view_format_gl->internal, bo_gl->id));
+        if (!(bo_gl->size % 16)) /* WINESKIN */
+            words4_bo = bo_gl->id;
     }
     checkGLcall("Create buffer texture");
+
+    /* WINESKIN: see struct wined3d_gl_view. */
+    if (words4 && words4_bo && view_format_gl->internal == GL_R32UI)
+    {
+        if (!view->words4_name)
+            gl_info->gl_ops.gl.p_glGenTextures(1, &view->words4_name);
+        wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view->words4_name);
+        GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, words4_bo));
+        checkGLcall("Create buffer texture of four words a texel");
+    }
+    else if (view->words4_name)
+    {
+        context_gl_resource_released(context_gl->c.device, view->words4_name, FALSE);
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &view->words4_name);
+        view->words4_name = 0;
+    }
 
     context_invalidate_compute_state(&context_gl->c, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
     context_invalidate_state(&context_gl->c, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
@@ -447,7 +472,10 @@ static void create_buffer_view(struct wined3d_gl_view *view, struct wined3d_cont
     unsigned int offset, size;
 
     get_buffer_view_range(buffer, desc, view_format, &offset, &size);
-    create_buffer_texture(view, wined3d_context_gl(context), buffer, wined3d_format_gl(view_format), offset, size);
+    /* WINESKIN: the last argument; see struct wined3d_gl_view. */
+    create_buffer_texture(view, wined3d_context_gl(context), buffer, wined3d_format_gl(view_format), offset, size,
+            desc->format_id == WINED3DFMT_UNKNOWN && !(desc->flags & WINED3D_VIEW_BUFFER_RAW));
+    // create_buffer_texture(view, wined3d_context_gl(context), buffer, wined3d_format_gl(view_format), offset, size);
 }
 
 static void wined3d_view_invalidate_location(struct wined3d_resource *resource,
@@ -1494,13 +1522,27 @@ static void wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_res
     }
 }
 
+/* WINESKIN: "words4": the shader reads the resource as texels of four words; see struct wined3d_gl_view. */
 void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl *view_gl,
-        unsigned int unit, struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl)
+        unsigned int unit, struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl, bool words4)
+// void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl *view_gl,
+//         unsigned int unit, struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_texture_gl *texture_gl;
 
     wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+
+    /* WINESKIN: see struct wined3d_gl_view. */
+    if (words4 && view_gl->gl_view.words4_name)
+    {
+        wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view_gl->gl_view.words4_name);
+        sampler_gl = wined3d_sampler_gl_pair(sampler_gl, view_gl->gl_view.words4_name, context_gl);
+        wined3d_sampler_gl_bind(sampler_gl, unit, NULL, context_gl);
+        return;
+    }
+    if (words4)
+        FIXME("View %p has no texture of four words a texel.\n", view_gl);
 
     if (view_gl->gl_view.name)
     {

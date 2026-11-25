@@ -586,6 +586,12 @@ struct wined3d_gl_view
     GLenum target;
     GLuint name;
 
+    /* WINESKIN: a structured buffer's view has a second buffer texture, of four 32-bit words a texel
+     * (GL_RGBA32UI), on the storage "name" is attached to when that is whole texels: a shader whose
+     * structure is whole texels reads it (wined3d_shader_resource_words4()), one fetch for up to four
+     * words. */
+    GLuint words4_name;
+
     /* WINESKIN: without ARB_texture_buffer_range, the buffer texture of a
      * view of part of a buffer is attached to "range_bo", which holds a copy
      * of that part of "range_source", made again when the view is bound after
@@ -1343,8 +1349,10 @@ static inline struct wined3d_shader_resource_view_gl *wined3d_shader_resource_vi
     return CONTAINING_RECORD(view, struct wined3d_shader_resource_view_gl, v);
 }
 
+// void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl *view_gl, unsigned int unit,
+//         struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl);
 void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl *view_gl, unsigned int unit,
-        struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl);
+        struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl, bool words4) /* WINESKIN: words4 */;
 void wined3d_shader_resource_view_gl_generate_mipmap(struct wined3d_shader_resource_view_gl *srv_gl,
         struct wined3d_context_gl *context_gl);
 HRESULT wined3d_shader_resource_view_gl_init(struct wined3d_shader_resource_view_gl *view_gl,

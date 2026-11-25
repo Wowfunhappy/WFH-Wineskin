@@ -3894,7 +3894,7 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 if (view)
                 {
                     wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
-                            bind_idx, wined3d_sampler_gl(sampler), context_gl);
+                            bind_idx, wined3d_sampler_gl(sampler), context_gl, false); /* WINESKIN: false */
                 }
                 else
                 {
@@ -3952,8 +3952,12 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 wined3d_context_gl_bind_pool_texture(context_gl, state, i, bind_idx, wined3d_sampler_gl(sampler));
                 continue;
             }
+            /* WINESKIN: the last argument; see struct wined3d_gl_view. */
             wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
-                    bind_idx, wined3d_sampler_gl(sampler), context_gl);
+                    bind_idx, wined3d_sampler_gl(sampler), context_gl,
+                    wined3d_shader_resource_words4(&shader->reg_maps, entry->resource_idx));
+            // wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
+            //         bind_idx, wined3d_sampler_gl(sampler), context_gl);
         }
         else
         {

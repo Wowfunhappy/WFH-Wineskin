@@ -4703,6 +4703,11 @@ static void wined3d_view_gl_destroy_object(void *object)
         {
             context_gl_resource_released(device, ctx->gl_view->name, FALSE);
             gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->name);
+            if (ctx->gl_view->words4_name) /* WINESKIN: see struct wined3d_gl_view */
+            {
+                context_gl_resource_released(device, ctx->gl_view->words4_name, FALSE);
+                gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->words4_name);
+            }
             if (ctx->gl_view->range_bo) /* WINESKIN: see struct wined3d_gl_view */
                 GL_EXTCALL(glDeleteBuffers(1, &ctx->gl_view->range_bo));
             wined3d_gl_view_destroy_copy(ctx->gl_view); /* WINESKIN: see struct wined3d_gl_view */

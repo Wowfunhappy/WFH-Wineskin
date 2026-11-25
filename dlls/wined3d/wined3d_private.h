@@ -1214,6 +1214,17 @@ struct wined3d_shader_reg_maps
     unsigned int tgsm_count;
 };
 
+/* WINESKIN: whether a GLSL shader reads resource "idx" as texels of four 32-bit words (see
+ * struct wined3d_gl_view): a structured buffer whose structure is a multiple of 16 bytes, so that the
+ * position of a word in its texel depends on the offset in the structure only. */
+static inline bool wined3d_shader_resource_words4(const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    const struct wined3d_shader_resource_info *info = &reg_maps->resource_info[idx];
+
+    return info->type == WINED3D_SHADER_RESOURCE_BUFFER && info->stride && !(info->stride % 4);
+}
+
+
 /* Keeps track of details for TEX_M#x# instructions which need to maintain
  * state information between multiple instructions. */
 struct wined3d_shader_tex_mx
