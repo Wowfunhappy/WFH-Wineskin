@@ -57,7 +57,7 @@ bool enable_app_nap = false;
 bool native_menu_bar = true; /* WINESKIN */
 bool native_file_dialogs = true; /* WINESKIN */
 bool full_screen_space = true; /* WINESKIN */
-bool paced_vertical_sync = true; /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:] */
+bool paced_vertical_sync = false; /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:] */
 
 pthread_key_t macdrv_thread_data_key = 0;
 UINT64 app_icon_callback = 0;

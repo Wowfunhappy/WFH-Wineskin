@@ -246,20 +246,20 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
        display, as a presentation with vertical sync does on Windows: before a swap it waits, if need be,
        until that many refreshes have begun since the refresh during which it last swapped.
 
-       With PacedVerticalSync (on unless set off) this is how a swap interval works in a window the window
-       server composites: the context's own swap interval is 0. A swap with an interval makes the
-       multithreaded OpenGL engine wait for the display inside the swap, and every call that waits for the
-       engine (glFlush() before OpenCL takes OpenGL objects, queries, maps) waits with it. Paced, a frame
-       that takes longer than a refresh is shown at the next refresh after it is done; the window server
-       shows whole frames, so a swap between refreshes does not tear. A window that covers its screen
-       (-[WineWindow wine_updateCoversScreen]) is not composited: its surface goes to the display as it is
-       swapped, and a swap between refreshes shows two frames at once. There the context swaps with its
-       swap interval and the swap waits for the display (macdrv_flush_opengl_context()).
-
-       Without it, the swap waits for the display itself, except while a window animates into or out of its
+       A swap with the context's own swap interval waits for the display itself, and what is shown is
+       whole frames. That is how a swap interval works, except while a window animates into or out of its
        full-screen Space: macOS shows a picture of it then and a buffer swap returns at once, so a program
        presenting with vertical sync would run at thousands of frames a second for the second and a half
-       the animation takes. */
+       the animation takes; the context paces its swaps meanwhile.
+
+       With PacedVerticalSync (off unless set on) the context's own swap interval is 0 in a window that
+       does not cover its screen (-[WineWindow wine_updateCoversScreen]) and the context paces its swaps
+       there too. A swap with an interval makes the multithreaded OpenGL engine wait for the display
+       inside the swap, and every call that waits for the engine (glFlush() before OpenCL takes OpenGL
+       objects, queries, maps) waits with it; paced, a frame that takes longer than a refresh is swapped
+       when it is done (The Witness in a window: 50.3 frames a second paced, 46.6 with the swap interval).
+       But a swap between two refreshes reaches the display between them: the picture tears, in a window
+       as on a covered screen. */
     - (void) wine_paceToDisplay:(CGDirectDisplayID)display
     {
         int interval = self.swapInterval;
