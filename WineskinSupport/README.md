@@ -894,3 +894,17 @@ Opening a wrapper with no program, or with Option held, shows the configuration 
 software, choose the program and its arguments, Wine's tools (configuration, registry, command prompt,
 task manager), and the Mac driver options, among them "Full screen in its own Space" (see "Full screen
 and display modes").
+
+## Experimental Direct3D 12
+
+A wrapper whose "Maximum supported DirectX" is DirectX 12 (the default is
+DirectX 11) gives its program an incomplete D3D12 frontend over the existing
+D3D11/WineD3D OpenGL and OpenCL implementation; `WINESKIN_D3D12_GL=1` selects it
+too. Otherwise D3D12 uses vkd3d/Vulkan, which makes no device here. The frontend implements what one test game uses from startup
+through its first level, including SM5.1 descriptor arrays indexed by literals,
+constant-buffer words or integer vertex attributes, and returns failure for the
+rest. It presents to a window, which may cover the screen; resizing and
+exclusive fullscreen are not implemented.
+See [D3D12 bring-up tests](tests/d3d12/README.md) for isolated engine testing
+under `/Users/Jonathan/WineskinTests`, what is and is not implemented, the
+diagnostics, and measurements.

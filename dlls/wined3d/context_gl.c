@@ -2253,6 +2253,7 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
         {
             gl_info->gl_ops.gl.p_glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
             checkGLcall("enable GL_PRIMITIVE_RESTART_FIXED_INDEX");
+            context_gl->restart_index_size = ~0u;
         }
         /* WINESKIN: see wined3d_context_gl_set_restart_index() */
         else if (gl_info->gl_ops.ext.p_glPrimitiveRestartIndex)
@@ -2260,7 +2261,7 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
             gl_info->gl_ops.gl.p_glEnable(GL_PRIMITIVE_RESTART);
             GL_EXTCALL(glPrimitiveRestartIndex(0xffffffff));
             checkGLcall("enable GL_PRIMITIVE_RESTART");
-            context_gl->restart_index_size = 4;
+            context_gl->restart_index_size = ~0u;
         }
         else
         {
@@ -4994,22 +4995,43 @@ static GLenum gl_tfb_primitive_type_from_d3d(enum wined3d_primitive_type primiti
 }
 
 
-/* WINESKIN: without GL_PRIMITIVE_RESTART_FIXED_INDEX (OpenGL 4.3, ARB_ES3_compatibility; macOS has 4.1)
- * Direct3D's strip cut, the index with every bit set, is OpenGL 3.1's GL_PRIMITIVE_RESTART with the
- * restart index of the draw's index size: 0xffff for 16-bit indices, 0xffffffff for 32-bit ones.
- * The driver also restarts a glDrawArrays() strip at the vertex whose number is the restart index
- * (GL's initial index is 0, which cut the first triangle of every strip), so a draw without indices
- * has 0xffffffff, which no draw reaches. */
-static void wined3d_context_gl_set_restart_index(struct wined3d_context_gl *context_gl, unsigned int idx_size)
+/* Strip cuts apply only to indexed non-list draws. On OpenGL 4.1 the
+ * programmable restart index substitutes for fixed-index restart: 0xffff for
+ * 16-bit indices, 0xffffffff for 32-bit ones. Disable either mode for lists
+ * (where the maximum index is a vertex) and non-indexed draws (some Mac
+ * drivers incorrectly apply programmable restart to glDrawArrays()).
+ * restart_index_size caches 0 for disabled, 2/4 for an indexed draw, or ~0u
+ * for enabled during context setup before the first draw sets its state. */
+static void wined3d_context_gl_set_restart_index(struct wined3d_context_gl *context_gl,
+        unsigned int idx_size, enum wined3d_primitive_type primitive_type)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    BOOL fixed_index = gl_info->supported[ARB_ES3_COMPATIBILITY];
+    GLenum cap = fixed_index ? GL_PRIMITIVE_RESTART_FIXED_INDEX : GL_PRIMITIVE_RESTART;
 
-    if (gl_info->supported[ARB_ES3_COMPATIBILITY] || !gl_info->gl_ops.ext.p_glPrimitiveRestartIndex
-            || (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART)
-            || context_gl->restart_index_size == idx_size)
+    if ((!fixed_index && !gl_info->gl_ops.ext.p_glPrimitiveRestartIndex)
+            || (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART))
         return;
-    GL_EXTCALL(glPrimitiveRestartIndex(idx_size == 2 ? 0xffff : 0xffffffff));
-    checkGLcall("glPrimitiveRestartIndex");
+    if (wined3d_primitive_type_is_list(primitive_type)) idx_size = 0;
+    if (context_gl->restart_index_size == idx_size) return;
+    if (!idx_size)
+    {
+        gl_info->gl_ops.gl.p_glDisable(cap);
+        checkGLcall("disable primitive restart");
+    }
+    else
+    {
+        if (!context_gl->restart_index_size)
+        {
+            gl_info->gl_ops.gl.p_glEnable(cap);
+            checkGLcall("enable primitive restart");
+        }
+        if (!fixed_index)
+        {
+            GL_EXTCALL(glPrimitiveRestartIndex(idx_size == 2 ? 0xffff : 0xffffffff));
+            checkGLcall("glPrimitiveRestartIndex");
+        }
+    }
     context_gl->restart_index_size = idx_size;
 }
 
@@ -5198,7 +5220,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
         else
             idx_size = 4;
     }
-    wined3d_context_gl_set_restart_index(context_gl, idx_size ? idx_size : 4); /* WINESKIN */
+    wined3d_context_gl_set_restart_index(context_gl, idx_size, state->primitive_type);
 
     /* WINESKIN: see so_emu_gl.c. */
     so_emu.active = false;

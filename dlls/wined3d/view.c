@@ -1456,6 +1456,18 @@ HRESULT CDECL wined3d_shader_resource_view_create(const struct wined3d_view_desc
     return adapter_ops->adapter_create_shader_resource_view(desc, resource, parent, parent_ops, view);
 }
 
+/* WINESKIN: makes shaders read each component of the view from "mapping": a
+ * component of the view's format (0 to 3), zero (4) or one (5). It is called
+ * before the view is first bound. */
+void CDECL wined3d_shader_resource_view_set_component_mapping(struct wined3d_shader_resource_view *view,
+        const uint8_t *mapping)
+{
+    TRACE("view %p, mapping {%u, %u, %u, %u}.\n", view, mapping[0], mapping[1], mapping[2], mapping[3]);
+
+    memcpy(view->component_mapping, mapping, sizeof(view->component_mapping));
+    view->component_mapping_set = true;
+}
+
 /* WINESKIN: without ARB_texture_view a view is bound as its texture, with
  * what the view selects applied to the texture and the unit:
  *
@@ -1464,6 +1476,9 @@ HRESULT CDECL wined3d_shader_resource_view_create(const struct wined3d_view_desc
  * - A texture allocated with its format's srgb_view_internal is read as the
  *   view's format: sRGB views decode, other views skip decoding. The
  *   texture's parameter applies to texel fetches, the sampler's to sampling.
+ *
+ * - A view with a component mapping sets the texture's swizzle to the mapping,
+ *   applied after the swizzle of the texture's format.
  *
  * Two views of one texture that differ in these and are bound for the same
  * draw both read as the one bound last. */
@@ -1500,6 +1515,26 @@ static void wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_res
             checkGLcall("reset view levels");
             gl_tex->sampler_desc.mip_base_level = 0;
             gl_tex->view_levels = false;
+        }
+
+        if (view_gl->v.component_mapping_set ? (!gl_tex->view_swizzle
+                || memcmp(gl_tex->view_mapping, view_gl->v.component_mapping, sizeof(gl_tex->view_mapping)))
+                : gl_tex->view_swizzle)
+        {
+            static const uint8_t identity[4] = {0, 1, 2, 3};
+            const uint8_t *mapping = view_gl->v.component_mapping_set ? view_gl->v.component_mapping : identity;
+            const struct wined3d_format *format = texture_gl->t.resource.format;
+            GLint base[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA}, swizzle[4];
+            unsigned int i;
+
+            if (!is_identity_fixup(format->color_fixup) && can_use_texture_swizzle(context_gl->c.d3d_info, format))
+                wined3d_gl_texture_swizzle_from_color_fixup(base, format->color_fixup);
+            for (i = 0; i < 4; ++i)
+                swizzle[i] = mapping[i] < 4 ? base[mapping[i]] : mapping[i] == 4 ? GL_ZERO : GL_ONE;
+            gl_info->gl_ops.gl.p_glTexParameteriv(texture_gl->target, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+            checkGLcall("set view swizzle");
+            gl_tex->view_swizzle = view_gl->v.component_mapping_set;
+            memcpy(gl_tex->view_mapping, mapping, sizeof(gl_tex->view_mapping));
         }
     }
 

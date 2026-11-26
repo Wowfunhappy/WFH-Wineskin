@@ -1049,7 +1049,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
  * "MaxDirectXVersion" (a dword; also per program under AppDefaults, and in WINE_D3D_CONFIG), anything when
  * it is not set. A version of Direct3D above it makes no device on the hardware: under 11,
  * D3D11CreateDevice fails with DXGI_ERROR_UNSUPPORTED, and under 10 D3D10CreateDevice and
- * D3D10CreateDevice1 do too, as Direct3D 12 fails on a card that does not do it. The libraries stay, and
+ * D3D10CreateDevice1 do too, as Direct3D 12 fails on a card that does not do it. Direct3D 12 makes a
+ * device, one that draws through this library, only when the value is set and is 12 or more (see
+ * D3D12CreateDevice()). The libraries stay, and
  * so do their software devices (WARP, the reference device), which Direct2D falls back to. A program
  * that can draw with a version that is left then does. This is a limit on the versions of the interface,
  * not on feature levels: for those see "MaxShaderModelVS" and the rest. */

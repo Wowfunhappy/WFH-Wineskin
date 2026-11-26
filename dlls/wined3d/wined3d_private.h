@@ -4201,6 +4201,12 @@ struct wined3d_shader_resource_view
     const struct wined3d_format *format;
 
     struct wined3d_view_desc desc;
+
+    /* WINESKIN: where each component a shader reads comes from: a component
+     * of the view's format (0 to 3), zero (4) or one (5); see
+     * wined3d_shader_resource_view_set_component_mapping(). */
+    bool component_mapping_set;
+    uint8_t component_mapping[4];
 };
 
 void wined3d_shader_resource_view_cleanup(struct wined3d_shader_resource_view *view);

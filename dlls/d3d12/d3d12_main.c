@@ -37,6 +37,9 @@
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
+HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_feature_level,
+        REFIID iid, void **device);
+
 static HMODULE vulkan_module;
 
 /* FIXME: We should unload vulkan-1.dll. */
@@ -300,6 +303,8 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     struct wine_dxgi_adapter_info adapter_info;
     struct vkd3d_instance *instance;
     IWineDXGIAdapter *wine_adapter;
+    char gl_backend[2];
+    unsigned int max_directx;
     HRESULT hr;
 
     static const char * const instance_extensions[] =
@@ -324,6 +329,15 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
 
     TRACE("adapter %p, minimum_feature_level %#x, iid %s, device %p.\n",
             adapter, minimum_feature_level, debugstr_guid(iid), device);
+
+    /* WINESKIN: the device that draws through Direct3D 11 and WineD3D is made when the graphics card is
+     * said to do DirectX 12 (wined3d_get_max_directx_version(), which is UINT_MAX when nothing is set), or
+     * when WINESKIN_D3D12_GL is 1. */
+    max_directx = wined3d_get_max_directx_version();
+    if ((max_directx != ~0u && max_directx >= 12)
+            || (GetEnvironmentVariableA("WINESKIN_D3D12_GL", gl_backend, sizeof(gl_backend)) == 1
+            && gl_backend[0] == '1'))
+        return d3d12_gl_device_create(adapter, minimum_feature_level, iid, device);
 
     if (!(pfn_vkGetInstanceProcAddr = load_vulkan()))
     {

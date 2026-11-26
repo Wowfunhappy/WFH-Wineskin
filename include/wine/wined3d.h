@@ -2811,6 +2811,7 @@ void * __cdecl wined3d_shader_get_parent(const struct wined3d_shader *shader);
 ULONG __cdecl wined3d_shader_incref(struct wined3d_shader *shader);
 HRESULT __cdecl wined3d_shader_set_local_constants_float(struct wined3d_shader *shader,
         UINT start_idx, const float *src_data, UINT vector4f_count);
+BOOL __cdecl wined3d_sm4_get_instruction_operand_count(unsigned int opcode, unsigned int *dst, unsigned int *src);
 
 HRESULT __cdecl wined3d_shader_resource_view_create(const struct wined3d_view_desc *desc,
         struct wined3d_resource *resource, void *parent, const struct wined3d_parent_ops *parent_ops,
@@ -2818,6 +2819,8 @@ HRESULT __cdecl wined3d_shader_resource_view_create(const struct wined3d_view_de
 ULONG __cdecl wined3d_shader_resource_view_decref(struct wined3d_shader_resource_view *view);
 void * __cdecl wined3d_shader_resource_view_get_parent(const struct wined3d_shader_resource_view *view);
 ULONG __cdecl wined3d_shader_resource_view_incref(struct wined3d_shader_resource_view *view);
+void __cdecl wined3d_shader_resource_view_set_component_mapping(struct wined3d_shader_resource_view *view,
+        const uint8_t *mapping);
 
 HRESULT __cdecl wined3d_state_create(struct wined3d_device *device,
         const enum wined3d_feature_level *levels, unsigned int level_count, struct wined3d_state **state);

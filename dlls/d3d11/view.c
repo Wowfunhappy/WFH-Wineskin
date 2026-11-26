@@ -1886,12 +1886,22 @@ static HRESULT STDMETHODCALLTYPE d3d11_shader_resource_view_GetPrivateData(ID3D1
     return d3d_get_private_data(&view->private_store, guid, data_size, data);
 }
 
+/* WINESKIN: see d3d11_shader_resource_view_SetPrivateData(). */
+static const GUID wineskin_component_mapping_guid =
+        {0x5d0c8f2e, 0x3b71, 0x4c5a, {0x9e, 0x44, 0x1a, 0x6f, 0x0b, 0xd2, 0x77, 0x31}};
+
 static HRESULT STDMETHODCALLTYPE d3d11_shader_resource_view_SetPrivateData(ID3D11ShaderResourceView *iface,
         REFGUID guid, UINT data_size, const void *data)
 {
     struct d3d_shader_resource_view *view = impl_from_ID3D11ShaderResourceView(iface);
 
     TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
+
+    /* WINESKIN: four bytes under this GUID are the view's component mapping
+     * (wined3d_shader_resource_view_set_component_mapping()); the Direct3D 12
+     * frontend sets them. */
+    if (IsEqualGUID(guid, &wineskin_component_mapping_guid) && data_size == 4 && data)
+        wined3d_shader_resource_view_set_component_mapping(view->wined3d_view, data);
 
     return d3d_set_private_data(&view->private_store, guid, data_size, data);
 }

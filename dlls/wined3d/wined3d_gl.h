@@ -329,7 +329,7 @@ void wined3d_gl_limits_get_uniform_block_range(const struct wined3d_gl_limits *g
 #define WINED3D_QUIRK_LIMITED_TEX_FILTERING     0x00000100
 #define WINED3D_QUIRK_BROKEN_ARB_FOG            0x00000200
 #define WINED3D_QUIRK_NO_INDEPENDENT_BIT_DEPTHS 0x00000400
-/* WINESKIN: a sampler object's GL_TEXTURE_SRGB_DECODE_EXT is ignored (wined3d_gl_sampler_srgb_decode_works()). */
+/* WINESKIN: a newly bound sampler object's GL_TEXTURE_SRGB_DECODE_EXT is ignored (wined3d_gl_sampler_srgb_decode_works()). */
 #define WINED3D_QUIRK_SAMPLER_SRGB_DECODE_IGNORED 0x00000800
 /* WINESKIN: gl_VertexID leaves out glDrawElementsBaseVertex()'s base vertex (wined3d_gl_vertex_id_has_base_vertex()). */
 #define WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX  0x00001000
@@ -1180,6 +1180,8 @@ struct gl_texture
     struct wined3d_sampler_desc sampler_desc;
     GLuint name;
     bool view_levels; /* WINESKIN: see wined3d_shader_resource_view_gl_apply_view() */
+    bool view_swizzle; /* WINESKIN: the texture's swizzle is that of "view_mapping" */
+    uint8_t view_mapping[4];
 };
 
 struct wined3d_renderbuffer_entry

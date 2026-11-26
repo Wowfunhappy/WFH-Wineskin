@@ -122,6 +122,9 @@ WINE_DECLARE_DEBUG_CHANNEL(d3d_bytecode);
 #define WINED3D_SM4_ADDRESSING_RELATIVE         0x2
 #define WINED3D_SM4_ADDRESSING_OFFSET           0x1
 
+/* D3D11 exposes b0 through b13. SM5.1 declaration IDs are independent of these slots. */
+#define WINED3D_SM51_MAX_CONSTANT_BUFFERS       14
+
 #define WINED3D_SM4_INSTRUCTION_FLAG_SATURATE   0x4
 
 #define WINED3D_SM4_CONDITIONAL_NZ              (0x1u << 18)
@@ -466,6 +469,13 @@ struct wined3d_sm4_data
 {
     struct wined3d_shader_version shader_version;
     const DWORD *start, *end;
+    BOOL sm51, invalid;
+    struct
+    {
+        unsigned int id, size;
+        BOOL defined;
+    } constant_buffers[WINED3D_SM51_MAX_CONSTANT_BUFFERS];
+    struct { unsigned int id; BOOL defined; } resources[MAX_SHADER_RESOURCE_VIEWS], samplers[MAX_SAMPLER_OBJECTS];
 
     unsigned int output_map[MAX_REG_OUTPUT];
 
@@ -543,7 +553,11 @@ static void shader_sm4_read_conditional_op(struct wined3d_shader_instruction *in
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
-    shader_sm4_read_src_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_UINT, &priv->src_param[0]);
+    const DWORD *end = tokens + token_count;
+
+    shader_sm4_read_src_param(priv, &tokens, end, WINED3D_DATA_UINT, &priv->src_param[0]);
+    if (priv->sm51 && tokens != end)
+        priv->invalid = TRUE;
     ins->flags = (opcode_token & WINED3D_SM4_CONDITIONAL_NZ) ?
             WINED3D_SHADER_CONDITIONAL_OP_NZ : WINED3D_SHADER_CONDITIONAL_OP_Z;
 }
@@ -586,6 +600,41 @@ static void shader_sm4_read_dcl_resource(struct wined3d_shader_instruction *ins,
     enum wined3d_data_type reg_data_type;
     uint32_t components;
 
+    if (priv->sm51)
+    {
+        struct wined3d_shader_dst_param *dst = &ins->declaration.semantic.reg;
+        unsigned int binding, id, i;
+
+        resource_type = (opcode_token & WINED3D_SM4_RESOURCE_TYPE_MASK) >> WINED3D_SM4_RESOURCE_TYPE_SHIFT;
+        if (opcode != WINED3D_SM4_OP_DCL_RESOURCE || token_count != 6
+                || (resource_type != WINED3D_SM4_RESOURCE_TEXTURE_2D && resource_type != WINED3D_SM4_RESOURCE_TEXTURE_2DARRAY
+                && resource_type != WINED3D_SM4_RESOURCE_TEXTURE_CUBE)
+                || tokens[4] != 0x5555 || tokens[5]
+                || ((tokens[0] >> WINED3D_SM4_REGISTER_TYPE_SHIFT) & 0xff) != WINED3D_SM4_RT_RESOURCE
+                || ((tokens[0] >> WINED3D_SM4_REGISTER_ORDER_SHIFT) & 3) != 3
+                || (tokens[0] & 0xffc00000u))
+            goto invalid;
+        id = tokens[1];
+        binding = tokens[2];
+        if (binding >= ARRAY_SIZE(priv->resources) || tokens[3] != binding || priv->resources[binding].defined)
+            goto invalid;
+        for (i = 0; i < ARRAY_SIZE(priv->resources); ++i)
+            if (priv->resources[i].defined && priv->resources[i].id == id)
+                goto invalid;
+        priv->resources[binding].defined = TRUE;
+        priv->resources[binding].id = id;
+        memset(dst, 0, sizeof(*dst));
+        dst->reg.type = WINED3DSPR_RESOURCE;
+        dst->reg.data_type = WINED3D_DATA_RESOURCE;
+        dst->reg.idx[0].offset = binding;
+        dst->reg.idx[1].offset = ~0u;
+        dst->write_mask = (tokens[0] & WINED3D_SM4_WRITEMASK_MASK) >> WINED3D_SM4_WRITEMASK_SHIFT;
+        ins->declaration.semantic.resource_type = resource_type_table[resource_type];
+        ins->declaration.semantic.resource_data_type = WINED3D_DATA_FLOAT;
+        ins->declaration.semantic.sample_count = 0;
+        return;
+    }
+
     resource_type = (opcode_token & WINED3D_SM4_RESOURCE_TYPE_MASK) >> WINED3D_SM4_RESOURCE_TYPE_SHIFT;
     if (!resource_type || (resource_type >= ARRAY_SIZE(resource_type_table)))
     {
@@ -623,31 +672,123 @@ static void shader_sm4_read_dcl_resource(struct wined3d_shader_instruction *ins,
 
     if (reg_data_type == WINED3D_DATA_UAV)
         ins->flags = (opcode_token & WINED3D_SM5_UAV_FLAGS_MASK) >> WINED3D_SM5_UAV_FLAGS_SHIFT;
+    return;
+
+invalid:
+    WARN("Unsupported SM5.1 texture declaration (only single float Texture2D/Texture2DArray/TextureCube bindings in space 0 are supported).\n");
+    ins->handler_idx = WINED3DSIH_TABLE_SIZE;
 }
 
 static void shader_sm4_read_dcl_constant_buffer(struct wined3d_shader_instruction *ins,
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
-    shader_sm4_read_src_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_FLOAT, &ins->declaration.src);
+    if (priv->sm51)
+    {
+        struct wined3d_shader_src_param *src = &ins->declaration.src;
+        unsigned int id, binding, size, i;
+        DWORD token;
+
+        /* operand, declaration ID, lower bound, upper bound, float4 count, space */
+        if (token_count != 6)
+            goto invalid;
+        token = tokens[0];
+        id = tokens[1];
+        binding = tokens[2];
+        size = tokens[4];
+        if (((token & WINED3D_SM4_REGISTER_TYPE_MASK) >> WINED3D_SM4_REGISTER_TYPE_SHIFT)
+                != WINED3D_SM4_RT_CONSTBUFFER
+                || ((token & WINED3D_SM4_REGISTER_ORDER_MASK) >> WINED3D_SM4_REGISTER_ORDER_SHIFT) != 3
+                || (token & 0xffc00000u) /* No operand modifier or relative/64-bit declaration indices. */
+                || binding >= ARRAY_SIZE(priv->constant_buffers) || tokens[3] != binding
+                || !size || size > 4096 || tokens[5] || priv->constant_buffers[binding].defined)
+            goto invalid;
+        for (i = 0; i < ARRAY_SIZE(priv->constant_buffers); ++i)
+            if (priv->constant_buffers[i].defined && priv->constant_buffers[i].id == id)
+                goto invalid;
+
+        priv->constant_buffers[binding].defined = TRUE;
+        priv->constant_buffers[binding].id = id;
+        priv->constant_buffers[binding].size = size;
+        memset(src, 0, sizeof(*src));
+        src->reg.type = WINED3DSPR_CONSTBUFFER;
+        src->reg.data_type = WINED3D_DATA_FLOAT;
+        src->reg.idx[0].offset = binding;
+        src->reg.idx[1].offset = size;
+        src->swizzle = WINED3DSP_NOSWIZZLE;
+    }
+    else
+    {
+        shader_sm4_read_src_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_FLOAT, &ins->declaration.src);
+    }
     if (opcode_token & WINED3D_SM4_INDEX_TYPE_MASK)
         ins->flags |= WINED3DSI_INDEXED_DYNAMIC;
+    return;
+
+invalid:
+    WARN("Unsupported or invalid SM5.1 constant-buffer declaration.\n");
+    ins->handler_idx = WINED3DSIH_TABLE_SIZE;
 }
 
 static void shader_sm4_read_dcl_sampler(struct wined3d_shader_instruction *ins,
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
+    if (priv->sm51)
+    {
+        struct wined3d_shader_dst_param *dst = &ins->declaration.dst;
+        unsigned int binding, id, i;
+
+        if (token_count != 5 || (opcode_token & WINED3D_SM4_SAMPLER_MODE_MASK) || tokens[4]
+                || ((tokens[0] >> WINED3D_SM4_REGISTER_TYPE_SHIFT) & 0xff) != WINED3D_SM4_RT_SAMPLER
+                || ((tokens[0] >> WINED3D_SM4_REGISTER_ORDER_SHIFT) & 3) != 3
+                || (tokens[0] & 0xffc00000u))
+            goto invalid;
+        id = tokens[1];
+        binding = tokens[2];
+        if (binding >= ARRAY_SIZE(priv->samplers) || tokens[3] != binding || priv->samplers[binding].defined)
+            goto invalid;
+        for (i = 0; i < ARRAY_SIZE(priv->samplers); ++i)
+            if (priv->samplers[i].defined && priv->samplers[i].id == id)
+                goto invalid;
+        priv->samplers[binding].defined = TRUE;
+        priv->samplers[binding].id = id;
+        memset(dst, 0, sizeof(*dst));
+        dst->reg.type = WINED3DSPR_SAMPLER;
+        dst->reg.data_type = WINED3D_DATA_SAMPLER;
+        dst->reg.idx[0].offset = binding;
+        dst->reg.idx[1].offset = ~0u;
+        dst->write_mask = (tokens[0] & WINED3D_SM4_WRITEMASK_MASK) >> WINED3D_SM4_WRITEMASK_SHIFT;
+        return;
+    }
     ins->flags = (opcode_token & WINED3D_SM4_SAMPLER_MODE_MASK) >> WINED3D_SM4_SAMPLER_MODE_SHIFT;
     if (ins->flags & ~WINED3D_SM4_SAMPLER_COMPARISON)
         FIXME("Unhandled sampler mode %#x.\n", ins->flags);
     shader_sm4_read_dst_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_SAMPLER, &ins->declaration.dst);
+    return;
+
+invalid:
+    WARN("Unsupported SM5.1 sampler declaration (only a single regular binding in space 0 is supported).\n");
+    ins->handler_idx = WINED3DSIH_TABLE_SIZE;
 }
 
 static void shader_sm4_read_dcl_index_range(struct wined3d_shader_instruction *ins,
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
+    const DWORD *end = tokens + token_count;
+
+    if (priv->sm51)
+    {
+        if (!token_count || !shader_sm4_read_dst_param(priv, &tokens, end - 1, WINED3D_DATA_OPAQUE,
+                &ins->declaration.index_range.first_register) || tokens != end - 1)
+        {
+            priv->invalid = TRUE;
+            return;
+        }
+        ins->declaration.index_range.last_register = *tokens;
+        return;
+    }
     shader_sm4_read_dst_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_OPAQUE,
             &ins->declaration.index_range.first_register);
     ins->declaration.index_range.last_register = *tokens;
@@ -705,13 +846,30 @@ static void shader_sm4_read_declaration_dst(struct wined3d_shader_instruction *i
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
-    shader_sm4_read_dst_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_FLOAT, &ins->declaration.dst);
+    const DWORD *end = tokens + token_count;
+
+    shader_sm4_read_dst_param(priv, &tokens, end, WINED3D_DATA_FLOAT, &ins->declaration.dst);
+    if (priv->sm51 && tokens != end)
+        priv->invalid = TRUE;
 }
 
 static void shader_sm4_read_declaration_register_semantic(struct wined3d_shader_instruction *ins,
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
+    const DWORD *end = tokens + token_count;
+
+    if (priv->sm51)
+    {
+        if (!token_count || !shader_sm4_read_dst_param(priv, &tokens, end - 1, WINED3D_DATA_FLOAT,
+                &ins->declaration.register_semantic.reg) || tokens != end - 1)
+        {
+            priv->invalid = TRUE;
+            return;
+        }
+        ins->declaration.register_semantic.sysval_semantic = *tokens;
+        return;
+    }
     shader_sm4_read_dst_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_FLOAT,
             &ins->declaration.register_semantic.reg);
     ins->declaration.register_semantic.sysval_semantic = *tokens;
@@ -721,15 +879,32 @@ static void shader_sm4_read_dcl_input_ps(struct wined3d_shader_instruction *ins,
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
+    const DWORD *end = tokens + token_count;
+
     ins->flags = (opcode_token & WINED3D_SM4_INTERPOLATION_MODE_MASK) >> WINED3D_SM4_INTERPOLATION_MODE_SHIFT;
-    shader_sm4_read_dst_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_FLOAT, &ins->declaration.dst);
+    shader_sm4_read_dst_param(priv, &tokens, end, WINED3D_DATA_FLOAT, &ins->declaration.dst);
+    if (priv->sm51 && tokens != end)
+        priv->invalid = TRUE;
 }
 
 static void shader_sm4_read_dcl_input_ps_siv(struct wined3d_shader_instruction *ins,
         DWORD opcode, DWORD opcode_token, const DWORD *tokens, unsigned int token_count,
         struct wined3d_sm4_data *priv)
 {
+    const DWORD *end = tokens + token_count;
+
     ins->flags = (opcode_token & WINED3D_SM4_INTERPOLATION_MODE_MASK) >> WINED3D_SM4_INTERPOLATION_MODE_SHIFT;
+    if (priv->sm51)
+    {
+        if (!token_count || !shader_sm4_read_dst_param(priv, &tokens, end - 1, WINED3D_DATA_FLOAT,
+                &ins->declaration.register_semantic.reg) || tokens != end - 1)
+        {
+            priv->invalid = TRUE;
+            return;
+        }
+        ins->declaration.register_semantic.sysval_semantic = *tokens;
+        return;
+    }
     shader_sm4_read_dst_param(priv, &tokens, &tokens[token_count], WINED3D_DATA_FLOAT,
             &ins->declaration.register_semantic.reg);
     ins->declaration.register_semantic.sysval_semantic = *tokens;
@@ -1201,6 +1376,17 @@ static const struct wined3d_sm4_opcode_info *get_opcode_info(enum wined3d_sm4_op
     return NULL;
 }
 
+BOOL __cdecl wined3d_sm4_get_instruction_operand_count(unsigned int opcode, unsigned int *dst, unsigned int *src)
+{
+    const struct wined3d_sm4_opcode_info *info = get_opcode_info(opcode);
+
+    if (!dst || !src || !info || info->read_opcode_func)
+        return FALSE;
+    *dst = strlen(info->dst_info);
+    *src = strlen(info->src_info);
+    return TRUE;
+}
+
 static void map_register(const struct wined3d_sm4_data *priv, struct wined3d_shader_register *reg)
 {
     switch (priv->shader_version.type)
@@ -1329,6 +1515,18 @@ static void *shader_sm4_init(const DWORD *byte_code, size_t byte_code_size,
 
     priv->shader_version.major = WINED3D_SM4_VERSION_MAJOR(version_token);
     priv->shader_version.minor = WINED3D_SM4_VERSION_MINOR(version_token);
+    priv->sm51 = priv->shader_version.major == 5 && priv->shader_version.minor == 1;
+    priv->invalid = FALSE;
+    memset(priv->constant_buffers, 0, sizeof(priv->constant_buffers));
+    memset(priv->resources, 0, sizeof(priv->resources));
+    memset(priv->samplers, 0, sizeof(priv->samplers));
+    if (priv->sm51 && priv->shader_version.type != WINED3D_SHADER_TYPE_VERTEX
+            && priv->shader_version.type != WINED3D_SHADER_TYPE_PIXEL)
+    {
+        WARN("SM5.1 support is limited to vertex/pixel shaders with supported single bindings.\n");
+        free(priv);
+        return NULL;
+    }
 
     memset(priv->output_map, 0xff, sizeof(priv->output_map));
     for (i = 0; i < output_signature->element_count; ++i)
@@ -1394,6 +1592,16 @@ static void shader_sm4_read_header(void *data, const DWORD **ptr, struct wined3d
 
     *ptr = priv->start;
     *shader_version = priv->shader_version;
+    if (priv->sm51)
+    {
+        /* Keep the source version for operand decoding; the accepted subset
+         * uses SM5.0 backend semantics after its bindings are normalized. */
+        shader_version->minor = 0;
+        memset(priv->constant_buffers, 0, sizeof(priv->constant_buffers));
+        memset(priv->resources, 0, sizeof(priv->resources));
+        memset(priv->samplers, 0, sizeof(priv->samplers));
+        priv->invalid = FALSE;
+    }
 }
 
 static BOOL shader_sm4_read_reg_idx(struct wined3d_sm4_data *priv, const DWORD **ptr, const DWORD *end,
@@ -1410,13 +1618,20 @@ static BOOL shader_sm4_read_reg_idx(struct wined3d_sm4_data *priv, const DWORD *
         }
 
         if (addressing & WINED3D_SM4_ADDRESSING_OFFSET)
+        {
+            if (*ptr >= end)
+                return FALSE;
             reg_idx->offset = *(*ptr)++;
+        }
         else
             reg_idx->offset = 0;
-        shader_sm4_read_src_param(priv, ptr, end, WINED3D_DATA_INT, rel_addr);
+        if (!shader_sm4_read_src_param(priv, ptr, end, WINED3D_DATA_INT, rel_addr))
+            return FALSE;
     }
     else
     {
+        if (*ptr >= end)
+            return FALSE;
         reg_idx->rel_addr = NULL;
         reg_idx->offset = *(*ptr)++;
     }
@@ -1439,10 +1654,17 @@ static BOOL shader_sm4_read_param(struct wined3d_sm4_data *priv, const DWORD **p
     token = *(*ptr)++;
 
     register_type = (token & WINED3D_SM4_REGISTER_TYPE_MASK) >> WINED3D_SM4_REGISTER_TYPE_SHIFT;
+    if (priv->sm51 && register_type == WINED3D_SM5_RT_UAV)
+    {
+        WARN("SM5.1 UAV operands are not supported.\n");
+        return FALSE;
+    }
     if (register_type >= ARRAY_SIZE(register_type_table)
             || register_type_table[register_type] == ~0u)
     {
         FIXME("Unhandled register type %#x.\n", register_type);
+        if (priv->sm51)
+            return FALSE;
         param->type = WINED3DSPR_TEMP;
     }
     else
@@ -1478,6 +1700,8 @@ static BOOL shader_sm4_read_param(struct wined3d_sm4_data *priv, const DWORD **p
 
             default:
                 FIXME("Skipping modifier 0x%08x.\n", m);
+                if (priv->sm51)
+                    return FALSE;
             case 0x01:
                 *modifier = WINED3DSPSM_NONE;
                 break;
@@ -1489,12 +1713,72 @@ static BOOL shader_sm4_read_param(struct wined3d_sm4_data *priv, const DWORD **p
     }
 
     order = (token & WINED3D_SM4_REGISTER_ORDER_MASK) >> WINED3D_SM4_REGISTER_ORDER_SHIFT;
+    param->idx[0].rel_addr = param->idx[1].rel_addr = NULL;
+
+    if (priv->sm51 && (register_type == WINED3D_SM4_RT_RESOURCE || register_type == WINED3D_SM4_RT_SAMPLER))
+    {
+        unsigned int id, binding;
+
+        /* Descriptor arrays remain unsupported. The D3D12 frontend may only
+         * hand us a proven specialization with an immediate single binding. */
+        if (order != 2 || (token & 0x7fc00000u) || end - *ptr < 2)
+            return FALSE;
+        id = *(*ptr)++;
+        binding = *(*ptr)++;
+        if (register_type == WINED3D_SM4_RT_RESOURCE)
+        {
+            if (binding >= ARRAY_SIZE(priv->resources) || !priv->resources[binding].defined
+                    || priv->resources[binding].id != id)
+                return FALSE;
+        }
+        else if (binding >= ARRAY_SIZE(priv->samplers) || !priv->samplers[binding].defined
+                || priv->samplers[binding].id != id)
+            return FALSE;
+        param->idx[0].offset = binding;
+        param->idx[1].offset = ~0u;
+        map_register(priv, param);
+        return TRUE;
+    }
+
+    if (priv->sm51 && register_type == WINED3D_SM4_RT_CONSTBUFFER)
+    {
+        struct wined3d_shader_register_index indices[3];
+        unsigned int i, binding;
+
+        if (order != 3)
+            return FALSE;
+        for (i = 0; i < ARRAY_SIZE(indices); ++i)
+        {
+            unsigned int addressing = (token >> (WINED3D_SM4_ADDRESSING_SHIFT0 + 3 * i)) & 7;
+            if ((i < 2 && addressing) || (addressing != 0 && addressing != 2 && addressing != 3)
+                    || !shader_sm4_read_reg_idx(priv, ptr, end, addressing, &indices[i]))
+                return FALSE;
+        }
+        binding = indices[1].offset;
+        if (binding >= ARRAY_SIZE(priv->constant_buffers) || !priv->constant_buffers[binding].defined
+                || priv->constant_buffers[binding].id != indices[0].offset)
+        {
+            WARN("Invalid SM5.1 constant-buffer ID %u, binding %u.\n", indices[0].offset, binding);
+            return FALSE;
+        }
+        param->idx[0] = indices[1];
+        param->idx[1] = indices[2];
+        map_register(priv, param);
+        return TRUE;
+    }
+
+    if (priv->sm51 && order > 2)
+        return FALSE;
 
     if (order < 1)
         param->idx[0].offset = ~0U;
     else
     {
         DWORD addressing = (token & WINED3D_SM4_ADDRESSING_MASK0) >> WINED3D_SM4_ADDRESSING_SHIFT0;
+        if (priv->sm51 && ((token >> WINED3D_SM4_ADDRESSING_SHIFT0) & 7) != addressing)
+            return FALSE;
+        if (priv->sm51 && addressing == 1)
+            return FALSE;
         if (!(shader_sm4_read_reg_idx(priv, ptr, end, addressing, &param->idx[0])))
         {
             ERR("Failed to read register index.\n");
@@ -1507,6 +1791,10 @@ static BOOL shader_sm4_read_param(struct wined3d_sm4_data *priv, const DWORD **p
     else
     {
         DWORD addressing = (token & WINED3D_SM4_ADDRESSING_MASK1) >> WINED3D_SM4_ADDRESSING_SHIFT1;
+        if (priv->sm51 && ((token >> WINED3D_SM4_ADDRESSING_SHIFT1) & 7) != addressing)
+            return FALSE;
+        if (priv->sm51 && addressing == 1)
+            return FALSE;
         if (!(shader_sm4_read_reg_idx(priv, ptr, end, addressing, &param->idx[1])))
         {
             ERR("Failed to read register index.\n");
@@ -1547,6 +1835,8 @@ static BOOL shader_sm4_read_param(struct wined3d_sm4_data *priv, const DWORD **p
 
             default:
                 FIXME("Unhandled dimension %#x.\n", dimension);
+                if (priv->sm51)
+                    return FALSE;
                 break;
         }
     }
@@ -1564,6 +1854,8 @@ static BOOL shader_sm4_read_src_param(struct wined3d_sm4_data *priv, const DWORD
     if (*ptr >= end)
     {
         WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+        if (priv->sm51)
+            priv->invalid = TRUE;
         return FALSE;
     }
     token = **ptr;
@@ -1571,6 +1863,8 @@ static BOOL shader_sm4_read_src_param(struct wined3d_sm4_data *priv, const DWORD
     if (!shader_sm4_read_param(priv, ptr, end, data_type, &src_param->reg, &src_param->modifiers))
     {
         ERR("Failed to read parameter.\n");
+        if (priv->sm51)
+            priv->invalid = TRUE;
         return FALSE;
     }
 
@@ -1600,6 +1894,11 @@ static BOOL shader_sm4_read_src_param(struct wined3d_sm4_data *priv, const DWORD
 
             default:
                 FIXME("Unhandled swizzle type %#x.\n", swizzle_type);
+                if (priv->sm51)
+                {
+                    priv->invalid = TRUE;
+                    return FALSE;
+                }
                 break;
         }
     }
@@ -1616,6 +1915,8 @@ static BOOL shader_sm4_read_dst_param(struct wined3d_sm4_data *priv, const DWORD
     if (*ptr >= end)
     {
         WARN("Invalid ptr %p >= end %p.\n", *ptr, end);
+        if (priv->sm51)
+            priv->invalid = TRUE;
         return FALSE;
     }
     token = **ptr;
@@ -1623,16 +1924,21 @@ static BOOL shader_sm4_read_dst_param(struct wined3d_sm4_data *priv, const DWORD
     if (!shader_sm4_read_param(priv, ptr, end, data_type, &dst_param->reg, &modifier))
     {
         ERR("Failed to read parameter.\n");
+        if (priv->sm51)
+            priv->invalid = TRUE;
         return FALSE;
     }
 
-    if (modifier != WINED3DSPSM_NONE)
+    if (modifier != WINED3DSPSM_NONE || (priv->sm51 && dst_param->reg.type == WINED3DSPR_CONSTBUFFER))
     {
         ERR("Invalid source modifier %#x on destination register.\n", modifier);
+        if (priv->sm51)
+            priv->invalid = TRUE;
         return FALSE;
     }
 
-    dst_param->write_mask = (token & WINED3D_SM4_WRITEMASK_MASK) >> WINED3D_SM4_WRITEMASK_SHIFT;
+    dst_param->write_mask = (token & WINED3D_SM4_DIMENSION_MASK) == WINED3D_SM4_DIMENSION_SCALAR
+            ? WINED3DSP_WRITEMASK_0 : (token & WINED3D_SM4_WRITEMASK_MASK) >> WINED3D_SM4_WRITEMASK_SHIFT;
     dst_param->modifiers = 0;
     dst_param->shift = 0;
 
@@ -1716,6 +2022,7 @@ static void shader_sm4_read_instruction(void *data, const DWORD **ptr, struct wi
     DWORD precise;
 
     list_move_head(&priv->src_free, &priv->src);
+    priv->invalid = FALSE;
 
     if (*ptr >= priv->end)
     {
@@ -1726,8 +2033,12 @@ static void shader_sm4_read_instruction(void *data, const DWORD **ptr, struct wi
 
     opcode_token = *(*ptr)++;
     opcode = opcode_token & WINED3D_SM4_OPCODE_MASK;
+    if (priv->sm51 && (opcode_token & 0x700))
+        goto fail;
 
     len = ((opcode_token & WINED3D_SM4_INSTRUCTION_LENGTH_MASK) >> WINED3D_SM4_INSTRUCTION_LENGTH_SHIFT);
+    if (priv->sm51)
+        len = (opcode_token >> WINED3D_SM4_INSTRUCTION_LENGTH_SHIFT) & 0x7f;
     if (!len)
     {
         if (remaining < 2)
@@ -1779,6 +2090,47 @@ static void shader_sm4_read_instruction(void *data, const DWORD **ptr, struct wi
 
     if (opcode_info->read_opcode_func)
     {
+        if (priv->sm51)
+        {
+            /* Only the supported VS/PS declaration forms are decoded.
+             * Descriptor ranges must never reach the SM5.0 resource readers. */
+            switch (opcode)
+            {
+                case WINED3D_SM4_OP_DCL_CONSTANT_BUFFER:
+                case WINED3D_SM4_OP_DCL_RESOURCE:
+                case WINED3D_SM4_OP_DCL_SAMPLER:
+                case WINED3D_SM4_OP_DCL_INPUT:
+                case WINED3D_SM4_OP_DCL_INPUT_SGV:
+                case WINED3D_SM4_OP_DCL_INPUT_SIV:
+                case WINED3D_SM4_OP_DCL_INPUT_PS:
+                case WINED3D_SM4_OP_DCL_INPUT_PS_SGV:
+                case WINED3D_SM4_OP_DCL_INPUT_PS_SIV:
+                case WINED3D_SM4_OP_DCL_OUTPUT:
+                case WINED3D_SM4_OP_DCL_OUTPUT_SIV:
+                case WINED3D_SM4_OP_DCL_INDEX_RANGE:
+                case WINED3D_SM4_OP_IF:
+                case WINED3D_SM4_OP_BREAKC:
+                case WINED3D_SM4_OP_CONTINUEC:
+                case WINED3D_SM4_OP_RETC:
+                case WINED3D_SM4_OP_DISCARD:
+                    break;
+                case WINED3D_SM4_OP_DCL_TEMPS:
+                    if (len != 1) goto fail;
+                    break;
+                case WINED3D_SM4_OP_DCL_INDEXABLE_TEMP:
+                    if (len != 3) goto fail;
+                    break;
+                case WINED3D_SM4_OP_DCL_GLOBAL_FLAGS:
+                    if (len) goto fail;
+                    break;
+                case WINED3D_SM4_OP_SHADER_DATA:
+                    if (!len) goto fail;
+                    break;
+                default:
+                    WARN("Unsupported SM5.1 declaration/opcode %#x.\n", opcode);
+                    goto fail;
+            }
+        }
         opcode_info->read_opcode_func(ins, opcode, opcode_token, p, len, priv);
     }
     else
@@ -1788,6 +2140,8 @@ static void shader_sm4_read_instruction(void *data, const DWORD **ptr, struct wi
         previous_token = opcode_token;
         while (previous_token & WINED3D_SM4_INSTRUCTION_MODIFIER && p != *ptr)
             shader_sm4_read_instruction_modifier(previous_token = *p++, ins);
+        if (priv->sm51 && (previous_token & WINED3D_SM4_INSTRUCTION_MODIFIER))
+            goto fail;
 
         ins->flags = (opcode_token & WINED3D_SM4_INSTRUCTION_FLAGS_MASK) >> WINED3D_SM4_INSTRUCTION_FLAGS_SHIFT;
         if (ins->flags & WINED3D_SM4_INSTRUCTION_FLAG_SATURATE)
@@ -1818,8 +2172,12 @@ static void shader_sm4_read_instruction(void *data, const DWORD **ptr, struct wi
                 return;
             }
         }
+        if (priv->sm51 && p != *ptr)
+            goto fail;
     }
 
+    if (priv->invalid)
+        ins->handler_idx = WINED3DSIH_TABLE_SIZE;
     return;
 
 fail:

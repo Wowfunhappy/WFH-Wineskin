@@ -241,6 +241,7 @@
 @ cdecl wined3d_shader_resource_view_decref(ptr)
 @ cdecl wined3d_shader_resource_view_get_parent(ptr)
 @ cdecl wined3d_shader_resource_view_incref(ptr)
+@ cdecl wined3d_shader_resource_view_set_component_mapping(ptr ptr)
 
 @ cdecl wined3d_state_create(ptr ptr long ptr)
 @ cdecl wined3d_state_destroy(ptr)
@@ -407,3 +408,4 @@
 @ cdecl vkd3d_shader_scan(ptr ptr)
 @ cdecl vkd3d_shader_serialize_dxbc(long ptr ptr ptr)
 @ cdecl vkd3d_shader_serialize_root_signature(ptr ptr ptr)
+@ cdecl wined3d_sm4_get_instruction_operand_count(long ptr ptr)

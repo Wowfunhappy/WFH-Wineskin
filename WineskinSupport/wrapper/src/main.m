@@ -45,16 +45,16 @@ static BOOL CommandAsControl(NSDictionary *config)
     return config[kCommandAsControlKey] ? [config[kCommandAsControlKey] boolValue] : YES;
 }
 static NSString *const kWineDebugKey = @"WineDebug";
-/* The highest DirectX version the wrapper offers its program: 11 unless set to 10 or 9. A program that can
-   draw with several picks the highest it finds, which is not always the one that runs best here; this is
-   the choice a command line option of the program's own (-force-d3d9) otherwise makes. See
+/* The highest DirectX version the wrapper offers its program: 11 unless set to 12, 10 or 9. A program that
+   can draw with several picks the highest it finds, which is not always the one that runs best here; this
+   is the choice a command line option of the program's own (-force-d3d9) otherwise makes. See
    ApplyRegistryOptions(). */
 static NSString *const kMaxDirectXKey = @"MaxDirectX";
 
 static int MaxDirectX(NSDictionary *config)
 {
     int version = [config[kMaxDirectXKey] intValue];
-    return version == 9 || version == 10 ? version : 11;
+    return version == 9 || version == 10 || version == 12 ? version : 11;
 }
 
 /* On unless set off: a fullscreen program's window goes full screen in a Space of its own, and its
@@ -573,8 +573,9 @@ static void KillWine(Wrapper *w)
 
    The highest DirectX version (MaxDirectX) is wined3d's MaxDirectXVersion there (see
    wined3d_get_max_directx_version()): set to 10 or 9, the versions of Direct3D above it make no device on
-   the graphics card, as Direct3D 12 makes none on this one, and the program draws with a version that is
-   left if it can. At 11 the value is deleted. */
+   the graphics card, and the program draws with a version that is left if it can. Set to 12, Direct3D 12
+   makes a device that draws through Direct3D 11's OpenGL renderer. At 11 the value is deleted, and
+   Direct3D 12 makes no device. */
 static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
 {
     NSString *reg = [NSString stringWithFormat:
@@ -592,7 +593,7 @@ static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
     int directX = MaxDirectX(w.config);
     reg = [reg stringByAppendingString:@"\n[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]\n"];
     reg = [reg stringByAppendingFormat:@"\"MaxDirectXVersion\"=%@\n",
-           directX < 11 ? [NSString stringWithFormat:@"dword:%08x", directX] : @"-"];
+           directX != 11 ? [NSString stringWithFormat:@"dword:%08x", directX] : @"-"];
     if (setDPI)
         reg = [reg stringByAppendingFormat:@"\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n\"LogPixels\"=dword:%08x\n",
                [w.config[kRetinaModeKey] boolValue] ? 192 : 96];
@@ -1553,7 +1554,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     y -= 30;
     [self label:@"Maximum supported DirectX:" frame:NSMakeRect(20, y, 190, 20) bold:NO];
     self.directXPopUp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(208, y - 3, 150, 26) pullsDown:NO];
-    for (NSNumber *version in @[ @11, @10, @9 ])
+    for (NSNumber *version in @[ @12, @11, @10, @9 ])
     {
         [self.directXPopUp addItemWithTitle:[NSString stringWithFormat:@"DirectX %@", version]];
         self.directXPopUp.lastItem.tag = version.intValue;
