@@ -48,6 +48,9 @@
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
 #include <os/lock.h>
+#include <mach/mach_time.h>
+#include <mach/mach.h>
+#include <mach/semaphore.h>
 
 #undef LoadResource
 #undef CompareString
@@ -75,6 +78,7 @@
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
+WINE_DECLARE_DEBUG_CHANNEL(audio_stats);
 
 struct coreaudio_stream
 {
@@ -90,6 +94,9 @@ struct coreaudio_stream
     AUDCLNT_SHAREMODE share;
     HANDLE event;
     HANDLE timer_thread;
+    /* WINESKIN: signalled when the device has taken frames of a playing
+     * render stream; unix_timer_loop() waits on it. */
+    semaphore_t wake;
 
     BOOL playing, please_quit;
     REFERENCE_TIME period;
@@ -102,7 +109,30 @@ struct coreaudio_stream
     INT32 getbuf_last;
     WAVEFORMATEX *fmt;
     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
+    /* WINESKIN: +audio_stats, see struct render_stats. */
+    struct render_stats
+    {
+        UINT32 callbacks, callback_frames, underruns, short_frames, min_held, max_held;
+        UINT32 writes, written_frames;
+        UINT64 last_write, max_write_gap, last_report;
+    } stats;
 };
+
+/* WINESKIN: +audio_stats traces, once a second from the thread that writes a
+ * playing render stream, what the device's callback found in that second:
+ * how often it ran and for how many frames, how often the stream held fewer
+ * frames than it asked for (an underrun, heard as a gap) and how many frames
+ * were missing, the fewest and most frames held when it ran, and the writes:
+ * their count, frames and the longest time between two. The callback only
+ * counts. */
+static UINT64 stats_ticks_to_us(UINT64 ticks)
+{
+    static mach_timebase_info_data_t timebase;
+
+    if(!timebase.denom)
+        mach_timebase_info(&timebase);
+    return ticks * timebase.numer / timebase.denom / 1000;
+}
 
 static ULONG_PTR zero_bits = 0;
 
@@ -444,10 +474,20 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
 {
     struct coreaudio_stream *stream = user;
     UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, chunk_frames, lcl_offs_bytes;
+    BOOL wake;
 
     os_unfair_lock_lock(&stream->lock);
 
     if(stream->playing){
+        ++stream->stats.callbacks;
+        stream->stats.callback_frames = nframes;
+        if(stream->held_frames < nframes){
+            ++stream->stats.underruns;
+            stream->stats.short_frames += nframes - stream->held_frames;
+        }
+        stream->stats.min_held = min(stream->stats.min_held, stream->held_frames);
+        stream->stats.max_held = max(stream->stats.max_held, stream->held_frames);
+
         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
         to_copy_frames = min(nframes, stream->held_frames);
         to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
@@ -478,7 +518,12 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
     if(nframes > to_copy_frames)
         ca_silence_buffer(data, stream, to_copy_frames, nframes - to_copy_frames);
 
+    wake = stream->playing && stream->timer_thread;
+
     os_unfair_lock_unlock(&stream->lock);
+
+    if(wake)
+        semaphore_signal(stream->wake);
 
     return noErr;
 }
@@ -1242,7 +1287,7 @@ static HRESULT get_device_sample_rate(AudioDeviceID dev_id, EDataFlow flow,
 static NTSTATUS unix_create_stream(void *args)
 {
     struct create_stream_params *params = args;
-    unsigned int min_period_frames, max_period_frames;
+    unsigned int min_period_frames, max_period_frames, device_period_frames, device_rate = 0;
     struct coreaudio_stream *stream;
     AURenderCallbackStruct input;
     OSStatus sc;
@@ -1254,6 +1299,8 @@ static NTSTATUS unix_create_stream(void *args)
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
+
+    semaphore_create(mach_task_self(), &stream->wake, SYNC_POLICY_FIFO, 0);
 
     stream->fmt = clone_format(params->fmt);
     if(!stream->fmt){
@@ -1278,9 +1325,18 @@ static NTSTATUS unix_create_stream(void *args)
                                                               &max_period_frames)))
         goto end;
 
-    stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
-    stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+    /* WINESKIN: the device's buffer is counted in frames at the device's own
+     * sample rate, the stream's period in frames at the stream's. Where they
+     * differ (a 44100 Hz stream on a 48000 Hz device) the device gets the
+     * period's length in its own frames, so it asks for a period of the
+     * stream each time the stream's client is woken to write one. */
+    if (FAILED(get_device_sample_rate(stream->dev_id, stream->flow, &device_rate)) || !device_rate)
+        device_rate = stream->fmt->nSamplesPerSec;
+    device_period_frames = muldiv(params->period, device_rate, 10000000);
+    device_period_frames = max(min_period_frames, min(device_period_frames, max_period_frames));
+    stream->period_frames = max(muldiv(device_period_frames, stream->fmt->nSamplesPerSec, device_rate), 1);
+    stream->period = muldiv(device_period_frames, 10000000, device_rate);
+    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, device_period_frames)))
         goto end;
 
     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
@@ -1342,6 +1398,17 @@ static NTSTATUS unix_create_stream(void *args)
         stream->cap_bufsize_frames = muldiv(params->duration, stream->dev_desc.mSampleRate, 10000000);
         stream->cap_buffer = malloc(stream->cap_bufsize_frames * stream->fmt->nBlockAlign);
     }
+    TRACE_(audio_stats)("stream %p on %s (%s, %s): %u Hz, %u channels, %u bits; asked for a period of %u us "
+            "and a buffer of %u us; the device's period is %u to %u frames; period %u frames, buffer %u "
+            "frames; the device's is set to %u frames at %u Hz; the audio unit takes %u Hz%s%s.\n", stream,
+            params->device,
+            stream->flow == eCapture ? "capture" : "render",
+            stream->share == AUDCLNT_SHAREMODE_EXCLUSIVE ? "exclusive" : "shared",
+            (unsigned int)stream->fmt->nSamplesPerSec, stream->fmt->nChannels, stream->fmt->wBitsPerSample,
+            (unsigned int)(params->period / 10), (unsigned int)(params->duration / 10), min_period_frames,
+            max_period_frames, stream->period_frames, stream->bufsize_frames, device_period_frames, device_rate,
+            (unsigned int)stream->dev_desc.mSampleRate, stream->mixer_unit ? ", through a mixer unit" : "",
+            stream->converter ? ", through a converter" : "");
     params->result = S_OK;
 
 end:
@@ -1367,6 +1434,7 @@ static NTSTATUS unix_release_stream( void *args )
 
     if(stream->timer_thread){
         stream->please_quit = TRUE;
+        semaphore_signal(stream->wake);
         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
         NtClose(stream->timer_thread);
     }
@@ -1375,6 +1443,7 @@ static NTSTATUS unix_release_stream( void *args )
         AudioOutputUnitStop(stream->unit);
         AudioComponentInstanceDispose(stream->unit);
     }
+    semaphore_destroy(mach_task_self(), stream->wake);
 
     if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
     if(stream->converter) AudioConverterDispose(stream->converter);
@@ -1703,10 +1772,21 @@ static NTSTATUS unix_get_current_padding(void *args)
     return STATUS_SUCCESS;
 }
 
+/* WINESKIN: wakes the stream's client to write or read a period. A playing
+ * render stream's client is woken when the device has just taken frames
+ * (ca_render_cb() signals "wake"), as Windows wakes it when the audio engine
+ * has: a client that tops its buffer up at each wake, or that writes only
+ * while little is queued (SDL), then always writes ahead of the device's
+ * next request. On a clock of its own the wake can fall just before the
+ * device's request every period; such a client finds its last write still
+ * queued, waits a period more and the device runs dry in between. Any other
+ * stream, and a render stream whose device asks for nothing for three
+ * periods, is woken a period after the last time. */
 static void unix_timer_loop(void *args)
 {
     struct coreaudio_stream *stream = args;
     LARGE_INTEGER delay, next, last;
+    mach_timespec_t timeout;
     int adjust;
 
     delay.QuadPart = -stream->period;
@@ -1715,6 +1795,20 @@ static void unix_timer_loop(void *args)
 
     while(!stream->please_quit){
         NtSetEvent(stream->event, NULL);
+
+        if(stream->flow == eRender && stream->playing){
+            timeout.tv_sec = stream->period * 3 / 10000000;
+            timeout.tv_nsec = (stream->period * 3 % 10000000) * 100;
+            semaphore_timedwait(stream->wake, timeout);
+            /* One wake for all the requests since the last. */
+            timeout.tv_sec = timeout.tv_nsec = 0;
+            while(semaphore_timedwait(stream->wake, timeout) == KERN_SUCCESS);
+            NtQueryPerformanceCounter(&last, NULL);
+            delay.QuadPart = -stream->period;
+            next.QuadPart = last.QuadPart + stream->period;
+            continue;
+        }
+
         NtDelayExecution(FALSE, &delay);
         NtQueryPerformanceCounter(&last, NULL);
 
@@ -1863,6 +1957,9 @@ static NTSTATUS unix_release_render_buffer(void *args)
 {
     struct release_render_buffer_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+    struct render_stats stats;
+    BOOL report = FALSE;
+    UINT64 now = 0;
     BYTE *buffer;
 
     os_unfair_lock_lock(&stream->lock);
@@ -1895,10 +1992,39 @@ static NTSTATUS unix_release_render_buffer(void *args)
         stream->written_frames += params->written_frames;
         stream->getbuf_last = 0;
 
+        if(TRACE_ON(audio_stats)){
+            now = mach_absolute_time();
+            ++stream->stats.writes;
+            stream->stats.written_frames += params->written_frames;
+            if(stream->stats.last_write && stream->playing)
+                stream->stats.max_write_gap = max(stream->stats.max_write_gap, now - stream->stats.last_write);
+            stream->stats.last_write = now;
+            if(!stream->stats.last_report){
+                stream->stats.last_report = now;
+                stream->stats.min_held = ~0u;
+            }else if(stats_ticks_to_us(now - stream->stats.last_report) >= 1000000){
+                stats = stream->stats;
+                report = TRUE;
+                memset(&stream->stats, 0, sizeof(stream->stats));
+                stream->stats.min_held = ~0u;
+                stream->stats.last_write = stream->stats.last_report = now;
+            }
+        }
+
         params->result = S_OK;
     }
 
     os_unfair_lock_unlock(&stream->lock);
+
+    if(report)
+        TRACE_(audio_stats)("stream %p, %u ms: %u callbacks of %u frames, %u UNDERRUNS (%u frames missing), "
+                "held %u to %u frames at a callback; %u writes of %u frames, longest gap %u us; "
+                "period %u frames, buffer %u frames, %u Hz.\n", stream,
+                (unsigned int)(stats_ticks_to_us(now - stats.last_report) / 1000), stats.callbacks,
+                stats.callback_frames, stats.underruns, stats.short_frames,
+                stats.min_held == ~0u ? 0 : stats.min_held, stats.max_held, stats.writes, stats.written_frames,
+                (unsigned int)stats_ticks_to_us(stats.max_write_gap), stream->period_frames,
+                stream->bufsize_frames, (unsigned int)stream->fmt->nSamplesPerSec);
 
     return STATUS_SUCCESS;
 }
