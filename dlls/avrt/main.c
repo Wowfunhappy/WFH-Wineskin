@@ -54,9 +54,62 @@ HANDLE WINAPI AvSetMmThreadCharacteristicsA(const char *name, DWORD *index)
     return ret;
 }
 
+/* WINESKIN: a thread that joins a multimedia task runs at the task's thread
+ * priority until it reverts: time critical for the audio tasks, whose threads
+ * the Multimedia Class Scheduler puts above every ordinary one, and highest
+ * for the others. The handle remembers the thread and the priority it had. */
+#define MM_TASK_MAGIC 0x6b73744d
+
+struct mm_task
+{
+    DWORD magic;
+    DWORD thread_id;
+    int previous_priority;
+    int task_priority;
+};
+
+static int mm_task_priority(const WCHAR *name)
+{
+    if (!wcsicmp(name, L"Pro Audio") || !wcsicmp(name, L"Audio"))
+        return THREAD_PRIORITY_TIME_CRITICAL;
+    return THREAD_PRIORITY_HIGHEST;
+}
+
+static struct mm_task *mm_task_from_handle(HANDLE handle)
+{
+    struct mm_task *task = handle;
+
+    if (!task || IsBadReadPtr(task, sizeof(*task)) || task->magic != MM_TASK_MAGIC
+            || task->thread_id != GetCurrentThreadId())
+        return NULL;
+    return task;
+}
+
+static HANDLE mm_task_join(const WCHAR *name)
+{
+    struct mm_task *task;
+
+    if (!(task = malloc(sizeof(*task))))
+    {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return NULL;
+    }
+    task->magic = MM_TASK_MAGIC;
+    task->thread_id = GetCurrentThreadId();
+    task->previous_priority = GetThreadPriority(GetCurrentThread());
+    task->task_priority = mm_task_priority(name);
+    if (task->previous_priority == THREAD_PRIORITY_ERROR_RETURN)
+        task->previous_priority = THREAD_PRIORITY_NORMAL;
+    if (task->previous_priority < task->task_priority)
+        SetThreadPriority(GetCurrentThread(), task->task_priority);
+    TRACE("Thread %04lx joins %s: priority %d -> %d.\n", task->thread_id, debugstr_w(name),
+            task->previous_priority, GetThreadPriority(GetCurrentThread()));
+    return task;
+}
+
 HANDLE WINAPI AvSetMmThreadCharacteristicsW(const WCHAR *name, DWORD *index)
 {
-    FIXME("(%s,%p): stub\n", debugstr_w(name), index);
+    TRACE("(%s,%p)\n", debugstr_w(name), index);
 
     if (!name)
     {
@@ -70,7 +123,7 @@ HANDLE WINAPI AvSetMmThreadCharacteristicsW(const WCHAR *name, DWORD *index)
         return NULL;
     }
 
-    return (HANDLE)0x12345678;
+    return mm_task_join(name);
 }
 
 BOOL WINAPI AvQuerySystemResponsiveness(HANDLE AvrtHandle, ULONG *value)
@@ -81,13 +134,48 @@ BOOL WINAPI AvQuerySystemResponsiveness(HANDLE AvrtHandle, ULONG *value)
 
 BOOL WINAPI AvRevertMmThreadCharacteristics(HANDLE AvrtHandle)
 {
-    FIXME("(%p): stub\n", AvrtHandle);
+    struct mm_task *task = mm_task_from_handle(AvrtHandle);
+
+    TRACE("(%p)\n", AvrtHandle);
+
+    if (!task)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    SetThreadPriority(GetCurrentThread(), task->previous_priority);
+    task->magic = 0;
+    free(task);
     return TRUE;
 }
 
 BOOL WINAPI AvSetMmThreadPriority(HANDLE AvrtHandle, AVRT_PRIORITY prio)
 {
-    FIXME("(%p)->(%u) stub\n", AvrtHandle, prio);
+    struct mm_task *task = mm_task_from_handle(AvrtHandle);
+    int priority;
+
+    TRACE("(%p)->(%d)\n", AvrtHandle, prio);
+
+    if (!task)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    /* Relative to the task's own priority, never below the one the thread came with. */
+    switch (prio)
+    {
+        case AVRT_PRIORITY_CRITICAL:
+        case AVRT_PRIORITY_HIGH:
+            priority = THREAD_PRIORITY_TIME_CRITICAL;
+            break;
+        case AVRT_PRIORITY_NORMAL:
+            priority = task->task_priority;
+            break;
+        default:
+            priority = THREAD_PRIORITY_ABOVE_NORMAL;
+            break;
+    }
+    SetThreadPriority(GetCurrentThread(), max(priority, task->previous_priority));
     return TRUE;
 }
 
@@ -117,7 +205,7 @@ HANDLE WINAPI AvSetMmMaxThreadCharacteristicsA(const char *task1, const char *ta
 
 HANDLE WINAPI AvSetMmMaxThreadCharacteristicsW(const WCHAR *task1, const WCHAR *task2, DWORD *index)
 {
-    FIXME("(%s,%s,%p): stub\n", debugstr_w(task1), debugstr_w(task2), index);
+    TRACE("(%s,%s,%p)\n", debugstr_w(task1), debugstr_w(task2), index);
 
     if (!task1 || task2)
     {
@@ -131,5 +219,5 @@ HANDLE WINAPI AvSetMmMaxThreadCharacteristicsW(const WCHAR *task1, const WCHAR *
         return NULL;
     }
 
-    return (HANDLE)0x12345678;
+    return mm_task_join(task1);
 }
