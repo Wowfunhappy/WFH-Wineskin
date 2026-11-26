@@ -61,8 +61,8 @@
 #include "winnls.h"
 #include "winreg.h"
 #include "winternl.h"
-#include "mmdeviceapi.h"
 #include "initguid.h"
+#include "mmdeviceapi.h"
 #include "audioclient.h"
 #include "devpkey.h"
 #include "wine/debug.h"
@@ -2128,6 +2128,22 @@ static NTSTATUS unix_get_prop_value(void *args)
             out->vt = VT_LPWSTR;
             out->pwszVal = params->buffer;
             ntdll_umbstowcs(buf, len, out->pwszVal, len);
+            params->result = S_OK;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* WINESKIN: the speakers of the device's preferred channel layout, or of
+     * its channel count. */
+    if(params->flow != eCapture && IsEqualPropertyKey(*prop, PKEY_AudioEndpoint_PhysicalSpeakers)){
+        const AudioDeviceID dev_id = dev_id_from_device(params->device);
+        PROPVARIANT *out = params->value;
+        DWORD channel_mask = 0;
+        WORD channels = 0;
+
+        if(SUCCEEDED(get_device_channel_mask(dev_id, eRender, &channels, &channel_mask)) && channel_mask){
+            out->vt = VT_UI4;
+            out->ulVal = channel_mask;
             params->result = S_OK;
             return STATUS_SUCCESS;
         }

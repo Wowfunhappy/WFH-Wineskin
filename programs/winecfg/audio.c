@@ -127,8 +127,14 @@ static BOOL load_device(IMMDevice *dev, struct DeviceInfo *info)
     }
 
     /* fallback to stereo */
-    if(info->speaker_config == -1)
-        info->speaker_config = 2;
+    if(info->speaker_config == -1){
+        for(i = 0; speaker_configs[i].text_id != 0; ++i){
+            if(speaker_configs[i].speaker_mask == KSAUDIO_SPEAKER_STEREO){
+                info->speaker_config = i;
+                break;
+            }
+        }
+    }
 
     IPropertyStore_Release(ps);
 
