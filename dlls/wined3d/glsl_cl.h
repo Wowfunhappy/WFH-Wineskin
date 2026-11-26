@@ -455,6 +455,15 @@ static bool shader_cl_resource_is_array(enum wined3d_shader_resource_type type)
             || type == WINED3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY || type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY;
 }
 
+/* Whether the last coordinate of a view of resource type "type" selects a
+ * layer of an array image: an array's index, or the slice of a 3D view, which
+ * is on an array image where the device's OpenCL has no
+ * cl_khr_3d_image_writes (cl_get_texture_view()). */
+static bool shader_cl_resource_is_layered(enum wined3d_shader_resource_type type)
+{
+    return shader_cl_resource_is_array(type) || type == WINED3D_SHADER_RESOURCE_TEXTURE_3D;
+}
+
 /* The image coordinate for the shader coordinate in "c" (an int4 or a float4)
  * of a view of resource type "type", on an image of "kind". */
 static void shader_cl_append_image_coord(struct wined3d_string_buffer *buffer, enum wined3d_shader_resource_type type,
@@ -464,8 +473,8 @@ static void shader_cl_append_image_coord(struct wined3d_string_buffer *buffer, e
     unsigned int coord_size = resource_type_info[type].coord_size;
     char layer[64];
 
-    /* The layer within the image: the view's first, plus the shader's array index. */
-    if (shader_cl_resource_is_array(type))
+    /* The layer within the image: the view's first, plus the shader's array index or slice. */
+    if (shader_cl_resource_is_layered(type))
         sprintf(layer, "%s.%c + (%s)%s.s4", c, "xyzw"[coord_size - 1], t, info);
     else
         sprintf(layer, "(%s)%s.s4", t, info);
@@ -525,7 +534,7 @@ static void shader_cl_append_words_index(struct wined3d_string_buffer *buffer, e
     unsigned int coord_size = resource_type_info[type].coord_size;
     char layer[64];
 
-    if (shader_cl_resource_is_array(type))
+    if (shader_cl_resource_is_layered(type))
         sprintf(layer, "((uint)%s.%c + %s.s4)", c, "xyzw"[coord_size - 1], info);
     else
         sprintf(layer, "%s.s4", info);

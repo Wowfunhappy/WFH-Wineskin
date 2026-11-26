@@ -477,7 +477,8 @@ static bool cl_gl_format_shareable(GLenum internal)
  * in step with it (wined3d_texture.content_serial) copies the level to the
  * shadow first, and a dispatch that writes the shadow copies it back. The
  * copies are draws (texture_copy_gl.c); a level OpenGL can't draw to gets
- * the shadow back through a pixel buffer, which waits for the GPU. */
+ * the shadow back through a pixel buffer, which waits for the GPU.
+ * WINESKIN_CL_SHADOW_PBO=1 fills every shadow through a pixel buffer. */
 struct cl_shadow
 {
     struct list entry;
@@ -581,14 +582,16 @@ static void cl_shadow_destroy(struct wined3d_context_gl *context_gl, struct cl_s
 
 /* The shadow of a level of "texture_gl"; "image_target" is a cube face's target. */
 static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, struct wined3d_texture_gl *texture_gl,
-        GLuint source, GLenum image_target, unsigned int level)
+        GLuint source, GLenum image_target, unsigned int level, GLenum target)
 {
     const struct wined3d_format *format = texture_gl->t.resource.format;
+    const struct wined3d_format_gl *format_gl = wined3d_format_gl(format);
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     unsigned int width, height, depth;
     struct cl_shadow *shadow;
-    GLenum target;
 
+    if (!target)
+        target = texture_gl->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_2D : texture_gl->target;
     width = wined3d_texture_get_level_width(&texture_gl->t, level);
     height = wined3d_texture_get_level_height(&texture_gl->t, level);
     if (texture_gl->target == GL_TEXTURE_3D)
@@ -602,7 +605,7 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     LIST_FOR_EACH_ENTRY(shadow, &cl_shadows, struct cl_shadow, entry)
     {
         if (shadow->device == context_gl->c.device && shadow->source == source
-                && shadow->image_target == image_target && shadow->level == level)
+                && shadow->image_target == image_target && shadow->level == level && shadow->target == target)
         {
             if (shadow->width == width && shadow->height == height && shadow->depth == depth)
             {
@@ -618,6 +621,7 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     if (!(shadow = calloc(1, sizeof(*shadow))))
         return NULL;
     shadow->device = context_gl->c.device;
+    shadow->no_draw[1] = !!getenv("WINESKIN_CL_SHADOW_PBO");
     shadow->source = source;
     shadow->source_target = texture_gl->target;
     shadow->image_target = image_target;
@@ -625,10 +629,17 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     shadow->width = width;
     shadow->height = height;
     shadow->depth = depth;
-    target = texture_gl->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_2D : texture_gl->target;
     shadow->target = target;
 
-    if (format->depth_size)
+    if (cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false)))
+    {
+        /* A shadow of another target than the texture's keeps its format. */
+        shadow->internal = wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false);
+        shadow->format = shadow->upload_format = format_gl->format;
+        shadow->type = format_gl->type;
+        shadow->texel_size = format->byte_count;
+    }
+    else if (format->depth_size)
     {
         shadow->internal = GL_R32F;
         shadow->format = GL_DEPTH_COMPONENT;
@@ -660,8 +671,11 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
         shadow->texel_size = 8;
     }
 
-    wined3d_gl_texel_format_from_internal(&shadow->texel, shadow->internal);
     wined3d_gl_texel_format_from_format(&shadow->source_texel, format);
+    if (shadow->internal == wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false))
+        shadow->texel = shadow->source_texel;
+    else
+        wined3d_gl_texel_format_from_internal(&shadow->texel, shadow->internal);
 
     TRACE("Creating a %ux%ux%u shadow (internal format %#x) of level %u of texture %u (%s).\n",
             width, height, depth, shadow->internal, level, source, debug_d3dformat(format->id));
@@ -810,6 +824,43 @@ static void cl_copy_back_shadows(struct wined3d_context_gl *context_gl)
     }
 }
 
+/* +d3d_cl: what OpenGL reads back from a 2D depth level and from its shadow after a fill. */
+static void cl_shadow_trace_fill(struct wined3d_context_gl *context_gl, const struct cl_shadow *shadow, bool drawn)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int count = shadow->width * shadow->height, i, pass, nonzero[2] = {0, 0};
+    float *texels[2], sample[2][3] = {{0.0f}};
+
+    if (shadow->format != GL_DEPTH_COMPONENT || shadow->target != GL_TEXTURE_2D
+            || shadow->source_target != GL_TEXTURE_2D || !count)
+        return;
+    if (!(texels[0] = calloc(count, 2 * sizeof(float))))
+        return;
+    texels[1] = texels[0] + count;
+
+    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, shadow->source);
+    gl_info->gl_ops.gl.p_glGetTexImage(GL_TEXTURE_2D, shadow->level, GL_DEPTH_COMPONENT, GL_FLOAT, texels[0]);
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, shadow->name);
+    gl_info->gl_ops.gl.p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, texels[1]);
+    for (pass = 0; pass < 2; ++pass)
+    {
+        for (i = 0; i < count; ++i)
+            nonzero[pass] += texels[pass][i] != 0.0f;
+        sample[pass][0] = texels[pass][0];
+        sample[pass][1] = texels[pass][count / 2 + shadow->width / 2];
+        sample[pass][2] = texels[pass][count - 1];
+    }
+    TRACE("Shadow %u of level %u of texture %u filled by a %s, OpenGL error %#x: the level reads "
+            "%.4f %.4f %.4f (%u of %u texels not zero), the shadow %.4f %.4f %.4f (%u not zero).\n",
+            shadow->name, shadow->level, shadow->source, drawn ? "draw" : "pixel buffer",
+            gl_info->gl_ops.gl.p_glGetError(), sample[0][0], sample[0][1], sample[0][2], nonzero[0], count,
+            sample[1][0], sample[1][1], sample[1][2], nonzero[1]);
+    free(texels[0]);
+    context_invalidate_compute_state(&context_gl->c, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
+    context_invalidate_state(&context_gl->c, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
+}
+
 static void cl_shadow_copy_gl(struct wined3d_context_gl *context_gl, struct cl_shadow *shadow,
         struct wined3d_texture_gl *texture_gl, bool to_shadow)
 {
@@ -862,7 +913,11 @@ static void cl_shadow_copy_gl(struct wined3d_context_gl *context_gl, struct cl_s
                 break;
         }
         if (layer == layers)
+        {
+            if (to_shadow && TRACE_ON(d3d_cl))
+                cl_shadow_trace_fill(context_gl, shadow, true);
             return;
+        }
         shadow->no_draw[to_shadow] = true;
         WARN("The shadow of level %u of texture %u (%s) is copied %s through a pixel buffer, "
                 "which waits for the GPU.\n", shadow->level, shadow->source,
@@ -910,6 +965,8 @@ static void cl_shadow_copy_gl(struct wined3d_context_gl *context_gl, struct cl_s
     context_invalidate_compute_state(&context_gl->c, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
     context_invalidate_state(&context_gl->c, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
     checkGLcall("shadow texture copy");
+    if (to_shadow && TRACE_ON(d3d_cl))
+        cl_shadow_trace_fill(context_gl, shadow, false);
 }
 
 /* WINESKIN: OpenGL objects whose deletion waits for OpenCL work (unix_cl_forget's "deferred"):
@@ -1084,6 +1141,7 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     struct wined3d_texture *texture = &texture_gl->t;
     unsigned int level = desc->u.texture.level_idx, layers;
     enum wined3d_cl_image_dim dim;
+    bool volume, layered, shareable;
 
     memset(view, 0, sizeof(*view));
     view->texture_gl = texture_gl;
@@ -1115,21 +1173,33 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
             return false;
     }
 
+    /* Kernels write a 3D texture where OpenCL lacks cl_khr_3d_image_writes
+     * (Intel's for HD Graphics 5000) through a 2D array shadow, a layer for
+     * each slice of the level. */
+    volume = dim == WINED3D_CL_IMAGE_3D;
+    layered = volume && uav && !(cl_caps.caps & WINED3D_CL_CAP_3D_WRITES);
+    if (layered)
+        dim = WINED3D_CL_IMAGE_2D_ARRAY;
+
     view->kind = WINED3D_CL_IMAGE_KIND(dim, cl_texture_channel(texture));
-    if (!cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture->resource,
-            wined3d_format_gl(texture->resource.format), false)))
+    shareable = cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture->resource,
+            wined3d_format_gl(texture->resource.format), false));
+    if (layered || !shareable)
     {
         if (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
         {
             FIXME("Unhandled multisample format %s.\n", debug_d3dformat(texture->resource.format->id));
             return false;
         }
-        if (!(view->shadow = cl_get_shadow(context_gl, texture_gl, view->name, view->target, level)))
+        if (!(view->shadow = cl_get_shadow(context_gl, texture_gl, view->name, view->target, level,
+                layered ? GL_TEXTURE_2D_ARRAY : 0)))
             return false;
         view->name = view->shadow->name;
         view->target = view->shadow->target;
         view->level = 0;
-        if (view->shadow->internal == GL_RGBA32UI)
+        if (shareable)
+            ;
+        else if (view->shadow->internal == GL_RGBA32UI)
             view->kind = WINED3D_CL_IMAGE_KIND(dim, WINED3D_CL_CHANNEL_UINT);
         else if (view->shadow->internal == GL_RGBA32I)
             view->kind = WINED3D_CL_IMAGE_KIND(dim, WINED3D_CL_CHANNEL_INT);
@@ -1138,7 +1208,7 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     }
     view->info[0] = wined3d_texture_get_level_width(texture, level);
     view->info[1] = wined3d_texture_get_level_height(texture, level);
-    if (dim == WINED3D_CL_IMAGE_3D)
+    if (volume)
     {
         unsigned int depth = wined3d_texture_get_level_depth(texture, level);
 

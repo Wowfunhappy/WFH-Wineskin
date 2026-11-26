@@ -508,14 +508,19 @@ extern void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum text
 
 /* Whether a kernel reads the depth OpenGL rendered into a texture, through
  * an image2d_t with normalised coordinates, as wined3d's kernels read it
- * (shader_cl_image_type() and shader_cl_ld() in glsl_cl.h). The texture's
- * quadrants are cleared to four depths, and each is read at a texel centre.
+ * (shader_cl_image_type() and shader_cl_ld() in glsl_cl.h). The quadrants
+ * of the texture, DEPTH_CHECK_SIZE texels wide and high, are cleared to four
+ * depths, and each is read at a texel centre.
  * A depth texture shares as an image of CL_DEPTH channel order, which OpenCL
  * C reads as an image2d_depth_t (cl_khr_depth_images); NVIDIA's OpenCL on
  * 10.9 reads it as an image2d_t, and its image2d_depth_t reads the wrong
- * texel (~/WineskinTests/d3d11tools/probe/cldepth.c). Intel's for HD Graphics
- * 5000 returns 0 either way (~/WineskinTests/probe-air). */
-static BOOL test_depth_read(struct cl_device_context *ctx, GLuint texture, BOOL stencil, cl_mem mem)
+ * texel (~/WineskinTests/d3d11tools/probe/cldepth.c). The image is made
+ * after the depth is rendered, as a dispatch makes it (cl_register()):
+ * Intel's OpenCL for HD Graphics 5000 reads 0 from such an image of a 64x64
+ * texture, and the depth from one of a 4x4 texture
+ * (~/WineskinTests/probe-air). */
+#define DEPTH_CHECK_SIZE 64
+static BOOL test_depth_read(struct cl_device_context *ctx, GLuint texture, BOOL stencil)
 {
     static const char source[] =
         "__constant sampler_t s = CLK_NORMALIZED_COORDS_TRUE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;\n"
@@ -534,7 +539,7 @@ static BOOL test_depth_read(struct cl_device_context *ctx, GLuint texture, BOOL 
     BOOL ok = FALSE;
     cl_program program;
     cl_kernel kernel;
-    cl_mem out;
+    cl_mem mem, out;
     GLuint fbo;
     cl_int err;
     int i;
@@ -555,7 +560,8 @@ static BOOL test_depth_read(struct cl_device_context *ctx, GLuint texture, BOOL 
     glEnable(GL_SCISSOR_TEST);
     for (i = 0; i < 4; ++i)
     {
-        glScissor(i & 1 ? 2 : 0, i & 2 ? 2 : 0, 2, 2);
+        glScissor(i & 1 ? DEPTH_CHECK_SIZE / 2 : 0, i & 2 ? DEPTH_CHECK_SIZE / 2 : 0,
+                DEPTH_CHECK_SIZE / 2, DEPTH_CHECK_SIZE / 2);
         glClearDepth(depths[i]);
         glClear(GL_DEPTH_BUFFER_BIT);
     }
@@ -571,8 +577,13 @@ static BOOL test_depth_read(struct cl_device_context *ctx, GLuint texture, BOOL 
     glDepthMask(old_mask ? GL_TRUE : GL_FALSE);
     glClearDepth(old_clear);
 
-    if (!(program = clCreateProgramWithSource(ctx->context, 1, &src, NULL, &err)))
+    if (!(mem = clCreateFromGLTexture(ctx->context, CL_MEM_READ_WRITE, GL_TEXTURE_2D, 0, texture, &err)))
         return FALSE;
+    if (!(program = clCreateProgramWithSource(ctx->context, 1, &src, NULL, &err)))
+    {
+        clReleaseMemObject(mem);
+        return FALSE;
+    }
     if (!clBuildProgram(program, 1, &ctx->device, NULL, NULL, NULL)
             && (kernel = clCreateKernel(program, "k", &err)))
     {
@@ -600,13 +611,14 @@ static BOOL test_depth_read(struct cl_device_context *ctx, GLuint texture, BOOL 
         clReleaseKernel(kernel);
     }
     clReleaseProgram(program);
+    clReleaseMemObject(mem);
     TRACE("Depth read through OpenCL: %.4f %.4f %.4f %.4f (expected 0.125 0.375 0.625 0.875).\n",
             result[0], result[1], result[2], result[3]);
     return ok;
 }
 
 /* Which of the formats OpenCL makes images of: each is tried on a 4x4 OpenGL
- * texture, made and deleted on the host with the current context's bindings
+ * texture (DEPTH_CHECK_SIZE wide and high for a depth format), made and deleted on the host with the current context's bindings
  * and the state its tests change restored. Drivers differ: the OpenCL
  * specification lists RGBA, BGRA and, with OpenCL 1.2, R and RG formats, and
  * each driver adds some of its own. A depth format counts only if a kernel
@@ -679,10 +691,11 @@ static UINT64 test_shareable_formats(struct cl_device_context *ctx, const struct
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         while (glGetError());
-        glTexImage2D(GL_TEXTURE_2D, 0, f->internal, 4, 4, 0, f->format, f->type, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, f->internal, f->depth ? DEPTH_CHECK_SIZE : 4, f->depth ? DEPTH_CHECK_SIZE : 4,
+                0, f->format, f->type, NULL);
         if (!glGetError() && (mem = clCreateFromGLTexture(ctx->context, CL_MEM_READ_WRITE, GL_TEXTURE_2D, 0, texture, &err)))
         {
-            if (!f->depth || test_depth_read(ctx, texture, f->format != GL_DEPTH_COMPONENT, mem))
+            if (!f->depth || test_depth_read(ctx, texture, f->format != GL_DEPTH_COMPONENT))
                 mask |= (UINT64)1 << i;
             else
                 TRACE("OpenCL reads no depth from internal format %#x.\n", f->internal);
@@ -741,7 +754,8 @@ static NTSTATUS cl_init(void *args)
         params->caps |= WINED3D_CL_CAP_DEPTH_IMAGES;
     if (strstr(extensions, "cl_khr_gl_msaa_sharing"))
         params->caps |= WINED3D_CL_CAP_MSAA_IMAGES;
-    if (strstr(extensions, "cl_khr_3d_image_writes"))
+    /* WINESKIN_CL_NO_3D_WRITES=1: as a device without the extension. */
+    if (strstr(extensions, "cl_khr_3d_image_writes") && !getenv("WINESKIN_CL_NO_3D_WRITES"))
         params->caps |= WINED3D_CL_CAP_3D_WRITES;
     TRACE("Work group size %u, local memory %u, caps %#x.\n",
             params->max_work_group_size, params->local_mem_size, params->caps);

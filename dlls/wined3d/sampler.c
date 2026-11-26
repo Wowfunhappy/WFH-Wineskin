@@ -22,6 +22,7 @@
 #include "wined3d_vk.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
+WINE_DECLARE_DEBUG_CHANNEL(d3d_srgb);
 
 ULONG CDECL wined3d_sampler_incref(struct wined3d_sampler *sampler)
 {
@@ -430,8 +431,10 @@ void wined3d_sampler_gl_bind(struct wined3d_sampler_gl *sampler_gl, unsigned int
     if (texture_gl)
         texture_gl_apply_base_level(texture_gl, &sampler_gl->s.desc, gl_info);
 
-    /* WINESKIN: where a sampler object's sRGB decode setting is ignored, the
-     * texture's says it (Direct3D 9's D3DSAMP_SRGBTEXTURE). */
+    /* WINESKIN: where a newly bound sampler object's sRGB decode setting is
+     * ignored, the texture's parameter says it too: the change of a texture
+     * parameter makes the driver take the setting (Direct3D 9's
+     * D3DSAMP_SRGBTEXTURE). */
     if (texture_gl && (gl_info->quirks & WINED3D_QUIRK_SAMPLER_SRGB_DECODE_IGNORED)
             && (context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL)
             && !sampler_gl->s.desc.srgb_decode != !texture_gl->texture_rgb.sampler_desc.srgb_decode)
@@ -440,5 +443,26 @@ void wined3d_sampler_gl_bind(struct wined3d_sampler_gl *sampler_gl, unsigned int
                 sampler_gl->s.desc.srgb_decode ? GL_DECODE_EXT : GL_SKIP_DECODE_EXT);
         checkGLcall("set sRGB decode");
         texture_gl->texture_rgb.sampler_desc.srgb_decode = sampler_gl->s.desc.srgb_decode;
+    }
+
+    /* +d3d_srgb: what OpenGL holds for the unit's texture and sampler object. */
+    if (TRACE_ON(d3d_srgb) && texture_gl && gl_info->supported[EXT_TEXTURE_SRGB_DECODE]
+            && gl_info->supported[ARB_SAMPLER_OBJECTS])
+    {
+        GLint active = 0, bound_sampler = 0, texture_decode = 0, sampler_decode = 0, internal = 0;
+
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_SAMPLER_BINDING, &bound_sampler);
+        gl_info->gl_ops.gl.p_glGetTexParameteriv(texture_gl->target, GL_TEXTURE_SRGB_DECODE_EXT, &texture_decode);
+        if (texture_gl->target == GL_TEXTURE_2D)
+            gl_info->gl_ops.gl.p_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &internal);
+        GL_EXTCALL(glGetSamplerParameteriv(sampler_gl->name, GL_TEXTURE_SRGB_DECODE_EXT, &sampler_decode));
+        while (gl_info->gl_ops.gl.p_glGetError());
+        TRACE_(d3d_srgb)("unit %u (active %u): texture %u, internal format %#x, decode parameter %#x (tracked %u); "
+                "sampler %u (bound %d), wants decode %u, decode parameter %#x; quirks %#x, sRGB control %u.\n",
+                unit, active - GL_TEXTURE0, texture_gl->texture_rgb.name, internal, texture_decode,
+                texture_gl->texture_rgb.sampler_desc.srgb_decode, sampler_gl->name, bound_sampler,
+                sampler_gl->s.desc.srgb_decode, sampler_decode, gl_info->quirks,
+                !!(context_gl->c.d3d_info->wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL));
     }
 }

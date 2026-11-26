@@ -30,6 +30,7 @@
 #include "wined3d_gl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
+WINE_DECLARE_DEBUG_CHANNEL(d3d_srgb);
 
 struct wined3d_gl_copy_program
 {
@@ -642,16 +643,18 @@ static void gl_check_state_compare(const struct wined3d_gl_info *gl_info,
     }
 }
 
-/* Whether a sampler object's GL_TEXTURE_SRGB_DECODE_EXT governs sampling, as
- * EXT_texture_sRGB_decode says. Intel's OpenGL on 10.9 (HD Graphics 5000)
- * decodes whatever the sampler object says (~/WineskinTests/probe-air);
- * there the texture's own parameter has to say it. Draws a texel of 0x80 in
- * an SRGB8_ALPHA8 texture, whose texture parameter decodes, through a sampler
- * object that skips decoding, into an RGBA8 target: 0x80 when the sampler
- * object governs, 0x37 when it doesn't. Runs on the adapter's capability
- * context (fixup_extensions()), whose bindings, viewport and sRGB write state
- * it restores: the format checks that follow draw with its vertex array.
- * WINESKIN_NO_DRIVER_CHECKS=1 skips it. */
+/* Whether the GL_TEXTURE_SRGB_DECODE_EXT of the sampler object bound for a
+ * draw governs its sampling, as EXT_texture_sRGB_decode says. Intel's OpenGL
+ * on 10.9 (HD Graphics 5000) keeps decoding as the sampler object of the
+ * texture's first draw said when another sampler object is bound, until a
+ * parameter of the texture changes (~/WineskinTests/probe-air); there the
+ * texture's own parameter is set to match. Draws a texel of 0x80 in an
+ * SRGB8_ALPHA8 texture through a sampler object that decodes, then through
+ * one that skips decoding, into an RGBA8 target: 0x80 from the second draw
+ * when its sampler object governs, 0x37 when it doesn't. Runs on the
+ * adapter's capability context (fixup_extensions()), whose bindings, viewport
+ * and sRGB write state it restores: the format checks that follow draw with
+ * its vertex array. WINESKIN_NO_DRIVER_CHECKS=1 skips it. */
 bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
 {
     static const char vs_source[] =
@@ -672,9 +675,9 @@ bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
     GLint old_vao = 0, old_program = 0, old_fbo = 0, old_texture = 0, old_sampler = 0, old_viewport[4];
     GLint old_active = GL_TEXTURE0;
     GLint state[ARRAY_SIZE(gl_check_state)][4];
-    GLuint textures[2], fbo, sampler, vao, program, vs, fs;
+    GLuint textures[2], fbo, sampler, decoding_sampler, vao, program, vs, fs;
     GLboolean old_srgb;
-    BYTE result[4] = {0};
+    BYTE first[4] = {0}, result[4] = {0};
     GLint status = 0;
     bool works;
 
@@ -713,7 +716,11 @@ bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
     GL_EXTCALL(glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
     GL_EXTCALL(glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
     GL_EXTCALL(glSamplerParameteri(sampler, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT));
-    GL_EXTCALL(glBindSampler(0, sampler));
+    GL_EXTCALL(glGenSamplers(1, &decoding_sampler));
+    GL_EXTCALL(glSamplerParameteri(decoding_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+    GL_EXTCALL(glSamplerParameteri(decoding_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+    GL_EXTCALL(glSamplerParameteri(decoding_sampler, GL_TEXTURE_SRGB_DECODE_EXT, GL_DECODE_EXT));
+    GL_EXTCALL(glBindSampler(0, decoding_sampler));
     GL_EXTCALL(glGenVertexArrays(1, &vao));
     GL_EXTCALL(glBindVertexArray(vao));
 
@@ -734,10 +741,16 @@ bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
         gl_info->gl_ops.gl.p_glViewport(0, 0, 1, 1);
         gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
         gl_info->gl_ops.gl.p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        gl_info->gl_ops.gl.p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, first);
+        GL_EXTCALL(glBindSampler(0, sampler));
+        gl_info->gl_ops.gl.p_glDrawArrays(GL_TRIANGLES, 0, 3);
         gl_info->gl_ops.gl.p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, result);
     }
     works = !(vs && fs && status) || result[0] >= 0x7f;
-    TRACE("Sampling 0x80 through a sampler object that skips sRGB decoding gives %#x.\n", result[0]);
+    TRACE_(d3d_srgb)("Sampling 0x80 through a sampler object that decodes sRGB gives %#x, "
+            "then through one that skips decoding %#x.\n", first[0], result[0]);
+    TRACE("Sampling 0x80 through a sampler object that decodes sRGB gives %#x, "
+            "then through one that skips decoding %#x.\n", first[0], result[0]);
 
     GL_EXTCALL(glUseProgram(old_program));
     GL_EXTCALL(glDeleteProgram(program));
@@ -749,6 +762,7 @@ bool wined3d_gl_sampler_srgb_decode_works(const struct wined3d_gl_info *gl_info)
     GL_EXTCALL(glDeleteVertexArrays(1, &vao));
     GL_EXTCALL(glBindSampler(0, old_sampler));
     GL_EXTCALL(glDeleteSamplers(1, &sampler));
+    GL_EXTCALL(glDeleteSamplers(1, &decoding_sampler));
     gl_info->fbo_ops.glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
     gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
     gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_2D, old_texture);
