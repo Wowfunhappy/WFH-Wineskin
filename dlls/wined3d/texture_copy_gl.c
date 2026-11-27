@@ -49,6 +49,10 @@ struct wined3d_gl_copy_state
 {
     struct list programs;
     GLuint vs, sampler;
+    /* The program of wined3d_context_gl_copy_stencil(), and the location of its "bit". */
+    GLuint stencil_program;
+    GLint stencil_bit;
+    bool stencil_checked, stencil_failed;
 };
 
 void wined3d_gl_texel_format_from_format(struct wined3d_gl_texel_format *texel, const struct wined3d_format *format)
@@ -447,6 +451,8 @@ void wined3d_device_gl_destroy_copy_state(struct wined3d_device_gl *device_gl, s
             GL_EXTCALL(glDeleteProgram(program->id));
         free(program);
     }
+    if (state->stencil_program)
+        GL_EXTCALL(glDeleteProgram(state->stencil_program));
     GL_EXTCALL(glDeleteShader(state->vs));
     GL_EXTCALL(glDeleteSamplers(1, &state->sampler));
     checkGLcall("destroy copy state");
@@ -604,6 +610,114 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
             GL_TEXTURE_2D, 0, 0);
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
     checkGLcall("copy texels");
+
+    return status == GL_FRAMEBUFFER_COMPLETE;
+}
+
+static GLuint copy_get_stencil_program(struct wined3d_context_gl *context_gl, struct wined3d_gl_copy_state *state)
+{
+    static const char fs_source[] =
+        "#version 330\n"
+        "uniform int bit;\n"
+        "layout(location = 0) out uvec4 dst;\n"
+        "void main()\n"
+        "{\n"
+        "    dst = uvec4(0u, uint(bit), 0u, 0u);\n"
+        "}\n";
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLint status = 0;
+    GLuint fs;
+
+    if (state->stencil_program || state->stencil_failed)
+        return state->stencil_program;
+    state->stencil_failed = true;
+    if (!(fs = copy_compile_shader(gl_info, GL_FRAGMENT_SHADER, fs_source)))
+        return 0;
+    state->stencil_program = GL_EXTCALL(glCreateProgram());
+    GL_EXTCALL(glAttachShader(state->stencil_program, state->vs));
+    GL_EXTCALL(glAttachShader(state->stencil_program, fs));
+    GL_EXTCALL(glLinkProgram(state->stencil_program));
+    GL_EXTCALL(glDeleteShader(fs));
+    GL_EXTCALL(glGetProgramiv(state->stencil_program, GL_LINK_STATUS, &status));
+    if (!status)
+    {
+        ERR("Failed to link the stencil copy program.\n");
+        print_glsl_info_log(gl_info, state->stencil_program, TRUE);
+        GL_EXTCALL(glDeleteProgram(state->stencil_program));
+        state->stencil_program = 0;
+        return 0;
+    }
+    state->stencil_bit = GL_EXTCALL(glGetUniformLocation(state->stencil_program, "bit"));
+    state->stencil_failed = false;
+    checkGLcall("create stencil copy program");
+    return state->stencil_program;
+}
+
+/* Copies the stencil of the "width" x "height" depth/stencil image "src" to
+ * the green channel of the RG8UI image "dst", for a shader resource view of
+ * the stencil without ARB_stencil_texturing: a shader can't read stencil
+ * there, but the stencil test can. "dst" is cleared, then each of eight
+ * draws ORs one bit into the texels whose stencil has it (the stencil test
+ * EQUAL with that bit as the mask, and the OR logic operation, which works on
+ * integer colour buffers). Context activation is done by the caller. */
+bool wined3d_context_gl_copy_stencil(struct wined3d_context_gl *context_gl, const struct wined3d_gl_copy_image *src,
+        const struct wined3d_gl_copy_image *dst, unsigned int width, unsigned int height)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    static const GLuint zero[4] = {0};
+    struct wined3d_gl_copy_state *state;
+    GLenum status;
+    GLuint program, fbo;
+    unsigned int i;
+
+    if (!(state = copy_get_state(context_gl)))
+        return false;
+    wined3d_context_gl_prepare_generated_draw(context_gl);
+    if (!(program = copy_get_stencil_program(context_gl, state)))
+        return false;
+    if (src->texture_gl)
+        copy_prepare_texture(context_gl, src->texture_gl);
+
+    fbo = copy_get_fbo(context_gl, 1);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    copy_attach(gl_info, GL_COLOR_ATTACHMENT0, dst);
+    copy_attach(gl_info, GL_DEPTH_STENCIL_ATTACHMENT, src);
+    gl_info->gl_ops.gl.p_glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    status = GL_FRAMEBUFFER_COMPLETE;
+    if (!state->stencil_checked && (status = gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER))
+            == GL_FRAMEBUFFER_COMPLETE)
+        state->stencil_checked = true;
+    if (status == GL_FRAMEBUFFER_COMPLETE)
+    {
+        GL_EXTCALL(glClearBufferuiv(GL_COLOR, 0, zero));
+        gl_info->gl_ops.gl.p_glEnable(GL_STENCIL_TEST);
+        gl_info->gl_ops.gl.p_glStencilMask(0);
+        gl_info->gl_ops.gl.p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        gl_info->gl_ops.gl.p_glEnable(GL_COLOR_LOGIC_OP);
+        gl_info->gl_ops.gl.p_glLogicOp(GL_OR);
+        gl_info->gl_ops.gl.p_glViewport(0, 0, width, height);
+        GL_EXTCALL(glUseProgram(program));
+        for (i = 0; i < 8; ++i)
+        {
+            gl_info->gl_ops.gl.p_glStencilFunc(GL_EQUAL, 1u << i, 1u << i);
+            GL_EXTCALL(glUniform1i(state->stencil_bit, 1 << i));
+            gl_info->gl_ops.gl.p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        gl_info->gl_ops.gl.p_glDisable(GL_COLOR_LOGIC_OP);
+        gl_info->gl_ops.gl.p_glDisable(GL_STENCIL_TEST);
+        gl_info->gl_ops.gl.p_glStencilMask(~0u);
+    }
+    else
+    {
+        WARN("Stencil copy from texture %u to %u: framebuffer status %#x.\n", src->name, dst->name, status);
+    }
+
+    GL_EXTCALL(glUseProgram(0));
+    wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
+    checkGLcall("copy stencil");
 
     return status == GL_FRAMEBUFFER_COMPLETE;
 }

@@ -255,22 +255,72 @@ HRESULT d3d12_gl_query_resolve_validate(struct d3d12_gl_device *device, ID3D12Qu
     return S_OK;
 }
 
+/* Results of queries the GPU has passed, written into CPU memory after the fact. */
+struct deferred_resolve
+{
+    struct d3d12_gl_device *device;
+    D3D12_QUERY_TYPE type;
+    UINT count;
+    ID3D11Query *queries[1];
+};
+
+static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, ID3D11Query *const *queries,
+        UINT count, BYTE *results);
+
+static void deferred_resolve_complete(void *context, BYTE *cpu)
+{
+    struct deferred_resolve *resolve = context;
+    UINT i;
+    query_results(resolve->device, resolve->type, resolve->queries, resolve->count, cpu);
+    for (i = 0; i < resolve->count; ++i)
+        if (resolve->queries[i]) ID3D11Query_Release(resolve->queries[i]);
+    free(resolve);
+}
+
 HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type,
         UINT start, UINT count, ID3D12Resource *buffer, UINT64 offset)
 {
     struct gl_query_heap *heap = query_heap_from_iface(iface);
+    struct deferred_resolve *resolve;
     UINT size = query_result_size(type), i;
     BYTE *results;
+    HRESULT hr;
+
+    /* A readback buffer receives the results once the GPU has passed them, without waiting here. */
+    if ((resolve = calloc(1, FIELD_OFFSET(struct deferred_resolve, queries[count]))))
+    {
+        resolve->device = device;
+        resolve->type = type;
+        resolve->count = count;
+        for (i = 0; i < count; ++i)
+            if ((resolve->queries[i] = heap->queries[start + i])) ID3D11Query_AddRef(resolve->queries[i]);
+        if (d3d12_gl_readback_callback(device, buffer, offset, deferred_resolve_complete, resolve)) return S_OK;
+        for (i = 0; i < count; ++i)
+            if (resolve->queries[i]) ID3D11Query_Release(resolve->queries[i]);
+        free(resolve);
+    }
+    if (!(results = calloc(count, size))) return E_OUTOFMEMORY;
+    hr = query_results(device, type, heap->queries + start, count, results);
+    if (SUCCEEDED(hr)) hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset,
+            results, (UINT64)count * size);
+    free(results);
+    return hr;
+}
+
+static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, ID3D11Query *const *queries,
+        UINT count, BYTE *results)
+{
+    UINT size = query_result_size(type), i;
     HRESULT hr = S_OK;
 
-    if (!(results = calloc(count, size))) return E_OUTOFMEMORY;
     for (i = 0; i < count && SUCCEEDED(hr); ++i)
     {
-        ID3D11Query *query = heap->queries[start + i];
+        ID3D11Query *query = queries[i];
         BYTE *result = results + (SIZE_T)i * size;
         D3D11_QUERY_DESC desc;
 
         /* A query that was never issued resolves to zero. */
+        memset(result, 0, size);
         if (!query) continue;
         ID3D11Query_GetDesc(query, &desc);
         if (desc.Query != native_query_type(type)) continue;
@@ -319,9 +369,6 @@ HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *
             }
         }
     }
-    if (SUCCEEDED(hr)) hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset,
-            results, (UINT64)count * size);
-    free(results);
     return hr;
 }
 

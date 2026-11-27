@@ -18,7 +18,11 @@
  * - unordered access views of a level other than the first, when a graphics
  *   shader reads them as a texture (shader_glsl_declare_image_emulation). An
  *   unordered access view gets its texture the first time a draw uses it:
- *   OpenCL kernels use the texture itself.
+ *   OpenCL kernels use the texture itself;
+ * - views of the stencil of a depth/stencil texture without
+ *   ARB_stencil_texturing (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT):
+ *   their texture is RG8UI with the stencil in green, written through the
+ *   stencil test (wined3d_context_gl_copy_stencil()).
  *
  * A depth view's texture has the texture's depth format; it holds no stencil.
  *
@@ -48,6 +52,9 @@ struct wined3d_gl_view_copy
     unsigned int level_idx, level_count, layer_idx, layer_count;
     struct wined3d_gl_texel_format texture_format, view_format;
     bool reinterpret;
+    /* The view reads the stencil of a depth/stencil texture: its texture is RG8UI, the stencil in green
+     * (wined3d_context_gl_copy_stencil()). */
+    bool stencil;
     /* The texture's content_serial the view's texture was copied at. */
     uint32_t serial;
     bool loaded;
@@ -76,6 +83,12 @@ static bool view_is_depth(const struct wined3d_texture_gl *texture_gl)
     const struct wined3d_format *format = texture_gl->t.resource.format;
 
     return format->depth_size || format->stencil_size;
+}
+
+static bool view_reads_stencil(const struct wined3d_texture_gl *texture_gl, const struct wined3d_format *view_format)
+{
+    return texture_gl->t.resource.format->stencil_size && (view_format->id == WINED3DFMT_X24_TYPELESS_G8_UINT
+            || view_format->id == WINED3DFMT_X32_TYPELESS_G8X24_UINT);
 }
 
 bool wined3d_gl_view_needs_copy(const struct wined3d_gl_info *gl_info, const struct wined3d_texture_gl *texture_gl,
@@ -111,6 +124,8 @@ bool wined3d_gl_view_needs_copy(const struct wined3d_gl_info *gl_info, const str
             return false;
     }
     if (view_reinterprets(texture_gl, view_format))
+        return true;
+    if (view_reads_stencil(texture_gl, view_format) && !gl_info->supported[ARB_STENCIL_TEXTURING])
         return true;
     return view_target != texture_gl->target || desc->u.texture.layer_idx
             || desc->u.texture.layer_count != texture_gl->t.layer_count;
@@ -150,7 +165,11 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
         copy->layer_count = desc->u.texture.layer_count;
     }
     wined3d_gl_texel_format_from_format(&copy->texture_format, texture_gl->t.resource.format);
-    if (view_is_depth(texture_gl))
+    if ((copy->stencil = view_reads_stencil(texture_gl, view_format)))
+    {
+        wined3d_gl_texel_format_from_format(&copy->view_format, view_format);
+    }
+    else if (view_is_depth(texture_gl))
     {
         format_gl = wined3d_format_gl(texture_gl->t.resource.format);
         copy->view_format = copy->texture_format;
@@ -163,6 +182,12 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     internal = format_gl->internal;
     format = format_gl->format;
     type = format_gl->type;
+    if (copy->stencil)
+    {
+        internal = GL_RG8UI;
+        format = GL_RG_INTEGER;
+        type = GL_UNSIGNED_BYTE;
+    }
     if ((view_format->attrs & WINED3D_FORMAT_ATTR_COMPRESSED)
             || (texture_gl->t.resource.format_caps & WINED3D_FORMAT_CAP_DECOMPRESS))
     {
@@ -244,6 +269,13 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     context_release(&context_gl->c);
 }
 
+/* Whether the view's texture holds the stencil of a depth/stencil texture; OpenCL kernels read it in
+ * place of the texture (cl_compute.c). */
+bool wined3d_gl_view_copy_holds_stencil(const struct wined3d_gl_view *view)
+{
+    return view->copy && view->copy->stencil;
+}
+
 void wined3d_gl_view_destroy_copy(const struct wined3d_gl_view *view)
 {
     free(view->copy);
@@ -276,6 +308,14 @@ void wined3d_gl_view_load_copy(const struct wined3d_gl_view *view, struct wined3
         {
             src.layer = copy->layer_idx + j;
             dst.layer = j;
+            if (copy->stencil)
+            {
+                if (!wined3d_context_gl_copy_stencil(context_gl, &src, &dst,
+                        wined3d_texture_get_level_width(&texture_gl->t, src.level),
+                        wined3d_texture_get_level_height(&texture_gl->t, src.level)) && !copy->loaded)
+                    FIXME("View texture %u is not updated.\n", view->name);
+                continue;
+            }
             if (!wined3d_context_gl_copy_texels(context_gl, &src, &copy->texture_format, &dst, &copy->view_format,
                     wined3d_texture_get_level_width(&texture_gl->t, src.level),
                     view->target == GL_TEXTURE_1D || view->target == GL_TEXTURE_1D_ARRAY

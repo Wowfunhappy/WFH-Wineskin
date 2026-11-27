@@ -216,7 +216,8 @@ static void wined3d_context_gl_attach_gl_texture_fbo(struct wined3d_context_gl *
                 resource->object, resource->level);
     }
     else if (resource->target == GL_TEXTURE_1D_ARRAY || resource->target == GL_TEXTURE_2D_ARRAY
-            || resource->target == GL_TEXTURE_3D)
+            || resource->target == GL_TEXTURE_3D
+            || resource->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY) /* WINESKIN: one layer of it */
     {
         if (!gl_info->fbo_ops.glFramebufferTextureLayer)
         {
@@ -511,6 +512,12 @@ static void wined3d_context_gl_set_draw_buffer(struct wined3d_context_gl *contex
     *current_mask = new_mask;
 }
 
+/* WINESKIN: the depth slice a view of a 3D texture starts at; 0 for other views. */
+static unsigned int wined3d_rendertarget_view_depth_slice(const struct wined3d_rendertarget_view *view)
+{
+    return view->resource->type == WINED3D_RTYPE_TEXTURE_3D ? view->desc.u.texture.layer_idx : 0;
+}
+
 static inline void wined3d_context_gl_set_fbo_key_for_render_target(const struct wined3d_context_gl *context_gl,
         struct wined3d_fbo_entry_key *key, unsigned int idx, const struct wined3d_rendertarget_info *render_target,
         DWORD location)
@@ -554,6 +561,8 @@ static inline void wined3d_context_gl_set_fbo_key_for_render_target(const struct
 
     if (render_target->layer_count != 1)
         key->objects[idx].layer = WINED3D_ALL_LAYERS;
+    else if (resource->type == WINED3D_RTYPE_TEXTURE_3D) /* WINESKIN */
+        key->objects[idx].layer = render_target->depth_slice; /* WINESKIN */
 
     switch (location)
     {
@@ -3390,6 +3399,8 @@ BOOL wined3d_context_gl_apply_clear_state(struct wined3d_context_gl *context_gl,
                     context_gl->blit_targets[i].resource = rtv_gl->v.resource;
                     context_gl->blit_targets[i].sub_resource_idx = rtv_gl->v.sub_resource_idx;
                     context_gl->blit_targets[i].layer_count = rtv_gl->v.layer_count;
+                    context_gl->blit_targets[i].depth_slice /* WINESKIN */
+                            = wined3d_rendertarget_view_depth_slice(&rtv_gl->v);
                 }
                 if (rts[i] && rts[i]->format->id != WINED3DFMT_NULL)
                     rt_mask |= (1u << i);
@@ -3402,6 +3413,7 @@ BOOL wined3d_context_gl_apply_clear_state(struct wined3d_context_gl *context_gl,
                 ds_info.resource = dsv_gl->v.resource;
                 ds_info.sub_resource_idx = dsv_gl->v.sub_resource_idx;
                 ds_info.layer_count = dsv_gl->v.layer_count;
+                ds_info.depth_slice = wined3d_rendertarget_view_depth_slice(&dsv_gl->v); /* WINESKIN */
             }
 
             wined3d_context_gl_apply_fbo_state(context_gl, GL_FRAMEBUFFER, context_gl->blit_targets, &ds_info,
@@ -3555,6 +3567,8 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         context_gl->blit_targets[i].resource = view_gl->v.resource;
         context_gl->blit_targets[i].sub_resource_idx = view_gl->v.sub_resource_idx;
         context_gl->blit_targets[i].layer_count = view_gl->v.layer_count;
+        context_gl->blit_targets[i].depth_slice /* WINESKIN */
+                = wined3d_rendertarget_view_depth_slice(&view_gl->v);
 
         if (!color_location)
             color_location = view_gl->v.resource->draw_binding;
@@ -3567,6 +3581,7 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         ds_info.resource = view_gl->v.resource;
         ds_info.sub_resource_idx = view_gl->v.sub_resource_idx;
         ds_info.layer_count = view_gl->v.layer_count;
+        ds_info.depth_slice = wined3d_rendertarget_view_depth_slice(&view_gl->v); /* WINESKIN */
     }
 
     /* WINESKIN: the render target of a pixel shader whose stores are its

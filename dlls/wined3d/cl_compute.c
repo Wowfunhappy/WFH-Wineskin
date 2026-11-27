@@ -1620,6 +1620,22 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             wined3d_texture_load(texture_from_resource(view->resource), &context_gl->c, FALSE);
             if (cl_get_texture_view(context_gl, view->resource, &view->desc, false, &srv_images[i]))
             {
+                struct wined3d_gl_view *gl_view = &wined3d_shader_resource_view_gl(view)->gl_view; /* WINESKIN */
+
+                /* WINESKIN: a view of a depth/stencil texture's stencil reads the view's own texture, RG8UI with
+                 * the stencil in green (view_copy_gl.c); it holds the view's levels and layers from 0. */
+                if (wined3d_gl_view_copy_holds_stencil(gl_view)
+                        && gl_view->target == wined3d_texture_gl(texture_from_resource(view->resource))->target)
+                {
+                    wined3d_gl_view_load_copy(gl_view, context_gl);
+                    srv_images[i].shadow = NULL;
+                    srv_images[i].name = gl_view->name;
+                    srv_images[i].target = gl_view->target;
+                    srv_images[i].level = 0;
+                    srv_images[i].info[4] = 0;
+                    srv_images[i].kind = WINED3D_CL_IMAGE_KIND(WINED3D_CL_IMAGE_KIND_DIM(srv_images[i].kind),
+                            WINED3D_CL_CHANNEL_UINT);
+                }
                 key.srv[i] = srv_images[i].kind;
                 if (srv_images[i].shadow)
                     cl_shadow_copy(context_gl, srv_images[i].shadow, srv_images[i].texture_gl, true);

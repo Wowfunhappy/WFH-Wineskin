@@ -3934,16 +3934,11 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                     "int(gl_LocalInvocationIndex)", gl_info);
             break;
 
-        case WINED3DSPR_GSINSTID:
-        /* WINESKIN: vOutputControlPointID is a scalar register (shader_is_scalar()), read without a
-         * swizzle, so it is the variable itself, not the ivec2() that takes one without
+        /* WINESKIN: vOutputControlPointID and vGSInstanceID are scalar registers (shader_is_scalar()),
+         * read without a swizzle, so they are the variable itself, not the ivec2() that takes one without
          * ARB_shading_language_420pack (macOS); "R0.x = intBitsToFloat(ivec2(gl_InvocationID, 0))"
-         * does not compile. */
-        /* case WINED3DSPR_OUTPOINTID: */
-            shader_glsl_fixup_scalar_register_variable(register_name,
-                    "gl_InvocationID", gl_info);
-            break;
-
+         * and "float(uint(ivec2(gl_InvocationID, 0)).x)" do not compile. */
+        case WINED3DSPR_GSINSTID: /* WINESKIN */
         case WINED3DSPR_OUTPOINTID: /* WINESKIN */
             string_buffer_sprintf(register_name, "gl_InvocationID"); /* WINESKIN */
             break; /* WINESKIN */
@@ -5204,9 +5199,15 @@ static void shader_glsl_map2gl(const struct wined3d_shader_instruction *ins)
 
     write_mask = shader_glsl_append_dst(buffer, ins);
 
-    /* In D3D bits are numbered from the most significant bit. */
+    /* In D3D bits are numbered from the most significant bit. WINESKIN: and with no bit found the result
+     * is ~0u, as from findLSB(); 31 - findMSB() is then 32, which the second term turns into -1. */
     if (ins->handler_idx == WINED3DSIH_FIRSTBIT_HI || ins->handler_idx == WINED3DSIH_FIRSTBIT_SHI)
-        shader_addline(buffer, "31 - ");
+    {
+        shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
+        shader_addline(buffer, "(31 - findMSB(%s)) | -((31 - findMSB(%s)) >> 5));\n",
+                src_param.param_str, src_param.param_str);
+        return;
+    }
     shader_addline(buffer, "%s(", instruction);
 
     if (ins->src_count)
@@ -5231,19 +5232,41 @@ static void shader_glsl_float16(const struct wined3d_shader_instruction *ins)
     const char *fmt;
     unsigned int i;
 
+    char mask_char[6];
+    BOOL tmp_dst;
+
     fmt = ins->handler_idx == WINED3DSIH_F16TOF32
             ? "unpackHalf2x16(%s).x);\n" : "packHalf2x16(vec2(%s, 0.0)));\n";
+
+    /* WINESKIN: each component converts on its own, so when the destination is also the source, the results
+     * go through tmp0 and the components read later still see the source. */
+    tmp_dst = ins->dst[0].reg.type == ins->src[0].reg.type
+            && ins->dst[0].reg.idx[0].offset == ins->src[0].reg.idx[0].offset;
 
     dst = ins->dst[0];
     for (i = 0; i < 4; ++i)
     {
         dst.write_mask = ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << i);
-        if (!(write_mask = shader_glsl_append_dst_ext(ins->ctx->buffer, ins,
+        if (tmp_dst)
+        {
+            if (!(write_mask = shader_glsl_get_write_mask(&dst, mask_char)))
+                continue;
+            shader_addline(ins->ctx->buffer, "tmp0%s = %s(", mask_char,
+                    ins->handler_idx == WINED3DSIH_F16TOF32 ? "" : "uintBitsToFloat");
+        }
+        else if (!(write_mask = shader_glsl_append_dst_ext(ins->ctx->buffer, ins,
                 &dst, 0, dst.reg.data_type)))
             continue;
 
         shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src);
         shader_addline(ins->ctx->buffer, fmt, src.param_str);
+    }
+
+    if (tmp_dst)
+    {
+        shader_glsl_append_dst_ext(ins->ctx->buffer, ins, &ins->dst[0], 0, WINED3D_DATA_FLOAT);
+        shader_glsl_get_write_mask(&ins->dst[0], mask_char);
+        shader_addline(ins->ctx->buffer, "tmp0%s);\n", mask_char);
     }
 }
 
@@ -5290,7 +5313,10 @@ static void shader_glsl_bitwise_op(const struct wined3d_shader_instruction *ins)
         shader_addline(buffer, "%s(", instruction);
         for (j = 0; j < ins->src_count - 2; ++j)
             shader_addline(buffer, "%s, ", src[ins->src_count - j - 1].param_str);
-        shader_addline(buffer, "%s & 0x1f, %s & 0x1f));\n", src[1].param_str, src[0].param_str);
+        /* WINESKIN: D3D takes the bits that exist when offset + width passes bit 31; GLSL leaves that
+         * undefined. */
+        shader_addline(buffer, "%s & 0x1f, min(%s & 0x1f, 32 - (%s & 0x1f))));\n",
+                src[1].param_str, src[0].param_str, src[1].param_str);
     }
 
     if (tmp_dst)
@@ -10016,6 +10042,19 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
                 FIXME("Unhandled primitive type %s.\n", debug_d3dprimitivetype(args->primitive_type));
                 break;
         }
+    }
+    /* WINESKIN: a geometry shader's output layout is a point list or a strip; the pass-through shader for
+     * stream output from a vertex shader emits each list primitive as a strip of its own. */
+    switch (primitive_type)
+    {
+        case WINED3D_PT_LINELIST:
+            primitive_type = WINED3D_PT_LINESTRIP;
+            break;
+        case WINED3D_PT_TRIANGLELIST:
+            primitive_type = WINED3D_PT_TRIANGLESTRIP;
+            break;
+        default:
+            break;
     }
     shader_addline(buffer, "layout(%s, max_vertices = %u) out;\n",
             glsl_primitive_type_from_d3d(primitive_type), max_vertices);

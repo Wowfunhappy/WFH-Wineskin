@@ -653,6 +653,8 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
         const struct wined3d_gl_copy_image *src, const struct wined3d_gl_texel_format *src_format,
         const struct wined3d_gl_copy_image *dst, const struct wined3d_gl_texel_format *dst_format,
         unsigned int width, unsigned int height, bool reinterpret);
+bool wined3d_context_gl_copy_stencil(struct wined3d_context_gl *context_gl, const struct wined3d_gl_copy_image *src,
+        const struct wined3d_gl_copy_image *dst, unsigned int width, unsigned int height);
 void wined3d_context_gl_prepare_generated_draw(struct wined3d_context_gl *context_gl);
 
 /* WINESKIN: view_copy_gl.c */
@@ -662,6 +664,7 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
         const struct wined3d_view_desc *desc, const struct wined3d_format *view_format, GLenum view_target);
 void wined3d_gl_view_destroy_copy(const struct wined3d_gl_view *view);
 void wined3d_gl_view_load_copy(const struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl);
+bool wined3d_gl_view_copy_holds_stencil(const struct wined3d_gl_view *view);
 void wined3d_gl_view_copy_generate_mipmap(const struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl);
 void wined3d_gl_view_copy_set_current(const struct wined3d_gl_view *view);
 struct wined3d_unordered_access_view_gl;
@@ -674,6 +677,7 @@ struct wined3d_rendertarget_info
     struct wined3d_resource *resource;
     unsigned int sub_resource_idx;
     unsigned int layer_count;
+    unsigned int depth_slice; /* WINESKIN: the first depth slice of a view of a 3D texture */
 };
 
 struct wined3d_command_fence_gl

@@ -310,6 +310,7 @@ const char *vsir_opcode_get_name(enum vkd3d_shader_opcode op, const char *error)
         [VSIR_OP_EQU                             ] = "eq_unord",
         [VSIR_OP_EVAL_CENTROID                   ] = "eval_centroid",
         [VSIR_OP_EVAL_SAMPLE_INDEX               ] = "eval_sample_index",
+        [VSIR_OP_EVAL_SNAPPED                    ] = "eval_snapped", /* WINESKIN */
         [VSIR_OP_EXP                             ] = "exp",
         [VSIR_OP_EXPP                            ] = "expp",
         [VSIR_OP_F16TOF32                        ] = "f16tof32",
@@ -11866,6 +11867,7 @@ static bool vsir_src_is_masked(enum vkd3d_shader_opcode opcode, unsigned int src
          * (It's silent about EVAL_*, but presumably they behave the same way.) */
         case VSIR_OP_EVAL_CENTROID:
         case VSIR_OP_EVAL_SAMPLE_INDEX:
+        case VSIR_OP_EVAL_SNAPPED: /* WINESKIN */
         case VSIR_OP_SAMPLE_INFO:
         case VSIR_OP_SAMPLE_POS:
             return (src_idx == 0);
@@ -16246,6 +16248,7 @@ static bool vsir_instruction_has_side_effects(const struct vkd3d_shader_instruct
         case VSIR_OP_EQU:
         case VSIR_OP_EVAL_CENTROID:
         case VSIR_OP_EVAL_SAMPLE_INDEX:
+        case VSIR_OP_EVAL_SNAPPED: /* WINESKIN */
         case VSIR_OP_EXP:
         case VSIR_OP_EXPP:
         case VSIR_OP_F16TOF32:
@@ -18762,6 +18765,29 @@ static enum vkd3d_result sm5_lower_instruction(struct sm5_lowering *l, struct vs
                     && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &w, u, sm5_f32(1.0f))
                     && sm5_finish2(l, VSIR_OP_DIV, v, w);
             break;
+
+        case VSIR_OP_MSAD:
+        {
+            /* WineD3D has no msad: for each byte k, accum += ref_k ? |ref_k - src_k| : 0. */
+            struct vsir_src_operand acc = ins->src[2], r, d, n;
+            unsigned int k;
+
+            for (k = 0; k < 4 && ok; ++k)
+            {
+                ok = sm5_emit_op3(l, VSIR_OP_UBFE, VSIR_DATA_U32, &r, sm5_u32(8), sm5_u32(8 * k), a)
+                        && sm5_emit_op3(l, VSIR_OP_UBFE, VSIR_DATA_U32, &s, sm5_u32(8), sm5_u32(8 * k), b)
+                        && sm5_emit_op2(l, VSIR_OP_UMAX, VSIR_DATA_U32, &t, r, s)
+                        && sm5_emit_op2(l, VSIR_OP_UMIN, VSIR_DATA_U32, &u, r, s)
+                        && sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_U32, &u, u)
+                        && sm5_emit_op2(l, VSIR_OP_IADD, VSIR_DATA_U32, &d, t, u)
+                        && sm5_emit_op2(l, VSIR_OP_INE, VSIR_DATA_BOOL, &n, r, sm5_u32(0))
+                        && sm5_emit_op2(l, VSIR_OP_AND, VSIR_DATA_U32, &d, d, n);
+                if (ok && k < 3)
+                    ok = sm5_emit_op2(l, VSIR_OP_IADD, VSIR_DATA_U32, &acc, acc, d);
+            }
+            ok = ok && sm5_finish2(l, VSIR_OP_IADD, acc, d);
+            break;
+        }
 
         default:
             break;

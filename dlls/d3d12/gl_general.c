@@ -638,7 +638,7 @@ HRESULT d3d12_gl_general_compute_create(struct d3d12_gl_device *device, const D3
 }
 
 static HRESULT create_blend_state(struct d3d12_gl_device *device, const D3D12_BLEND_DESC *src, UINT rt_count,
-        ID3D11BlendState **out)
+        BOOL pixel_shader, ID3D11BlendState **out)
 {
     D3D11_BLEND_DESC1 desc1 = {0};
     ID3D11Device1 *device1;
@@ -657,7 +657,7 @@ static HRESULT create_blend_state(struct d3d12_gl_device *device, const D3D12_BL
         dst->DestBlend = dst->DestBlendAlpha = D3D11_BLEND_ZERO;
         dst->BlendOp = dst->BlendOpAlpha = D3D11_BLEND_OP_ADD;
         dst->LogicOp = D3D11_LOGIC_OP_NOOP;
-        dst->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        dst->RenderTargetWriteMask = pixel_shader ? D3D11_COLOR_WRITE_ENABLE_ALL : 0;
         if (i >= rt_count && src->IndependentBlendEnable) continue;
         if (rt->BlendEnable && rt->LogicOpEnable) return E_INVALIDARG;
         if (rt->BlendEnable && (rt->SrcBlend > D3D12_BLEND_INV_SRC1_ALPHA || rt->DestBlend > D3D12_BLEND_INV_SRC1_ALPHA
@@ -679,7 +679,8 @@ static HRESULT create_blend_state(struct d3d12_gl_device *device, const D3D12_BL
             dst->LogicOp = (D3D11_LOGIC_OP)rt->LogicOp;
             logic_op = TRUE;
         }
-        dst->RenderTargetWriteMask = rt->RenderTargetWriteMask;
+        /* Without a pixel shader nothing writes the render targets. */
+        dst->RenderTargetWriteMask = pixel_shader ? rt->RenderTargetWriteMask : 0;
     }
     if (SUCCEEDED(ID3D11Device_QueryInterface(device->d3d11_device, &IID_ID3D11Device1, (void **)&device1)))
     {
@@ -829,13 +830,15 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     if (FAILED(hr = ID3D11Device_CreateRasterizerState(device->d3d11_device, &rasterizer, &pipeline->rasterizer)))
         goto done;
 
-    if (FAILED(hr = create_blend_state(device, &desc->BlendState, rt_count, &pipeline->blend))) goto done;
+    if (FAILED(hr = create_blend_state(device, &desc->BlendState, rt_count, !!desc->PS.BytecodeLength,
+            &pipeline->blend))) goto done;
 
-    depth.DepthEnable = desc->DepthStencilState.DepthEnable && desc->DSVFormat != DXGI_FORMAT_UNKNOWN;
+    /* The depth buffer bound at draw time decides; a pipeline whose DSV format is unknown still tests it. */
+    depth.DepthEnable = desc->DepthStencilState.DepthEnable;
     depth.DepthWriteMask = depth.DepthEnable ? (D3D11_DEPTH_WRITE_MASK)desc->DepthStencilState.DepthWriteMask
             : D3D11_DEPTH_WRITE_MASK_ZERO;
     depth.DepthFunc = depth.DepthEnable ? (D3D11_COMPARISON_FUNC)desc->DepthStencilState.DepthFunc : D3D11_COMPARISON_ALWAYS;
-    depth.StencilEnable = desc->DepthStencilState.StencilEnable && desc->DSVFormat != DXGI_FORMAT_UNKNOWN;
+    depth.StencilEnable = desc->DepthStencilState.StencilEnable;
     depth.StencilReadMask = desc->DepthStencilState.StencilReadMask;
     depth.StencilWriteMask = desc->DepthStencilState.StencilWriteMask;
     depth.FrontFace.StencilFailOp = depth.FrontFace.StencilDepthFailOp = depth.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
@@ -899,23 +902,24 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buff
         return S_OK;
     }
     bytes = (UINT)min(min(size, (UINT64)cb_size), reference.size);
+    ++d3d12_gl_perf.general_cb_updates;
+    d3d12_gl_perf.general_cb_bytes += bytes;
     TRACE("constant buffer %p from %s: %s, buffer %p offset %#I64x, %u bytes.\n", cb, wine_dbgstr_longlong(address),
             reference.cpu_data ? "CPU" : "GPU", reference.buffer, reference.offset, bytes);
     hr = S_OK;
-    if (reference.cpu_data || bytes < cb_size)
+    if (reference.cpu_data)
     {
         if (!(zero = calloc(1, cb_size))) hr = E_OUTOFMEMORY;
         else
         {
-            if (reference.cpu_data) memcpy(zero, reference.cpu_data, bytes);
-            else hr = d3d12_gl_buffer_reference_read(device, &reference, 0, bytes, zero);
-            if (SUCCEEDED(hr)) ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb,
-                    0, NULL, zero, 0, 0);
+            memcpy(zero, reference.cpu_data, bytes);
+            ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, zero, 0, 0);
             free(zero);
         }
     }
     else if (reference.buffer)
     {
+        /* Only the view's bytes are copied: what a shader reads past a view's size is undefined. */
         box.left = (UINT)reference.offset;
         box.right = box.left + bytes;
         ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)cb, 0, 0, 0, 0,
@@ -949,6 +953,7 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
 
     *out = NULL;
     if (!address) return S_OK;
+    ++d3d12_gl_perf.general_views_created;
     if (FAILED(hr = d3d12_gl_buffer_reference_acquire(device, address, &reference))) return hr;
     if (!reference.buffer || reference.offset % element) { hr = E_NOTIMPL; goto done; }
     ID3D11Buffer_GetDesc(reference.buffer, &buffer_desc);
@@ -1051,10 +1056,16 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
     UINT last = pipeline->compute ? D3D12_GL_STAGE_CS : D3D12_GL_STAGE_PS;
     UINT stage, i, srv_count, sampler_count, cb_count, uav_count, uav_first = GENERAL_UAV_SLOTS;
     BOOL have_uavs = FALSE;
+    LONGLONG start = d3d12_gl_perf_ticks();
     HRESULT hr = S_OK;
 
+    ++d3d12_gl_perf.general_binds;
     memset(uavs, 0, sizeof(uavs));
     memset(writes, 0, sizeof(*writes));
+    /* The output-merger bindings come first: Direct3D 11 refuses a shader resource that is bound as a render
+     * target, so a draw's views are checked against its own targets, and a dispatch has none. */
+    ID3D11DeviceContext_OMSetRenderTargets(context, pipeline->compute ? 0 : rtv_count, pipeline->compute ? NULL : rtvs,
+            pipeline->compute ? NULL : dsv);
     for (i = 0; i < ARRAY_SIZE(counts); ++i) counts[i] = ~0u;
     for (stage = first; stage <= last; ++stage)
     {
@@ -1082,6 +1093,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     D3D12_DESCRIPTOR_HEAP_TYPE heap_type = heap_types[b->type];
                     if (!handle.ptr) continue;
                     handle.ptr += (UINT64)b->offset * d3d12_gl_descriptor_size(heap_type);
+                    ++d3d12_gl_perf.general_descriptor_reads;
                     if (FAILED(d3d12_gl_descriptor_read(device, handle, heap_type, &value)))
                     {
                         WARN("Stage %u slot %u: descriptor %#I64x is not in a heap.\n", stage, b->slot, handle.ptr);
@@ -1214,5 +1226,6 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         release_array(writes->counter_views, writes->counter_count);
         memset(writes, 0, sizeof(*writes));
     }
+    d3d12_gl_perf.general_bind_ticks += d3d12_gl_perf_ticks() - start;
     return hr;
 }

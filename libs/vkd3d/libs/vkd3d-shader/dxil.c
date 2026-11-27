@@ -376,6 +376,7 @@ enum dx_intrinsic_opcode
     DX_ISNAN                        =   8,
     DX_ISINF                        =   9,
     DX_ISFINITE                     =  10,
+    DX_ISNORMAL                     =  11, /* WINESKIN */
     DX_COS                          =  12,
     DX_SIN                          =  13,
     DX_TAN                          =  14,
@@ -405,6 +406,12 @@ enum dx_intrinsic_opcode
     DX_IMIN                         =  38,
     DX_UMAX                         =  39,
     DX_UMIN                         =  40,
+    /* WINESKIN */
+    DX_IMUL                         =  41,
+    DX_UMUL                         =  42,
+    DX_UDIV                         =  43,
+    DX_UADDC                        =  44,
+    DX_USUBB                        =  45,
     DX_FMAD                         =  46,
     DX_FMA                          =  47,
     DX_IMAD                         =  48,
@@ -444,6 +451,7 @@ enum dx_intrinsic_opcode
     DX_DERIV_COARSEY                =  84,
     DX_DERIV_FINEX                  =  85,
     DX_DERIV_FINEY                  =  86,
+    DX_EVAL_SNAPPED                 =  87, /* WINESKIN */
     DX_EVAL_SAMPLE_INDEX            =  88,
     DX_EVAL_CENTROID                =  89,
     DX_SAMPLE_INDEX                 =  90,
@@ -484,6 +492,10 @@ enum dx_intrinsic_opcode
     DX_WAVE_PREFIX_BIT_COUNT        = 136,
     DX_RAW_BUFFER_LOAD              = 139,
     DX_RAW_BUFFER_STORE             = 140,
+    /* WINESKIN */
+    DX_DOT2_ADD_HALF                = 162,
+    DX_DOT4_ADD_I8_PACKED           = 163,
+    DX_DOT4_ADD_U8_PACKED           = 164,
 };
 
 enum dxil_cast_code
@@ -2273,6 +2285,10 @@ static void dxil_recognise_well_known_struct(struct sm6_parser *dxil, struct sm6
 
         return;
     }
+
+    /* WINESKIN: the results of UAddc/USubb and IMul/UMul/UDiv (sm6_parser_emit_dx_two_results()). */
+    if (!strcmp(info->name, "dx.types.i32c") || !strcmp(info->name, "dx.types.twoi32"))
+        return;
 
     if (!strcmp(info->name, "dx.types.splitdouble"))
     {
@@ -4164,6 +4180,22 @@ static bool sm6_parser_declare_global(struct sm6_parser *sm6, const struct dxil_
 
     if (!(type = sm6_parser_get_type(sm6, record->operands[0])))
         return false;
+
+    /* WINESKIN: DXIL compiled without /Qstrip_reflect keeps a global for each resource and constant buffer:
+     * an external constant of structure type (or an array of them) without an initialiser, used only by the
+     * resource metadata, which takes the descriptors from elsewhere. It becomes an undefined value. */
+    if ((record->operands[1] & GLOBALVAR_FLAG_IS_CONSTANT) && !record->operands[2]
+            && (sm6_type_is_struct(type) || (sm6_type_is_array(type) && !sm6_type_is_scalar(type->u.array.elem_type))))
+    {
+        if (record->operands[1] & GLOBALVAR_FLAG_EXPLICIT_TYPE)
+            type = sm6_type_get_pointer_to_type(type, record->operands[1] >> GLOBALVAR_ADDRESS_SPACE_SHIFT, sm6);
+        dst = sm6_parser_get_current_value(sm6);
+        dst->type = type;
+        dst->value_type = VALUE_TYPE_UNDEFINED;
+        ++sm6->value_count;
+        return true;
+    }
+
     if (sm6_type_is_array(type))
     {
         if (!sm6_type_is_scalar(type->u.array.elem_type))
@@ -6189,6 +6221,7 @@ static void sm6_parser_emit_dx_eval_attrib(struct sm6_parser *sm6, enum dx_intri
     struct vkd3d_shader_instruction *ins;
     unsigned int row_index, column_index;
     struct vsir_src_operand *src_params;
+    struct vsir_operand offset;
 
     row_index = sm6_value_get_constant_uint(operands[0], sm6);
     column_index = sm6_value_get_constant_uint(operands[2], sm6);
@@ -6202,20 +6235,26 @@ static void sm6_parser_emit_dx_eval_attrib(struct sm6_parser *sm6, enum dx_intri
     }
 
     e = &signature->elements[row_index];
-    if (column_index >= VKD3D_VEC4_SIZE || !(e->mask & (1 << column_index)))
+    /* WINESKIN: the column is relative to the element's first component, as in loadInput. */
+    if (column_index >= VKD3D_VEC4_SIZE
+            || !((e->mask >> vsir_write_mask_get_component_idx(e->mask)) & (1 << column_index)))
     {
         vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
                 "Invalid input column index %u for an attribute evaluation.", column_index);
         return;
     }
 
+    /* WINESKIN: EvaluateAttributeSnapped takes its offset as an integer vector. */
+    if (op == DX_EVAL_SNAPPED && !sm6_parser_emit_composite_construct(sm6, &operands[3], 2, state, &offset))
+        return;
+
     if (!(ins = sm6_parser_add_function_instruction(sm6, state)))
         return;
 
-    vsir_instruction_init(ins, &sm6->p.location, (op == DX_EVAL_CENTROID)
-            ? VSIR_OP_EVAL_CENTROID : VSIR_OP_EVAL_SAMPLE_INDEX);
+    vsir_instruction_init(ins, &sm6->p.location, (op == DX_EVAL_CENTROID) ? VSIR_OP_EVAL_CENTROID
+            : (op == DX_EVAL_SNAPPED) ? VSIR_OP_EVAL_SNAPPED : VSIR_OP_EVAL_SAMPLE_INDEX);
 
-    if (!(src_params = instruction_src_params_alloc(ins, 1 + (op == DX_EVAL_SAMPLE_INDEX), sm6)))
+    if (!(src_params = instruction_src_params_alloc(ins, 1 + (op != DX_EVAL_CENTROID), sm6)))
     {
         vkd3d_shader_instruction_make_nop(ins);
         return;
@@ -6232,8 +6271,214 @@ static void sm6_parser_emit_dx_eval_attrib(struct sm6_parser *sm6, enum dx_intri
 
     if (op == DX_EVAL_SAMPLE_INDEX)
         src_param_init_from_value(&src_params[1], operands[3], 0, sm6);
+    else if (op == DX_EVAL_SNAPPED)
+        src_param_init_vector_from_reg(&src_params[1], &offset);
 
     if (!instruction_dst_param_init_ssa_scalar(ins, 0, sm6))
+        vkd3d_shader_instruction_make_nop(ins);
+}
+
+/* WINESKIN: intrinsics written as several instructions. An instruction "result = opcode(srcs)" with a new
+ * scalar SSA result. */
+static bool sm6_parser_emit_ssa_op(struct sm6_parser *dxil, struct function_emission_state *state,
+        enum vkd3d_shader_opcode opcode, enum vsir_data_type data_type, const struct vsir_src_operand *srcs,
+        unsigned int src_count, struct vsir_src_operand *result)
+{
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_src_operand *src_params;
+    struct vsir_dst_operand *dst;
+    unsigned int i, id;
+
+    if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
+        return false;
+    vsir_instruction_init(ins, &dxil->p.location, opcode);
+    if (!(src_params = instruction_src_params_alloc(ins, src_count, dxil))
+            || !(dst = instruction_dst_params_alloc(ins, 1, dxil)))
+    {
+        vkd3d_shader_instruction_make_nop(ins);
+        return false;
+    }
+    for (i = 0; i < src_count; ++i)
+        src_params[i] = srcs[i];
+    id = sm6_parser_alloc_ssa_id(dxil);
+    dst_param_init(dst);
+    vsir_operand_init_with_id(&dst->reg, VSIR_REGISTER_SSA, data_type, id);
+    src_param_init(result);
+    vsir_operand_init_with_id(&result->reg, VSIR_REGISTER_SSA, data_type, id);
+    return true;
+}
+
+/* WINESKIN: the current value as "opcode(srcs)", a scalar. */
+static void sm6_parser_emit_value_op(struct sm6_parser *dxil, struct function_emission_state *state,
+        enum vkd3d_shader_opcode opcode, const struct vsir_src_operand *srcs, unsigned int src_count)
+{
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_src_operand *src_params;
+    unsigned int i;
+
+    if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
+        return;
+    vsir_instruction_init(ins, &dxil->p.location, opcode);
+    if (!(src_params = instruction_src_params_alloc(ins, src_count, dxil)))
+    {
+        vkd3d_shader_instruction_make_nop(ins);
+        return;
+    }
+    for (i = 0; i < src_count; ++i)
+        src_params[i] = srcs[i];
+    if (!instruction_dst_param_init_ssa_scalar(ins, 0, dxil))
+        vkd3d_shader_instruction_make_nop(ins);
+}
+
+/* WINESKIN: IsNormal: FLT_MIN <= |x| < inf. */
+static void sm6_parser_emit_dx_isnormal(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    struct vsir_src_operand srcs[2], ge, lt;
+
+    src_param_init_from_value(&srcs[0], operands[0], 0, dxil);
+    srcs[0].modifiers = VKD3DSPSM_ABS;
+    src_param_make_constant_uint(&srcs[1], 0x00800000);
+    srcs[1].reg.data_type = VSIR_DATA_F32;
+    if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_GEO, VSIR_DATA_BOOL, srcs, 2, &ge))
+        return;
+    src_param_make_constant_uint(&srcs[1], 0x7f800000);
+    srcs[1].reg.data_type = VSIR_DATA_F32;
+    if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_LTO, VSIR_DATA_BOOL, srcs, 2, &lt))
+        return;
+    srcs[0] = ge;
+    srcs[1] = lt;
+    sm6_parser_emit_value_op(dxil, state, VSIR_OP_AND, srcs, 2);
+}
+
+/* WINESKIN: Dot4AddI8Packed and Dot4AddU8Packed: acc + the dot product of the four bytes of a and b, each
+ * sign- or zero-extended. Dot2AddHalf: acc + a.x * b.x + a.y * b.y. */
+static void sm6_parser_emit_dx_dot_add(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    enum vkd3d_shader_opcode bfe = op == DX_DOT4_ADD_I8_PACKED ? VSIR_OP_IBFE : VSIR_OP_UBFE;
+    struct vsir_src_operand srcs[3], acc, a, b;
+    unsigned int k;
+
+    src_param_init_from_value(&acc, operands[0], 0, dxil);
+
+    if (op == DX_DOT2_ADD_HALF)
+    {
+        src_param_init_from_value(&srcs[0], operands[1], 0, dxil);
+        src_param_init_from_value(&srcs[1], operands[3], 0, dxil);
+        srcs[2] = acc;
+        if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_MAD, VSIR_DATA_F32, srcs, 3, &acc))
+            return;
+        src_param_init_from_value(&srcs[0], operands[2], 0, dxil);
+        src_param_init_from_value(&srcs[1], operands[4], 0, dxil);
+        srcs[2] = acc;
+        sm6_parser_emit_value_op(dxil, state, VSIR_OP_MAD, srcs, 3);
+        return;
+    }
+
+    for (k = 0; k < 4; ++k)
+    {
+        src_param_make_constant_uint(&srcs[0], 8);
+        src_param_make_constant_uint(&srcs[1], 8 * k);
+        src_param_init_from_value(&srcs[2], operands[1], 0, dxil);
+        if (!sm6_parser_emit_ssa_op(dxil, state, bfe, VSIR_DATA_I32, srcs, 3, &a))
+            return;
+        src_param_init_from_value(&srcs[2], operands[2], 0, dxil);
+        if (!sm6_parser_emit_ssa_op(dxil, state, bfe, VSIR_DATA_I32, srcs, 3, &b))
+            return;
+        srcs[0] = a;
+        srcs[1] = b;
+        srcs[2] = acc;
+        if (k == 3)
+            sm6_parser_emit_value_op(dxil, state, VSIR_OP_IMAD, srcs, 3);
+        else if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_IMAD, VSIR_DATA_I32, srcs, 3, &acc))
+            return;
+    }
+}
+
+/* WINESKIN: IMul and UMul (high and low halves), UDiv (quotient and remainder), UAddc and USubb (result and
+ * carry or borrow): the DXIL value is a structure of the two results, an SSA vector of them in x and y. */
+static void sm6_parser_emit_dx_two_results(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    struct vsir_src_operand srcs[2], results[2], negated;
+    struct vsir_operand regs[2], vector;
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_src_operand *src_params;
+    struct vsir_dst_operand *dst;
+    unsigned int i, ids[2];
+
+    src_param_init_from_value(&srcs[0], operands[0], 0, dxil);
+    src_param_init_from_value(&srcs[1], operands[1], 0, dxil);
+
+    switch (op)
+    {
+        case DX_IMUL:
+        case DX_UMUL:
+        case DX_UDIV:
+            if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
+                return;
+            vsir_instruction_init(ins, &dxil->p.location,
+                    op == DX_IMUL ? VSIR_OP_IMUL : op == DX_UMUL ? VSIR_OP_UMUL : VSIR_OP_UDIV);
+            if (!(src_params = instruction_src_params_alloc(ins, 2, dxil))
+                    || !(dst = instruction_dst_params_alloc(ins, 2, dxil)))
+            {
+                vkd3d_shader_instruction_make_nop(ins);
+                return;
+            }
+            src_params[0] = srcs[0];
+            src_params[1] = srcs[1];
+            for (i = 0; i < 2; ++i)
+            {
+                ids[i] = sm6_parser_alloc_ssa_id(dxil);
+                dst_param_init(&dst[i]);
+                vsir_operand_init_with_id(&dst[i].reg, VSIR_REGISTER_SSA, VSIR_DATA_U32, ids[i]);
+                src_param_init(&results[i]);
+                vsir_operand_init_with_id(&results[i].reg, VSIR_REGISTER_SSA, VSIR_DATA_U32, ids[i]);
+            }
+            break;
+
+        case DX_UADDC:
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_IADD, VSIR_DATA_U32, srcs, 2, &results[0]))
+                return;
+            srcs[1] = srcs[0];
+            srcs[0] = results[0];
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_ULT, VSIR_DATA_BOOL, srcs, 2, &results[1]))
+                return;
+            break;
+
+        case DX_USUBB:
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_INEG, VSIR_DATA_U32, &srcs[1], 1, &negated))
+                return;
+            {
+                struct vsir_src_operand add[2] = {srcs[0], negated};
+
+                if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_IADD, VSIR_DATA_U32, add, 2, &results[0]))
+                    return;
+            }
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_ULT, VSIR_DATA_BOOL, srcs, 2, &results[1]))
+                return;
+            break;
+
+        default:
+            vkd3d_unreachable();
+    }
+
+    /* The SSA vector has one write: a temp vector holds the two results. */
+    regs[0] = results[0].reg;
+    regs[1] = results[1].reg;
+    if (!sm6_parser_emit_reg_composite_construct(dxil, regs, 2, state, &vector))
+        return;
+    if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
+        return;
+    vsir_instruction_init(ins, &dxil->p.location, VSIR_OP_MOV);
+    if (!(src_params = instruction_src_params_alloc(ins, 1, dxil)))
+    {
+        vkd3d_shader_instruction_make_nop(ins);
+        return;
+    }
+    src_param_init_vector_from_reg(&src_params[0], &vector);
+    if (!instruction_dst_param_init_ssa_vector(ins, 2, dxil))
         vkd3d_shader_instruction_make_nop(ins);
 }
 
@@ -6619,7 +6864,7 @@ static void sm6_parser_emit_dx_primitive_id(struct sm6_parser *dxil, enum dx_int
 static void sm6_parser_emit_dx_gs_instance_id(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
         const struct sm6_value **operands, struct function_emission_state *state)
 {
-    sm6_parser_emit_dx_input_register_mov(dxil, state, VSIR_REGISTER_GSINSTID, VSIR_DATA_U32, true);
+    sm6_parser_emit_dx_input_register_mov(dxil, state, VSIR_REGISTER_GSINSTID, VSIR_DATA_U32, false);
 }
 
 static enum vkd3d_shader_opcode dx_map_quad_op(enum dxil_quad_op_kind op)
@@ -7654,6 +7899,7 @@ static const struct sm6_dx_opcode_info sm6_dx_op_table[] =
     [DX_EMIT_THEN_CUT_STREAM          ] = {"v", "c",    sm6_parser_emit_dx_stream},
     [DX_EVAL_CENTROID                 ] = {"o", "cic",  sm6_parser_emit_dx_eval_attrib},
     [DX_EVAL_SAMPLE_INDEX             ] = {"o", "cici", sm6_parser_emit_dx_eval_attrib},
+    [DX_EVAL_SNAPPED                  ] = {"o", "cicii", sm6_parser_emit_dx_eval_attrib}, /* WINESKIN */
     [DX_EXP                           ] = {"g", "R",    sm6_parser_emit_dx_unary},
     [DX_FABS                          ] = {"g", "R",    sm6_parser_emit_dx_fabs},
     [DX_FIRST_BIT_HI                  ] = {"i", "m",    sm6_parser_emit_dx_unary},
@@ -7675,6 +7921,7 @@ static const struct sm6_dx_opcode_info sm6_dx_op_table[] =
     [DX_IMAX                          ] = {"m", "RR",   sm6_parser_emit_dx_binary},
     [DX_IMIN                          ] = {"m", "RR",   sm6_parser_emit_dx_binary},
     [DX_ISFINITE                      ] = {"1", "g",    sm6_parser_emit_dx_unary},
+    [DX_ISNORMAL                      ] = {"1", "g",    sm6_parser_emit_dx_isnormal}, /* WINESKIN */
     [DX_ISINF                         ] = {"1", "g",    sm6_parser_emit_dx_unary},
     [DX_ISNAN                         ] = {"1", "g",    sm6_parser_emit_dx_unary},
     [DX_LEGACY_F16TOF32               ] = {"f", "i",    sm6_parser_emit_dx_unary},
@@ -7726,6 +7973,15 @@ static const struct sm6_dx_opcode_info sm6_dx_op_table[] =
     [DX_UMAD                          ] = {"m", "RRR",  sm6_parser_emit_dx_ma},
     [DX_UMAX                          ] = {"m", "RR",   sm6_parser_emit_dx_binary},
     [DX_UMIN                          ] = {"m", "RR",   sm6_parser_emit_dx_binary},
+    /* WINESKIN */
+    [DX_IMUL                          ] = {"o", "ii",   sm6_parser_emit_dx_two_results},
+    [DX_UMUL                          ] = {"o", "ii",   sm6_parser_emit_dx_two_results},
+    [DX_UDIV                          ] = {"o", "ii",   sm6_parser_emit_dx_two_results},
+    [DX_UADDC                         ] = {"o", "ii",   sm6_parser_emit_dx_two_results},
+    [DX_USUBB                         ] = {"o", "ii",   sm6_parser_emit_dx_two_results},
+    [DX_DOT2_ADD_HALF                 ] = {"f", "feeee", sm6_parser_emit_dx_dot_add},
+    [DX_DOT4_ADD_I8_PACKED            ] = {"i", "iii",  sm6_parser_emit_dx_dot_add},
+    [DX_DOT4_ADD_U8_PACKED            ] = {"i", "iii",  sm6_parser_emit_dx_dot_add},
     [DX_WAVE_ACTIVE_ALL_EQUAL         ] = {"1", "n",    sm6_parser_emit_dx_unary},
     [DX_WAVE_ACTIVE_BALLOT            ] = {"V", "1",    sm6_parser_emit_dx_wave_active_ballot},
     [DX_WAVE_ACTIVE_BIT               ] = {"m", "Rc",   sm6_parser_emit_dx_wave_active_bit},

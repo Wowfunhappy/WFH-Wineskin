@@ -1582,6 +1582,22 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
     if (view_gl->gl_view.name)
     {
         wined3d_context_gl_bind_texture(context_gl, view_gl->gl_view.target, view_gl->gl_view.name);
+        /* WINESKIN: a view with a texture of its own carries its component mapping on that texture. */
+        if (view_gl->v.component_mapping_set && !view_gl->v.component_mapping_applied)
+        {
+            GLint base[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA}, swizzle[4];
+            const struct wined3d_format *format = view_gl->v.format;
+            unsigned int i;
+
+            if (!is_identity_fixup(format->color_fixup) && can_use_texture_swizzle(context_gl->c.d3d_info, format))
+                wined3d_gl_texture_swizzle_from_color_fixup(base, format->color_fixup);
+            for (i = 0; i < 4; ++i)
+                swizzle[i] = view_gl->v.component_mapping[i] < 4 ? base[view_gl->v.component_mapping[i]]
+                        : view_gl->v.component_mapping[i] == 4 ? GL_ZERO : GL_ONE;
+            gl_info->gl_ops.gl.p_glTexParameteriv(view_gl->gl_view.target, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+            checkGLcall("set view swizzle");
+            view_gl->v.component_mapping_applied = true;
+        }
         sampler_gl = wined3d_sampler_gl_pair(sampler_gl, view_gl->gl_view.name, context_gl); /* WINESKIN */
         wined3d_sampler_gl_bind(sampler_gl, unit, NULL, context_gl);
         return;

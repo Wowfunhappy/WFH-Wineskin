@@ -166,6 +166,12 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
             memset(data, 0, sizeof(*data));
             data->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_1;
             data->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+            {
+                D3D11_FEATURE_DATA_D3D11_OPTIONS d3d11_options = {0};
+                if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(device->d3d11_device, D3D11_FEATURE_D3D11_OPTIONS,
+                        &d3d11_options, sizeof(d3d11_options))))
+                    data->OutputMergerLogicOp = d3d11_options.OutputMergerLogicOp;
+            }
             data->MaxGPUVirtualAddressBitsPerResource = 40;
             return S_OK;
         }
@@ -258,8 +264,9 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
             UINT levels = 0;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
             data->NumQualityLevels = 0;
-            if (!data->SampleCount || data->SampleCount > 32 || (data->SampleCount & (data->SampleCount - 1)))
-                return E_FAIL;
+            if (!data->SampleCount || data->SampleCount > 32) return E_FAIL;
+            /* A count no device supports has no quality levels. */
+            if (data->SampleCount & (data->SampleCount - 1)) return S_OK;
             /* One sample is one quality level for every format; more come from the Direct3D 11 device. No
              * tiled resources. */
             if (data->SampleCount == 1)
@@ -316,7 +323,9 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
         {
             D3D12_FEATURE_DATA_ROOT_SIGNATURE *data = feature_data;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
-            data->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_0;
+            /* Version 1.1 blobs deserialize into the 1.0 layout, whose ranges and flags are what binding uses. */
+            if (data->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_0) return E_INVALIDARG;
+            data->HighestVersion = min(data->HighestVersion, D3D_ROOT_SIGNATURE_VERSION_1_1);
             return S_OK;
         }
         case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY:
@@ -667,8 +676,8 @@ static HRESULT STDMETHODCALLTYPE gl_device_SetEventOnMultipleFenceCompletion(ID3
         ID3D12Fence *const *fences, const UINT64 *values, UINT count,
         D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE event)
 {
-    FIXME("Multiple-fence waits are not implemented.\n");
-    return E_NOTIMPL;
+    TRACE("fences %p, values %p, count %u, flags %#x, event %p.\n", fences, values, count, flags, event);
+    return d3d12_gl_fences_set_event(impl_from_ID3D12Device(iface), fences, values, count, flags, event);
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_SetResidencyPriority(ID3D12Device2 *iface,

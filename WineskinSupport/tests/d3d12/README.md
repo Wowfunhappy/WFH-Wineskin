@@ -4,9 +4,11 @@ A D3D12 frontend draws through the existing D3D11/WineD3D OpenGL and OpenCL
 implementation. It is selected by `WINESKIN_D3D12_GL=1`, which the test scripts
 use, or by WineD3D's `MaxDirectXVersion` set to 12 or more, which a wrapper's
 "Maximum supported DirectX: DirectX 12" writes. Otherwise D3D12 uses
-vkd3d/Vulkan, which this host cannot provide. The frontend is incomplete:
-it covers what the bring-up game, Penny's Big Breakaway, uses from startup
-through the first level, and returns failure for what it does not implement.
+vkd3d/Vulkan, which this host cannot provide. Pipelines and command lists
+that the tailored paths written for Penny's Big Breakaway accept run there;
+everything else runs on the general path (gl_general.c and the general
+executor in gl_queue.c), which translates shaders with vkd3d-shader to
+shader model 5.0 and binds descriptors per draw.
 
 ## Build and test isolation
 
@@ -35,7 +37,7 @@ D3D12 device creation fails with `0x80004005`.
 | Probe | What it verifies |
 | --- | --- |
 | `queue` | Device/Device1/Device2 COM identity, command lifecycle, real GPU completion, CPU/queue fence events and allocator reuse |
-| `features` | Device creation succeeds for a minimum level of 11_0 only; `CheckFeatureSupport` reports feature level 11_0, shader model 5.1, tier 1 binding and heaps, one sample per pixel, per-format support, and rejects wrong sizes and unknown features |
+| `features` | Device creation succeeds for a minimum level of 11_0 only; `CheckFeatureSupport` reports feature level 11_0, shader model 5.1, root signature 1.1, tier 1 binding, tier 2 heaps, multisampling, per-format support, and rejects wrong sizes and unknown features |
 | `clear` | RGBA8 clear/readback, CPU RTV descriptor snapshots, submission order distinct from recording order |
 | `triangle` | SM5.0 shader drawing over a clear, checked by pixel readback |
 | `textured` | SM5.0 sampling; shader-visible descriptors populated after recording and resolved during execution |

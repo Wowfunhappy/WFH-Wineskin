@@ -692,7 +692,28 @@ static void wined3d_device_gl_create_dummy_textures(struct wined3d_device_gl *de
         }
         else
         {
-            WARN("ARB_clear_texture is currently required to clear dummy multisample textures.\n");
+            /* WINESKIN: without ARB_clear_texture (macOS) the textures are cleared through a framebuffer
+             * object; unbound multisample textures read as "color" (test_unbound_multisample_texture). */
+            const GLfloat value[] = {((color >> 24) & 0xff) / 255.0f, ((color >> 16) & 0xff) / 255.0f,
+                    ((color >> 8) & 0xff) / 255.0f, (color & 0xff) / 255.0f};
+            GLuint fbo;
+
+            gl_info->fbo_ops.glGenFramebuffers(1, &fbo);
+            gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+            gl_info->gl_ops.gl.p_glDrawBuffer(GL_COLOR_ATTACHMENT0);
+            gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
+            gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D_MULTISAMPLE, textures->tex_2d_ms, 0);
+            GL_EXTCALL(glClearBufferfv(GL_COLOR, 0, value));
+            gl_info->fbo_ops.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                    textures->tex_2d_ms_array, 0, 0);
+            GL_EXTCALL(glClearBufferfv(GL_COLOR, 0, value));
+            gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
+            gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
+            context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
+            context_invalidate_state(&context_gl->c, STATE_RASTERIZER);
+            context_invalidate_state(&context_gl->c, STATE_BLEND);
         }
     }
 

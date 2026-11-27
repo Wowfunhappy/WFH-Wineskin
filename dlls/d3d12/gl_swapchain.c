@@ -9,6 +9,7 @@
 #include "gl_private.h"
 #include "dxgi1_4.h"
 #include "wine/debug.h"
+#include <stdio.h>
 #include <stdlib.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
@@ -21,14 +22,88 @@ struct gl_swapchain
     struct d3d12_gl_device *device;
     ID3D12CommandQueue *queue;
     IDXGISwapChain3 *native;
-    ID3D12Resource *buffers[3];
+    ID3D12Resource *buffers[DXGI_MAX_SWAP_CHAIN_BUFFERS];
     DXGI_SWAP_CHAIN_DESC1 desc;
     UINT current;
 };
 static const IDXGISwapChain3Vtbl swapchain_vtbl;
 
-static HRESULT swapchain_present(struct gl_swapchain *chain, UINT interval, UINT flags)
+/* WINESKIN_D3D12_DUMP_PRESENT=<directory>: while <directory>\\trigger exists, the next presented image is
+ * written to <directory>\\present.bmp and the trigger removed. */
+static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
 {
+    char directory[MAX_PATH], path[MAX_PATH];
+    BITMAPFILEHEADER file_header = {0};
+    BITMAPINFOHEADER info = {0};
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D *staging;
+    DWORD length, written;
+    UINT x, y, *row;
+    HANDLE file;
+
+    length = GetEnvironmentVariableA("WINESKIN_D3D12_DUMP_PRESENT", directory, sizeof(directory));
+    if (!length || length >= sizeof(directory) - 20) return;
+    snprintf(path, sizeof(path), "%s\\trigger", directory);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
+    DeleteFileA(path);
+    ID3D11Texture2D_GetDesc(source, &desc);
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateTexture2D(chain->device->d3d11_device, &desc, NULL, &staging))) return;
+    ID3D11DeviceContext_CopyResource(chain->device->d3d11_context, (ID3D11Resource *)staging, (ID3D11Resource *)source);
+    if (SUCCEEDED(ID3D11DeviceContext_Map(chain->device->d3d11_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ,
+            0, &mapped)) && (row = malloc(desc.Width * 4)))
+    {
+        snprintf(path, sizeof(path), "%s\\present.bmp", directory);
+        file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            file_header.bfType = 0x4d42;
+            file_header.bfOffBits = sizeof(file_header) + sizeof(info);
+            file_header.bfSize = file_header.bfOffBits + desc.Width * desc.Height * 4;
+            info.biSize = sizeof(info);
+            info.biWidth = desc.Width;
+            info.biHeight = -(LONG)desc.Height;
+            info.biPlanes = 1;
+            info.biBitCount = 32;
+            WriteFile(file, &file_header, sizeof(file_header), &written, NULL);
+            WriteFile(file, &info, sizeof(info), &written, NULL);
+            for (y = 0; y < desc.Height; ++y)
+            {
+                const UINT *texels = (const UINT *)((const BYTE *)mapped.pData + (SIZE_T)y * mapped.RowPitch);
+                for (x = 0; x < desc.Width; ++x)
+                {
+                    UINT t = texels[x], r, g, b;
+                    if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+                    {
+                        r = (t & 0x3ff) >> 2; g = ((t >> 10) & 0x3ff) >> 2; b = ((t >> 20) & 0x3ff) >> 2;
+                    }
+                    else if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+                    {
+                        b = t & 0xff; g = (t >> 8) & 0xff; r = (t >> 16) & 0xff;
+                    }
+                    else
+                    {
+                        r = t & 0xff; g = (t >> 8) & 0xff; b = (t >> 16) & 0xff;
+                    }
+                    row[x] = b | (g << 8) | (r << 16) | 0xff000000;
+                }
+                WriteFile(file, row, desc.Width * 4, &written, NULL);
+            }
+            CloseHandle(file);
+        }
+        free(row);
+        ID3D11DeviceContext_Unmap(chain->device->d3d11_context, (ID3D11Resource *)staging, 0);
+    }
+    ID3D11Texture2D_Release(staging);
+}
+
+static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
+{
+    struct gl_swapchain *chain = (struct gl_swapchain *)iface;
     ID3D11Texture2D *src = NULL, *dst = NULL;
     LONGLONG present_start;
     HRESULT hr;
@@ -39,7 +114,8 @@ static HRESULT swapchain_present(struct gl_swapchain *chain, UINT interval, UINT
     if (interval > 4) return DXGI_ERROR_INVALID_CALL;
     /* Allowing tearing is permission to present without synchronization, not
      * a guarantee about the window server's scanout. DO_NOT_WAIT is separate. */
-    if (flags & ~(DXGI_PRESENT_TEST | DXGI_PRESENT_ALLOW_TEARING)) return DXGI_ERROR_UNSUPPORTED;
+    /* DO_NOT_WAIT, RESTART and the sequence flags need nothing of a swapchain that presents at once. */
+    flags &= DXGI_PRESENT_TEST | DXGI_PRESENT_ALLOW_TEARING;
     if (flags & DXGI_PRESENT_ALLOW_TEARING)
     {
         if (interval || !(chain->desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) return DXGI_ERROR_INVALID_CALL;
@@ -54,6 +130,7 @@ static HRESULT swapchain_present(struct gl_swapchain *chain, UINT interval, UINT
         if (FAILED(hr = d3d12_gl_texture_acquire(chain->device, chain->buffers[chain->current], &src))) goto done;
         if (FAILED(hr = IDXGISwapChain3_GetBuffer(chain->native, 0, &IID_ID3D11Texture2D, (void **)&dst))) goto done;
         ID3D11DeviceContext_CopyResource(chain->device->d3d11_context, (ID3D11Resource *)dst, (ID3D11Resource *)src);
+        swapchain_dump(chain, src);
         if (FAILED(hr = ID3D11Device_GetDeviceRemovedReason(chain->device->d3d11_device)))
         {
             d3d12_gl_device_mark_removed(chain->device, hr);
@@ -72,6 +149,11 @@ done:
     if (src) ID3D11Texture2D_Release(src);
     LeaveCriticalSection(&chain->device->mutex);
     return hr;
+}
+
+static HRESULT swapchain_present(struct gl_swapchain *chain, UINT interval, UINT flags)
+{
+    return d3d12_gl_queue_present(chain->queue, swapchain_present_now, (IUnknown *)&chain->iface, interval, flags);
 }
 
 static HRESULT STDMETHODCALLTYPE swapchain_QueryInterface(IDXGISwapChain3 *This,
@@ -179,9 +261,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_SetFullscreenState(IDXGISwapChain3 *T
         IDXGIOutput *target)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)This;
-    if (fullscreen) return DXGI_ERROR_UNSUPPORTED;
-    if (target) return DXGI_ERROR_INVALID_CALL;
-    return IDXGISwapChain3_SetFullscreenState(chain->native, FALSE, NULL);
+    return IDXGISwapChain3_SetFullscreenState(chain->native, fullscreen, target);
 }
 
 static HRESULT STDMETHODCALLTYPE swapchain_GetFullscreenState(IDXGISwapChain3 *This,
@@ -203,6 +283,46 @@ static HRESULT STDMETHODCALLTYPE swapchain_GetDesc(IDXGISwapChain3 *This,
     return hr;
 }
 
+static BOOL swapchain_format_supported(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM
+            || format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
+/* The D3D12 back buffers: one texture per buffer of the native swapchain, copied into its buffer 0 at
+ * each present. */
+static HRESULT swapchain_create_buffers(struct gl_swapchain *chain)
+{
+    const D3D12_HEAP_PROPERTIES properties = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC resource_desc = {0};
+    HRESULT hr;
+    UINT i;
+
+    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    resource_desc.Width = chain->desc.Width;
+    resource_desc.Height = chain->desc.Height;
+    resource_desc.DepthOrArraySize = 1;
+    resource_desc.MipLevels = 1;
+    resource_desc.Format = chain->desc.Format;
+    resource_desc.SampleDesc.Count = 1;
+    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    for (i = 0; i < chain->desc.BufferCount; ++i)
+        if (FAILED(hr = d3d12_gl_resource_create(chain->device, &properties, D3D12_HEAP_FLAG_NONE, &resource_desc,
+                D3D12_RESOURCE_STATE_PRESENT, NULL, &IID_ID3D12Resource, (void **)&chain->buffers[i]))) return hr;
+    return S_OK;
+}
+
+static void swapchain_destroy_buffers(struct gl_swapchain *chain)
+{
+    UINT i;
+    for (i = 0; i < ARRAY_SIZE(chain->buffers); ++i)
+    {
+        if (chain->buffers[i]) ID3D12Resource_Release(chain->buffers[i]);
+        chain->buffers[i] = NULL;
+    }
+}
+
 static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers(IDXGISwapChain3 *This,
         UINT buffer_count,
         UINT width,
@@ -210,15 +330,46 @@ static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers(IDXGISwapChain3 *This,
         DXGI_FORMAT format,
         UINT flags)
 {
-    /* RTV command snapshots and descriptor views need explicit use accounting
-     * before backbuffers can be replaced safely. */
-    return E_NOTIMPL;
+    struct gl_swapchain *chain = (struct gl_swapchain *)This;
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    UINT i, refcount;
+    HRESULT hr;
+
+    TRACE("buffer count %u, %ux%u, format %#x, flags %#x.\n", buffer_count, width, height, format, flags);
+    if (buffer_count > DXGI_MAX_SWAP_CHAIN_BUFFERS || (buffer_count == 1)) return DXGI_ERROR_INVALID_CALL;
+    if (format != DXGI_FORMAT_UNKNOWN && !swapchain_format_supported(format)) return DXGI_ERROR_INVALID_CALL;
+    EnterCriticalSection(&chain->device->mutex);
+    /* The program releases every reference to the back buffers first. */
+    for (i = 0; i < chain->desc.BufferCount; ++i)
+    {
+        ID3D12Resource_AddRef(chain->buffers[i]);
+        refcount = ID3D12Resource_Release(chain->buffers[i]);
+        if (refcount != 1)
+        {
+            LeaveCriticalSection(&chain->device->mutex);
+            WARN("Back buffer %u still has %u references.\n", i, refcount - 1);
+            return DXGI_ERROR_INVALID_CALL;
+        }
+    }
+    swapchain_destroy_buffers(chain);
+    hr = IDXGISwapChain3_ResizeBuffers(chain->native, buffer_count, width, height, format,
+            flags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    if (SUCCEEDED(hr) && SUCCEEDED(hr = IDXGISwapChain3_GetDesc1(chain->native, &desc)))
+    {
+        desc.Flags = flags;
+        chain->desc = desc;
+        chain->current = 0;
+    }
+    if (SUCCEEDED(hr)) hr = swapchain_create_buffers(chain);
+    LeaveCriticalSection(&chain->device->mutex);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE swapchain_ResizeTarget(IDXGISwapChain3 *This,
         const DXGI_MODE_DESC *target_mode_desc)
 {
-    return E_NOTIMPL;
+    struct gl_swapchain *chain = (struct gl_swapchain *)This;
+    return IDXGISwapChain3_ResizeTarget(chain->native, target_mode_desc);
 }
 
 static HRESULT STDMETHODCALLTYPE swapchain_GetContainingOutput(IDXGISwapChain3 *This,
@@ -280,8 +431,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_Present1(IDXGISwapChain3 *This,
         const DXGI_PRESENT_PARAMETERS *pPresentParameters)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)This;
-    if (pPresentParameters && (pPresentParameters->DirtyRectsCount
-            || pPresentParameters->pScrollRect || pPresentParameters->pScrollOffset)) return DXGI_ERROR_UNSUPPORTED;
+    /* Dirty rectangles and scrolling are hints; presenting the whole buffer satisfies them. */
     return swapchain_present(chain, SyncInterval, PresentFlags);
 }
 
@@ -331,7 +481,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_SetSourceSize(IDXGISwapChain3 *This,
         UINT height)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)This;
-    return width == chain->desc.Width && height == chain->desc.Height ? S_OK : DXGI_ERROR_UNSUPPORTED;
+    return IDXGISwapChain3_SetSourceSize(chain->native, width, height);
 }
 
 static HRESULT STDMETHODCALLTYPE swapchain_GetSourceSize(IDXGISwapChain3 *This,
@@ -414,7 +564,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers1(IDXGISwapChain3 *This,
         const UINT *node_mask,
         IUnknown *const *present_queue)
 {
-    return E_NOTIMPL;
+    return swapchain_ResizeBuffers(This, buffer_count, width, height, format, flags);
 }
 
 static const IDXGISwapChain3Vtbl swapchain_vtbl =
@@ -465,28 +615,22 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
         IDXGIFactory *factory, HWND window, const DXGI_SWAP_CHAIN_DESC1 *desc,
         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc, IDXGIOutput *output, IDXGISwapChain1 **out)
 {
-    const D3D12_HEAP_PROPERTIES properties = {D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC resource_desc = {0};
     DXGI_SWAP_CHAIN_DESC1 native_desc;
     struct gl_swapchain *chain;
     IDXGIFactory2 *factory2;
     IDXGISwapChain1 *native;
     HRESULT hr;
-    UINT i;
     if (!out) return E_POINTER;
     *out = NULL;
     if (!factory || !window || !desc) return E_INVALIDARG;
     TRACE("window %p, %ux%u, format %u, buffers %u, effect %u, usage %#x, flags %#x.\n",
             window, desc->Width, desc->Height, desc->Format, desc->BufferCount,
             desc->SwapEffect, desc->BufferUsage, desc->Flags);
-    if ((fullscreen_desc && !fullscreen_desc->Windowed) || output || desc->Stereo
-            || (desc->Flags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
-            || desc->Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality
-            || desc->BufferCount < 2 || desc->BufferCount > 3
+    /* D3D12 presents through flip-model swapchains of one sample. */
+    if (desc->Stereo || !swapchain_format_supported(desc->Format) || desc->SampleDesc.Count != 1
+            || desc->SampleDesc.Quality || desc->BufferCount < 2 || desc->BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS
             || (desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
-            || desc->Scaling != DXGI_SCALING_STRETCH
-            || (desc->AlphaMode != DXGI_ALPHA_MODE_UNSPECIFIED && desc->AlphaMode != DXGI_ALPHA_MODE_IGNORE)
-            || desc->BufferUsage != DXGI_USAGE_RENDER_TARGET_OUTPUT) return DXGI_ERROR_UNSUPPORTED;
+            || !(desc->BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT)) return DXGI_ERROR_INVALID_CALL;
     if (FAILED(hr = IDXGIFactory_QueryInterface(factory, &IID_IDXGIFactory2, (void **)&factory2))) return hr;
     /* Passing the real D3D11 device selects its WineD3D swapchain factory,
      * never this queue's factory or DXGI's Vulkan-specific D3D12 path. */
@@ -495,7 +639,7 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
      * public opt-in ourselves because the native descriptor drops this bit. */
     native_desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)device->d3d11_device,
-            window, &native_desc, fullscreen_desc, NULL, &native);
+            window, &native_desc, fullscreen_desc, output, &native);
     IDXGIFactory2_Release(factory2);
     if (FAILED(hr)) return hr;
     if (!(chain = calloc(1, sizeof(*chain))))
@@ -514,20 +658,10 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
     if (FAILED(hr)) goto fail;
     if (FAILED(hr = IDXGISwapChain3_GetDesc1(chain->native, &chain->desc))) goto fail;
     chain->desc.Flags = desc->Flags;
-    if (chain->desc.BufferCount < 2 || chain->desc.BufferCount > 3 || !chain->desc.Width || !chain->desc.Height)
-    { hr = DXGI_ERROR_UNSUPPORTED; goto fail; }
-    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    resource_desc.Width = chain->desc.Width;
-    resource_desc.Height = chain->desc.Height;
-    resource_desc.DepthOrArraySize = 1;
-    resource_desc.MipLevels = 1;
-    resource_desc.Format = chain->desc.Format;
-    resource_desc.SampleDesc.Count = 1;
-    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    for (i = 0; i < chain->desc.BufferCount; ++i)
-        if (FAILED(hr = d3d12_gl_resource_create(device, &properties, D3D12_HEAP_FLAG_NONE, &resource_desc,
-                D3D12_RESOURCE_STATE_PRESENT, NULL, &IID_ID3D12Resource, (void **)&chain->buffers[i]))) goto fail;
+    if (chain->desc.BufferCount < 2 || chain->desc.BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS
+            || !chain->desc.Width || !chain->desc.Height)
+    { hr = DXGI_ERROR_INVALID_CALL; goto fail; }
+    if (FAILED(hr = swapchain_create_buffers(chain))) goto fail;
     *out = (IDXGISwapChain1 *)&chain->iface;
     return S_OK;
 fail:

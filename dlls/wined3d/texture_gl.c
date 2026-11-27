@@ -108,14 +108,92 @@ static int clear_channel_value(float value, unsigned int bits, bool is_unsigned)
     return (int)v;
 }
 
+/* WINESKIN: whether a render target's channels hold another kind of number than the view writes: an
+ * integer view of a typeless texture stored as a normalised or float format (init_typeless_formats(),
+ * wined3d_texture_gl_follow_view_format()). */
+static bool clear_target_reinterprets(const struct wined3d_rendertarget_view *rtv)
+{
+    return (rtv->format->attrs ^ rtv->resource->format->attrs) & WINED3D_FORMAT_ATTR_INTEGER;
+}
+
 static bool clear_targets_have_integer(unsigned int rt_count, const struct wined3d_fb_state *fb)
 {
     unsigned int i;
 
     for (i = 0; i < rt_count; ++i)
-        if (fb->render_targets[i] && (fb->render_targets[i]->format->attrs & WINED3D_FORMAT_ATTR_INTEGER))
+        if (fb->render_targets[i] && ((fb->render_targets[i]->format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
+                || clear_target_reinterprets(fb->render_targets[i]))) /* WINESKIN */
             return true;
     return false;
+}
+
+/* WINESKIN: the bits a channel of "bits" bits of "format" gets from the clear value "value". */
+static uint32_t clear_channel_bits(float value, unsigned int bits, const struct wined3d_format *format)
+{
+    uint32_t mask = bits >= 32 ? ~0u : (1u << bits) - 1;
+    union {float f; uint32_t u;} v;
+    double max_value;
+
+    if (!bits)
+        return 0;
+    if (format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
+        return (uint32_t)clear_channel_value(value, bits, !!(format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED)) & mask;
+    if (format->attrs & WINED3D_FORMAT_ATTR_FLOAT)
+    {
+        v.f = value;
+        return bits == 16 ? float_32_to_16(&v.f) : v.u & mask;
+    }
+    if (value != value)
+        value = 0.0f;
+    if ((format->attrs & WINED3D_FORMAT_ATTR_NORMALISED) && !(format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED))
+    {
+        max_value = (double)(mask >> 1);
+        return (uint32_t)(int)floor(min(max(value, -1.0f), 1.0f) * max_value + 0.5) & mask;
+    }
+    return (uint32_t)floor(min(max(value, 0.0f), 1.0f) * (double)mask + 0.5);
+}
+
+/* WINESKIN: clears draw buffer "idx" so that each of its channels, stored as "storage", gets the bits "bits". */
+static void clear_buffer_bits(const struct wined3d_gl_info *gl_info, unsigned int idx,
+        const struct wined3d_gl_texel_format *storage, const uint32_t *bits)
+{
+    union {float f; uint32_t u;} v;
+    GLfloat values_f[4];
+    GLint values_i[4];
+    unsigned int c, n;
+
+    for (c = 0; c < 4; ++c)
+    {
+        n = storage->bits[c];
+        values_i[c] = n && n < 32 && storage->type == WINED3D_GL_TEXEL_SINT
+                ? (int32_t)(bits[c] << (32 - n)) >> (32 - n) : (GLint)bits[c];
+        switch (storage->type)
+        {
+            case WINED3D_GL_TEXEL_FLOAT16:
+                {
+                    unsigned short h = bits[c];
+                    values_f[c] = float_16_to_32(&h);
+                }
+                break;
+            case WINED3D_GL_TEXEL_FLOAT32:
+                v.u = bits[c];
+                values_f[c] = v.f;
+                break;
+            case WINED3D_GL_TEXEL_SNORM:
+                values_f[c] = n ? max((float)((int32_t)(bits[c] << (32 - n)) >> (32 - n))
+                        / (float)((1u << (n - 1)) - 1), -1.0f) : 0.0f;
+                break;
+            default:
+                values_f[c] = n && n < 32 ? (float)((double)bits[c] / (double)((1u << n) - 1)) : 0.0f;
+                break;
+        }
+    }
+    if (storage->type == WINED3D_GL_TEXEL_UINT)
+        GL_EXTCALL(glClearBufferuiv(GL_COLOR, idx, (const GLuint *)values_i));
+    else if (storage->type == WINED3D_GL_TEXEL_SINT)
+        GL_EXTCALL(glClearBufferiv(GL_COLOR, idx, values_i));
+    else
+        GL_EXTCALL(glClearBufferfv(GL_COLOR, idx, values_f));
 }
 
 static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsigned int rt_count,
@@ -133,15 +211,26 @@ static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsi
 
         if (!rtv || rtv->format->id == WINED3DFMT_NULL) continue;
         format = rtv->format;
+        sizes[0] = format->red_size;
+        sizes[1] = format->green_size;
+        sizes[2] = format->blue_size;
+        sizes[3] = format->alpha_size;
+        if (clear_target_reinterprets(rtv))
+        {
+            struct wined3d_gl_texel_format storage;
+            uint32_t bits[4];
+
+            wined3d_gl_texel_format_from_format(&storage, rtv->resource->format);
+            for (c = 0; c < 4; ++c)
+                bits[c] = clear_channel_bits(colour_f[c], sizes[c], format);
+            clear_buffer_bits(gl_info, i, &storage, bits);
+            continue;
+        }
         if (!(format->attrs & WINED3D_FORMAT_ATTR_INTEGER))
         {
             GL_EXTCALL(glClearBufferfv(GL_COLOR, i, colour_f));
             continue;
         }
-        sizes[0] = format->red_size;
-        sizes[1] = format->green_size;
-        sizes[2] = format->blue_size;
-        sizes[3] = format->alpha_size;
         for (c = 0; c < 4; ++c)
             values[c] = clear_channel_value(colour_f[c], sizes[c], !!(format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED));
         if (format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED)
@@ -150,6 +239,46 @@ static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsi
             GL_EXTCALL(glClearBufferiv(GL_COLOR, i, values));
     }
     checkGLcall("clear integer render targets");
+}
+
+/* WINESKIN: without texture views a view is attached as one layer (or depth slice) or as all of the texture's
+ * layers; a view of some of them, more than one, clears one layer at a time. This gives that view's layer
+ * count, 0 for a view that is attached as it is. */
+static unsigned int clear_view_split_layers(struct wined3d_rendertarget_view *view)
+{
+    struct wined3d_texture *texture;
+    unsigned int total;
+
+    if (!view || view->resource->type == WINED3D_RTYPE_BUFFER || view->layer_count == 1
+            || wined3d_rendertarget_view_gl(view)->gl_view.name)
+        return 0;
+    texture = texture_from_resource(view->resource);
+    total = view->resource->type == WINED3D_RTYPE_TEXTURE_3D
+            ? wined3d_texture_get_level_depth(texture, view->desc.u.texture.level_idx) : texture->layer_count;
+    if (!view->desc.u.texture.layer_idx && view->layer_count >= total)
+        return 0;
+    return view->layer_count;
+}
+
+/* WINESKIN: "tmp" becomes a view of layer "i" of "view". */
+static struct wined3d_rendertarget_view *clear_view_layer(struct wined3d_rendertarget_view_gl *tmp,
+        struct wined3d_rendertarget_view *view, unsigned int i)
+{
+    *tmp = *wined3d_rendertarget_view_gl(view);
+    tmp->v.desc.u.texture.layer_idx += i;
+    tmp->v.desc.u.texture.layer_count = 1;
+    tmp->v.layer_count = 1;
+    if (view->resource->type != WINED3D_RTYPE_TEXTURE_3D)
+        tmp->v.sub_resource_idx += i * texture_from_resource(view->resource)->level_count;
+    return &tmp->v;
+}
+
+/* WINESKIN: a 3D texture's level is one sub-resource; a clear of some of its depth slices keeps the others. */
+static bool clear_view_is_partial_3d(const struct wined3d_rendertarget_view *view)
+{
+    return view->resource->type == WINED3D_RTYPE_TEXTURE_3D && (view->desc.u.texture.layer_idx
+            || view->layer_count < wined3d_texture_get_level_depth(texture_from_resource(view->resource),
+            view->desc.u.texture.level_idx));
 }
 
 static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsigned int rt_count,
@@ -210,7 +339,8 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
         if (rtv && rtv->format->id != WINED3DFMT_NULL)
         {
             if ((flags & WINED3DCLEAR_TARGET)
-                    && !wined3d_rendertarget_view_is_full_clear(rtv, draw_rect, rect_count ? clear_rect : NULL))
+                    && (!wined3d_rendertarget_view_is_full_clear(rtv, draw_rect, rect_count ? clear_rect : NULL)
+                    || clear_view_is_partial_3d(rtv))) /* WINESKIN */
                 wined3d_rendertarget_view_load_location(rtv, context, rtv->resource->draw_binding);
             else
                 wined3d_rendertarget_view_prepare_location(rtv, context, rtv->resource->draw_binding);
@@ -236,7 +366,8 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
         DWORD ds_location = render_offscreen ? dsv->resource->draw_binding : WINED3D_LOCATION_DRAWABLE;
 
         if (flags & (WINED3DCLEAR_ZBUFFER | WINED3DCLEAR_STENCIL)
-                && !wined3d_rendertarget_view_is_full_clear(dsv, draw_rect, rect_count ? clear_rect : NULL))
+                && (!wined3d_rendertarget_view_is_full_clear(dsv, draw_rect, rect_count ? clear_rect : NULL)
+                || clear_view_is_partial_3d(dsv))) /* WINESKIN */
             wined3d_rendertarget_view_load_location(dsv, context, ds_location);
         else
             wined3d_rendertarget_view_prepare_location(dsv, context, ds_location);
@@ -398,6 +529,8 @@ static void ffp_blitter_clear(struct wined3d_blitter *blitter, struct wined3d_de
         const RECT *draw_rect, uint32_t flags, const struct wined3d_color *colour, float depth, unsigned int stencil)
 {
     struct wined3d_rendertarget_view *view, *previous = NULL;
+    struct wined3d_rendertarget_view_gl tmp_view; /* WINESKIN */
+    unsigned int layer_count, j; /* WINESKIN */
     bool have_identical_size = TRUE;
     struct wined3d_fb_state tmp_fb;
     unsigned int next_rt_count = 0;
@@ -455,6 +588,14 @@ static void ffp_blitter_clear(struct wined3d_blitter *blitter, struct wined3d_de
             if (previous && (previous->width != view->width || previous->height != view->height))
                 have_identical_size = false;
         }
+        /* WINESKIN: see clear_view_split_layers(). */
+        for (i = 0; i < rt_count; ++i)
+        {
+            if (clear_view_split_layers(fb->render_targets[i]))
+                have_identical_size = false;
+        }
+        if ((flags & (WINED3DCLEAR_ZBUFFER | WINED3DCLEAR_STENCIL)) && clear_view_split_layers(fb->depth_stencil))
+            have_identical_size = false;
 
         if (have_identical_size)
         {
@@ -468,17 +609,26 @@ static void ffp_blitter_clear(struct wined3d_blitter *blitter, struct wined3d_de
                 if (!(view = fb->render_targets[i]))
                     continue;
 
-                tmp_fb.render_targets[0] = view;
                 tmp_fb.depth_stencil = NULL;
-                ffp_blitter_clear_rendertargets(device, 1, &tmp_fb, rect_count,
-                        clear_rects, draw_rect, WINED3DCLEAR_TARGET, colour, depth, stencil);
+                layer_count = clear_view_split_layers(view); /* WINESKIN */
+                for (j = 0; j < max(layer_count, 1); ++j) /* WINESKIN */
+                {
+                    tmp_fb.render_targets[0] = layer_count ? clear_view_layer(&tmp_view, view, j) : view;
+                    ffp_blitter_clear_rendertargets(device, 1, &tmp_fb, rect_count,
+                            clear_rects, draw_rect, WINED3DCLEAR_TARGET, colour, depth, stencil);
+                }
             }
             if (flags & (WINED3DCLEAR_ZBUFFER | WINED3DCLEAR_STENCIL))
             {
                 tmp_fb.render_targets[0] = NULL;
-                tmp_fb.depth_stencil = fb->depth_stencil;
-                ffp_blitter_clear_rendertargets(device, 0, &tmp_fb, rect_count,
-                        clear_rects, draw_rect, flags & ~WINED3DCLEAR_TARGET, colour, depth, stencil);
+                layer_count = clear_view_split_layers(fb->depth_stencil); /* WINESKIN */
+                for (j = 0; j < max(layer_count, 1); ++j) /* WINESKIN */
+                {
+                    tmp_fb.depth_stencil = layer_count
+                            ? clear_view_layer(&tmp_view, fb->depth_stencil, j) : fb->depth_stencil;
+                    ffp_blitter_clear_rendertargets(device, 0, &tmp_fb, rect_count,
+                            clear_rects, draw_rect, flags & ~WINED3DCLEAR_TARGET, colour, depth, stencil);
+                }
             }
         }
     }

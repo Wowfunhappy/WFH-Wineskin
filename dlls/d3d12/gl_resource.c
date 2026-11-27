@@ -879,6 +879,7 @@ static HRESULT STDMETHODCALLTYPE resource_GetDevice(ID3D12Resource *iface, REFII
  * every Map returns the same pointer and mapping nests freely. Textures in
  * CPU-visible heaps are mapped without an address and accessed through
  * WriteToSubresource and ReadFromSubresource. */
+static void readbacks_complete_for(struct d3d12_gl_device *device, struct gl_resource *resource);
 static HRESULT STDMETHODCALLTYPE resource_Map(ID3D12Resource *iface, UINT subresource, const D3D12_RANGE *range, void **out)
 {
     struct gl_resource *resource = resource_from_iface(iface);
@@ -895,6 +896,7 @@ static HRESULT STDMETHODCALLTYPE resource_Map(ID3D12Resource *iface, UINT subres
         return S_OK;
     }
     if (range && range->Begin < range->End && range->End > resource->desc.Width) return E_INVALIDARG;
+    readbacks_complete_for(resource->device, resource);
     if (out) *out = resource->cpu;
     return S_OK;
 }
@@ -1859,6 +1861,73 @@ static HRESULT d3d11_texture_read(struct d3d12_gl_device *device, struct gl_reso
     return hr;
 }
 
+/* A GPU write to CPU-visible memory reaches the CPU through a staging copy made in command order and read
+ * once the GPU has passed it: when the next fence signal completes, or when the buffer is mapped. */
+struct gl_readback
+{
+    struct gl_readback *next;
+    struct d3d12_gl_device *device;
+    ID3D11Buffer *staging;
+    ID3D12Resource *resource;
+    BYTE *cpu;
+    SIZE_T size;
+    /* A texture region instead: the staging texture's level, the box in it, and the destination layout. */
+    ID3D11Resource *texture;
+    UINT level, rows, block_width, block_height, block_bytes;
+    D3D12_BOX box;
+    UINT64 row_bytes, row_pitch, slice_pitch;
+    /* Or work of its own, given the readback's CPU destination. */
+    void (*callback)(void *context, BYTE *cpu);
+    void *context;
+};
+
+/* A texture region bound for CPU-visible memory: copied into staging in command order, read once the GPU has passed the
+ * copy (struct gl_readback). */
+static HRESULT texture_read_deferred(struct d3d12_gl_device *device, struct gl_resource *texture, UINT d3d11_sub,
+        const D3D12_BOX *box, struct gl_resource *destination, BYTE *data, UINT64 row_pitch, UINT64 slice_pitch)
+{
+    struct texture_block_geometry block;
+    struct gl_readback *readback;
+    ID3D11Resource *staging;
+    UINT mip = d3d11_sub % d3d11_mip_count(&texture->desc), level, rows;
+    UINT64 row_bytes;
+    HRESULT hr;
+
+    ++d3d12_gl_perf.texture_readbacks;
+    texture_block_geometry(texture->desc.Format, &block);
+    box_extent(texture->desc.Format, box, &rows, &row_bytes);
+    if (!(readback = calloc(1, sizeof(*readback)))) return E_OUTOFMEMORY;
+    if (FAILED(hr = create_staging_texture(device, texture, mip, &staging, &level)))
+    {
+        free(readback);
+        return hr;
+    }
+    /* WineD3D copies 3D boxes that start past the first slice wrongly: 3D subresources are staged whole. */
+    if (texture->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, staging, level,
+                0, 0, 0, texture->texture, d3d11_sub, NULL);
+    else
+        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, staging, level,
+                box->left, box->top, box->front, texture->texture, d3d11_sub, (const D3D11_BOX *)box);
+    readback->device = device;
+    readback->texture = staging;
+    readback->level = level;
+    readback->box = *box;
+    readback->rows = rows;
+    readback->row_bytes = row_bytes;
+    readback->row_pitch = row_pitch;
+    readback->slice_pitch = slice_pitch;
+    readback->block_width = block.width;
+    readback->block_height = block.height;
+    readback->block_bytes = block.bytes;
+    readback->cpu = data;
+    readback->resource = &destination->ID3D12Resource_iface;
+    ID3D12Resource_AddRef(readback->resource);
+    readback->next = device->readbacks;
+    device->readbacks = readback;
+    return S_OK;
+}
+
 static HRESULT d3d11_texture_write(struct d3d12_gl_device *device, struct gl_resource *texture, UINT d3d11_sub,
         const D3D12_BOX *box, const BYTE *data, UINT64 row_pitch, UINT64 slice_pitch)
 {
@@ -2293,6 +2362,11 @@ static HRESULT copy_texture_region(struct d3d12_gl_device *device, struct copy_r
     box_extent(footprint->Footprint.Format, &region->dst_box, &rows, &row_bytes);
     span = (UINT64)(region->dst_box.back - region->dst_box.front - 1) * slice_pitch
             + (UINT64)(rows - 1) * row_pitch + row_bytes;
+    if (region->dst->cpu && !region->src->compressed && format_plane_count(region->src->desc.Format) == 1
+            && region->src->desc.SampleDesc.Count == 1 && !region->dst->memory->buffer
+            && SUCCEEDED(texture_read_deferred(device, region->src, texture_d3d11_subresource(region->src, region->src_sub),
+            &region->src_box, region->dst, region->dst->cpu + (SIZE_T)offset, row_pitch, slice_pitch)))
+        return S_OK;
     if (region->dst->cpu)
     {
         hr = texture_read(device, region->src, region->src_sub, &region->src_box,
@@ -2350,6 +2424,8 @@ HRESULT d3d12_gl_validate_copy_buffer(struct d3d12_gl_device *device, ID3D12Reso
     return S_OK;
 }
 
+static HRESULT readback_defer(struct d3d12_gl_device *device, ID3D11Buffer *staging, struct gl_resource *resource,
+        BYTE *cpu, UINT64 size);
 static HRESULT execute_buffer_copy(struct d3d12_gl_device *device, struct gl_resource *d, UINT64 dst_offset,
         struct gl_resource *s, UINT64 src_offset, UINT64 size)
 {
@@ -2361,6 +2437,28 @@ static HRESULT execute_buffer_copy(struct d3d12_gl_device *device, struct gl_res
     HRESULT hr;
     box.bottom = box.back = 1;
     if (s->cpu) return buffer_write(device, d, dst_offset, size, s->cpu + (SIZE_T)src_offset);
+    if (d->cpu && s->buffer)
+    {
+        /* A GPU buffer copied into CPU-visible memory: the copy runs on the GPU, into the destination's
+         * Direct3D 11 copy if it has one and into a staging buffer whose contents reach the CPU once the
+         * GPU has passed the copy (readback_defer()). */
+        box.left = s->buffer_offset + src_offset;
+        box.right = box.left + size;
+        if (d->memory->buffer)
+            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)d->memory->buffer,
+                    0, d->buffer_offset + dst_offset, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
+        desc.ByteWidth = size;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, NULL, &staging)))
+        {
+            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging,
+                    0, 0, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
+            hr = readback_defer(device, staging, d, d->cpu + (SIZE_T)dst_offset, size);
+            ID3D11Buffer_Release(staging);
+            return hr;
+        }
+    }
     if (d->cpu)
     {
         if (SUCCEEDED(hr = buffer_read(device, s, src_offset, size, d->cpu + (SIZE_T)dst_offset))
@@ -2505,11 +2603,111 @@ HRESULT d3d12_gl_uav_barrier(struct d3d12_gl_device *device, ID3D12Resource *ifa
 }
 
 /* Caller holds the device mutex. */
+
+static void readback_complete(struct gl_readback *readback)
+{
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    const BYTE *source;
+    UINT slice, row;
+
+    if (readback->callback)
+    {
+        readback->callback(readback->context, readback->cpu);
+        ID3D12Resource_Release(readback->resource);
+        free(readback);
+        return;
+    }
+    if (readback->texture)
+    {
+        if (SUCCEEDED(ID3D11DeviceContext_Map(readback->device->d3d11_context, readback->texture, readback->level,
+                D3D11_MAP_READ, 0, &mapped)))
+        {
+            for (slice = 0; slice < readback->box.back - readback->box.front; ++slice)
+            {
+                source = (const BYTE *)mapped.pData + (SIZE_T)(readback->box.front + slice) * mapped.DepthPitch
+                        + (SIZE_T)(readback->box.top / readback->block_height) * mapped.RowPitch
+                        + (SIZE_T)(readback->box.left / readback->block_width) * readback->block_bytes;
+                for (row = 0; row < readback->rows; ++row)
+                    memcpy(readback->cpu + (SIZE_T)(slice * readback->slice_pitch + row * readback->row_pitch), source + (SIZE_T)row * mapped.RowPitch, (SIZE_T)readback->row_bytes);
+            }
+            ID3D11DeviceContext_Unmap(readback->device->d3d11_context, readback->texture, readback->level);
+        }
+        ID3D11Resource_Release(readback->texture);
+        ID3D12Resource_Release(readback->resource);
+        free(readback);
+        return;
+    }
+    if (SUCCEEDED(ID3D11DeviceContext_Map(readback->device->d3d11_context, (ID3D11Resource *)readback->staging, 0,
+            D3D11_MAP_READ, 0, &mapped)))
+    {
+        memcpy(readback->cpu, mapped.pData, readback->size);
+        ID3D11DeviceContext_Unmap(readback->device->d3d11_context, (ID3D11Resource *)readback->staging, 0);
+    }
+    ID3D11Buffer_Release(readback->staging);
+    ID3D12Resource_Release(readback->resource);
+    free(readback);
+}
+
+/* The readbacks the next fence signal covers. */
+struct gl_readback *d3d12_gl_readbacks_take(struct d3d12_gl_device *device)
+{
+    struct gl_readback *list;
+    EnterCriticalSection(&device->mutex);
+    list = device->readbacks;
+    device->readbacks = NULL;
+    LeaveCriticalSection(&device->mutex);
+    return list;
+}
+
+void d3d12_gl_readbacks_complete(struct gl_readback *list)
+{
+    struct gl_readback *next;
+    for (; list; list = next)
+    {
+        next = list->next;
+        readback_complete(list);
+    }
+}
+
+/* Mapping a buffer reads what the GPU wrote to it before. */
+static void readbacks_complete_for(struct d3d12_gl_device *device, struct gl_resource *resource)
+{
+    struct gl_readback **cursor, *readback;
+    EnterCriticalSection(&device->mutex);
+    for (cursor = &device->readbacks; (readback = *cursor);)
+    {
+        if (readback->resource != &resource->ID3D12Resource_iface) { cursor = &readback->next; continue; }
+        *cursor = readback->next;
+        readback_complete(readback);
+    }
+    LeaveCriticalSection(&device->mutex);
+}
+
+/* Takes a reference to "staging", whose contents go to "cpu" later. */
+static HRESULT readback_defer(struct d3d12_gl_device *device, ID3D11Buffer *staging, struct gl_resource *resource,
+        BYTE *cpu, UINT64 size)
+{
+    struct gl_readback *readback;
+
+    if (!(readback = calloc(1, sizeof(*readback)))) return E_OUTOFMEMORY;
+    readback->device = device;
+    ID3D11Buffer_AddRef(readback->staging = staging);
+    readback->resource = &resource->ID3D12Resource_iface;
+    ID3D12Resource_AddRef(readback->resource);
+    readback->cpu = cpu;
+    readback->size = size;
+    EnterCriticalSection(&device->mutex);
+    readback->next = device->readbacks;
+    device->readbacks = readback;
+    LeaveCriticalSection(&device->mutex);
+    return S_OK;
+}
+
 static void buffer_gpu_written(struct d3d12_gl_device *device, struct gl_resource *resource, UINT64 offset, UINT64 size)
 {
     D3D11_BUFFER_DESC desc = {0};
-    D3D11_MAPPED_SUBRESOURCE mapped;
     D3D11_BOX box = {0, 0, 0, 0, 1, 1};
+    struct gl_readback *readback;
     ID3D11Buffer *staging;
     if (offset > resource->desc.Width) return;
     size = min(size, resource->desc.Width - offset);
@@ -2524,13 +2722,19 @@ static void buffer_gpu_written(struct d3d12_gl_device *device, struct gl_resourc
     box.right = box.left + size;
     ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging, 0, 0, 0, 0,
             (ID3D11Resource *)resource->memory->buffer, 0, &box);
-    if (SUCCEEDED(ID3D11DeviceContext_Map(device->d3d11_context, (ID3D11Resource *)staging, 0,
-            D3D11_MAP_READ, 0, &mapped)))
+    if (!(readback = calloc(1, sizeof(*readback))))
     {
-        memcpy(resource->cpu + (SIZE_T)offset, mapped.pData, (SIZE_T)size);
-        ID3D11DeviceContext_Unmap(device->d3d11_context, (ID3D11Resource *)staging, 0);
+        ID3D11Buffer_Release(staging);
+        return;
     }
-    ID3D11Buffer_Release(staging);
+    readback->device = device;
+    readback->staging = staging;
+    readback->resource = &resource->ID3D12Resource_iface;
+    ID3D12Resource_AddRef(readback->resource);
+    readback->cpu = resource->cpu + (SIZE_T)offset;
+    readback->size = size;
+    readback->next = device->readbacks;
+    device->readbacks = readback;
 }
 
 /* "iface" may name a released resource (descriptors do not keep theirs):
@@ -4287,4 +4491,66 @@ HRESULT d3d12_gl_buffer_write(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_
     }
     LeaveCriticalSection(&device->mutex);
     return hr;
+}
+
+/* The Direct3D 11 buffer that holds the bytes a reference names: CPU-visible memory's own GPU copy (made on
+ * first use, then kept current by d3d12_gl_sync_upload_heaps()), or a GPU buffer. */
+HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
+        ID3D11Buffer **out, UINT *offset)
+{
+    struct gl_cpu_memory *memory;
+    struct gl_resource *resource;
+    ID3D11Buffer *buffer;
+    HRESULT hr = E_INVALIDARG;
+
+    *out = NULL;
+    *offset = 0;
+    if (!reference->cpu_data)
+    {
+        if (!reference->buffer || reference->offset > 0xffffffffu) return E_INVALIDARG;
+        ID3D11Buffer_AddRef(*out = reference->buffer);
+        *offset = (UINT)reference->offset;
+        return S_OK;
+    }
+    EnterCriticalSection(&device->mutex);
+    for (resource = device->buffers; resource; resource = resource->next)
+    {
+        if (!resource->cpu) continue;
+        memory = resource->heap ? &resource->heap->memory : resource->memory;
+        if (!memory || !memory->data || reference->cpu_data < memory->data
+                || reference->cpu_data >= memory->data + memory->size) continue;
+        if ((buffer = cpu_memory_buffer(device, memory)))
+        {
+            ID3D11Buffer_AddRef(*out = buffer);
+            *offset = (UINT)(reference->cpu_data - memory->data);
+            hr = S_OK;
+        }
+        break;
+    }
+    LeaveCriticalSection(&device->mutex);
+    return hr;
+}
+
+/* Runs "callback" with the CPU memory at "offset" in the buffer once the GPU has passed this point, or when
+ * the buffer is mapped; FALSE when the buffer is not CPU-visible memory without a GPU copy. */
+BOOL d3d12_gl_readback_callback(struct d3d12_gl_device *device, ID3D12Resource *iface, UINT64 offset,
+        void (*callback)(void *, BYTE *), void *context)
+{
+    struct gl_resource *resource = resource_from_iface(iface);
+    struct gl_readback *readback;
+
+    if (!resource || !resource->cpu || !is_buffer(resource) || (resource->memory && resource->memory->buffer)
+            || offset > resource->desc.Width) return FALSE;
+    if (!(readback = calloc(1, sizeof(*readback)))) return FALSE;
+    readback->device = device;
+    readback->resource = iface;
+    ID3D12Resource_AddRef(iface);
+    readback->cpu = resource->cpu + (SIZE_T)offset;
+    readback->callback = callback;
+    readback->context = context;
+    EnterCriticalSection(&device->mutex);
+    readback->next = device->readbacks;
+    device->readbacks = readback;
+    LeaveCriticalSection(&device->mutex);
+    return TRUE;
 }

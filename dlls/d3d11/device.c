@@ -3019,10 +3019,46 @@ static void STDMETHODCALLTYPE d3d11_device_context_SwapDeviceContextState(ID3D11
     wined3d_mutex_unlock();
 }
 
+/* WINESKIN: render-target views clear each rectangle (all of the view without any); unordered-access views
+ * clear whole. */
 static void STDMETHODCALLTYPE d3d11_device_context_ClearView(ID3D11DeviceContext4 *iface, ID3D11View *view,
         const FLOAT color[4], const D3D11_RECT *rect, UINT num_rects)
 {
-    FIXME("iface %p, view %p, color %p, rect %p, num_rects %u stub!\n", iface, view, color, rect, num_rects);
+    struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
+    ID3D11UnorderedAccessView *uav;
+    ID3D11RenderTargetView *rtv;
+    struct wined3d_color colour;
+    UINT i;
+
+    TRACE("iface %p, view %p, color %p, rect %p, num_rects %u.\n", iface, view, color, rect, num_rects);
+
+    if (!view || !color) return;
+    colour.r = color[0];
+    colour.g = color[1];
+    colour.b = color[2];
+    colour.a = color[3];
+    if (SUCCEEDED(ID3D11View_QueryInterface(view, &IID_ID3D11RenderTargetView, (void **)&rtv)))
+    {
+        struct d3d_rendertarget_view *impl = unsafe_impl_from_ID3D11RenderTargetView(rtv);
+        if (!num_rects)
+            wined3d_device_context_clear_rendertarget_view(context->wined3d_context, impl->wined3d_view, NULL,
+                    WINED3DCLEAR_TARGET, &colour, 0.0f, 0);
+        for (i = 0; i < num_rects && rect; ++i)
+            wined3d_device_context_clear_rendertarget_view(context->wined3d_context, impl->wined3d_view,
+                    (const RECT *)&rect[i], WINED3DCLEAR_TARGET, &colour, 0.0f, 0);
+        ID3D11RenderTargetView_Release(rtv);
+        return;
+    }
+    if (SUCCEEDED(ID3D11View_QueryInterface(view, &IID_ID3D11UnorderedAccessView, (void **)&uav)))
+    {
+        struct d3d11_unordered_access_view *impl = unsafe_impl_from_ID3D11UnorderedAccessView(uav);
+        if (num_rects) FIXME("Clearing %u rectangles of an unordered access view clears the whole view.\n", num_rects);
+        wined3d_device_context_clear_uav_float(context->wined3d_context, impl->wined3d_view,
+                (const struct wined3d_vec4 *)color);
+        ID3D11UnorderedAccessView_Release(uav);
+        return;
+    }
+    FIXME("Unhandled view %p.\n", view);
 }
 
 static void STDMETHODCALLTYPE d3d11_device_context_DiscardView1(ID3D11DeviceContext4 *iface, ID3D11View *view,

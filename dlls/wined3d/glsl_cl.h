@@ -319,6 +319,22 @@ static const char shader_cl_prelude_formats[] =
     "    if (!e) return ldexp((float)m, -14 - (int)mbits);\n"
     "    return ldexp(1.0f + (float)m / (float)(1u << mbits), (int)e - 15);\n"
     "}\n"
+    /* WINESKIN: a float as an unsigned float of "mbits" mantissa bits and 5 exponent bits (R11G11B10):
+     * negative values are 0, values past the largest finite one are that one, rounding to the nearest. */
+    "uint W wf2s(float f, uint mbits)\n"
+    "{\n"
+    "    uint u = as_uint(f), r, rest, hb, top = (31u << mbits) - 1u;\n"
+    "    if (isnan(f)) return (31u << mbits) | 1u;\n"
+    "    if (isinf(f) && f > 0.0f) return 31u << mbits;\n"
+    "    if (!(f > 0.0f)) return 0u;\n"
+    "    if (f < ldexp(1.0f, -14)) return min(convert_uint_rte(ldexp(f, 14 + (int)mbits)), top);\n"
+    "    if (f >= 65536.0f) return top;\n"
+    "    r = (((u >> 23) - 112u) << mbits) | ((u & 0x7fffffu) >> (23u - mbits));\n"
+    "    rest = u & ((1u << (23u - mbits)) - 1u);\n"
+    "    hb = 1u << (22u - mbits);\n"
+    "    if (rest > hb || (rest == hb && (r & 1u))) ++r;\n"
+    "    return min(r, top);\n"
+    "}\n"
     "uint4 W wfmt_ld(__global const uchar *p, uint8 info, uint idx)\n"
     "{\n"
     "    uint fmt = info.s3, count = (fmt & 3u) + 1u, size = (fmt >> 2) & 3u, kind = (fmt >> 4) & 7u;\n"
@@ -383,6 +399,15 @@ static const char shader_cl_prelude_formats[] =
     "    if (idx >= info.s2) return;\n"
     "    p += info.s0;\n"
     "    if (fmt & 0x80u) { raw = c[0]; c[0] = c[2]; c[2] = raw; }\n"
+    "    if (size == 3u && count == 2u)\n"
+    "    {\n"
+    "        if (kind == 4u)\n"
+    "            ((__global uint *)p)[idx] = wf2s(as_float(v.x), 6u) | (wf2s(as_float(v.y), 6u) << 11)"
+                    " | (wf2s(as_float(v.z), 5u) << 22);\n"
+    "        else\n"
+    "            ((__global uint *)p)[idx] = (v.x & 0x7ffu) | ((v.y & 0x7ffu) << 11) | (v.z << 22);\n"
+    "        return;\n"
+    "    }\n"
     "    if (size == 3u)\n"
     "    {\n"
     "        if (count != 1u) return;\n"
@@ -2254,11 +2279,16 @@ bool wined3d_glsl_build_cl_clear_kernel(uint8_t kind, const unsigned int *group_
             group_size[0], group_size[1], group_size[2]);
     if (!kind)
     {
-        /* Format 0xffffffff is a raw or structured view: 32-bit words. */
+        /* Format 0xffffffff is a raw or structured view: 32-bit words. WINESKIN: the kernel checks the
+         * element count itself; with only wfmt_st()'s check, NVIDIA's OpenCL on macOS 10.9 writes typed
+         * elements up to the end of the last work group (~/WineskinTests/d3d12/probes/clears/uavbuf.c). */
         shader_addline(&buffer, "void wined3d_cs(__global uchar *cs_u0_base, uint8 cs_u0_info, uint4 value)\n{\n"
                 "    uint i = get_global_id(0);\n"
                 "    if (cs_u0_info.s3 != 0xffffffffu)\n"
-                "        wfmt_st(cs_u0_base, cs_u0_info, i, value);\n"
+                "    {\n"
+                "        if (i < cs_u0_info.s2)\n"
+                "            wfmt_st(cs_u0_base, cs_u0_info, i, value);\n"
+                "    }\n"
                 "    else if (i < cs_u0_info.s1 / 4u)\n"
                 "        ((__global uint *)(cs_u0_base + cs_u0_info.s0))[i] = value.x;\n"
                 "}\n");

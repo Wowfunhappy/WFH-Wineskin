@@ -93,6 +93,17 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
             perf_ms(p->pipeline_create_max), p->textures_created, p->texture_bytes_created, p->buffers_created,
             p->views_created, p->descriptor_copies, p->texture_uploads, p->texture_upload_bytes, p->texture_readbacks,
             p->buffer_copies, p->buffer_copy_bytes, p->resource_copies);
+    TRACE_(d3d12_perf)("  general: %u binds %.1f ms, %u constant-buffer updates (%s bytes), %u descriptor reads, %u views made.\n",
+            d3d12_gl_perf.general_binds, perf_ms(d3d12_gl_perf.general_bind_ticks), d3d12_gl_perf.general_cb_updates,
+            wine_dbgstr_longlong(d3d12_gl_perf.general_cb_bytes), d3d12_gl_perf.general_descriptor_reads,
+            d3d12_gl_perf.general_views_created);
+    {
+        UINT k;
+        for (k = 0; k < ARRAY_SIZE(p->general_command_ticks); ++k)
+            if (perf_ms(p->general_command_ticks[k]) >= 5.0)
+                TRACE_(d3d12_perf)("  general command type %u: %u commands, %.1f ms.\n", k,
+                        p->general_command_counts[k], perf_ms(p->general_command_ticks[k]));
+    }
     TRACE_(d3d12_perf)("  fences: %u signals, %u completed, latency avg %.2f max %.2f ms, pending max %u, blocking waits %u.\n",
             p->signals, p->signals_completed, perf_ms(p->signal_latency_ticks) / max(p->signals_completed, 1),
             perf_ms(p->signal_latency_max), p->pending_max, p->fence_waits);
@@ -102,11 +113,66 @@ reset:
     interval_start = now;
 }
 
+/* SetEventOnMultipleFenceCompletion: one waiter on each fence, the event set when the last (or first) of them
+ * is reached. */
+struct gl_multi_waiter
+{
+    LONG refcount;
+    LONG remaining;
+    HANDLE event;
+};
 struct gl_waiter
 {
     struct gl_waiter *next;
     UINT64 value;
     HANDLE event;
+    struct gl_multi_waiter *multi;
+};
+
+static void multi_waiter_release(struct gl_multi_waiter *multi)
+{
+    if (InterlockedDecrement(&multi->refcount)) return;
+    CloseHandle(multi->event);
+    free(multi);
+}
+
+/* The fence reached the waiter's value. */
+static BOOL waiter_fire(struct gl_waiter *waiter)
+{
+    BOOL ret = TRUE;
+    if (!waiter->multi)
+    {
+        ret = SetEvent(waiter->event);
+        CloseHandle(waiter->event);
+    }
+    else
+    {
+        if (!InterlockedDecrement(&waiter->multi->remaining)) ret = SetEvent(waiter->multi->event);
+        multi_waiter_release(waiter->multi);
+    }
+    free(waiter);
+    return ret;
+}
+
+static void waiter_discard(struct gl_waiter *waiter)
+{
+    if (!waiter->multi) CloseHandle(waiter->event);
+    else multi_waiter_release(waiter->multi);
+    free(waiter);
+}
+/* Work a queue holds back while an earlier Wait is unmet, in submission order. */
+enum gl_queue_op_type { GL_QUEUE_OP_EXECUTE, GL_QUEUE_OP_SIGNAL, GL_QUEUE_OP_WAIT, GL_QUEUE_OP_PRESENT };
+struct gl_queue_op
+{
+    struct gl_queue_op *next;
+    enum gl_queue_op_type type;
+    UINT list_count;
+    ID3D12CommandList **lists;
+    ID3D12Fence *fence;
+    UINT64 value;
+    HRESULT (*present)(IUnknown *swapchain, UINT interval, UINT flags);
+    IUnknown *swapchain;
+    UINT interval, flags;
 };
 struct gl_queue
 {
@@ -115,6 +181,9 @@ struct gl_queue
     LONG refcount;
     struct d3d12_gl_device *device;
     D3D12_COMMAND_QUEUE_DESC desc;
+    struct gl_queue *next;
+    struct gl_queue_op *ops, **ops_tail;
+    BOOL resuming;
 };
 struct gl_fence
 {
@@ -124,6 +193,10 @@ struct gl_fence
     CRITICAL_SECTION mutex;
     CONDITION_VARIABLE changed;
     UINT64 value;
+    /* The highest value a queue has been asked to signal: every queue runs on the one Direct3D 11 context
+     * in submission order, so work submitted after that signal already follows the work before it. */
+    UINT64 issued;
+    BOOL has_issued;
     struct gl_waiter *waiters;
     struct gl_fence *next;
 };
@@ -261,6 +334,8 @@ struct gl_list
     HRESULT error;
     /* Something in the list needs the general executor. */
     BOOL general;
+    /* Submissions of the list that a queue holds back behind a Wait. */
+    UINT held;
     struct gl_command *commands, **tail;
     /* Non-owning pointers into commands; commands retain the objects. */
     ID3D12PipelineState *record_pipeline;
@@ -460,10 +535,8 @@ void d3d12_gl_device_mark_removed_at(struct d3d12_gl_device *device, HRESULT rea
         while ((waiter = fence->waiters))
         {
             fence->waiters = waiter->next;
-            if (!SetEvent(waiter->event))
+            if (!waiter_fire(waiter))
                 WARN("Failed to wake removed-device fence event, error %lu.\n", GetLastError());
-            CloseHandle(waiter->event);
-            free(waiter);
         }
         WakeAllConditionVariable(&fence->changed);
         LeaveCriticalSection(&fence->mutex);
@@ -1844,6 +1917,9 @@ struct general_exec
     D3D12_STREAM_OUTPUT_BUFFER_VIEW so_targets[D3D12_SO_BUFFER_SLOT_COUNT];
     /* Set predication skips draws, dispatches, clears and copies. */
     BOOL predicated;
+    /* OpenGL 4.1 draws nothing into a framebuffer without attachments, so a stream-output draw without
+     * render targets or depth buffer draws into this 1x1 target. */
+    ID3D11RenderTargetView *dummy_rtv;
 };
 
 static HRESULT general_read_address(struct general_exec *e, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 size, void *out)
@@ -1943,6 +2019,9 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
         const D3D12_STREAM_OUTPUT_BUFFER_VIEW *view = &e->so_targets[i];
         UINT64 filled;
 
+        TRACE("Stream-output buffer %u: %s primitives of %u vertices, stride %u, filled %s.\n", i,
+                wine_dbgstr_longlong(statistics[min(e->general->so_streams[i], D3D11_SO_STREAM_COUNT - 1)].NumPrimitivesWritten),
+                vertices, e->general->so_strides[i], wine_dbgstr_longlong(so->filled[i]));
         if (!view->BufferLocation || !view->BufferFilledSizeLocation) continue;
         filled = so->filled[i] + statistics[min(e->general->so_streams[i], D3D11_SO_STREAM_COUNT - 1)].NumPrimitivesWritten
                 * vertices * e->general->so_strides[i];
@@ -1956,6 +2035,8 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         INT base_vertex, UINT start_instance)
 {
     struct d3d12_gl_general_writes writes;
+    ID3D11RenderTargetView *const *rtvs;
+    UINT rtv_count;
     struct so_draw so;
     HRESULT hr;
 
@@ -1966,8 +2047,30 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         WARN("Draw without a graphics pipeline and root signature.\n");
         return S_OK;
     }
+    rtvs = e->rtvs;
+    rtv_count = e->rtv_count;
+    if (e->general->stream_output && !rtv_count && !e->dsv)
+    {
+        if (!e->dummy_rtv)
+        {
+            D3D11_TEXTURE2D_DESC desc = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                    D3D11_BIND_RENDER_TARGET};
+            ID3D11Texture2D *texture;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(e->device->d3d11_device, &desc, NULL, &texture)))
+            {
+                ID3D11Device_CreateRenderTargetView(e->device->d3d11_device, (ID3D11Resource *)texture, NULL,
+                        &e->dummy_rtv);
+                ID3D11Texture2D_Release(texture);
+            }
+        }
+        if (e->dummy_rtv)
+        {
+            rtvs = &e->dummy_rtv;
+            rtv_count = 1;
+        }
+    }
     if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, e->general, d3d12_gl_root_general(e->roots[0]),
-            &e->arguments[0], e->rtvs, e->rtv_count, e->dsv, &writes)))
+            &e->arguments[0], rtvs, rtv_count, e->dsv, &writes)))
     {
         WARN("Binding the draw's resources failed, hr %#lx.\n", hr);
         return hr;
@@ -2026,6 +2129,9 @@ static HRESULT general_read(struct general_exec *e, ID3D12Resource *resource, UI
     d3d12_gl_buffer_reference_release(&reference);
     return hr;
 }
+
+static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_command *command);
+static HRESULT general_index_buffer(struct general_exec *e, const struct gl_command *command);
 
 /* ExecuteIndirect: the argument buffer is read when the command runs, and each of its commands sets the
  * arguments its signature names before drawing or dispatching. */
@@ -2098,7 +2204,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
                     vertex.u.vertex_buffers.bindings = &binding;
                     if (binding.view.BufferLocation && FAILED(hr = d3d12_gl_buffer_reference_acquire(e->device,
                             binding.view.BufferLocation, &binding.reference))) break;
-                    hr = execute_vertex_buffers(e->device, &vertex, e->vertex_buffers, &e->copies);
+                    hr = general_vertex_buffers(e, &vertex);
                     d3d12_gl_buffer_reference_release(&binding.reference);
                     break;
                 }
@@ -2108,7 +2214,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
                     memcpy(&index.u.index_buffer.view, value, sizeof(index.u.index_buffer.view));
                     if (index.u.index_buffer.view.BufferLocation && FAILED(hr = d3d12_gl_buffer_reference_acquire(
                             e->device, index.u.index_buffer.view.BufferLocation, &index.u.index_buffer.reference))) break;
-                    hr = execute_index_buffer(e->device, &index, &e->index_buffer, &e->copies);
+                    hr = general_index_buffer(e, &index);
                     d3d12_gl_buffer_reference_release(&index.u.index_buffer.reference);
                     break;
                 }
@@ -2166,9 +2272,47 @@ static HRESULT list_execute_general(struct gl_list *list)
     hr = general_run(e, list->commands);
     for (i = 0; i < e->copies.count; ++i) ID3D11Buffer_Release(e->copies.entries[i].buffer);
     if (e->context1) ID3D11DeviceContext1_Release(e->context1);
+    if (e->dummy_rtv) ID3D11RenderTargetView_Release(e->dummy_rtv);
     free(e);
     if (FAILED(hr)) return hr;
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+}
+
+/* Vertex and index buffers on the general path: bound straight from the buffer that holds them. */
+static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_command *command)
+{
+    ID3D11Buffer *buffers[32] = {NULL};
+    UINT strides[32], offsets[32] = {0}, i;
+    HRESULT hr = S_OK;
+
+    for (i = 0; i < command->u.vertex_buffers.count; ++i)
+    {
+        const struct gl_vertex_binding *binding = &command->u.vertex_buffers.bindings[i];
+        strides[i] = binding->view.StrideInBytes;
+        if (binding->reference.owner
+                && FAILED(hr = d3d12_gl_buffer_gpu_copy(e->device, &binding->reference, &buffers[i], &offsets[i])))
+            break;
+    }
+    if (SUCCEEDED(hr))
+        ID3D11DeviceContext_IASetVertexBuffers(e->context, command->u.vertex_buffers.start,
+                command->u.vertex_buffers.count, buffers, strides, offsets);
+    for (i = 0; i < command->u.vertex_buffers.count; ++i)
+        if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
+    return hr;
+}
+
+static HRESULT general_index_buffer(struct general_exec *e, const struct gl_command *command)
+{
+    ID3D11Buffer *buffer = NULL;
+    UINT offset = 0;
+    HRESULT hr = S_OK;
+
+    if (command->u.index_buffer.reference.owner
+            && FAILED(hr = d3d12_gl_buffer_gpu_copy(e->device, &command->u.index_buffer.reference, &buffer, &offset)))
+        return hr;
+    ID3D11DeviceContext_IASetIndexBuffer(e->context, buffer, command->u.index_buffer.view.Format, offset);
+    if (buffer) ID3D11Buffer_Release(buffer);
+    return S_OK;
 }
 
 static HRESULT general_run(struct general_exec *e, const struct gl_command *commands)
@@ -2180,6 +2324,7 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
 
     for (command = commands; command && SUCCEEDED(hr); command = command->next)
     {
+        LONGLONG command_start = d3d12_gl_perf_ticks();
         ++d3d12_gl_perf.commands;
         switch (command->type)
         {
@@ -2341,10 +2486,10 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 }
                 break;
             case GL_COMMAND_VERTEX_BUFFERS:
-                hr = execute_vertex_buffers(device, command, e->vertex_buffers, &e->copies);
+                hr = general_vertex_buffers(e, command);
                 break;
             case GL_COMMAND_INDEX_BUFFER:
-                hr = execute_index_buffer(device, command, &e->index_buffer, &e->copies);
+                hr = general_index_buffer(e, command);
                 break;
             case GL_COMMAND_DRAW:
                 hr = general_draw(e, command->u.draw.indexed, command->u.draw.vertices, command->u.draw.instances,
@@ -2396,6 +2541,11 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 e->predicated = command->u.predication.op == D3D12_PREDICATION_OP_EQUAL_ZERO ? !value : !!value;
                 break;
             }
+        }
+        if (command->type < ARRAY_SIZE(d3d12_gl_perf.general_command_ticks))
+        {
+            d3d12_gl_perf.general_command_ticks[command->type] += d3d12_gl_perf_ticks() - command_start;
+            ++d3d12_gl_perf.general_command_counts[command->type];
         }
         if (FAILED(hr)) WARN("Command type %u failed during general execution, hr %#lx.\n", command->type, hr);
     }
@@ -2650,8 +2800,29 @@ static ULONG STDMETHODCALLTYPE queue_Release(ID3D12CommandQueue *This)
 {
     struct gl_queue *object = (struct gl_queue *)This;
     ULONG count = InterlockedDecrement(&object->refcount);
+    struct gl_queue **cursor;
+    struct gl_queue_op *op;
+    UINT i;
     if (!count)
     {
+        EnterCriticalSection(&object->device->mutex);
+        for (cursor = &object->device->queues; *cursor; cursor = &(*cursor)->next)
+            if (*cursor == object) { *cursor = object->next; break; }
+        while ((op = object->ops))
+        {
+            object->ops = op->next;
+            InterlockedDecrement(&object->device->held_queue_ops);
+            for (i = 0; i < op->list_count; ++i)
+            {
+                --((struct gl_list *)op->lists[i])->held;
+                ID3D12CommandList_Release(op->lists[i]);
+            }
+            free(op->lists);
+            if (op->fence) ID3D12Fence_Release(op->fence);
+            if (op->swapchain) IUnknown_Release(op->swapchain);
+            free(op);
+        }
+        LeaveCriticalSection(&object->device->mutex);
         ID3D12Device2_Release(&object->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(This);
         free(object);
@@ -2767,11 +2938,9 @@ static void STDMETHODCALLTYPE queue_CopyTileMappings(ID3D12CommandQueue *This,
     FIXME("Unsupported queue operation CopyTileMappings.\n");
 }
 
-static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This,
-        UINT command_list_count,
+static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
         ID3D12CommandList *const *command_lists)
 {
-    struct gl_queue *object = (struct gl_queue *)This;
     struct gl_list *list;
     LONGLONG wait_start = d3d12_gl_perf_ticks(), execute_start, elapsed;
     UINT i, draws_before, native_before, misses_before;
@@ -2794,7 +2963,12 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
         list = (struct gl_list *)command_lists[i];
         if (list->device != object->device || list->recording || FAILED(list->error)
                 || list->generation != list->allocator->generation)
+        {
+            WARN("List %u (%p): other device %u, recording %u, error %#lx, generation %s, allocator generation %s.\n",
+                    i, list, list->device != object->device, list->recording, list->error,
+                    wine_dbgstr_longlong(list->generation), wine_dbgstr_longlong(list->allocator->generation));
             break;
+        }
         /* Validate every list before issuing any work from this submission. */
     }
     if (i != command_list_count)
@@ -2867,6 +3041,7 @@ struct gl_pending_signal
     UINT64 value;
     DWORD start;
     LONGLONG issued;
+    struct gl_readback *readbacks;
 };
 struct gl_signal_worker
 {
@@ -2904,9 +3079,16 @@ static DWORD WINAPI signal_worker_proc(void *argument)
             ++d3d12_gl_perf.signals_completed;
             d3d12_gl_perf.signal_latency_ticks += latency;
             d3d12_gl_perf.signal_latency_max = max(d3d12_gl_perf.signal_latency_max, latency);
+            /* What the GPU wrote to CPU-visible memory before the signal is there when the fence moves. */
+            d3d12_gl_readbacks_complete(signal->readbacks);
+            signal->readbacks = NULL;
             ID3D12Fence_Signal(signal->fence, signal->value);
         }
-        else d3d12_gl_device_mark_removed(((struct gl_fence *)signal->fence)->device, hr);
+        else
+        {
+            d3d12_gl_readbacks_complete(signal->readbacks);
+            d3d12_gl_device_mark_removed(((struct gl_fence *)signal->fence)->device, hr);
+        }
         EnterCriticalSection(&worker->lock);
         if (!(worker->head = signal->next)) worker->tail = &worker->head;
         LeaveCriticalSection(&worker->lock);
@@ -2953,11 +3135,8 @@ void d3d12_gl_signal_worker_stop(struct d3d12_gl_device *device)
     WakeAllConditionVariable(&worker->wake);
 }
 
-static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This,
-        ID3D12Fence *fence,
-        UINT64 value)
+static HRESULT queue_signal_now(struct gl_queue *object, ID3D12Fence *fence, UINT64 value)
 {
-    struct gl_queue *object = (struct gl_queue *)This;
     struct gl_fence *target = (struct gl_fence *)fence;
     D3D11_QUERY_DESC desc = {D3D11_QUERY_EVENT, 0};
     struct gl_pending_signal *signal = NULL, *cursor;
@@ -2986,8 +3165,13 @@ static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This,
         signal->query = query;
         signal->fence = fence;
         signal->value = value;
+        EnterCriticalSection(&target->mutex);
+        if (!target->has_issued || value > target->issued) target->issued = value;
+        target->has_issued = TRUE;
+        LeaveCriticalSection(&target->mutex);
         signal->start = GetTickCount();
         signal->issued = d3d12_gl_perf_ticks();
+        signal->readbacks = d3d12_gl_readbacks_take(object->device);
         ID3D12Fence_AddRef(fence);
         EnterCriticalSection(&worker->lock);
         *worker->tail = signal;
@@ -3007,18 +3191,151 @@ static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This,
     return hr;
 }
 
+/* Whether work after a Wait for the value may run: the fence has the value, or a queue signal of the value
+ * is already ahead of it on the Direct3D 11 context. */
+static BOOL fence_reached(struct gl_fence *fence, UINT64 value)
+{
+    BOOL reached;
+    EnterCriticalSection(&fence->mutex);
+    reached = fence->value >= value || (fence->has_issued && fence->issued >= value);
+    LeaveCriticalSection(&fence->mutex);
+    return reached;
+}
+
+/* Runs the work a queue held back, up to the next Wait whose fence has not reached its value. */
+static void queue_resume(struct gl_queue *queue)
+{
+    struct gl_queue_op *op;
+    UINT i;
+
+    if (queue->resuming) return;
+    queue->resuming = TRUE;
+    while ((op = queue->ops))
+    {
+        if (op->type == GL_QUEUE_OP_WAIT && !fence_reached((struct gl_fence *)op->fence, op->value)
+                && SUCCEEDED(device_removed_reason(queue->device)))
+            break;
+        if (!(queue->ops = op->next)) queue->ops_tail = &queue->ops;
+        InterlockedDecrement(&queue->device->held_queue_ops);
+        if (op->type == GL_QUEUE_OP_EXECUTE) queue_execute_now(queue, op->list_count, op->lists);
+        else if (op->type == GL_QUEUE_OP_SIGNAL) queue_signal_now(queue, op->fence, op->value);
+        else if (op->type == GL_QUEUE_OP_PRESENT) op->present(op->swapchain, op->interval, op->flags);
+        if (op->swapchain) IUnknown_Release(op->swapchain);
+        if (op->type == GL_QUEUE_OP_SIGNAL)
+        {
+            struct gl_queue *other;
+            for (other = queue->device->queues; other; other = other->next)
+                if (other != queue && other->ops) queue_resume(other);
+        }
+        for (i = 0; i < op->list_count; ++i)
+        {
+            --((struct gl_list *)op->lists[i])->held;
+            ID3D12CommandList_Release(op->lists[i]);
+        }
+        free(op->lists);
+        if (op->fence) ID3D12Fence_Release(op->fence);
+        free(op);
+    }
+    queue->resuming = FALSE;
+}
+
+/* A fence moved: queues waiting on it may run what they held back. */
+static void device_resume_queues(struct d3d12_gl_device *device)
+{
+    struct gl_queue *queue;
+
+    if (!InterlockedCompareExchange(&device->held_queue_ops, 0, 0)) return;
+    EnterCriticalSection(&device->mutex);
+    for (queue = device->queues; queue; queue = queue->next)
+        if (queue->ops) queue_resume(queue);
+    LeaveCriticalSection(&device->mutex);
+}
+
+static HRESULT queue_hold(struct gl_queue *queue, enum gl_queue_op_type type, UINT list_count,
+        ID3D12CommandList *const *lists, ID3D12Fence *fence, UINT64 value)
+{
+    struct gl_queue_op *op;
+    UINT i;
+
+    if (!(op = calloc(1, sizeof(*op)))) return E_OUTOFMEMORY;
+    if (list_count && !(op->lists = calloc(list_count, sizeof(*op->lists))))
+    {
+        free(op);
+        return E_OUTOFMEMORY;
+    }
+    op->type = type;
+    op->list_count = list_count;
+    for (i = 0; i < list_count; ++i)
+    {
+        ID3D12CommandList_AddRef(op->lists[i] = lists[i]);
+        ++((struct gl_list *)lists[i])->held;
+    }
+    if ((op->fence = fence)) ID3D12Fence_AddRef(fence);
+    op->value = value;
+    *queue->ops_tail = op;
+    queue->ops_tail = &op->next;
+    InterlockedIncrement(&queue->device->held_queue_ops);
+    return S_OK;
+}
+
+static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This,
+        UINT command_list_count,
+        ID3D12CommandList *const *command_lists)
+{
+    struct gl_queue *object = (struct gl_queue *)This;
+    UINT i;
+
+    EnterCriticalSection(&object->device->mutex);
+    if (!object->ops) queue_execute_now(object, command_list_count, command_lists);
+    else
+    {
+        for (i = 0; i < command_list_count; ++i)
+            if (!command_lists || !command_lists[i] || (const void *)command_lists[i]->lpVtbl != &list_vtbl) break;
+        if (i != command_list_count) d3d12_gl_device_mark_removed(object->device, DXGI_ERROR_INVALID_CALL);
+        else if (FAILED(queue_hold(object, GL_QUEUE_OP_EXECUTE, command_list_count, command_lists, NULL, 0)))
+            d3d12_gl_device_mark_removed(object->device, E_OUTOFMEMORY);
+    }
+    LeaveCriticalSection(&object->device->mutex);
+}
+
+static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This,
+        ID3D12Fence *fence,
+        UINT64 value)
+{
+    struct gl_queue *object = (struct gl_queue *)This;
+    struct gl_fence *target = (struct gl_fence *)fence;
+    HRESULT hr;
+
+    if (!fence || fence->lpVtbl != &fence_vtbl || target->device != object->device)
+        return E_INVALIDARG;
+    EnterCriticalSection(&object->device->mutex);
+    if (FAILED(hr = device_removed_reason(object->device))) ;
+    else if (!object->ops) hr = queue_signal_now(object, fence, value);
+    else hr = queue_hold(object, GL_QUEUE_OP_SIGNAL, 0, NULL, fence, value);
+    LeaveCriticalSection(&object->device->mutex);
+    /* Queues held back for this value may follow the signal, which is ahead of them on the context. */
+    device_resume_queues(object->device);
+    return hr;
+}
+
+/* The queue runs nothing submitted after the wait until the fence reaches the value, which the CPU or
+ * another queue's signal provides. */
 static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This,
         ID3D12Fence *fence,
         UINT64 value)
 {
     struct gl_queue *object = (struct gl_queue *)This;
     struct gl_fence *target = (struct gl_fence *)fence;
+    HRESULT hr = S_OK;
+
     if (!fence || fence->lpVtbl != &fence_vtbl || target->device != object->device)
         return E_INVALIDARG;
-    if (FAILED(device_removed_reason(object->device))) return device_removed_reason(object->device);
-    /* There is no asynchronous scheduler yet. Do not deadlock the caller on
-     * a value whose signal it may still need to submit. */
-    return ID3D12Fence_GetCompletedValue(fence) >= value ? S_OK : E_NOTIMPL;
+    if (FAILED(hr = device_removed_reason(object->device))) return hr;
+    EnterCriticalSection(&object->device->mutex);
+    if (object->ops || !fence_reached(target, value))
+        hr = queue_hold(object, GL_QUEUE_OP_WAIT, 0, NULL, fence, value);
+    LeaveCriticalSection(&object->device->mutex);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE queue_GetTimestampFrequency(ID3D12CommandQueue *This,
@@ -3163,6 +3480,44 @@ static HRESULT STDMETHODCALLTYPE list_Close(ID3D12GraphicsCommandList *This)
     return object->error;
 }
 
+/* A list may be reset as soon as it is submitted. Submissions a queue still holds back keep the commands
+ * they were given: those move to a copy of the list that the held submissions run instead. */
+static void list_detach_held(struct gl_list *list)
+{
+    struct d3d12_gl_device *device = list->device;
+    struct gl_queue_op *op;
+    struct gl_queue *queue;
+    struct gl_list *copy;
+    UINT i;
+
+    if (!(copy = malloc(sizeof(*copy))))
+    {
+        list_set_error(list, E_OUTOFMEMORY, __func__, __LINE__);
+        return;
+    }
+    *copy = *list;
+    copy->refcount = 0;
+    if (!copy->commands) copy->tail = &copy->commands;
+    allocator_internal_addref(copy->allocator);
+    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    for (queue = device->queues; queue; queue = queue->next)
+    {
+        for (op = queue->ops; op; op = op->next)
+        {
+            for (i = 0; i < op->list_count; ++i)
+            {
+                if (op->lists[i] != (ID3D12CommandList *)&list->iface) continue;
+                op->lists[i] = (ID3D12CommandList *)&copy->iface;
+                InterlockedIncrement(&copy->refcount);
+                InterlockedDecrement(&list->refcount);
+            }
+        }
+    }
+    list->commands = NULL;
+    list->tail = &list->commands;
+    list->held = 0;
+}
+
 static HRESULT STDMETHODCALLTYPE list_Reset(ID3D12GraphicsCommandList *This,
         ID3D12CommandAllocator *allocator,
         ID3D12PipelineState *initial_state)
@@ -3172,6 +3527,7 @@ static HRESULT STDMETHODCALLTYPE list_Reset(ID3D12GraphicsCommandList *This,
     struct gl_command *initial = NULL;
     HRESULT hr = S_OK;
     EnterCriticalSection(&object->device->mutex);
+    if (object->held && !object->recording && SUCCEEDED(object->error)) list_detach_held(object);
     if (FAILED(object->error)) hr = object->error;
     else if (object->recording) hr = E_FAIL;
     else if (!allocator || allocator->lpVtbl != &allocator_vtbl
@@ -3848,7 +4204,8 @@ static void STDMETHODCALLTYPE list_IASetIndexBuffer(ID3D12GraphicsCommandList *T
     UINT alignment;
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_INDEX_BUFFER))) return;
-    if (view)
+    /* A view of address 0 unbinds the index buffer, as no view does. */
+    if (view && view->BufferLocation)
     {
         if (view->Format != DXGI_FORMAT_R16_UINT && view->Format != DXGI_FORMAT_R32_UINT)
         { free(command); list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
@@ -3888,7 +4245,7 @@ static void STDMETHODCALLTYPE list_IASetVertexBuffers(ID3D12GraphicsCommandList 
     for (i = 0; views && i < view_count; ++i)
     {
         binding = &command->u.vertex_buffers.bindings[i];
-        if (!views[i].BufferLocation && !views[i].SizeInBytes && !views[i].StrideInBytes) continue;
+        if (!views[i].BufferLocation) continue;
         hr = d3d12_gl_buffer_reference_acquire_aligned(object->device, views[i].BufferLocation, 1, &binding->reference);
         if (FAILED(hr)) break;
         if (!views[i].SizeInBytes || views[i].SizeInBytes > binding->reference.size || views[i].StrideInBytes > 2048)
@@ -3948,12 +4305,22 @@ static void STDMETHODCALLTYPE list_OMSetRenderTargets(ID3D12GraphicsCommandList 
         if (single_descriptor_handle)
             handle.ptr = render_target_descriptors[0].ptr + (SIZE_T)i * d3d12_gl_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         else handle = render_target_descriptors[i];
-        hr = d3d12_gl_rtv_acquire(object->device, handle, &command->u.render_targets.rtv[i]);
-        if (SUCCEEDED(hr)) command->u.render_targets.count = i + 1;
+        /* A descriptor that holds no view binds nothing; D3D12 doesn't check them. */
+        if (FAILED(hr = d3d12_gl_rtv_acquire(object->device, handle, &command->u.render_targets.rtv[i])))
+        {
+            WARN("Render-target descriptor %#Ix holds no view.\n", handle.ptr);
+            command->u.render_targets.rtv[i] = NULL;
+            hr = S_OK;
+        }
+        command->u.render_targets.count = i + 1;
     }
     LeaveCriticalSection(&object->device->mutex);
-    if (SUCCEEDED(hr) && depth_stencil_descriptor)
-        hr = d3d12_gl_dsv_acquire(object->device, *depth_stencil_descriptor, &command->u.render_targets.dsv);
+    if (SUCCEEDED(hr) && depth_stencil_descriptor
+            && FAILED(d3d12_gl_dsv_acquire(object->device, *depth_stencil_descriptor, &command->u.render_targets.dsv)))
+    {
+        WARN("Depth-stencil descriptor %#Ix holds no view.\n", depth_stencil_descriptor->ptr);
+        command->u.render_targets.dsv = NULL;
+    }
     if (FAILED(hr))
     {
         for (i = 0; i < command->u.render_targets.count; ++i)
@@ -3988,12 +4355,13 @@ static void STDMETHODCALLTYPE list_ClearDepthStencilView(ID3D12GraphicsCommandLi
     /* Clears of a valid null DSV discard writes, without touching any bound view. */
     if (!command->u.clear_depth.view) { free(command); return; }
     ID3D11DepthStencilView_GetDesc(command->u.clear_depth.view, &desc);
-    if ((flags & D3D12_CLEAR_FLAG_STENCIL) && desc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT
-            && desc.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+    /* A view without stencil clears its depth and ignores the stencil part. */
+    if (desc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT && desc.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+        flags &= ~D3D12_CLEAR_FLAG_STENCIL;
+    if (!flags)
     {
         ID3D11DepthStencilView_Release(command->u.clear_depth.view);
         free(command);
-        list_set_error(object, E_INVALIDARG, __func__, __LINE__);
         return;
     }
     command->u.clear_depth.flags = ((flags & D3D12_CLEAR_FLAG_DEPTH) ? D3D11_CLEAR_DEPTH : 0)
@@ -4451,8 +4819,7 @@ static ULONG STDMETHODCALLTYPE fence_Release(ID3D12Fence *This)
         while ((waiter = object->waiters))
         {
             object->waiters = waiter->next;
-            CloseHandle(waiter->event);
-            free(waiter);
+            waiter_discard(waiter);
         }
         DeleteCriticalSection(&object->mutex);
         ID3D12Device2_Release(&object->device->ID3D12Device_iface);
@@ -4546,6 +4913,7 @@ static HRESULT STDMETHODCALLTYPE fence_SetEventOnCompletion(ID3D12Fence *This,
     }
     else
     {
+        waiter->multi = NULL;
         waiter->value = value;
         waiter->next = object->waiters;
         object->waiters = waiter;
@@ -4571,13 +4939,12 @@ static HRESULT STDMETHODCALLTYPE fence_Signal(ID3D12Fence *This,
     for (cursor = &object->waiters; (waiter = *cursor);)
     {
         if (value < waiter->value) { cursor = &waiter->next; continue; }
-        if (!SetEvent(waiter->event)) hr = HRESULT_FROM_WIN32(GetLastError());
-        CloseHandle(waiter->event);
         *cursor = waiter->next;
-        free(waiter);
+        if (!waiter_fire(waiter)) hr = HRESULT_FROM_WIN32(GetLastError());
     }
     WakeAllConditionVariable(&object->changed);
     LeaveCriticalSection(&object->mutex);
+    device_resume_queues(object->device);
     return hr;
 }
 
@@ -4615,6 +4982,11 @@ HRESULT d3d12_gl_queue_create(struct d3d12_gl_device *device,
     object->device = device;
     object->desc = *desc;
     object->desc.NodeMask = 1;
+    object->ops_tail = &object->ops;
+    EnterCriticalSection(&device->mutex);
+    object->next = device->queues;
+    device->queues = object;
+    LeaveCriticalSection(&device->mutex);
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
     hr = ID3D12CommandQueue_QueryInterface(&object->iface, iid, out);
     ID3D12CommandQueue_Release(&object->iface);
@@ -4706,5 +5078,87 @@ HRESULT d3d12_gl_list_create(struct d3d12_gl_device *device,
     hr = object->error;
     if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_QueryInterface(&object->iface, iid, out);
     ID3D12GraphicsCommandList_Release(&object->iface);
+    return hr;
+}
+
+/* A present goes through the queue: behind work the queue holds back, it waits for that work. */
+HRESULT d3d12_gl_queue_present(ID3D12CommandQueue *iface, HRESULT (*present)(IUnknown *, UINT, UINT),
+        IUnknown *swapchain, UINT interval, UINT flags)
+{
+    struct gl_queue *queue = (struct gl_queue *)iface;
+    struct gl_queue_op *op;
+    HRESULT hr;
+
+    EnterCriticalSection(&queue->device->mutex);
+    if (!queue->ops || (flags & DXGI_PRESENT_TEST))
+    {
+        LeaveCriticalSection(&queue->device->mutex);
+        return present(swapchain, interval, flags);
+    }
+    if (FAILED(hr = queue_hold(queue, GL_QUEUE_OP_PRESENT, 0, NULL, NULL, 0)))
+    {
+        LeaveCriticalSection(&queue->device->mutex);
+        return hr;
+    }
+    for (op = queue->ops; op->next; op = op->next) ;
+    op->present = present;
+    IUnknown_AddRef(op->swapchain = swapchain);
+    op->interval = interval;
+    op->flags = flags;
+    LeaveCriticalSection(&queue->device->mutex);
+    return S_OK;
+}
+
+/* SetEventOnMultipleFenceCompletion: the event is set from the Signal that completes the wait, or the call
+ * blocks until then without one. */
+HRESULT d3d12_gl_fences_set_event(struct d3d12_gl_device *device, ID3D12Fence *const *fences, const UINT64 *values,
+        UINT count, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE event)
+{
+    struct gl_multi_waiter *multi;
+    struct gl_waiter *waiter;
+    BOOL any = flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY;
+    HRESULT hr = S_OK;
+    UINT i;
+
+    if ((flags & ~D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY) || !count || !fences || !values) return E_INVALIDARG;
+    for (i = 0; i < count; ++i)
+        if (!fences[i] || fences[i]->lpVtbl != &fence_vtbl || ((struct gl_fence *)fences[i])->device != device)
+            return E_INVALIDARG;
+    if (!(multi = calloc(1, sizeof(*multi)))) return E_OUTOFMEMORY;
+    if (event) DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &multi->event, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    else multi->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!multi->event)
+    {
+        free(multi);
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    multi->refcount = 1;
+    multi->remaining = any ? 1 : count;
+    for (i = 0; i < count && multi->remaining > 0; ++i)
+    {
+        struct gl_fence *fence = (struct gl_fence *)fences[i];
+        EnterCriticalSection(&fence->mutex);
+        if (fence->value >= values[i])
+        {
+            if (!InterlockedDecrement(&multi->remaining)) SetEvent(multi->event);
+        }
+        else if (!(waiter = calloc(1, sizeof(*waiter)))) hr = E_OUTOFMEMORY;
+        else
+        {
+            waiter->value = values[i];
+            waiter->multi = multi;
+            InterlockedIncrement(&multi->refcount);
+            waiter->next = fence->waiters;
+            fence->waiters = waiter;
+        }
+        LeaveCriticalSection(&fence->mutex);
+        if (FAILED(hr)) break;
+    }
+    if (SUCCEEDED(hr) && !event)
+    {
+        WaitForSingleObject(multi->event, INFINITE);
+        hr = device_removed_reason(device);
+    }
+    multi_waiter_release(multi);
     return hr;
 }

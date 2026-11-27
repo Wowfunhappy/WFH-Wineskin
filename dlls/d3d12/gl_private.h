@@ -10,6 +10,8 @@
 #include "dxgi1_2.h"
 
 struct gl_fence;
+struct gl_queue;
+struct gl_readback;
 struct gl_buffer_storage;
 struct gl_buffer_cache_entry;
 struct gl_run_cache;
@@ -30,6 +32,12 @@ struct d3d12_gl_device
     struct gl_resource *buffers;
     UINT64 next_gpu_address;
     struct gl_fence *fences;
+    /* The command queues, for running the work a queue holds back behind a Wait once fences move. */
+    struct gl_queue *queues;
+    LONG held_queue_ops;
+    /* GPU writes to CPU-visible buffers on their way to the CPU (gl_resource.c), completed when the next
+     * fence signal completes or the buffer is mapped. */
+    struct gl_readback *readbacks;
     UINT64 next_descriptor_address;
     struct gl_buffer_cache_entry *buffer_cache_head, *buffer_cache_tail;
     SIZE_T buffer_cache_bytes, buffer_cache_budget;
@@ -89,6 +97,12 @@ struct d3d12_gl_perf
     LONGLONG pipeline_create_ticks, pipeline_create_max;
     /* fences */
     UINT signals, signals_completed, pending_max, fence_waits;
+    /* general path */
+    UINT general_binds, general_cb_updates, general_descriptor_reads, general_views_created;
+    UINT64 general_cb_bytes;
+    LONGLONG general_bind_ticks;
+    LONGLONG general_command_ticks[64];
+    UINT general_command_counts[64];
     LONGLONG signal_latency_ticks, signal_latency_max;
 };
 extern struct d3d12_gl_perf d3d12_gl_perf;
@@ -471,10 +485,14 @@ void d3d12_gl_descriptor_value_cleanup(struct d3d12_gl_descriptor_value *);
 /* Brings the Direct3D 11 copies of CPU-visible memory up to date with the
  * CPU's writes; called before command lists execute. */
 void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *);
+HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, ID3D11Buffer **, UINT *);
 /* Called after a GPU command wrote "resource" through its Direct3D 11 objects:
  * CPU-visible memory receives the GPU copy's contents and cached GPU buffer
  * contents are dropped. */
 void d3d12_gl_resource_gpu_written(struct d3d12_gl_device *, ID3D12Resource *);
+struct gl_readback *d3d12_gl_readbacks_take(struct d3d12_gl_device *);
+void d3d12_gl_readbacks_complete(struct gl_readback *);
+BOOL d3d12_gl_readback_callback(struct d3d12_gl_device *, ID3D12Resource *, UINT64, void (*)(void *, BYTE *), void *);
 /* The same for "size" bytes of buffer memory at a GPU virtual address. */
 void d3d12_gl_buffer_gpu_written(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS, UINT64);
 HRESULT d3d12_gl_reserved_resource_create(struct d3d12_gl_device *, const D3D12_RESOURCE_DESC *,
@@ -495,6 +513,9 @@ HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *, ID3D12
         const D3D12_GPU_DESCRIPTOR_HANDLE *, const BOOL *, const UINT *);
 BOOL d3d12_gl_pipeline_uses_tables(struct d3d12_gl_device *, ID3D12PipelineState *);
 HRESULT d3d12_gl_graphics_table_binding(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *, BOOL, UINT *, UINT *);
+HRESULT d3d12_gl_fences_set_event(struct d3d12_gl_device *, ID3D12Fence *const *, const UINT64 *, UINT,
+        D3D12_MULTIPLE_FENCE_WAIT_FLAGS, HANDLE);
+HRESULT d3d12_gl_queue_present(ID3D12CommandQueue *, HRESULT (*)(IUnknown *, UINT, UINT), IUnknown *, UINT, UINT);
 HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *, ID3D12CommandQueue *, IDXGIFactory *, HWND,
         const DXGI_SWAP_CHAIN_DESC1 *, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **);
 

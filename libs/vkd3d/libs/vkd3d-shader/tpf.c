@@ -357,6 +357,7 @@ enum vkd3d_sm4_opcode
     VKD3D_SM5_OP_DMOVC                            = 0xc8,
     VKD3D_SM5_OP_DTOF                             = 0xc9,
     VKD3D_SM5_OP_FTOD                             = 0xca,
+    VKD3D_SM5_OP_EVAL_SNAPPED                     = 0xcb, /* WINESKIN */
     VKD3D_SM5_OP_EVAL_SAMPLE_INDEX                = 0xcc,
     VKD3D_SM5_OP_EVAL_CENTROID                    = 0xcd,
     VKD3D_SM5_OP_DCL_GS_INSTANCES                 = 0xce,
@@ -1686,6 +1687,7 @@ static void init_sm4_lookup_tables(struct vkd3d_sm4_lookup_tables *lookup)
         {VKD3D_SM5_OP_DTOF,                             VSIR_OP_DTOF,                             "f",    "d"},
         {VKD3D_SM5_OP_FTOD,                             VSIR_OP_FTOD,                             "d",    "f"},
         {VKD3D_SM5_OP_EVAL_SAMPLE_INDEX,                VSIR_OP_EVAL_SAMPLE_INDEX,                "f",    "fi"},
+        {VKD3D_SM5_OP_EVAL_SNAPPED,                     VSIR_OP_EVAL_SNAPPED,                     "f",    "fi"}, /* WINESKIN */
         {VKD3D_SM5_OP_EVAL_CENTROID,                    VSIR_OP_EVAL_CENTROID,                    "f",    "f"},
         {VKD3D_SM5_OP_DCL_GS_INSTANCES,                 VSIR_OP_DCL_GS_INSTANCES,                 "",     "",
                 shader_sm4_read_declaration_count},
@@ -4493,6 +4495,7 @@ static void tpf_handle_instruction(struct tpf_compiler *tpf, const struct vkd3d_
         case VSIR_OP_CONTINUEP:
         case VSIR_OP_EVAL_CENTROID:
         case VSIR_OP_EVAL_SAMPLE_INDEX:
+        case VSIR_OP_EVAL_SNAPPED:
         case VSIR_OP_HS_JOIN_PHASE:
         case VSIR_OP_IBFE:
         case VSIR_OP_IMM_ATOMIC_ALLOC:

@@ -4206,6 +4206,8 @@ struct wined3d_shader_resource_view
      * of the view's format (0 to 3), zero (4) or one (5); see
      * wined3d_shader_resource_view_set_component_mapping(). */
     bool component_mapping_set;
+    /* WINESKIN: the mapping is set on the view's own OpenGL texture (gl_view.name), which only it uses. */
+    bool component_mapping_applied;
     uint8_t component_mapping[4];
 };
 
@@ -4615,6 +4617,7 @@ static inline BOOL shader_is_scalar(const struct wined3d_shader_register *reg)
         case WINED3DSPR_DEPTHOUTLE:
         case WINED3DSPR_LOOP:       /* aL */
         case WINED3DSPR_OUTPOINTID:
+        case WINED3DSPR_GSINSTID: /* WINESKIN: vGSInstanceID, see shader_glsl_get_register_name() */
         case WINED3DSPR_PREDICATE:  /* p0 */
         case WINED3DSPR_PRIMID:     /* primID */
         case WINED3DSPR_COVERAGE: /* vCoverage */
