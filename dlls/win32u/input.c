@@ -631,7 +631,16 @@ static BOOL get_clip_cursor( RECT *rect, struct ratio dpi, MONITOR_DPI_TYPE type
     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
         *rect = wine_server_get_rect( desktop_shm->cursor.clip );
 
-    if (!status && type == MDT_EFFECTIVE_DPI) *rect = map_rect_raw_to_virt( *rect, dpi );
+    if (!status && type == MDT_EFFECTIVE_DPI)
+    {
+        RECT virtual_rect = get_virtual_screen_rect( dpi, MDT_DEFAULT ), clipped; /* WINESKIN */
+
+        *rect = map_rect_raw_to_virt( *rect, dpi );
+        /* WINESKIN: the clip is within the screen, as on Windows. In an emulated display mode the
+         * display can be larger than the screen it shows (the bars beside a letterboxed mode), and
+         * the clip of no clipping, the whole display, maps to more than the screen. */
+        if (intersect_rect( &clipped, rect, &virtual_rect )) *rect = clipped;
+    }
     return !status;
 }
 
