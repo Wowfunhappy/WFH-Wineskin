@@ -1006,6 +1006,7 @@ typedef volatile struct
     unsigned char        keystate[256];
     unsigned __int64     monitor_serial;
     unsigned __int64     keystate_serial;
+    unsigned __int64     syscolor_serial;
 } desktop_shm_t;
 
 typedef volatile struct
@@ -1379,7 +1380,7 @@ struct set_process_info_reply
 #define SET_PROCESS_INFO_BASE_PRIORITY 0x02
 #define SET_PROCESS_INFO_DISABLE_BOOST 0x04
 #define SET_PROCESS_INFO_AFFINITY      0x08
-#define SET_PROCESS_INFO_WINESKIN_DRAIN 0x40  /* WINESKIN: see start_drain() in server/process.c */
+#define SET_PROCESS_INFO_WINESKIN_DRAIN 0x40
 #define SET_PROCESS_INFO_TOKEN         0x10
 
 
@@ -4097,6 +4098,19 @@ struct set_winstation_monitors_reply
 
 
 
+struct update_syscolor_serial_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+};
+struct update_syscolor_serial_reply
+{
+    struct reply_header __header;
+    unsigned __int64 serial;
+};
+
+
+
 struct get_process_winstation_request
 {
     struct request_header __header;
@@ -6470,6 +6484,7 @@ enum request
     REQ_open_winstation,
     REQ_close_winstation,
     REQ_set_winstation_monitors,
+    REQ_update_syscolor_serial,
     REQ_get_process_winstation,
     REQ_set_process_winstation,
     REQ_enum_winstation,
@@ -6788,6 +6803,7 @@ union generic_request
     struct open_winstation_request open_winstation_request;
     struct close_winstation_request close_winstation_request;
     struct set_winstation_monitors_request set_winstation_monitors_request;
+    struct update_syscolor_serial_request update_syscolor_serial_request;
     struct get_process_winstation_request get_process_winstation_request;
     struct set_process_winstation_request set_process_winstation_request;
     struct enum_winstation_request enum_winstation_request;
@@ -7104,6 +7120,7 @@ union generic_reply
     struct open_winstation_reply open_winstation_reply;
     struct close_winstation_reply close_winstation_reply;
     struct set_winstation_monitors_reply set_winstation_monitors_reply;
+    struct update_syscolor_serial_reply update_syscolor_serial_reply;
     struct get_process_winstation_reply get_process_winstation_reply;
     struct set_process_winstation_reply set_process_winstation_reply;
     struct enum_winstation_reply enum_winstation_reply;
@@ -7241,6 +7258,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 971
+#define SERVER_PROTOCOL_VERSION 972
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

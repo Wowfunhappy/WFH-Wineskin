@@ -84,6 +84,7 @@ extern bool allow_software_rendering;
 extern bool multithreaded_opengl; /* WINESKIN */
 extern bool native_menu_bar; /* WINESKIN */
 extern UINT64 toolkit_menu_callback; /* WINESKIN */
+extern UINT64 appearance_callback; /* WINESKIN */
 struct macdrv_thread_data; /* WINESKIN */
 extern void macdrv_toolkit_menu_check(struct macdrv_thread_data *thread_data); /* WINESKIN */
 extern bool native_file_dialogs; /* WINESKIN */
@@ -142,6 +143,7 @@ enum macdrv_window_messages
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
     WM_MACDRV_CREATE_REMOTE_LAYER,
     WM_MACDRV_RELEASE_REMOTE_LAYER,
+    WM_MACDRV_APPEARANCE_CHANGED,           /* WINESKIN */
 };
 
 struct macdrv_thread_data
@@ -325,6 +327,7 @@ extern void macdrv_hotkey_press(const macdrv_event *event);
 extern HKL macdrv_get_hkl_from_source(TISInputSourceRef input_source);
 
 extern void macdrv_displays_changed(const macdrv_event *event);
+extern void macdrv_appearance_changed(void); /* WINESKIN */
 
 extern void macdrv_UpdateClipboard(void);
 extern bool query_pasteboard_data(HWND hwnd, CFStringRef type);

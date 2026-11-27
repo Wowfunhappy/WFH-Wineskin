@@ -49,6 +49,7 @@ struct winstation
     unsigned int       monitor_count;      /* number of monitors */
     struct monitor_info *monitors;         /* window station monitors */
     unsigned __int64   monitor_serial;     /* winstation monitor update counter */
+    unsigned __int64   syscolor_serial;    /* WINESKIN: winstation system colours update counter */
 };
 
 struct key_repeat

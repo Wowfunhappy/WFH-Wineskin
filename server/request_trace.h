@@ -2081,6 +2081,15 @@ static void dump_set_winstation_monitors_reply( const struct set_winstation_moni
     dump_uint64( " serial=", &req->serial );
 }
 
+static void dump_update_syscolor_serial_request( const struct update_syscolor_serial_request *req )
+{
+}
+
+static void dump_update_syscolor_serial_reply( const struct update_syscolor_serial_reply *req )
+{
+    dump_uint64( " serial=", &req->serial );
+}
+
 static void dump_get_process_winstation_request( const struct get_process_winstation_request *req )
 {
 }
@@ -3743,6 +3752,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_open_winstation_request,
     (dump_func)dump_close_winstation_request,
     (dump_func)dump_set_winstation_monitors_request,
+    (dump_func)dump_update_syscolor_serial_request,
     (dump_func)dump_get_process_winstation_request,
     (dump_func)dump_set_process_winstation_request,
     (dump_func)dump_enum_winstation_request,
@@ -4058,6 +4068,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_open_winstation_reply,
     NULL,
     (dump_func)dump_set_winstation_monitors_reply,
+    (dump_func)dump_update_syscolor_serial_reply,
     (dump_func)dump_get_process_winstation_reply,
     NULL,
     (dump_func)dump_enum_winstation_reply,
@@ -4373,6 +4384,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "open_winstation",
     "close_winstation",
     "set_winstation_monitors",
+    "update_syscolor_serial",
     "get_process_winstation",
     "set_process_winstation",
     "enum_winstation",

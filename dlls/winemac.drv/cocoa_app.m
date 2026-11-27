@@ -918,6 +918,19 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
+    /* WINESKIN: every thread with an event queue gets it; the one that owns the desktop window acts. */
+    - (void) wine_appearanceDidChange
+    {
+        macdrv_event* event = macdrv_create_event(APPEARANCE_CHANGED, nil);
+        WineEventQueue* queue;
+
+        [eventQueuesLock lock];
+        for (queue in eventQueues)
+            [queue postEvent:event];
+        [eventQueuesLock unlock];
+        macdrv_release_event(event);
+    }
+
     - (void) sendDisplaysChanged:(BOOL)activating
     {
         macdrv_event* event;
@@ -2203,6 +2216,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
                     name:(NSString*)kTISNotifyEnabledKeyboardInputSourcesChanged
                   object:nil];
 
+        /* WINESKIN: see macdrv_get_appearance() */
+        for (NSString* name in @[ NSControlTintDidChangeNotification, NSSystemColorsDidChangeNotification ])
+            [nc addObserver:self selector:@selector(wine_appearanceDidChange) name:name object:nil];
+
         if ([NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
         {
             /* App activation cooperation, starting in macOS 14 Sonoma. */
@@ -3049,6 +3066,39 @@ int macdrv_clip_cursor(CGRect r)
     });
 
     return ret;
+}
+
+/***********************************************************************
+ *              macdrv_get_appearance
+ *
+ * WINESKIN: System Preferences > General: whether the appearance is Graphite (otherwise Blue), and
+ * the selected text background (the highlight colour) and text colours as 0xRRGGBB in sRGB, the
+ * colour space of the window surfaces.
+ */
+void macdrv_get_appearance(int *graphite, unsigned int *highlight, unsigned int *highlight_text)
+{
+    __block int tint;
+    __block unsigned int background, text;
+
+    OnMainThread(^{
+        NSColor* sources[2] = { [NSColor selectedTextBackgroundColor], [NSColor selectedTextColor] };
+        int i;
+
+        tint = [NSColor currentControlTint];
+        for (i = 0; i < 2; i++)
+        {
+            NSColor* color = [sources[i] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+            CGFloat r = 0, g = 0, b = 0, a;
+
+            if (color) [color getRed:&r green:&g blue:&b alpha:&a];
+            *(i ? &text : &background) = (unsigned int)lround(r * 255) << 16 |
+                                         (unsigned int)lround(g * 255) << 8 | (unsigned int)lround(b * 255);
+        }
+    });
+
+    *graphite = (tint == NSGraphiteControlTint);
+    *highlight = background;
+    *highlight_text = text;
 }
 
 /***********************************************************************

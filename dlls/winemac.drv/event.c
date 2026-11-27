@@ -69,6 +69,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_RESTORE_REQUESTED",
         "WINDOW_MENU_COMMAND",      /* WINESKIN */
         "WINDOW_MENU_LOOP",         /* WINESKIN */
+        "APPEARANCE_CHANGED",       /* WINESKIN */
     };
     C_ASSERT(ARRAYSIZE(event_names) == NUM_EVENT_TYPES);
 
@@ -123,6 +124,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(WINDOW_LOST_FOCUS);
         event_mask |= event_mask_for_type(WINDOW_MENU_COMMAND); /* WINESKIN */
         event_mask |= event_mask_for_type(WINDOW_MENU_LOOP);    /* WINESKIN */
+        event_mask |= event_mask_for_type(APPEARANCE_CHANGED);  /* WINESKIN */
     }
 
     if (mask & QS_SENDMESSAGE)
@@ -423,6 +425,9 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case WINDOW_MENU_LOOP: /* WINESKIN */
         macdrv_window_menu_loop(hwnd, event);
+        break;
+    case APPEARANCE_CHANGED: /* WINESKIN */
+        macdrv_appearance_changed();
         break;
     default:
         TRACE("    ignoring\n");

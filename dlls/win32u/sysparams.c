@@ -7438,13 +7438,80 @@ static int get_system_metrics_for_dpi( int index, unsigned int dpi )
     }
 }
 
+static void check_sys_colors(void); /* WINESKIN */
+
 COLORREF get_sys_color( int index )
 {
     COLORREF ret = 0;
 
+    check_sys_colors(); /* WINESKIN */
     if (index >= 0 && index < ARRAY_SIZE( system_colors ))
         get_entry( &system_colors[index], 0, &ret );
     return ret;
+}
+
+/* WINESKIN: the system colours are the window station's. SetSysColors in any process moves the
+ * station's system colours serial (in the desktop's shared memory); a process that sees it move, or
+ * that read colours before it had a desktop, reads them again from the registry. A colour that changed
+ * gets a new brush and pen, as with SetSysColors in this process. */
+static UINT64 syscolor_serial;          /* the serial the colours were last read at */
+static LONG sys_colors_read_early;      /* colours were read before there was a desktop */
+
+static UINT64 get_syscolor_serial(void)
+{
+    struct object_lock lock = OBJECT_LOCK_INIT;
+    const desktop_shm_t *desktop_shm;
+    UINT64 serial = 0;
+    NTSTATUS status;
+
+    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
+        serial = desktop_shm->syscolor_serial;
+
+    return status ? 0 : serial;
+}
+
+static void reload_sys_colors(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( system_colors ); i++)
+    {
+        struct sysparam_rgb_entry *entry = &system_colors[i];
+        COLORREF old = entry->val, val;
+        HBRUSH brush;
+        HPEN pen;
+
+        if (!entry->hdr.loaded) continue;
+        entry->hdr.loaded = FALSE;
+        get_entry( entry, 0, &val );
+        if (val == old) continue;
+        TRACE( "colour %u %06x -> %06x\n", i, (int)old, (int)val );
+        if ((brush = InterlockedExchangePointer( (void **)&entry->brush, 0 )))
+        {
+            make_gdi_object_system( brush, FALSE );
+            NtGdiDeleteObjectApp( brush );
+        }
+        if ((pen = InterlockedExchangePointer( (void **)&entry->pen, 0 )))
+        {
+            make_gdi_object_system( pen, FALSE );
+            NtGdiDeleteObjectApp( pen );
+        }
+    }
+}
+
+static void check_sys_colors(void)
+{
+    UINT64 serial = get_syscolor_serial(), old;
+
+    if (!serial)
+    {
+        InterlockedExchange( &sys_colors_read_early, TRUE );
+        return;
+    }
+    if (__atomic_load_n( &syscolor_serial, __ATOMIC_RELAXED ) == serial) return;
+    old = __atomic_exchange_n( &syscolor_serial, serial, __ATOMIC_SEQ_CST );
+    if (old != serial && (old || InterlockedExchange( &sys_colors_read_early, FALSE )))
+        reload_sys_colors();
 }
 
 HBRUSH get_55aa_brush(void)
@@ -7471,6 +7538,7 @@ HBRUSH get_sys_color_brush( unsigned int index )
 {
     if (index == COLOR_55AA_BRUSH) return get_55aa_brush();
     if (index >= ARRAY_SIZE( system_colors )) return 0;
+    check_sys_colors(); /* WINESKIN */
 
     if (!system_colors[index].brush)
     {
@@ -7488,6 +7556,7 @@ HBRUSH get_sys_color_brush( unsigned int index )
 HPEN get_sys_color_pen( unsigned int index )
 {
     if (index >= ARRAY_SIZE( system_colors )) return 0;
+    check_sys_colors(); /* WINESKIN */
 
     if (!system_colors[index].pen)
     {
@@ -7523,9 +7592,17 @@ BOOL WINAPI NtUserSetSysColors( INT count, const INT *colors, const COLORREF *va
 
     if (IS_INTRESOURCE(colors)) return FALSE; /* stupid app passes a color instead of an array */
 
+    check_sys_colors(); /* WINESKIN */
     for (i = 0; i < count; i++)
         if (colors[i] >= 0 && colors[i] < ARRAY_SIZE( system_colors ))
             set_entry( &system_colors[colors[i]], values[i], 0, 0 );
+
+    /* WINESKIN: see check_sys_colors() */
+    SERVER_START_REQ( update_syscolor_serial )
+    {
+        if (!wine_server_call( req )) __atomic_store_n( &syscolor_serial, reply->serial, __ATOMIC_SEQ_CST );
+    }
+    SERVER_END_REQ;
 
     /* Send WM_SYSCOLORCHANGE message to all windows */
     send_message_timeout( HWND_BROADCAST, WM_SYSCOLORCHANGE, 0, 0,

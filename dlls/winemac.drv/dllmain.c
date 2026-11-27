@@ -19,9 +19,13 @@
  */
 
 #include <stdarg.h>
+#include <stdio.h>
+#include <wchar.h>
 #include "ntstatus.h"
 #include "windef.h"
 #include "winbase.h"
+#include "winreg.h"
+#include "winuser.h"
 #include "ntgdi.h"
 #include "macdrv_res.h"
 #include "shellapi.h"
@@ -243,6 +247,99 @@ fail:
  * which just gets the handle for the first resource and stops further
  * enumeration.
  */
+/***********************************************************************
+ *              macdrv_appearance
+ *
+ * WINESKIN: makes the Mac's appearance (System Preferences > General) the session's: the active
+ * visual style takes its colour variant named after the appearance ("Blue" or "Graphite") when it
+ * has one, which also gives the session that variant's system colours, and COLOR_HIGHLIGHT and
+ * COLOR_HIGHLIGHTTEXT are the Mac's selected text colours. SetSysColors() tells every window.
+ */
+static NTSTATUS WINAPI macdrv_appearance(void *arg, ULONG size)
+{
+    static const WCHAR * const color_names[] =
+    {
+        L"Scrollbar", L"Background", L"ActiveTitle", L"InactiveTitle", L"Menu", L"Window",
+        L"WindowFrame", L"MenuText", L"WindowText", L"TitleText", L"ActiveBorder", L"InactiveBorder",
+        L"AppWorkSpace", L"Hilight", L"HilightText", L"ButtonFace", L"ButtonShadow", L"GrayText",
+        L"ButtonText", L"InactiveTitleText", L"ButtonHilight", L"ButtonDkShadow", L"ButtonLight",
+        L"InfoText", L"InfoWindow", L"ButtonAlternateFace", L"HotTrackingColor",
+        L"GradientActiveTitle", L"GradientInactiveTitle", L"MenuHilight", L"MenuBar",
+    };
+    const struct appearance_params *params = arg;
+    const WCHAR *variant = params->graphite ? L"Graphite" : L"Blue";
+    BOOL (WINAPI *pIsThemeActive)(void);
+    HRESULT (WINAPI *pGetCurrentThemeName)(WCHAR *, int, WCHAR *, int, WCHAR *, int);
+    HRESULT (WINAPI *pOpenThemeFile)(const WCHAR *, const WCHAR *, const WCHAR *, HANDLE *, DWORD);
+    HRESULT (WINAPI *pApplyTheme)(HANDLE, char *, HWND);
+    HRESULT (WINAPI *pCloseThemeFile)(HANDLE);
+    WCHAR file[MAX_PATH], color[MAX_PATH], size_name[MAX_PATH];
+    INT indices[ARRAY_SIZE(color_names)];
+    COLORREF values[ARRAY_SIZE(color_names)];
+    BOOL themed = FALSE;
+    HMODULE uxtheme;
+    int i;
+
+    if ((uxtheme = LoadLibraryW(L"uxtheme.dll")))
+    {
+        pIsThemeActive = (void *)GetProcAddress(uxtheme, "IsThemeActive");
+        pGetCurrentThemeName = (void *)GetProcAddress(uxtheme, "GetCurrentThemeName");
+        pOpenThemeFile = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(2));
+        pCloseThemeFile = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(3));
+        pApplyTheme = (void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(4));
+        if (pIsThemeActive && pGetCurrentThemeName && pOpenThemeFile && pCloseThemeFile && pApplyTheme &&
+            pIsThemeActive() &&
+            SUCCEEDED(pGetCurrentThemeName(file, MAX_PATH, color, MAX_PATH, size_name, MAX_PATH)) &&
+            wcsicmp(color, variant))
+        {
+            HANDLE theme_file;
+
+            /* fails when the style has no such variant */
+            if (SUCCEEDED(pOpenThemeFile(file, variant, size_name, &theme_file, 0)))
+            {
+                TRACE("visual style %s colour %s -> %s\n", debugstr_w(file), debugstr_w(color), debugstr_w(variant));
+                themed = SUCCEEDED(pApplyTheme(theme_file, (char *)"", NULL));
+                pCloseThemeFile(theme_file);
+            }
+        }
+    }
+
+    for (i = 0; i < ARRAY_SIZE(color_names); i++)
+    {
+        indices[i] = i;
+        values[i] = GetSysColor(i);
+    }
+    /* the new variant's colours are in the registry; this process has the old ones */
+    if (themed)
+    {
+        HKEY key;
+
+        if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Colors", 0, KEY_READ, &key))
+        {
+            for (i = 0; i < ARRAY_SIZE(color_names); i++)
+            {
+                WCHAR buf[32];
+                DWORD len = sizeof(buf) - sizeof(WCHAR), type, r, g, b;
+
+                if (RegQueryValueExW(key, color_names[i], NULL, &type, (BYTE *)buf, &len) || type != REG_SZ)
+                    continue;
+                buf[len / sizeof(WCHAR)] = 0;
+                if (swscanf(buf, L"%lu %lu %lu", &r, &g, &b) == 3 && r < 256 && g < 256 && b < 256)
+                    values[i] = RGB(r, g, b);
+            }
+            RegCloseKey(key);
+        }
+    }
+    else if (values[COLOR_HIGHLIGHT] == params->highlight && values[COLOR_HIGHLIGHTTEXT] == params->highlight_text)
+        return STATUS_SUCCESS;
+
+    TRACE("highlight %06lx text %06lx\n", (long)params->highlight, (long)params->highlight_text);
+    values[COLOR_HIGHLIGHT] = params->highlight;
+    values[COLOR_HIGHLIGHTTEXT] = params->highlight_text;
+    SetSysColors(ARRAY_SIZE(color_names), indices, values);
+    return STATUS_SUCCESS;
+}
+
 static BOOL CALLBACK get_first_resource(HMODULE module, LPCWSTR type, LPWSTR name, LONG_PTR lparam)
 {
     HRSRC *res_info = (HRSRC*)lparam;
@@ -585,6 +682,7 @@ static BOOL process_attach(void)
     params.app_icon_callback = (UINT_PTR)macdrv_app_icon;
     params.app_quit_request_callback = (UINT_PTR)macdrv_app_quit_request;
     params.toolkit_menu_callback = (UINT_PTR)macdrv_toolkit_menu; /* WINESKIN */
+    params.appearance_callback = (UINT_PTR)macdrv_appearance; /* WINESKIN */
 
     if (MACDRV_CALL(init, &params)) return FALSE;
 

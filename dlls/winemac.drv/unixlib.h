@@ -46,6 +46,7 @@ struct init_params
     UINT64 app_icon_callback;
     UINT64 app_quit_request_callback;
     UINT64 toolkit_menu_callback;   /* WINESKIN: macdrv_toolkit_menu */
+    UINT64 appearance_callback;     /* WINESKIN: macdrv_appearance */
 };
 
 /* macdrv_quit_result params */
@@ -113,6 +114,15 @@ struct toolkit_menu_params
 {
     struct dispatch_callback_params dispatch;
     UINT32 hwnd;
+};
+
+/* WINESKIN: macdrv_appearance params: the Mac's appearance, colours as COLORREF */
+struct appearance_params
+{
+    struct dispatch_callback_params dispatch;
+    UINT32 graphite;
+    UINT32 highlight;
+    UINT32 highlight_text;
 };
 
 /* macdrv_dnd_query_exited params */

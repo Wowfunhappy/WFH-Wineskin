@@ -1334,6 +1334,9 @@ void macdrv_SetDesktopWindow(HWND hwnd)
             wine_server_call(req);
         }
         SERVER_END_REQ;
+
+        /* WINESKIN: the session takes the Mac's appearance, once this thread runs its messages */
+        NtUserPostMessage(hwnd, WM_MACDRV_APPEARANCE_CHANGED, 0, 0);
     }
 
     pthread_once(&app_icon_once, set_app_icon);
@@ -1649,6 +1652,46 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
 /**********************************************************************
  *              WindowMessage   (MACDRV.@)
  */
+/***********************************************************************
+ *              apply_appearance
+ *
+ * WINESKIN: hands the Mac's appearance (System Preferences > General) to the PE side
+ * (dllmain.c macdrv_appearance), which makes it the session's. Runs in the thread that owns the
+ * desktop window, when the desktop is set up and when the appearance changes.
+ */
+static void apply_appearance(void)
+{
+    struct appearance_params params = {.dispatch = {.callback = appearance_callback}};
+    unsigned int highlight, highlight_text;
+    int graphite;
+    void *ret_ptr;
+    ULONG ret_len;
+
+    if (!appearance_callback) return;
+    macdrv_get_appearance(&graphite, &highlight, &highlight_text);
+    TRACE("graphite %d highlight %06x text %06x\n", graphite, highlight, highlight_text);
+    params.graphite = graphite;
+    params.highlight = RGB(highlight >> 16, (highlight >> 8) & 0xff, highlight & 0xff);
+    params.highlight_text = RGB(highlight_text >> 16, (highlight_text >> 8) & 0xff, highlight_text & 0xff);
+    KeUserDispatchCallback(&params.dispatch, sizeof(params), &ret_ptr, &ret_len);
+}
+
+
+/***********************************************************************
+ *              macdrv_appearance_changed
+ *
+ * WINESKIN: Handler for APPEARANCE_CHANGED events, which every thread with an event queue gets; the
+ * thread that owns the desktop window acts on it.
+ */
+void macdrv_appearance_changed(void)
+{
+    HWND hwnd = NtUserGetDesktopWindow();
+
+    if (NtUserGetWindowThread(hwnd, NULL) == GetCurrentThreadId())
+        NtUserPostMessage(hwnd, WM_MACDRV_APPEARANCE_CHANGED, 0, 0);
+}
+
+
 LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     struct macdrv_win_data *data;
@@ -1657,6 +1700,9 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     switch(msg)
     {
+    case WM_MACDRV_APPEARANCE_CHANGED: /* WINESKIN */
+        apply_appearance();
+        return 0;
     case WM_MACDRV_SET_WIN_REGION:
         if ((data = get_win_data(hwnd)))
         {

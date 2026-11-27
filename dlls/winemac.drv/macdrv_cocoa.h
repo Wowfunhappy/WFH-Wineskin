@@ -225,6 +225,9 @@ extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
 extern int macdrv_get_cursor_position(CGPoint *pos);
 extern int macdrv_set_cursor_position(CGPoint pos);
 extern int macdrv_clip_cursor(CGRect rect);
+/* WINESKIN: System Preferences > General: graphite is set for the Graphite appearance; the colours are
+ * the selected text background and text, as 0xRRGGBB in sRGB. */
+extern void macdrv_get_appearance(int *graphite, unsigned int *highlight, unsigned int *highlight_text);
 
 
 /* display */
@@ -310,6 +313,7 @@ enum {
     WINDOW_RESTORE_REQUESTED,
     WINDOW_MENU_COMMAND,        /* WINESKIN */
     WINDOW_MENU_LOOP,           /* WINESKIN */
+    APPEARANCE_CHANGED,         /* WINESKIN */
     NUM_EVENT_TYPES
 };
 

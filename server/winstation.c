@@ -141,6 +141,7 @@ static bool winstation_init( struct object *obj, const void *init_data )
     winstation->monitors = NULL;
     winstation->monitor_count = 0;
     winstation->monitor_serial = 1;
+    winstation->syscolor_serial = 1; /* WINESKIN */
     list_init( &winstation->desktops );
     list_add_tail( &winstation_list, &winstation->entry );
     return true;
@@ -302,6 +303,7 @@ static bool desktop_init( struct object *obj, const void *init_data )
         memset( (void *)shared->keystate, 0, sizeof(shared->keystate) );
         shared->keystate_serial = 1;
         shared->monitor_serial = winstation->monitor_serial;
+        shared->syscolor_serial = winstation->syscolor_serial; /* WINESKIN */
     }
     SHARED_WRITE_END;
 
@@ -610,6 +612,31 @@ DECL_HANDLER(close_winstation)
         if (close_handle( current->process, req->handle )) set_error( STATUS_ACCESS_DENIED );
         release_object( winstation );
     }
+}
+
+
+/* WINESKIN: the system colours of the process current window station changed */
+DECL_HANDLER(update_syscolor_serial)
+{
+    struct winstation *winstation;
+    struct desktop *desktop;
+
+    if (!(winstation = (struct winstation *)get_handle_obj( current->process, current->process->winstation,
+                                                           0, &winstation_ops )))
+        return;
+
+    winstation->syscolor_serial++;
+    LIST_FOR_EACH_ENTRY(desktop, &winstation->desktops, struct desktop, entry)
+    {
+        SHARED_WRITE_BEGIN( desktop->shared, desktop_shm_t )
+        {
+            shared->syscolor_serial = winstation->syscolor_serial;
+        }
+        SHARED_WRITE_END;
+    }
+
+    reply->serial = winstation->syscolor_serial;
+    release_object( winstation );
 }
 
 

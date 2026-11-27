@@ -196,6 +196,72 @@ static void UXTHEME_LoadTheme(void)
     }
 }
 
+/***********************************************************************
+ *      UXTHEME_WatchThemeChanges / UXTHEME_TakeThemeChanges
+ *
+ * WINESKIN: the visual style is the session's: when another process changes it (ApplyTheme writes the
+ * ThemeManager key and posts WM_THEMECHANGED to every window, whose handlers open their theme data
+ * again), this process takes the new style at its next OpenThemeData. The event is signalled when a
+ * value of the ThemeManager key is set.
+ */
+static HKEY theme_change_key;
+static HANDLE theme_change_event;
+
+static void UXTHEME_WatchThemeChanges(void)
+{
+    if (!theme_change_key &&
+        RegCreateKeyExW(HKEY_CURRENT_USER, szThemeManager, 0, NULL, 0, KEY_QUERY_VALUE | KEY_NOTIFY, NULL,
+                        &theme_change_key, NULL))
+        return;
+    if (!theme_change_event && !(theme_change_event = CreateEventW(NULL, FALSE, FALSE, NULL)))
+        return;
+    RegNotifyChangeKeyValue(theme_change_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, theme_change_event, TRUE);
+}
+
+static void UXTHEME_TakeThemeChanges(void)
+{
+    WCHAR theme[MAX_PATH], color[64], size[64], active[2];
+    BOOL theme_active;
+    PTHEME_FILE pt;
+    DWORD len;
+
+    if (!theme_change_event || WaitForSingleObject(theme_change_event, 0)) return;
+    UXTHEME_WatchThemeChanges();
+
+    len = sizeof(active);
+    theme_active = !RegQueryValueExW(theme_change_key, L"ThemeActive", NULL, NULL, (BYTE *)active, &len) &&
+                   active[0] != '0';
+    len = sizeof(color);
+    if (RegQueryValueExW(theme_change_key, L"ColorName", NULL, NULL, (BYTE *)color, &len)) color[0] = 0;
+    color[ARRAY_SIZE(color) - 1] = 0;
+    len = sizeof(size);
+    if (RegQueryValueExW(theme_change_key, L"SizeName", NULL, NULL, (BYTE *)size, &len)) size[0] = 0;
+    size[ARRAY_SIZE(size) - 1] = 0;
+    if (query_reg_path(theme_change_key, L"DllName", theme)) theme[0] = 0;
+
+    if (theme_active == bThemeActive && (!theme_active ||
+        (!lstrcmpiW(theme, szCurrentTheme) && !lstrcmpiW(color, szCurrentColor) && !lstrcmpiW(size, szCurrentSize))))
+        return;
+
+    TRACE("visual style of the session: %d %s %s %s\n", theme_active, debugstr_w(theme), debugstr_w(color),
+          debugstr_w(size));
+    if (theme_active && SUCCEEDED(MSSTYLES_OpenThemeFile(theme, color[0] ? color : NULL, size[0] ? size : NULL, &pt)))
+    {
+        bThemeActive = TRUE;
+        lstrcpynW(szCurrentTheme, pt->szThemeFile, ARRAY_SIZE(szCurrentTheme));
+        lstrcpynW(szCurrentColor, pt->pszSelectedColor, ARRAY_SIZE(szCurrentColor));
+        lstrcpynW(szCurrentSize, pt->pszSelectedSize, ARRAY_SIZE(szCurrentSize));
+        MSSTYLES_SetActiveTheme(pt, FALSE);
+        MSSTYLES_CloseThemeFile(pt);
+    }
+    else if (!theme_active)
+    {
+        bThemeActive = FALSE;
+        szCurrentTheme[0] = szCurrentColor[0] = szCurrentSize[0] = 0;
+        MSSTYLES_SetActiveTheme(NULL, FALSE);
+    }
+}
+
 /***********************************************************************/
 
 static const WCHAR * const SysColorsNames[] =
@@ -511,6 +577,7 @@ void UXTHEME_InitSystem(HINSTANCE hInst)
     atDialogThemeEnabled = GlobalAddAtomW(L"ux_dialogtheme");
 
     UXTHEME_LoadTheme();
+    UXTHEME_WatchThemeChanges(); /* WINESKIN */
     ThemeHooksInstall();
 }
 
@@ -518,6 +585,9 @@ void UXTHEME_UninitSystem(void)
 {
     ThemeHooksRemove();
     MSSTYLES_SetActiveTheme(NULL, FALSE);
+    /* WINESKIN */
+    if (theme_change_key) RegCloseKey(theme_change_key);
+    if (theme_change_event) CloseHandle(theme_change_event);
 
     GlobalDeleteAtom(atWindowTheme);
     GlobalDeleteAtom(atSubAppName);
@@ -631,6 +701,7 @@ static HTHEME open_theme_data(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT
     if(flags)
         FIXME("unhandled flags: %lx\n", flags);
 
+    UXTHEME_TakeThemeChanges(); /* WINESKIN */
     if(bThemeActive)
     {
         pszAppName = UXTHEME_GetWindowProperty(hwnd, atSubAppName, szAppBuff, ARRAY_SIZE(szAppBuff));
