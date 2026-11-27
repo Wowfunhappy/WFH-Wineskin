@@ -748,6 +748,14 @@ static const struct wined3d_format_vertex_info format_vertex_info[] =
     {WINED3DFMT_R8_UINT,            WINED3D_FFP_EMIT_INVALID,   GL_UNSIGNED_BYTE},
     {WINED3DFMT_R8_SINT,            WINED3D_FFP_EMIT_INVALID,   GL_BYTE},
     {WINED3DFMT_R8G8_UINT,          WINED3D_FFP_EMIT_INVALID,   GL_UNSIGNED_BYTE},
+    /* WINESKIN: Direct3D 10's other one and two component vertex formats. A buffer view of one of them
+     * that OpenGL 4.1 cannot attach to a buffer texture is converted through its vertex type
+     * (buffer_convert_gl.c), as R8_SNORM, R8G8_SNORM and R16_SNORM views are. */
+    {WINED3DFMT_R8_SNORM,           WINED3D_FFP_EMIT_INVALID,   GL_BYTE},
+    {WINED3DFMT_R8G8_SNORM,         WINED3D_FFP_EMIT_INVALID,   GL_BYTE},
+    {WINED3DFMT_R8G8_SINT,          WINED3D_FFP_EMIT_INVALID,   GL_BYTE},
+    {WINED3DFMT_R16_UNORM,          WINED3D_FFP_EMIT_INVALID,   GL_UNSIGNED_SHORT},
+    {WINED3DFMT_R16_SNORM,          WINED3D_FFP_EMIT_INVALID,   GL_SHORT},
     {WINED3DFMT_R16_FLOAT,          WINED3D_FFP_EMIT_INVALID,   GL_HALF_FLOAT, ARB_HALF_FLOAT_VERTEX},
     {WINED3DFMT_R16_UINT,           WINED3D_FFP_EMIT_INVALID,   GL_UNSIGNED_SHORT},
     {WINED3DFMT_R16_SINT,           WINED3D_FFP_EMIT_INVALID,   GL_SHORT},
