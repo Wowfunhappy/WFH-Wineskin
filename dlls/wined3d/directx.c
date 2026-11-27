@@ -1452,6 +1452,16 @@ HRESULT CDECL wined3d_output_find_closest_matching_mode(struct wined3d_output *o
 
     matching_mode_count = mode_count;
 
+    /* WINESKIN: the modes DXGI lists (dxgi_output_get_display_mode_list() leaves out those below
+     * 640x480, as Windows display drivers list none), unless there are no others. */
+    for (i = 0, j = 0; i < matching_mode_count; ++i)
+    {
+        if (matching_modes[i]->width >= 640 && matching_modes[i]->height >= 480)
+            matching_modes[j++] = matching_modes[i];
+    }
+    if (j > 0)
+        matching_mode_count = j;
+
     if (mode->scanline_ordering != WINED3D_SCANLINE_ORDERING_UNKNOWN)
     {
         for (i = 0, j = 0; i < matching_mode_count; ++i)
