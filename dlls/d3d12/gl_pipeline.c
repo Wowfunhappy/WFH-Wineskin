@@ -14,11 +14,16 @@ struct gl_root
 {
     ID3D12RootSignature ID3D12RootSignature_iface;
     LONG refcount;
+    /* Pipelines keep their root signature alive without a reference the program sees. */
+    LONG internal_refcount;
     struct d3d12_gl_device *device;
     D3D12_ROOT_SIGNATURE_FLAGS flags;
     BOOL compute_uav;
     ID3D12RootSignatureDeserializer *deserializer;
     const D3D12_ROOT_SIGNATURE_DESC *desc;
+    /* The layout every pipeline can use, and whether the tailored pipelines accept it too. */
+    struct d3d12_gl_general_root *general;
+    BOOL tailored;
 };
 struct gl_pipeline
 {
@@ -26,6 +31,9 @@ struct gl_pipeline
     LONG refcount;
     struct d3d12_gl_device *device;
     struct gl_root *root;
+    /* The general form runs on every command list; a tailored pipeline also has the fields below. */
+    struct d3d12_gl_general_pipeline *general;
+    BOOL tailored;
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     ID3D11ComputeShader *cs;
@@ -71,6 +79,26 @@ static struct gl_pipeline *pipeline_from_iface(ID3D12PipelineState *iface)
     if (!iface || iface->lpVtbl != &pipeline_vtbl) return NULL;
     return CONTAINING_RECORD(iface, struct gl_pipeline, ID3D12PipelineState_iface);
 }
+struct d3d12_gl_general_pipeline *d3d12_gl_pipeline_general(ID3D12PipelineState *iface)
+{
+    struct gl_pipeline *pipeline = pipeline_from_iface(iface);
+    return pipeline ? pipeline->general : NULL;
+}
+struct d3d12_gl_general_root *d3d12_gl_root_general(ID3D12RootSignature *iface)
+{
+    struct gl_root *root = root_from_iface(iface);
+    return root ? root->general : NULL;
+}
+BOOL d3d12_gl_pipeline_tailored(ID3D12PipelineState *iface)
+{
+    struct gl_pipeline *pipeline = pipeline_from_iface(iface);
+    return pipeline && pipeline->tailored;
+}
+BOOL d3d12_gl_root_tailored(ID3D12RootSignature *iface)
+{
+    struct gl_root *root = root_from_iface(iface);
+    return root && root->tailored;
+}
 static HRESULT STDMETHODCALLTYPE root_QueryInterface(ID3D12RootSignature *iface, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -83,28 +111,45 @@ static HRESULT STDMETHODCALLTYPE root_QueryInterface(ID3D12RootSignature *iface,
 }
 static ULONG STDMETHODCALLTYPE root_AddRef(ID3D12RootSignature *iface)
 { return InterlockedIncrement(&root_from_iface(iface)->refcount); }
+static void root_destroy(struct gl_root *root)
+{
+    ID3D12RootSignatureDeserializer_Release(root->deserializer);
+    d3d12_gl_general_root_destroy(root->general);
+    ID3D12Device2_Release(&root->device->ID3D12Device_iface);
+    d3d12_gl_private_destroy(&root->ID3D12RootSignature_iface);
+    free(root);
+}
+static void root_internal_addref(struct gl_root *root)
+{
+    InterlockedIncrement(&root->internal_refcount);
+}
+static void root_internal_release(struct gl_root *root)
+{
+    if (!InterlockedDecrement(&root->internal_refcount) && !InterlockedCompareExchange(&root->refcount, 0, 0))
+        root_destroy(root);
+}
 static ULONG STDMETHODCALLTYPE root_Release(ID3D12RootSignature *iface)
 {
     struct gl_root *root = root_from_iface(iface);
     ULONG ref = InterlockedDecrement(&root->refcount);
-    if (!ref)
-    {
-        ID3D12RootSignatureDeserializer_Release(root->deserializer);
-        ID3D12Device2_Release(&root->device->ID3D12Device_iface);
-        free(root);
-    }
+    if (!ref && !InterlockedCompareExchange(&root->internal_refcount, 0, 0)) root_destroy(root);
     return ref;
 }
 static HRESULT STDMETHODCALLTYPE root_GetPrivateData(ID3D12RootSignature *iface, REFGUID guid, UINT *size, void *data)
-{ return E_NOTIMPL; }
+{
+    return d3d12_gl_private_get(iface, guid, size, data);
+}
 static HRESULT STDMETHODCALLTYPE root_SetPrivateData(ID3D12RootSignature *iface, REFGUID guid, UINT size, const void *data)
-{ return E_NOTIMPL; }
+{
+    return d3d12_gl_private_set(iface, guid, size, data);
+}
 static HRESULT STDMETHODCALLTYPE root_SetPrivateDataInterface(ID3D12RootSignature *iface, REFGUID guid, const IUnknown *data)
-{ return E_NOTIMPL; }
+{
+    return d3d12_gl_private_set_interface(iface, guid, data);
+}
 static HRESULT STDMETHODCALLTYPE root_SetName(ID3D12RootSignature *iface, const WCHAR *name)
 {
-    TRACE("Object names are not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_name(iface, name);
 }
 static HRESULT STDMETHODCALLTYPE root_GetDevice(ID3D12RootSignature *iface, REFIID iid, void **out)
 { return ID3D12Device2_QueryInterface(&root_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
@@ -232,6 +277,7 @@ HRESULT d3d12_gl_root_create(struct d3d12_gl_device *device, UINT node, const vo
             | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
             | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS;
     ID3D12RootSignatureDeserializer *deserializer;
+    struct d3d12_gl_general_root *general;
     const D3D12_ROOT_SIGNATURE_DESC *desc;
     struct gl_root *root;
     HRESULT hr;
@@ -249,10 +295,12 @@ HRESULT d3d12_gl_root_create(struct d3d12_gl_device *device, UINT node, const vo
             && desc->pParameters[0].ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV
             && desc->pParameters[0].ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL
             && !desc->pParameters[0].Descriptor.ShaderRegister && !desc->pParameters[0].Descriptor.RegisterSpace;
-    if ((desc->Flags & ~supported_flags) || !supported_root_layout(desc)) hr = E_NOTIMPL;
-    else if (!(root = calloc(1, sizeof(*root)))) hr = E_OUTOFMEMORY;
+    if (FAILED(hr = d3d12_gl_general_root_create(device, desc, &general))) ;
+    else if (!(root = calloc(1, sizeof(*root)))) { d3d12_gl_general_root_destroy(general); hr = E_OUTOFMEMORY; }
     else
     {
+        root->general = general;
+        root->tailored = !(desc->Flags & ~supported_flags) && supported_root_layout(desc);
         root->ID3D12RootSignature_iface.lpVtbl = &root_vtbl;
         root->refcount = 1;
         root->device = device;
@@ -462,22 +510,29 @@ static ULONG STDMETHODCALLTYPE pipeline_Release(ID3D12PipelineState *iface)
         if (pipeline->blend) ID3D11BlendState_Release(pipeline->blend);
         if (pipeline->depth) ID3D11DepthStencilState_Release(pipeline->depth);
         if (pipeline->input_layout) ID3D11InputLayout_Release(pipeline->input_layout);
-        ID3D12RootSignature_Release(&pipeline->root->ID3D12RootSignature_iface);
+        d3d12_gl_general_pipeline_destroy(pipeline->general);
+        root_internal_release(pipeline->root);
         ID3D12Device2_Release(&pipeline->device->ID3D12Device_iface);
+        d3d12_gl_private_destroy(iface);
         free(pipeline);
     }
     return ref;
 }
 static HRESULT STDMETHODCALLTYPE pipeline_GetPrivateData(ID3D12PipelineState *iface, REFGUID guid, UINT *size, void *data)
-{ return E_NOTIMPL; }
+{
+    return d3d12_gl_private_get(iface, guid, size, data);
+}
 static HRESULT STDMETHODCALLTYPE pipeline_SetPrivateData(ID3D12PipelineState *iface, REFGUID guid, UINT size, const void *data)
-{ return E_NOTIMPL; }
+{
+    return d3d12_gl_private_set(iface, guid, size, data);
+}
 static HRESULT STDMETHODCALLTYPE pipeline_SetPrivateDataInterface(ID3D12PipelineState *iface, REFGUID guid, const IUnknown *data)
-{ return E_NOTIMPL; }
+{
+    return d3d12_gl_private_set_interface(iface, guid, data);
+}
 static HRESULT STDMETHODCALLTYPE pipeline_SetName(ID3D12PipelineState *iface, const WCHAR *name)
 {
-    TRACE("Object names are not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_name(iface, name);
 }
 static HRESULT STDMETHODCALLTYPE pipeline_GetDevice(ID3D12PipelineState *iface, REFIID iid, void **out)
 { return ID3D12Device2_QueryInterface(&pipeline_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
@@ -543,6 +598,8 @@ static enum vkd3d_shader_resource_type shader_resource_type(D3D_SRV_DIMENSION di
         case D3D_SRV_DIMENSION_TEXTURE2D: return VKD3D_SHADER_RESOURCE_TEXTURE_2D;
         case D3D_SRV_DIMENSION_TEXTURE2DARRAY: return VKD3D_SHADER_RESOURCE_TEXTURE_2DARRAY;
         case D3D_SRV_DIMENSION_TEXTURECUBE: return VKD3D_SHADER_RESOURCE_TEXTURE_CUBE;
+        case D3D_SRV_DIMENSION_TEXTURE2DMS: return VKD3D_SHADER_RESOURCE_TEXTURE_2DMS;
+        case D3D_SRV_DIMENSION_TEXTURE2DMSARRAY: return VKD3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY;
         default: return VKD3D_SHADER_RESOURCE_NONE;
     }
 }
@@ -1063,7 +1120,7 @@ static HRESULT reject_graphics_pipeline(HRESULT hr, const char *reason)
     return hr;
 }
 
-HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
         REFIID iid, void **out)
 {
     struct gl_pipeline *pipeline = NULL;
@@ -1098,6 +1155,7 @@ HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *device, const D3D12_GRA
     }
     if (!desc || !(root = root_from_iface(desc->pRootSignature)) || root->device != device)
         return reject_graphics_pipeline(E_INVALIDARG, "root ownership");
+    if (!root->tailored) return E_NOTIMPL;
     if (desc->DS.BytecodeLength || desc->HS.BytecodeLength || desc->GS.BytecodeLength)
         return reject_graphics_pipeline(E_NOTIMPL, "geometry/tessellation stages");
     /* Without declarations, stream-output strides and RasterizedStream are
@@ -1120,8 +1178,9 @@ HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *device, const D3D12_GRA
             && desc->DSVFormat != DXGI_FORMAT_D24_UNORM_S8_UINT && desc->DSVFormat != DXGI_FORMAT_D32_FLOAT_S8X24_UINT
             && desc->DSVFormat != DXGI_FORMAT_D16_UNORM)
         return reject_graphics_pipeline(E_NOTIMPL, "depth-stencil format");
-    if (desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality)
-        return reject_graphics_pipeline(E_NOTIMPL, "multisampling");
+    /* The sample count is the render targets'; Direct3D 11 takes it from them. */
+    if (!desc->SampleDesc.Count || desc->SampleDesc.Count > 32 || (desc->SampleDesc.Count & (desc->SampleDesc.Count - 1)))
+        return reject_graphics_pipeline(E_INVALIDARG, "sample count");
     if (desc->NodeMask > 1 || desc->CachedPSO.CachedBlobSizeInBytes || desc->Flags)
         return reject_graphics_pipeline(E_NOTIMPL, "node/cached-PSO/flags");
     if (desc->RasterizerState.ForcedSampleCount || desc->RasterizerState.ConservativeRaster
@@ -1280,6 +1339,7 @@ HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *device, const D3D12_GRA
     pipeline->refcount = 1;
     pipeline->device = device;
     pipeline->root = root;
+    pipeline->tailored = TRUE;
     pipeline->sample_mask = desc->SampleMask;
     pipeline->color_count = desc->NumRenderTargets;
     pipeline->topology_type = desc->PrimitiveTopologyType;
@@ -1295,7 +1355,7 @@ HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *device, const D3D12_GRA
     memcpy(pipeline->cb_sizes, cb_sizes, sizeof(cb_sizes));
     memcpy(pipeline->cb_parameters, cb_parameters, sizeof(cb_parameters));
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
-    ID3D12RootSignature_AddRef(&root->ID3D12RootSignature_iface);
+    root_internal_addref(root);
     failure_stage = "native vertex shader creation";
     if (FAILED(hr = ID3D11Device_CreateVertexShader(device->d3d11_device, vs_bytecode.pShaderBytecode,
             vs_bytecode.BytecodeLength, NULL, &pipeline->vs))) goto done;
@@ -1459,7 +1519,7 @@ HRESULT d3d12_gl_compute_root_validate(struct d3d12_gl_device *device, ID3D12Roo
     return root && root->device == device && root->compute_uav && !index ? S_OK : E_INVALIDARG;
 }
 
-HRESULT d3d12_gl_compute_pipeline_create(struct d3d12_gl_device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+static HRESULT tailored_compute_create(struct d3d12_gl_device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
         REFIID iid, void **out)
 {
     struct gl_pipeline *pipeline;
@@ -1476,8 +1536,9 @@ HRESULT d3d12_gl_compute_pipeline_create(struct d3d12_gl_device *device, const D
     pipeline->refcount = 1;
     pipeline->device = device;
     pipeline->root = root;
+    pipeline->tailored = TRUE;
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
-    ID3D12RootSignature_AddRef(&root->ID3D12RootSignature_iface);
+    root_internal_addref(root);
     if (SUCCEEDED(hr = ID3D11Device_CreateComputeShader(device->d3d11_device, desc->CS.pShaderBytecode,
             desc->CS.BytecodeLength, NULL, &pipeline->cs)))
     {
@@ -1782,4 +1843,312 @@ done:
         if (samplers[slot]) ID3D11SamplerState_Release(samplers[slot]);
     }
     return hr;
+}
+
+static BOOL bytecode_has_root_signature(const D3D12_SHADER_BYTECODE *code)
+{
+    const BYTE *data = code->pShaderBytecode;
+    UINT count, i, offset;
+
+    if (!data || code->BytecodeLength < 32 || memcmp(data, "DXBC", 4)) return FALSE;
+    memcpy(&count, data + 28, 4);
+    for (i = 0; i < count && 32 + i * 4 + 4 <= code->BytecodeLength; ++i)
+    {
+        memcpy(&offset, data + 32 + i * 4, 4);
+        if (offset + 4 <= code->BytecodeLength && !memcmp(data + offset, "RTS0", 4)) return TRUE;
+    }
+    return FALSE;
+}
+
+/* The root signature a pipeline without one takes from the first of its shaders that holds one. */
+static HRESULT embedded_root_create(struct d3d12_gl_device *device, const D3D12_SHADER_BYTECODE *const *stages,
+        UINT count, ID3D12RootSignature **out)
+{
+    UINT i;
+    *out = NULL;
+    for (i = 0; i < count; ++i)
+    {
+        if (!bytecode_has_root_signature(stages[i])) continue;
+        return d3d12_gl_root_create(device, 1, stages[i]->pShaderBytecode, stages[i]->BytecodeLength,
+                &IID_ID3D12RootSignature, (void **)out);
+    }
+    return E_INVALIDARG;
+}
+
+static BOOL blend_dual_source(D3D12_BLEND blend)
+{
+    return blend == D3D12_BLEND_SRC1_COLOR || blend == D3D12_BLEND_INV_SRC1_COLOR
+            || blend == D3D12_BLEND_SRC1_ALPHA || blend == D3D12_BLEND_INV_SRC1_ALPHA;
+}
+
+static BOOL rt_dual_source(const D3D12_RENDER_TARGET_BLEND_DESC *rt)
+{
+    return rt->BlendEnable && (blend_dual_source(rt->SrcBlend) || blend_dual_source(rt->DestBlend)
+            || blend_dual_source(rt->SrcBlendAlpha) || blend_dual_source(rt->DestBlendAlpha));
+}
+
+/* The checks a graphics pipeline description fails on Windows whatever the pipeline translates to. */
+static HRESULT graphics_desc_validate(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, const struct gl_root *root)
+{
+    UINT i;
+
+    if (desc->NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return E_INVALIDARG;
+    for (i = desc->NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+        if (desc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN) return E_INVALIDARG;
+    if (desc->BlendState.IndependentBlendEnable)
+    {
+        for (i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            if (desc->BlendState.RenderTarget[i].LogicOpEnable) return E_INVALIDARG;
+    }
+    if (desc->StreamOutput.NumEntries && !(root->flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT))
+        return E_INVALIDARG;
+    /* Dual-source blending writes one render target, and no other target may blend. */
+    if (rt_dual_source(&desc->BlendState.RenderTarget[0]))
+    {
+        if (desc->NumRenderTargets > 1) return E_INVALIDARG;
+        if (desc->BlendState.IndependentBlendEnable)
+        {
+            for (i = 1; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+                if (desc->BlendState.RenderTarget[i].BlendEnable) return E_INVALIDARG;
+        }
+    }
+    return S_OK;
+}
+
+/* A pipeline gets its general form whenever vkd3d-shader can translate it, and its tailored form when the
+ * tailored paths accept it; it needs at least one. */
+static HRESULT pipeline_finish(struct d3d12_gl_device *device, struct gl_root *root, HRESULT tailored_hr, void *tailored,
+        struct d3d12_gl_general_pipeline *general, HRESULT general_hr, REFIID iid, void **out)
+{
+    struct gl_pipeline *pipeline;
+    HRESULT hr;
+
+    if (SUCCEEDED(tailored_hr))
+    {
+        if (tailored && (pipeline = pipeline_from_iface((ID3D12PipelineState *)tailored)))
+            pipeline->general = general;
+        else d3d12_gl_general_pipeline_destroy(general);
+        if (out) *out = tailored;
+        else if (tailored)
+        {
+            IUnknown_Release((IUnknown *)tailored);
+            tailored_hr = S_FALSE;
+        }
+        return tailored_hr;
+    }
+    if (FAILED(general_hr)) return general_hr;
+    if (!(pipeline = calloc(1, sizeof(*pipeline))))
+    {
+        d3d12_gl_general_pipeline_destroy(general);
+        return E_OUTOFMEMORY;
+    }
+    pipeline->ID3D12PipelineState_iface.lpVtbl = &pipeline_vtbl;
+    pipeline->refcount = 1;
+    pipeline->device = device;
+    pipeline->root = root;
+    pipeline->general = general;
+    pipeline->color_count = general->rt_count;
+    pipeline->topology_type = general->topology_type;
+    pipeline->dsv_format = general->dsv_format;
+    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    root_internal_addref(root);
+    hr = ID3D12PipelineState_QueryInterface(&pipeline->ID3D12PipelineState_iface, iid, out ? out : (void **)&tailored);
+    if (SUCCEEDED(hr) && !out)
+    {
+        ID3D12PipelineState_Release((ID3D12PipelineState *)tailored);
+        hr = S_FALSE;
+    }
+    ID3D12PipelineState_Release(&pipeline->ID3D12PipelineState_iface);
+    return hr;
+}
+
+HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        REFIID iid, void **out)
+{
+    struct d3d12_gl_general_pipeline *general = NULL;
+    void *tailored = NULL;
+    HRESULT hr, general_hr;
+    struct gl_root *root;
+
+    if (out) *out = NULL;
+    if (!desc) return E_INVALIDARG;
+    if (!desc->pRootSignature)
+    {
+        /* A root signature embedded in one of the shaders. */
+        const D3D12_SHADER_BYTECODE *stages[] = {&desc->VS, &desc->PS, &desc->DS, &desc->HS, &desc->GS};
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC copy = *desc;
+        ID3D12RootSignature *embedded;
+        if (FAILED(hr = embedded_root_create(device, stages, ARRAY_SIZE(stages), &embedded))) return hr;
+        copy.pRootSignature = embedded;
+        hr = d3d12_gl_pipeline_create(device, &copy, iid, out);
+        ID3D12RootSignature_Release(embedded);
+        return hr;
+    }
+    if (!(root = root_from_iface(desc->pRootSignature)) || root->device != device) return E_INVALIDARG;
+    if (desc->NodeMask > 1) return E_INVALIDARG;
+    if (FAILED(hr = graphics_desc_validate(desc, root))) return hr;
+    general_hr = d3d12_gl_general_graphics_create(device, desc, root->general, &general);
+    if (FAILED(general_hr)) WARN("No general form, hr %#lx.\n", general_hr);
+    hr = tailored_graphics_create(device, desc, iid, &tailored);
+    /* An invalid description fails in both forms; the general form decides. */
+    if (FAILED(hr) && general_hr == E_INVALIDARG) return E_INVALIDARG;
+    return pipeline_finish(device, root, hr, tailored, general, general_hr, iid, out);
+}
+
+HRESULT d3d12_gl_compute_pipeline_create(struct d3d12_gl_device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+        REFIID iid, void **out)
+{
+    struct d3d12_gl_general_pipeline *general = NULL;
+    void *tailored = NULL;
+    HRESULT hr, general_hr;
+    struct gl_root *root;
+
+    if (out) *out = NULL;
+    if (!desc) return E_INVALIDARG;
+    if (!desc->pRootSignature)
+    {
+        const D3D12_SHADER_BYTECODE *stages[] = {&desc->CS};
+        D3D12_COMPUTE_PIPELINE_STATE_DESC copy = *desc;
+        ID3D12RootSignature *embedded;
+        if (FAILED(hr = embedded_root_create(device, stages, ARRAY_SIZE(stages), &embedded))) return hr;
+        copy.pRootSignature = embedded;
+        hr = d3d12_gl_compute_pipeline_create(device, &copy, iid, out);
+        ID3D12RootSignature_Release(embedded);
+        return hr;
+    }
+    if (!(root = root_from_iface(desc->pRootSignature)) || root->device != device) return E_INVALIDARG;
+    if (desc->NodeMask > 1) return E_INVALIDARG;
+    general_hr = d3d12_gl_general_compute_create(device, desc, root->general, &general);
+    if (FAILED(general_hr)) WARN("No general form, hr %#lx.\n", general_hr);
+    hr = root->tailored && root->compute_uav ? tailored_compute_create(device, desc, iid, &tailored) : E_NOTIMPL;
+    if (FAILED(hr) && general_hr == E_INVALIDARG) return E_INVALIDARG;
+    return pipeline_finish(device, root, hr, tailored, general, general_hr, iid, out);
+}
+
+/* Pipeline state streams: a sequence of (type, value) subobjects, each aligned to a pointer. Subobjects
+ * that are absent take the defaults of the D3D12 helper structures. */
+struct pipeline_stream_desc
+{
+    ID3D12RootSignature *root_signature;
+    D3D12_SHADER_BYTECODE vs, ps, ds, hs, gs, cs, as, ms;
+    D3D12_STREAM_OUTPUT_DESC stream_output;
+    D3D12_BLEND_DESC blend_state;
+    UINT sample_mask;
+    D3D12_RASTERIZER_DESC rasterizer_state;
+    D3D12_DEPTH_STENCIL_DESC1 depth_stencil_state;
+    D3D12_INPUT_LAYOUT_DESC input_layout;
+    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut_value;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE primitive_topology_type;
+    struct D3D12_RT_FORMAT_ARRAY rtv_formats;
+    DXGI_FORMAT dsv_format;
+    DXGI_SAMPLE_DESC sample_desc;
+    UINT node_mask;
+    D3D12_CACHED_PIPELINE_STATE cached_pso;
+    D3D12_PIPELINE_STATE_FLAGS flags;
+    D3D12_VIEW_INSTANCING_DESC view_instancing;
+};
+
+HRESULT d3d12_gl_pipeline_stream_create(struct d3d12_gl_device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *stream,
+        REFIID iid, void **out)
+{
+#define INFO(type, field) {TYPE_ALIGNMENT(type), sizeof(type), FIELD_OFFSET(struct pipeline_stream_desc, field)}
+    static const struct { SIZE_T alignment, size, offset; } info[] =
+    {
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE] = INFO(ID3D12RootSignature *, root_signature),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS] = INFO(D3D12_SHADER_BYTECODE, vs),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS] = INFO(D3D12_SHADER_BYTECODE, ps),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS] = INFO(D3D12_SHADER_BYTECODE, ds),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS] = INFO(D3D12_SHADER_BYTECODE, hs),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS] = INFO(D3D12_SHADER_BYTECODE, gs),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS] = INFO(D3D12_SHADER_BYTECODE, cs),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT] = INFO(D3D12_STREAM_OUTPUT_DESC, stream_output),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND] = INFO(D3D12_BLEND_DESC, blend_state),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK] = INFO(UINT, sample_mask),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER] = INFO(D3D12_RASTERIZER_DESC, rasterizer_state),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL] = INFO(D3D12_DEPTH_STENCIL_DESC, depth_stencil_state),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT] = INFO(D3D12_INPUT_LAYOUT_DESC, input_layout),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE] = INFO(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE, strip_cut_value),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY] = INFO(D3D12_PRIMITIVE_TOPOLOGY_TYPE, primitive_topology_type),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS] = INFO(struct D3D12_RT_FORMAT_ARRAY, rtv_formats),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT] = INFO(DXGI_FORMAT, dsv_format),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC] = INFO(DXGI_SAMPLE_DESC, sample_desc),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK] = INFO(UINT, node_mask),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO] = INFO(D3D12_CACHED_PIPELINE_STATE, cached_pso),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS] = INFO(D3D12_PIPELINE_STATE_FLAGS, flags),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1] = INFO(D3D12_DEPTH_STENCIL_DESC1, depth_stencil_state),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING] = INFO(D3D12_VIEW_INSTANCING_DESC, view_instancing),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS] = INFO(D3D12_SHADER_BYTECODE, as),
+        [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS] = INFO(D3D12_SHADER_BYTECODE, ms),
+    };
+#undef INFO
+    struct pipeline_stream_desc desc = {0};
+    const BYTE *bytes;
+    UINT64 defined = 0;
+    SIZE_T i, start;
+    UINT type;
+
+    if (out) *out = NULL;
+    if (!stream || !stream->SizeInBytes || !stream->pPipelineStateSubobjectStream) return E_INVALIDARG;
+    desc.depth_stencil_state.DepthEnable = TRUE;
+    desc.depth_stencil_state.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.depth_stencil_state.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    desc.depth_stencil_state.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+    desc.depth_stencil_state.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+    desc.depth_stencil_state.FrontFace.StencilFunc = desc.depth_stencil_state.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.depth_stencil_state.FrontFace.StencilFailOp = desc.depth_stencil_state.BackFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+    desc.depth_stencil_state.FrontFace.StencilDepthFailOp = desc.depth_stencil_state.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+    desc.depth_stencil_state.FrontFace.StencilPassOp = desc.depth_stencil_state.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+    desc.rasterizer_state.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.rasterizer_state.CullMode = D3D12_CULL_MODE_BACK;
+    desc.rasterizer_state.DepthClipEnable = TRUE;
+    desc.blend_state.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.sample_desc.Count = 1;
+    desc.sample_mask = D3D12_DEFAULT_SAMPLE_MASK;
+
+    bytes = stream->pPipelineStateSubobjectStream;
+    for (i = 0; i < stream->SizeInBytes; )
+    {
+        if (stream->SizeInBytes - i < sizeof(type)) return E_INVALIDARG;
+        memcpy(&type, bytes + i, sizeof(type));
+        if (type >= ARRAY_SIZE(info) || !info[type].size || (defined & (1ull << type))) return E_INVALIDARG;
+        defined |= 1ull << type;
+        start = (sizeof(type) + info[type].alignment - 1) & ~(info[type].alignment - 1);
+        if (start > stream->SizeInBytes - i || info[type].size > stream->SizeInBytes - i - start) return E_INVALIDARG;
+        memcpy((BYTE *)&desc + info[type].offset, bytes + i + start, info[type].size);
+        i += (start + info[type].size + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+    }
+    if (desc.as.BytecodeLength || desc.ms.BytecodeLength) return E_INVALIDARG;
+    if (desc.vs.BytecodeLength && desc.cs.BytecodeLength) return E_INVALIDARG;
+    if (desc.cs.BytecodeLength)
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC compute = {desc.root_signature, desc.cs, desc.node_mask, desc.cached_pso, desc.flags};
+        return d3d12_gl_compute_pipeline_create(device, &compute, iid, out);
+    }
+    if (desc.vs.BytecodeLength)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics = {0};
+        graphics.pRootSignature = desc.root_signature;
+        graphics.VS = desc.vs;
+        graphics.PS = desc.ps;
+        graphics.DS = desc.ds;
+        graphics.HS = desc.hs;
+        graphics.GS = desc.gs;
+        graphics.StreamOutput = desc.stream_output;
+        graphics.BlendState = desc.blend_state;
+        graphics.SampleMask = desc.sample_mask;
+        graphics.RasterizerState = desc.rasterizer_state;
+        memcpy(&graphics.DepthStencilState, &desc.depth_stencil_state, sizeof(graphics.DepthStencilState));
+        graphics.InputLayout = desc.input_layout;
+        graphics.IBStripCutValue = desc.strip_cut_value;
+        graphics.PrimitiveTopologyType = desc.primitive_topology_type;
+        graphics.NumRenderTargets = desc.rtv_formats.NumRenderTargets;
+        memcpy(graphics.RTVFormats, desc.rtv_formats.RTFormats, sizeof(graphics.RTVFormats));
+        graphics.DSVFormat = desc.dsv_format;
+        graphics.SampleDesc = desc.sample_desc;
+        graphics.NodeMask = desc.node_mask;
+        graphics.CachedPSO = desc.cached_pso;
+        graphics.Flags = desc.flags;
+        return d3d12_gl_pipeline_create(device, &graphics, iid, out);
+    }
+    return E_INVALIDARG;
 }

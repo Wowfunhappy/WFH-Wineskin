@@ -17702,3 +17702,2262 @@ enum vkd3d_result vsir_program_transform(struct vsir_program *program, uint64_t 
 
     return ctx.result;
 }
+
+/* WINESKIN: a shader model 5.1 (or 4.x/5.0) program written back as 4.x/5.0 bytecode for a Direct3D 11
+ * device: each descriptor range of the program moves to the flat register its binding in the interface
+ * info gives (binding.binding is the register of the binding's first descriptor), in space 0; a range of
+ * several descriptors becomes one declaration per register, as 5.0 has no ranges; and the operands that
+ * name a range follow it. Without interface info the registers stay as they are. */
+struct sm5_descriptor_remap
+{
+    enum vsir_register_type type;
+    unsigned int range_id, first, base, count;
+};
+
+static enum vkd3d_shader_descriptor_type sm5_remap_descriptor_type(enum vsir_register_type type)
+{
+    switch (type)
+    {
+        case VSIR_REGISTER_CONSTBUFFER: return VKD3D_SHADER_DESCRIPTOR_TYPE_CBV;
+        case VSIR_REGISTER_RESOURCE: return VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+        case VSIR_REGISTER_UAV: return VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+        case VSIR_REGISTER_SAMPLER: return VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER;
+        default: return VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT;
+    }
+}
+
+static enum vkd3d_shader_visibility sm5_remap_visibility(enum vkd3d_shader_type type)
+{
+    switch (type)
+    {
+        case VKD3D_SHADER_TYPE_VERTEX: return VKD3D_SHADER_VISIBILITY_VERTEX;
+        case VKD3D_SHADER_TYPE_HULL: return VKD3D_SHADER_VISIBILITY_HULL;
+        case VKD3D_SHADER_TYPE_DOMAIN: return VKD3D_SHADER_VISIBILITY_DOMAIN;
+        case VKD3D_SHADER_TYPE_GEOMETRY: return VKD3D_SHADER_VISIBILITY_GEOMETRY;
+        case VKD3D_SHADER_TYPE_PIXEL: return VKD3D_SHADER_VISIBILITY_PIXEL;
+        case VKD3D_SHADER_TYPE_COMPUTE: return VKD3D_SHADER_VISIBILITY_COMPUTE;
+        default: return VKD3D_SHADER_VISIBILITY_ALL;
+    }
+}
+
+/* The declaration's register (with its range ID) and range, or NULL for other instructions. */
+static struct vsir_register_range *sm5_remap_declaration(struct vkd3d_shader_instruction *ins,
+        struct vsir_operand **reg)
+{
+    switch (ins->opcode)
+    {
+        case VSIR_OP_DCL_CONSTANT_BUFFER:
+            *reg = &ins->declaration.cb.src.reg;
+            return &ins->declaration.cb.range;
+        case VSIR_OP_DCL_SAMPLER:
+            *reg = &ins->declaration.sampler.src.reg;
+            return &ins->declaration.sampler.range;
+        case VSIR_OP_DCL:
+        case VSIR_OP_DCL_UAV_TYPED:
+            *reg = &ins->declaration.semantic.resource.reg.reg;
+            return &ins->declaration.semantic.resource.range;
+        case VSIR_OP_DCL_RESOURCE_RAW:
+        case VSIR_OP_DCL_UAV_RAW:
+            *reg = &ins->declaration.raw_resource.resource.reg.reg;
+            return &ins->declaration.raw_resource.resource.range;
+        case VSIR_OP_DCL_RESOURCE_STRUCTURED:
+        case VSIR_OP_DCL_UAV_STRUCTURED:
+            *reg = &ins->declaration.structured_resource.resource.reg.reg;
+            return &ins->declaration.structured_resource.resource.range;
+        default:
+            return NULL;
+    }
+}
+
+static void sm5_remap_operand(struct vsir_operand *reg, const struct sm5_descriptor_remap *remaps, size_t count)
+{
+    size_t i, j;
+
+    for (j = 0; j < reg->idx_count; ++j)
+    {
+        if (reg->idx[j].rel_addr)
+            sm5_remap_operand(&reg->idx[j].rel_addr->reg, remaps, count);
+    }
+    if (sm5_remap_descriptor_type(reg->type) == VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT || reg->idx_count < 2)
+        return;
+    for (i = 0; i < count; ++i)
+    {
+        if (remaps[i].type == reg->type && remaps[i].range_id == reg->idx[0].offset)
+        {
+            reg->idx[1].offset = remaps[i].base + (reg->idx[1].offset - remaps[i].first);
+            return;
+        }
+    }
+}
+
+/* The first operand of an instruction that names a descriptor through a register index. */
+static struct vsir_operand *sm5_indexed_descriptor(struct vkd3d_shader_instruction *ins)
+{
+    struct vsir_operand *reg;
+    size_t i;
+
+    for (i = 0; i < ins->dst_count + ins->src_count; ++i)
+    {
+        reg = i < ins->dst_count ? &ins->dst[i].reg : &ins->src[i - ins->dst_count].reg;
+        if (sm5_remap_descriptor_type(reg->type) != VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT
+                && reg->idx_count >= 2 && reg->idx[1].rel_addr)
+            return reg;
+    }
+    return NULL;
+}
+
+/* Shader model 5.0 names descriptors only by constant registers. An instruction that indexes a descriptor
+ * array with a register runs once for each element instead, under a test of the index:
+ *     mov t.x, index; ieq c.x, t.x, l(0); if_nz c.x; <instruction on element 0>; endif; ieq c.x, t.x, l(1); ...
+ * The index is copied first, as the instruction may overwrite the register it came from. */
+static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *program,
+        const struct sm5_descriptor_remap *remaps, size_t remap_count,
+        struct vkd3d_shader_message_context *message_context)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins, original;
+    unsigned int index_temp = ~0u, condition_temp = ~0u, j, n, offset, element;
+    const struct sm5_descriptor_remap *remap;
+    struct vsir_src_operand index;
+    struct vsir_operand *reg;
+    size_t i;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (!(reg = sm5_indexed_descriptor(ins)))
+            continue;
+        for (i = 0, remap = NULL; i < remap_count; ++i)
+        {
+            if (remaps[i].type == reg->type && reg->idx[1].offset >= remaps[i].base
+                    && reg->idx[1].offset < remaps[i].base + remaps[i].count)
+            {
+                remap = &remaps[i];
+                break;
+            }
+        }
+        if (!remap)
+        {
+            vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
+                    "Indexed descriptor register %u of type %#x is outside every declared range.",
+                    reg->idx[1].offset, reg->type);
+            return VKD3D_ERROR_INVALID_SHADER;
+        }
+        if (index_temp == ~0u)
+        {
+            index_temp = program->temp_count++;
+            condition_temp = program->temp_count++;
+        }
+        original = *ins;
+        index = *reg->idx[1].rel_addr;
+        offset = reg->idx[1].offset;
+        n = remap->count;
+
+        if (!vsir_program_iterator_insert_after(&it, 4 * n))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        ins = vsir_program_iterator_current(&it);
+
+        if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_MOV, 1, 1))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        vsir_dst_operand_init_temp_u32(&ins->dst[0], index_temp);
+        ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        ins->dst[0].write_mask = VKD3DSP_WRITEMASK_0;
+        ins->src[0] = index;
+        ins->src[0].reg.data_type = VSIR_DATA_U32;
+
+        for (j = 0; j < n; ++j)
+        {
+            element = remap->base + j;
+
+            ins = vsir_program_iterator_next(&it);
+            if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_IEQ, 1, 2))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            vsir_dst_operand_init_temp_u32(&ins->dst[0], condition_temp);
+            ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+            ins->dst[0].write_mask = VKD3DSP_WRITEMASK_0;
+            vsir_src_operand_init_temp_u32(&ins->src[0], index_temp);
+            ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+            ins->src[0].swizzle = VKD3D_SHADER_SWIZZLE(X, X, X, X);
+            vsir_src_operand_init_const_u32(&ins->src[1], element - offset);
+
+            ins = vsir_program_iterator_next(&it);
+            if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_IF, 0, 1))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            ins->flags = VKD3D_SHADER_CONDITIONAL_OP_NZ;
+            vsir_src_operand_init_temp_u32(&ins->src[0], condition_temp);
+            ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+            ins->src[0].swizzle = VKD3D_SHADER_SWIZZLE(X, X, X, X);
+
+            /* The instruction itself, on its own copy of the operands. */
+            ins = vsir_program_iterator_next(&it);
+            if (!vsir_program_iterator_clone_instruction(program, &it, &original))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            ins = vsir_program_iterator_current(&it);
+            reg = sm5_indexed_descriptor(ins);
+            reg->idx[1].offset = element;
+            reg->idx[1].rel_addr = NULL;
+
+            ins = vsir_program_iterator_next(&it);
+            vsir_instruction_init(ins, &original.location, VSIR_OP_ENDIF);
+        }
+        /* The copies come next and are lowered in turn if they index another descriptor. */
+        for (j = 0; j < 4 * n; ++j)
+            vsir_program_iterator_prev(&it);
+    }
+    return VKD3D_OK;
+}
+
+enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *program,
+        const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context)
+{
+    const struct vkd3d_shader_interface_info *interface = vkd3d_find_struct(compile_info->next, INTERFACE_INFO);
+    enum vkd3d_shader_visibility visibility = sm5_remap_visibility(program->shader_version.type);
+    struct sm5_descriptor_remap *remaps = NULL;
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_program_iterator it;
+    size_t remap_count = 0, remap_capacity = 0, i;
+    struct vsir_register_range *range;
+    struct vsir_operand *reg;
+    enum vkd3d_result ret;
+
+    if (program->shader_version.major == 5 && program->shader_version.minor == 1)
+        program->shader_version.minor = 0;
+
+    /* The declarations: a flat register for each range, and one declaration per register. */
+    it = vsir_program_iterator(&program->instructions);
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        const struct vkd3d_shader_resource_binding *binding = NULL;
+        enum vkd3d_shader_descriptor_type type;
+        unsigned int first, count, base, k;
+
+        if (!(range = sm5_remap_declaration(ins, &reg)))
+            continue;
+        type = sm5_remap_descriptor_type(reg->type);
+        first = range->first;
+        count = range->last == ~0u ? 1 : range->last - range->first + 1;
+        base = first;
+        for (i = 0; interface && i < interface->binding_count; ++i)
+        {
+            const struct vkd3d_shader_resource_binding *b = &interface->bindings[i];
+
+            if (b->type != type || b->register_space != range->space || first < b->register_index
+                    || (b->binding.count != ~0u && first + count > b->register_index + b->binding.count)
+                    || (b->shader_visibility != VKD3D_SHADER_VISIBILITY_ALL && b->shader_visibility != visibility))
+                continue;
+            binding = b;
+            break;
+        }
+        if (interface && !binding)
+        {
+            vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
+                    "No binding for descriptor type %#x, space %u, registers %u-%u.",
+                    type, range->space, first, first + count - 1);
+            vkd3d_free(remaps);
+            return VKD3D_ERROR_INVALID_SHADER;
+        }
+        if (binding)
+        {
+            base = binding->binding.binding + (first - binding->register_index);
+            /* An unbounded range has the descriptors its binding gives it. */
+            if (range->last == ~0u && binding->binding.count != ~0u)
+                count = binding->binding.count - (first - binding->register_index);
+        }
+
+        if (!vkd3d_array_reserve((void **)&remaps, &remap_capacity, remap_count + 1, sizeof(*remaps)))
+        {
+            vkd3d_free(remaps);
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        }
+        remaps[remap_count].type = reg->type;
+        remaps[remap_count].range_id = reg->idx[0].offset;
+        remaps[remap_count].first = first;
+        remaps[remap_count].base = base;
+        remaps[remap_count].count = count;
+        ++remap_count;
+
+        range->first = range->last = base;
+        range->space = 0;
+        reg->idx[1].offset = base;
+        if (count > 1)
+        {
+            struct vkd3d_shader_instruction copy = *ins;
+
+            if (!vsir_program_iterator_insert_after(&it, count - 1))
+            {
+                vkd3d_free(remaps);
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            }
+            for (k = 1; k < count; ++k)
+            {
+                ins = vsir_program_iterator_next(&it);
+                *ins = copy;
+                range = sm5_remap_declaration(ins, &reg);
+                range->first = range->last = base + k;
+                reg->idx[1].offset = base + k;
+            }
+        }
+    }
+
+    /* The operands. Declarations that the writer makes from the program's own fields (filled by the
+     * parser) are dropped. */
+    it = vsir_program_iterator(&program->instructions);
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        switch (ins->opcode)
+        {
+            case VSIR_OP_DCL_THREAD_GROUP:
+            case VSIR_OP_DCL_GLOBAL_FLAGS:
+            case VSIR_OP_HS_DECLS:
+            case VSIR_OP_DCL_INPUT_CONTROL_POINT_COUNT:
+            case VSIR_OP_DCL_OUTPUT_CONTROL_POINT_COUNT:
+            case VSIR_OP_DCL_TESSELLATOR_DOMAIN:
+            case VSIR_OP_DCL_TESSELLATOR_PARTITIONING:
+            case VSIR_OP_DCL_TESSELLATOR_OUTPUT_PRIMITIVE:
+            case VSIR_OP_DCL_INPUT_PRIMITIVE:
+            case VSIR_OP_DCL_OUTPUT_TOPOLOGY:
+            case VSIR_OP_DCL_VERTICES_OUT:
+                vkd3d_shader_instruction_make_nop(ins);
+                continue;
+            default:
+                break;
+        }
+        if (sm5_remap_declaration(ins, &reg))
+            continue;
+        for (i = 0; i < ins->dst_count; ++i)
+            sm5_remap_operand(&ins->dst[i].reg, remaps, remap_count);
+        for (i = 0; i < ins->src_count; ++i)
+            sm5_remap_operand(&ins->src[i].reg, remaps, remap_count);
+    }
+
+    ret = sm5_lower_descriptor_indexing(program, remaps, remap_count, message_context);
+    vkd3d_free(remaps);
+    return ret;
+}
+
+/* WINESKIN: a DXIL (shader model 6.x) program written as 5.0 bytecode for a Direct3D 11 device.
+ * vsir_program_lower_sm6_for_sm5() checks for features that 5.0 cannot express, lowers the SM6 opcodes
+ * that have no 5.0 encoding to 5.0 instruction sequences, structurizes the control flow (if/loop, as the
+ * bytecode writer encodes it), and puts the program into the shader model 4 form that tpf_compile()
+ * writes: I/O registers by register index with dcl_input/dcl_output declarations made from the
+ * signatures, one immediate constant buffer, and operand dimensions as the 4.x/5.0 encoding has them.
+ * vsir_program_remap_descriptors_for_sm5() then moves the descriptors to flat registers. */
+
+static enum vkd3d_result sm5_error(struct vsir_transformation_context *ctx,
+        const struct vkd3d_shader_location *location, bool expressible, const char *feature)
+{
+    if (expressible)
+        vkd3d_shader_error(ctx->message_context, location, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                "Translating DXIL to shader model 5.0: %s is not implemented.", feature);
+    else
+        vkd3d_shader_error(ctx->message_context, location, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                "Translating DXIL to shader model 5.0: %s cannot be expressed in shader model 5.0.", feature);
+    return VKD3D_ERROR_NOT_IMPLEMENTED;
+}
+
+static const char *sm5_unsupported_opcode(enum vkd3d_shader_opcode opcode)
+{
+    switch (opcode)
+    {
+        case VSIR_OP_WAVE_ACTIVE_ALL_EQUAL:
+        case VSIR_OP_WAVE_ACTIVE_BALLOT:
+        case VSIR_OP_WAVE_ACTIVE_BIT_AND:
+        case VSIR_OP_WAVE_ACTIVE_BIT_OR:
+        case VSIR_OP_WAVE_ACTIVE_BIT_XOR:
+        case VSIR_OP_WAVE_ALL_BIT_COUNT:
+        case VSIR_OP_WAVE_ALL_TRUE:
+        case VSIR_OP_WAVE_ANY_TRUE:
+        case VSIR_OP_WAVE_IS_FIRST_LANE:
+        case VSIR_OP_WAVE_OP_ADD:
+        case VSIR_OP_WAVE_OP_IMAX:
+        case VSIR_OP_WAVE_OP_IMIN:
+        case VSIR_OP_WAVE_OP_MAX:
+        case VSIR_OP_WAVE_OP_MIN:
+        case VSIR_OP_WAVE_OP_MUL:
+        case VSIR_OP_WAVE_OP_UMAX:
+        case VSIR_OP_WAVE_OP_UMIN:
+        case VSIR_OP_WAVE_PREFIX_BIT_COUNT:
+        case VSIR_OP_WAVE_READ_LANE_AT:
+        case VSIR_OP_WAVE_READ_LANE_FIRST:
+            return "a wave operation";
+
+        case VSIR_OP_QUAD_READ_ACROSS_D:
+        case VSIR_OP_QUAD_READ_ACROSS_X:
+        case VSIR_OP_QUAD_READ_ACROSS_Y:
+        case VSIR_OP_QUAD_READ_LANE_AT:
+            return "a quad operation";
+
+        case VSIR_OP_DADD:
+        case VSIR_OP_DDIV:
+        case VSIR_OP_DFMA:
+        case VSIR_OP_DMAX:
+        case VSIR_OP_DMIN:
+        case VSIR_OP_DMOV:
+        case VSIR_OP_DMOVC:
+        case VSIR_OP_DMUL:
+        case VSIR_OP_DRCP:
+        case VSIR_OP_DEQO:
+        case VSIR_OP_DGEO:
+        case VSIR_OP_DLT:
+        case VSIR_OP_DNE:
+        case VSIR_OP_DTOF:
+        case VSIR_OP_DTOI:
+        case VSIR_OP_DTOU:
+        case VSIR_OP_FTOD:
+        case VSIR_OP_ITOD:
+        case VSIR_OP_UTOD:
+            return "double precision arithmetic";
+
+        default:
+            return NULL;
+    }
+}
+
+static enum vkd3d_result sm5_check_operand(struct vsir_transformation_context *ctx,
+        const struct vkd3d_shader_instruction *ins, const struct vsir_operand *reg)
+{
+    enum vkd3d_result ret;
+    unsigned int i;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr && (ret = sm5_check_operand(ctx, ins, &reg->idx[i].rel_addr->reg)) < 0)
+            return ret;
+    }
+
+    if (data_type_is_64_bit(reg->data_type) || reg->type == VSIR_REGISTER_IMMCONST64)
+        return sm5_error(ctx, &ins->location, false, "a 64-bit integer or double precision value");
+    if (reg->data_type == VSIR_DATA_F16 || reg->data_type == VSIR_DATA_I16 || reg->data_type == VSIR_DATA_U16)
+        return sm5_error(ctx, &ins->location, false, "a native 16-bit value");
+
+    switch (reg->type)
+    {
+        case VSIR_REGISTER_WAVELANECOUNT:
+        case VSIR_REGISTER_WAVELANEINDEX:
+            return sm5_error(ctx, &ins->location, false, "a wave operation");
+
+        case VSIR_REGISTER_GROUPSHAREDMEM:
+            /* Loads and stores address raw TGSM with a separate byte offset operand. */
+            if (reg->idx_count > 1 && (reg->idx[1].rel_addr || reg->idx[1].offset))
+                return sm5_error(ctx, &ins->location, true, "an indexed raw groupshared memory operand");
+            break;
+
+        default:
+            break;
+    }
+
+    /* Dynamic indexing of a descriptor array (index 1 of a descriptor operand) is lowered by
+     * vsir_program_remap_descriptors_for_sm5(). */
+    return VKD3D_OK;
+}
+
+static enum vkd3d_result sm5_check_features(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    static const struct
+    {
+        uint64_t flag;
+        const char *feature;
+    }
+    flags[] =
+    {
+        {VKD3DSGF_ENABLE_DOUBLE_PRECISION_FLOAT_OPS, "double precision arithmetic"},
+        {VKD3DSGF_ENABLE_11_1_DOUBLE_EXTENSIONS, "double precision arithmetic"},
+        {VKD3DSGF_ENABLE_INNER_COVERAGE, "inner coverage"},
+        {VKD3DSGF_ENABLE_RASTERIZER_ORDERED_VIEWS, "a rasterizer ordered view"},
+        {VKD3DSGF_ENABLE_WAVE_INTRINSICS, "a wave operation"},
+        {VKD3DSGF_ENABLE_INT64, "a 64-bit integer"},
+        {VKD3DSGF_ENABLE_VIEWID, "SV_ViewID"},
+        {VKD3DSGF_ENABLE_BARYCENTRICS, "barycentrics"},
+        {VKD3DSGF_ENABLE_NATIVE_LOW_PRECISION, "a native 16-bit value"},
+        {VKD3DSGF_ENABLE_SHADINGRATE, "variable rate shading"},
+        {VKD3DSGF_ENABLE_RAYTRACING_TIER_1_1, "raytracing"},
+        {VKD3DSGF_ENABLE_SAMPLER_FEEDBACK, "sampler feedback"},
+        {VKD3DSGF_ENABLE_ATOMIC_INT64_ON_TYPED_RESOURCE, "a 64-bit atomic operation"},
+        {VKD3DSGF_ENABLE_ATOMIC_INT64_ON_GROUP_SHARED, "a 64-bit atomic operation"},
+        {VKD3DSGF_ENABLE_DERIVATIVES_IN_MESH_AND_AMPLIFICATION_SHADERS, "a mesh or amplification shader"},
+        {VKD3DSGF_ENABLE_RESOURCE_DESCRIPTOR_HEAP_INDEXING, "descriptor heap indexing"},
+        {VKD3DSGF_ENABLE_SAMPLER_DESCRIPTOR_HEAP_INDEXING, "descriptor heap indexing"},
+        {VKD3DSGF_ENABLE_ATOMIC_INT64_ON_DESCRIPTOR_HEAP_RESOURCE, "a 64-bit atomic operation"},
+    };
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins;
+    enum vkd3d_result ret;
+    const char *feature;
+    unsigned int i;
+
+    switch (program->shader_version.type)
+    {
+        case VKD3D_SHADER_TYPE_VERTEX:
+        case VKD3D_SHADER_TYPE_PIXEL:
+        case VKD3D_SHADER_TYPE_COMPUTE:
+        case VKD3D_SHADER_TYPE_HULL:
+        case VKD3D_SHADER_TYPE_DOMAIN:
+        case VKD3D_SHADER_TYPE_GEOMETRY:
+            break;
+
+        default:
+            return sm5_error(ctx, &ctx->null_location, true, "a library shader");
+    }
+
+    for (i = 0; i < ARRAY_SIZE(flags); ++i)
+    {
+        if (program->global_flags & flags[i].flag)
+            return sm5_error(ctx, &ctx->null_location, false, flags[i].feature);
+    }
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if ((feature = sm5_unsupported_opcode(ins->opcode)))
+            return sm5_error(ctx, &ins->location, false, feature);
+
+        if (ins->opcode == VSIR_OP_DCL_IMMEDIATE_CONSTANT_BUFFER && ins->declaration.icb
+                && data_type_is_64_bit(ins->declaration.icb->data_type))
+            return sm5_error(ctx, &ins->location, false, "a 64-bit integer or double precision value");
+        if (ins->opcode == VSIR_OP_DCL_INDEXABLE_TEMP
+                && data_type_is_64_bit(ins->declaration.indexable_temp.data_type))
+            return sm5_error(ctx, &ins->location, false, "a 64-bit integer or double precision value");
+        if (ins->opcode == VSIR_OP_DCL_INDEXABLE_TEMP && program->shader_version.type == VKD3D_SHADER_TYPE_HULL)
+            return sm5_error(ctx, &ins->location, true, "an indexable temp in a hull shader");
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            if ((ret = sm5_check_operand(ctx, ins, &ins->dst[i].reg)) < 0)
+                return ret;
+        }
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            if ((ret = sm5_check_operand(ctx, ins, &ins->src[i].reg)) < 0)
+                return ret;
+        }
+    }
+
+    return VKD3D_OK;
+}
+
+/* Instruction lowering. New instructions go before the one being lowered, which becomes the last
+ * instruction of its sequence and keeps its destination. */
+struct sm5_lowering
+{
+    struct vsir_program *program;
+    struct vsir_program_iterator *it;
+    struct vkd3d_shader_location location;
+};
+
+static struct vkd3d_shader_instruction *sm5_emit(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode,
+        unsigned int dst_count, unsigned int src_count)
+{
+    struct vsir_program_iterator new_it;
+    struct vkd3d_shader_instruction *ins;
+
+    if (!(ins = vsir_program_iterator_insert_before(l->it, &new_it, 1)))
+        return NULL;
+    if (!vsir_instruction_init_with_params(l->program, ins, &l->location, opcode, dst_count, src_count))
+    {
+        vkd3d_shader_instruction_make_nop(ins);
+        return NULL;
+    }
+    return ins;
+}
+
+/* An instruction "result = opcode(srcs)" with a new scalar SSA result. */
+static bool sm5_emit_op(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode, enum vsir_data_type data_type,
+        struct vsir_src_operand *result, unsigned int src_count, const struct vsir_src_operand *srcs)
+{
+    struct vkd3d_shader_instruction *ins;
+    unsigned int i, id;
+
+    if (!(ins = sm5_emit(l, opcode, 1, src_count)))
+        return false;
+    for (i = 0; i < src_count; ++i)
+    {
+        ins->src[i] = srcs[i];
+        if (!vsir_operand_clone_indirect_indices(&ins->src[i].reg, l->program))
+            return false;
+    }
+    id = l->program->ssa_count++;
+    vsir_dst_operand_init_ssa_scalar(&ins->dst[0], id, data_type);
+    vsir_src_operand_init_ssa_scalar(result, id, data_type);
+    return true;
+}
+
+static bool sm5_emit_op1(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode, enum vsir_data_type data_type,
+        struct vsir_src_operand *result, struct vsir_src_operand a)
+{
+    return sm5_emit_op(l, opcode, data_type, result, 1, &a);
+}
+
+static bool sm5_emit_op2(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode, enum vsir_data_type data_type,
+        struct vsir_src_operand *result, struct vsir_src_operand a, struct vsir_src_operand b)
+{
+    struct vsir_src_operand srcs[2] = {a, b};
+
+    return sm5_emit_op(l, opcode, data_type, result, 2, srcs);
+}
+
+static bool sm5_emit_op3(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode, enum vsir_data_type data_type,
+        struct vsir_src_operand *result, struct vsir_src_operand a, struct vsir_src_operand b,
+        struct vsir_src_operand c)
+{
+    struct vsir_src_operand srcs[3] = {a, b, c};
+
+    return sm5_emit_op(l, opcode, data_type, result, 3, srcs);
+}
+
+static struct vsir_src_operand sm5_u32(uint32_t value)
+{
+    struct vsir_src_operand src;
+
+    vsir_src_operand_init_const_u32(&src, value);
+    return src;
+}
+
+static struct vsir_src_operand sm5_f32(float value)
+{
+    struct vsir_src_operand src;
+
+    vsir_src_operand_init_const_f32(&src, value);
+    return src;
+}
+
+static struct vsir_src_operand sm5_i32(int32_t value)
+{
+    struct vsir_src_operand src;
+
+    vsir_src_operand_init_const_i32(&src, value);
+    return src;
+}
+
+static struct vsir_src_operand sm5_f32_bits(uint32_t bits)
+{
+    struct vsir_src_operand src;
+
+    vsir_src_operand_init_const_u32(&src, bits);
+    src.reg.data_type = VSIR_DATA_F32;
+    return src;
+}
+
+/* The operand read as another 32-bit type. */
+static struct vsir_src_operand sm5_typed(struct vsir_src_operand src, enum vsir_data_type data_type)
+{
+    src.reg.data_type = data_type;
+    return src;
+}
+
+static struct vsir_src_operand sm5_modified(struct vsir_src_operand src, enum vkd3d_shader_src_modifier modifier)
+{
+    src.modifiers = modifier;
+    return src;
+}
+
+/* The instruction being lowered becomes "dst = opcode(srcs)". */
+static bool sm5_finish(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode,
+        unsigned int src_count, const struct vsir_src_operand *srcs)
+{
+    struct vkd3d_shader_instruction *ins = vsir_program_iterator_current(l->it);
+    struct vsir_src_operand *new_srcs;
+    unsigned int i;
+
+    if (!(new_srcs = vsir_program_get_src_operands(l->program, src_count)))
+        return false;
+    for (i = 0; i < src_count; ++i)
+    {
+        new_srcs[i] = srcs[i];
+        if (!vsir_operand_clone_indirect_indices(&new_srcs[i].reg, l->program))
+            return false;
+    }
+    ins->opcode = opcode;
+    ins->src = new_srcs;
+    ins->src_count = src_count;
+    ins->flags = 0;
+    return true;
+}
+
+static bool sm5_finish1(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode, struct vsir_src_operand a)
+{
+    return sm5_finish(l, opcode, 1, &a);
+}
+
+static bool sm5_finish2(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode,
+        struct vsir_src_operand a, struct vsir_src_operand b)
+{
+    struct vsir_src_operand srcs[2] = {a, b};
+
+    return sm5_finish(l, opcode, 2, srcs);
+}
+
+static bool sm5_finish3(struct sm5_lowering *l, enum vkd3d_shader_opcode opcode,
+        struct vsir_src_operand a, struct vsir_src_operand b, struct vsir_src_operand c)
+{
+    struct vsir_src_operand srcs[3] = {a, b, c};
+
+    return sm5_finish(l, opcode, 3, srcs);
+}
+
+/* An instruction with two destinations (imul, udiv, sincos), the result in destination "index" and
+ * the null register in the other. */
+static bool sm5_set_two_dsts(struct vsir_program *program, struct vkd3d_shader_instruction *ins,
+        enum vkd3d_shader_opcode opcode, unsigned int index)
+{
+    struct vsir_dst_operand *dsts;
+
+    if (!(dsts = vsir_program_get_dst_operands(program, 2)))
+        return false;
+    vsir_dst_operand_init_null(&dsts[!index]);
+    dsts[index] = ins->dst[0];
+    ins->dst = dsts;
+    ins->dst_count = 2;
+    ins->opcode = opcode;
+    ins->flags = 0;
+    return true;
+}
+
+/* sin and cos of "x" into new SSA values; either result may be NULL. */
+static bool sm5_emit_sincos(struct sm5_lowering *l, struct vsir_src_operand x,
+        struct vsir_src_operand *sin_result, struct vsir_src_operand *cos_result)
+{
+    struct vkd3d_shader_instruction *ins;
+    unsigned int id;
+
+    if (!(ins = sm5_emit(l, VSIR_OP_SINCOS, 2, 1)))
+        return false;
+    ins->src[0] = x;
+    if (!vsir_operand_clone_indirect_indices(&ins->src[0].reg, l->program))
+        return false;
+    vsir_dst_operand_init_null(&ins->dst[0]);
+    vsir_dst_operand_init_null(&ins->dst[1]);
+    if (sin_result)
+    {
+        id = l->program->ssa_count++;
+        vsir_dst_operand_init_ssa_scalar(&ins->dst[0], id, VSIR_DATA_F32);
+        vsir_src_operand_init_ssa_scalar(sin_result, id, VSIR_DATA_F32);
+    }
+    if (cos_result)
+    {
+        id = l->program->ssa_count++;
+        vsir_dst_operand_init_ssa_scalar(&ins->dst[1], id, VSIR_DATA_F32);
+        vsir_src_operand_init_ssa_scalar(cos_result, id, VSIR_DATA_F32);
+    }
+    return true;
+}
+
+/* Unsigned quotient or remainder ("remainder") of "a" and "b" into a new SSA value. */
+static bool sm5_emit_udiv(struct sm5_lowering *l, struct vsir_src_operand a, struct vsir_src_operand b,
+        bool remainder, struct vsir_src_operand *result)
+{
+    struct vkd3d_shader_instruction *ins;
+    unsigned int id;
+
+    if (!(ins = sm5_emit(l, VSIR_OP_UDIV, 2, 2)))
+        return false;
+    ins->src[0] = a;
+    ins->src[1] = b;
+    vsir_dst_operand_init_null(&ins->dst[!remainder]);
+    id = l->program->ssa_count++;
+    vsir_dst_operand_init_ssa_scalar(&ins->dst[remainder], id, VSIR_DATA_U32);
+    vsir_src_operand_init_ssa_scalar(result, id, VSIR_DATA_U32);
+    return true;
+}
+
+/* acos(x) by the Abramowitz and Stegun 4.4.45 polynomial (error below 7e-5). */
+static bool sm5_emit_acos(struct sm5_lowering *l, struct vsir_src_operand x, struct vsir_src_operand *result)
+{
+    struct vsir_src_operand ax, p, s, r, n, neg;
+
+    return sm5_emit_op1(l, VSIR_OP_MOV, VSIR_DATA_F32, &ax, sm5_modified(x, VKD3DSPSM_ABS))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, ax, sm5_f32(-0.0187293f), sm5_f32(0.0742610f))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, p, ax, sm5_f32(-0.2121144f))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, p, ax, sm5_f32(1.5707288f))
+            && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &s, sm5_f32(1.0f), sm5_modified(ax, VKD3DSPSM_NEG))
+            && sm5_emit_op1(l, VSIR_OP_SQRT, VSIR_DATA_F32, &s, s)
+            && sm5_emit_op2(l, VSIR_OP_MUL, VSIR_DATA_F32, &r, p, s)
+            && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &n, sm5_f32(3.14159265f), sm5_modified(r, VKD3DSPSM_NEG))
+            && sm5_emit_op2(l, VSIR_OP_LTO, VSIR_DATA_BOOL, &neg, x, sm5_f32(0.0f))
+            && sm5_emit_op3(l, VSIR_OP_MOVC, VSIR_DATA_F32, result, neg, n, r);
+}
+
+/* atan(x) by a minimax polynomial on [0, 1] (error below 1e-5), with atan(x) = pi/2 - atan(1/x) above 1. */
+static bool sm5_emit_atan(struct sm5_lowering *l, struct vsir_src_operand x, struct vsir_src_operand *result)
+{
+    struct vsir_src_operand ax, hi, lo, t, t2, p, r, c, big, neg;
+
+    return sm5_emit_op1(l, VSIR_OP_MOV, VSIR_DATA_F32, &ax, sm5_modified(x, VKD3DSPSM_ABS))
+            && sm5_emit_op2(l, VSIR_OP_MAX, VSIR_DATA_F32, &hi, ax, sm5_f32(1.0f))
+            && sm5_emit_op2(l, VSIR_OP_MIN, VSIR_DATA_F32, &lo, ax, sm5_f32(1.0f))
+            && sm5_emit_op2(l, VSIR_OP_DIV, VSIR_DATA_F32, &t, lo, hi)
+            && sm5_emit_op2(l, VSIR_OP_MUL, VSIR_DATA_F32, &t2, t, t)
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, t2, sm5_f32(-0.013480470f), sm5_f32(0.057477314f))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, p, t2, sm5_f32(-0.121239071f))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, p, t2, sm5_f32(0.195635925f))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, p, t2, sm5_f32(-0.332994597f))
+            && sm5_emit_op3(l, VSIR_OP_MAD, VSIR_DATA_F32, &p, p, t2, sm5_f32(0.999995630f))
+            && sm5_emit_op2(l, VSIR_OP_MUL, VSIR_DATA_F32, &r, p, t)
+            && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &c, sm5_f32(1.570796327f), sm5_modified(r, VKD3DSPSM_NEG))
+            && sm5_emit_op2(l, VSIR_OP_LTO, VSIR_DATA_BOOL, &big, sm5_f32(1.0f), ax)
+            && sm5_emit_op3(l, VSIR_OP_MOVC, VSIR_DATA_F32, &r, big, c, r)
+            && sm5_emit_op2(l, VSIR_OP_LTO, VSIR_DATA_BOOL, &neg, x, sm5_f32(0.0f))
+            && sm5_emit_op3(l, VSIR_OP_MOVC, VSIR_DATA_F32, result, neg, sm5_modified(r, VKD3DSPSM_NEG), r);
+}
+
+/* e^(scale * x) into a new SSA value. */
+static bool sm5_emit_exp(struct sm5_lowering *l, struct vsir_src_operand x, float scale,
+        struct vsir_src_operand *result)
+{
+    struct vsir_src_operand t;
+
+    return sm5_emit_op2(l, VSIR_OP_MUL, VSIR_DATA_F32, &t, x, sm5_f32(scale * 1.44269504f))
+            && sm5_emit_op1(l, VSIR_OP_EXP, VSIR_DATA_F32, result, t);
+}
+
+static enum vkd3d_result sm5_lower_instruction(struct sm5_lowering *l, struct vsir_transformation_context *ctx)
+{
+    struct vkd3d_shader_instruction *ins = vsir_program_iterator_current(l->it);
+    enum vkd3d_shader_opcode opcode = ins->opcode;
+    struct vsir_src_operand a, b, t, u, v, w, s, c;
+    enum vsir_data_type src_type, dst_type;
+    struct vsir_program *program = l->program;
+    bool ok = true;
+
+    l->location = ins->location;
+
+    if (vsir_instruction_is_dcl(ins) || ins->opcode == VSIR_OP_LABEL || ins->opcode == VSIR_OP_BRANCH
+            || ins->opcode == VSIR_OP_SWITCH_MONOLITHIC || ins->opcode == VSIR_OP_PHI)
+        return VKD3D_OK;
+
+    /* Flags that the 5.0 encoding gives no meaning. */
+    switch (ins->opcode)
+    {
+        case VSIR_OP_RESINFO:
+        case VSIR_OP_SAMPLE_INFO:
+        case VSIR_OP_SYNC:
+        case VSIR_OP_DISCARD:
+        case VSIR_OP_IF:
+        case VSIR_OP_BREAKP:
+        case VSIR_OP_CONTINUEP:
+        case VSIR_OP_RETP:
+            break;
+
+        default:
+            ins->flags &= VKD3DSI_PRECISE_XYZW;
+            break;
+    }
+
+    if (ins->src_count)
+        a = ins->src[0];
+    if (ins->src_count > 1)
+        b = ins->src[1];
+    if (ins->dst_count == 1 && ins->dst[0].reg.type != VSIR_REGISTER_NULL
+            && ins->dst[0].write_mask && vsir_write_mask_component_count(ins->dst[0].write_mask) > 1)
+    {
+        switch (ins->opcode)
+        {
+            case VSIR_OP_IDIV:
+            case VSIR_OP_IREM:
+            case VSIR_OP_FREM:
+            case VSIR_OP_ISNAN:
+            case VSIR_OP_ISINF:
+            case VSIR_OP_ISFINITE:
+            case VSIR_OP_ORD:
+            case VSIR_OP_UNO:
+            case VSIR_OP_EQU:
+            case VSIR_OP_NEO:
+            case VSIR_OP_LTU:
+            case VSIR_OP_GEU:
+            case VSIR_OP_TAN:
+            case VSIR_OP_ASIN:
+            case VSIR_OP_ACOS:
+            case VSIR_OP_ATAN:
+            case VSIR_OP_HSIN:
+            case VSIR_OP_HCOS:
+            case VSIR_OP_HTAN:
+                return sm5_error(ctx, &ins->location, true, "a vector operand of this instruction");
+            default:
+                break;
+        }
+    }
+
+    switch (ins->opcode)
+    {
+        case VSIR_OP_ABS:
+            ins->opcode = VSIR_OP_MOV;
+            ins->src[0].modifiers = ins->src[0].modifiers == VKD3DSPSM_NEG ? VKD3DSPSM_ABSNEG : VKD3DSPSM_ABS;
+            break;
+
+        case VSIR_OP_NEG:
+            if (data_type_is_integer(ins->src[0].reg.data_type))
+            {
+                ins->opcode = VSIR_OP_INEG;
+                break;
+            }
+            ins->opcode = VSIR_OP_MOV;
+            ins->src[0].modifiers = ins->src[0].modifiers == VKD3DSPSM_ABS ? VKD3DSPSM_ABSNEG : VKD3DSPSM_NEG;
+            break;
+
+        case VSIR_OP_SATURATE:
+            ins->opcode = VSIR_OP_MOV;
+            ins->dst[0].modifiers |= VKD3DSPDM_SATURATE;
+            break;
+
+        /* deriv_rtx/rty may be coarse or fine; they are the derivatives every 5.0 implementation has. */
+        case VSIR_OP_DSX_COARSE:
+            ins->opcode = VSIR_OP_DSX;
+            break;
+
+        case VSIR_OP_DSY_COARSE:
+            ins->opcode = VSIR_OP_DSY;
+            break;
+
+        case VSIR_OP_IMUL_LOW:
+            ok = sm5_set_two_dsts(program, ins, VSIR_OP_IMUL, 1);
+            break;
+
+        case VSIR_OP_UDIV_SIMPLE:
+            ok = sm5_set_two_dsts(program, ins, VSIR_OP_UDIV, 0);
+            break;
+
+        case VSIR_OP_UREM:
+            ok = sm5_set_two_dsts(program, ins, VSIR_OP_UDIV, 1);
+            break;
+
+        case VSIR_OP_SIN:
+            ok = sm5_set_two_dsts(program, ins, VSIR_OP_SINCOS, 0);
+            break;
+
+        case VSIR_OP_COS:
+            ok = sm5_set_two_dsts(program, ins, VSIR_OP_SINCOS, 1);
+            break;
+
+        case VSIR_OP_TAN:
+            ok = sm5_emit_sincos(l, a, &s, &c) && sm5_finish2(l, VSIR_OP_DIV, s, c);
+            break;
+
+        case VSIR_OP_IDIV:
+        case VSIR_OP_IREM:
+            /* |a| / |b| unsigned, negated when the signs differ (the quotient) or when a is negative
+             * (the remainder). */
+            a = sm5_typed(a, VSIR_DATA_I32);
+            b = sm5_typed(b, VSIR_DATA_I32);
+            ok = sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, &t, a)
+                    && sm5_emit_op2(l, VSIR_OP_IMAX, VSIR_DATA_I32, &t, a, t)
+                    && sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, &u, b)
+                    && sm5_emit_op2(l, VSIR_OP_IMAX, VSIR_DATA_I32, &u, b, u)
+                    && sm5_emit_udiv(l, sm5_typed(t, VSIR_DATA_U32), sm5_typed(u, VSIR_DATA_U32),
+                            opcode == VSIR_OP_IREM, &v)
+                    && sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, &w, sm5_typed(v, VSIR_DATA_I32));
+            if (!ok)
+                break;
+            if (opcode == VSIR_OP_IDIV)
+                ok = sm5_emit_op2(l, VSIR_OP_XOR, VSIR_DATA_I32, &s, a, b)
+                        && sm5_emit_op2(l, VSIR_OP_ILT, VSIR_DATA_BOOL, &s, s, sm5_i32(0));
+            else
+                ok = sm5_emit_op2(l, VSIR_OP_ILT, VSIR_DATA_BOOL, &s, a, sm5_i32(0));
+            ok = ok && sm5_finish3(l, VSIR_OP_MOVC, s, w, sm5_typed(v, VSIR_DATA_I32));
+            break;
+
+        case VSIR_OP_FREM:
+            /* a - b * trunc(a / b) */
+            ok = sm5_emit_op2(l, VSIR_OP_DIV, VSIR_DATA_F32, &t, a, b)
+                    && sm5_emit_op1(l, VSIR_OP_ROUND_Z, VSIR_DATA_F32, &t, t)
+                    && sm5_finish3(l, VSIR_OP_MAD, sm5_modified(t, VKD3DSPSM_NEG), b, a);
+            break;
+
+        case VSIR_OP_ISNAN:
+            ok = sm5_finish2(l, VSIR_OP_NEU, a, a);
+            break;
+
+        case VSIR_OP_ISINF:
+            ok = sm5_finish2(l, VSIR_OP_EQO, sm5_modified(a, VKD3DSPSM_ABS), sm5_f32_bits(0x7f800000));
+            break;
+
+        case VSIR_OP_ISFINITE:
+            ok = sm5_finish2(l, VSIR_OP_LTO, sm5_modified(a, VKD3DSPSM_ABS), sm5_f32_bits(0x7f800000));
+            break;
+
+        case VSIR_OP_ORD:
+            ok = sm5_emit_op2(l, VSIR_OP_EQO, VSIR_DATA_BOOL, &t, a, a)
+                    && sm5_emit_op2(l, VSIR_OP_EQO, VSIR_DATA_BOOL, &u, b, b)
+                    && sm5_finish2(l, VSIR_OP_AND, t, u);
+            break;
+
+        case VSIR_OP_UNO:
+            ok = sm5_emit_op2(l, VSIR_OP_NEU, VSIR_DATA_BOOL, &t, a, a)
+                    && sm5_emit_op2(l, VSIR_OP_NEU, VSIR_DATA_BOOL, &u, b, b)
+                    && sm5_finish2(l, VSIR_OP_OR, t, u);
+            break;
+
+        case VSIR_OP_EQU:
+            ok = sm5_emit_op2(l, VSIR_OP_EQO, VSIR_DATA_BOOL, &t, a, b)
+                    && sm5_emit_op2(l, VSIR_OP_NEU, VSIR_DATA_BOOL, &u, a, a)
+                    && sm5_emit_op2(l, VSIR_OP_NEU, VSIR_DATA_BOOL, &v, b, b)
+                    && sm5_emit_op2(l, VSIR_OP_OR, VSIR_DATA_BOOL, &u, u, v)
+                    && sm5_finish2(l, VSIR_OP_OR, t, u);
+            break;
+
+        case VSIR_OP_NEO:
+            ok = sm5_emit_op2(l, VSIR_OP_NEU, VSIR_DATA_BOOL, &t, a, b)
+                    && sm5_emit_op2(l, VSIR_OP_EQO, VSIR_DATA_BOOL, &u, a, a)
+                    && sm5_emit_op2(l, VSIR_OP_EQO, VSIR_DATA_BOOL, &v, b, b)
+                    && sm5_emit_op2(l, VSIR_OP_AND, VSIR_DATA_BOOL, &u, u, v)
+                    && sm5_finish2(l, VSIR_OP_AND, t, u);
+            break;
+
+        case VSIR_OP_LTU:
+            ok = sm5_emit_op2(l, VSIR_OP_GEO, VSIR_DATA_BOOL, &t, a, b) && sm5_finish1(l, VSIR_OP_NOT, t);
+            break;
+
+        case VSIR_OP_GEU:
+            ok = sm5_emit_op2(l, VSIR_OP_LTO, VSIR_DATA_BOOL, &t, a, b) && sm5_finish1(l, VSIR_OP_NOT, t);
+            break;
+
+        case VSIR_OP_ITOI:
+        case VSIR_OP_UTOU:
+            src_type = ins->src[0].reg.data_type;
+            dst_type = ins->dst[0].reg.data_type;
+            /* Booleans are 0 or ~0u; 16-bit values (minimum precision) are 32-bit. */
+            if (dst_type == VSIR_DATA_BOOL && src_type != VSIR_DATA_BOOL)
+                ok = sm5_emit_op2(l, VSIR_OP_AND, VSIR_DATA_U32, &t, sm5_typed(a, VSIR_DATA_U32), sm5_u32(1))
+                        && sm5_finish2(l, VSIR_OP_INE, t, sm5_u32(0));
+            else if (src_type == VSIR_DATA_BOOL && dst_type != VSIR_DATA_BOOL && ins->opcode == VSIR_OP_UTOU)
+                ok = sm5_finish2(l, VSIR_OP_AND, sm5_typed(a, dst_type), sm5_typed(sm5_u32(1), dst_type));
+            else
+                ins->opcode = VSIR_OP_MOV;
+            break;
+
+        case VSIR_OP_UTOF:
+        case VSIR_OP_ITOF:
+            if (ins->src[0].reg.data_type == VSIR_DATA_BOOL)
+                ok = sm5_finish3(l, VSIR_OP_MOVC, a,
+                        sm5_f32(ins->opcode == VSIR_OP_ITOF ? -1.0f : 1.0f), sm5_f32(0.0f));
+            break;
+
+        case VSIR_OP_ACOS:
+            ok = sm5_emit_acos(l, a, &t) && sm5_finish1(l, VSIR_OP_MOV, t);
+            break;
+
+        case VSIR_OP_ASIN:
+            ok = sm5_emit_acos(l, a, &t)
+                    && sm5_finish2(l, VSIR_OP_ADD, sm5_f32(1.57079633f), sm5_modified(t, VKD3DSPSM_NEG));
+            break;
+
+        case VSIR_OP_ATAN:
+            ok = sm5_emit_atan(l, a, &t) && sm5_finish1(l, VSIR_OP_MOV, t);
+            break;
+
+        case VSIR_OP_HSIN:
+            ok = sm5_emit_exp(l, a, 1.0f, &t) && sm5_emit_exp(l, a, -1.0f, &u)
+                    && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &t, t, sm5_modified(u, VKD3DSPSM_NEG))
+                    && sm5_finish2(l, VSIR_OP_MUL, t, sm5_f32(0.5f));
+            break;
+
+        case VSIR_OP_HCOS:
+            ok = sm5_emit_exp(l, a, 1.0f, &t) && sm5_emit_exp(l, a, -1.0f, &u)
+                    && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &t, t, u)
+                    && sm5_finish2(l, VSIR_OP_MUL, t, sm5_f32(0.5f));
+            break;
+
+        case VSIR_OP_HTAN:
+            /* (e^2x - 1) / (e^2x + 1), with x clamped to +-10 where tanh(x) is +-1 in single precision. */
+            ok = sm5_emit_op2(l, VSIR_OP_MAX, VSIR_DATA_F32, &t, a, sm5_f32(-10.0f))
+                    && sm5_emit_op2(l, VSIR_OP_MIN, VSIR_DATA_F32, &t, t, sm5_f32(10.0f))
+                    && sm5_emit_exp(l, t, 2.0f, &u)
+                    && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &v, u, sm5_f32(-1.0f))
+                    && sm5_emit_op2(l, VSIR_OP_ADD, VSIR_DATA_F32, &w, u, sm5_f32(1.0f))
+                    && sm5_finish2(l, VSIR_OP_DIV, v, w);
+            break;
+
+        default:
+            break;
+    }
+
+    return ok ? VKD3D_OK : VKD3D_ERROR_OUT_OF_MEMORY;
+}
+
+static void sm5_collect_ssa_reads(const struct vsir_src_operand *src, uint8_t *masks, unsigned int ssa_count)
+{
+    unsigned int i;
+
+    for (i = 0; i < src->reg.idx_count; ++i)
+    {
+        if (src->reg.idx[i].rel_addr)
+            sm5_collect_ssa_reads(src->reg.idx[i].rel_addr, masks, ssa_count);
+    }
+    if (src->reg.type != VSIR_REGISTER_SSA || src->reg.idx[0].offset >= ssa_count)
+        return;
+    if (src->reg.dimension != VSIR_DIMENSION_VEC4)
+    {
+        masks[src->reg.idx[0].offset] |= VKD3DSP_WRITEMASK_0;
+        return;
+    }
+    for (i = 0; i < VKD3D_VEC4_SIZE; ++i)
+        masks[src->reg.idx[0].offset] |= VKD3DSP_WRITEMASK_0 << vsir_swizzle_get_component(src->swizzle, i);
+}
+
+/* Buffer loads write only the components the program reads: a raw or structured load of four components
+ * from the end of a buffer or structure would read past it. */
+static enum vkd3d_result sm5_narrow_buffer_loads(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins;
+    unsigned int i;
+    uint8_t *masks;
+
+    if (!program->ssa_count)
+        return VKD3D_OK;
+    if (!(masks = vkd3d_calloc(program->ssa_count, sizeof(*masks))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        for (i = 0; i < ins->src_count; ++i)
+            sm5_collect_ssa_reads(&ins->src[i], masks, program->ssa_count);
+    }
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        struct vsir_dst_operand *dst;
+
+        if (ins->opcode != VSIR_OP_LD_RAW && ins->opcode != VSIR_OP_LD_STRUCTURED)
+            continue;
+        dst = &ins->dst[0];
+        if (dst->reg.type != VSIR_REGISTER_SSA || dst->reg.dimension != VSIR_DIMENSION_VEC4
+                || dst->reg.idx[0].offset >= program->ssa_count || !(dst->write_mask & masks[dst->reg.idx[0].offset]))
+            continue;
+        dst->write_mask &= masks[dst->reg.idx[0].offset];
+    }
+
+    vkd3d_free(masks);
+    return VKD3D_OK;
+}
+
+static enum vkd3d_result sm5_lower_instructions(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct sm5_lowering l = {.program = program, .it = &it};
+    struct vkd3d_shader_instruction *ins;
+    enum vkd3d_result ret;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if ((ret = sm5_lower_instruction(&l, ctx)) < 0)
+            return ret;
+    }
+
+    return VKD3D_OK;
+}
+
+/* I/O. A DXIL operand names an I/O register by signature element (its last index), preceded by the control
+ * point or vertex in the inputs of hull, domain and geometry shaders and in the outputs of hull shaders,
+ * preceded by the row within an element of several rows (and within tessellation factors). */
+enum sm5_io_file
+{
+    SM5_IO_INPUT,
+    SM5_IO_OUTPUT,
+    SM5_IO_PATCH_CONSTANT,
+    SM5_IO_FILE_COUNT,
+};
+
+#define SM5_ELEMENT_USED    0x1
+#define SM5_ELEMENT_INDEXED 0x2
+
+/* A hull shader phase, or the whole program of another shader: the I/O it uses and where its
+ * declarations go. */
+struct sm5_io_segment
+{
+    size_t dcl_idx;
+    enum vkd3d_shader_opcode phase;
+    struct vkd3d_shader_location location;
+    uint8_t *elements[SM5_IO_FILE_COUNT];
+    bool registers[VSIR_REGISTER_TYPE_COUNT];
+};
+
+struct sm5_dcls
+{
+    struct vkd3d_shader_instruction *instructions;
+    size_t count, capacity;
+};
+
+static struct vkd3d_shader_instruction *sm5_dcls_add(struct sm5_dcls *dcls,
+        const struct vkd3d_shader_location *location, enum vkd3d_shader_opcode opcode)
+{
+    struct vkd3d_shader_instruction *ins;
+
+    if (!vkd3d_array_reserve((void **)&dcls->instructions, &dcls->capacity, dcls->count + 1,
+            sizeof(*dcls->instructions)))
+        return NULL;
+    ins = &dcls->instructions[dcls->count++];
+    vsir_instruction_init(ins, location, opcode);
+    return ins;
+}
+
+static struct vsir_signature *sm5_io_signature(struct vsir_program *program, enum sm5_io_file file)
+{
+    switch (file)
+    {
+        case SM5_IO_INPUT:
+            return &program->input_signature;
+        case SM5_IO_OUTPUT:
+            return &program->output_signature;
+        default:
+            return &program->patch_constant_signature;
+    }
+}
+
+static bool sm5_io_file_from_register(enum vsir_register_type type, enum sm5_io_file *file)
+{
+    switch (type)
+    {
+        case VSIR_REGISTER_INPUT:
+            *file = SM5_IO_INPUT;
+            return true;
+        case VSIR_REGISTER_OUTPUT:
+            *file = SM5_IO_OUTPUT;
+            return true;
+        case VSIR_REGISTER_PATCHCONST:
+            *file = SM5_IO_PATCH_CONSTANT;
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Whether DXIL operands of the file have a control point or vertex index. */
+static bool sm5_io_file_is_arrayed(enum vkd3d_shader_type type, enum sm5_io_file file)
+{
+    if (file == SM5_IO_INPUT)
+        return type == VKD3D_SHADER_TYPE_HULL || type == VKD3D_SHADER_TYPE_DOMAIN
+                || type == VKD3D_SHADER_TYPE_GEOMETRY;
+    return file == SM5_IO_OUTPUT && type == VKD3D_SHADER_TYPE_HULL;
+}
+
+static bool sm5_element_has_row(const struct vsir_signature_element *e, enum sm5_io_file file)
+{
+    return e->register_count > 1
+            || (file == SM5_IO_PATCH_CONSTANT && vsir_sysval_semantic_is_tess_factor(e->sysval_semantic));
+}
+
+/* The 4.x/5.0 register type of a file in a phase, and whether its operands keep the control point or
+ * vertex index: v[vertex][register] in hull and geometry shaders, vicp and vocp in the hull shader fork
+ * phase and the domain shader, o in the hull shader control point phase (the output control point is
+ * implicit), patch constants as o in the fork phase and vpc in the domain shader. */
+static enum vsir_register_type sm5_io_register_type(enum vkd3d_shader_type type,
+        enum vkd3d_shader_opcode phase, enum sm5_io_file file, bool *arrayed)
+{
+    bool fork = type == VKD3D_SHADER_TYPE_HULL && phase != VSIR_OP_HS_CONTROL_POINT_PHASE;
+
+    *arrayed = false;
+    switch (file)
+    {
+        case SM5_IO_INPUT:
+            *arrayed = sm5_io_file_is_arrayed(type, file);
+            return type == VKD3D_SHADER_TYPE_DOMAIN || fork ? VSIR_REGISTER_INCONTROLPOINT : VSIR_REGISTER_INPUT;
+
+        case SM5_IO_OUTPUT:
+            *arrayed = fork;
+            return fork ? VSIR_REGISTER_OUTCONTROLPOINT : VSIR_REGISTER_OUTPUT;
+
+        default:
+            return type == VKD3D_SHADER_TYPE_HULL ? VSIR_REGISTER_OUTPUT : VSIR_REGISTER_PATCHCONST;
+    }
+}
+
+/* An SM6 I/O operand as an SM4 one; source swizzles are relative to the element's first component in SM6. */
+static enum vkd3d_result sm5_io_operand(struct vsir_program *program, struct sm5_io_segment *segment,
+        struct vsir_operand *reg, uint32_t *swizzle, struct vsir_transformation_context *ctx,
+        const struct vkd3d_shader_instruction *ins)
+{
+    enum vkd3d_shader_type type = program->shader_version.type;
+    struct vsir_register_index vertex = {0}, row = {0};
+    unsigned int count, component, element, i;
+    const struct vsir_signature_element *e;
+    struct vsir_signature *signature;
+    bool has_vertex, has_row, keep;
+    uint32_t new_swizzle = 0;
+    enum sm5_io_file file;
+
+    if (!sm5_io_file_from_register(reg->type, &file))
+        return VKD3D_OK;
+    signature = sm5_io_signature(program, file);
+    if (!reg->idx_count || (element = reg->idx[reg->idx_count - 1].offset) >= signature->element_count)
+    {
+        vkd3d_shader_error(ctx->message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_IO_REGISTER,
+                "Invalid I/O operand of register type %#x.", reg->type);
+        return VKD3D_ERROR_INVALID_SHADER;
+    }
+    e = &signature->elements[element];
+    has_vertex = sm5_io_file_is_arrayed(type, file);
+    has_row = sm5_element_has_row(e, file);
+    count = has_vertex + has_row + 1;
+    if (reg->idx_count != count)
+    {
+        vkd3d_shader_error(ctx->message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_IO_REGISTER,
+                "I/O operand of register type %#x has %u indices, expected %u.", reg->type, reg->idx_count, count);
+        return VKD3D_ERROR_INVALID_SHADER;
+    }
+    if (has_row)
+        row = reg->idx[0];
+    if (has_vertex)
+        vertex = reg->idx[has_row];
+
+    segment->elements[file][element] |= SM5_ELEMENT_USED;
+    if (row.rel_addr)
+        segment->elements[file][element] |= SM5_ELEMENT_INDEXED;
+
+    reg->type = sm5_io_register_type(type, segment->phase, file, &keep);
+    i = 0;
+    if (keep)
+        reg->idx[i++] = vertex;
+    reg->idx[i].offset = e->register_index + row.offset;
+    reg->idx[i].rel_addr = row.rel_addr;
+    reg->idx[i].is_in_bounds = false;
+    reg->idx_count = i + 1;
+    reg->dimension = VSIR_DIMENSION_VEC4;
+
+    if (swizzle && (component = vsir_write_mask_get_component_idx(e->mask)))
+    {
+        for (i = 0; i < VKD3D_VEC4_SIZE; ++i)
+            vsir_swizzle_set_component(&new_swizzle, i,
+                    min(vsir_swizzle_get_component(*swizzle, i) + component, 3));
+        *swizzle = new_swizzle;
+    }
+    return VKD3D_OK;
+}
+
+static enum vkd3d_shader_input_sysval_semantic sm5_siv_from_sysval(enum vkd3d_shader_sysval_semantic sysval,
+        unsigned int row)
+{
+    switch (sysval)
+    {
+        case VKD3D_SHADER_SV_POSITION: return VKD3D_SIV_POSITION;
+        case VKD3D_SHADER_SV_CLIP_DISTANCE: return VKD3D_SIV_CLIP_DISTANCE;
+        case VKD3D_SHADER_SV_CULL_DISTANCE: return VKD3D_SIV_CULL_DISTANCE;
+        case VKD3D_SHADER_SV_RENDER_TARGET_ARRAY_INDEX: return VKD3D_SIV_RENDER_TARGET_ARRAY_INDEX;
+        case VKD3D_SHADER_SV_VIEWPORT_ARRAY_INDEX: return VKD3D_SIV_VIEWPORT_ARRAY_INDEX;
+        case VKD3D_SHADER_SV_VERTEX_ID: return VKD3D_SIV_VERTEX_ID;
+        case VKD3D_SHADER_SV_PRIMITIVE_ID: return VKD3D_SIV_PRIMITIVE_ID;
+        case VKD3D_SHADER_SV_INSTANCE_ID: return VKD3D_SIV_INSTANCE_ID;
+        case VKD3D_SHADER_SV_IS_FRONT_FACE: return VKD3D_SIV_IS_FRONT_FACE;
+        case VKD3D_SHADER_SV_SAMPLE_INDEX: return VKD3D_SIV_SAMPLE_INDEX;
+        case VKD3D_SHADER_SV_TESS_FACTOR_QUADEDGE: return VKD3D_SIV_QUAD_U0_TESS_FACTOR + min(row, 3);
+        case VKD3D_SHADER_SV_TESS_FACTOR_QUADINT: return VKD3D_SIV_QUAD_U_INNER_TESS_FACTOR + min(row, 1);
+        case VKD3D_SHADER_SV_TESS_FACTOR_TRIEDGE: return VKD3D_SIV_TRIANGLE_U_TESS_FACTOR + min(row, 2);
+        case VKD3D_SHADER_SV_TESS_FACTOR_TRIINT: return VKD3D_SIV_TRIANGLE_INNER_TESS_FACTOR;
+        case VKD3D_SHADER_SV_TESS_FACTOR_LINEDET: return VKD3D_SIV_LINE_DETAIL_TESS_FACTOR;
+        case VKD3D_SHADER_SV_TESS_FACTOR_LINEDEN: return VKD3D_SIV_LINE_DENSITY_TESS_FACTOR;
+        default: return VKD3D_SIV_NONE;
+    }
+}
+
+/* The declaration opcode of an element in a 4.x/5.0 register file, as the HLSL compiler chooses it. */
+static enum vkd3d_shader_opcode sm5_io_dcl_opcode(enum vkd3d_shader_type type, enum vsir_register_type reg_type,
+        const struct vsir_signature_element *e)
+{
+    enum vkd3d_shader_sysval_semantic sysval = e->sysval_semantic;
+    bool siv = sm5_siv_from_sysval(sysval, 0) != VKD3D_SIV_NONE;
+    bool pixel = type == VKD3D_SHADER_TYPE_PIXEL;
+
+    switch (reg_type)
+    {
+        case VSIR_REGISTER_OUTPUT:
+            if (pixel || !siv || (type == VKD3D_SHADER_TYPE_HULL && !vsir_sysval_semantic_is_tess_factor(sysval)))
+                return VSIR_OP_DCL_OUTPUT;
+            if (type == VKD3D_SHADER_TYPE_GEOMETRY
+                    && (sysval == VKD3D_SHADER_SV_PRIMITIVE_ID || sysval == VKD3D_SHADER_SV_IS_FRONT_FACE))
+                return VSIR_OP_DCL_OUTPUT_SGV;
+            return VSIR_OP_DCL_OUTPUT_SIV;
+
+        case VSIR_REGISTER_INCONTROLPOINT:
+        case VSIR_REGISTER_OUTCONTROLPOINT:
+            return VSIR_OP_DCL_INPUT;
+
+        case VSIR_REGISTER_PATCHCONST:
+            return siv ? VSIR_OP_DCL_INPUT_SIV : VSIR_OP_DCL_INPUT;
+
+        default:
+            break;
+    }
+
+    if (type == VKD3D_SHADER_TYPE_HULL)
+        return VSIR_OP_DCL_INPUT;
+    if (type == VKD3D_SHADER_TYPE_GEOMETRY)
+        return !siv || sysval == VKD3D_SHADER_SV_PRIMITIVE_ID ? VSIR_OP_DCL_INPUT : VSIR_OP_DCL_INPUT_SIV;
+
+    switch (sysval)
+    {
+        case VKD3D_SHADER_SV_NONE:
+        case VKD3D_SHADER_SV_TARGET:
+            return pixel ? VSIR_OP_DCL_INPUT_PS : VSIR_OP_DCL_INPUT;
+
+        case VKD3D_SHADER_SV_PRIMITIVE_ID:
+        case VKD3D_SHADER_SV_INSTANCE_ID:
+        case VKD3D_SHADER_SV_IS_FRONT_FACE:
+        case VKD3D_SHADER_SV_SAMPLE_INDEX:
+        case VKD3D_SHADER_SV_VERTEX_ID:
+            return pixel ? VSIR_OP_DCL_INPUT_PS_SGV : VSIR_OP_DCL_INPUT_SGV;
+
+        default:
+            return pixel ? VSIR_OP_DCL_INPUT_PS_SIV : VSIR_OP_DCL_INPUT_SIV;
+    }
+}
+
+/* Elements whose values live in a register of their own type (oDepth, oMask, vCoverage, vPrim...) have
+ * the register index UINT_MAX in a DXIL signature, as in a DXBC one, and the DXIL parser declares them.
+ * SV_SampleIndex also has UINT_MAX but is read from an input register in 4.x/5.0; it gets a free one. */
+static bool sm5_element_has_io_register(const struct vsir_signature_element *e, bool output)
+{
+    return e->register_index != UINT_MAX || (!output && e->sysval_semantic == VKD3D_SHADER_SV_SAMPLE_INDEX);
+}
+
+static void sm5_assign_free_registers(struct vsir_signature *signature, bool output)
+{
+    unsigned int i, next = 0;
+
+    for (i = 0; i < signature->element_count; ++i)
+    {
+        const struct vsir_signature_element *e = &signature->elements[i];
+
+        if (e->register_index != UINT_MAX)
+            next = max(next, e->register_index + max(e->register_count, 1));
+    }
+    for (i = 0; i < signature->element_count; ++i)
+    {
+        struct vsir_signature_element *e = &signature->elements[i];
+
+        if (e->register_index == UINT_MAX && sm5_element_has_io_register(e, output))
+        {
+            e->register_index = next++;
+            e->register_count = 1;
+            e->target_location = e->register_index;
+        }
+    }
+}
+
+/* The declarations of an element (one per row), and its index range if the program indexes it. */
+static enum vkd3d_result sm5_declare_element(struct vsir_program *program, struct sm5_dcls *dcls,
+        const struct sm5_io_segment *segment, enum sm5_io_file file, unsigned int element)
+{
+    const struct vsir_signature_element *e = &sm5_io_signature(program, file)->elements[element];
+    enum vkd3d_shader_type type = program->shader_version.type;
+    unsigned int row, rows = max(e->register_count, 1), vertex_count = 0;
+    struct vkd3d_shader_instruction *ins;
+    enum vkd3d_shader_opcode opcode;
+    enum vsir_register_type reg_type;
+    struct vsir_dst_operand *dst;
+    bool arrayed;
+
+    if (!sm5_element_has_io_register(e, file == SM5_IO_OUTPUT))
+        return VKD3D_OK;
+
+    reg_type = sm5_io_register_type(type, segment->phase, file, &arrayed);
+    if (arrayed)
+        vertex_count = reg_type == VSIR_REGISTER_OUTCONTROLPOINT
+                ? program->output_control_point_count : program->input_control_point_count;
+    opcode = sm5_io_dcl_opcode(type, reg_type, e);
+
+    for (row = 0; row < rows; ++row)
+    {
+        if (!(ins = sm5_dcls_add(dcls, &segment->location, opcode)))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        if (opcode == VSIR_OP_DCL_INPUT || opcode == VSIR_OP_DCL_INPUT_PS || opcode == VSIR_OP_DCL_OUTPUT)
+        {
+            dst = &ins->declaration.dst;
+        }
+        else
+        {
+            dst = &ins->declaration.register_semantic.reg;
+            ins->declaration.register_semantic.sysval_semantic = sm5_siv_from_sysval(e->sysval_semantic, row);
+        }
+        vsir_dst_operand_init(dst, reg_type, vsir_data_type_from_component_type(e->component_type), 1 + arrayed);
+        dst->reg.idx[0].offset = vertex_count;
+        dst->reg.idx[arrayed].offset = e->register_index + row;
+        dst->reg.dimension = VSIR_DIMENSION_VEC4;
+        dst->write_mask = e->mask;
+
+        if (opcode == VSIR_OP_DCL_INPUT_PS || opcode == VSIR_OP_DCL_INPUT_PS_SIV)
+        {
+            ins->flags = e->interpolation_mode;
+            if (ins->flags == VKD3DSIM_NONE)
+                ins->flags = e->component_type == VKD3D_SHADER_COMPONENT_FLOAT
+                        ? VKD3DSIM_LINEAR : VKD3DSIM_CONSTANT;
+        }
+    }
+
+    if (segment->elements[file][element] & SM5_ELEMENT_INDEXED)
+    {
+        struct vsir_dst_operand first = *dst;
+
+        first.reg.idx[arrayed].offset = e->register_index;
+        if (!(ins = sm5_dcls_add(dcls, &segment->location, VSIR_OP_DCL_INDEX_RANGE)))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        ins->declaration.index_range.dst = first;
+        ins->declaration.index_range.register_count = rows;
+    }
+
+    return VKD3D_OK;
+}
+
+/* Which elements of each file a segment declares: all inputs and outputs, except in the hull shader fork
+ * phase, which declares the control point inputs and outputs it reads, and all patch constants. */
+static bool sm5_segment_declares(const struct vsir_program *program, const struct sm5_io_segment *segment,
+        enum sm5_io_file file, unsigned int element)
+{
+    enum vkd3d_shader_type type = program->shader_version.type;
+
+    if (type == VKD3D_SHADER_TYPE_HULL)
+    {
+        if (segment->phase == VSIR_OP_HS_CONTROL_POINT_PHASE)
+            return file != SM5_IO_PATCH_CONSTANT;
+        if (file == SM5_IO_PATCH_CONSTANT)
+            return true;
+        return segment->elements[file][element] & SM5_ELEMENT_USED;
+    }
+    if (file == SM5_IO_PATCH_CONSTANT)
+        return type == VKD3D_SHADER_TYPE_DOMAIN;
+    return true;
+}
+
+static enum vkd3d_result sm5_declare_segment_io(struct vsir_program *program, struct sm5_dcls *dcls,
+        const struct sm5_io_segment *segment, uint32_t streams)
+{
+    struct vkd3d_shader_instruction *ins;
+    const struct vsir_signature *signature;
+    unsigned int i, stream;
+    enum vkd3d_result ret;
+    enum sm5_io_file file;
+
+    for (file = 0; file < SM5_IO_FILE_COUNT; ++file)
+    {
+        signature = sm5_io_signature(program, file);
+
+        if (file == SM5_IO_OUTPUT && program->shader_version.type == VKD3D_SHADER_TYPE_GEOMETRY && streams > 1)
+        {
+            /* Each stream's outputs follow its declaration. */
+            for (stream = 0; stream < 32; ++stream)
+            {
+                if (!(streams & (1u << stream)))
+                    continue;
+                if (!(ins = sm5_dcls_add(dcls, &segment->location, VSIR_OP_DCL_STREAM)))
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                if (!vsir_instruction_init_with_params(program, ins, &segment->location, VSIR_OP_DCL_STREAM, 0, 1))
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                vsir_src_operand_init(&ins->src[0], VSIR_REGISTER_STREAM, VSIR_DATA_UNUSED, 1);
+                ins->src[0].reg.dimension = VSIR_DIMENSION_NONE;
+                ins->src[0].reg.idx[0].offset = stream;
+                for (i = 0; i < signature->element_count; ++i)
+                {
+                    if (signature->elements[i].stream_index == stream
+                            && (ret = sm5_declare_element(program, dcls, segment, file, i)) < 0)
+                        return ret;
+                }
+            }
+            continue;
+        }
+
+        for (i = 0; i < signature->element_count; ++i)
+        {
+            if (sm5_segment_declares(program, segment, file, i)
+                    && (ret = sm5_declare_element(program, dcls, segment, file, i)) < 0)
+                return ret;
+        }
+    }
+
+    return VKD3D_OK;
+}
+
+/* One signature element per register, as a DXBC signature has them. */
+static enum vkd3d_result sm5_expand_signature(struct vsir_signature *signature)
+{
+    struct vsir_signature_element *elements;
+    unsigned int i, row, count = 0;
+
+    for (i = 0; i < signature->element_count; ++i)
+        count += max(signature->elements[i].register_count, 1);
+    if (count == signature->element_count)
+        return VKD3D_OK;
+
+    if (!(elements = vkd3d_calloc(count, sizeof(*elements))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    for (i = 0, count = 0; i < signature->element_count; ++i)
+    {
+        const struct vsir_signature_element *e = &signature->elements[i];
+
+        for (row = 0; row < max(e->register_count, 1); ++row, ++count)
+        {
+            elements[count] = *e;
+            elements[count].sort_index = count;
+            elements[count].register_count = 1;
+            elements[count].register_index = e->register_index + row;
+            elements[count].target_location = e->register_index + row;
+            elements[count].semantic_index = e->semantic_index + row;
+            if (!(elements[count].semantic_name = vkd3d_strdup(e->semantic_name)))
+            {
+                while (count--)
+                    vsir_signature_element_cleanup(&elements[count]);
+                vkd3d_free(elements);
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            }
+        }
+    }
+
+    vsir_signature_cleanup(signature);
+    signature->elements = elements;
+    signature->elements_capacity = count;
+    signature->element_count = count;
+    return VKD3D_OK;
+}
+
+/* Operand dimensions as the 4.x/5.0 encoding and the HLSL compiler have them. */
+static void sm5_fix_operand(struct vsir_operand *reg, bool atomic_dst)
+{
+    unsigned int i;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            sm5_fix_operand(&reg->idx[i].rel_addr->reg, false);
+    }
+
+    switch (reg->type)
+    {
+        case VSIR_REGISTER_UNDEF:
+            reg->type = VSIR_REGISTER_IMMCONST;
+            reg->idx_count = 0;
+            memset(&reg->u, 0, sizeof(reg->u));
+            if (reg->dimension == VSIR_DIMENSION_NONE)
+                reg->dimension = VSIR_DIMENSION_SCALAR;
+            break;
+
+        case VSIR_REGISTER_IMMCONST:
+            if (reg->data_type == VSIR_DATA_BOOL)
+            {
+                for (i = 0; i < VKD3D_VEC4_SIZE; ++i)
+                    reg->u.immconst_u32[i] = reg->u.immconst_u32[i] ? ~0u : 0;
+                reg->data_type = VSIR_DATA_U32;
+            }
+            break;
+
+        case VSIR_REGISTER_SAMPLER:
+        case VSIR_REGISTER_NULL:
+        case VSIR_REGISTER_STREAM:
+        case VSIR_REGISTER_LABEL:
+            reg->dimension = VSIR_DIMENSION_NONE;
+            break;
+
+        case VSIR_REGISTER_GROUPSHAREDMEM:
+            /* The address is a separate operand; g# has one index. */
+            reg->idx_count = 1;
+            /* fall through */
+        case VSIR_REGISTER_UAV:
+            reg->dimension = atomic_dst ? VSIR_DIMENSION_NONE : VSIR_DIMENSION_VEC4;
+            break;
+
+        case VSIR_REGISTER_SSA:
+        case VSIR_REGISTER_TEMP:
+            break;
+
+        default:
+            reg->dimension = shader_sm4_is_scalar_register(reg) ? VSIR_DIMENSION_SCALAR : VSIR_DIMENSION_VEC4;
+            break;
+    }
+}
+
+static bool sm5_is_atomic(enum vkd3d_shader_opcode opcode)
+{
+    switch (opcode)
+    {
+        case VSIR_OP_ATOMIC_AND:
+        case VSIR_OP_ATOMIC_CMP_STORE:
+        case VSIR_OP_ATOMIC_IADD:
+        case VSIR_OP_ATOMIC_IMAX:
+        case VSIR_OP_ATOMIC_IMIN:
+        case VSIR_OP_ATOMIC_OR:
+        case VSIR_OP_ATOMIC_UMAX:
+        case VSIR_OP_ATOMIC_UMIN:
+        case VSIR_OP_ATOMIC_XOR:
+        case VSIR_OP_IMM_ATOMIC_AND:
+        case VSIR_OP_IMM_ATOMIC_CMP_EXCH:
+        case VSIR_OP_IMM_ATOMIC_EXCH:
+        case VSIR_OP_IMM_ATOMIC_IADD:
+        case VSIR_OP_IMM_ATOMIC_IMAX:
+        case VSIR_OP_IMM_ATOMIC_IMIN:
+        case VSIR_OP_IMM_ATOMIC_OR:
+        case VSIR_OP_IMM_ATOMIC_UMAX:
+        case VSIR_OP_IMM_ATOMIC_UMIN:
+        case VSIR_OP_IMM_ATOMIC_XOR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* The immediate constant buffers of the program as the single 4-component one of 4.x/5.0. */
+static enum vkd3d_result sm5_merge_icbs(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_immediate_constant_buffer *merged;
+    struct vkd3d_shader_instruction *ins, *first = NULL;
+    unsigned int *bases, i, j, k, total = 0, max_id = 0;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (ins->opcode == VSIR_OP_DCL_IMMEDIATE_CONSTANT_BUFFER && ins->declaration.icb)
+        {
+            total += ins->declaration.icb->element_count;
+            max_id = max(max_id, ins->declaration.icb->register_idx + 1);
+        }
+    }
+    if (!total)
+        return VKD3D_OK;
+    if (total > 4096)
+        return sm5_error(ctx, &ctx->null_location, false, "an immediate constant buffer of more than 4096 vectors");
+
+    if (!(bases = vkd3d_calloc(max_id, sizeof(*bases))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    if (!(merged = vkd3d_calloc(1, offsetof(struct vkd3d_shader_immediate_constant_buffer,
+            data[total * VKD3D_VEC4_SIZE]))))
+    {
+        vkd3d_free(bases);
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+    merged->data_type = VSIR_DATA_F32;
+    merged->component_count = VKD3D_VEC4_SIZE;
+    merged->element_count = total;
+    if (!vsir_program_add_icb(program, merged))
+    {
+        vkd3d_free(merged);
+        vkd3d_free(bases);
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+
+    total = 0;
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        const struct vkd3d_shader_immediate_constant_buffer *icb;
+
+        if (ins->opcode != VSIR_OP_DCL_IMMEDIATE_CONSTANT_BUFFER)
+            continue;
+        if (!(icb = ins->declaration.icb))
+        {
+            vkd3d_shader_instruction_make_nop(ins);
+            continue;
+        }
+        bases[icb->register_idx] = total;
+        for (j = 0; j < icb->element_count; ++j, ++total)
+        {
+            for (k = 0; k < icb->component_count && k < VKD3D_VEC4_SIZE && !icb->is_null; ++k)
+                merged->data[total * VKD3D_VEC4_SIZE + k] = icb->data[j * icb->component_count + k];
+        }
+        if (first)
+        {
+            vkd3d_shader_instruction_make_nop(ins);
+        }
+        else
+        {
+            first = ins;
+            ins->declaration.icb = merged;
+        }
+    }
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            struct vsir_operand *reg = &ins->src[i].reg;
+
+            if (reg->type != VSIR_REGISTER_IMMCONSTBUFFER || reg->idx_count != 2)
+                continue;
+            reg->idx[0].rel_addr = reg->idx[1].rel_addr;
+            reg->idx[0].offset = (reg->idx[0].offset < max_id ? bases[reg->idx[0].offset] : 0) + reg->idx[1].offset;
+            reg->idx_count = 1;
+        }
+    }
+
+    vkd3d_free(bases);
+    return VKD3D_OK;
+}
+
+/* Initialisers of indexable temps as stores at the start of the program. */
+/* Indexable temps declared in the code (function-local arrays) are declared at the start, with the other
+ * declarations, as 4.x/5.0 bytecode has them. */
+static enum vkd3d_result sm5_hoist_indexable_temps(struct vsir_program *program)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins, *dcls = NULL;
+    size_t count = 0, capacity = 0, i;
+    bool in_code = false;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (ins->opcode == VSIR_OP_NOP)
+            continue;
+        if (!vsir_instruction_is_dcl(ins))
+        {
+            in_code = true;
+            continue;
+        }
+        if (!in_code || ins->opcode != VSIR_OP_DCL_INDEXABLE_TEMP)
+            continue;
+        if (!vkd3d_array_reserve((void **)&dcls, &capacity, count + 1, sizeof(*dcls)))
+        {
+            vkd3d_free(dcls);
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        }
+        dcls[count++] = *ins;
+        vkd3d_shader_instruction_make_nop(ins);
+    }
+    if (!count)
+        return VKD3D_OK;
+
+    vsir_program_iterator_head(&it);
+    if (!(ins = vsir_program_iterator_insert_before_and_move(&it, count)))
+    {
+        vkd3d_free(dcls);
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        *vsir_program_iterator_current(&it) = dcls[i];
+        vsir_program_iterator_next(&it);
+    }
+    vkd3d_free(dcls);
+    return VKD3D_OK;
+}
+
+static enum vkd3d_result sm5_initialise_indexable_temps(struct vsir_program *program)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions), code_it;
+    const struct vkd3d_shader_indexable_temp *temp;
+    struct vkd3d_shader_instruction *ins, *mov;
+    unsigned int count = 0, j, k;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (ins->opcode == VSIR_OP_DCL_INDEXABLE_TEMP && ins->declaration.indexable_temp.initialiser)
+            count += ins->declaration.indexable_temp.register_size;
+    }
+    if (!count)
+        return VKD3D_OK;
+
+    code_it = vsir_program_iterator(&program->instructions);
+    for (ins = vsir_program_iterator_head(&code_it); ins && vsir_instruction_is_dcl(ins);)
+        ins = vsir_program_iterator_next(&code_it);
+    if (!ins)
+        return VKD3D_OK;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        const struct vkd3d_shader_immediate_constant_buffer *icb;
+        struct vkd3d_shader_indexable_temp copy;
+        struct vsir_program_iterator new_it;
+
+        if (ins->opcode != VSIR_OP_DCL_INDEXABLE_TEMP || !(icb = ins->declaration.indexable_temp.initialiser))
+            continue;
+        copy = ins->declaration.indexable_temp;
+        temp = &copy;
+        for (j = 0; j < temp->register_size; ++j)
+        {
+            struct vkd3d_shader_location location = ins->location;
+
+            if (!(mov = vsir_program_iterator_insert_before(&code_it, &new_it, 1)))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            if (!vsir_instruction_init_with_params(program, mov, &location, VSIR_OP_MOV, 1, 1))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            vsir_dst_operand_init(&mov->dst[0], VSIR_REGISTER_IDXTEMP, temp->data_type, 2);
+            mov->dst[0].reg.idx[0].offset = temp->register_idx;
+            mov->dst[0].reg.idx[1].offset = j;
+            mov->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+            mov->dst[0].write_mask = vkd3d_write_mask_from_component_count(temp->component_count);
+            vsir_src_operand_init(&mov->src[0], VSIR_REGISTER_IMMCONST, temp->data_type, 0);
+            mov->src[0].reg.dimension = temp->component_count > 1 ? VSIR_DIMENSION_VEC4 : VSIR_DIMENSION_SCALAR;
+            mov->src[0].swizzle = temp->component_count > 1 ? VKD3D_SHADER_NO_SWIZZLE : 0;
+            for (k = 0; k < temp->component_count && k < VKD3D_VEC4_SIZE; ++k)
+                mov->src[0].reg.u.immconst_u32[k] = icb->is_null ? 0 : icb->data[j * icb->component_count + k];
+            /* Insertion may move the array the declaration is in. */
+            ins = vsir_program_iterator_current(&it);
+        }
+        ins->declaration.indexable_temp.initialiser = NULL;
+    }
+
+    return VKD3D_OK;
+}
+
+static void sm5_record_registers(struct sm5_io_segment *segment, const struct vsir_operand *reg)
+{
+    unsigned int i;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            sm5_record_registers(segment, &reg->idx[i].rel_addr->reg);
+    }
+    if (reg->type < VSIR_REGISTER_TYPE_COUNT)
+        segment->registers[reg->type] = true;
+}
+
+static void sm5_free_segments(struct sm5_io_segment *segments, size_t count)
+{
+    size_t i, j;
+
+    for (i = 0; i < count; ++i)
+    {
+        for (j = 0; j < SM5_IO_FILE_COUNT; ++j)
+            vkd3d_free(segments[i].elements[j]);
+    }
+}
+
+static bool sm5_init_segment(struct vsir_program *program, struct sm5_io_segment *segment,
+        enum vkd3d_shader_opcode phase, size_t dcl_idx, const struct vkd3d_shader_location *location)
+{
+    enum sm5_io_file file;
+
+    memset(segment, 0, sizeof(*segment));
+    segment->phase = phase;
+    segment->dcl_idx = dcl_idx;
+    segment->location = *location;
+    for (file = 0; file < SM5_IO_FILE_COUNT; ++file)
+    {
+        if (!(segment->elements[file] = vkd3d_calloc(sm5_io_signature(program, file)->element_count + 1, 1)))
+            return false;
+    }
+    return true;
+}
+
+/* The I/O of the program in 4.x/5.0 form, declared at the start of the program or, in a hull shader, of
+ * each phase; the DXIL parser declares the registers of their own type (vOutputControlPointID, vPrim...)
+ * before the phases of a hull shader, and they move into the phases that use them. */
+static enum vkd3d_result sm5_lower_io_and_operands(struct vsir_program *program,
+        struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    enum vkd3d_shader_type type = program->shader_version.type;
+    struct sm5_io_segment segments[4], *segment;
+    struct vkd3d_shader_location location = ctx->null_location;
+    struct sm5_dcls builtins = {0}, dcls = {0};
+    enum vkd3d_result ret = VKD3D_OK;
+    struct vkd3d_shader_instruction *ins;
+    size_t segment_count = 0, k;
+    uint32_t streams = 0;
+    unsigned int i;
+
+    sm5_assign_free_registers(&program->input_signature, false);
+    sm5_assign_free_registers(&program->output_signature, true);
+
+    if ((ins = vsir_program_iterator_head(&it)))
+        location = ins->location;
+    if (!sm5_init_segment(program, &segments[segment_count++], VSIR_OP_INVALID, 0, &location))
+    {
+        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+        goto done;
+    }
+    segment = &segments[0];
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        bool atomic = sm5_is_atomic(ins->opcode);
+
+        switch (ins->opcode)
+        {
+            case VSIR_OP_HS_CONTROL_POINT_PHASE:
+            case VSIR_OP_HS_FORK_PHASE:
+            case VSIR_OP_HS_JOIN_PHASE:
+                if (segment_count == ARRAY_SIZE(segments))
+                {
+                    ret = sm5_error(ctx, &ins->location, true, "a hull shader with more than three phases");
+                    goto done;
+                }
+                segment = &segments[segment_count++];
+                if (!sm5_init_segment(program, segment, ins->opcode, it.idx + 1, &ins->location))
+                {
+                    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                continue;
+
+            case VSIR_OP_DCL_INPUT:
+            case VSIR_OP_DCL_OUTPUT:
+                sm5_fix_operand(&ins->declaration.dst.reg, false);
+                if (type == VKD3D_SHADER_TYPE_HULL && segment == &segments[0])
+                {
+                    struct vkd3d_shader_instruction *copy;
+
+                    if (!(copy = sm5_dcls_add(&builtins, &ins->location, ins->opcode)))
+                    {
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto done;
+                    }
+                    *copy = *ins;
+                    vkd3d_shader_instruction_make_nop(ins);
+                }
+                continue;
+
+            case VSIR_OP_DCL_CONSTANT_BUFFER:
+                ins->declaration.cb.src.reg.dimension = VSIR_DIMENSION_VEC4;
+                ins->declaration.cb.src.swizzle = VKD3D_SHADER_NO_SWIZZLE;
+                continue;
+
+            case VSIR_OP_DCL_TGSM_RAW:
+                ins->declaration.tgsm_raw.reg.reg.dimension = VSIR_DIMENSION_NONE;
+                ins->declaration.tgsm_raw.reg.reg.idx_count = 1;
+                continue;
+
+            case VSIR_OP_DCL_TGSM_STRUCTURED:
+                ins->declaration.tgsm_structured.reg.reg.dimension = VSIR_DIMENSION_NONE;
+                ins->declaration.tgsm_structured.reg.reg.idx_count = 1;
+                continue;
+
+            case VSIR_OP_EMIT_STREAM:
+            case VSIR_OP_CUT_STREAM:
+                if (ins->src_count && ins->src[0].reg.idx_count && ins->src[0].reg.idx[0].offset < 32)
+                    streams |= 1u << ins->src[0].reg.idx[0].offset;
+                break;
+
+            default:
+                if (vsir_instruction_is_dcl(ins))
+                    continue;
+                break;
+        }
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            if ((ret = sm5_io_operand(program, segment, &ins->dst[i].reg, NULL, ctx, ins)) < 0)
+                goto done;
+            sm5_record_registers(segment, &ins->dst[i].reg);
+            /* The UAV or TGSM operand of an atomic is the last destination. */
+            sm5_fix_operand(&ins->dst[i].reg, atomic && i == ins->dst_count - 1);
+            if (ins->dst[i].reg.dimension == VSIR_DIMENSION_NONE)
+                ins->dst[i].write_mask = 0;
+        }
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            struct vsir_src_operand *src = &ins->src[i];
+            enum vsir_dimension dimension;
+
+            if ((ret = sm5_io_operand(program, segment, &src->reg, &src->swizzle, ctx, ins)) < 0)
+                goto done;
+            sm5_record_registers(segment, &src->reg);
+            dimension = src->reg.dimension;
+            sm5_fix_operand(&src->reg, ins->opcode == VSIR_OP_IMM_ATOMIC_ALLOC
+                    || ins->opcode == VSIR_OP_IMM_ATOMIC_CONSUME);
+            if (src->reg.dimension == VSIR_DIMENSION_NONE)
+                src->swizzle = 0;
+            /* A scalar register read as a 4-component one (vGSInstanceID, vThreadIDInGroupFlattened...)
+             * selects its first component. */
+            else if (dimension == VSIR_DIMENSION_SCALAR && src->reg.dimension == VSIR_DIMENSION_VEC4)
+                src->swizzle = vkd3d_shader_create_swizzle(vsir_swizzle_get_component(src->swizzle, 0),
+                        vsir_swizzle_get_component(src->swizzle, 0), vsir_swizzle_get_component(src->swizzle, 0),
+                        vsir_swizzle_get_component(src->swizzle, 0));
+        }
+    }
+
+    /* A geometry shader that uses only stream 0 is written with emit and cut, without stream declarations. */
+    if (type == VKD3D_SHADER_TYPE_GEOMETRY)
+    {
+        for (i = 0; i < program->output_signature.element_count; ++i)
+        {
+            if (program->output_signature.elements[i].stream_index < 32)
+                streams |= 1u << program->output_signature.elements[i].stream_index;
+        }
+        if (streams <= 1)
+        {
+            for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+            {
+                if (ins->opcode == VSIR_OP_EMIT_STREAM || ins->opcode == VSIR_OP_CUT_STREAM)
+                {
+                    ins->opcode = ins->opcode == VSIR_OP_EMIT_STREAM ? VSIR_OP_EMIT : VSIR_OP_CUT;
+                    ins->src_count = 0;
+                }
+            }
+        }
+    }
+
+    /* Declarations, from the last segment back, so that the earlier insertion points stay valid. */
+    for (k = segment_count; k--;)
+    {
+        segment = &segments[k];
+        dcls.count = 0;
+        if (type != VKD3D_SHADER_TYPE_HULL || segment->phase != VSIR_OP_INVALID)
+        {
+            if ((ret = sm5_declare_segment_io(program, &dcls, segment, streams)) < 0)
+                goto done;
+        }
+        if (segment->phase != VSIR_OP_INVALID)
+        {
+            for (i = 0; i < builtins.count; ++i)
+            {
+                const struct vkd3d_shader_instruction *builtin = &builtins.instructions[i];
+                struct vkd3d_shader_instruction *copy;
+
+                if (!segment->registers[builtin->declaration.dst.reg.type])
+                    continue;
+                if (!(copy = sm5_dcls_add(&dcls, &segment->location, builtin->opcode)))
+                {
+                    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                *copy = *builtin;
+            }
+        }
+        if (!dcls.count)
+            continue;
+
+        it.idx = segment->dcl_idx;
+        if (!vsir_program_iterator_insert_before_and_move(&it, dcls.count))
+        {
+            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+            goto done;
+        }
+        for (i = 0; i < dcls.count; ++i)
+        {
+            *vsir_program_iterator_current(&it) = dcls.instructions[i];
+            vsir_program_iterator_next(&it);
+        }
+    }
+
+    if ((ret = sm5_expand_signature(&program->input_signature)) < 0
+            || (ret = sm5_expand_signature(&program->output_signature)) < 0
+            || (ret = sm5_expand_signature(&program->patch_constant_signature)) < 0)
+        goto done;
+    if ((ret = sm5_merge_icbs(program, ctx)) < 0
+            || (ret = sm5_hoist_indexable_temps(program)) < 0
+            || (ret = sm5_initialise_indexable_temps(program)) < 0)
+        goto done;
+
+    program->normalisation_level = VSIR_NORMALISED_SM4;
+    program->shader_version.major = 5;
+    program->shader_version.minor = 0;
+    /* The 5.0 global flags that apply to the translated program. */
+    program->global_flags &= VKD3DSGF_REFACTORING_ALLOWED | VKD3DSGF_FORCE_EARLY_DEPTH_STENCIL
+            | VKD3DSGF_ENABLE_RAW_AND_STRUCTURED_BUFFERS | VKD3DSGF_SKIP_OPTIMIZATION
+            | VKD3DSGF_ENABLE_STENCIL_REF;
+
+done:
+    sm5_free_segments(segments, segment_count);
+    vkd3d_free(builtins.instructions);
+    vkd3d_free(dcls.instructions);
+    return ret;
+}
+
+/* An unbounded descriptor range that the program indexes only with constants ends at the highest register
+ * it uses. A range indexed dynamically stays unbounded: vsir_program_remap_descriptors_for_sm5() gives it
+ * the descriptors of its binding. */
+static enum vkd3d_result sm5_bound_descriptor_ranges(struct vsir_program *program,
+        struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions), use_it;
+    struct vkd3d_shader_instruction *ins, *use;
+    struct vsir_register_range *range;
+    struct vsir_operand *dcl_reg;
+    unsigned int i, last;
+    bool dynamic;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (!(range = sm5_remap_declaration(ins, &dcl_reg)) || range->last != ~0u)
+            continue;
+
+        last = range->first;
+        dynamic = false;
+        use_it = vsir_program_iterator(&program->instructions);
+        for (use = vsir_program_iterator_head(&use_it); use; use = vsir_program_iterator_next(&use_it))
+        {
+            for (i = 0; i < use->src_count + use->dst_count; ++i)
+            {
+                const struct vsir_operand *reg = i < use->src_count
+                        ? &use->src[i].reg : &use->dst[i - use->src_count].reg;
+
+                if (reg->type == dcl_reg->type && reg->idx_count >= 2
+                        && reg->idx[0].offset == dcl_reg->idx[0].offset)
+                {
+                    last = max(last, reg->idx[1].offset);
+                    dynamic |= !!reg->idx[1].rel_addr;
+                }
+            }
+        }
+        if (dynamic)
+            continue;
+        range->last = last;
+        if (dcl_reg->idx_count >= 3)
+            dcl_reg->idx[2].offset = last;
+    }
+
+    return VKD3D_OK;
+}
+
+/* An instruction that indexes a descriptor array dynamically is repeated once per element by
+ * vsir_program_remap_descriptors_for_sm5(); its SSA results go through temps, which may be written by
+ * each copy: "op temp, ..., t[index]; mov ssa, temp". */
+static enum vkd3d_result sm5_isolate_indexed_descriptor_results(struct vsir_program *program,
+        struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins, *mov;
+    unsigned int i, temp;
+    bool indexed;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (vsir_instruction_is_dcl(ins))
+            continue;
+        for (i = 0, indexed = false; i < ins->dst_count + ins->src_count && !indexed; ++i)
+        {
+            const struct vsir_operand *reg = i < ins->dst_count ? &ins->dst[i].reg : &ins->src[i - ins->dst_count].reg;
+
+            indexed = sm5_remap_descriptor_type(reg->type) != VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT
+                    && reg->idx_count >= 2 && reg->idx[1].rel_addr;
+        }
+        if (!indexed)
+            continue;
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            struct vsir_dst_operand dst = ins->dst[i];
+
+            if (dst.reg.type != VSIR_REGISTER_SSA)
+                continue;
+
+            temp = program->temp_count++;
+            ins->dst[i].reg.type = VSIR_REGISTER_TEMP;
+            ins->dst[i].reg.idx[0].offset = temp;
+
+            if (!vsir_program_iterator_insert_after(&it, 1))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            ins = vsir_program_iterator_current(&it);
+            mov = vsir_program_iterator_next(&it);
+            if (!vsir_instruction_init_with_params(program, mov, &ins->location, VSIR_OP_MOV, 1, 1))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            mov->dst[0] = dst;
+            vsir_src_operand_init(&mov->src[0], VSIR_REGISTER_TEMP, dst.reg.data_type, 1);
+            mov->src[0].reg.idx[0].offset = temp;
+            mov->src[0].reg.dimension = dst.reg.dimension;
+            mov->src[0].swizzle = VKD3D_SHADER_NO_SWIZZLE;
+            if (dst.reg.dimension != VSIR_DIMENSION_VEC4)
+                mov->src[0].swizzle = VKD3D_SHADER_SWIZZLE(X, X, X, X);
+            /* Back to the instruction, for its next destination. */
+            ins = vsir_program_iterator_prev(&it);
+        }
+    }
+
+    return VKD3D_OK;
+}
+
+enum vkd3d_result vsir_program_lower_sm6_for_sm5(struct vsir_program *program, uint64_t config_flags,
+        const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context)
+{
+    struct vsir_transformation_context ctx;
+
+    VKD3D_ASSERT(program->normalisation_level == VSIR_NORMALISED_SM6);
+    VKD3D_ASSERT(program->cf_type == VSIR_CF_BLOCKS);
+
+    vsir_transformation_context_init(&ctx, program, config_flags, compile_info, message_context);
+    vsir_transform(&ctx, sm5_check_features);
+    vsir_transform(&ctx, sm5_lower_instructions);
+    vsir_transform(&ctx, sm5_narrow_buffer_loads);
+    vsir_transform(&ctx, vsir_program_materialise_phi_ssas_to_temps);
+    vsir_transform(&ctx, vsir_program_lower_switch_to_selection_ladder);
+    vsir_transform(&ctx, vsir_program_structurize);
+    vsir_transform(&ctx, sm5_lower_io_and_operands);
+    vsir_transform(&ctx, sm5_bound_descriptor_ranges);
+    vsir_transform(&ctx, sm5_isolate_indexed_descriptor_results);
+
+    if (TRACE_ON() && ctx.result >= 0)
+        vsir_program_trace(program);
+
+    return ctx.result;
+}

@@ -91,6 +91,67 @@ bool wined3d_rendertarget_view_is_full_clear(const struct wined3d_rendertarget_v
     return true;
 }
 
+/* WINESKIN: an integer render target clears to the colour's values (truncated and clamped to what the
+ * channel holds), not to a normalised conversion; glClear() has no integer colour, so each draw buffer
+ * clears on its own under the current scissor. */
+static int clear_channel_value(float value, unsigned int bits, bool is_unsigned)
+{
+    double v = value, low, high;
+
+    if (!bits) return 0;
+    if (bits > 31) bits = 31;
+    low = is_unsigned ? 0.0 : -(double)(1u << (bits - 1));
+    high = is_unsigned ? (double)((1u << bits) - 1) : (double)((1u << (bits - 1)) - 1);
+    if (v != v) v = 0.0;
+    if (v < low) v = low;
+    if (v > high) v = high;
+    return (int)v;
+}
+
+static bool clear_targets_have_integer(unsigned int rt_count, const struct wined3d_fb_state *fb)
+{
+    unsigned int i;
+
+    for (i = 0; i < rt_count; ++i)
+        if (fb->render_targets[i] && (fb->render_targets[i]->format->attrs & WINED3D_FORMAT_ATTR_INTEGER))
+            return true;
+    return false;
+}
+
+static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsigned int rt_count,
+        const struct wined3d_fb_state *fb, const struct wined3d_color *colour)
+{
+    const float colour_f[] = {colour->r, colour->g, colour->b, colour->a};
+    unsigned int i, c;
+
+    for (i = 0; i < rt_count; ++i)
+    {
+        const struct wined3d_rendertarget_view *rtv = fb->render_targets[i];
+        const struct wined3d_format *format;
+        unsigned int sizes[4];
+        GLint values[4];
+
+        if (!rtv || rtv->format->id == WINED3DFMT_NULL) continue;
+        format = rtv->format;
+        if (!(format->attrs & WINED3D_FORMAT_ATTR_INTEGER))
+        {
+            GL_EXTCALL(glClearBufferfv(GL_COLOR, i, colour_f));
+            continue;
+        }
+        sizes[0] = format->red_size;
+        sizes[1] = format->green_size;
+        sizes[2] = format->blue_size;
+        sizes[3] = format->alpha_size;
+        for (c = 0; c < 4; ++c)
+            values[c] = clear_channel_value(colour_f[c], sizes[c], !!(format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED));
+        if (format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED)
+            GL_EXTCALL(glClearBufferuiv(GL_COLOR, i, (const GLuint *)values));
+        else
+            GL_EXTCALL(glClearBufferiv(GL_COLOR, i, values));
+    }
+    checkGLcall("clear integer render targets");
+}
+
 static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsigned int rt_count,
         const struct wined3d_fb_state *fb, unsigned int rect_count, const RECT *clear_rect, const RECT *draw_rect,
         uint32_t flags, const struct wined3d_color *colour, float depth, unsigned int stencil)
@@ -106,7 +167,7 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
     struct wined3d_color colour_srgb;
     struct wined3d_context *context;
     GLbitfield clear_mask = 0;
-    bool render_offscreen;
+    bool render_offscreen, per_buffer = false;
     unsigned int i;
 
     if (rtv && rtv->resource->type != WINED3D_RTYPE_BUFFER)
@@ -265,7 +326,10 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
         context_invalidate_state(context, STATE_BLEND);
         gl_info->gl_ops.gl.p_glClearColor(colour->r, colour->g, colour->b, colour->a);
         checkGLcall("glClearColor");
-        clear_mask = clear_mask | GL_COLOR_BUFFER_BIT;
+        if (gl_info->gl_ops.ext.p_glClearBufferiv && clear_targets_have_integer(rt_count, fb))
+            per_buffer = true;
+        else
+            clear_mask = clear_mask | GL_COLOR_BUFFER_BIT;
     }
 
     if (!rect_count)
@@ -280,7 +344,8 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
             gl_info->gl_ops.gl.p_glScissor(draw_rect->left, drawable_height - draw_rect->bottom,
                         draw_rect->right - draw_rect->left, draw_rect->bottom - draw_rect->top);
         }
-        gl_info->gl_ops.gl.p_glClear(clear_mask);
+        if (clear_mask) gl_info->gl_ops.gl.p_glClear(clear_mask);
+        if (per_buffer) clear_targets_per_buffer(gl_info, rt_count, fb, colour);
     }
     else
     {
@@ -315,7 +380,8 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
                 gl_info->gl_ops.gl.p_glScissor(current_rect.left, drawable_height - current_rect.bottom,
                           current_rect.right - current_rect.left, current_rect.bottom - current_rect.top);
             }
-            gl_info->gl_ops.gl.p_glClear(clear_mask);
+            if (clear_mask) gl_info->gl_ops.gl.p_glClear(clear_mask);
+            if (per_buffer) clear_targets_per_buffer(gl_info, rt_count, fb, colour);
         }
     }
     context->scissor_rect_count = WINED3D_MAX_VIEWPORTS;

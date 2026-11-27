@@ -1,0 +1,552 @@
+/* Query heaps and command signatures for the D3D12 frontend.
+ * Licensed under the GNU LGPL version 2.1 or (at your option) any later version.
+ *
+ * Each query of a heap is a Direct3D 11 query, made when the query is first begun or ended. Resolving
+ * waits for the Direct3D 11 results and writes them into the destination buffer in the D3D12 layout; a
+ * query that was never issued resolves to zero.
+ */
+#include <stdlib.h>
+#include <string.h>
+#include "gl_private.h"
+#include "wine/debug.h"
+WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
+
+struct gl_query_heap
+{
+    ID3D12QueryHeap ID3D12QueryHeap_iface;
+    LONG refcount;
+    struct d3d12_gl_device *device;
+    D3D12_QUERY_HEAP_DESC desc;
+    ID3D11Query **queries;
+};
+
+static const ID3D12QueryHeapVtbl query_heap_vtbl;
+
+static struct gl_query_heap *query_heap_from_iface(ID3D12QueryHeap *iface)
+{
+    if (!iface || iface->lpVtbl != &query_heap_vtbl) return NULL;
+    return CONTAINING_RECORD(iface, struct gl_query_heap, ID3D12QueryHeap_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE query_heap_QueryInterface(ID3D12QueryHeap *iface, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object)
+            && !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable)
+            && !IsEqualGUID(iid, &IID_ID3D12QueryHeap)) return E_NOINTERFACE;
+    ID3D12QueryHeap_AddRef(iface);
+    *out = iface;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE query_heap_AddRef(ID3D12QueryHeap *iface)
+{
+    return InterlockedIncrement(&query_heap_from_iface(iface)->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE query_heap_Release(ID3D12QueryHeap *iface)
+{
+    struct gl_query_heap *heap = query_heap_from_iface(iface);
+    ULONG ref = InterlockedDecrement(&heap->refcount);
+    UINT i;
+    if (!ref)
+    {
+        for (i = 0; i < heap->desc.Count; ++i)
+            if (heap->queries[i]) ID3D11Query_Release(heap->queries[i]);
+        d3d12_gl_private_destroy(iface);
+        ID3D12Device2_Release(&heap->device->ID3D12Device_iface);
+        free(heap->queries);
+        free(heap);
+    }
+    return ref;
+}
+
+static HRESULT STDMETHODCALLTYPE query_heap_GetPrivateData(ID3D12QueryHeap *iface, REFGUID guid, UINT *size, void *data)
+{
+    return d3d12_gl_private_get(iface, guid, size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE query_heap_SetPrivateData(ID3D12QueryHeap *iface, REFGUID guid, UINT size, const void *data)
+{
+    return d3d12_gl_private_set(iface, guid, size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE query_heap_SetPrivateDataInterface(ID3D12QueryHeap *iface, REFGUID guid, const IUnknown *data)
+{
+    return d3d12_gl_private_set_interface(iface, guid, data);
+}
+
+static HRESULT STDMETHODCALLTYPE query_heap_SetName(ID3D12QueryHeap *iface, const WCHAR *name)
+{
+    return d3d12_gl_private_set_name(iface, name);
+}
+
+static HRESULT STDMETHODCALLTYPE query_heap_GetDevice(ID3D12QueryHeap *iface, REFIID iid, void **out)
+{
+    return ID3D12Device2_QueryInterface(&query_heap_from_iface(iface)->device->ID3D12Device_iface, iid, out);
+}
+
+static const ID3D12QueryHeapVtbl query_heap_vtbl =
+{
+    query_heap_QueryInterface,
+    query_heap_AddRef,
+    query_heap_Release,
+    query_heap_GetPrivateData,
+    query_heap_SetPrivateData,
+    query_heap_SetPrivateDataInterface,
+    query_heap_SetName,
+    query_heap_GetDevice,
+};
+
+HRESULT d3d12_gl_query_heap_create(struct d3d12_gl_device *device, const D3D12_QUERY_HEAP_DESC *desc,
+        REFIID iid, void **out)
+{
+    struct gl_query_heap *heap;
+    HRESULT hr;
+
+    TRACE("device %p, desc %p, iid %s.\n", device, desc, debugstr_guid(iid));
+    if (out) *out = NULL;
+    if (!desc || !desc->Count || desc->NodeMask > 1) return E_INVALIDARG;
+    switch (desc->Type)
+    {
+        case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
+        case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:
+        case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+        case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
+            break;
+        default:
+            return E_INVALIDARG;
+    }
+    if (!(heap = calloc(1, sizeof(*heap)))) return E_OUTOFMEMORY;
+    if (!(heap->queries = calloc(desc->Count, sizeof(*heap->queries)))) { free(heap); return E_OUTOFMEMORY; }
+    heap->ID3D12QueryHeap_iface.lpVtbl = &query_heap_vtbl;
+    heap->refcount = 1;
+    heap->device = device;
+    heap->desc = *desc;
+    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    if (!out) hr = S_FALSE;
+    else hr = ID3D12QueryHeap_QueryInterface(&heap->ID3D12QueryHeap_iface, iid, out);
+    ID3D12QueryHeap_Release(&heap->ID3D12QueryHeap_iface);
+    return hr;
+}
+
+static BOOL query_type_matches(D3D12_QUERY_HEAP_TYPE heap_type, D3D12_QUERY_TYPE type)
+{
+    switch (type)
+    {
+        case D3D12_QUERY_TYPE_OCCLUSION:
+        case D3D12_QUERY_TYPE_BINARY_OCCLUSION:
+            return heap_type == D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+        case D3D12_QUERY_TYPE_TIMESTAMP:
+            return heap_type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
+            return heap_type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0:
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1:
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2:
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3:
+            return heap_type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS;
+        default:
+            return FALSE;
+    }
+}
+
+HRESULT d3d12_gl_query_validate(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type,
+        UINT index, UINT count, BOOL begin)
+{
+    struct gl_query_heap *heap = query_heap_from_iface(iface);
+    if (!heap || heap->device != device || !query_type_matches(heap->desc.Type, type)) return E_INVALIDARG;
+    if (index > heap->desc.Count || count > heap->desc.Count - index) return E_INVALIDARG;
+    /* Timestamps have no beginning. */
+    if (begin && type == D3D12_QUERY_TYPE_TIMESTAMP) return E_INVALIDARG;
+    return S_OK;
+}
+
+static D3D11_QUERY native_query_type(D3D12_QUERY_TYPE type)
+{
+    switch (type)
+    {
+        case D3D12_QUERY_TYPE_OCCLUSION: return D3D11_QUERY_OCCLUSION;
+        case D3D12_QUERY_TYPE_BINARY_OCCLUSION: return D3D11_QUERY_OCCLUSION;
+        case D3D12_QUERY_TYPE_TIMESTAMP: return D3D11_QUERY_TIMESTAMP;
+        case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: return D3D11_QUERY_PIPELINE_STATISTICS;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0: return D3D11_QUERY_SO_STATISTICS_STREAM0;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1: return D3D11_QUERY_SO_STATISTICS_STREAM1;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2: return D3D11_QUERY_SO_STATISTICS_STREAM2;
+        default: return D3D11_QUERY_SO_STATISTICS_STREAM3;
+    }
+}
+
+static HRESULT query_get(struct gl_query_heap *heap, D3D12_QUERY_TYPE type, UINT index, ID3D11Query **out)
+{
+    D3D11_QUERY_DESC desc = {native_query_type(type), 0};
+    HRESULT hr;
+    D3D11_QUERY_DESC current;
+
+    if (heap->queries[index])
+    {
+        ID3D11Query_GetDesc(heap->queries[index], &current);
+        if (current.Query == desc.Query)
+        {
+            *out = heap->queries[index];
+            return S_OK;
+        }
+        ID3D11Query_Release(heap->queries[index]);
+        heap->queries[index] = NULL;
+    }
+    if (FAILED(hr = ID3D11Device_CreateQuery(heap->device->d3d11_device, &desc, &heap->queries[index]))) return hr;
+    *out = heap->queries[index];
+    return S_OK;
+}
+
+HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type, UINT index)
+{
+    struct gl_query_heap *heap = query_heap_from_iface(iface);
+    ID3D11Query *query;
+    HRESULT hr;
+    if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
+    ID3D11DeviceContext_Begin(device->d3d11_context, (ID3D11Asynchronous *)query);
+    return S_OK;
+}
+
+HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type, UINT index)
+{
+    struct gl_query_heap *heap = query_heap_from_iface(iface);
+    ID3D11Query *query;
+    HRESULT hr;
+    if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
+    ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
+    return S_OK;
+}
+
+static HRESULT query_wait(struct d3d12_gl_device *device, ID3D11Asynchronous *query, void *data, UINT size)
+{
+    HRESULT hr;
+    while ((hr = ID3D11DeviceContext_GetData(device->d3d11_context, query, data, size, 0)) == S_FALSE)
+        SwitchToThread();
+    return hr;
+}
+
+/* The size of one resolved query in the destination buffer. */
+static UINT query_result_size(D3D12_QUERY_TYPE type)
+{
+    switch (type)
+    {
+        case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0:
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1:
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2:
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3: return sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
+        default: return sizeof(UINT64);
+    }
+}
+
+HRESULT d3d12_gl_query_resolve_validate(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type,
+        UINT start, UINT count, ID3D12Resource *buffer, UINT64 offset)
+{
+    D3D12_RESOURCE_DESC desc;
+    HRESULT hr;
+    if (FAILED(hr = d3d12_gl_query_validate(device, iface, type, start, count, FALSE))) return hr;
+    if (!buffer || offset % 8) return E_INVALIDARG;
+    desc = ID3D12Resource_GetDesc(buffer);
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset > desc.Width
+            || (UINT64)count * query_result_size(type) > desc.Width - offset) return E_INVALIDARG;
+    return S_OK;
+}
+
+HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type,
+        UINT start, UINT count, ID3D12Resource *buffer, UINT64 offset)
+{
+    struct gl_query_heap *heap = query_heap_from_iface(iface);
+    UINT size = query_result_size(type), i;
+    BYTE *results;
+    HRESULT hr = S_OK;
+
+    if (!(results = calloc(count, size))) return E_OUTOFMEMORY;
+    for (i = 0; i < count && SUCCEEDED(hr); ++i)
+    {
+        ID3D11Query *query = heap->queries[start + i];
+        BYTE *result = results + (SIZE_T)i * size;
+        D3D11_QUERY_DESC desc;
+
+        /* A query that was never issued resolves to zero. */
+        if (!query) continue;
+        ID3D11Query_GetDesc(query, &desc);
+        if (desc.Query != native_query_type(type)) continue;
+        switch (type)
+        {
+            case D3D12_QUERY_TYPE_OCCLUSION:
+            case D3D12_QUERY_TYPE_BINARY_OCCLUSION:
+            {
+                UINT64 samples;
+                if (FAILED(hr = query_wait(device, (ID3D11Asynchronous *)query, &samples, sizeof(samples)))) break;
+                if (type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) samples = !!samples;
+                memcpy(result, &samples, sizeof(samples));
+                break;
+            }
+            case D3D12_QUERY_TYPE_TIMESTAMP:
+                hr = query_wait(device, (ID3D11Asynchronous *)query, result, sizeof(UINT64));
+                break;
+            case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
+            {
+                D3D11_QUERY_DATA_PIPELINE_STATISTICS statistics;
+                D3D12_QUERY_DATA_PIPELINE_STATISTICS out;
+                if (FAILED(hr = query_wait(device, (ID3D11Asynchronous *)query, &statistics, sizeof(statistics)))) break;
+                out.IAVertices = statistics.IAVertices;
+                out.IAPrimitives = statistics.IAPrimitives;
+                out.VSInvocations = statistics.VSInvocations;
+                out.GSInvocations = statistics.GSInvocations;
+                out.GSPrimitives = statistics.GSPrimitives;
+                out.CInvocations = statistics.CInvocations;
+                out.CPrimitives = statistics.CPrimitives;
+                out.PSInvocations = statistics.PSInvocations;
+                out.HSInvocations = statistics.HSInvocations;
+                out.DSInvocations = statistics.DSInvocations;
+                out.CSInvocations = statistics.CSInvocations;
+                memcpy(result, &out, sizeof(out));
+                break;
+            }
+            default:
+            {
+                D3D11_QUERY_DATA_SO_STATISTICS statistics;
+                D3D12_QUERY_DATA_SO_STATISTICS out;
+                if (FAILED(hr = query_wait(device, (ID3D11Asynchronous *)query, &statistics, sizeof(statistics)))) break;
+                out.NumPrimitivesWritten = statistics.NumPrimitivesWritten;
+                out.PrimitivesStorageNeeded = statistics.PrimitivesStorageNeeded;
+                memcpy(result, &out, sizeof(out));
+                break;
+            }
+        }
+    }
+    if (SUCCEEDED(hr)) hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset,
+            results, (UINT64)count * size);
+    free(results);
+    return hr;
+}
+
+/* The GPU timestamp frequency. Timestamps count in the units a disjoint query reports. */
+HRESULT d3d12_gl_timestamp_frequency(struct d3d12_gl_device *device, UINT64 *frequency)
+{
+    D3D11_QUERY_DESC desc = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
+    ID3D11Query *query;
+    HRESULT hr;
+
+    if (!frequency) return E_INVALIDARG;
+    if (FAILED(hr = ID3D11Device_CreateQuery(device->d3d11_device, &desc, &query))) return hr;
+    EnterCriticalSection(&device->mutex);
+    ID3D11DeviceContext_Begin(device->d3d11_context, (ID3D11Asynchronous *)query);
+    ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
+    hr = query_wait(device, (ID3D11Asynchronous *)query, &data, sizeof(data));
+    LeaveCriticalSection(&device->mutex);
+    ID3D11Query_Release(query);
+    if (SUCCEEDED(hr)) *frequency = data.Frequency;
+    return hr;
+}
+
+HRESULT d3d12_gl_clock_calibration(struct d3d12_gl_device *device, UINT64 *gpu, UINT64 *cpu)
+{
+    D3D11_QUERY_DESC desc = {D3D11_QUERY_TIMESTAMP, 0};
+    LARGE_INTEGER counter;
+    ID3D11Query *query;
+    HRESULT hr;
+
+    if (!gpu || !cpu) return E_INVALIDARG;
+    if (FAILED(hr = ID3D11Device_CreateQuery(device->d3d11_device, &desc, &query))) return hr;
+    EnterCriticalSection(&device->mutex);
+    ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
+    hr = query_wait(device, (ID3D11Asynchronous *)query, gpu, sizeof(*gpu));
+    LeaveCriticalSection(&device->mutex);
+    QueryPerformanceCounter(&counter);
+    *cpu = counter.QuadPart;
+    ID3D11Query_Release(query);
+    return hr;
+}
+
+/* Command signatures. */
+
+struct gl_command_signature
+{
+    ID3D12CommandSignature ID3D12CommandSignature_iface;
+    LONG refcount;
+    /* Command lists keep the signatures they use alive without a reference the program sees. */
+    LONG internal_refcount;
+    struct d3d12_gl_device *device;
+    D3D12_COMMAND_SIGNATURE_DESC desc;
+    D3D12_INDIRECT_ARGUMENT_DESC *arguments;
+};
+
+static const ID3D12CommandSignatureVtbl command_signature_vtbl;
+
+static struct gl_command_signature *signature_from_iface(ID3D12CommandSignature *iface)
+{
+    if (!iface || iface->lpVtbl != &command_signature_vtbl) return NULL;
+    return CONTAINING_RECORD(iface, struct gl_command_signature, ID3D12CommandSignature_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE signature_QueryInterface(ID3D12CommandSignature *iface, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object)
+            && !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable)
+            && !IsEqualGUID(iid, &IID_ID3D12CommandSignature)) return E_NOINTERFACE;
+    ID3D12CommandSignature_AddRef(iface);
+    *out = iface;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE signature_AddRef(ID3D12CommandSignature *iface)
+{
+    return InterlockedIncrement(&signature_from_iface(iface)->refcount);
+}
+
+static void signature_destroy(struct gl_command_signature *signature)
+{
+    d3d12_gl_private_destroy(&signature->ID3D12CommandSignature_iface);
+    ID3D12Device2_Release(&signature->device->ID3D12Device_iface);
+    free(signature->arguments);
+    free(signature);
+}
+
+static ULONG STDMETHODCALLTYPE signature_Release(ID3D12CommandSignature *iface)
+{
+    struct gl_command_signature *signature = signature_from_iface(iface);
+    ULONG ref = InterlockedDecrement(&signature->refcount);
+    if (!ref && !InterlockedCompareExchange(&signature->internal_refcount, 0, 0)) signature_destroy(signature);
+    return ref;
+}
+
+void d3d12_gl_command_signature_internal_addref(ID3D12CommandSignature *iface)
+{
+    InterlockedIncrement(&signature_from_iface(iface)->internal_refcount);
+}
+
+void d3d12_gl_command_signature_internal_release(ID3D12CommandSignature *iface)
+{
+    struct gl_command_signature *signature = signature_from_iface(iface);
+    if (!InterlockedDecrement(&signature->internal_refcount) && !InterlockedCompareExchange(&signature->refcount, 0, 0))
+        signature_destroy(signature);
+}
+
+static HRESULT STDMETHODCALLTYPE signature_GetPrivateData(ID3D12CommandSignature *iface, REFGUID guid, UINT *size, void *data)
+{
+    return d3d12_gl_private_get(iface, guid, size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE signature_SetPrivateData(ID3D12CommandSignature *iface, REFGUID guid, UINT size, const void *data)
+{
+    return d3d12_gl_private_set(iface, guid, size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE signature_SetPrivateDataInterface(ID3D12CommandSignature *iface, REFGUID guid, const IUnknown *data)
+{
+    return d3d12_gl_private_set_interface(iface, guid, data);
+}
+
+static HRESULT STDMETHODCALLTYPE signature_SetName(ID3D12CommandSignature *iface, const WCHAR *name)
+{
+    return d3d12_gl_private_set_name(iface, name);
+}
+
+static HRESULT STDMETHODCALLTYPE signature_GetDevice(ID3D12CommandSignature *iface, REFIID iid, void **out)
+{
+    return ID3D12Device2_QueryInterface(&signature_from_iface(iface)->device->ID3D12Device_iface, iid, out);
+}
+
+static const ID3D12CommandSignatureVtbl command_signature_vtbl =
+{
+    signature_QueryInterface,
+    signature_AddRef,
+    signature_Release,
+    signature_GetPrivateData,
+    signature_SetPrivateData,
+    signature_SetPrivateDataInterface,
+    signature_SetName,
+    signature_GetDevice,
+};
+
+static UINT argument_size(const D3D12_INDIRECT_ARGUMENT_DESC *argument)
+{
+    switch (argument->Type)
+    {
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: return sizeof(D3D12_DRAW_ARGUMENTS);
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: return sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: return sizeof(D3D12_DISPATCH_ARGUMENTS);
+        case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: return sizeof(D3D12_VERTEX_BUFFER_VIEW);
+        case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: return sizeof(D3D12_INDEX_BUFFER_VIEW);
+        case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: return argument->Constant.Num32BitValuesToSet * sizeof(UINT);
+        default: return sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+    }
+}
+
+HRESULT d3d12_gl_command_signature_create(struct d3d12_gl_device *device, const D3D12_COMMAND_SIGNATURE_DESC *desc,
+        ID3D12RootSignature *root, REFIID iid, void **out)
+{
+    struct gl_command_signature *signature;
+    UINT i, size = 0, actions = 0;
+    BOOL root_arguments = FALSE;
+    HRESULT hr;
+
+    if (out) *out = NULL;
+    if (!desc || !desc->NumArgumentDescs || !desc->pArgumentDescs || desc->NodeMask > 1) return E_INVALIDARG;
+    for (i = 0; i < desc->NumArgumentDescs; ++i)
+    {
+        const D3D12_INDIRECT_ARGUMENT_DESC *argument = &desc->pArgumentDescs[i];
+        switch (argument->Type)
+        {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+                /* The draw or dispatch comes last. */
+                if (i != desc->NumArgumentDescs - 1) return E_INVALIDARG;
+                ++actions;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                root_arguments = TRUE;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+                break;
+            default:
+                return E_INVALIDARG;
+        }
+        size += argument_size(argument);
+    }
+    if (actions != 1) return E_INVALIDARG;
+    /* Changing root arguments needs the root signature they belong to; otherwise none is allowed. */
+    if (root_arguments != !!root) return E_INVALIDARG;
+    if (desc->ByteStride < size || desc->ByteStride % 4) return E_INVALIDARG;
+    if (!(signature = calloc(1, sizeof(*signature)))) return E_OUTOFMEMORY;
+    if (!(signature->arguments = calloc(desc->NumArgumentDescs, sizeof(*signature->arguments))))
+    {
+        free(signature);
+        return E_OUTOFMEMORY;
+    }
+    memcpy(signature->arguments, desc->pArgumentDescs, desc->NumArgumentDescs * sizeof(*signature->arguments));
+    signature->ID3D12CommandSignature_iface.lpVtbl = &command_signature_vtbl;
+    signature->refcount = 1;
+    signature->device = device;
+    signature->desc = *desc;
+    signature->desc.pArgumentDescs = signature->arguments;
+    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    if (!out) hr = S_FALSE;
+    else hr = ID3D12CommandSignature_QueryInterface(&signature->ID3D12CommandSignature_iface, iid, out);
+    ID3D12CommandSignature_Release(&signature->ID3D12CommandSignature_iface);
+    return hr;
+}
+
+const D3D12_COMMAND_SIGNATURE_DESC *d3d12_gl_command_signature_desc(ID3D12CommandSignature *iface)
+{
+    struct gl_command_signature *signature = signature_from_iface(iface);
+    return signature ? &signature->desc : NULL;
+}
+
+UINT d3d12_gl_indirect_argument_size(const D3D12_INDIRECT_ARGUMENT_DESC *argument)
+{
+    return argument_size(argument);
+}

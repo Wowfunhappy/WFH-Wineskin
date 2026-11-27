@@ -6,7 +6,10 @@ EXTRAINCL = $(VKD3D_PE_CFLAGS)
 SOURCES = \
 	d3d12_main.c \
 	gl_device.c \
+	gl_general.c \
+	gl_object.c \
 	gl_pipeline.c \
+	gl_query.c \
 	gl_queue.c \
 	gl_resource.c \
 	gl_shader.c \

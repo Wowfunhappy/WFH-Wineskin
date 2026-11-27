@@ -4184,13 +4184,81 @@ static void tpf_simple_instruction(struct tpf_compiler *tpf, const struct vkd3d_
         modifier->u.aoffimmi.w = ins->texel_offset.w;
     }
 
+    /* WINESKIN: the opcode token of a conditional instruction holds only its test. */
     if (info->is_conditional_op)
-    {
-        if (ins->flags == VKD3D_SHADER_CONDITIONAL_OP_NZ)
-            instr.extra_bits = VKD3D_SM4_CONDITIONAL_NZ;
-    }
+        instr.extra_bits = ins->flags == VKD3D_SHADER_CONDITIONAL_OP_NZ ? VKD3D_SM4_CONDITIONAL_NZ : 0;
 
     write_sm4_instruction(tpf, &instr);
+}
+
+/* WINESKIN: declarations of a count (dcl_gs_instances, dcl_hs_fork_phase_instance_count...). */
+static void tpf_dcl_count(struct tpf_compiler *tpf, const struct vkd3d_shader_instruction *ins)
+{
+    const struct vkd3d_sm4_opcode_info *info = get_info_from_vsir_opcode(&tpf->lookup, ins->opcode);
+    struct sm4_instruction instr =
+    {
+        .opcode = info->opcode,
+
+        .idx = {ins->declaration.count},
+        .idx_count = 1,
+    };
+
+    write_sm4_instruction(tpf, &instr);
+}
+
+/* WINESKIN */
+static void tpf_dcl_hs_max_tessfactor(struct tpf_compiler *tpf, const struct vkd3d_shader_instruction *ins)
+{
+    struct sm4_instruction instr =
+    {
+        .opcode = VKD3D_SM5_OP_DCL_HS_MAX_TESSFACTOR,
+        .idx_count = 1,
+    };
+
+    memcpy(&instr.idx[0], &ins->declaration.max_tessellation_factor, sizeof(instr.idx[0]));
+    write_sm4_instruction(tpf, &instr);
+}
+
+/* WINESKIN */
+static void tpf_dcl_index_range(struct tpf_compiler *tpf, const struct vkd3d_shader_instruction *ins)
+{
+    struct sm4_instruction instr =
+    {
+        .opcode = VKD3D_SM4_OP_DCL_INDEX_RANGE,
+
+        .dsts[0] = ins->declaration.index_range.dst,
+        .dst_count = 1,
+
+        .idx = {ins->declaration.index_range.register_count},
+        .idx_count = 1,
+    };
+
+    write_sm4_instruction(tpf, &instr);
+}
+
+/* WINESKIN: the immediate constant buffer, as 4-component elements (custom data). */
+static void tpf_dcl_immediate_constant_buffer(struct tpf_compiler *tpf, const struct vkd3d_shader_instruction *ins)
+{
+    const struct vkd3d_shader_immediate_constant_buffer *icb = ins->declaration.icb;
+    struct vkd3d_bytecode_buffer *buffer = tpf->buffer;
+    unsigned int i, count;
+
+    if (!icb)
+        return;
+    if (icb->component_count != VKD3D_VEC4_SIZE || data_type_is_64_bit(icb->data_type))
+    {
+        tpf_compiler_error(tpf, VKD3D_SHADER_ERROR_TPF_NOT_IMPLEMENTED,
+                "Unhandled immediate constant buffer with %u components of type %#x.",
+                icb->component_count, icb->data_type);
+        return;
+    }
+
+    count = icb->element_count * VKD3D_VEC4_SIZE;
+    put_u32(buffer, VKD3D_SM4_OP_SHADER_DATA
+            | (VKD3D_SM4_SHADER_DATA_IMMEDIATE_CONSTANT_BUFFER << VKD3D_SM4_SHADER_DATA_TYPE_SHIFT));
+    put_u32(buffer, 2 + count);
+    for (i = 0; i < count; ++i)
+        put_u32(buffer, icb->is_null ? 0 : icb->data[i]);
 }
 
 static void tpf_handle_instruction(struct tpf_compiler *tpf, const struct vkd3d_shader_instruction *ins)
@@ -4256,6 +4324,28 @@ static void tpf_handle_instruction(struct tpf_compiler *tpf, const struct vkd3d_
 
         case VSIR_OP_DCL_TGSM_RAW:
             tpf_dcl_tgsm_raw(tpf, ins);
+            break;
+
+        /* WINESKIN */
+        case VSIR_OP_DCL_IMMEDIATE_CONSTANT_BUFFER:
+            tpf_dcl_immediate_constant_buffer(tpf, ins);
+            break;
+
+        /* WINESKIN */
+        case VSIR_OP_DCL_GS_INSTANCES:
+        case VSIR_OP_DCL_HS_FORK_PHASE_INSTANCE_COUNT:
+        case VSIR_OP_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
+            tpf_dcl_count(tpf, ins);
+            break;
+
+        /* WINESKIN */
+        case VSIR_OP_DCL_HS_MAX_TESSFACTOR:
+            tpf_dcl_hs_max_tessfactor(tpf, ins);
+            break;
+
+        /* WINESKIN */
+        case VSIR_OP_DCL_INDEX_RANGE:
+            tpf_dcl_index_range(tpf, ins);
             break;
 
         case VSIR_OP_DCL_TGSM_STRUCTURED:
@@ -4395,6 +4485,24 @@ static void tpf_handle_instruction(struct tpf_compiler *tpf, const struct vkd3d_
         case VSIR_OP_USHR:
         case VSIR_OP_UTOF:
         case VSIR_OP_XOR:
+        /* WINESKIN: instructions of translated DXIL and DXBC programs. */
+        case VSIR_OP_BFI:
+        case VSIR_OP_BFREV:
+        case VSIR_OP_BREAKP:
+        case VSIR_OP_BUFINFO:
+        case VSIR_OP_CONTINUEP:
+        case VSIR_OP_EVAL_CENTROID:
+        case VSIR_OP_EVAL_SAMPLE_INDEX:
+        case VSIR_OP_HS_JOIN_PHASE:
+        case VSIR_OP_IBFE:
+        case VSIR_OP_IMM_ATOMIC_ALLOC:
+        case VSIR_OP_IMM_ATOMIC_CONSUME:
+        case VSIR_OP_LOD:
+        case VSIR_OP_MSAD:
+        case VSIR_OP_RETP:
+        case VSIR_OP_SAMPLE_POS:
+        case VSIR_OP_SWAPC:
+        case VSIR_OP_UBFE:
             tpf_simple_instruction(tpf, ins);
             break;
 

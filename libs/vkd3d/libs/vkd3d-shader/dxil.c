@@ -409,8 +409,10 @@ enum dx_intrinsic_opcode
     DX_FMA                          =  47,
     DX_IMAD                         =  48,
     DX_UMAD                         =  49,
+    DX_MSAD                         =  50, /* WINESKIN */
     DX_IBFE                         =  51,
     DX_UBFE                         =  52,
+    DX_BFI                          =  53, /* WINESKIN */
     DX_DOT2                         =  54,
     DX_DOT3                         =  55,
     DX_DOT4                         =  56,
@@ -453,6 +455,7 @@ enum dx_intrinsic_opcode
     DX_EMIT_STREAM                  =  97,
     DX_CUT_STREAM                   =  98,
     DX_EMIT_THEN_CUT_STREAM         =  99,
+    DX_GS_INSTANCE_ID               = 100, /* WINESKIN */
     DX_MAKE_DOUBLE                  = 101,
     DX_SPLIT_DOUBLE                 = 102,
     DX_LOAD_OUTPUT_CONTROL_POINT    = 103,
@@ -938,6 +941,8 @@ struct sm6_parser
 {
     const uint32_t *ptr, *start, *end;
     unsigned int bitpos;
+    /* WINESKIN: geometry shaders with several output streams, for the DXBC target. */
+    bool allow_gs_streams;
 
     struct vsir_program *program;
 
@@ -6455,6 +6460,11 @@ static enum vkd3d_shader_opcode sm6_dx_map_tertiary_op(enum dx_intrinsic_opcode 
             return VSIR_OP_IBFE;
         case DX_UBFE:
             return VSIR_OP_UBFE;
+        /* WINESKIN */
+        case DX_MSAD:
+            return VSIR_OP_MSAD;
+        case DX_BFI:
+            return VSIR_OP_BFI;
         default:
             vkd3d_unreachable();
     }
@@ -6465,20 +6475,22 @@ static void sm6_parser_emit_dx_tertiary(struct sm6_parser *dxil, enum dx_intrins
 {
     struct vkd3d_shader_instruction *ins;
     struct vsir_src_operand *src_params;
-    unsigned int i;
+    unsigned int i, count;
 
     if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
         return;
 
     vsir_instruction_init(ins, &dxil->p.location, sm6_dx_map_tertiary_op(op));
 
-    if (!(src_params = instruction_src_params_alloc(ins, 3, dxil)))
+    /* WINESKIN: Bfi has four operands. */
+    count = op == DX_BFI ? 4 : 3;
+    if (!(src_params = instruction_src_params_alloc(ins, count, dxil)))
     {
         vkd3d_shader_instruction_make_nop(ins);
         return;
     }
 
-    for (i = 0; i < 3; ++i)
+    for (i = 0; i < count; ++i)
     {
         src_param_init_from_value(&src_params[i], operands[i], 0, dxil);
     }
@@ -6601,6 +6613,13 @@ static void sm6_parser_emit_dx_primitive_id(struct sm6_parser *dxil, enum dx_int
         const struct sm6_value **operands, struct function_emission_state *state)
 {
     sm6_parser_emit_dx_input_register_mov(dxil, state, VSIR_REGISTER_PRIMID, VSIR_DATA_U32, true);
+}
+
+/* WINESKIN */
+static void sm6_parser_emit_dx_gs_instance_id(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    sm6_parser_emit_dx_input_register_mov(dxil, state, VSIR_REGISTER_GSINSTID, VSIR_DATA_U32, true);
 }
 
 static enum vkd3d_shader_opcode dx_map_quad_op(enum dxil_quad_op_kind op)
@@ -7700,6 +7719,10 @@ static const struct sm6_dx_opcode_info sm6_dx_op_table[] =
     [DX_THREAD_ID                     ] = {"i", "c",    sm6_parser_emit_dx_compute_builtin},
     [DX_THREAD_ID_IN_GROUP            ] = {"i", "c",    sm6_parser_emit_dx_compute_builtin},
     [DX_UBFE                          ] = {"m", "iiR",  sm6_parser_emit_dx_tertiary},
+    /* WINESKIN */
+    [DX_MSAD                          ] = {"i", "iii",  sm6_parser_emit_dx_tertiary},
+    [DX_BFI                           ] = {"i", "iiii", sm6_parser_emit_dx_tertiary},
+    [DX_GS_INSTANCE_ID                ] = {"i", "",     sm6_parser_emit_dx_gs_instance_id},
     [DX_UMAD                          ] = {"m", "RRR",  sm6_parser_emit_dx_ma},
     [DX_UMAX                          ] = {"m", "RR",   sm6_parser_emit_dx_binary},
     [DX_UMIN                          ] = {"m", "RR",   sm6_parser_emit_dx_binary},
@@ -10946,13 +10969,16 @@ static void sm6_parser_emit_global_flags(struct sm6_parser *sm6, const struct sm
 {
     enum vsir_global_flags global_flags, mask, rotated_flags;
     struct vkd3d_shader_instruction *ins;
+    uint64_t value;
 
-    if (!sm6_metadata_get_uint64_value(sm6, m, (uint64_t*)&global_flags))
+    /* WINESKIN: read into a uint64_t, then convert; the enum is not a uint64_t object. */
+    if (!sm6_metadata_get_uint64_value(sm6, m, &value))
     {
         vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_PROPERTIES,
                 "Global flags metadata value is not an integer.");
         return;
     }
+    global_flags = value;
     /* Rotate SKIP_OPTIMIZATION from bit 0 to bit 4 to match vsir_global_flags. */
     mask = (VKD3DSGF_SKIP_OPTIMIZATION << 1) - 1;
     rotated_flags = global_flags & mask;
@@ -11207,7 +11233,7 @@ static void sm6_parser_gs_properties_init(struct sm6_parser *sm6, const struct s
     sm6_parser_emit_dcl_count(sm6, VSIR_OP_DCL_VERTICES_OUT, i);
     sm6->program->vertices_out_count = i;
 
-    if (operands[2] > 1)
+    if (operands[2] > 1 && !(sm6->allow_gs_streams && operands[2] < (1u << MAX_GS_OUTPUT_STREAMS)))
         vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_PROPERTIES,
                 "Geometry shader stream mask %#x is unhandled.", operands[2]);
 
@@ -11701,6 +11727,7 @@ static enum vkd3d_result sm6_parser_init(struct sm6_parser *sm6, struct vsir_pro
     sm6->ptr = &sm6->start[1];
     sm6->bitpos = 2;
     sm6->program = program;
+    sm6->allow_gs_streams = compile_info->target_type == VKD3D_SHADER_TARGET_DXBC_TPF;
 
     switch (program->shader_version.type)
     {

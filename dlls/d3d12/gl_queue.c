@@ -131,10 +131,16 @@ struct gl_allocator
 {
     ID3D12CommandAllocator iface;
     LONG refcount;
+    /* The command lists recording into it; like Windows', a list holds no reference the program sees, but
+     * the allocator lives on while one uses it. */
+    LONG internal_refcount;
+    D3D12_COMMAND_LIST_TYPE type;
     struct d3d12_gl_device *device;
     unsigned int recording;
     UINT64 generation;
 };
+static void allocator_internal_addref(struct gl_allocator *object);
+static void allocator_internal_release(struct gl_allocator *object);
 enum gl_command_type
 {
     GL_COMMAND_CLEAR_RTV, GL_COMMAND_COPY_TEXTURE, GL_COMMAND_TRANSITION,
@@ -146,6 +152,14 @@ enum gl_command_type
     GL_COMMAND_CLEAR_DSV, GL_COMMAND_STENCIL_REF,
     GL_COMMAND_GRAPHICS_CONSTANTS, GL_COMMAND_GRAPHICS_CBV,
     GL_COMMAND_VERTEX_BUFFERS, GL_COMMAND_INDEX_BUFFER, GL_COMMAND_COPY_RESOURCE,
+    GL_COMMAND_RESOLVE,
+    /* Commands only the general executor runs. */
+    GL_COMMAND_ROOT_TABLE, GL_COMMAND_ROOT_CONSTANTS, GL_COMMAND_ROOT_ADDRESS,
+    GL_COMMAND_VIEWPORTS, GL_COMMAND_SCISSORS, GL_COMMAND_BLEND_FACTOR,
+    GL_COMMAND_CLEAR_UAV, GL_COMMAND_CLEAR_RTV_RECTS,
+    GL_COMMAND_QUERY_BEGIN, GL_COMMAND_QUERY_END, GL_COMMAND_QUERY_RESOLVE,
+    GL_COMMAND_PREDICATION, GL_COMMAND_INDIRECT, GL_COMMAND_BUNDLE, GL_COMMAND_CLEAR_STATE,
+    GL_COMMAND_SO_TARGETS,
 };
 struct gl_vertex_binding
 {
@@ -186,11 +200,12 @@ struct gl_command
         ID3D12DescriptorHeap *heaps[2];
         struct { UINT parameter, heap_slot; D3D12_GPU_DESCRIPTOR_HANDLE handle; ID3D12DescriptorHeap *heap; } table;
         struct { UINT parameter, offset, count; UINT *values; } constants;
-        struct { UINT parameter; struct d3d12_gl_buffer_reference reference; } cbv;
+        struct { UINT parameter; struct d3d12_gl_buffer_reference reference; D3D12_GPU_VIRTUAL_ADDRESS address; } cbv;
         struct
         {
             ID3D11UnorderedAccessView *view;
             struct d3d12_gl_buffer_reference reference;
+            D3D12_GPU_VIRTUAL_ADDRESS address;
         } compute_uav;
         ID3D12Resource *barrier_resource;
         D3D12_RESOURCE_ALIASING_BARRIER aliasing;
@@ -200,6 +215,32 @@ struct gl_command
             ID3D12Resource *dst, *src;
             UINT64 dst_offset, src_offset, size;
         } buffer_copy;
+        struct { ID3D12Resource *dst, *src; UINT dst_sub, src_sub; DXGI_FORMAT format; } resolve;
+        struct { BOOL compute; UINT parameter; D3D12_GPU_DESCRIPTOR_HANDLE handle; } root_table;
+        struct { BOOL compute; UINT parameter, offset, count; UINT *values; } root_constants;
+        struct { BOOL compute; UINT parameter; D3D12_GPU_VIRTUAL_ADDRESS address; } root_address;
+        struct { UINT count; D3D11_VIEWPORT *viewports; } viewports;
+        struct { UINT count; RECT *rects; } scissors;
+        FLOAT blend_factor[4];
+        struct { IUnknown *view; BOOL uint; UINT values[4]; UINT rect_count; RECT *rects; } clear_view;
+        struct
+        {
+            ID3D12QueryHeap *heap;
+            D3D12_QUERY_TYPE type;
+            UINT index, count;
+            ID3D12Resource *buffer;
+            UINT64 offset;
+        } query;
+        struct { ID3D12Resource *buffer; UINT64 offset; D3D12_PREDICATION_OP op; } predication;
+        ID3D12GraphicsCommandList *bundle;
+        struct { UINT start, count; D3D12_STREAM_OUTPUT_BUFFER_VIEW *views; } so_targets;
+        struct
+        {
+            ID3D12CommandSignature *signature;
+            UINT max_count;
+            ID3D12Resource *arguments, *count;
+            UINT64 argument_offset, count_offset;
+        } indirect;
     } u;
 };
 struct gl_graphics_bindings
@@ -214,9 +255,12 @@ struct gl_list
     LONG refcount;
     struct d3d12_gl_device *device;
     struct gl_allocator *allocator;
+    D3D12_COMMAND_LIST_TYPE type;
     UINT64 generation;
     BOOL recording;
     HRESULT error;
+    /* Something in the list needs the general executor. */
+    BOOL general;
     struct gl_command *commands, **tail;
     /* Non-owning pointers into commands; commands retain the objects. */
     ID3D12PipelineState *record_pipeline;
@@ -494,6 +538,10 @@ static void list_clear_commands(struct gl_list *list)
                 ID3D12Resource_Release(command->u.buffer_copy.dst);
                 ID3D12Resource_Release(command->u.buffer_copy.src);
                 break;
+            case GL_COMMAND_RESOLVE:
+                ID3D12Resource_Release(command->u.resolve.dst);
+                ID3D12Resource_Release(command->u.resolve.src);
+                break;
             case GL_COMMAND_UAV_BARRIER:
                 if (command->u.barrier_resource) ID3D12Resource_Release(command->u.barrier_resource);
                 break;
@@ -501,12 +549,50 @@ static void list_clear_commands(struct gl_list *list)
                 if (command->u.aliasing.pResourceBefore) ID3D12Resource_Release(command->u.aliasing.pResourceBefore);
                 if (command->u.aliasing.pResourceAfter) ID3D12Resource_Release(command->u.aliasing.pResourceAfter);
                 break;
+            case GL_COMMAND_ROOT_CONSTANTS:
+                free(command->u.root_constants.values);
+                break;
+            case GL_COMMAND_VIEWPORTS:
+                free(command->u.viewports.viewports);
+                break;
+            case GL_COMMAND_SCISSORS:
+                free(command->u.scissors.rects);
+                break;
+            case GL_COMMAND_CLEAR_UAV:
+            case GL_COMMAND_CLEAR_RTV_RECTS:
+                if (command->u.clear_view.view) IUnknown_Release(command->u.clear_view.view);
+                free(command->u.clear_view.rects);
+                break;
+            case GL_COMMAND_QUERY_BEGIN:
+            case GL_COMMAND_QUERY_END:
+            case GL_COMMAND_QUERY_RESOLVE:
+                ID3D12QueryHeap_Release(command->u.query.heap);
+                if (command->u.query.buffer) ID3D12Resource_Release(command->u.query.buffer);
+                break;
+            case GL_COMMAND_PREDICATION:
+                if (command->u.predication.buffer) ID3D12Resource_Release(command->u.predication.buffer);
+                break;
+            case GL_COMMAND_BUNDLE:
+                ID3D12GraphicsCommandList_Release(command->u.bundle);
+                break;
+            case GL_COMMAND_SO_TARGETS:
+                free(command->u.so_targets.views);
+                break;
+            case GL_COMMAND_CLEAR_STATE:
+                if (command->u.pipeline) ID3D12PipelineState_Release(command->u.pipeline);
+                break;
+            case GL_COMMAND_INDIRECT:
+                d3d12_gl_command_signature_internal_release(command->u.indirect.signature);
+                ID3D12Resource_Release(command->u.indirect.arguments);
+                if (command->u.indirect.count) ID3D12Resource_Release(command->u.indirect.count);
+                break;
             default:
                 break;
         }
         free(command);
     }
     list->tail = &list->commands;
+    list->general = FALSE;
     list->record_pipeline = NULL;
     list->record_root = list->record_compute_root = NULL;
     list->record_uav = NULL;
@@ -539,6 +625,74 @@ static void list_append_command(struct gl_list *list, struct gl_command *command
 {
     *list->tail = command;
     list->tail = &command->next;
+}
+
+static void list_mark_general(struct gl_list *list, const char *reason)
+{
+    if (!list->general) TRACE("List %p uses the general executor: %s.\n", list, reason);
+    list->general = TRUE;
+}
+
+/* A root parameter as the general executor sets it: an index of the bound root signature, of the given type. */
+static HRESULT general_parameter_check(ID3D12RootSignature *root, UINT index, D3D12_ROOT_PARAMETER_TYPE type)
+{
+    const struct d3d12_gl_general_root *general = d3d12_gl_root_general(root);
+    if (!general || index >= general->parameter_count) return E_INVALIDARG;
+    if (general->parameters[index].type != type) return E_INVALIDARG;
+    return S_OK;
+}
+
+static void list_general_table(struct gl_list *object, BOOL compute, UINT parameter, D3D12_GPU_DESCRIPTOR_HANDLE handle)
+{
+    struct gl_command *command;
+    HRESULT hr;
+    if (FAILED(hr = general_parameter_check(compute ? object->record_compute_root : object->record_root,
+            parameter, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)))
+    { list_set_error(object, hr, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_ROOT_TABLE))) return;
+    command->u.root_table.compute = compute;
+    command->u.root_table.parameter = parameter;
+    command->u.root_table.handle = handle;
+    list_mark_general(object, "root descriptor table");
+    list_append_command(object, command);
+}
+
+static void list_general_constants(struct gl_list *object, BOOL compute, UINT parameter, UINT offset,
+        UINT count, const void *data)
+{
+    ID3D12RootSignature *root = compute ? object->record_compute_root : object->record_root;
+    const struct d3d12_gl_general_root *general = d3d12_gl_root_general(root);
+    struct gl_command *command;
+    HRESULT hr;
+    if (FAILED(hr = general_parameter_check(root, parameter, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS))
+            || offset > general->parameters[parameter].constant_count
+            || count > general->parameters[parameter].constant_count - offset || (count && !data))
+    { list_set_error(object, FAILED(hr) ? hr : E_INVALIDARG, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_ROOT_CONSTANTS))) return;
+    command->u.root_constants.compute = compute;
+    command->u.root_constants.parameter = parameter;
+    command->u.root_constants.offset = offset;
+    command->u.root_constants.count = count;
+    if (count && !(command->u.root_constants.values = malloc(count * sizeof(UINT))))
+    { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+    if (count) memcpy(command->u.root_constants.values, data, count * sizeof(UINT));
+    list_mark_general(object, "root constants");
+    list_append_command(object, command);
+}
+
+static void list_general_address(struct gl_list *object, BOOL compute, UINT parameter,
+        D3D12_ROOT_PARAMETER_TYPE type, D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    struct gl_command *command;
+    HRESULT hr;
+    if (FAILED(hr = general_parameter_check(compute ? object->record_compute_root : object->record_root, parameter, type)))
+    { list_set_error(object, hr, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_ROOT_ADDRESS))) return;
+    command->u.root_address.compute = compute;
+    command->u.root_address.parameter = parameter;
+    command->u.root_address.address = address;
+    list_mark_general(object, "root descriptor");
+    list_append_command(object, command);
 }
 
 static void graphics_set_heaps(struct gl_graphics_bindings *bindings, ID3D12DescriptorHeap *const *heaps)
@@ -1669,6 +1823,585 @@ static void list_scan_upload_extents(struct gl_list *list, struct gl_upload_copi
     free(vertex_buffers);
 }
 
+/* The state of a list that the general executor is running. */
+struct general_exec
+{
+    struct d3d12_gl_device *device;
+    ID3D11DeviceContext *context;
+    ID3D11DeviceContext1 *context1;
+    struct d3d12_gl_general_arguments arguments[2];
+    struct d3d12_gl_general_pipeline *general;
+    ID3D12RootSignature *roots[2];
+    ID3D11RenderTargetView *rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    UINT rtv_count;
+    ID3D11DepthStencilView *dsv;
+    struct gl_upload_copies copies;
+    struct gl_vertex_binding vertex_buffers[32];
+    struct gl_index_binding index_buffer;
+    FLOAT blend_factor[4];
+    UINT stencil_ref;
+    D3D12_PRIMITIVE_TOPOLOGY topology;
+    D3D12_STREAM_OUTPUT_BUFFER_VIEW so_targets[D3D12_SO_BUFFER_SLOT_COUNT];
+    /* Set predication skips draws, dispatches, clears and copies. */
+    BOOL predicated;
+};
+
+static HRESULT general_read_address(struct general_exec *e, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 size, void *out)
+{
+    struct d3d12_gl_buffer_reference reference = {0};
+    HRESULT hr;
+
+    if (FAILED(hr = d3d12_gl_buffer_reference_acquire(e->device, address, &reference))) return hr;
+    hr = size > reference.size ? E_INVALIDARG : d3d12_gl_buffer_read(e->device, &reference, 0, size, out);
+    d3d12_gl_buffer_reference_release(&reference);
+    return hr;
+}
+
+static UINT topology_vertices(D3D12_PRIMITIVE_TOPOLOGY topology)
+{
+    switch (topology)
+    {
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: return 1;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ: return 2;
+        default: return 3;
+    }
+}
+
+/* Stream output: Direct3D 11 writes from the offset each buffer's filled size gives, and after the draw
+ * the primitives each stream wrote move the filled sizes on, as D3D12 keeps them in GPU memory. */
+struct so_draw
+{
+    ID3D11Query *queries[D3D11_SO_STREAM_COUNT];
+    UINT64 filled[D3D12_SO_BUFFER_SLOT_COUNT];
+    BOOL active;
+};
+
+static HRESULT so_begin(struct general_exec *e, struct so_draw *so)
+{
+    ID3D11Buffer *buffers[D3D12_SO_BUFFER_SLOT_COUNT] = {NULL};
+    UINT offsets[D3D12_SO_BUFFER_SLOT_COUNT] = {0}, i;
+    HRESULT hr = S_OK;
+
+    memset(so, 0, sizeof(*so));
+    if (!e->general->stream_output) return S_OK;
+    for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT && SUCCEEDED(hr); ++i)
+    {
+        const D3D12_STREAM_OUTPUT_BUFFER_VIEW *view = &e->so_targets[i];
+        struct d3d12_gl_buffer_reference reference = {0};
+
+        if (!view->BufferLocation) continue;
+        if (view->BufferFilledSizeLocation
+                && FAILED(hr = general_read_address(e, view->BufferFilledSizeLocation, sizeof(UINT64), &so->filled[i])))
+            break;
+        if (FAILED(hr = d3d12_gl_buffer_reference_acquire(e->device, view->BufferLocation, &reference))) break;
+        if ((buffers[i] = reference.buffer))
+        {
+            ID3D11Buffer_AddRef(buffers[i]);
+            offsets[i] = (UINT)(reference.offset + so->filled[i]);
+            so->active = TRUE;
+        }
+        else WARN("Stream-output buffer %u has no Direct3D 11 buffer.\n", i);
+        d3d12_gl_buffer_reference_release(&reference);
+    }
+    if (SUCCEEDED(hr) && so->active)
+    {
+        for (i = 0; i < D3D11_SO_STREAM_COUNT; ++i)
+        {
+            D3D11_QUERY_DESC desc = {D3D11_QUERY_SO_STATISTICS_STREAM0 + i * 2, 0};
+            if (FAILED(hr = ID3D11Device_CreateQuery(e->device->d3d11_device, &desc, &so->queries[i]))) break;
+            ID3D11DeviceContext_Begin(e->context, (ID3D11Asynchronous *)so->queries[i]);
+        }
+        ID3D11DeviceContext_SOSetTargets(e->context, D3D12_SO_BUFFER_SLOT_COUNT, buffers, offsets);
+    }
+    for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT; ++i) if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
+    return hr;
+}
+
+static HRESULT so_end(struct general_exec *e, struct so_draw *so)
+{
+    D3D11_QUERY_DATA_SO_STATISTICS statistics[D3D11_SO_STREAM_COUNT] = {{0}};
+    UINT vertices = e->general->so_vertices ? e->general->so_vertices : topology_vertices(e->topology), i;
+    HRESULT hr = S_OK;
+
+    if (!so->active) return S_OK;
+    for (i = 0; i < D3D11_SO_STREAM_COUNT; ++i)
+    {
+        if (!so->queries[i]) continue;
+        ID3D11DeviceContext_End(e->context, (ID3D11Asynchronous *)so->queries[i]);
+        while ((hr = ID3D11DeviceContext_GetData(e->context, (ID3D11Asynchronous *)so->queries[i],
+                &statistics[i], sizeof(statistics[i]), 0)) == S_FALSE) SwitchToThread();
+        ID3D11Query_Release(so->queries[i]);
+        if (FAILED(hr)) memset(&statistics[i], 0, sizeof(statistics[i]));
+    }
+    ID3D11DeviceContext_SOSetTargets(e->context, 0, NULL, NULL);
+    hr = S_OK;
+    for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT && SUCCEEDED(hr); ++i)
+    {
+        const D3D12_STREAM_OUTPUT_BUFFER_VIEW *view = &e->so_targets[i];
+        UINT64 filled;
+
+        if (!view->BufferLocation || !view->BufferFilledSizeLocation) continue;
+        filled = so->filled[i] + statistics[min(e->general->so_streams[i], D3D11_SO_STREAM_COUNT - 1)].NumPrimitivesWritten
+                * vertices * e->general->so_strides[i];
+        filled = min(filled, view->SizeInBytes);
+        hr = d3d12_gl_buffer_write(e->device, view->BufferFilledSizeLocation, &filled, sizeof(filled));
+    }
+    return hr;
+}
+
+static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UINT instances, UINT start,
+        INT base_vertex, UINT start_instance)
+{
+    struct d3d12_gl_general_writes writes;
+    struct so_draw so;
+    HRESULT hr;
+
+    ++d3d12_gl_perf.draws;
+    if (e->predicated) return S_OK;
+    if (!e->general || e->general->compute || !e->roots[0])
+    {
+        WARN("Draw without a graphics pipeline and root signature.\n");
+        return S_OK;
+    }
+    if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, e->general, d3d12_gl_root_general(e->roots[0]),
+            &e->arguments[0], e->rtvs, e->rtv_count, e->dsv, &writes)))
+    {
+        WARN("Binding the draw's resources failed, hr %#lx.\n", hr);
+        return hr;
+    }
+    if (FAILED(hr = so_begin(e, &so))) return hr;
+    if (indexed)
+        ID3D11DeviceContext_DrawIndexedInstanced(e->context, count, instances, start, base_vertex, start_instance);
+    else
+        ID3D11DeviceContext_DrawInstanced(e->context, count, instances, start, start_instance);
+    d3d12_gl_general_writes_finish(e->device, &writes);
+    if (FAILED(hr = so_end(e, &so))) return hr;
+    CMD_TRACE("general draw %u x %u (indexed %u, start %u, base %d, start instance %u).\n",
+            count, instances, indexed, start, base_vertex, start_instance);
+    return S_OK;
+}
+
+static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z)
+{
+    struct d3d12_gl_general_writes writes;
+    HRESULT hr;
+
+    if (e->predicated) return S_OK;
+    if (!e->general || !e->general->compute || !e->roots[1])
+    {
+        WARN("Dispatch without a compute pipeline and root signature.\n");
+        return S_OK;
+    }
+    if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, e->general, d3d12_gl_root_general(e->roots[1]),
+            &e->arguments[1], NULL, 0, NULL, &writes)))
+    {
+        WARN("Binding the dispatch's resources failed, hr %#lx.\n", hr);
+        return hr;
+    }
+    ID3D11DeviceContext_Dispatch(e->context, x, y, z);
+    d3d12_gl_general_writes_finish(e->device, &writes);
+    return S_OK;
+}
+
+/* Reads bytes of a buffer as the GPU would see them at this point of the list. */
+static HRESULT general_read(struct general_exec *e, ID3D12Resource *resource, UINT64 offset, UINT64 size, void *out)
+{
+    struct d3d12_gl_buffer_reference reference = {0};
+    HRESULT hr;
+
+    if (FAILED(hr = d3d12_gl_buffer_reference_acquire(e->device, ID3D12Resource_GetGPUVirtualAddress(resource) + offset,
+            &reference)))
+    {
+        WARN("No buffer at offset %s of %p (address %s), hr %#lx.\n", wine_dbgstr_longlong(offset), resource,
+                wine_dbgstr_longlong(ID3D12Resource_GetGPUVirtualAddress(resource)), hr);
+        return hr;
+    }
+    if (size > reference.size) hr = E_INVALIDARG;
+    else hr = d3d12_gl_buffer_read(e->device, &reference, 0, size, out);
+    if (FAILED(hr)) WARN("Reading %s bytes at offset %s of %p failed (%s bytes there), hr %#lx.\n",
+            wine_dbgstr_longlong(size), wine_dbgstr_longlong(offset), resource, wine_dbgstr_longlong(reference.size), hr);
+    d3d12_gl_buffer_reference_release(&reference);
+    return hr;
+}
+
+/* ExecuteIndirect: the argument buffer is read when the command runs, and each of its commands sets the
+ * arguments its signature names before drawing or dispatching. */
+static HRESULT general_indirect(struct general_exec *e, const struct gl_command *command)
+{
+    const D3D12_COMMAND_SIGNATURE_DESC *signature = d3d12_gl_command_signature_desc(command->u.indirect.signature);
+    const D3D12_INDIRECT_ARGUMENT_DESC *last = &signature->pArgumentDescs[signature->NumArgumentDescs - 1];
+    BOOL compute = last->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    UINT count = command->u.indirect.max_count, i, j, offset;
+    HRESULT hr = S_OK;
+    BYTE *data;
+
+    if (e->predicated || !count) return S_OK;
+    if (command->u.indirect.count)
+    {
+        UINT value;
+        if (FAILED(hr = general_read(e, command->u.indirect.count, command->u.indirect.count_offset, sizeof(value), &value)))
+            return hr;
+        count = min(count, value);
+        if (!count) return S_OK;
+    }
+    if (!(data = malloc((SIZE_T)count * signature->ByteStride))) return E_OUTOFMEMORY;
+    /* The last command needs only its own arguments, not the whole stride. */
+    for (i = 0, offset = 0; i < signature->NumArgumentDescs; ++i)
+        offset += d3d12_gl_indirect_argument_size(&signature->pArgumentDescs[i]);
+    hr = general_read(e, command->u.indirect.arguments, command->u.indirect.argument_offset,
+            (UINT64)(count - 1) * signature->ByteStride + offset, data);
+    for (i = 0; i < count && SUCCEEDED(hr); ++i)
+    {
+        const BYTE *arguments = data + (SIZE_T)i * signature->ByteStride;
+        for (j = 0, offset = 0; j < signature->NumArgumentDescs && SUCCEEDED(hr); ++j)
+        {
+            const D3D12_INDIRECT_ARGUMENT_DESC *argument = &signature->pArgumentDescs[j];
+            const BYTE *value = arguments + offset;
+            struct d3d12_gl_general_argument *root;
+
+            switch (argument->Type)
+            {
+                case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+                {
+                    D3D12_DRAW_ARGUMENTS draw;
+                    memcpy(&draw, value, sizeof(draw));
+                    hr = general_draw(e, FALSE, draw.VertexCountPerInstance, draw.InstanceCount,
+                            draw.StartVertexLocation, 0, draw.StartInstanceLocation);
+                    break;
+                }
+                case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+                {
+                    D3D12_DRAW_INDEXED_ARGUMENTS draw;
+                    memcpy(&draw, value, sizeof(draw));
+                    hr = general_draw(e, TRUE, draw.IndexCountPerInstance, draw.InstanceCount,
+                            draw.StartIndexLocation, draw.BaseVertexLocation, draw.StartInstanceLocation);
+                    break;
+                }
+                case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+                {
+                    D3D12_DISPATCH_ARGUMENTS dispatch;
+                    memcpy(&dispatch, value, sizeof(dispatch));
+                    hr = general_dispatch(e, dispatch.ThreadGroupCountX, dispatch.ThreadGroupCountY,
+                            dispatch.ThreadGroupCountZ);
+                    break;
+                }
+                case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+                {
+                    struct gl_command vertex = {NULL, GL_COMMAND_VERTEX_BUFFERS};
+                    struct gl_vertex_binding binding = {{0}};
+                    memcpy(&binding.view, value, sizeof(binding.view));
+                    vertex.u.vertex_buffers.start = argument->VertexBuffer.Slot;
+                    vertex.u.vertex_buffers.count = 1;
+                    vertex.u.vertex_buffers.bindings = &binding;
+                    if (binding.view.BufferLocation && FAILED(hr = d3d12_gl_buffer_reference_acquire(e->device,
+                            binding.view.BufferLocation, &binding.reference))) break;
+                    hr = execute_vertex_buffers(e->device, &vertex, e->vertex_buffers, &e->copies);
+                    d3d12_gl_buffer_reference_release(&binding.reference);
+                    break;
+                }
+                case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+                {
+                    struct gl_command index = {NULL, GL_COMMAND_INDEX_BUFFER};
+                    memcpy(&index.u.index_buffer.view, value, sizeof(index.u.index_buffer.view));
+                    if (index.u.index_buffer.view.BufferLocation && FAILED(hr = d3d12_gl_buffer_reference_acquire(
+                            e->device, index.u.index_buffer.view.BufferLocation, &index.u.index_buffer.reference))) break;
+                    hr = execute_index_buffer(e->device, &index, &e->index_buffer, &e->copies);
+                    d3d12_gl_buffer_reference_release(&index.u.index_buffer.reference);
+                    break;
+                }
+                case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+                    root = &e->arguments[compute].parameters[argument->Constant.RootParameterIndex];
+                    if (argument->Constant.DestOffsetIn32BitValues < ARRAY_SIZE(root->constants))
+                        memcpy(&root->constants[argument->Constant.DestOffsetIn32BitValues], value,
+                                min(argument->Constant.Num32BitValuesToSet,
+                                ARRAY_SIZE(root->constants) - argument->Constant.DestOffsetIn32BitValues) * sizeof(UINT));
+                    break;
+                case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+                    memcpy(&e->arguments[compute].parameters[argument->ConstantBufferView.RootParameterIndex].address,
+                            value, sizeof(D3D12_GPU_VIRTUAL_ADDRESS));
+                    break;
+                case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+                    memcpy(&e->arguments[compute].parameters[argument->ShaderResourceView.RootParameterIndex].address,
+                            value, sizeof(D3D12_GPU_VIRTUAL_ADDRESS));
+                    break;
+                case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                    memcpy(&e->arguments[compute].parameters[argument->UnorderedAccessView.RootParameterIndex].address,
+                            value, sizeof(D3D12_GPU_VIRTUAL_ADDRESS));
+                    break;
+                default:
+                    break;
+            }
+            if (FAILED(hr)) WARN("Indirect command %u, argument %u of type %#x failed, hr %#lx.\n", i, j, argument->Type, hr);
+            offset += d3d12_gl_indirect_argument_size(argument);
+        }
+    }
+    free(data);
+    return hr;
+}
+
+static HRESULT general_run(struct general_exec *e, const struct gl_command *commands);
+
+/* Runs a list on the general path: every pipeline in it has a general form, and descriptors and root
+ * arguments are bound before each draw or dispatch from the root signature's layout. */
+static HRESULT list_execute_general(struct gl_list *list)
+{
+    struct d3d12_gl_device *device = list->device;
+    struct general_exec *e;
+    HRESULT hr = S_OK;
+    UINT i;
+
+    CMD_TRACE("executing list %p on the general path.\n", list);
+    if (!(e = calloc(1, sizeof(*e)))) return E_OUTOFMEMORY;
+    e->device = device;
+    e->context = device->d3d11_context;
+    e->blend_factor[0] = e->blend_factor[1] = e->blend_factor[2] = e->blend_factor[3] = 1.0f;
+    ++d3d12_gl_perf.lists;
+    ID3D11DeviceContext_QueryInterface(e->context, &IID_ID3D11DeviceContext1, (void **)&e->context1);
+    ID3D11DeviceContext_ClearState(e->context);
+    device->vertex_resources_bound = device->pixel_resources_known = FALSE;
+    d3d12_gl_sync_upload_heaps(device);
+    hr = general_run(e, list->commands);
+    for (i = 0; i < e->copies.count; ++i) ID3D11Buffer_Release(e->copies.entries[i].buffer);
+    if (e->context1) ID3D11DeviceContext1_Release(e->context1);
+    free(e);
+    if (FAILED(hr)) return hr;
+    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+}
+
+static HRESULT general_run(struct general_exec *e, const struct gl_command *commands)
+{
+    struct d3d12_gl_device *device = e->device;
+    const struct gl_command *command;
+    HRESULT hr = S_OK;
+    UINT i;
+
+    for (command = commands; command && SUCCEEDED(hr); command = command->next)
+    {
+        ++d3d12_gl_perf.commands;
+        switch (command->type)
+        {
+            case GL_COMMAND_CLEAR_RTV:
+                if (command->u.clear.view && !e->predicated)
+                    ID3D11DeviceContext_ClearRenderTargetView(e->context, command->u.clear.view, command->u.clear.color);
+                break;
+            case GL_COMMAND_CLEAR_RTV_RECTS:
+            case GL_COMMAND_CLEAR_UAV:
+            {
+                const D3D11_RECT *rects = command->u.clear_view.rects;
+                if (e->predicated) break;
+                if (command->u.clear_view.rect_count || command->type == GL_COMMAND_CLEAR_RTV_RECTS)
+                {
+                    FLOAT color[4];
+                    for (i = 0; i < 4; ++i)
+                        color[i] = command->u.clear_view.uint ? (FLOAT)command->u.clear_view.values[i]
+                                : ((const FLOAT *)command->u.clear_view.values)[i];
+                    if (e->context1) ID3D11DeviceContext1_ClearView(e->context1,
+                            (ID3D11View *)command->u.clear_view.view, color, rects, command->u.clear_view.rect_count);
+                    else hr = E_NOTIMPL;
+                }
+                else if (command->u.clear_view.uint)
+                    ID3D11DeviceContext_ClearUnorderedAccessViewUint(e->context,
+                            (ID3D11UnorderedAccessView *)command->u.clear_view.view, command->u.clear_view.values);
+                else
+                    ID3D11DeviceContext_ClearUnorderedAccessViewFloat(e->context,
+                            (ID3D11UnorderedAccessView *)command->u.clear_view.view,
+                            (const FLOAT *)command->u.clear_view.values);
+                break;
+            }
+            case GL_COMMAND_CLEAR_DSV:
+                if (!e->predicated) ID3D11DeviceContext_ClearDepthStencilView(e->context, command->u.clear_depth.view,
+                        command->u.clear_depth.flags, command->u.clear_depth.depth, command->u.clear_depth.stencil);
+                break;
+            case GL_COMMAND_COPY_TEXTURE:
+                if (e->predicated) break;
+                hr = d3d12_gl_copy_texture(device, &command->u.copy.dst, command->u.copy.x,
+                        command->u.copy.y, command->u.copy.z, &command->u.copy.src,
+                        command->u.copy.has_box ? &command->u.copy.box : NULL);
+                d3d12_gl_resource_gpu_written(device, command->u.copy.dst.pResource);
+                break;
+            case GL_COMMAND_TRANSITION:
+                hr = d3d12_gl_transition_resource(device, &command->u.transition, TRUE);
+                break;
+            case GL_COMMAND_COPY_BUFFER:
+                if (e->predicated) break;
+                hr = d3d12_gl_copy_buffer(device, command->u.buffer_copy.dst,
+                        command->u.buffer_copy.dst_offset, command->u.buffer_copy.src,
+                        command->u.buffer_copy.src_offset, command->u.buffer_copy.size);
+                d3d12_gl_resource_gpu_written(device, command->u.buffer_copy.dst);
+                break;
+            case GL_COMMAND_COPY_RESOURCE:
+                if (e->predicated) break;
+                hr = d3d12_gl_copy_resource(device, command->u.buffer_copy.dst, command->u.buffer_copy.src, TRUE);
+                d3d12_gl_resource_gpu_written(device, command->u.buffer_copy.dst);
+                break;
+            case GL_COMMAND_RESOLVE:
+                if (e->predicated) break;
+                hr = d3d12_gl_resolve_subresource(device, command->u.resolve.dst,
+                        command->u.resolve.dst_sub, command->u.resolve.src, command->u.resolve.src_sub,
+                        command->u.resolve.format, TRUE);
+                d3d12_gl_resource_gpu_written(device, command->u.resolve.dst);
+                break;
+            case GL_COMMAND_UAV_BARRIER:
+                hr = d3d12_gl_uav_barrier(device, command->u.barrier_resource, TRUE);
+                break;
+            case GL_COMMAND_ALIASING_BARRIER:
+                hr = d3d12_gl_aliasing_barrier(device, command->u.aliasing.pResourceBefore,
+                        command->u.aliasing.pResourceAfter, TRUE);
+                break;
+            case GL_COMMAND_PIPELINE:
+                if (!(e->general = d3d12_gl_pipeline_general(command->u.pipeline)))
+                {
+                    WARN("Pipeline %p has no general form.\n", command->u.pipeline);
+                    hr = E_NOTIMPL;
+                    break;
+                }
+                ++d3d12_gl_perf.pipeline_binds;
+                d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                break;
+            case GL_COMMAND_ROOT:
+            case GL_COMMAND_COMPUTE_ROOT:
+                i = command->type == GL_COMMAND_COMPUTE_ROOT;
+                if (e->roots[i] != command->u.root) memset(&e->arguments[i], 0, sizeof(e->arguments[i]));
+                e->roots[i] = command->u.root;
+                break;
+            case GL_COMMAND_DESCRIPTOR_HEAPS:
+                break;
+            case GL_COMMAND_GRAPHICS_TABLE:
+            case GL_COMMAND_COMPUTE_TABLE:
+                i = command->type == GL_COMMAND_COMPUTE_TABLE;
+                e->arguments[i].parameters[command->u.table.parameter].table = command->u.table.handle;
+                break;
+            case GL_COMMAND_ROOT_TABLE:
+                e->arguments[!!command->u.root_table.compute].parameters[command->u.root_table.parameter].table
+                        = command->u.root_table.handle;
+                break;
+            case GL_COMMAND_GRAPHICS_CONSTANTS:
+                if (command->u.constants.count)
+                    memcpy(&e->arguments[0].parameters[command->u.constants.parameter].constants[command->u.constants.offset],
+                            command->u.constants.values, command->u.constants.count * sizeof(UINT));
+                break;
+            case GL_COMMAND_ROOT_CONSTANTS:
+                if (command->u.root_constants.count)
+                    memcpy(&e->arguments[!!command->u.root_constants.compute].parameters[command->u.root_constants.parameter]
+                            .constants[command->u.root_constants.offset], command->u.root_constants.values,
+                            command->u.root_constants.count * sizeof(UINT));
+                break;
+            case GL_COMMAND_GRAPHICS_CBV:
+                e->arguments[0].parameters[command->u.cbv.parameter].address = command->u.cbv.address;
+                break;
+            case GL_COMMAND_COMPUTE_UAV:
+                e->arguments[1].parameters[0].address = command->u.compute_uav.address;
+                break;
+            case GL_COMMAND_ROOT_ADDRESS:
+                e->arguments[!!command->u.root_address.compute].parameters[command->u.root_address.parameter].address
+                        = command->u.root_address.address;
+                break;
+            case GL_COMMAND_RENDER_TARGET:
+                memset(e->rtvs, 0, sizeof(e->rtvs));
+                e->rtv_count = command->u.render_targets.count;
+                memcpy(e->rtvs, command->u.render_targets.rtv, e->rtv_count * sizeof(*e->rtvs));
+                e->dsv = command->u.render_targets.dsv;
+                ID3D11DeviceContext_OMSetRenderTargets(e->context, e->rtv_count, e->rtvs, e->dsv);
+                break;
+            case GL_COMMAND_STENCIL_REF:
+                e->stencil_ref = command->u.stencil_ref;
+                if (e->general && !e->general->compute)
+                    ID3D11DeviceContext_OMSetDepthStencilState(e->context, e->general->depth, e->stencil_ref);
+                break;
+            case GL_COMMAND_BLEND_FACTOR:
+                memcpy(e->blend_factor, command->u.blend_factor, sizeof(e->blend_factor));
+                if (e->general && !e->general->compute)
+                    ID3D11DeviceContext_OMSetBlendState(e->context, e->general->blend, e->blend_factor,
+                            e->general->sample_mask);
+                break;
+            case GL_COMMAND_VIEWPORT:
+                ID3D11DeviceContext_RSSetViewports(e->context, 1, &command->u.viewport);
+                break;
+            case GL_COMMAND_VIEWPORTS:
+                ID3D11DeviceContext_RSSetViewports(e->context, command->u.viewports.count, command->u.viewports.viewports);
+                break;
+            case GL_COMMAND_SCISSOR:
+                ID3D11DeviceContext_RSSetScissorRects(e->context, 1, &command->u.scissor);
+                break;
+            case GL_COMMAND_SCISSORS:
+                ID3D11DeviceContext_RSSetScissorRects(e->context, command->u.scissors.count, command->u.scissors.rects);
+                break;
+            case GL_COMMAND_TOPOLOGY:
+                e->topology = command->u.topology;
+                ID3D11DeviceContext_IASetPrimitiveTopology(e->context, command->u.topology);
+                break;
+            case GL_COMMAND_SO_TARGETS:
+                for (i = 0; i < command->u.so_targets.count; ++i)
+                {
+                    if (command->u.so_targets.views) e->so_targets[command->u.so_targets.start + i] = command->u.so_targets.views[i];
+                    else memset(&e->so_targets[command->u.so_targets.start + i], 0, sizeof(*e->so_targets));
+                }
+                break;
+            case GL_COMMAND_VERTEX_BUFFERS:
+                hr = execute_vertex_buffers(device, command, e->vertex_buffers, &e->copies);
+                break;
+            case GL_COMMAND_INDEX_BUFFER:
+                hr = execute_index_buffer(device, command, &e->index_buffer, &e->copies);
+                break;
+            case GL_COMMAND_DRAW:
+                hr = general_draw(e, command->u.draw.indexed, command->u.draw.vertices, command->u.draw.instances,
+                        command->u.draw.start_vertex, command->u.draw.base_vertex, command->u.draw.start_instance);
+                break;
+            case GL_COMMAND_DISPATCH:
+                hr = general_dispatch(e, command->u.dispatch.x, command->u.dispatch.y, command->u.dispatch.z);
+                break;
+            case GL_COMMAND_INDIRECT:
+                hr = general_indirect(e, command);
+                break;
+            case GL_COMMAND_QUERY_BEGIN:
+                hr = d3d12_gl_query_begin(device, command->u.query.heap, command->u.query.type, command->u.query.index);
+                break;
+            case GL_COMMAND_QUERY_END:
+                hr = d3d12_gl_query_end(device, command->u.query.heap, command->u.query.type, command->u.query.index);
+                break;
+            case GL_COMMAND_QUERY_RESOLVE:
+                hr = d3d12_gl_query_resolve(device, command->u.query.heap, command->u.query.type, command->u.query.index,
+                        command->u.query.count, command->u.query.buffer, command->u.query.offset);
+                d3d12_gl_resource_gpu_written(device, command->u.query.buffer);
+                break;
+            case GL_COMMAND_BUNDLE:
+                /* A bundle runs in the calling list's state, and its changes stay. */
+                hr = general_run(e, ((struct gl_list *)command->u.bundle)->commands);
+                break;
+            case GL_COMMAND_CLEAR_STATE:
+                ID3D11DeviceContext_ClearState(e->context);
+                memset(e->arguments, 0, sizeof(e->arguments));
+                memset(e->roots, 0, sizeof(e->roots));
+                memset(e->rtvs, 0, sizeof(e->rtvs));
+                memset(e->vertex_buffers, 0, sizeof(e->vertex_buffers));
+                memset(&e->index_buffer, 0, sizeof(e->index_buffer));
+                memset(e->so_targets, 0, sizeof(e->so_targets));
+                e->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+                e->rtv_count = 0;
+                e->dsv = NULL;
+                e->stencil_ref = 0;
+                e->blend_factor[0] = e->blend_factor[1] = e->blend_factor[2] = e->blend_factor[3] = 1.0f;
+                e->general = command->u.pipeline ? d3d12_gl_pipeline_general(command->u.pipeline) : NULL;
+                if (e->general) d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                break;
+            case GL_COMMAND_PREDICATION:
+            {
+                UINT64 value;
+                if (!command->u.predication.buffer) { e->predicated = FALSE; break; }
+                if (FAILED(hr = general_read(e, command->u.predication.buffer, command->u.predication.offset,
+                        sizeof(value), &value))) break;
+                e->predicated = command->u.predication.op == D3D12_PREDICATION_OP_EQUAL_ZERO ? !value : !!value;
+                break;
+            }
+        }
+        if (FAILED(hr)) WARN("Command type %u failed during general execution, hr %#lx.\n", command->type, hr);
+    }
+    return hr;
+}
+
 static HRESULT list_execute(struct gl_list *list)
 {
     struct gl_command *command;
@@ -1688,6 +2421,7 @@ static HRESULT list_execute(struct gl_list *list)
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     HRESULT hr = S_OK;
     LONGLONG scan_start = d3d12_gl_perf_ticks();
+    if (list->general) return list_execute_general(list);
     CMD_TRACE("executing list %p.\n", list);
     list_scan_upload_extents(list, &copies);
     d3d12_gl_perf.scan_ticks += d3d12_gl_perf_ticks() - scan_start;
@@ -1791,6 +2525,12 @@ static HRESULT list_execute(struct gl_list *list)
                 CMD_TRACE("copy resource %p -> %p.\n", command->u.buffer_copy.src, command->u.buffer_copy.dst);
                 hr = d3d12_gl_copy_resource(list->device, command->u.buffer_copy.dst, command->u.buffer_copy.src, TRUE);
                 break;
+            case GL_COMMAND_RESOLVE:
+                CMD_TRACE("resolve %p/%u -> %p/%u.\n", command->u.resolve.src, command->u.resolve.src_sub,
+                        command->u.resolve.dst, command->u.resolve.dst_sub);
+                hr = d3d12_gl_resolve_subresource(list->device, command->u.resolve.dst, command->u.resolve.dst_sub,
+                        command->u.resolve.src, command->u.resolve.src_sub, command->u.resolve.format, TRUE);
+                break;
             case GL_COMMAND_UAV_BARRIER:
                 hr = d3d12_gl_uav_barrier(list->device, command->u.barrier_resource, TRUE);
                 break;
@@ -1851,6 +2591,10 @@ static HRESULT list_execute(struct gl_list *list)
                         command->u.draw.base_vertex, command->u.draw.instances, stencil_ref, hr);
                 target_dump(list->device, rtv, "draw");
                 break;
+            default:
+                /* The general executor runs every list that holds other commands. */
+                hr = E_NOTIMPL;
+                break;
         }
         if (FAILED(hr))
         {
@@ -1909,6 +2653,7 @@ static ULONG STDMETHODCALLTYPE queue_Release(ID3D12CommandQueue *This)
     if (!count)
     {
         ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+        d3d12_gl_private_destroy(This);
         free(object);
     }
     return count;
@@ -1956,7 +2701,7 @@ static HRESULT STDMETHODCALLTYPE queue_GetPrivateData(ID3D12CommandQueue *This,
         UINT *data_size,
         void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_get(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_SetPrivateData(ID3D12CommandQueue *This,
@@ -1964,21 +2709,20 @@ static HRESULT STDMETHODCALLTYPE queue_SetPrivateData(ID3D12CommandQueue *This,
         UINT data_size,
         const void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_SetPrivateDataInterface(ID3D12CommandQueue *This,
         REFGUID guid,
         const IUnknown *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_interface(This, guid, data);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_SetName(ID3D12CommandQueue *This,
         const WCHAR *name)
 {
-    TRACE("Object names are not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_name(This, name);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_GetDevice(ID3D12CommandQueue *This,
@@ -2280,16 +3024,14 @@ static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This,
 static HRESULT STDMETHODCALLTYPE queue_GetTimestampFrequency(ID3D12CommandQueue *This,
         UINT64 *frequency)
 {
-    FIXME("GPU timestamp frequency is not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_timestamp_frequency(((struct gl_queue *)This)->device, frequency);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_GetClockCalibration(ID3D12CommandQueue *This,
         UINT64 *gpu_timestamp,
         UINT64 *cpu_timestamp)
 {
-    FIXME("GPU clock calibration is not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_clock_calibration(((struct gl_queue *)This)->device, gpu_timestamp, cpu_timestamp);
 }
 
 static D3D12_COMMAND_QUEUE_DESC * STDMETHODCALLTYPE queue_GetDesc(ID3D12CommandQueue *This,
@@ -2356,9 +3098,10 @@ static ULONG STDMETHODCALLTYPE list_Release(ID3D12GraphicsCommandList *This)
         EnterCriticalSection(&object->device->mutex);
         if (object->recording) --object->allocator->recording;
         list_clear_commands(object);
-        ID3D12CommandAllocator_Release(&object->allocator->iface);
+        allocator_internal_release(object->allocator);
         LeaveCriticalSection(&object->device->mutex);
         ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+        d3d12_gl_private_destroy(This);
         free(object);
     }
     return count;
@@ -2369,7 +3112,7 @@ static HRESULT STDMETHODCALLTYPE list_GetPrivateData(ID3D12GraphicsCommandList *
         UINT *data_size,
         void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_get(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE list_SetPrivateData(ID3D12GraphicsCommandList *This,
@@ -2377,21 +3120,20 @@ static HRESULT STDMETHODCALLTYPE list_SetPrivateData(ID3D12GraphicsCommandList *
         UINT data_size,
         const void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE list_SetPrivateDataInterface(ID3D12GraphicsCommandList *This,
         REFGUID guid,
         const IUnknown *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_interface(This, guid, data);
 }
 
 static HRESULT STDMETHODCALLTYPE list_SetName(ID3D12GraphicsCommandList *This,
         const WCHAR *name)
 {
-    TRACE("Object names are not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_name(This, name);
 }
 
 static HRESULT STDMETHODCALLTYPE list_GetDevice(ID3D12GraphicsCommandList *This,
@@ -2404,7 +3146,7 @@ static HRESULT STDMETHODCALLTYPE list_GetDevice(ID3D12GraphicsCommandList *This,
 
 static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE list_GetType(ID3D12GraphicsCommandList *This)
 {
-    return D3D12_COMMAND_LIST_TYPE_DIRECT;
+    return ((struct gl_list *)This)->type;
 }
 
 static HRESULT STDMETHODCALLTYPE list_Close(ID3D12GraphicsCommandList *This)
@@ -2446,9 +3188,10 @@ static HRESULT STDMETHODCALLTYPE list_Reset(ID3D12GraphicsCommandList *This,
             initial->u.pipeline = initial_state;
             ID3D12PipelineState_AddRef(initial_state);
         }
+        if (next->type != object->type) { hr = E_INVALIDARG; goto done; }
         list_clear_commands(object);
-        ID3D12CommandAllocator_AddRef(allocator);
-        ID3D12CommandAllocator_Release(&object->allocator->iface);
+        allocator_internal_addref(next);
+        allocator_internal_release(object->allocator);
         object->allocator = next;
         object->generation = next->generation;
         ++next->recording;
@@ -2467,7 +3210,16 @@ done:
 static void STDMETHODCALLTYPE list_ClearState(ID3D12GraphicsCommandList *This,
         ID3D12PipelineState *pipeline_state)
 {
-    list_unsupported((struct gl_list *)This, "ClearState");
+    struct gl_list *object = (struct gl_list *)This;
+    struct gl_command *command;
+    if (pipeline_state && FAILED(d3d12_gl_pipeline_validate(object->device, pipeline_state)))
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_CLEAR_STATE))) return;
+    if ((command->u.pipeline = pipeline_state)) ID3D12PipelineState_AddRef(pipeline_state);
+    object->record_pipeline = pipeline_state;
+    object->record_root = object->record_compute_root = NULL;
+    list_mark_general(object, "state clear");
+    list_append_command(object, command);
 }
 
 static void STDMETHODCALLTYPE list_DrawInstanced(ID3D12GraphicsCommandList *This,
@@ -2481,7 +3233,13 @@ static void STDMETHODCALLTYPE list_DrawInstanced(ID3D12GraphicsCommandList *This
     command->u.draw.instances = instance_count;
     command->u.draw.start_vertex = start_vertex_location;
     command->u.draw.start_instance = start_instance_location;
-    if (FAILED(hr = list_draw_validate(object, command))) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (!object->general && FAILED(hr = list_draw_validate(object, command)))
+    {
+        /* A draw without a pipeline draws nothing; one with a tailored-only pipeline must pass its checks. */
+        if (object->record_pipeline && !d3d12_gl_pipeline_general(object->record_pipeline))
+        { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+        list_mark_general(object, "draw");
+    }
     list_append_command(object, command);
 }
 
@@ -2499,7 +3257,13 @@ static void STDMETHODCALLTYPE list_DrawIndexedInstanced(ID3D12GraphicsCommandLis
     command->u.draw.start_vertex = start_vertex_location;
     command->u.draw.base_vertex = base_vertex_location;
     command->u.draw.start_instance = start_instance_location;
-    if (FAILED(hr = list_draw_validate(object, command))) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (!object->general && FAILED(hr = list_draw_validate(object, command)))
+    {
+        /* A draw without a pipeline draws nothing; one with a tailored-only pipeline must pass its checks. */
+        if (object->record_pipeline && !d3d12_gl_pipeline_general(object->record_pipeline))
+        { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+        list_mark_general(object, "draw");
+    }
     list_append_command(object, command);
 }
 
@@ -2516,8 +3280,13 @@ static void STDMETHODCALLTYPE list_Dispatch(ID3D12GraphicsCommandList *This,
             || u > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
             || z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
         hr = E_INVALIDARG;
-    else hr = d3d12_gl_validate_dispatch(object->device, object->record_pipeline,
-            object->record_compute_root, object->record_uav);
+    else if (object->general || FAILED(d3d12_gl_validate_dispatch(object->device, object->record_pipeline,
+            object->record_compute_root, object->record_uav)))
+    {
+        hr = !object->record_pipeline || d3d12_gl_pipeline_general(object->record_pipeline) ? S_OK : E_INVALIDARG;
+        if (SUCCEEDED(hr)) list_mark_general(object, "dispatch");
+    }
+    else hr = S_OK;
     if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
     command->u.dispatch.x = x;
     command->u.dispatch.y = u;
@@ -2608,7 +3377,25 @@ static void STDMETHODCALLTYPE list_ResolveSubresource(ID3D12GraphicsCommandList 
         UINT src_sub_resource,
         DXGI_FORMAT format)
 {
-    list_unsupported((struct gl_list *)This, "ResolveSubresource");
+    struct gl_list *object = (struct gl_list *)This;
+    struct gl_command *command;
+    HRESULT hr;
+    if (!(command = list_new_command(object, GL_COMMAND_RESOLVE))) return;
+    if (FAILED(hr = d3d12_gl_resolve_subresource(object->device, dst_resource, dst_sub_resource,
+            src_resource, src_sub_resource, format, FALSE)))
+    {
+        free(command);
+        list_set_error(object, hr, __func__, __LINE__);
+        return;
+    }
+    ID3D12Resource_AddRef(dst_resource);
+    ID3D12Resource_AddRef(src_resource);
+    command->u.resolve.dst = dst_resource;
+    command->u.resolve.src = src_resource;
+    command->u.resolve.dst_sub = dst_sub_resource;
+    command->u.resolve.src_sub = src_sub_resource;
+    command->u.resolve.format = format;
+    list_append_command(object, command);
 }
 
 static void STDMETHODCALLTYPE list_IASetPrimitiveTopology(ID3D12GraphicsCommandList *This,
@@ -2616,11 +3403,11 @@ static void STDMETHODCALLTYPE list_IASetPrimitiveTopology(ID3D12GraphicsCommandL
 {
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
+    if (!(command = list_new_command(object, GL_COMMAND_TOPOLOGY))) return;
     if (primitive_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
             && primitive_topology != D3D_PRIMITIVE_TOPOLOGY_LINELIST
             && primitive_topology != D3D_PRIMITIVE_TOPOLOGY_POINTLIST)
-    { list_set_error(object, E_NOTIMPL, __func__, __LINE__); return; }
-    if (!(command = list_new_command(object, GL_COMMAND_TOPOLOGY))) return;
+        list_mark_general(object, "primitive topology");
     command->u.topology = object->record_topology = primitive_topology;
     list_append_command(object, command);
 }
@@ -2631,7 +3418,27 @@ static void STDMETHODCALLTYPE list_RSSetViewports(ID3D12GraphicsCommandList *Thi
 {
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
-    if (viewport_count != 1) { list_set_error(object, E_NOTIMPL, __func__, __LINE__); return; }
+    UINT i;
+    if (viewport_count > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE || (viewport_count && !viewports))
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (viewport_count != 1)
+    {
+        for (i = 0; i < viewport_count; ++i)
+            if (!(viewports[i].Width >= 0.0f && viewports[i].Height >= 0.0f
+                    && viewports[i].MinDepth >= 0.0f && viewports[i].MinDepth <= 1.0f
+                    && viewports[i].MaxDepth >= 0.0f && viewports[i].MaxDepth <= 1.0f))
+            { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+        if (!(command = list_new_command(object, GL_COMMAND_VIEWPORTS))) return;
+        if (viewport_count && !(command->u.viewports.viewports = calloc(viewport_count, sizeof(D3D11_VIEWPORT))))
+        { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+        command->u.viewports.count = viewport_count;
+        for (i = 0; i < viewport_count; ++i)
+            memcpy(&command->u.viewports.viewports[i], &viewports[i], sizeof(D3D11_VIEWPORT));
+        object->record_viewport = !!viewport_count;
+        list_mark_general(object, "viewport count");
+        list_append_command(object, command);
+        return;
+    }
     if (!viewports || !(viewports->Width >= 0.0f && viewports->Width <= D3D12_VIEWPORT_BOUNDS_MAX)
             || !(viewports->Height >= 0.0f && viewports->Height <= D3D12_VIEWPORT_BOUNDS_MAX)
             || !(viewports->TopLeftX >= D3D12_VIEWPORT_BOUNDS_MIN && viewports->TopLeftX <= D3D12_VIEWPORT_BOUNDS_MAX)
@@ -2656,7 +3463,20 @@ static void STDMETHODCALLTYPE list_RSSetScissorRects(ID3D12GraphicsCommandList *
 {
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
-    if (rect_count != 1) { list_set_error(object, E_NOTIMPL, __func__, __LINE__); return; }
+    if (rect_count > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE || (rect_count && !rects))
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (rect_count != 1)
+    {
+        if (!(command = list_new_command(object, GL_COMMAND_SCISSORS))) return;
+        if (rect_count && !(command->u.scissors.rects = calloc(rect_count, sizeof(RECT))))
+        { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+        command->u.scissors.count = rect_count;
+        if (rect_count) memcpy(command->u.scissors.rects, rects, rect_count * sizeof(RECT));
+        object->record_scissor = !!rect_count;
+        list_mark_general(object, "scissor count");
+        list_append_command(object, command);
+        return;
+    }
     if (!rects || rects->left > rects->right || rects->top > rects->bottom)
     { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
     if (!(command = list_new_command(object, GL_COMMAND_SCISSOR))) return;
@@ -2668,7 +3488,14 @@ static void STDMETHODCALLTYPE list_RSSetScissorRects(ID3D12GraphicsCommandList *
 static void STDMETHODCALLTYPE list_OMSetBlendFactor(ID3D12GraphicsCommandList *This,
         const FLOAT blend_factor[4])
 {
-    list_unsupported((struct gl_list *)This, "OMSetBlendFactor");
+    struct gl_list *object = (struct gl_list *)This;
+    struct gl_command *command;
+    if (!(command = list_new_command(object, GL_COMMAND_BLEND_FACTOR))) return;
+    if (blend_factor) memcpy(command->u.blend_factor, blend_factor, sizeof(command->u.blend_factor));
+    else command->u.blend_factor[0] = command->u.blend_factor[1] = command->u.blend_factor[2]
+            = command->u.blend_factor[3] = 1.0f;
+    list_mark_general(object, "blend factor");
+    list_append_command(object, command);
 }
 
 static void STDMETHODCALLTYPE list_OMSetStencilRef(ID3D12GraphicsCommandList *This,
@@ -2692,6 +3519,7 @@ static void STDMETHODCALLTYPE list_SetPipelineState(ID3D12GraphicsCommandList *T
     if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
     ID3D12PipelineState_AddRef(pipeline_state);
     command->u.pipeline = object->record_pipeline = pipeline_state;
+    if (!d3d12_gl_pipeline_tailored(pipeline_state)) list_mark_general(object, "general pipeline");
     list_append_command(object, command);
 }
 
@@ -2741,7 +3569,16 @@ static void STDMETHODCALLTYPE list_ResourceBarrier(ID3D12GraphicsCommandList *Th
 static void STDMETHODCALLTYPE list_ExecuteBundle(ID3D12GraphicsCommandList *This,
         ID3D12GraphicsCommandList *command_list)
 {
-    list_unsupported((struct gl_list *)This, "ExecuteBundle");
+    struct gl_list *object = (struct gl_list *)This, *bundle = (struct gl_list *)command_list;
+    struct gl_command *command;
+    if (!command_list || command_list->lpVtbl != &list_vtbl || bundle->type != D3D12_COMMAND_LIST_TYPE_BUNDLE
+            || object->type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_BUNDLE))) return;
+    command->u.bundle = command_list;
+    ID3D12GraphicsCommandList_AddRef(command_list);
+    list_mark_general(object, "bundle");
+    list_append_command(object, command);
 }
 
 static void STDMETHODCALLTYPE list_SetDescriptorHeaps(ID3D12GraphicsCommandList *This,
@@ -2796,6 +3633,7 @@ static void STDMETHODCALLTYPE list_SetComputeRootSignature(ID3D12GraphicsCommand
         memset(object->record_compute_bindings.set, 0, sizeof(object->record_compute_bindings.set));
     }
     command->u.root = object->record_compute_root = root_signature;
+    if (!d3d12_gl_root_tailored(root_signature)) list_mark_general(object, "general root signature");
     list_append_command(object, command);
 }
 
@@ -2815,6 +3653,7 @@ static void STDMETHODCALLTYPE list_SetGraphicsRootSignature(ID3D12GraphicsComman
         memset(object->record_arguments, 0, sizeof(object->record_arguments));
     }
     command->u.root = object->record_root = root_signature;
+    if (!d3d12_gl_root_tailored(root_signature)) list_mark_general(object, "general root signature");
     list_append_command(object, command);
 }
 
@@ -2826,13 +3665,25 @@ static void list_set_root_descriptor_table(struct gl_list *object, UINT root_par
     D3D12_DESCRIPTOR_HEAP_TYPE type;
     ID3D12DescriptorHeap *heap;
     HRESULT hr;
+    if (!d3d12_gl_root_tailored(compute ? object->record_compute_root : object->record_root))
+    {
+        list_general_table(object, compute, root_parameter_index, base_descriptor);
+        return;
+    }
     if (!(command = list_new_command(object, compute ? GL_COMMAND_COMPUTE_TABLE : GL_COMMAND_GRAPHICS_TABLE))) return;
     hr = d3d12_gl_graphics_table_validate(object->device,
             compute ? object->record_compute_root : object->record_root, root_parameter_index, &type);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
-    heap = bindings->heaps[type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0];
-    hr = d3d12_gl_descriptor_handle_validate(object->device, heap, type, base_descriptor);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (SUCCEEDED(hr))
+    {
+        heap = bindings->heaps[type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0];
+        hr = d3d12_gl_descriptor_handle_validate(object->device, heap, type, base_descriptor);
+    }
+    if (FAILED(hr))
+    {
+        free(command);
+        list_general_table(object, compute, root_parameter_index, base_descriptor);
+        return;
+    }
     ID3D12DescriptorHeap_AddRef(heap);
     command->u.table.heap = heap;
     command->u.table.parameter = root_parameter_index;
@@ -2860,7 +3711,7 @@ static void STDMETHODCALLTYPE list_SetComputeRoot32BitConstant(ID3D12GraphicsCom
         UINT data,
         UINT dst_offset)
 {
-    list_unsupported((struct gl_list *)This, "SetComputeRoot32BitConstant");
+    list_general_constants((struct gl_list *)This, TRUE, root_parameter_index, dst_offset, 1, &data);
 }
 
 static void STDMETHODCALLTYPE list_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This,
@@ -2877,7 +3728,7 @@ static void STDMETHODCALLTYPE list_SetComputeRoot32BitConstants(ID3D12GraphicsCo
         const void *data,
         UINT dst_offset)
 {
-    list_unsupported((struct gl_list *)This, "SetComputeRoot32BitConstants");
+    list_general_constants((struct gl_list *)This, TRUE, root_parameter_index, dst_offset, constant_count, data);
 }
 
 static void STDMETHODCALLTYPE list_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This,
@@ -2889,11 +3740,14 @@ static void STDMETHODCALLTYPE list_SetGraphicsRoot32BitConstants(ID3D12GraphicsC
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
     HRESULT hr;
-    if (!(command = list_new_command(object, GL_COMMAND_GRAPHICS_CONSTANTS))) return;
-    hr = d3d12_gl_root_constants_validate(object->device, object->record_root,
-            root_parameter_index, dst_offset, constant_count);
+    hr = d3d12_gl_root_tailored(object->record_root) ? d3d12_gl_root_constants_validate(object->device,
+            object->record_root, root_parameter_index, dst_offset, constant_count) : E_NOTIMPL;
     if (FAILED(hr) || (constant_count && !data))
-    { free(command); list_set_error(object, FAILED(hr) ? hr : E_INVALIDARG, __func__, __LINE__); return; }
+    {
+        list_general_constants(object, FALSE, root_parameter_index, dst_offset, constant_count, data);
+        return;
+    }
+    if (!(command = list_new_command(object, GL_COMMAND_GRAPHICS_CONSTANTS))) return;
     command->u.constants.parameter = root_parameter_index;
     command->u.constants.offset = dst_offset;
     command->u.constants.count = constant_count;
@@ -2911,7 +3765,7 @@ static void STDMETHODCALLTYPE list_SetComputeRootConstantBufferView(ID3D12Graphi
         UINT root_parameter_index,
         D3D12_GPU_VIRTUAL_ADDRESS address)
 {
-    list_unsupported((struct gl_list *)This, "SetComputeRootConstantBufferView");
+    list_general_address((struct gl_list *)This, TRUE, root_parameter_index, D3D12_ROOT_PARAMETER_TYPE_CBV, address);
 }
 
 static void STDMETHODCALLTYPE list_SetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList *This,
@@ -2921,11 +3775,17 @@ static void STDMETHODCALLTYPE list_SetGraphicsRootConstantBufferView(ID3D12Graph
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
     HRESULT hr;
+    if (!d3d12_gl_root_tailored(object->record_root)
+            || FAILED(d3d12_gl_root_cbv_validate(object->device, object->record_root, root_parameter_index)))
+    {
+        list_general_address(object, FALSE, root_parameter_index, D3D12_ROOT_PARAMETER_TYPE_CBV, address);
+        return;
+    }
     if (!(command = list_new_command(object, GL_COMMAND_GRAPHICS_CBV))) return;
-    hr = d3d12_gl_root_cbv_validate(object->device, object->record_root, root_parameter_index);
-    if (SUCCEEDED(hr)) hr = d3d12_gl_buffer_reference_acquire(object->device, address, &command->u.cbv.reference);
+    hr = d3d12_gl_buffer_reference_acquire(object->device, address, &command->u.cbv.reference);
     if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
     command->u.cbv.parameter = root_parameter_index;
+    command->u.cbv.address = address;
     object->record_arguments[root_parameter_index].cbv = command->u.cbv.reference;
     list_append_command(object, command);
 }
@@ -2934,14 +3794,14 @@ static void STDMETHODCALLTYPE list_SetComputeRootShaderResourceView(ID3D12Graphi
         UINT root_parameter_index,
         D3D12_GPU_VIRTUAL_ADDRESS address)
 {
-    list_unsupported((struct gl_list *)This, "SetComputeRootShaderResourceView");
+    list_general_address((struct gl_list *)This, TRUE, root_parameter_index, D3D12_ROOT_PARAMETER_TYPE_SRV, address);
 }
 
 static void STDMETHODCALLTYPE list_SetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList *This,
         UINT root_parameter_index,
         D3D12_GPU_VIRTUAL_ADDRESS address)
 {
-    list_unsupported((struct gl_list *)This, "SetGraphicsRootShaderResourceView");
+    list_general_address((struct gl_list *)This, FALSE, root_parameter_index, D3D12_ROOT_PARAMETER_TYPE_SRV, address);
 }
 
 static void STDMETHODCALLTYPE list_SetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList *This,
@@ -2951,9 +3811,15 @@ static void STDMETHODCALLTYPE list_SetComputeRootUnorderedAccessView(ID3D12Graph
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
     HRESULT hr;
+    if (!d3d12_gl_root_tailored(object->record_compute_root)
+            || FAILED(d3d12_gl_compute_root_validate(object->device, object->record_compute_root, root_parameter_index)))
+    {
+        list_general_address(object, TRUE, root_parameter_index, D3D12_ROOT_PARAMETER_TYPE_UAV, address);
+        return;
+    }
     if (!(command = list_new_command(object, GL_COMMAND_COMPUTE_UAV))) return;
-    hr = d3d12_gl_compute_root_validate(object->device, object->record_compute_root, root_parameter_index);
-    if (SUCCEEDED(hr)) hr = d3d12_gl_uav_acquire_with_reference(object->device, address,
+    command->u.compute_uav.address = address;
+    hr = d3d12_gl_uav_acquire_with_reference(object->device, address,
             &command->u.compute_uav.view, &command->u.compute_uav.reference);
     if (FAILED(hr))
     {
@@ -2971,7 +3837,7 @@ static void STDMETHODCALLTYPE list_SetGraphicsRootUnorderedAccessView(ID3D12Grap
         UINT root_parameter_index,
         D3D12_GPU_VIRTUAL_ADDRESS address)
 {
-    list_unsupported((struct gl_list *)This, "SetGraphicsRootUnorderedAccessView");
+    list_general_address((struct gl_list *)This, FALSE, root_parameter_index, D3D12_ROOT_PARAMETER_TYPE_UAV, address);
 }
 
 static void STDMETHODCALLTYPE list_IASetIndexBuffer(ID3D12GraphicsCommandList *This,
@@ -3048,7 +3914,18 @@ static void STDMETHODCALLTYPE list_SOSetTargets(ID3D12GraphicsCommandList *This,
         UINT view_count,
         const D3D12_STREAM_OUTPUT_BUFFER_VIEW *views)
 {
-    list_unsupported((struct gl_list *)This, "SOSetTargets");
+    struct gl_list *object = (struct gl_list *)This;
+    struct gl_command *command;
+    if (start_slot >= D3D12_SO_BUFFER_SLOT_COUNT || view_count > D3D12_SO_BUFFER_SLOT_COUNT - start_slot)
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_SO_TARGETS))) return;
+    command->u.so_targets.start = start_slot;
+    command->u.so_targets.count = view_count;
+    if (view_count && !(command->u.so_targets.views = calloc(view_count, sizeof(*views))))
+    { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+    if (view_count && views) memcpy(command->u.so_targets.views, views, view_count * sizeof(*views));
+    list_mark_general(object, "stream output");
+    list_append_command(object, command);
 }
 
 static void STDMETHODCALLTYPE list_OMSetRenderTargets(ID3D12GraphicsCommandList *This,
@@ -3135,14 +4012,92 @@ static void STDMETHODCALLTYPE list_ClearRenderTargetView(ID3D12GraphicsCommandLi
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
     HRESULT hr;
-    if (!color) { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
-    if (rect_count) { list_set_error(object, E_NOTIMPL, __func__, __LINE__); return; }
+    if (!color || (rect_count && !rects)) { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (rect_count)
+    {
+        if (!(command = list_new_command(object, GL_COMMAND_CLEAR_RTV_RECTS))) return;
+        EnterCriticalSection(&object->device->mutex);
+        hr = d3d12_gl_rtv_acquire(object->device, rtv, (ID3D11RenderTargetView **)&command->u.clear_view.view);
+        LeaveCriticalSection(&object->device->mutex);
+        if (SUCCEEDED(hr) && !(command->u.clear_view.rects = calloc(rect_count, sizeof(RECT)))) hr = E_OUTOFMEMORY;
+        if (FAILED(hr))
+        {
+            if (command->u.clear_view.view) IUnknown_Release(command->u.clear_view.view);
+            free(command);
+            list_set_error(object, hr, __func__, __LINE__);
+            return;
+        }
+        memcpy(command->u.clear_view.values, color, sizeof(command->u.clear_view.values));
+        memcpy(command->u.clear_view.rects, rects, rect_count * sizeof(RECT));
+        command->u.clear_view.rect_count = rect_count;
+        list_mark_general(object, "clear rectangles");
+        list_append_command(object, command);
+        return;
+    }
     if (!(command = list_new_command(object, GL_COMMAND_CLEAR_RTV))) return;
     EnterCriticalSection(&object->device->mutex);
     hr = d3d12_gl_rtv_acquire(object->device, rtv, &command->u.clear.view);
     LeaveCriticalSection(&object->device->mutex);
     if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
     memcpy(command->u.clear.color, color, sizeof(command->u.clear.color));
+    list_append_command(object, command);
+}
+
+static void list_query(struct gl_list *object, enum gl_command_type type, ID3D12QueryHeap *heap,
+        D3D12_QUERY_TYPE query_type, UINT index, UINT count, ID3D12Resource *buffer, UINT64 offset)
+{
+    struct gl_command *command;
+    HRESULT hr;
+    if (type == GL_COMMAND_QUERY_RESOLVE)
+        hr = d3d12_gl_query_resolve_validate(object->device, heap, query_type, index, count, buffer, offset);
+    else hr = d3d12_gl_query_validate(object->device, heap, query_type, index, 1, type == GL_COMMAND_QUERY_BEGIN);
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, type))) return;
+    command->u.query.heap = heap;
+    ID3D12QueryHeap_AddRef(heap);
+    command->u.query.type = query_type;
+    command->u.query.index = index;
+    command->u.query.count = count;
+    if ((command->u.query.buffer = buffer)) ID3D12Resource_AddRef(buffer);
+    command->u.query.offset = offset;
+    list_mark_general(object, "queries");
+    list_append_command(object, command);
+}
+
+static void list_clear_uav(struct gl_list *object, D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle,
+        ID3D12Resource *resource, const void *values, BOOL uint, UINT rect_count, const D3D12_RECT *rects)
+{
+    struct d3d12_gl_descriptor_value value = {0};
+    struct gl_command *command;
+    HRESULT hr;
+    if (!values || (rect_count && !rects)) { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (FAILED(hr = d3d12_gl_descriptor_read(object->device, gpu_handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &value)))
+    { list_set_error(object, hr, __func__, __LINE__); return; }
+    if (value.type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV || value.null || !value.object)
+    {
+        d3d12_gl_descriptor_value_cleanup(&value);
+        list_set_error(object, E_INVALIDARG, __func__, __LINE__);
+        return;
+    }
+    if (!(command = list_new_command(object, GL_COMMAND_CLEAR_UAV))) { d3d12_gl_descriptor_value_cleanup(&value); return; }
+    command->u.clear_view.view = value.object;
+    IUnknown_AddRef(value.object);
+    d3d12_gl_descriptor_value_cleanup(&value);
+    command->u.clear_view.uint = uint;
+    memcpy(command->u.clear_view.values, values, sizeof(command->u.clear_view.values));
+    if (rect_count)
+    {
+        if (!(command->u.clear_view.rects = calloc(rect_count, sizeof(RECT))))
+        {
+            IUnknown_Release(command->u.clear_view.view);
+            free(command);
+            list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__);
+            return;
+        }
+        memcpy(command->u.clear_view.rects, rects, rect_count * sizeof(RECT));
+        command->u.clear_view.rect_count = rect_count;
+    }
+    list_mark_general(object, "UAV clear");
     list_append_command(object, command);
 }
 
@@ -3154,7 +4109,7 @@ static void STDMETHODCALLTYPE list_ClearUnorderedAccessViewUint(ID3D12GraphicsCo
         UINT rect_count,
         const D3D12_RECT *rects)
 {
-    list_unsupported((struct gl_list *)This, "ClearUnorderedAccessViewUint");
+    list_clear_uav((struct gl_list *)This, gpu_handle, resource, values, TRUE, rect_count, rects);
 }
 
 static void STDMETHODCALLTYPE list_ClearUnorderedAccessViewFloat(ID3D12GraphicsCommandList *This,
@@ -3165,14 +4120,16 @@ static void STDMETHODCALLTYPE list_ClearUnorderedAccessViewFloat(ID3D12GraphicsC
         UINT rect_count,
         const D3D12_RECT *rects)
 {
-    list_unsupported((struct gl_list *)This, "ClearUnorderedAccessViewFloat");
+    list_clear_uav((struct gl_list *)This, gpu_handle, resource, values, FALSE, rect_count, rects);
 }
 
 static void STDMETHODCALLTYPE list_DiscardResource(ID3D12GraphicsCommandList *This,
         ID3D12Resource *resource,
         const D3D12_DISCARD_REGION *region)
 {
-    list_unsupported((struct gl_list *)This, "DiscardResource");
+    struct gl_list *object = (struct gl_list *)This;
+    /* Discarded contents are undefined, so keeping them is a valid discard. */
+    if (!object->recording) list_set_error(object, E_FAIL, __func__, __LINE__);
 }
 
 static void STDMETHODCALLTYPE list_BeginQuery(ID3D12GraphicsCommandList *This,
@@ -3180,7 +4137,7 @@ static void STDMETHODCALLTYPE list_BeginQuery(ID3D12GraphicsCommandList *This,
         D3D12_QUERY_TYPE type,
         UINT index)
 {
-    list_unsupported((struct gl_list *)This, "BeginQuery");
+    list_query((struct gl_list *)This, GL_COMMAND_QUERY_BEGIN, heap, type, index, 1, NULL, 0);
 }
 
 static void STDMETHODCALLTYPE list_EndQuery(ID3D12GraphicsCommandList *This,
@@ -3188,7 +4145,7 @@ static void STDMETHODCALLTYPE list_EndQuery(ID3D12GraphicsCommandList *This,
         D3D12_QUERY_TYPE type,
         UINT index)
 {
-    list_unsupported((struct gl_list *)This, "EndQuery");
+    list_query((struct gl_list *)This, GL_COMMAND_QUERY_END, heap, type, index, 1, NULL, 0);
 }
 
 static void STDMETHODCALLTYPE list_ResolveQueryData(ID3D12GraphicsCommandList *This,
@@ -3199,7 +4156,8 @@ static void STDMETHODCALLTYPE list_ResolveQueryData(ID3D12GraphicsCommandList *T
         ID3D12Resource *dst_buffer,
         UINT64 aligned_dst_buffer_offset)
 {
-    list_unsupported((struct gl_list *)This, "ResolveQueryData");
+    list_query((struct gl_list *)This, GL_COMMAND_QUERY_RESOLVE, heap, type, start_index, query_count,
+            dst_buffer, aligned_dst_buffer_offset);
 }
 
 static void STDMETHODCALLTYPE list_SetPredication(ID3D12GraphicsCommandList *This,
@@ -3207,7 +4165,17 @@ static void STDMETHODCALLTYPE list_SetPredication(ID3D12GraphicsCommandList *Thi
         UINT64 aligned_buffer_offset,
         D3D12_PREDICATION_OP operation)
 {
-    list_unsupported((struct gl_list *)This, "SetPredication");
+    struct gl_list *object = (struct gl_list *)This;
+    struct gl_command *command;
+    if (buffer && (aligned_buffer_offset % 8 || (operation != D3D12_PREDICATION_OP_EQUAL_ZERO
+            && operation != D3D12_PREDICATION_OP_NOT_EQUAL_ZERO)))
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_PREDICATION))) return;
+    if ((command->u.predication.buffer = buffer)) ID3D12Resource_AddRef(buffer);
+    command->u.predication.offset = aligned_buffer_offset;
+    command->u.predication.op = operation;
+    list_mark_general(object, "predication");
+    list_append_command(object, command);
 }
 
 static void STDMETHODCALLTYPE list_SetMarker(ID3D12GraphicsCommandList *This,
@@ -3248,7 +4216,21 @@ static void STDMETHODCALLTYPE list_ExecuteIndirect(ID3D12GraphicsCommandList *Th
         ID3D12Resource *count_buffer,
         UINT64 count_buffer_offset)
 {
-    list_unsupported((struct gl_list *)This, "ExecuteIndirect");
+    struct gl_list *object = (struct gl_list *)This;
+    struct gl_command *command;
+    if (!d3d12_gl_command_signature_desc(command_signature) || !arg_buffer)
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    if (!(command = list_new_command(object, GL_COMMAND_INDIRECT))) return;
+    command->u.indirect.signature = command_signature;
+    d3d12_gl_command_signature_internal_addref(command_signature);
+    command->u.indirect.max_count = max_command_count;
+    command->u.indirect.arguments = arg_buffer;
+    ID3D12Resource_AddRef(arg_buffer);
+    command->u.indirect.argument_offset = arg_buffer_offset;
+    if ((command->u.indirect.count = count_buffer)) ID3D12Resource_AddRef(count_buffer);
+    command->u.indirect.count_offset = count_buffer_offset;
+    list_mark_general(object, "indirect execution");
+    list_append_command(object, command);
 }
 
 static const ID3D12GraphicsCommandListVtbl list_vtbl =
@@ -3340,16 +4322,32 @@ static ULONG STDMETHODCALLTYPE allocator_AddRef(ID3D12CommandAllocator *This)
     return InterlockedIncrement(&object->refcount);
 }
 
+static void allocator_destroy(struct gl_allocator *object)
+{
+    ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+    d3d12_gl_private_destroy(&object->iface);
+    free(object);
+}
+
 static ULONG STDMETHODCALLTYPE allocator_Release(ID3D12CommandAllocator *This)
 {
     struct gl_allocator *object = (struct gl_allocator *)This;
     ULONG count = InterlockedDecrement(&object->refcount);
-    if (!count)
-    {
-        ID3D12Device2_Release(&object->device->ID3D12Device_iface);
-        free(object);
-    }
+    if (!count && !InterlockedCompareExchange(&object->internal_refcount, 0, 0))
+        allocator_destroy(object);
     return count;
+}
+
+static void allocator_internal_addref(struct gl_allocator *object)
+{
+    InterlockedIncrement(&object->internal_refcount);
+}
+
+static void allocator_internal_release(struct gl_allocator *object)
+{
+    if (!InterlockedDecrement(&object->internal_refcount)
+            && !InterlockedCompareExchange(&object->refcount, 0, 0))
+        allocator_destroy(object);
 }
 
 static HRESULT STDMETHODCALLTYPE allocator_GetPrivateData(ID3D12CommandAllocator *This,
@@ -3357,7 +4355,7 @@ static HRESULT STDMETHODCALLTYPE allocator_GetPrivateData(ID3D12CommandAllocator
         UINT *data_size,
         void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_get(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE allocator_SetPrivateData(ID3D12CommandAllocator *This,
@@ -3365,21 +4363,20 @@ static HRESULT STDMETHODCALLTYPE allocator_SetPrivateData(ID3D12CommandAllocator
         UINT data_size,
         const void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE allocator_SetPrivateDataInterface(ID3D12CommandAllocator *This,
         REFGUID guid,
         const IUnknown *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_interface(This, guid, data);
 }
 
 static HRESULT STDMETHODCALLTYPE allocator_SetName(ID3D12CommandAllocator *This,
         const WCHAR *name)
 {
-    TRACE("Object names are not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_name(This, name);
 }
 
 static HRESULT STDMETHODCALLTYPE allocator_GetDevice(ID3D12CommandAllocator *This,
@@ -3459,6 +4456,7 @@ static ULONG STDMETHODCALLTYPE fence_Release(ID3D12Fence *This)
         }
         DeleteCriticalSection(&object->mutex);
         ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+        d3d12_gl_private_destroy(This);
         free(object);
     }
     return count;
@@ -3469,7 +4467,7 @@ static HRESULT STDMETHODCALLTYPE fence_GetPrivateData(ID3D12Fence *This,
         UINT *data_size,
         void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_get(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE fence_SetPrivateData(ID3D12Fence *This,
@@ -3477,21 +4475,20 @@ static HRESULT STDMETHODCALLTYPE fence_SetPrivateData(ID3D12Fence *This,
         UINT data_size,
         const void *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set(This, guid, data_size, data);
 }
 
 static HRESULT STDMETHODCALLTYPE fence_SetPrivateDataInterface(ID3D12Fence *This,
         REFGUID guid,
         const IUnknown *data)
 {
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_interface(This, guid, data);
 }
 
 static HRESULT STDMETHODCALLTYPE fence_SetName(ID3D12Fence *This,
         const WCHAR *name)
 {
-    TRACE("Object names are not implemented.\n");
-    return E_NOTIMPL;
+    return d3d12_gl_private_set_name(This, name);
 }
 
 static HRESULT STDMETHODCALLTYPE fence_GetDevice(ID3D12Fence *This,
@@ -3606,15 +4603,18 @@ HRESULT d3d12_gl_queue_create(struct d3d12_gl_device *device,
     HRESULT hr;
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!desc || desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT
-            || desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL
-            || desc->Flags || desc->NodeMask > 1) return E_INVALIDARG;
+    /* Every queue runs its lists on the one Direct3D 11 context, in submission order. */
+    if (!desc || (desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT && desc->Type != D3D12_COMMAND_LIST_TYPE_COMPUTE
+            && desc->Type != D3D12_COMMAND_LIST_TYPE_COPY)
+            || (desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+            || (desc->Flags & ~D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT) || desc->NodeMask > 1) return E_INVALIDARG;
     if (!(object = calloc(1, sizeof(*object)))) return E_OUTOFMEMORY;
     object->iface.lpVtbl = &queue_vtbl;
     object->swapchain_factory_iface.lpVtbl = &swapchain_factory_vtbl;
     object->refcount = 1;
     object->device = device;
     object->desc = *desc;
+    object->desc.NodeMask = 1;
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
     hr = ID3D12CommandQueue_QueryInterface(&object->iface, iid, out);
     ID3D12CommandQueue_Release(&object->iface);
@@ -3657,10 +4657,12 @@ HRESULT d3d12_gl_allocator_create(struct d3d12_gl_device *device,
     HRESULT hr;
     if (!out) return E_POINTER;
     *out = NULL;
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_INVALIDARG;
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_BUNDLE
+            && type != D3D12_COMMAND_LIST_TYPE_COMPUTE && type != D3D12_COMMAND_LIST_TYPE_COPY) return E_INVALIDARG;
     if (!(object = calloc(1, sizeof(*object)))) return E_OUTOFMEMORY;
     object->iface.lpVtbl = &allocator_vtbl;
     object->refcount = 1;
+    object->type = type;
     object->device = device;
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
     hr = ID3D12CommandAllocator_QueryInterface(&object->iface, iid, out);
@@ -3677,8 +4679,8 @@ HRESULT d3d12_gl_list_create(struct d3d12_gl_device *device,
     HRESULT hr;
     if (!out) return E_POINTER;
     *out = NULL;
-    if (node_mask > 1 || type != D3D12_COMMAND_LIST_TYPE_DIRECT || !allocator
-            || allocator->lpVtbl != &allocator_vtbl || arena->device != device) return E_INVALIDARG;
+    if (node_mask > 1 || !allocator || allocator->lpVtbl != &allocator_vtbl || arena->device != device
+            || arena->type != type) return E_INVALIDARG;
     if (pipeline && FAILED(hr = d3d12_gl_pipeline_validate(device, pipeline))) return hr;
     if (!(object = calloc(1, sizeof(*object)))) return E_OUTOFMEMORY;
     EnterCriticalSection(&device->mutex);
@@ -3695,9 +4697,10 @@ HRESULT d3d12_gl_list_create(struct d3d12_gl_device *device,
     object->refcount = 1;
     object->device = device;
     object->allocator = arena;
+    object->type = type;
     object->recording = TRUE;
     object->tail = &object->commands;
-    ID3D12CommandAllocator_AddRef(allocator);
+    allocator_internal_addref(arena);
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
     if (pipeline) ID3D12GraphicsCommandList_SetPipelineState(&object->iface, pipeline);
     hr = object->error;

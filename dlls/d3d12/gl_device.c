@@ -165,7 +165,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
             memset(data, 0, sizeof(*data));
             data->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_1;
-            data->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_1;
+            data->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
             data->MaxGPUVirtualAddressBitsPerResource = 40;
             return S_OK;
         }
@@ -255,21 +255,37 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
         case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS:
         {
             D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS *data = feature_data;
+            UINT levels = 0;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
-            data->NumQualityLevels = data->SampleCount == 1 && !data->Flags
-                    && d3d12_gl_texture_format_info(data->Format, &depth, &compressed, &integer);
+            data->NumQualityLevels = 0;
+            if (!data->SampleCount || data->SampleCount > 32 || (data->SampleCount & (data->SampleCount - 1)))
+                return E_FAIL;
+            /* One sample is one quality level for every format; more come from the Direct3D 11 device. No
+             * tiled resources. */
+            if (data->SampleCount == 1)
+                data->NumQualityLevels = 1;
+            else if (!(data->Flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE)
+                    && data->Format != DXGI_FORMAT_UNKNOWN
+                    && SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(device->d3d11_device, data->Format,
+                    data->SampleCount, &levels)))
+                data->NumQualityLevels = levels;
             return S_OK;
         }
         case D3D12_FEATURE_FORMAT_INFO:
         {
             D3D12_FEATURE_DATA_FORMAT_INFO *data = feature_data;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
-            if (!d3d12_gl_texture_format_info(data->Format, &depth, &compressed, &integer)
-                    && !d3d12_gl_vertex_format_supported(data->Format)) return E_INVALIDARG;
+            /* A property of the format, whether the device supports it or not: every DXGI format but
+             * R1_UNORM (and values past the last) has one. Depth-stencil formats and the planar video formats
+             * have two planes. */
+            if (data->Format == DXGI_FORMAT_R1_UNORM || data->Format > DXGI_FORMAT_B4G4R4A4_UNORM) return E_INVALIDARG;
             switch (data->Format)
             {
                 case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+                case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
                 case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT:
+                case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+                case DXGI_FORMAT_NV12: case DXGI_FORMAT_P010: case DXGI_FORMAT_P016: case DXGI_FORMAT_NV11:
                     data->PlaneCount = 2;
                     break;
                 default:
@@ -289,6 +305,10 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
         {
             D3D12_FEATURE_DATA_SHADER_MODEL *data = feature_data;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            /* The value asked about must be a shader model: 5.1, or 6.0 to 6.9. */
+            if (data->HighestShaderModel != D3D_SHADER_MODEL_5_1
+                    && (data->HighestShaderModel < D3D_SHADER_MODEL_6_0 || data->HighestShaderModel > 0x69))
+                return E_INVALIDARG;
             data->HighestShaderModel = min(data->HighestShaderModel, D3D_SHADER_MODEL_5_1);
             return S_OK;
         }
@@ -459,8 +479,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE gl_device_GetResourceA
 static D3D12_HEAP_PROPERTIES * STDMETHODCALLTYPE gl_device_GetCustomHeapProperties(ID3D12Device2 *iface,
         D3D12_HEAP_PROPERTIES *heap_properties, UINT node_mask, D3D12_HEAP_TYPE heap_type)
 {
-    FIXME("Resource heaps are not implemented.\n");
-    memset(heap_properties, 0, sizeof(*heap_properties));
+    d3d12_gl_custom_heap_properties(impl_from_ID3D12Device(iface), heap_type, heap_properties);
     return heap_properties;
 }
 
@@ -526,9 +545,8 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateReservedResource(ID3D12Device2 
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID iid, void **resource)
 {
-    FIXME("CreateReservedResource is not implemented.\n");
-    if (resource) *resource = NULL;
-    return E_NOTIMPL;
+    return log_creation_result(__func__, d3d12_gl_reserved_resource_create(impl_from_ID3D12Device(iface),
+            desc, initial_state, optimized_clear_value, iid, resource));
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_CreateSharedHandle(ID3D12Device2 *iface,
@@ -559,15 +577,16 @@ static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandleByName(ID3D12Device2 
 static HRESULT STDMETHODCALLTYPE gl_device_MakeResident(ID3D12Device2 *iface,
         UINT object_count, ID3D12Pageable * const *objects)
 {
-    FIXME("MakeResident is not implemented.\n");
-    return E_NOTIMPL;
+    /* Every object stays resident. */
+    TRACE("object count %u.\n", object_count);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_Evict(ID3D12Device2 *iface,
         UINT object_count, ID3D12Pageable * const *objects)
 {
-    FIXME("Evict is not implemented.\n");
-    return E_NOTIMPL;
+    TRACE("object count %u.\n", object_count);
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_CreateFence(ID3D12Device2 *iface,
@@ -601,9 +620,8 @@ static void STDMETHODCALLTYPE gl_device_GetCopyableFootprints(ID3D12Device2 *ifa
 static HRESULT STDMETHODCALLTYPE gl_device_CreateQueryHeap(ID3D12Device2 *iface,
         const D3D12_QUERY_HEAP_DESC *desc, REFIID iid, void **heap)
 {
-    FIXME("CreateQueryHeap is not implemented.\n");
-    if (heap) *heap = NULL;
-    return E_NOTIMPL;
+    TRACE("desc %p, iid %s, heap %p.\n", desc, debugstr_guid(iid), heap);
+    return log_creation_result(__func__, d3d12_gl_query_heap_create(impl_from_ID3D12Device(iface), desc, iid, heap));
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_SetStablePowerState(ID3D12Device2 *iface, BOOL enable)
@@ -616,9 +634,9 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandSignature(ID3D12Device2 
         const D3D12_COMMAND_SIGNATURE_DESC *desc, ID3D12RootSignature *root_signature,
         REFIID iid, void **command_signature)
 {
-    FIXME("CreateCommandSignature is not implemented.\n");
-    if (command_signature) *command_signature = NULL;
-    return E_NOTIMPL;
+    TRACE("desc %p, root signature %p, iid %s.\n", desc, root_signature, debugstr_guid(iid));
+    return log_creation_result(__func__, d3d12_gl_command_signature_create(impl_from_ID3D12Device(iface), desc,
+            root_signature, iid, command_signature));
 }
 
 static void STDMETHODCALLTYPE gl_device_GetResourceTiling(ID3D12Device2 *iface,
@@ -627,12 +645,8 @@ static void STDMETHODCALLTYPE gl_device_GetResourceTiling(ID3D12Device2 *iface,
         UINT *sub_resource_tiling_count, UINT first_sub_resource_tiling,
         D3D12_SUBRESOURCE_TILING *sub_resource_tilings)
 {
-    FIXME("Tiled resources are not implemented.\n");
-    if (total_tile_count) *total_tile_count = 0;
-    if (sub_resource_tiling_count) *sub_resource_tiling_count = 0;
-    if (packed_mip_info) memset(packed_mip_info, 0, sizeof(*packed_mip_info));
-    if (standard_tile_shape) memset(standard_tile_shape, 0, sizeof(*standard_tile_shape));
-    d3d12_gl_device_mark_removed(impl_from_ID3D12Device(iface), DXGI_ERROR_INVALID_CALL);
+    d3d12_gl_resource_tiling(impl_from_ID3D12Device(iface), resource, total_tile_count, packed_mip_info,
+            standard_tile_shape, sub_resource_tiling_count, first_sub_resource_tiling, sub_resource_tilings);
 }
 
 static LUID * STDMETHODCALLTYPE gl_device_GetAdapterLuid(ID3D12Device2 *iface, LUID *luid)
@@ -667,9 +681,8 @@ static HRESULT STDMETHODCALLTYPE gl_device_SetResidencyPriority(ID3D12Device2 *i
 static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineState(ID3D12Device2 *iface,
         const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID iid, void **pipeline)
 {
-    FIXME("Pipeline state streams are not implemented.\n");
-    if (pipeline) *pipeline = NULL;
-    return E_NOTIMPL;
+    TRACE("desc %p, iid %s, pipeline %p.\n", desc, debugstr_guid(iid), pipeline);
+    return log_creation_result(__func__, d3d12_gl_pipeline_stream_create(impl_from_ID3D12Device(iface), desc, iid, pipeline));
 }
 
 static const ID3D12Device2Vtbl gl_device_vtbl =
@@ -734,7 +747,9 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
     HRESULT hr;
 
     if (out) *out = NULL;
-    if (level < D3D_FEATURE_LEVEL_11_0) return E_INVALIDARG;
+    /* A level Direct3D 12 doesn't have is invalid; one it has but the device doesn't reach, unsupported. */
+    if (level != D3D_FEATURE_LEVEL_11_0 && level != D3D_FEATURE_LEVEL_11_1 && level != D3D_FEATURE_LEVEL_12_0
+            && level != D3D_FEATURE_LEVEL_12_1 && level != D3D_FEATURE_LEVEL_12_2) return E_INVALIDARG;
     if (level != D3D_FEATURE_LEVEL_11_0) return DXGI_ERROR_UNSUPPORTED;
     if (adapter && FAILED(hr = IUnknown_QueryInterface(adapter, &IID_IDXGIAdapter, (void **)&dxgi_adapter)))
         return hr;
@@ -767,20 +782,9 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
             if (SUCCEEDED(hr)) device->adapter_luid = desc.AdapterLuid;
         }
     }
-    if (SUCCEEDED(hr))
-    {
-        void *object;
-        hr = ID3D12Device2_QueryInterface(&device->ID3D12Device_iface, iid, &object);
-        if (SUCCEEDED(hr))
-        {
-            if (out) *out = object;
-            else
-            {
-                IUnknown_Release((IUnknown *)object);
-                hr = S_FALSE;
-            }
-        }
-    }
+    /* Without an output the call only asks whether the device can be made: S_FALSE, whatever the iid. */
+    if (SUCCEEDED(hr) && !out) hr = S_FALSE;
+    else if (SUCCEEDED(hr)) hr = ID3D12Device2_QueryInterface(&device->ID3D12Device_iface, iid, out);
     ID3D12Device2_Release(&device->ID3D12Device_iface);
     return hr;
 }

@@ -1913,6 +1913,16 @@ int vsir_program_compile(struct vsir_program *program, const struct vkd3d_shader
             break;
 
         case VKD3D_SHADER_TARGET_DXBC_TPF:
+            /* WINESKIN: bytecode written back as 4.x/5.0 for Direct3D 11, its descriptors moved by the
+             * interface info (vsir_program_remap_descriptors_for_sm5()); DXIL programs are first put
+             * into the 5.0 form (vsir_program_lower_sm6_for_sm5()). */
+            if (compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL
+                    && (ret = vsir_program_lower_sm6_for_sm5(program, config_flags, compile_info, message_context)) < 0)
+                return ret;
+            if ((compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_TPF
+                    || compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)
+                    && (ret = vsir_program_remap_descriptors_for_sm5(program, compile_info, message_context)) < 0)
+                return ret;
             if ((ret = vsir_program_scan(program, &scan_info, message_context, true)) < 0)
                 return ret;
             ret = tpf_compile(program, config_flags, compile_info, reflection_data, out, message_context);
@@ -2235,6 +2245,7 @@ const enum vkd3d_shader_target_type *vkd3d_shader_get_supported_target_types(
     static const enum vkd3d_shader_target_type dxbc_tpf_types[] =
     {
         VKD3D_SHADER_TARGET_SPIRV_BINARY,
+        VKD3D_SHADER_TARGET_DXBC_TPF, /* WINESKIN: see vsir_program_remap_descriptors_for_sm5() */
 #if defined(HAVE_SPIRV_TOOLS) || defined(VKD3D_SHADER_UNSUPPORTED_SPIRV_PARSER)
         VKD3D_SHADER_TARGET_SPIRV_TEXT,
 #endif
@@ -2277,6 +2288,7 @@ const enum vkd3d_shader_target_type *vkd3d_shader_get_supported_target_types(
     static const enum vkd3d_shader_target_type dxbc_dxil_types[] =
     {
         VKD3D_SHADER_TARGET_SPIRV_BINARY,
+        VKD3D_SHADER_TARGET_DXBC_TPF, /* WINESKIN: see vsir_program_lower_sm6_for_sm5() */
 #if defined(HAVE_SPIRV_TOOLS) || defined(VKD3D_SHADER_UNSUPPORTED_SPIRV_PARSER)
         VKD3D_SHADER_TARGET_SPIRV_TEXT,
 # endif
