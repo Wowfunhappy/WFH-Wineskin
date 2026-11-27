@@ -624,8 +624,18 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
     {
         CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
-        CFDictionaryRef key = create_mode_dict(new_mode, new_is_original);
-        CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
+        CFDictionaryRef key;
+        CGDisplayModeRef old_mode;
+
+        /* WINESKIN: the virtual display macOS makes while no display is on line has 1x1 placeholder
+         * modes, valid and safe by their flags but not usable for the desktop; a program that takes
+         * one as a display mode gets a 1x1 screen. Modes that small are not display modes. */
+        if (!new_is_original && !CGDisplayModeIsUsableForDesktopGUI(new_mode)
+                && (CGDisplayModeGetWidth(new_mode) < 640 || CGDisplayModeGetHeight(new_mode) < 480))
+            continue;
+
+        key = create_mode_dict(new_mode, new_is_original);
+        old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
 
         if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
             CFDictionarySetValue(modes_by_size, key, new_mode);
