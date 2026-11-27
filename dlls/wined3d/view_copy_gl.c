@@ -21,7 +21,8 @@
  *   OpenCL kernels use the texture itself;
  * - views of the stencil of a depth/stencil texture without
  *   ARB_stencil_texturing (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT):
- *   their texture is RG8UI with the stencil in green, written through the
+ *   their texture is RGBA8UI with the stencil in the components the view's
+ *   component mapping reads it in (green without one), written through the
  *   stencil test (wined3d_context_gl_copy_stencil()).
  *
  * A depth view's texture has the texture's depth format; it holds no stencil.
@@ -52,9 +53,10 @@ struct wined3d_gl_view_copy
     unsigned int level_idx, level_count, layer_idx, layer_count;
     struct wined3d_gl_texel_format texture_format, view_format;
     bool reinterpret;
-    /* The view reads the stencil of a depth/stencil texture: its texture is RG8UI, the stencil in green
-     * (wined3d_context_gl_copy_stencil()). */
+    /* The view reads the stencil of a depth/stencil texture: its texture is RGBA8UI, laid out by
+     * "mapping", the view's component mapping (wined3d_context_gl_copy_stencil()). */
     bool stencil;
+    uint8_t mapping[4];
     /* The texture's content_serial the view's texture was copied at. */
     uint32_t serial;
     bool loaded;
@@ -167,6 +169,10 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     wined3d_gl_texel_format_from_format(&copy->texture_format, texture_gl->t.resource.format);
     if ((copy->stencil = view_reads_stencil(texture_gl, view_format)))
     {
+        copy->mapping[0] = 0;
+        copy->mapping[1] = 1;
+        copy->mapping[2] = 2;
+        copy->mapping[3] = 3;
         wined3d_gl_texel_format_from_format(&copy->view_format, view_format);
     }
     else if (view_is_depth(texture_gl))
@@ -184,8 +190,8 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     type = format_gl->type;
     if (copy->stencil)
     {
-        internal = GL_RG8UI;
-        format = GL_RG_INTEGER;
+        internal = GL_RGBA8UI;
+        format = GL_RGBA_INTEGER;
         type = GL_UNSIGNED_BYTE;
     }
     if ((view_format->attrs & WINED3D_FORMAT_ATTR_COMPRESSED)
@@ -269,6 +275,19 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     context_release(&context_gl->c);
 }
 
+/* The component mapping of a view whose texture holds the stencil of a depth/stencil texture
+ * (wined3d_shader_resource_view_set_component_mapping()): the texture is written in its layout, so OpenCL
+ * kernels read it too, and it gets no swizzle. Called before the view's texture is brought up to date. */
+void wined3d_gl_view_copy_set_mapping(const struct wined3d_gl_view *view, const uint8_t *mapping)
+{
+    struct wined3d_gl_view_copy *copy = view->copy;
+
+    if (!copy || !copy->stencil || !memcmp(copy->mapping, mapping, sizeof(copy->mapping)))
+        return;
+    memcpy(copy->mapping, mapping, sizeof(copy->mapping));
+    copy->loaded = false;
+}
+
 /* Whether the view's texture holds the stencil of a depth/stencil texture; OpenCL kernels read it in
  * place of the texture (cl_compute.c). */
 bool wined3d_gl_view_copy_holds_stencil(const struct wined3d_gl_view *view)
@@ -312,7 +331,7 @@ void wined3d_gl_view_load_copy(const struct wined3d_gl_view *view, struct wined3
             {
                 if (!wined3d_context_gl_copy_stencil(context_gl, &src, &dst,
                         wined3d_texture_get_level_width(&texture_gl->t, src.level),
-                        wined3d_texture_get_level_height(&texture_gl->t, src.level)) && !copy->loaded)
+                        wined3d_texture_get_level_height(&texture_gl->t, src.level), copy->mapping) && !copy->loaded)
                     FIXME("View texture %u is not updated.\n", view->name);
                 continue;
             }

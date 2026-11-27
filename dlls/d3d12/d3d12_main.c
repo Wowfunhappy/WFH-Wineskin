@@ -337,7 +337,22 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     if ((max_directx != ~0u && max_directx >= 12)
             || (GetEnvironmentVariableA("WINESKIN_D3D12_GL", gl_backend, sizeof(gl_backend)) == 1
             && gl_backend[0] == '1'))
+    {
+        IDXCoreAdapter *dxcore_adapter;
+        IDXGIAdapter *dxgi_adapter;
+
+        /* A DXCore adapter stands for the DXGI adapter of the same LUID. */
+        if (adapter && SUCCEEDED(IUnknown_QueryInterface(adapter, &IID_IDXCoreAdapter, (void **)&dxcore_adapter)))
+        {
+            hr = d3d12_get_dxgi_adapter_for_dxcore_adapter(dxcore_adapter, &dxgi_adapter);
+            IDXCoreAdapter_Release(dxcore_adapter);
+            if (FAILED(hr)) return hr;
+            hr = d3d12_gl_device_create((IUnknown *)dxgi_adapter, minimum_feature_level, iid, device);
+            IDXGIAdapter_Release(dxgi_adapter);
+            return hr;
+        }
         return d3d12_gl_device_create(adapter, minimum_feature_level, iid, device);
+    }
 
     if (!(pfn_vkGetInstanceProcAddr = load_vulkan()))
     {

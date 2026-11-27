@@ -135,6 +135,7 @@ static const char * const shader_opcode_names[] =
     /* WINED3DSIH_EQ                               */ "eq",
     /* WINED3DSIH_EVAL_CENTROID                    */ "eval_centroid",
     /* WINED3DSIH_EVAL_SAMPLE_INDEX                */ "eval_sample_index",
+    /* WINED3DSIH_EVAL_SNAPPED                     */ "eval_snapped", /* WINESKIN */
     /* WINED3DSIH_EXP                              */ "exp",
     /* WINED3DSIH_EXPP                             */ "expp",
     /* WINED3DSIH_F16TOF32                         */ "f16tof32",
@@ -1381,14 +1382,24 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
         }
         else if (ins.handler_idx == WINED3DSIH_DCL_INDEXABLE_TEMP)
         {
-            if (phase)
+            /* WINESKIN: a hull shader phase's indexable temporaries are the shader's: the phases run one
+             * after another, and an x# declared by more than one of them is declared once, at the largest
+             * size. */
+            struct wined3d_shader_indexable_temp *reg, *existing = NULL;
+
+            LIST_FOR_EACH_ENTRY(reg, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
             {
-                FIXME("Indexable temporary registers not supported.\n");
+                if (reg->register_idx == ins.declaration.indexable_temp.register_idx)
+                    existing = reg;
+            }
+            if (existing)
+            {
+                existing->register_size = max(existing->register_size, ins.declaration.indexable_temp.register_size);
+                existing->component_count = max(existing->component_count,
+                        ins.declaration.indexable_temp.component_count);
             }
             else
             {
-                struct wined3d_shader_indexable_temp *reg;
-
                 if (!(reg = malloc(sizeof(*reg))))
                     return E_OUTOFMEMORY;
 
@@ -3090,9 +3101,9 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     if (!(args->primitive_type = shader->u.gs.input_type))
         args->primitive_type = state->primitive_type;
 
-    /* WINESKIN: a layer_gs (wined3d_shader.layer_gs) after a domain shader
-     * takes the tessellator's primitives. */
-    if (!shader->function && !shader->u.gs.so_desc && state->shader[WINED3D_SHADER_TYPE_HULL])
+    /* WINESKIN: a geometry shader wined3d makes (wined3d_shader.layer_gs, or the pass-through shader
+     * for stream output) after a domain shader takes the tessellator's primitives. */
+    if (!shader->function && state->shader[WINED3D_SHADER_TYPE_HULL])
     {
         switch (state->shader[WINED3D_SHADER_TYPE_HULL]->u.hs.tessellator_output_primitive)
         {
@@ -3599,15 +3610,20 @@ static void wined3d_shader_create_layer_gs(struct wined3d_shader *shader, const 
     struct wined3d_shader *object;
     unsigned int i;
 
-    if (!device->adapter->d3d_info.layer_gs || shader->reg_maps.shader_version.major < 4)
+    if ((!device->adapter->d3d_info.layer_gs && !device->adapter->d3d_info.cull_gs)
+            || shader->reg_maps.shader_version.major < 4)
         return;
 
     for (i = 0; i < signature->element_count; ++i)
     {
         const struct wined3d_shader_signature_element *e = &signature->elements[i];
 
-        if (!e->stream_idx && (e->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX
+        if (!e->stream_idx && device->adapter->d3d_info.layer_gs
+                && (e->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX
                 || e->sysval_semantic == WINED3D_SV_VIEWPORT_ARRAY_INDEX))
+            break;
+        /* WINESKIN: and for cull distances, see d3d_info.cull_gs. */
+        if (!e->stream_idx && device->adapter->d3d_info.cull_gs && e->sysval_semantic == WINED3D_SV_CULL_DISTANCE)
             break;
     }
     if (i == signature->element_count)

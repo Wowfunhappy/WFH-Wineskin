@@ -342,8 +342,12 @@ static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *s
             || (info->data_type != WINED3D_DATA_FLOAT && info->data_type != WINED3D_DATA_UNORM
             && info->data_type != WINED3D_DATA_SNORM))
         return stats ? pool_stat(POOL_STAT_OTHER), NULL : NULL;
+    /* A view with a component mapping other than the identity reads through the texture's swizzle
+     * (wined3d_shader_resource_view_gl_apply_view()), which the array's layer doesn't have. */
     if (view->format != texture->resource.format || wined3d_shader_resource_view_gl(view)->gl_view.name
-            || view->desc.u.texture.level_idx || view->desc.u.texture.layer_idx)
+            || view->desc.u.texture.level_idx || view->desc.u.texture.layer_idx
+            || (view->component_mapping_set && (view->component_mapping[0] != 0 || view->component_mapping[1] != 1
+            || view->component_mapping[2] != 2 || view->component_mapping[3] != 3)))
         return stats ? pool_stat(POOL_STAT_VIEW), NULL : NULL;
     if (!(sampler = state->sampler[WINED3D_SHADER_TYPE_PIXEL][entry->sampler_idx])
             || sampler->desc.address_u != WINED3D_TADDRESS_CLAMP || sampler->desc.address_v != WINED3D_TADDRESS_CLAMP

@@ -3515,7 +3515,7 @@ static HRESULT process_vertices_strided(const struct wined3d_device *device,
     init_transformed_lights(&ls, state, device->adapter->d3d_info.wined3d_creation_flags
             & WINED3D_LEGACY_FFP_LIGHTING, lighting, vertexblends, stream_info->use_map & (1u << WINED3D_FFP_NORMAL));
 
-    wined3d_viewport_get_z_range(&vp, &min_z, &max_z);
+    wined3d_viewport_get_z_range(&vp, device_state->feature_level, &min_z, &max_z);
 
     for (i = 0; i < dwCount; ++i)
     {

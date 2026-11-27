@@ -266,6 +266,19 @@ static void batch_flush_users(struct cl_device_context *ctx, cl_mem mem, const s
     }
 }
 
+/* WINESKIN_CL_STATS=1 (cl_stats): what dispatches cost, printed every 1000 dispatches
+ * (cl_stats_dispatch_done()); with them the waits for OpenCL work (host_reserve(),
+ * cl_finish_bounded()) and the bytes of WINED3D_CL_ARG_HOST_DATA copies each batch writes. */
+static int cl_stats = -1;
+/* WINESKIN_CL_STATS=2 also times the batches' commands on the GPU (cl_prof_add()). */
+static int cl_prof = -1;
+enum cl_prof_type {CL_PROF_WRITE, CL_PROF_ACQUIRE, CL_PROF_KERNEL, CL_PROF_COPY, CL_PROF_RELEASE, CL_PROF_COUNT};
+#define CL_PROF_MAX 8192
+static struct {cl_event event; enum cl_prof_type type;} cl_prof_events[CL_PROF_MAX];
+static unsigned int cl_prof_count;
+static uint64_t cl_stat_wait_time, cl_stat_reserve_time, cl_stat_host_bytes;
+static unsigned int cl_stat_waits, cl_stat_reserves;
+
 /* Waits for everything enqueued on the context's queue, as clFinish() does,
  * but looks every so often instead of blocking: after WINESKIN_CL_WAIT_MS
  * (2000 by default) it logs what it waits for, and keeps waiting where
@@ -278,6 +291,7 @@ static void cl_finish_bounded(struct cl_device_context *ctx, const char *why, BO
     cl_int status = CL_QUEUED, err;
     struct timeval start, now;
     cl_event marker;
+    uint64_t stat_start = cl_stats > 0 ? mach_absolute_time() : 0;
     long waited;
     int spins = 0;
 
@@ -315,6 +329,11 @@ static void cl_finish_bounded(struct cl_device_context *ctx, const char *why, BO
     if (status < 0)
         ERR("OpenCL work failed with status %d (%s).\n", status, why);
     clReleaseEvent(marker);
+    if (stat_start)
+    {
+        ++cl_stat_waits;
+        cl_stat_wait_time += mach_absolute_time() - stat_start;
+    }
 }
 
 static pthread_mutex_t cl_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -423,7 +442,14 @@ static struct cl_device_context *get_device_context(void)
         return NULL;
     }
 
-    if (!(ctx->queue = clCreateCommandQueue(ctx->context, device, 0, &err)))
+    if (cl_prof < 0)
+    {
+        const char *env = getenv("WINESKIN_CL_STATS");
+
+        cl_prof = env && atoi(env) >= 2;
+    }
+    if (!(ctx->queue = clCreateCommandQueue(ctx->context, device,
+            cl_prof ? CL_QUEUE_PROFILING_ENABLE : 0, &err)))
     {
         ERR("Failed to create an OpenCL command queue, error %d.\n", err);
         clReleaseContext(ctx->context);
@@ -1190,7 +1216,6 @@ enum cl_stat
     CL_STAT_COUNT
 };
 
-static int cl_stats = -1;
 static uint64_t cl_stat_time[CL_STAT_COUNT], cl_stat_last;
 static unsigned int cl_stat_dispatches, cl_stat_registers, cl_stat_host, cl_stat_gl_buffers;
 static unsigned int cl_stat_batches;
@@ -1205,6 +1230,57 @@ static void cl_stat(enum cl_stat stat)
     if (stat < CL_STAT_COUNT)
         cl_stat_time[stat] += now - cl_stat_last;
     cl_stat_last = now;
+}
+
+/* The event to time a command of type "type" by, or NULL. */
+static cl_event *cl_prof_add(enum cl_prof_type type)
+{
+    if (cl_prof <= 0 || cl_prof_count == CL_PROF_MAX)
+        return NULL;
+    cl_prof_events[cl_prof_count].type = type;
+    cl_prof_events[cl_prof_count].event = NULL;
+    return &cl_prof_events[cl_prof_count++].event;
+}
+
+static void cl_prof_print(void)
+{
+    static const char *names[CL_PROF_COUNT] = {"write", "acquire", "kernel", "copy", "release"};
+    cl_ulong t[4], busy[CL_PROF_COUNT] = {0}, latency[CL_PROF_COUNT] = {0}, span = 0, batch_start = 0;
+    unsigned int i, counts[CL_PROF_COUNT] = {0};
+    char line[512];
+    int len;
+
+    for (i = 0; i < cl_prof_count; ++i)
+    {
+        cl_event event = cl_prof_events[i].event;
+        enum cl_prof_type type = cl_prof_events[i].type;
+
+        if (!event)
+            continue;
+        clWaitForEvents(1, &event);
+        if (!clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_QUEUED, sizeof(t[0]), &t[0], NULL)
+                && !clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_SUBMIT, sizeof(t[1]), &t[1], NULL)
+                && !clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_START, sizeof(t[2]), &t[2], NULL)
+                && !clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_END, sizeof(t[3]), &t[3], NULL))
+        {
+            ++counts[type];
+            busy[type] += t[3] - t[2];
+            latency[type] += t[2] - t[0];
+            if (type == CL_PROF_ACQUIRE)
+                batch_start = t[2];
+            else if (type == CL_PROF_RELEASE && batch_start)
+                span += t[3] - batch_start;
+        }
+        clReleaseEvent(event);
+    }
+    len = snprintf(line, sizeof(line), "CLPROF GPU per command (us), queued-to-start in brackets:");
+    for (i = 0; i < CL_PROF_COUNT; ++i)
+        len += snprintf(line + len, sizeof(line) - len, " %s %u x %.1f [%.1f]", names[i], counts[i],
+                counts[i] ? busy[i] / 1000.0 / counts[i] : 0.0, counts[i] ? latency[i] / 1000.0 / counts[i] : 0.0);
+    snprintf(line + len, sizeof(line) - len, "; batch span %.1f us, kernels %.1f ms in total\n",
+            counts[CL_PROF_RELEASE] ? span / 1000.0 / counts[CL_PROF_RELEASE] : 0.0, busy[CL_PROF_KERNEL] / 1.0e6);
+    fputs(line, stderr);
+    cl_prof_count = 0;
 }
 
 static void cl_stats_dispatch_done(void)
@@ -1224,12 +1300,20 @@ static void cl_stats_dispatch_done(void)
                 cl_stat_time[i] * (double)tb.numer / tb.denom / 1000.0 / cl_stat_dispatches);
         cl_stat_time[i] = 0;
     }
-    snprintf(line + len, sizeof(line) - len, "; per dispatch: batches %.2f, registers %.2f, host copies %.2f,"
-            " buffers %.2f\n", cl_stat_batches / 1000.0, cl_stat_registers / 1000.0, cl_stat_host / 1000.0,
+    len += snprintf(line + len, sizeof(line) - len, "; per dispatch: batches %.2f, registers %.2f, host copies %.2f,"
+            " buffers %.2f", cl_stat_batches / 1000.0, cl_stat_registers / 1000.0, cl_stat_host / 1000.0,
             cl_stat_gl_buffers / 1000.0);
+    snprintf(line + len, sizeof(line) - len, "; host bytes per batch %.0f; waits %u in %.1f ms, ring waits %u in %.1f ms\n",
+            cl_stat_batches ? (double)cl_stat_host_bytes / cl_stat_batches : 0.0,
+            cl_stat_waits, cl_stat_wait_time * (double)tb.numer / tb.denom / 1.0e6,
+            cl_stat_reserves, cl_stat_reserve_time * (double)tb.numer / tb.denom / 1.0e6);
     fputs(line, stderr);
+    if (cl_prof > 0)
+        cl_prof_print();
     cl_stat_dispatches = cl_stat_registers = cl_stat_host = cl_stat_gl_buffers = 0;
     cl_stat_batches = 0;
+    cl_stat_waits = cl_stat_reserves = 0;
+    cl_stat_wait_time = cl_stat_reserve_time = cl_stat_host_bytes = 0;
 }
 
 static unsigned int mem_hash(UINT32 name)
@@ -1546,7 +1630,14 @@ static BOOL host_reserve(struct cl_device_context *ctx, struct cl_batch_state *b
         }
         if (b->host_markers[next])
         {
+            uint64_t stat_start = cl_stats > 0 ? mach_absolute_time() : 0;
+
             clWaitForEvents(1, &b->host_markers[next]);
+            if (stat_start)
+            {
+                ++cl_stat_reserves;
+                cl_stat_reserve_time += mach_absolute_time() - stat_start;
+            }
             clReleaseEvent(b->host_markers[next]);
             b->host_markers[next] = NULL;
         }
@@ -1565,7 +1656,7 @@ static void store_words(struct cl_device_context *ctx, const struct cl_words_cop
     cl_int err;
 
     if ((err = clEnqueueCopyBufferToImage(ctx->queue, copy->words, copy->image, 0, origin, copy->region,
-            0, NULL, NULL)))
+            0, NULL, cl_prof_add(CL_PROF_COPY))))
         ERR("Failed to copy words back to their image, error %d.\n", err);
 }
 
@@ -1598,9 +1689,11 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
     }
 
     cl_stat(CL_STAT_COUNT);
+    cl_stat_host_bytes += b->batch_host_end - b->batch_host_start;
     if (b->batch_host_end > b->batch_host_start
             && (err = clEnqueueWriteBuffer(ctx->queue, b->host_ring, CL_FALSE, b->batch_host_start,
-            b->batch_host_end - b->batch_host_start, b->host_staging + b->batch_host_start, 0, NULL, NULL)))
+            b->batch_host_end - b->batch_host_start, b->host_staging + b->batch_host_start, 0, NULL,
+            cl_prof_add(CL_PROF_WRITE))))
         ERR("Failed to write constant data, error %d.\n", err);
     cl_stat(CL_STAT_WRITE);
 
@@ -1614,7 +1707,7 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
     /* A failed acquire acquires none of the objects: kernels using them would run on OpenGL objects
      * OpenCL doesn't hold, so the batch is dropped. */
     if (b->batch_object_count && (err = clEnqueueAcquireGLObjects(ctx->queue,
-            b->batch_object_count, b->batch_objects, 0, NULL, NULL)))
+            b->batch_object_count, b->batch_objects, 0, NULL, cl_prof_add(CL_PROF_ACQUIRE))))
     {
         ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, b->batch_count);
         b->batch_count = 0;
@@ -1672,7 +1765,7 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
                 ERR("Failed to copy an image to its words, error %d.\n", err);
         }
         if ((err = clEnqueueNDRangeKernel(ctx->queue, dispatch->kernel->kernel, 3, NULL,
-                dispatch->global, dispatch->local, 0, NULL, NULL)))
+                dispatch->global, dispatch->local, 0, NULL, cl_prof_add(CL_PROF_KERNEL))))
             ERR("Failed to enqueue the kernel (global %zux%zux%zu, local %zux%zux%zu), error %d.\n",
                     dispatch->global[0], dispatch->global[1], dispatch->global[2],
                     dispatch->local[0], dispatch->local[1], dispatch->local[2], err);
@@ -1696,7 +1789,7 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
         store_words(ctx, b->pending_stores[k]);
 
     if (b->batch_object_count && (err = clEnqueueReleaseGLObjects(ctx->queue,
-            b->batch_object_count, b->batch_objects, 0, NULL, NULL)))
+            b->batch_object_count, b->batch_objects, 0, NULL, cl_prof_add(CL_PROF_RELEASE))))
         ERR("Failed to release OpenGL objects, error %d.\n", err);
     cl_stat(CL_STAT_RELEASE);
 

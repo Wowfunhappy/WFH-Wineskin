@@ -37,7 +37,7 @@ D3D12 device creation fails with `0x80004005`.
 | Probe | What it verifies |
 | --- | --- |
 | `queue` | Device/Device1/Device2 COM identity, command lifecycle, real GPU completion, CPU/queue fence events and allocator reuse |
-| `features` | Device creation succeeds for a minimum level of 11_0 only; `CheckFeatureSupport` reports feature level 11_0, shader model 5.1, root signature 1.1, tier 1 binding, tier 2 heaps, multisampling, per-format support, and rejects wrong sizes and unknown features |
+| `features` | Device creation succeeds for a minimum level of 11_0 only; `CheckFeatureSupport` reports feature level 11_0, shader model 6.5, root signature 1.1, tier 1 binding, tier 2 heaps, multisampling, per-format support, and rejects wrong sizes and unknown features |
 | `clear` | RGBA8 clear/readback, CPU RTV descriptor snapshots, submission order distinct from recording order |
 | `triangle` | SM5.0 shader drawing over a clear, checked by pixel readback |
 | `textured` | SM5.0 sampling; shader-visible descriptors populated after recording and resolved during execution |

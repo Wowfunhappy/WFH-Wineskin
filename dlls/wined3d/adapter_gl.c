@@ -5046,6 +5046,9 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
     (WINESKIN) */
     d3d_info->layer_gs = !gl_info->supported[ARB_SHADER_VIEWPORT_LAYER_ARRAY]
             && shader_caps.gs_version >= 4 && !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT];
+    /* WINESKIN: without ARB_cull_distance (macOS) the layer_gs drops the primitives a cull distance culls. */
+    d3d_info->cull_gs = !gl_info->supported[ARB_CULL_DISTANCE]
+            && shader_caps.gs_version >= 4 && !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT];
     d3d_info->uav_store_targets = !gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE]; /* WINESKIN */
     d3d_info->viewport_array_index_any_shader = gl_info->supported[ARB_SHADER_VIEWPORT_LAYER_ARRAY]
             || d3d_info->layer_gs;

@@ -227,6 +227,7 @@ struct wined3d_d3d_info
     uint32_t shader_output_interpolation : 1;
     uint32_t viewport_array_index_any_shader : 1;
     uint32_t layer_gs : 1; /* WINESKIN: see wined3d_shader.layer_gs. */
+    uint32_t cull_gs : 1; /* WINESKIN: cull distances are applied by the layer_gs, see wined3d_shader.layer_gs. */
     uint32_t uav_store_targets : 1; /* WINESKIN: see wined3d_state_uses_uav_store(). */
     uint32_t simple_instancing : 1;
     uint32_t min_max_filtering : 1;
@@ -928,6 +929,7 @@ enum WINED3D_SHADER_INSTRUCTION_HANDLER
     WINED3DSIH_EQ,
     WINED3DSIH_EVAL_CENTROID,
     WINED3DSIH_EVAL_SAMPLE_INDEX,
+    WINED3DSIH_EVAL_SNAPPED, /* WINESKIN */
     WINED3DSIH_EXP,
     WINED3DSIH_EXPP,
     WINED3DSIH_F16TOF32,
@@ -5236,12 +5238,14 @@ static inline bool wined3d_is_srv_rtv_bound(const struct wined3d_state *state,
     return false;
 }
 
-static inline void wined3d_viewport_get_z_range(const struct wined3d_viewport *vp, float *min_z, float *max_z)
+static inline void wined3d_viewport_get_z_range(const struct wined3d_viewport *vp,
+        enum wined3d_feature_level feature_level, float *min_z, float *max_z)
 {
     *min_z = vp->min_z;
 
-    /* The magic constant is derived from tests. */
-    *max_z = max(vp->max_z, vp->min_z + 0.001f);
+    /* The magic constant is derived from tests. WINESKIN: Direct3D 10 and later take an empty range as it
+     * is: a widened one moves window depth off min_z, and an EQUAL depth test against min_z fails. */
+    *max_z = feature_level >= WINED3D_FEATURE_LEVEL_10 ? vp->max_z : max(vp->max_z, vp->min_z + 0.001f);
 }
 
 static inline BOOL wined3d_bitmap_clear(uint32_t *map, unsigned int idx)

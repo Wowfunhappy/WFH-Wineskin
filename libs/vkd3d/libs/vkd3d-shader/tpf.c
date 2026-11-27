@@ -3705,7 +3705,9 @@ static void write_sm4_instruction(struct tpf_compiler *tpf, const struct sm4_ins
 static void tpf_dcl_constant_buffer(struct tpf_compiler *tpf, const struct vkd3d_shader_instruction *ins)
 {
     const struct vkd3d_shader_constant_buffer *cb = &ins->declaration.cb;
-    size_t size = cb->size / VKD3D_VEC4_SIZE / sizeof(float);
+    /* WINESKIN: a DXIL constant buffer's size is in bytes and need not fill its last vector; that vector
+     * still counts. */
+    size_t size = (cb->size + VKD3D_VEC4_SIZE * sizeof(float) - 1) / (VKD3D_VEC4_SIZE * sizeof(float));
 
     struct sm4_instruction instr =
     {

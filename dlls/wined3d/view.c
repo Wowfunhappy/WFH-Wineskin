@@ -1582,8 +1582,10 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
     if (view_gl->gl_view.name)
     {
         wined3d_context_gl_bind_texture(context_gl, view_gl->gl_view.target, view_gl->gl_view.name);
-        /* WINESKIN: a view with a texture of its own carries its component mapping on that texture. */
-        if (view_gl->v.component_mapping_set && !view_gl->v.component_mapping_applied)
+        /* WINESKIN: a view with a texture of its own carries its component mapping on that texture; the
+         * texture of a stencil view is laid out by it instead (wined3d_gl_view_copy_set_mapping()). */
+        if (view_gl->v.component_mapping_set && !view_gl->v.component_mapping_applied
+                && !wined3d_gl_view_copy_holds_stencil(&view_gl->gl_view))
         {
             GLint base[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA}, swizzle[4];
             const struct wined3d_format *format = view_gl->v.format;

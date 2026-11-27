@@ -9,6 +9,7 @@
 #include "gl_private.h"
 #include "dxgi1_4.h"
 #include "wine/debug.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -19,6 +20,8 @@ struct gl_swapchain
 {
     IDXGISwapChain3 iface;
     LONG refcount;
+    HWND window;
+    struct gl_swapchain *next;
     struct d3d12_gl_device *device;
     ID3D12CommandQueue *queue;
     IDXGISwapChain3 *native;
@@ -27,9 +30,32 @@ struct gl_swapchain
     UINT current;
 };
 static const IDXGISwapChain3Vtbl swapchain_vtbl;
+static void swapchain_destroy_buffers(struct gl_swapchain *chain);
+
+/* A window has one flip-model swapchain at a time. */
+static struct gl_swapchain *swapchains;
+static CRITICAL_SECTION swapchains_cs;
+static CRITICAL_SECTION_DEBUG swapchains_cs_debug =
+{
+    0, 0, &swapchains_cs,
+    {&swapchains_cs_debug.ProcessLocksList, &swapchains_cs_debug.ProcessLocksList},
+    0, 0, {(DWORD_PTR)(__FILE__ ": swapchains_cs")}
+};
+static CRITICAL_SECTION swapchains_cs = {&swapchains_cs_debug, -1, 0, 0, 0, 0};
 
 /* WINESKIN_D3D12_DUMP_PRESENT=<directory>: while <directory>\\trigger exists, the next presented image is
  * written to <directory>\\present.bmp and the trigger removed. */
+/* A half float colour component, clamped to [0, 1], as a byte. */
+static UINT half_to_byte(USHORT h)
+{
+    UINT exponent = (h >> 10) & 0x1f, mantissa = h & 0x3ff;
+    float value;
+    if (h & 0x8000) return 0;
+    if (exponent == 0x1f) return 255;
+    value = exponent ? (1.0f + mantissa / 1024.0f) * ldexpf(1.0f, (int)exponent - 15) : mantissa / 16777216.0f;
+    return value >= 1.0f ? 255 : (UINT)(value * 255.0f + 0.5f);
+}
+
 static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
 {
     char directory[MAX_PATH], path[MAX_PATH];
@@ -46,13 +72,18 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
     if (!length || length >= sizeof(directory) - 20) return;
     snprintf(path, sizeof(path), "%s\\trigger", directory);
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
-    DeleteFileA(path);
     ID3D11Texture2D_GetDesc(source, &desc);
+    WARN("Writing %s\\present.bmp from a %ux%u back buffer of format %#x.\n", directory, desc.Width, desc.Height,
+            desc.Format);
     desc.MipLevels = desc.ArraySize = 1;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = desc.MiscFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(ID3D11Device_CreateTexture2D(chain->device->d3d11_device, &desc, NULL, &staging))) return;
+    if (FAILED(ID3D11Device_CreateTexture2D(chain->device->d3d11_device, &desc, NULL, &staging)))
+    {
+        DeleteFileA(path);
+        return;
+    }
     ID3D11DeviceContext_CopyResource(chain->device->d3d11_context, (ID3D11Resource *)staging, (ID3D11Resource *)source);
     if (SUCCEEDED(ID3D11DeviceContext_Map(chain->device->d3d11_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ,
             0, &mapped)) && (row = malloc(desc.Width * 4)))
@@ -77,7 +108,12 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
                 for (x = 0; x < desc.Width; ++x)
                 {
                     UINT t = texels[x], r, g, b;
-                    if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+                    if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    {
+                        const USHORT *half = (const USHORT *)texels + x * 4;
+                        r = half_to_byte(half[0]); g = half_to_byte(half[1]); b = half_to_byte(half[2]);
+                    }
+                    else if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                     {
                         r = (t & 0x3ff) >> 2; g = ((t >> 10) & 0x3ff) >> 2; b = ((t >> 20) & 0x3ff) >> 2;
                     }
@@ -99,6 +135,9 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
         ID3D11DeviceContext_Unmap(chain->device->d3d11_context, (ID3D11Resource *)staging, 0);
     }
     ID3D11Texture2D_Release(staging);
+    /* The trigger goes once the picture is complete. */
+    snprintf(path, sizeof(path), "%s\\trigger", directory);
+    DeleteFileA(path);
 }
 
 static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
@@ -181,11 +220,14 @@ static ULONG STDMETHODCALLTYPE swapchain_Release(IDXGISwapChain3 *This)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)This;
     ULONG refcount = InterlockedDecrement(&chain->refcount);
-    UINT i;
     if (!refcount)
     {
-        for (i = 0; i < ARRAY_SIZE(chain->buffers); ++i)
-            if (chain->buffers[i]) ID3D12Resource_Release(chain->buffers[i]);
+        struct gl_swapchain **cursor;
+        EnterCriticalSection(&swapchains_cs);
+        for (cursor = &swapchains; *cursor; cursor = &(*cursor)->next)
+            if (*cursor == chain) { *cursor = chain->next; break; }
+        LeaveCriticalSection(&swapchains_cs);
+        swapchain_destroy_buffers(chain);
         if (chain->native) IDXGISwapChain3_Release(chain->native);
         ID3D12CommandQueue_Release(chain->queue);
         ID3D12Device2_Release(&chain->device->ID3D12Device_iface);
@@ -310,6 +352,7 @@ static HRESULT swapchain_create_buffers(struct gl_swapchain *chain)
     for (i = 0; i < chain->desc.BufferCount; ++i)
         if (FAILED(hr = d3d12_gl_resource_create(chain->device, &properties, D3D12_HEAP_FLAG_NONE, &resource_desc,
                 D3D12_RESOURCE_STATE_PRESENT, NULL, &IID_ID3D12Resource, (void **)&chain->buffers[i]))) return hr;
+        else d3d12_gl_resource_attach_swapchain(chain->buffers[i], (IUnknown *)&chain->iface);
     return S_OK;
 }
 
@@ -318,7 +361,7 @@ static void swapchain_destroy_buffers(struct gl_swapchain *chain)
     UINT i;
     for (i = 0; i < ARRAY_SIZE(chain->buffers); ++i)
     {
-        if (chain->buffers[i]) ID3D12Resource_Release(chain->buffers[i]);
+        if (chain->buffers[i]) d3d12_gl_resource_detach_swapchain(chain->buffers[i]);
         chain->buffers[i] = NULL;
     }
 }
@@ -344,10 +387,10 @@ static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers(IDXGISwapChain3 *This,
     {
         ID3D12Resource_AddRef(chain->buffers[i]);
         refcount = ID3D12Resource_Release(chain->buffers[i]);
-        if (refcount != 1)
+        if (refcount)
         {
             LeaveCriticalSection(&chain->device->mutex);
-            WARN("Back buffer %u still has %u references.\n", i, refcount - 1);
+            WARN("Back buffer %u still has %u references.\n", i, refcount);
             return DXGI_ERROR_INVALID_CALL;
         }
     }
@@ -631,6 +674,17 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
             || desc->SampleDesc.Quality || desc->BufferCount < 2 || desc->BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS
             || (desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
             || !(desc->BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT)) return DXGI_ERROR_INVALID_CALL;
+    {
+        D3D12_COMMAND_QUEUE_DESC queue_desc;
+        struct gl_swapchain *other;
+        queue_desc = ID3D12CommandQueue_GetDesc(queue);
+        /* Only direct queues present. */
+        if (queue_desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return DXGI_ERROR_INVALID_CALL;
+        EnterCriticalSection(&swapchains_cs);
+        for (other = swapchains; other; other = other->next) if (other->window == window) break;
+        LeaveCriticalSection(&swapchains_cs);
+        if (other || window == GetDesktopWindow()) return E_ACCESSDENIED;
+    }
     if (FAILED(hr = IDXGIFactory_QueryInterface(factory, &IID_IDXGIFactory2, (void **)&factory2))) return hr;
     /* Passing the real D3D11 device selects its WineD3D swapchain factory,
      * never this queue's factory or DXGI's Vulkan-specific D3D12 path. */
@@ -662,6 +716,11 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
             || !chain->desc.Width || !chain->desc.Height)
     { hr = DXGI_ERROR_INVALID_CALL; goto fail; }
     if (FAILED(hr = swapchain_create_buffers(chain))) goto fail;
+    chain->window = window;
+    EnterCriticalSection(&swapchains_cs);
+    chain->next = swapchains;
+    swapchains = chain;
+    LeaveCriticalSection(&swapchains_cs);
     *out = (IDXGISwapChain1 *)&chain->iface;
     return S_OK;
 fail:

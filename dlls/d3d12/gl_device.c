@@ -173,6 +173,9 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
                     data->OutputMergerLogicOp = d3d11_options.OutputMergerLogicOp;
             }
             data->MaxGPUVirtualAddressBitsPerResource = 40;
+            /* Typed UAV loads of every format of the additional set return correct values for buffer, 2D,
+             * 2D array and 3D views (OpenCL compute). */
+            data->TypedUAVLoadAdditionalFormats = TRUE;
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE:
@@ -221,6 +224,21 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
             if (d3d12_gl_vertex_format_supported(data->Format)) data->Support1 |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
             if (data->Format == DXGI_FORMAT_R16_UINT || data->Format == DXGI_FORMAT_R32_UINT)
                 data->Support1 |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
+            switch (data->Format)
+            {
+                /* The formats typed UAV loads read: R32 always, the rest with TypedUAVLoadAdditionalFormats. */
+                case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT:
+                case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+                case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT:
+                case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT:
+                case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SINT:
+                    data->Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+                    break;
+                default:
+                    break;
+            }
             if (d3d12_gl_texture_format_info(data->Format, &depth, &compressed, &integer))
             {
                 /* A use is reported when this frontend handles it and the
@@ -316,7 +334,10 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
             if (data->HighestShaderModel != D3D_SHADER_MODEL_5_1
                     && (data->HighestShaderModel < D3D_SHADER_MODEL_6_0 || data->HighestShaderModel > 0x69))
                 return E_INVALIDARG;
-            data->HighestShaderModel = min(data->HighestShaderModel, D3D_SHADER_MODEL_5_1);
+            /* DXIL up to shader model 6.5 translates (vkd3d-shader to shader model 5.0), its optional features
+             * reported off: wave operations, 64-bit integers, native 16-bit types, barycentrics, view instancing,
+             * raytracing, mesh shaders, variable-rate shading and sampler feedback. */
+            data->HighestShaderModel = min(data->HighestShaderModel, D3D_SHADER_MODEL_6_5);
             return S_OK;
         }
         case D3D12_FEATURE_ROOT_SIGNATURE:

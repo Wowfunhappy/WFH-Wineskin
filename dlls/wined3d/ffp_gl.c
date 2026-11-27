@@ -1030,7 +1030,7 @@ static void viewport_miscpart(struct wined3d_context *context, const struct wine
 
         for (i = 0; i < state->viewport_count; ++i)
         {
-            wined3d_viewport_get_z_range(&state->viewports[i], &min_z, &max_z);
+            wined3d_viewport_get_z_range(&state->viewports[i], state->feature_level, &min_z, &max_z);
             depth_ranges[i * 2] = min_z;
             depth_ranges[i * 2 + 1] = max_z;
 
@@ -1071,7 +1071,7 @@ static void viewport_miscpart(struct wined3d_context *context, const struct wine
     }
     else
     {
-        wined3d_viewport_get_z_range(&state->viewports[0], &min_z, &max_z);
+        wined3d_viewport_get_z_range(&state->viewports[0], state->feature_level, &min_z, &max_z);
         gl_info->gl_ops.gl.p_glDepthRange(min_z, max_z);
         gl_info->gl_ops.gl.p_glViewport(state->viewports[0].x, state->viewports[0].y,
                 state->viewports[0].width, state->viewports[0].height);
@@ -1097,7 +1097,7 @@ static void viewport_miscpart_cc(struct wined3d_context *context,
 
     for (i = 0; i < state->viewport_count; ++i)
     {
-        wined3d_viewport_get_z_range(&state->viewports[i], &min_z, &max_z);
+        wined3d_viewport_get_z_range(&state->viewports[i], state->feature_level, &min_z, &max_z);
         depth_ranges[i * 2] = min_z;
         depth_ranges[i * 2 + 1] = max_z;
 

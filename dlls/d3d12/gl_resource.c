@@ -705,6 +705,12 @@ struct gl_resource
 {
     ID3D12Resource ID3D12Resource_iface;
     LONG refcount;
+    /* A swapchain's back buffer lives as long as its swapchain: while anything references the buffer, the
+     * buffer references the swapchain. */
+    IUnknown *swapchain;
+    /* Command lists that name a back buffer; the buffer outlives its swapchain until they let it go. */
+    LONG list_refs;
+    BOOL detached;
     struct d3d12_gl_device *device;
     D3D12_RESOURCE_DESC desc;
     D3D12_HEAP_PROPERTIES properties;
@@ -808,13 +814,22 @@ static HRESULT STDMETHODCALLTYPE resource_QueryInterface(ID3D12Resource *iface, 
 }
 static ULONG STDMETHODCALLTYPE resource_AddRef(ID3D12Resource *iface)
 {
-    return InterlockedIncrement(&resource_from_iface(iface)->refcount);
+    struct gl_resource *resource = resource_from_iface(iface);
+    ULONG ref = InterlockedIncrement(&resource->refcount);
+    if (ref == 1 && resource->swapchain) IUnknown_AddRef(resource->swapchain);
+    return ref;
 }
 static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
 {
     struct gl_resource *resource = resource_from_iface(iface), **cursor;
     struct d3d12_gl_device *device = resource->device;
     ULONG ref;
+    if (resource->swapchain)
+    {
+        IUnknown *swapchain = resource->swapchain;
+        if (!(ref = InterlockedDecrement(&resource->refcount))) IUnknown_Release(swapchain);
+        return ref;
+    }
     /* Address resolution retains resources under this lock. Remove the weak
      * registry entry atomically with the final release to prevent resurrection. */
     EnterCriticalSection(&device->mutex);
@@ -1340,9 +1355,9 @@ void d3d12_gl_allocation_info(UINT visible_mask, UINT count, const D3D12_RESOURC
     info->SizeInBytes = (total + max_alignment - 1) & ~(max_alignment - 1);
 }
 
-static UINT texture_bind_flags(const D3D12_RESOURCE_DESC *desc)
+static UINT texture_bind_flags(struct d3d12_gl_device *device, const D3D12_RESOURCE_DESC *desc)
 {
-    UINT flags = 0;
+    UINT flags = 0, support = 0;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
     {
         flags |= D3D11_BIND_DEPTH_STENCIL;
@@ -1352,7 +1367,14 @@ static UINT texture_bind_flags(const D3D12_RESOURCE_DESC *desc)
     }
     if (!depth_format(desc->Format)) flags |= D3D11_BIND_SHADER_RESOURCE;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) flags |= D3D11_BIND_RENDER_TARGET;
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) flags |= D3D11_BIND_UNORDERED_ACCESS;
+    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
+        flags |= D3D11_BIND_UNORDERED_ACCESS;
+        /* Unordered access views clear rectangles through render target views of the same texture. */
+        if (SUCCEEDED(ID3D11Device_CheckFormatSupport(device->d3d11_device, desc->Format, &support))
+                && (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET))
+            flags |= D3D11_BIND_RENDER_TARGET;
+    }
     return flags;
 }
 
@@ -1370,7 +1392,7 @@ static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_
         d.ArraySize = desc->DepthOrArraySize;
         d.Format = desc->Format;
         d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = texture_bind_flags(desc);
+        d.BindFlags = texture_bind_flags(device, desc);
         hr = ID3D11Device_CreateTexture1D(device->d3d11_device, &d, NULL, (ID3D11Texture1D **)out);
     }
     else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
@@ -1382,7 +1404,7 @@ static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_
         d.MipLevels = d3d11_mip_count(desc);
         d.Format = desc->Format;
         d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = texture_bind_flags(desc);
+        d.BindFlags = texture_bind_flags(device, desc);
         hr = ID3D11Device_CreateTexture3D(device->d3d11_device, &d, NULL, (ID3D11Texture3D **)out);
     }
     else
@@ -1396,7 +1418,7 @@ static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_
         d.Format = desc->Format;
         d.SampleDesc = desc->SampleDesc;
         d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = texture_bind_flags(desc);
+        d.BindFlags = texture_bind_flags(device, desc);
         hr = ID3D11Device_CreateTexture2D(device->d3d11_device, &d, NULL, (ID3D11Texture2D **)out);
     }
     if (FAILED(hr))
@@ -3490,11 +3512,12 @@ HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *device, ID3D12Resource *ifac
         if (FAILED(hr = buffer_view_range(resource, offset, desc->Format, !!(desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW),
                 desc->Buffer.StructureByteStride, desc->Buffer.FirstElement, desc->Buffer.NumElements,
                 &first, &count, &as_raw))) return hr;
-        if (as_raw && desc->Buffer.StructureByteStride && !(first % 4))
+        if (as_raw && desc->Buffer.StructureByteStride && !(desc->Buffer.StructureByteStride % 16) && !(first % 4))
         {
-            /* The GL layer reads structures of whole words as texels of four
-             * words; a structured view on a buffer that is not structured in
-             * Direct3D 11 is a view of such texels. */
+            /* The GL layer reads structures that are whole texels of four
+             * words (16-byte strides) as such texels, and others as words; a
+             * structured view on a buffer that is not structured in
+             * Direct3D 11 is a view of the texels the shader reads. */
             view_desc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
             view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
             view_desc.Buffer.FirstElement = first / 4;
@@ -4553,4 +4576,80 @@ BOOL d3d12_gl_readback_callback(struct d3d12_gl_device *device, ID3D12Resource *
     device->readbacks = readback;
     LeaveCriticalSection(&device->mutex);
     return TRUE;
+}
+
+/* Whether "iface" is a buffer of the device that is still alive: descriptors name resources without
+ * referencing them. */
+BOOL d3d12_gl_buffer_alive(struct d3d12_gl_device *device, ID3D12Resource *iface)
+{
+    struct gl_resource *resource;
+    BOOL alive = FALSE;
+    if (!iface) return FALSE;
+    EnterCriticalSection(&device->mutex);
+    for (resource = device->buffers; resource; resource = resource->next)
+        if (&resource->ID3D12Resource_iface == iface) { alive = TRUE; break; }
+    LeaveCriticalSection(&device->mutex);
+    return alive;
+}
+
+/* Gives a back buffer to "swapchain"; the caller's creation reference goes away. */
+void d3d12_gl_resource_attach_swapchain(ID3D12Resource *iface, IUnknown *swapchain)
+{
+    struct gl_resource *resource = resource_from_iface(iface);
+    resource->swapchain = swapchain;
+    InterlockedDecrement(&resource->refcount);
+}
+
+/* Destroys a back buffer as its swapchain goes away or resizes, once no command list names it. */
+void d3d12_gl_resource_detach_swapchain(ID3D12Resource *iface)
+{
+    struct gl_resource *resource = resource_from_iface(iface);
+    struct d3d12_gl_device *device = resource->device;
+    BOOL destroy;
+    EnterCriticalSection(&device->mutex);
+    resource->swapchain = NULL;
+    resource->detached = TRUE;
+    destroy = !resource->list_refs;
+    LeaveCriticalSection(&device->mutex);
+    if (destroy)
+    {
+        resource->refcount = 1;
+        ID3D12Resource_Release(iface);
+    }
+}
+
+/* Command lists reference what they record. A reference to a back buffer does not count in its public
+ * reference count: the program resizes a swapchain while closed lists still name the old buffers. */
+void d3d12_gl_resource_hold(ID3D12Resource *iface)
+{
+    struct gl_resource *resource = resource_from_iface(iface);
+    if (!resource || !resource->swapchain)
+    {
+        ID3D12Resource_AddRef(iface);
+        return;
+    }
+    EnterCriticalSection(&resource->device->mutex);
+    ++resource->list_refs;
+    LeaveCriticalSection(&resource->device->mutex);
+}
+
+void d3d12_gl_resource_drop(ID3D12Resource *iface)
+{
+    struct gl_resource *resource = resource_from_iface(iface);
+    struct d3d12_gl_device *device;
+    BOOL destroy;
+    if (!resource || (!resource->swapchain && !resource->list_refs))
+    {
+        ID3D12Resource_Release(iface);
+        return;
+    }
+    device = resource->device;
+    EnterCriticalSection(&device->mutex);
+    destroy = !--resource->list_refs && resource->detached;
+    LeaveCriticalSection(&device->mutex);
+    if (destroy)
+    {
+        resource->refcount = 1;
+        ID3D12Resource_Release(iface);
+    }
 }

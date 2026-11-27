@@ -3079,6 +3079,12 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
     gl_info = context_gl->gl_info;
     src_bo = src->buffer_object ? wined3d_bo_gl(src->buffer_object) : NULL;
     dst_bo = dst->buffer_object ? wined3d_bo_gl(dst->buffer_object) : NULL;
+
+    /* WINESKIN: transform feedback stays active after a draw until the next draw applies the stream-output
+     * state. Once the targets have changed, it ends before a copy, so the copy reads what the draws wrote. */
+    if (context_gl->c.transform_feedback_active
+            && wined3d_context_is_graphics_state_dirty(&context_gl->c, STATE_STREAM_OUTPUT))
+        wined3d_context_gl_end_transform_feedback(context_gl);
     if (src_bo) /* WINESKIN: cb_uniforms_gl.c */
         wined3d_bo_gl_update_stale(context_gl, src_bo);
     if (dst_bo) /* WINESKIN: see struct wined3d_bo */
@@ -4149,7 +4155,11 @@ static void context_gl_load_shader_resources(struct wined3d_context_gl *context_
                 wined3d_texture_load(texture_from_resource(view->resource), &context_gl->c, srgb);
                 srv_gl = wined3d_shader_resource_view_gl(view);
                 if (srv_gl->gl_view.copy) /* WINESKIN: see view_copy_gl.c */
+                {
+                    if (srv_gl->v.component_mapping_set)
+                        wined3d_gl_view_copy_set_mapping(&srv_gl->gl_view, srv_gl->v.component_mapping);
                     wined3d_gl_view_load_copy(&srv_gl->gl_view, context_gl);
+                }
             }
         }
     }
@@ -5261,7 +5271,26 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
         {
             enum wined3d_primitive_type primitive_type = shader->u.gs.output_type
                     ? shader->u.gs.output_type : state->primitive_type;
-            GLenum mode = gl_tfb_primitive_type_from_d3d(primitive_type);
+            GLenum mode;
+
+            /* WINESKIN: the pass-through geometry shader after a domain shader emits the tessellator's
+             * primitives (find_gs_compile_args()). */
+            if (!shader->u.gs.output_type && state->shader[WINED3D_SHADER_TYPE_HULL])
+            {
+                switch (state->shader[WINED3D_SHADER_TYPE_HULL]->u.hs.tessellator_output_primitive)
+                {
+                    case WINED3D_TESSELLATOR_OUTPUT_POINT:
+                        primitive_type = WINED3D_PT_POINTLIST;
+                        break;
+                    case WINED3D_TESSELLATOR_OUTPUT_LINE:
+                        primitive_type = WINED3D_PT_LINELIST;
+                        break;
+                    default:
+                        primitive_type = WINED3D_PT_TRIANGLELIST;
+                        break;
+                }
+            }
+            mode = gl_tfb_primitive_type_from_d3d(primitive_type);
             GL_EXTCALL(glBeginTransformFeedback(mode));
             checkGLcall("glBeginTransformFeedback");
             context->transform_feedback_active = 1;

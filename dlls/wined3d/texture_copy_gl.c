@@ -49,9 +49,9 @@ struct wined3d_gl_copy_state
 {
     struct list programs;
     GLuint vs, sampler;
-    /* The program of wined3d_context_gl_copy_stencil(), and the location of its "bit". */
+    /* The program of wined3d_context_gl_copy_stencil(), and the locations of its "bit", "sel" and "cst". */
     GLuint stencil_program;
-    GLint stencil_bit;
+    GLint stencil_bit, stencil_sel, stencil_cst;
     bool stencil_checked, stencil_failed;
 };
 
@@ -619,10 +619,11 @@ static GLuint copy_get_stencil_program(struct wined3d_context_gl *context_gl, st
     static const char fs_source[] =
         "#version 330\n"
         "uniform int bit;\n"
+        "uniform ivec4 sel, cst;\n"
         "layout(location = 0) out uvec4 dst;\n"
         "void main()\n"
         "{\n"
-        "    dst = uvec4(0u, uint(bit), 0u, 0u);\n"
+        "    dst = uvec4(sel * bit + cst);\n"
         "}\n";
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     GLint status = 0;
@@ -648,21 +649,27 @@ static GLuint copy_get_stencil_program(struct wined3d_context_gl *context_gl, st
         return 0;
     }
     state->stencil_bit = GL_EXTCALL(glGetUniformLocation(state->stencil_program, "bit"));
+    state->stencil_sel = GL_EXTCALL(glGetUniformLocation(state->stencil_program, "sel"));
+    state->stencil_cst = GL_EXTCALL(glGetUniformLocation(state->stencil_program, "cst"));
     state->stencil_failed = false;
     checkGLcall("create stencil copy program");
     return state->stencil_program;
 }
 
 /* Copies the stencil of the "width" x "height" depth/stencil image "src" to
- * the green channel of the RG8UI image "dst", for a shader resource view of
+ * the RGBA8UI image "dst", for a shader resource view of
  * the stencil without ARB_stencil_texturing: a shader can't read stencil
  * there, but the stencil test can. "dst" is cleared, then each of eight
  * draws ORs one bit into the texels whose stencil has it (the stencil test
  * EQUAL with that bit as the mask, and the OR logic operation, which works on
- * integer colour buffers). Context activation is done by the caller. */
+ * integer colour buffers). Each channel of "dst" holds what the view's
+ * component mapping "mapping" reads in it: the stencil for component 1 (where
+ * the stencil of X24_TYPELESS_G8_UINT is), one for component 3 and forced
+ * ones, zero otherwise. Context activation is done by the caller. */
 bool wined3d_context_gl_copy_stencil(struct wined3d_context_gl *context_gl, const struct wined3d_gl_copy_image *src,
-        const struct wined3d_gl_copy_image *dst, unsigned int width, unsigned int height)
+        const struct wined3d_gl_copy_image *dst, unsigned int width, unsigned int height, const uint8_t *mapping)
 {
+    GLint sel[4], cst[4];
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     static const GLuint zero[4] = {0};
     struct wined3d_gl_copy_state *state;
@@ -697,6 +704,13 @@ bool wined3d_context_gl_copy_stencil(struct wined3d_context_gl *context_gl, cons
         gl_info->gl_ops.gl.p_glLogicOp(GL_OR);
         gl_info->gl_ops.gl.p_glViewport(0, 0, width, height);
         GL_EXTCALL(glUseProgram(program));
+        for (i = 0; i < 4; ++i)
+        {
+            sel[i] = mapping[i] == 1;
+            cst[i] = mapping[i] == 3 || mapping[i] == 5;
+        }
+        GL_EXTCALL(glUniform4iv(state->stencil_sel, 1, sel));
+        GL_EXTCALL(glUniform4iv(state->stencil_cst, 1, cst));
         for (i = 0; i < 8; ++i)
         {
             gl_info->gl_ops.gl.p_glStencilFunc(GL_EQUAL, 1u << i, 1u << i);

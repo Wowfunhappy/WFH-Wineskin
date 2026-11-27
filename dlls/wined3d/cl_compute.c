@@ -1622,11 +1622,14 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             {
                 struct wined3d_gl_view *gl_view = &wined3d_shader_resource_view_gl(view)->gl_view; /* WINESKIN */
 
-                /* WINESKIN: a view of a depth/stencil texture's stencil reads the view's own texture, RG8UI with
-                 * the stencil in green (view_copy_gl.c); it holds the view's levels and layers from 0. */
+                /* WINESKIN: a view of a depth/stencil texture's stencil reads the view's own texture, RGBA8UI
+                 * laid out by the view's component mapping (view_copy_gl.c); it holds the view's levels and
+                 * layers from 0. */
                 if (wined3d_gl_view_copy_holds_stencil(gl_view)
                         && gl_view->target == wined3d_texture_gl(texture_from_resource(view->resource))->target)
                 {
+                    if (view->component_mapping_set)
+                        wined3d_gl_view_copy_set_mapping(gl_view, view->component_mapping);
                     wined3d_gl_view_load_copy(gl_view, context_gl);
                     srv_images[i].shadow = NULL;
                     srv_images[i].name = gl_view->name;

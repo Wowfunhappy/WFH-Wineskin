@@ -3026,6 +3026,7 @@ static void STDMETHODCALLTYPE d3d11_device_context_ClearView(ID3D11DeviceContext
 {
     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
     ID3D11UnorderedAccessView *uav;
+    ID3D11DepthStencilView *dsv;
     ID3D11RenderTargetView *rtv;
     struct wined3d_color colour;
     UINT i;
@@ -3047,6 +3048,21 @@ static void STDMETHODCALLTYPE d3d11_device_context_ClearView(ID3D11DeviceContext
             wined3d_device_context_clear_rendertarget_view(context->wined3d_context, impl->wined3d_view,
                     (const RECT *)&rect[i], WINED3DCLEAR_TARGET, &colour, 0.0f, 0);
         ID3D11RenderTargetView_Release(rtv);
+        return;
+    }
+    /* WINESKIN: a depth-stencil view (which D3D11 itself never passes) clears depth color[0] and stencil
+     * color[1], as bits 0 and 1 of color[2] ask; the Direct3D 12 frontend clears rectangles through it. */
+    if (SUCCEEDED(ID3D11View_QueryInterface(view, &IID_ID3D11DepthStencilView, (void **)&dsv)))
+    {
+        struct d3d_depthstencil_view *impl = unsafe_impl_from_ID3D11DepthStencilView(dsv);
+        UINT bits = (UINT)color[2], flags = ((bits & 1) ? WINED3DCLEAR_ZBUFFER : 0) | ((bits & 2) ? WINED3DCLEAR_STENCIL : 0);
+        if (!num_rects)
+            wined3d_device_context_clear_rendertarget_view(context->wined3d_context, impl->wined3d_view, NULL,
+                    flags, NULL, color[0], (UINT)color[1]);
+        for (i = 0; i < num_rects && rect; ++i)
+            wined3d_device_context_clear_rendertarget_view(context->wined3d_context, impl->wined3d_view,
+                    (const RECT *)&rect[i], flags, NULL, color[0], (UINT)color[1]);
+        ID3D11DepthStencilView_Release(dsv);
         return;
     }
     if (SUCCEEDED(ID3D11View_QueryInterface(view, &IID_ID3D11UnorderedAccessView, (void **)&uav)))

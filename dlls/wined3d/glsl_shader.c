@@ -318,6 +318,10 @@ struct shader_glsl_ctx_priv
     uint32_t cl_level_srvs[MAX_SHADER_RESOURCE_VIEWS / 32];
     bool cl_barrier; /* WINESKIN: the OpenCL kernel synchronises the threads of a group */
     uint32_t cl_lod_samplers;
+    /* WINESKIN: the index of the output a hull shader instruction writes at a computed index, stored by
+     * hs_out_set() after the instruction (see shader_glsl_generate_hull_shader()). */
+    char hs_dyn_index[128];
+    bool hs_dyn_pending;
 };
 
 struct glsl_context_data
@@ -1529,12 +1533,6 @@ static BOOL shader_glsl_generate_transform_feedback_varyings(struct wined3d_stri
             if (e->output_slot != buffer_idx)
                 continue;
 
-            if (e->stream_idx)
-            {
-                FIXME("Unhandled stream %u.\n", e->stream_idx);
-                continue;
-            }
-
             stride += e->component_count;
 
             if (!e->semantic_name)
@@ -1546,6 +1544,16 @@ static BOOL shader_glsl_generate_transform_feedback_varyings(struct wined3d_stri
 
             if (!shader_get_stream_output_register_info(shader, e, &register_idx, &component_idx))
                 continue;
+
+            /* WINESKIN: see shader_glsl_generate_so_stream_outputs(). */
+            if (e->stream_idx)
+            {
+                string_buffer_sprintf(buffer, "so_stream%u.reg%u_%u_%u", e->stream_idx,
+                        register_idx, component_idx, component_idx + e->component_count - 1);
+                append_transform_feedback_varying(varyings, &count, &strings, &length, buffer);
+                have_varyings_to_record = TRUE;
+                continue;
+            }
 
             if (component_idx || e->component_count != 4)
             {
@@ -2625,7 +2633,8 @@ static const char *shader_glsl_shader_output_name(const struct wined3d_gl_info *
     return shader_glsl_use_interface_blocks(gl_info) ? "shader_out.reg" : "ps_link";
 }
 
-static const char *shader_glsl_interpolation_qualifiers(enum wined3d_shader_interpolation_mode mode)
+static const char *shader_glsl_interpolation_qualifiers(const struct wined3d_gl_info *gl_info,
+        enum wined3d_shader_interpolation_mode mode, BOOL output) /* WINESKIN: gl_info, output */
 {
     switch (mode)
     {
@@ -2633,14 +2642,21 @@ static const char *shader_glsl_interpolation_qualifiers(enum wined3d_shader_inte
             return "flat ";
         case WINED3DSIM_LINEAR_NOPERSPECTIVE:
             return "noperspective ";
-        /* WINESKIN: the centroid and sample modes interpolate at the pixel centre; the ones
-         * without perspective stay without perspective. */
+        /* WINESKIN: the centroid and sample modes, with or without perspective ("sample" with
+         * ARB_gpu_shader5); a "sample" input runs the fragment shader once a sample. In a block, macOS's
+         * compiler takes them only as "[noperspective] centroid|sample in|out". */
         case WINED3DSIM_LINEAR_NOPERSPECTIVE_CENTROID:
+            return output ? "noperspective centroid out " : "noperspective centroid in ";
         case WINED3DSIM_LINEAR_NOPERSPECTIVE_SAMPLE:
-            return "noperspective ";
+            if (!gl_info->supported[ARB_GPU_SHADER5])
+                return output ? "noperspective centroid out " : "noperspective centroid in ";
+            return output ? "noperspective sample out " : "noperspective sample in ";
         case WINED3DSIM_LINEAR_CENTROID:
+            return output ? "centroid out " : "centroid in ";
         case WINED3DSIM_LINEAR_SAMPLE:
-            return "";
+            if (!gl_info->supported[ARB_GPU_SHADER5])
+                return output ? "centroid out " : "centroid in ";
+            return output ? "sample out " : "sample in ";
         default:
             FIXME("Unhandled interpolation mode %#x.\n", mode);
         case WINED3DSIM_NONE:
@@ -2671,7 +2687,8 @@ static void shader_glsl_declare_shader_inputs(const struct wined3d_gl_info *gl_i
             for (i = 0; i < element_count; ++i)
             {
                 mode = wined3d_extract_interpolation_mode(interpolation_mode, i);
-                shader_addline(buffer, "    %svec4 reg%u;\n", shader_glsl_interpolation_qualifiers(mode), i);
+                shader_addline(buffer, "    %svec4 reg%u;\n",
+                        shader_glsl_interpolation_qualifiers(gl_info, mode, FALSE), i);
             }
             shader_addline(buffer, "} shader_in;\n");
         }
@@ -2712,7 +2729,7 @@ static void shader_glsl_declare_shader_outputs(const struct wined3d_gl_info *gl_
                 if (needs_interpolation_qualifiers_for_shader_outputs(gl_info))
                 {
                     mode = wined3d_extract_interpolation_mode(interpolation_mode, i);
-                    interpolation_qualifiers = shader_glsl_interpolation_qualifiers(mode);
+                    interpolation_qualifiers = shader_glsl_interpolation_qualifiers(gl_info, mode, TRUE);
                 }
                 shader_addline(buffer, "    %svec4 reg%u;\n", interpolation_qualifiers, i);
             }
@@ -3594,6 +3611,18 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                             reg->idx[0].offset);
                 break;
             }
+            /* WINESKIN: see shader_glsl_generate_hull_shader() */
+            if (version->type == WINED3D_SHADER_TYPE_HULL && reg->idx[1].rel_addr
+                    && (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS))
+            {
+                if (reg->idx[0].rel_addr)
+                    string_buffer_sprintf(register_name, "hs_in_reg(%s + %u, %s + %u)",
+                            rel_param0.param_str, reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
+                else
+                    string_buffer_sprintf(register_name, "hs_in_reg(%u, %s + %u)",
+                            reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
+                break;
+            }
             if (version->type == WINED3D_SHADER_TYPE_HULL
                     || version->type == WINED3D_SHADER_TYPE_DOMAIN
                     || version->type == WINED3D_SHADER_TYPE_GEOMETRY)
@@ -3755,6 +3784,18 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             break;
 
         case WINED3DSPR_TEXCRDOUT:
+            /* WINESKIN: see shader_glsl_generate_hull_shader(); hull shaders write such outputs only. */
+            if (version->type == WINED3D_SHADER_TYPE_HULL && reg->idx[0].rel_addr
+                    && (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS))
+            {
+                struct shader_glsl_ctx_priv *hs_priv = (struct shader_glsl_ctx_priv *)priv;
+
+                snprintf(hs_priv->hs_dyn_index, sizeof(hs_priv->hs_dyn_index), "%s + %u",
+                        rel_param0.param_str, reg->idx[0].offset);
+                hs_priv->hs_dyn_pending = true;
+                string_buffer_sprintf(register_name, "hs_dyn");
+                break;
+            }
             /* Vertex shaders >= 3.0: WINED3DSPR_OUTPUT */
             if (reg->idx[0].rel_addr)
                 string_buffer_sprintf(register_name, "%s_out[%s + %u]",
@@ -5107,8 +5148,8 @@ static void shader_glsl_cut(const struct wined3d_shader_instruction *ins)
 
     if (!stream)
         shader_addline(ins->ctx->buffer, "EndPrimitive();\n");
-    else
-        FIXME("Unhandled primitive stream %u.\n", stream);
+    else /* WINESKIN */
+        shader_addline(ins->ctx->buffer, "EndStreamPrimitive(%u);\n", stream);
 }
 
 /* Process the WINED3DSIO_POW instruction in GLSL (dst = |src0|^src1)
@@ -6240,20 +6281,28 @@ static void shader_glsl_else(const struct wined3d_shader_instruction *ins)
     shader_addline(ins->ctx->buffer, "} else {\n");
 }
 
+static bool shader_glsl_so_stream_used(const struct wined3d_shader *shader, unsigned int stream); /* WINESKIN */
+
 static void shader_glsl_emit(const struct wined3d_shader_instruction *ins)
 {
     unsigned int stream = ins->handler_idx == WINED3DSIH_EMIT ? 0 : ins->src[0].reg.idx[0].offset;
     const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
     const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
 
+    /* WINESKIN: streams 1-3, see shader_glsl_generate_so_stream_outputs(). */
+    if (stream)
+    {
+        if (shader_glsl_so_stream_used(ins->ctx->shader, stream))
+            shader_addline(ins->ctx->buffer, "setup_gs_output_stream%u(gs_out);\n", stream);
+        shader_addline(ins->ctx->buffer, "EmitStreamVertex(%u);\n", stream);
+        return;
+    }
+
     shader_addline(ins->ctx->buffer, "setup_gs_output(gs_out);\n");
     if (!priv->gl_info->supported[ARB_CLIP_CONTROL])
         shader_glsl_fixup_position(ins->ctx->buffer, reg_maps->viewport_array);
 
-    if (!stream)
-        shader_addline(ins->ctx->buffer, "EmitVertex();\n");
-    else
-        FIXME("Unhandled primitive stream %u.\n", stream);
+    shader_addline(ins->ctx->buffer, "EmitVertex();\n");
 }
 
 static void shader_glsl_break(const struct wined3d_shader_instruction *ins)
@@ -7277,6 +7326,21 @@ static void shader_glsl_interpolate(const struct wined3d_shader_instruction *ins
     write_mask = shader_glsl_append_dst(buffer, ins);
     shader_glsl_get_swizzle(input, FALSE, write_mask, dst_swizzle);
 
+    /* WINESKIN: eval_centroid and eval_snapped too; a snapped offset is in 1/16 pixel, the low 4 bits of
+     * each signed component (-8 to 7). */
+    if (ins->handler_idx == WINED3DSIH_EVAL_CENTROID)
+    {
+        shader_addline(buffer, "interpolateAtCentroid(shader_in.reg%u)%s);\n",
+                input->reg.idx[0].offset, dst_swizzle);
+        return;
+    }
+    if (ins->handler_idx == WINED3DSIH_EVAL_SNAPPED)
+    {
+        shader_glsl_add_src_param(ins, &ins->src[1], WINED3DSP_WRITEMASK_0 | WINED3DSP_WRITEMASK_1, &sample_param);
+        shader_addline(buffer, "interpolateAtOffset(shader_in.reg%u, vec2(bitfieldExtract(ivec2(%s), 0, 4))"
+                " / 16.0)%s);\n", input->reg.idx[0].offset, sample_param.param_str, dst_swizzle);
+        return;
+    }
     shader_glsl_add_src_param(ins, &ins->src[1], WINED3DSP_WRITEMASK_0, &sample_param);
     shader_addline(buffer, "interpolateAtSample(shader_in.reg%u, %s)%s);\n",
             input->reg.idx[0].offset, sample_param.param_str, dst_swizzle);
@@ -7484,7 +7548,25 @@ static void shader_glsl_sample_c(const struct wined3d_shader_instruction *ins)
     shader_glsl_add_src_param(ins, &ins->src[0], sample_function.coord_mask >> 1, &coord_param);
     shader_glsl_add_src_param(ins, &ins->src[3], WINED3DSP_WRITEMASK_0, &compare_param);
     sampler_bind_idx = shader_glsl_find_sampler(&ins->ctx->reg_maps->sampler_map, resource_idx, sampler_idx);
-    if (ins->handler_idx == WINED3DSIH_SAMPLE_C_LZ
+    /* WINESKIN: a cube array shadow sampler takes the reference as an argument of its own, and has only
+     * texture() (ARB_texture_cube_map_array): sample_c_lz samples at the level the derivatives select,
+     * which is the first one for a pixel's footprint smaller than a texel of it. */
+    if (resource_info->type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY && !gl_info->supported[EXT_TEXTURE_SHADOW_LOD])
+    {
+        struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+        char dst_swizzle[6];
+
+        if (ins->handler_idx == WINED3DSIH_SAMPLE_C_LZ)
+            WARN("Emitting texture() for sample_c_lz on a cube array.\n");
+        shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_ALL, &coord_param);
+        shader_glsl_swizzle_to_str(WINED3DSP_NOSWIZZLE, FALSE, shader_is_scalar(&ins->dst[0].reg)
+                ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
+        shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, sample_function.data_type);
+        shader_addline(buffer, "vec4(texture(%s_sampler%u, %s, %s))%s);\n",
+                shader_glsl_get_prefix(ins->ctx->reg_maps->shader_version.type), sampler_bind_idx,
+                coord_param.param_str, compare_param.param_str, dst_swizzle);
+    }
+    else if (ins->handler_idx == WINED3DSIH_SAMPLE_C_LZ
             && !gl_info->supported[EXT_TEXTURE_SHADOW_LOD]
             && (resource_info->type == WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY
             || resource_info->type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBE))
@@ -8632,6 +8714,72 @@ static GLuint shader_glsl_generate_vs3_rasterizer_input_setup(struct shader_glsl
     return ret;
 }
 
+/* WINESKIN: whether stream output records any element of geometry shader stream "stream". */
+static bool shader_glsl_so_stream_used(const struct wined3d_shader *shader, unsigned int stream)
+{
+    const struct wined3d_stream_output_desc *so_desc = shader->u.gs.so_desc;
+    unsigned int i;
+
+    if (!so_desc)
+        return false;
+    for (i = 0; i < so_desc->element_count; ++i)
+    {
+        if (so_desc->elements[i].stream_idx == stream && so_desc->elements[i].semantic_name)
+            return true;
+    }
+    return false;
+}
+
+/* WINESKIN: the outputs of geometry shader streams 1-3 that stream output records: a block
+ * "so_stream<n>" for each stream, its members "reg<r>_<first>_<last>" declared in that stream
+ * (ARB_gpu_shader5), and setup_gs_output_stream<n>(), which emit_stream calls. Only stream 0 is
+ * rasterized. */
+static void shader_glsl_generate_so_stream_outputs(struct wined3d_string_buffer *buffer,
+        const struct wined3d_shader *shader)
+{
+    const struct wined3d_stream_output_desc *so_desc = shader->u.gs.so_desc;
+    unsigned int i, stream, register_idx, component_idx;
+    char str_mask[6];
+
+    for (stream = 1; stream < 4; ++stream)
+    {
+        if (!shader_glsl_so_stream_used(shader, stream))
+            continue;
+        shader_addline(buffer, "out so_stream%u\n{\n", stream);
+        for (i = 0; i < so_desc->element_count; ++i)
+        {
+            const struct wined3d_stream_output_element *e = &so_desc->elements[i];
+
+            if (e->stream_idx != stream || !e->semantic_name
+                    || !shader_get_stream_output_register_info(shader, e, &register_idx, &component_idx))
+                continue;
+            shader_addline(buffer, "layout(stream = %u) ", stream);
+            if (e->component_count == 1)
+                shader_addline(buffer, "float");
+            else
+                shader_addline(buffer, "vec%u", e->component_count);
+            shader_addline(buffer, " reg%u_%u_%u;\n",
+                    register_idx, component_idx, component_idx + e->component_count - 1);
+        }
+        shader_addline(buffer, "} so_stream%u_out;\n", stream);
+
+        shader_addline(buffer, "void setup_gs_output_stream%u(in vec4 outputs[%u])\n{\n",
+                stream, shader->limits->packed_output);
+        for (i = 0; i < so_desc->element_count; ++i)
+        {
+            const struct wined3d_stream_output_element *e = &so_desc->elements[i];
+
+            if (e->stream_idx != stream || !e->semantic_name
+                    || !shader_get_stream_output_register_info(shader, e, &register_idx, &component_idx))
+                continue;
+            shader_glsl_write_mask_to_str(wined3d_mask_from_size(e->component_count) << component_idx, str_mask);
+            shader_addline(buffer, "so_stream%u_out.reg%u_%u_%u = outputs[%u]%s;\n", stream, register_idx,
+                    component_idx, component_idx + e->component_count - 1, register_idx, str_mask);
+        }
+        shader_addline(buffer, "}\n");
+    }
+}
+
 static void shader_glsl_generate_stream_output_setup(struct wined3d_string_buffer *buffer,
         const struct wined3d_shader *shader)
 {
@@ -8643,11 +8791,8 @@ static void shader_glsl_generate_stream_output_setup(struct wined3d_string_buffe
     {
         const struct wined3d_stream_output_element *e = &so_desc->elements[i];
 
-        if (e->stream_idx)
-        {
-            FIXME("Unhandled stream %u.\n", e->stream_idx);
+        if (e->stream_idx) /* WINESKIN: see shader_glsl_generate_so_stream_outputs() */
             continue;
-        }
         if (!e->semantic_name)
             continue;
         if (!shader_get_stream_output_register_info(shader, e, &register_idx, &component_idx))
@@ -8676,11 +8821,8 @@ static void shader_glsl_generate_stream_output_setup(struct wined3d_string_buffe
     {
         const struct wined3d_stream_output_element *e = &so_desc->elements[i];
 
-        if (e->stream_idx)
-        {
-            FIXME("Unhandled stream %u.\n", e->stream_idx);
+        if (e->stream_idx) /* WINESKIN: see shader_glsl_generate_so_stream_outputs() */
             continue;
-        }
         if (!e->semantic_name)
             continue;
         if (!shader_get_stream_output_register_info(shader, e, &register_idx, &component_idx))
@@ -9687,6 +9829,19 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     shader_addline(buffer, "layout(vertices = %u) out;\n", hs->output_vertex_count);
 
     shader_addline(buffer, "in shader_in_out { vec4 reg[%u]; } shader_in[];\n", shader->limits->packed_input);
+    /* WINESKIN: with WINED3D_QUIRK_NO_TESS_IO_BLOCKS the linker refuses an input register the vertex shader
+     * doesn't write, and a computed register index reads all of them: hs_in_reg() reads the input
+     * signature's registers by a computed index, each with a constant one. */
+    if (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS)
+    {
+        uint32_t registers = shader_glsl_signature_registers(&shader->input_signature);
+
+        shader_addline(buffer, "vec4 hs_in_reg(int v, int r)\n{\nswitch (r)\n{\ndefault: break;\n");
+        for (i = 0; i < min(shader->limits->packed_input, 32); ++i)
+            if (registers & (1u << i))
+                shader_addline(buffer, "case %u: return shader_in[v].reg[%u];\n", i, i);
+        shader_addline(buffer, "}\nreturn vec4(0.0);\n}\n");
+    }
     /* WINESKIN: with WINED3D_QUIRK_NO_TESS_IO_BLOCKS the control points go to the domain shader in one plain
        array per register, hs_ds_reg<n>[], for the registers of the output signature, each written (zero for
        an element no phase writes): the linker refuses an input the stage before it doesn't write. Only
@@ -9711,6 +9866,20 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     shader_addline(buffer, "out shader_in_out { vec4 reg[%u]; } shader_out[];\n", shader->limits->packed_output);
 
     shader_glsl_generate_patch_constant_setup(buffer, &shader->patch_constant_signature, FALSE);
+
+    /* WINESKIN: an output written at a computed index (o[r0.x + 1] in a fork phase) goes through hs_dyn and
+     * hs_out_set(), which stores it with a constant index: with macOS's NVIDIA driver, a store into hs_out[]
+     * at a computed index loses stores of other phases into it (~/WineskinTests/d3d12/probes/sm5-tess.c,
+     * hull shader 2). */
+    if (gl_info->quirks & WINED3D_QUIRK_NO_TESS_IO_BLOCKS)
+    {
+        shader_addline(buffer, "vec4 hs_dyn;\n");
+        shader_addline(buffer, "void hs_out_set(int i, vec4 v, int mask)\n{\n"
+                "bvec4 m = notEqual(ivec4(mask) & ivec4(1, 2, 4, 8), ivec4(0));\nswitch (i)\n{\n");
+        for (i = 0; i < shader->limits->packed_output; ++i)
+            shader_addline(buffer, "case %u: hs_out[%u] = mix(hs_out[%u], v, m); break;\n", i, i, i);
+        shader_addline(buffer, "default: break;\n}\n}\n");
+    }
 
     if (hs->phases.control_point)
     {
@@ -9962,6 +10131,32 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
     shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info, TRUE, args->interpolation_mode);
 
     shader_addline(buffer, "void main()\n{\n");
+    /* WINESKIN: without ARB_cull_distance a primitive whose vertices all have a negative value in one cull
+     * distance is dropped here (d3d_info.cull_gs). */
+    if (!gl_info->supported[ARB_CULL_DISTANCE])
+    {
+        const struct wined3d_shader_signature *signature = &shader->output_signature;
+        unsigned int e, c;
+
+        for (e = 0; e < signature->element_count; ++e)
+        {
+            const struct wined3d_shader_signature_element *element = &signature->elements[e];
+
+            if (element->stream_idx || element->sysval_semantic != WINED3D_SV_CULL_DISTANCE
+                    || element->register_idx >= shader->limits->packed_input)
+                continue;
+            for (c = 0; c < 4; ++c)
+            {
+                if (!(element->mask & (WINED3DSP_WRITEMASK_0 << c)))
+                    continue;
+                shader_addline(buffer, "if (");
+                for (i = 0; i < count; ++i)
+                    shader_addline(buffer, "%sshader_in[%u].reg[%u].%c < 0.0", i ? " && " : "",
+                            vertices[i], element->register_idx, "xyzw"[c]);
+                shader_addline(buffer, ")\n    return;\n");
+            }
+        }
+    }
     shader_addline(buffer, "vec4 gs_out[%u];\n", shader->limits->packed_output);
     for (i = 0; i < count; ++i)
     {
@@ -10077,6 +10272,7 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
         shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count,
                 gl_info, TRUE, args->interpolation_mode);
     }
+    shader_glsl_generate_so_stream_outputs(buffer, shader); /* WINESKIN */
 
     shader_addline(buffer, "void main()\n{\n");
     if (shader->function)
@@ -13344,7 +13540,7 @@ static const SHADER_HANDLER shader_glsl_instruction_handler_table[WINED3DSIH_TAB
     /* WINED3DSIH_DCL_RESOURCE_RAW                 */ shader_glsl_nop,
     /* WINED3DSIH_DCL_RESOURCE_STRUCTURED          */ shader_glsl_nop,
     /* WINED3DSIH_DCL_SAMPLER                      */ shader_glsl_nop,
-    /* WINED3DSIH_DCL_STREAM                       */ NULL,
+    /* WINED3DSIH_DCL_STREAM                       */ shader_glsl_nop, /* WINESKIN */
     /* WINED3DSIH_DCL_TEMPS                        */ shader_glsl_nop,
     /* WINED3DSIH_DCL_TESSELLATOR_DOMAIN           */ shader_glsl_nop,
     /* WINED3DSIH_DCL_TESSELLATOR_OUTPUT_PRIMITIVE */ shader_glsl_nop,
@@ -13380,8 +13576,9 @@ static const SHADER_HANDLER shader_glsl_instruction_handler_table[WINED3DSIH_TAB
     /* WINED3DSIH_ENDREP                           */ shader_glsl_end,
     /* WINED3DSIH_ENDSWITCH                        */ shader_glsl_end,
     /* WINED3DSIH_EQ                               */ shader_glsl_relop,
-    /* WINED3DSIH_EVAL_CENTROID                    */ NULL,
+    /* WINED3DSIH_EVAL_CENTROID                    */ shader_glsl_interpolate, /* WINESKIN */
     /* WINED3DSIH_EVAL_SAMPLE_INDEX                */ shader_glsl_interpolate,
+    /* WINED3DSIH_EVAL_SNAPPED                     */ shader_glsl_interpolate, /* WINESKIN */
     /* WINED3DSIH_EXP                              */ shader_glsl_scalar_op,
     /* WINED3DSIH_EXPP                             */ shader_glsl_expp,
     /* WINED3DSIH_F16TOF32                         */ shader_glsl_float16,
@@ -13550,6 +13747,18 @@ static void shader_glsl_handle_instruction(const struct wined3d_shader_instructi
     hw_fct(ins);
 
     shader_glsl_add_instruction_modifiers(ins);
+
+    /* WINESKIN: see shader_glsl_generate_hull_shader(). */
+    {
+        struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+
+        if (priv->hs_dyn_pending)
+        {
+            shader_addline(ins->ctx->buffer, "hs_out_set(%s, hs_dyn, %u);\n",
+                    priv->hs_dyn_index, ins->dst_count ? ins->dst[0].write_mask : WINED3DSP_WRITEMASK_ALL);
+            priv->hs_dyn_pending = false;
+        }
+    }
 }
 
 static uint64_t shader_glsl_shader_compile(struct wined3d_context *context, const struct wined3d_shader_desc *shader_desc,

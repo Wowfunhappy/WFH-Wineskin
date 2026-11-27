@@ -954,10 +954,14 @@ static HRESULT validate_stream_output_entries(const D3D11_SO_DECLARATION_ENTRY *
             WARN("Invalid stream %u for feature level %#x.\n", e->Stream, feature_level);
             return E_INVALIDARG;
         }
-        if (e->Stream)
+        /* WINESKIN: each output slot takes the elements of one stream. */
+        for (j = 0; j < i; ++j)
         {
-            FIXME("Streams not implemented yet.\n");
-            return E_INVALIDARG;
+            if (entries[j].OutputSlot == e->OutputSlot && entries[j].Stream != e->Stream)
+            {
+                WARN("Output slot %u takes streams %u and %u.\n", e->OutputSlot, entries[j].Stream, e->Stream);
+                return E_INVALIDARG;
+            }
         }
         if (e->OutputSlot >= D3D11_SO_BUFFER_SLOT_COUNT)
         {

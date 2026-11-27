@@ -485,6 +485,11 @@ void d3d12_gl_descriptor_value_cleanup(struct d3d12_gl_descriptor_value *);
 /* Brings the Direct3D 11 copies of CPU-visible memory up to date with the
  * CPU's writes; called before command lists execute. */
 void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *);
+BOOL d3d12_gl_buffer_alive(struct d3d12_gl_device *, ID3D12Resource *);
+void d3d12_gl_resource_attach_swapchain(ID3D12Resource *, IUnknown *);
+void d3d12_gl_resource_detach_swapchain(ID3D12Resource *);
+void d3d12_gl_resource_hold(ID3D12Resource *);
+void d3d12_gl_resource_drop(ID3D12Resource *);
 HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, ID3D11Buffer **, UINT *);
 /* Called after a GPU command wrote "resource" through its Direct3D 11 objects:
  * CPU-visible memory receives the GPU copy's contents and cached GPU buffer

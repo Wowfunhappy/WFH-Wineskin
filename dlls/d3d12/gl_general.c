@@ -948,14 +948,19 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
 {
     struct d3d12_gl_buffer_reference reference = {0};
     D3D11_BUFFER_DESC buffer_desc;
-    UINT element = stride ? stride : 4;
+    UINT element = stride ? stride : 4, offset;
+    ID3D11Buffer *buffer = NULL;
     HRESULT hr;
 
     *out = NULL;
     if (!address) return S_OK;
     ++d3d12_gl_perf.general_views_created;
     if (FAILED(hr = d3d12_gl_buffer_reference_acquire(device, address, &reference))) return hr;
-    if (!reference.buffer || reference.offset % element) { hr = E_NOTIMPL; goto done; }
+    /* CPU-visible memory is read through its GPU copy. */
+    if (FAILED(hr = d3d12_gl_buffer_gpu_copy(device, &reference, &buffer, &offset))) goto done;
+    reference.buffer = buffer;
+    reference.offset = offset;
+    if (reference.offset % element) { hr = E_NOTIMPL; goto done; }
     ID3D11Buffer_GetDesc(reference.buffer, &buffer_desc);
     if (uav)
     {
@@ -978,6 +983,7 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
                 &desc, (ID3D11ShaderResourceView **)out);
     }
 done:
+    if (buffer) ID3D11Buffer_Release(buffer);
     d3d12_gl_buffer_reference_release(&reference);
     return hr;
 }
@@ -1012,18 +1018,23 @@ void d3d12_gl_general_writes_finish(struct d3d12_gl_device *device, struct d3d12
     for (i = 0; i < writes->counter_count; ++i)
     {
         struct d3d12_gl_buffer_reference reference = {0};
-        D3D12_GPU_VIRTUAL_ADDRESS address = ID3D12Resource_GetGPUVirtualAddress(writes->counters[i])
-                + writes->counter_offsets[i];
+        ID3D11Buffer *buffer;
+        UINT offset;
 
-        if (SUCCEEDED(d3d12_gl_buffer_reference_acquire(device, address, &reference)))
+        if (d3d12_gl_buffer_alive(device, writes->counters[i])
+                && SUCCEEDED(d3d12_gl_buffer_reference_acquire(device, ID3D12Resource_GetGPUVirtualAddress(
+                writes->counters[i]) + writes->counter_offsets[i], &reference)))
         {
-            if (reference.buffer)
-                ID3D11DeviceContext_CopyStructureCount(device->d3d11_context, reference.buffer,
-                        (UINT)reference.offset, (ID3D11UnorderedAccessView *)writes->counter_views[i]);
+            if (SUCCEEDED(d3d12_gl_buffer_gpu_copy(device, &reference, &buffer, &offset)))
+            {
+                ID3D11DeviceContext_CopyStructureCount(device->d3d11_context, buffer, offset,
+                        (ID3D11UnorderedAccessView *)writes->counter_views[i]);
+                ID3D11Buffer_Release(buffer);
+            }
             else WARN("Counter resource %p has no Direct3D 11 buffer.\n", writes->counters[i]);
             d3d12_gl_buffer_reference_release(&reference);
+            d3d12_gl_resource_gpu_written(device, writes->counters[i]);
         }
-        d3d12_gl_resource_gpu_written(device, writes->counters[i]);
         IUnknown_Release(writes->counter_views[i]);
     }
     for (i = 0; i < writes->resource_count; ++i)
@@ -1115,12 +1126,14 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     {
                         if (value.resource && writes->resource_count < ARRAY_SIZE(writes->resources))
                             writes->resources[writes->resource_count++] = value.resource;
-                        if (b->counter && value.counter && writes->counter_count < ARRAY_SIZE(writes->counters))
+                        if (b->counter && value.counter && writes->counter_count < ARRAY_SIZE(writes->counters)
+                                && d3d12_gl_buffer_alive(device, value.counter))
                         {
                             counts[b->slot] = counter_read(device, value.counter, value.counter_offset);
                             writes->counters[writes->counter_count] = value.counter;
                             writes->counter_offsets[writes->counter_count] = value.counter_offset;
-                            IUnknown_AddRef(writes->counter_views[writes->counter_count++] = object);
+                            writes->counter_views[writes->counter_count++] = object;
+                            IUnknown_AddRef(object);
                         }
                     }
                     d3d12_gl_descriptor_value_cleanup(&value);

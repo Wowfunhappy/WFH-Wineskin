@@ -45,7 +45,11 @@ int main(int argc, char **argv)
     EXPECT(hr == S_OK && !levels.MaxSupportedFeatureLevel);
     hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
     printf("highest shader model up to 6.0: %#x (hr %#lx)\n", model.HighestShaderModel, (unsigned long)hr);
-    EXPECT(hr == S_OK && model.HighestShaderModel == D3D_SHADER_MODEL_5_1);
+    EXPECT(hr == S_OK && model.HighestShaderModel == D3D_SHADER_MODEL_6_0);
+    model.HighestShaderModel = 0x67;
+    hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
+    printf("highest shader model up to 6.7: %#x (hr %#lx)\n", model.HighestShaderModel, (unsigned long)hr);
+    EXPECT(hr == S_OK && model.HighestShaderModel == D3D_SHADER_MODEL_6_5);
     hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_ROOT_SIGNATURE, &root, sizeof(root));
     EXPECT(hr == S_OK && root.HighestVersion == D3D_ROOT_SIGNATURE_VERSION_1_1);
     hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
@@ -98,6 +102,6 @@ int main(int argc, char **argv)
 
     ID3D12Device_Release(device);
     if (failures) printf("FAIL: %u feature checks\n", failures);
-    else puts("PASS: feature level 11_0 only, shader model 5.1, root signature 1.1, tier 1 binding, tier 2 heaps, multisampling, per-format support and size validation");
+    else puts("PASS: feature level 11_0 only, shader model 6.5, root signature 1.1, tier 1 binding, tier 2 heaps, multisampling, per-format support and size validation");
     return !!failures;
 }
