@@ -2794,11 +2794,14 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
 }
 
 /***********************************************************************
- *      clip_fullscreen_window
+ *      clip_fullscreen
  *
- * Turn on clipping if the active window is fullscreen.
+ * Turn on clipping if the active window is fullscreen. WINESKIN: requested is set when the program itself asked for a
+ * clip to the whole screen; that request is honoured right after a clip reset (a change of the foreground window), where
+ * the automatic clipping waits a second, as a game that clips on its first mouse move after it gets the focus back
+ * otherwise runs unclipped.
  */
-BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
+static BOOL clip_fullscreen( HWND hwnd, BOOL reset, BOOL requested )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
     MONITORINFO monitor_info = {.cbSize = sizeof(MONITORINFO)};
@@ -2826,7 +2829,7 @@ BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
 
     if (!ret || !is_fullscreen( &monitor_info, &window_rect )) return FALSE;
     if (is_captured_by_system()) return FALSE;
-    if (NtGetTickCount() - thread_info->clipping_reset < 1000) return FALSE;
+    if (!requested && NtGetTickCount() - thread_info->clipping_reset < 1000) return FALSE;
     if (!reset && clipping_cursor && thread_info->clipping_cursor) return FALSE;  /* already clipping */
 
     if (!grab_fullscreen)
@@ -2846,6 +2849,16 @@ BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
     SERVER_END_REQ;
 
     return ret;
+}
+
+/***********************************************************************
+ *      clip_fullscreen_window
+ *
+ * Turn on clipping if the active window is fullscreen.
+ */
+BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
+{
+    return clip_fullscreen( hwnd, reset, FALSE );
 }
 
 BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
@@ -2874,7 +2887,7 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
     if (empty && !(flags & SET_CURSOR_FSCLIP))
     {
         /* check if we should switch to fullscreen clipping */
-        if (clip_fullscreen_window( hwnd, TRUE )) return TRUE;
+        if (clip_fullscreen( hwnd, TRUE, !!(flags & SET_CURSOR_CLIP) )) return TRUE;
         return user_driver->pClipCursor( NULL, FALSE );
     }
 
