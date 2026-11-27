@@ -163,8 +163,10 @@ void wined3d_cl_release_kernel(uint64_t handle)
 
 void wined3d_cl_finish(void)
 {
+    struct wined3d_cl_flush_params params = {.group = cl_current_group()};
+
     if (cl_used)
-        WINE_UNIX_CALL(unix_cl_finish, NULL);
+        WINE_UNIX_CALL(unix_cl_finish, &params);
 }
 
 /* Dispatches go to the Unix side as a batch (wined3d_cl_dispatch_params.batch),
@@ -197,7 +199,11 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
         device->cl_batch_serial = 1;
     if (wined3d_gl_gpu_times_active) /* see frame_dump_gl.c */
         wined3d_gl_gpu_times_batch(wined3d_context_gl(context), true);
-    WINE_UNIX_CALL(unix_cl_flush, NULL);
+    {
+        struct wined3d_cl_flush_params params = {.group = (ULONG_PTR)device}; /* WINESKIN */
+
+        WINE_UNIX_CALL(unix_cl_flush, &params);
+    }
     if (wined3d_gl_gpu_times_active)
         wined3d_gl_gpu_times_batch(wined3d_context_gl(context), false);
     cl_copy_back_shadows(wined3d_context_gl(context));

@@ -235,6 +235,12 @@ struct wined3d_cl_release_context_params
     UINT64 group;
 };
 
+/* WINESKIN: unix_cl_flush and unix_cl_finish: the group (wined3d device) whose batch is enqueued */
+struct wined3d_cl_flush_params
+{
+    UINT64 group;
+};
+
 enum unix_funcs
 {
     unix_va_get_profiles_vk,

@@ -151,34 +151,8 @@ struct cl_device_context
      * rate. Without the extension each dispatch finishes OpenGL first and
      * OpenCL afterwards. */
     BOOL implicit_sync;
-    /* The copies of WINED3D_CL_ARG_HOST_DATA: system memory is copied to
-     * host_staging and written from there to the same place in host_ring,
-     * which kernels read. Each of the ring's segments, when the copies move
-     * on to the next, gets a marker; copies come back to a segment only once
-     * its marker has completed, that is, once the writes from it and the
-     * kernels that read it have run. */
-    cl_mem host_ring;
-    BYTE *host_staging;
-    size_t host_pos;
-    unsigned int host_segment;
-    cl_event host_markers[CL_HOST_RING_SEGMENTS];
-    /* The open batch (wined3d_cl_dispatch_params.batch): dispatches whose
-     * kernels are enqueued together by batch_flush(), the values of their
-     * arguments, the OpenGL objects they use, and the range of host_staging
-     * their copies take. One acquire and one release of the OpenGL objects
-     * serve them all; each acquire or release, like each glFlush(), makes
-     * the driver walk the objects in flight, which with a frame of Bit.Trip
-     * Rerunner's costs about 0.15 ms. */
-    struct cl_batch_dispatch *batch;
-    unsigned int batch_count;
-    struct cl_batch_arg *batch_args;
-    unsigned int batch_arg_count;
-    cl_mem batch_objects[CL_BATCH_MAX_OBJECTS];
-    unsigned int batch_object_count;
-    struct cl_words_copy batch_copies[CL_BATCH_MAX_COPIES]; /* WINESKIN */
-    const struct cl_words_copy *pending_stores[CL_BATCH_MAX_COPIES];
-    unsigned int batch_copy_count;
-    size_t batch_host_start, batch_host_end;
+    /* WINESKIN: each group's open batch; see struct cl_batch_state */
+    struct cl_batch_state *batches;
     LONG refcount; /* the list's, and each kernel's */
     BOOL released; /* out of the list: no group uses it */
     /* The groups that have registered objects or built kernels. */
@@ -195,7 +169,102 @@ struct cl_kernel
     unsigned int group_threads;
 };
 
-static void batch_flush(struct cl_device_context *ctx);
+/* WINESKIN: a group's open batch (wined3d_cl_dispatch_params.batch). A group is a wined3d device;
+ * the devices of a process share one OpenGL share group, and so one OpenCL context and queue, and
+ * each has its own batch: the acquire that starts a batch's kernels and the release that ends them
+ * synchronise with the OpenGL context of the thread that enqueues the batch (implicit_sync), which
+ * must be the device's own: kernels enqueued from another device's thread could run before that
+ * device's own OpenGL commands, and its OpenGL could read their results too early.
+ *
+ * The copies of WINED3D_CL_ARG_HOST_DATA: system memory is copied to host_staging and written
+ * from there to the same place in host_ring, which kernels read. Each of the ring's segments,
+ * when the copies move on to the next, gets a marker; copies come back to a segment only once its
+ * marker has completed, that is, once the writes from it and the kernels that read it have run.
+ * Each batch has a ring of its own: a batch holds its copies in host_staging until it is
+ * enqueued, and another group's batch must not move the ring on past them.
+ *
+ * The batch: dispatches whose kernels are enqueued together by batch_flush(), the values of their
+ * arguments, the OpenGL objects they use, and the range of host_staging their copies take. One
+ * acquire and one release of the OpenGL objects serve them all; each acquire or release, like each
+ * glFlush(), makes the driver walk the objects in flight, which with a frame of Bit.Trip Rerunner's
+ * costs about 0.15 ms. */
+struct cl_batch_state
+{
+    struct cl_batch_state *next;
+    UINT64 group;
+    cl_mem host_ring;
+    BYTE *host_staging;
+    size_t host_pos;
+    unsigned int host_segment;
+    cl_event host_markers[CL_HOST_RING_SEGMENTS];
+    struct cl_batch_dispatch *batch;
+    unsigned int batch_count;
+    struct cl_batch_arg *batch_args;
+    unsigned int batch_arg_count;
+    cl_mem batch_objects[CL_BATCH_MAX_OBJECTS];
+    unsigned int batch_object_count;
+    struct cl_words_copy batch_copies[CL_BATCH_MAX_COPIES];
+    const struct cl_words_copy *pending_stores[CL_BATCH_MAX_COPIES];
+    unsigned int batch_copy_count;
+    size_t batch_host_start, batch_host_end;
+};
+
+static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b);
+
+/* WINESKIN: the batch of "group"; NULL if it has none and "create" is FALSE. Called with cl_mutex held. */
+static struct cl_batch_state *get_batch_state(struct cl_device_context *ctx, UINT64 group, BOOL create)
+{
+    struct cl_batch_state *b;
+
+    for (b = ctx->batches; b; b = b->next)
+    {
+        if (b->group == group)
+            return b;
+    }
+    if (!create || !(b = calloc(1, sizeof(*b))))
+        return NULL;
+    b->group = group;
+    b->next = ctx->batches;
+    ctx->batches = b;
+    return b;
+}
+
+static void free_batch_state(struct cl_batch_state *b)
+{
+    unsigned int i;
+
+    for (i = 0; i < CL_HOST_RING_SEGMENTS; ++i)
+    {
+        if (b->host_markers[i])
+            clReleaseEvent(b->host_markers[i]);
+    }
+    if (b->host_ring)
+        clReleaseMemObject(b->host_ring);
+    free(b->host_staging);
+    free(b->batch);
+    free(b->batch_args);
+    free(b);
+}
+
+/* WINESKIN: enqueues every batch that uses memory object "mem" (any, for NULL) or kernel "kernel"
+ * (any, for NULL). Called with cl_mutex held. */
+static void batch_flush_users(struct cl_device_context *ctx, cl_mem mem, const struct cl_kernel *kernel)
+{
+    struct cl_batch_state *b;
+    unsigned int i;
+
+    for (b = ctx->batches; b; b = b->next)
+    {
+        BOOL uses = !mem && !kernel;
+
+        for (i = 0; mem && !uses && i < b->batch_object_count; ++i)
+            uses = b->batch_objects[i] == mem;
+        for (i = 0; kernel && !uses && i < b->batch_count; ++i)
+            uses = b->batch[i].kernel == kernel;
+        if (uses)
+            batch_flush(ctx, b);
+    }
+}
 
 /* Waits for everything enqueued on the context's queue, as clFinish() does,
  * but looks every so often instead of blocking: after WINESKIN_CL_WAIT_MS
@@ -419,7 +488,7 @@ static void cl_context_release(struct cl_device_context *ctx)
 {
     struct cl_sampler_entry *sampler;
     struct cl_null_image *image;
-    unsigned int i;
+    struct cl_batch_state *batch;
 
     if (--ctx->refcount)
         return;
@@ -438,16 +507,11 @@ static void cl_context_release(struct cl_device_context *ctx)
     }
     if (ctx->null_buffer)
         clReleaseMemObject(ctx->null_buffer);
-    for (i = 0; i < CL_HOST_RING_SEGMENTS; ++i)
+    while ((batch = ctx->batches)) /* WINESKIN */
     {
-        if (ctx->host_markers[i])
-            clReleaseEvent(ctx->host_markers[i]);
+        ctx->batches = batch->next;
+        free_batch_state(batch);
     }
-    if (ctx->host_ring)
-        clReleaseMemObject(ctx->host_ring);
-    free(ctx->host_staging);
-    free(ctx->batch);
-    free(ctx->batch_args);
     free(ctx->groups);
     clReleaseCommandQueue(ctx->queue);
     clReleaseContext(ctx->context);
@@ -1090,7 +1154,7 @@ static NTSTATUS cl_release_kernel(void *args)
     if (!kernel)
         return STATUS_SUCCESS;
     pthread_mutex_lock(&cl_mutex);
-    batch_flush(kernel->ctx);
+    batch_flush_users(kernel->ctx, NULL, kernel); /* WINESKIN */
     if ((job = kernel->job))
     {
         BOOL done;
@@ -1445,52 +1509,52 @@ static cl_sampler get_sampler(struct cl_device_context *ctx, const struct wined3
     return sampler;
 }
 
-/* Room for "size" bytes of WINED3D_CL_ARG_HOST_DATA copies; see host_ring. */
-static BOOL host_reserve(struct cl_device_context *ctx, size_t size, size_t *pos)
+/* Room for "size" bytes of WINED3D_CL_ARG_HOST_DATA copies; see struct cl_batch_state. */
+static BOOL host_reserve(struct cl_device_context *ctx, struct cl_batch_state *b, size_t size, size_t *pos)
 {
     unsigned int segment, next;
     cl_int err;
 
     if (size > CL_HOST_SEGMENT_SIZE)
         return FALSE;
-    if (!ctx->host_ring)
+    if (!b->host_ring)
     {
-        if (!(ctx->host_staging = malloc(CL_HOST_RING_SIZE)))
+        if (!(b->host_staging = malloc(CL_HOST_RING_SIZE)))
             return FALSE;
-        if (!(ctx->host_ring = clCreateBuffer(ctx->context, CL_MEM_READ_ONLY, CL_HOST_RING_SIZE, NULL, &err)))
+        if (!(b->host_ring = clCreateBuffer(ctx->context, CL_MEM_READ_ONLY, CL_HOST_RING_SIZE, NULL, &err)))
         {
             ERR("Failed to create a buffer for constant data, error %d.\n", err);
-            free(ctx->host_staging);
-            ctx->host_staging = NULL;
+            free(b->host_staging);
+            b->host_staging = NULL;
             return FALSE;
         }
-        ctx->host_pos = 0;
-        ctx->host_segment = 0;
+        b->host_pos = 0;
+        b->host_segment = 0;
     }
 
-    segment = ctx->host_segment;
-    if (ctx->host_pos + size > (segment + 1) * (size_t)CL_HOST_SEGMENT_SIZE)
+    segment = b->host_segment;
+    if (b->host_pos + size > (segment + 1) * (size_t)CL_HOST_SEGMENT_SIZE)
     {
         next = (segment + 1) % CL_HOST_RING_SEGMENTS;
-        if (ctx->host_markers[segment])
-            clReleaseEvent(ctx->host_markers[segment]);
-        if ((err = clEnqueueMarkerWithWaitList(ctx->queue, 0, NULL, &ctx->host_markers[segment])))
+        if (b->host_markers[segment])
+            clReleaseEvent(b->host_markers[segment]);
+        if ((err = clEnqueueMarkerWithWaitList(ctx->queue, 0, NULL, &b->host_markers[segment])))
         {
             ERR("Failed to enqueue a marker, error %d.\n", err);
-            ctx->host_markers[segment] = NULL;
+            b->host_markers[segment] = NULL;
             clFinish(ctx->queue);
         }
-        if (ctx->host_markers[next])
+        if (b->host_markers[next])
         {
-            clWaitForEvents(1, &ctx->host_markers[next]);
-            clReleaseEvent(ctx->host_markers[next]);
-            ctx->host_markers[next] = NULL;
+            clWaitForEvents(1, &b->host_markers[next]);
+            clReleaseEvent(b->host_markers[next]);
+            b->host_markers[next] = NULL;
         }
-        ctx->host_segment = next;
-        ctx->host_pos = next * (size_t)CL_HOST_SEGMENT_SIZE;
+        b->host_segment = next;
+        b->host_pos = next * (size_t)CL_HOST_SEGMENT_SIZE;
     }
-    *pos = ctx->host_pos;
-    ctx->host_pos += size;
+    *pos = b->host_pos;
+    b->host_pos += size;
     return TRUE;
 }
 
@@ -1505,38 +1569,38 @@ static void store_words(struct cl_device_context *ctx, const struct cl_words_cop
         ERR("Failed to copy words back to their image, error %d.\n", err);
 }
 
-/* Enqueues the open batch's kernels; see cl_device_context.batch. Called with
+/* Enqueues the open batch's kernels; see struct cl_batch_state. Called with
  * cl_mutex held, on the thread whose OpenGL context issued the commands the
  * kernels must follow. */
-static void batch_flush(struct cl_device_context *ctx)
+static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
 {
     const struct cl_batch_dispatch *dispatch;
     unsigned int i, j, k, pending = 0; /* WINESKIN: k, pending */
     cl_int err;
 
     /* Objects and copies count only with a dispatch that uses them. */
-    if (!ctx->batch_count)
+    if (!b->batch_count)
     {
-        ctx->batch_arg_count = 0;
-        ctx->batch_object_count = 0;
-        ctx->batch_host_start = ctx->batch_host_end = 0;
+        b->batch_arg_count = 0;
+        b->batch_object_count = 0;
+        b->batch_host_start = b->batch_host_end = 0;
         return;
     }
     /* WINESKIN: nothing new reaches the GPU of a process being terminated (cl_terminate_drain) */
     if (__atomic_load_n(&cl_draining, __ATOMIC_SEQ_CST))
     {
-        ctx->batch_count = 0;
-        ctx->batch_copy_count = 0; /* WINESKIN */
-        ctx->batch_arg_count = 0;
-        ctx->batch_object_count = 0;
-        ctx->batch_host_start = ctx->batch_host_end = 0;
+        b->batch_count = 0;
+        b->batch_copy_count = 0; /* WINESKIN */
+        b->batch_arg_count = 0;
+        b->batch_object_count = 0;
+        b->batch_host_start = b->batch_host_end = 0;
         return;
     }
 
     cl_stat(CL_STAT_COUNT);
-    if (ctx->batch_host_end > ctx->batch_host_start
-            && (err = clEnqueueWriteBuffer(ctx->queue, ctx->host_ring, CL_FALSE, ctx->batch_host_start,
-            ctx->batch_host_end - ctx->batch_host_start, ctx->host_staging + ctx->batch_host_start, 0, NULL, NULL)))
+    if (b->batch_host_end > b->batch_host_start
+            && (err = clEnqueueWriteBuffer(ctx->queue, b->host_ring, CL_FALSE, b->batch_host_start,
+            b->batch_host_end - b->batch_host_start, b->host_staging + b->batch_host_start, 0, NULL, NULL)))
         ERR("Failed to write constant data, error %d.\n", err);
     cl_stat(CL_STAT_WRITE);
 
@@ -1549,25 +1613,25 @@ static void batch_flush(struct cl_device_context *ctx)
     cl_stat(CL_STAT_GL_FLUSH);
     /* A failed acquire acquires none of the objects: kernels using them would run on OpenGL objects
      * OpenCL doesn't hold, so the batch is dropped. */
-    if (ctx->batch_object_count && (err = clEnqueueAcquireGLObjects(ctx->queue,
-            ctx->batch_object_count, ctx->batch_objects, 0, NULL, NULL)))
+    if (b->batch_object_count && (err = clEnqueueAcquireGLObjects(ctx->queue,
+            b->batch_object_count, b->batch_objects, 0, NULL, NULL)))
     {
-        ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, ctx->batch_count);
-        ctx->batch_count = 0;
-        ctx->batch_copy_count = 0; /* WINESKIN */
-        ctx->batch_arg_count = 0;
-        ctx->batch_object_count = 0;
-        ctx->batch_host_start = ctx->batch_host_end = 0;
+        ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, b->batch_count);
+        b->batch_count = 0;
+        b->batch_copy_count = 0; /* WINESKIN */
+        b->batch_arg_count = 0;
+        b->batch_object_count = 0;
+        b->batch_host_start = b->batch_host_end = 0;
         return;
     }
     cl_stat(CL_STAT_ACQUIRE);
 
-    for (i = 0; i < ctx->batch_count; ++i)
+    for (i = 0; i < b->batch_count; ++i)
     {
-        dispatch = &ctx->batch[i];
+        dispatch = &b->batch[i];
         for (j = 0; j < dispatch->arg_count; ++j)
         {
-            const struct cl_batch_arg *arg = &ctx->batch_args[dispatch->arg_start + j];
+            const struct cl_batch_arg *arg = &b->batch_args[dispatch->arg_start + j];
 
             if ((err = clSetKernelArg(dispatch->kernel->kernel, j, arg->size, arg->data)))
                 ERR("Failed to set argument %u, error %d.\n", j, err);
@@ -1580,27 +1644,27 @@ static void batch_flush(struct cl_device_context *ctx)
 
             for (j = 0; j < dispatch->arg_count && !store; ++j)
             {
-                const struct cl_batch_arg *arg = &ctx->batch_args[dispatch->arg_start + j];
+                const struct cl_batch_arg *arg = &b->batch_args[dispatch->arg_start + j];
 
-                store = arg->size == sizeof(cl_mem) && !memcmp(arg->data, &ctx->pending_stores[k]->image, sizeof(cl_mem));
+                store = arg->size == sizeof(cl_mem) && !memcmp(arg->data, &b->pending_stores[k]->image, sizeof(cl_mem));
             }
             for (j = 0; j < dispatch->copy_count && !store; ++j)
             {
-                const struct cl_words_copy *copy = &ctx->batch_copies[dispatch->copy_start + j];
+                const struct cl_words_copy *copy = &b->batch_copies[dispatch->copy_start + j];
 
-                store = copy->load && copy->image == ctx->pending_stores[k]->image;
+                store = copy->load && copy->image == b->pending_stores[k]->image;
             }
             if (store)
             {
-                store_words(ctx, ctx->pending_stores[k]);
-                ctx->pending_stores[k] = ctx->pending_stores[--pending];
+                store_words(ctx, b->pending_stores[k]);
+                b->pending_stores[k] = b->pending_stores[--pending];
             }
             else
                 ++k;
         }
         for (j = 0; j < dispatch->copy_count; ++j)
         {
-            const struct cl_words_copy *copy = &ctx->batch_copies[dispatch->copy_start + j];
+            const struct cl_words_copy *copy = &b->batch_copies[dispatch->copy_start + j];
             static const size_t origin[3];
 
             if (copy->load && (err = clEnqueueCopyImageToBuffer(ctx->queue, copy->image, copy->words, origin,
@@ -1614,25 +1678,25 @@ static void batch_flush(struct cl_device_context *ctx)
                     dispatch->local[0], dispatch->local[1], dispatch->local[2], err);
         for (j = 0; j < dispatch->copy_count; ++j)
         {
-            const struct cl_words_copy *copy = &ctx->batch_copies[dispatch->copy_start + j];
+            const struct cl_words_copy *copy = &b->batch_copies[dispatch->copy_start + j];
 
             for (k = 0; k < pending; ++k)
             {
-                if (ctx->pending_stores[k]->image == copy->image)
+                if (b->pending_stores[k]->image == copy->image)
                     break;
             }
             if (k == pending)
-                ctx->pending_stores[pending++] = copy;
+                b->pending_stores[pending++] = copy;
         }
     }
     cl_stat(CL_STAT_ENQUEUE);
 
     /* WINESKIN: see struct cl_words_copy */
     for (k = 0; k < pending; ++k)
-        store_words(ctx, ctx->pending_stores[k]);
+        store_words(ctx, b->pending_stores[k]);
 
-    if (ctx->batch_object_count && (err = clEnqueueReleaseGLObjects(ctx->queue,
-            ctx->batch_object_count, ctx->batch_objects, 0, NULL, NULL)))
+    if (b->batch_object_count && (err = clEnqueueReleaseGLObjects(ctx->queue,
+            b->batch_object_count, b->batch_objects, 0, NULL, NULL)))
         ERR("Failed to release OpenGL objects, error %d.\n", err);
     cl_stat(CL_STAT_RELEASE);
 
@@ -1656,17 +1720,17 @@ static void batch_flush(struct cl_device_context *ctx)
     cl_stat(CL_STAT_CL_FLUSH);
     ++cl_stat_batches;
 
-    ctx->batch_count = 0;
+    b->batch_count = 0;
 
-    ctx->batch_copy_count = 0; /* WINESKIN */
-    ctx->batch_arg_count = 0;
-    ctx->batch_object_count = 0;
-    ctx->batch_host_start = ctx->batch_host_end = 0;
+    b->batch_copy_count = 0; /* WINESKIN */
+    b->batch_arg_count = 0;
+    b->batch_object_count = 0;
+    b->batch_host_start = b->batch_host_end = 0;
 }
 
-static BOOL host_fits(const struct cl_device_context *ctx, size_t size)
+static BOOL host_fits(const struct cl_batch_state *b, size_t size)
 {
-    return ctx->host_ring && ctx->host_pos + size <= (ctx->host_segment + 1) * (size_t)CL_HOST_SEGMENT_SIZE;
+    return b->host_ring && b->host_pos + size <= (b->host_segment + 1) * (size_t)CL_HOST_SEGMENT_SIZE;
 }
 
 /* Adds a dispatch to the open batch, and enqueues the batch unless the
@@ -1682,6 +1746,7 @@ static NTSTATUS cl_dispatch(void *args)
     size_t old_host_start, old_host_end;
     struct cl_batch_dispatch *dispatch;
     struct cl_device_context *ctx;
+    struct cl_batch_state *b; /* WINESKIN */
     NTSTATUS status = STATUS_SUCCESS;
     struct cl_batch_arg *value;
     cl_sampler sampler;
@@ -1706,6 +1771,12 @@ static NTSTATUS cl_dispatch(void *args)
     {
         pthread_mutex_unlock(&cl_mutex);
         return STATUS_PENDING;
+    }
+
+    if (!(b = get_batch_state(ctx, params->group, TRUE))) /* WINESKIN */
+    {
+        pthread_mutex_unlock(&cl_mutex);
+        return STATUS_NO_MEMORY;
     }
 
     if (cl_stats < 0)
@@ -1742,12 +1813,12 @@ static NTSTATUS cl_dispatch(void *args)
 
     /* Room in the batch, and for the copies in the segment of host_ring the
      * batch's copies are in. */
-    if (ctx->batch_count && (ctx->batch_count == CL_BATCH_MAX_DISPATCHES
-            || ctx->batch_arg_count + params->arg_count > CL_BATCH_MAX_ARGS
-            || ctx->batch_object_count + object_args > CL_BATCH_MAX_OBJECTS
-            || ctx->batch_copy_count + words_args > CL_BATCH_MAX_COPIES /* WINESKIN */
-            || (host_size && ctx->batch_host_end > ctx->batch_host_start && !host_fits(ctx, host_size))))
-        batch_flush(ctx);
+    if (b->batch_count && (b->batch_count == CL_BATCH_MAX_DISPATCHES
+            || b->batch_arg_count + params->arg_count > CL_BATCH_MAX_ARGS
+            || b->batch_object_count + object_args > CL_BATCH_MAX_OBJECTS
+            || b->batch_copy_count + words_args > CL_BATCH_MAX_COPIES /* WINESKIN */
+            || (host_size && b->batch_host_end > b->batch_host_start && !host_fits(b, host_size))))
+        batch_flush(ctx, b);
     if (params->arg_count > CL_BATCH_MAX_ARGS || object_args > CL_BATCH_MAX_OBJECTS
             || words_args > CL_BATCH_MAX_COPIES) /* WINESKIN */
     {
@@ -1755,30 +1826,30 @@ static NTSTATUS cl_dispatch(void *args)
         ERR("Too many arguments (%u).\n", params->arg_count);
         return STATUS_INVALID_PARAMETER;
     }
-    if (!ctx->batch && (!(ctx->batch = malloc(CL_BATCH_MAX_DISPATCHES * sizeof(*ctx->batch)))
-            || !(ctx->batch_args = malloc(CL_BATCH_MAX_ARGS * sizeof(*ctx->batch_args)))))
+    if (!b->batch && (!(b->batch = malloc(CL_BATCH_MAX_DISPATCHES * sizeof(*b->batch)))
+            || !(b->batch_args = malloc(CL_BATCH_MAX_ARGS * sizeof(*b->batch_args)))))
     {
-        free(ctx->batch);
-        ctx->batch = NULL;
+        free(b->batch);
+        b->batch = NULL;
         pthread_mutex_unlock(&cl_mutex);
         return STATUS_NO_MEMORY;
     }
     /* What the batch holds without this dispatch, to which a dispatch that fails returns it: a
      * memory object it added could be released (cl_forget()) before the batch is enqueued. */
-    old_object_count = ctx->batch_object_count;
-    old_copy_count = ctx->batch_copy_count; /* WINESKIN */
-    old_host_start = ctx->batch_host_start;
-    old_host_end = ctx->batch_host_end;
+    old_object_count = b->batch_object_count;
+    old_copy_count = b->batch_copy_count; /* WINESKIN */
+    old_host_start = b->batch_host_start;
+    old_host_end = b->batch_host_end;
     if (host_size)
     {
-        if (!host_reserve(ctx, host_size, &host_start))
+        if (!host_reserve(ctx, b, host_size, &host_start))
         {
             pthread_mutex_unlock(&cl_mutex);
             return STATUS_NO_MEMORY;
         }
-        if (ctx->batch_host_end == ctx->batch_host_start)
-            ctx->batch_host_start = host_start;
-        ctx->batch_host_end = host_start + host_size;
+        if (b->batch_host_end == b->batch_host_start)
+            b->batch_host_start = host_start;
+        b->batch_host_end = host_start + host_size;
     }
     host_pos = host_start;
 
@@ -1786,7 +1857,7 @@ static NTSTATUS cl_dispatch(void *args)
     {
         struct wined3d_cl_arg *arg = &cl_args[i];
 
-        value = &ctx->batch_args[ctx->batch_arg_count + i];
+        value = &b->batch_args[b->batch_arg_count + i];
         value->size = sizeof(cl_mem);
         err = CL_SUCCESS;
         switch (arg->type)
@@ -1814,10 +1885,10 @@ static NTSTATUS cl_dispatch(void *args)
                 UINT64 ptr;
 
                 memcpy(&ptr, arg->data, sizeof(ptr));
-                memcpy(ctx->host_staging + host_pos, (const void *)(ULONG_PTR)ptr, arg->size);
+                memcpy(b->host_staging + host_pos, (const void *)(ULONG_PTR)ptr, arg->size);
                 host_offset = host_pos;
                 host_pos += (arg->size + CL_HOST_ALIGN - 1) & ~(size_t)(CL_HOST_ALIGN - 1);
-                memcpy(value->data, &ctx->host_ring, sizeof(cl_mem));
+                memcpy(value->data, &b->host_ring, sizeof(cl_mem));
                 ++cl_stat_host;
                 break;
             }
@@ -1825,13 +1896,13 @@ static NTSTATUS cl_dispatch(void *args)
             case WINED3D_CL_ARG_GL_BUFFER:
             case WINED3D_CL_ARG_GL_TEXTURE:
                 mem = get_gl_mem(ctx, params->group, arg);
-                for (j = 0; j < ctx->batch_object_count; ++j)
+                for (j = 0; j < b->batch_object_count; ++j)
                 {
-                    if (ctx->batch_objects[j] == mem)
+                    if (b->batch_objects[j] == mem)
                         break;
                 }
-                if (j == ctx->batch_object_count)
-                    ctx->batch_objects[ctx->batch_object_count++] = mem;
+                if (j == b->batch_object_count)
+                    b->batch_objects[b->batch_object_count++] = mem;
                 memcpy(value->data, &mem, sizeof(mem));
                 if (arg->type == WINED3D_CL_ARG_GL_BUFFER)
                     ++cl_stat_gl_buffers;
@@ -1846,14 +1917,14 @@ static NTSTATUS cl_dispatch(void *args)
 
                 if ((err = get_words(ctx, entry)))
                     break;
-                for (j = 0; j < ctx->batch_object_count; ++j)
+                for (j = 0; j < b->batch_object_count; ++j)
                 {
-                    if (ctx->batch_objects[j] == entry->mem)
+                    if (b->batch_objects[j] == entry->mem)
                         break;
                 }
-                if (j == ctx->batch_object_count)
-                    ctx->batch_objects[ctx->batch_object_count++] = entry->mem;
-                copy = &ctx->batch_copies[ctx->batch_copy_count++];
+                if (j == b->batch_object_count)
+                    b->batch_objects[b->batch_object_count++] = entry->mem;
+                copy = &b->batch_copies[b->batch_copy_count++];
                 copy->image = entry->mem;
                 copy->words = entry->words;
                 memcpy(copy->region, entry->words_region, sizeof(copy->region));
@@ -1894,30 +1965,30 @@ static NTSTATUS cl_dispatch(void *args)
 
     if (!status)
     {
-        dispatch = &ctx->batch[ctx->batch_count++];
+        dispatch = &b->batch[b->batch_count++];
         dispatch->kernel = kernel;
         dispatch->copy_start = old_copy_count; /* WINESKIN */
-        dispatch->copy_count = ctx->batch_copy_count - old_copy_count;
-        dispatch->arg_start = ctx->batch_arg_count;
+        dispatch->copy_count = b->batch_copy_count - old_copy_count;
+        dispatch->arg_start = b->batch_arg_count;
         dispatch->arg_count = params->arg_count;
         for (i = 0; i < 3; ++i)
         {
             dispatch->local[i] = params->group_size[i];
             dispatch->global[i] = (size_t)params->group_count[i] * params->group_size[i];
         }
-        ctx->batch_arg_count += params->arg_count;
+        b->batch_arg_count += params->arg_count;
     }
     else
     {
-        ctx->batch_object_count = old_object_count;
-        ctx->batch_copy_count = old_copy_count; /* WINESKIN */
-        ctx->batch_host_start = old_host_start;
-        ctx->batch_host_end = old_host_end;
+        b->batch_object_count = old_object_count;
+        b->batch_copy_count = old_copy_count; /* WINESKIN */
+        b->batch_host_start = old_host_start;
+        b->batch_host_end = old_host_end;
     }
     cl_stat(CL_STAT_ARGS);
 
     if (!params->batch || params->sync)
-        batch_flush(ctx);
+        batch_flush(ctx, b);
     if (params->sync && ctx->pending)
     {
         cl_finish_bounded(ctx, "dispatch", FALSE);
@@ -1948,32 +2019,40 @@ static CGLShareGroupObj cl_get_share_group(CGLContextObj gl_context)
     return cl_share_group;
 }
 
+/* WINESKIN: the batch of the group in the params (struct wined3d_cl_flush_params). */
 static NTSTATUS cl_flush(void *args)
 {
+    const struct wined3d_cl_flush_params *params = args;
     CGLContextObj gl_context = CGLGetCurrentContext();
     struct cl_device_context *ctx;
+    struct cl_batch_state *b;
 
     if (!gl_context)
         return STATUS_INVALID_PARAMETER;
     pthread_mutex_lock(&cl_mutex);
     for (ctx = cl_contexts; ctx; ctx = ctx->next)
     {
-        if (ctx->share_group == cl_get_share_group(gl_context))
-            batch_flush(ctx);
+        if (ctx->share_group == cl_get_share_group(gl_context)
+                && (b = get_batch_state(ctx, params->group, FALSE)))
+            batch_flush(ctx, b);
     }
     pthread_mutex_unlock(&cl_mutex);
     return STATUS_SUCCESS;
 }
 
-/* Waits for the kernels in flight; OpenGL may use their results afterwards. */
+/* Waits for the kernels in flight; OpenGL may use their results afterwards. WINESKIN: the open
+ * batch enqueued first is the one of the group in the params (struct wined3d_cl_flush_params). */
 static NTSTATUS cl_finish(void *args)
 {
+    const struct wined3d_cl_flush_params *params = args;
     struct cl_device_context *ctx;
+    struct cl_batch_state *b;
 
     pthread_mutex_lock(&cl_mutex);
     for (ctx = cl_contexts; ctx; ctx = ctx->next)
     {
-        batch_flush(ctx);
+        if ((b = get_batch_state(ctx, params->group, FALSE)))
+            batch_flush(ctx, b);
         if (ctx->pending)
         {
             cl_finish_bounded(ctx, "flush", FALSE);
@@ -2047,7 +2126,7 @@ static NTSTATUS cl_forget(void *args)
             {
                 TRACE("Releasing OpenCL memory %p for %s %u.\n", entry->mem,
                         params->type == WINED3D_CL_OBJECT_BUFFER ? "buffer" : "texture", params->name);
-                batch_flush(ctx);
+                batch_flush_users(ctx, entry->mem, NULL); /* WINESKIN */
                 /* WINESKIN: see struct cl_deferred; one entry of an object is deferred, a
                  * further one (another context's) waits */
                 if (ctx->pending && !params->deferred)
@@ -2114,7 +2193,19 @@ static NTSTATUS cl_release_context(void *args)
         ctx->groups[i] = ctx->groups[--ctx->group_count];
 
         /* The group's OpenGL objects go with it: nothing may be in flight. */
-        batch_flush(ctx);
+        {
+            struct cl_batch_state *b, **prev_b; /* WINESKIN */
+
+            for (prev_b = &ctx->batches; (b = *prev_b); prev_b = &b->next)
+            {
+                if (b->group != params->group)
+                    continue;
+                batch_flush(ctx, b);
+                *prev_b = b->next;
+                free_batch_state(b);
+                break;
+            }
+        }
         cl_finish_bounded(ctx, "share group release", TRUE);
         ctx->pending = FALSE;
         for (i = 0; i < CL_MEM_HASH_SIZE; ++i)
