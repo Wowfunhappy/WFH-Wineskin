@@ -302,6 +302,10 @@ struct waitqueue_bucket
     struct list             waiting;
     HANDLE                  update_event;
     BOOL                    alertable;
+    /* WINESKIN: duplicates of waited handles that their waits no longer use, kept open until the
+     * bucket's thread is out of the wait that may still name them (see waitqueue_return_signal()) */
+    HANDLE                 *retired_handles;
+    unsigned int            retired_count, retired_size;
 };
 
 /* global I/O completion queue object */
@@ -1322,6 +1326,42 @@ static void tp_timerqueue_unlock( struct threadpool_object *timer )
 /***********************************************************************
  *           waitqueue_thread_proc    (internal)
  */
+/* WINESKIN: a wait woken after it was unregistered or set again took the signal of "handle" for
+ * nothing: a semaphore's count, or an auto-reset event's state, that a wait registered since on the
+ * same object (or any other waiter) was to have. It is given back, as Windows' wait packets leave it.
+ * "handle" is the wait's duplicate, which stays open until the bucket's thread is out of the wait
+ * (struct waitqueue_bucket.retired_handles), so it still names the object whose signal was taken. */
+static void waitqueue_return_signal( HANDLE handle )
+{
+    static const WCHAR semaphoreW[] = {'S','e','m','a','p','h','o','r','e'};
+    static const WCHAR eventW[] = {'E','v','e','n','t'};
+    char buffer[sizeof(OBJECT_TYPE_INFORMATION) + 64 * sizeof(WCHAR)];
+    OBJECT_TYPE_INFORMATION *info = (OBJECT_TYPE_INFORMATION *)buffer;
+    EVENT_BASIC_INFORMATION event;
+
+    if (NtQueryObject( handle, ObjectTypeInformation, info, sizeof(buffer), NULL )) return;
+    if (info->TypeName.Length == sizeof(semaphoreW) && !memcmp( info->TypeName.Buffer, semaphoreW, sizeof(semaphoreW) ))
+    {
+        TRACE( "giving back a count of semaphore %p\n", handle );
+        NtReleaseSemaphore( handle, 1, NULL );
+    }
+    else if (info->TypeName.Length == sizeof(eventW) && !memcmp( info->TypeName.Buffer, eventW, sizeof(eventW) )
+            && !NtQueryEvent( handle, EventBasicInformation, &event, sizeof(event), NULL )
+            && event.EventType == SynchronizationEvent)
+    {
+        TRACE( "setting auto-reset event %p again\n", handle );
+        NtSetEvent( handle, NULL );
+    }
+}
+
+/* WINESKIN: closes the duplicates the bucket's thread may have waited on; called by that thread, out of
+ * its wait, with waitqueue.cs held */
+static void waitqueue_close_retired_handles( struct waitqueue_bucket *bucket )
+{
+    while (bucket->retired_count)
+        NtClose( bucket->retired_handles[--bucket->retired_count] );
+}
+
 static void CALLBACK waitqueue_thread_proc( void *param )
 {
     struct threadpool_object *objects[MAXIMUM_WAITQUEUE_OBJECTS];
@@ -1395,6 +1435,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
             timeout.QuadPart = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
             status = NtWaitForMultipleObjects( 1, &bucket->update_event, WaitAny, bucket->alertable, &timeout );
             RtlEnterCriticalSection( &waitqueue.cs );
+            waitqueue_close_retired_handles( bucket ); /* WINESKIN */
 
             if (status == STATUS_TIMEOUT && !bucket->objcount)
                 break;
@@ -1434,8 +1475,12 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 {
                     WARN("wait object %p triggered while object was %s.\n",
                             wait, wait->u.wait.bucket ? "updated" : "destroyed");
+                    waitqueue_return_signal( handles[status - STATUS_WAIT_0] ); /* WINESKIN */
                 }
             }
+
+            /* WINESKIN: out of the wait: the duplicates it may have named can go */
+            waitqueue_close_retired_handles( bucket );
 
             /* Release temporary references to wait objects. */
             while (num_handles)
@@ -1500,6 +1545,8 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     assert( list_empty( &bucket->reserved ) );
     assert( list_empty( &bucket->waiting ) );
     NtClose( bucket->update_event );
+    waitqueue_close_retired_handles( bucket ); /* WINESKIN */
+    RtlFreeHeap( GetProcessHeap(), 0, bucket->retired_handles );
 
     RtlFreeHeap( GetProcessHeap(), 0, bucket );
     RtlExitUserThread( 0 );
@@ -1551,6 +1598,8 @@ static NTSTATUS tp_waitqueue_lock( struct threadpool_object *wait )
     bucket->alertable = alertable;
     list_init( &bucket->reserved );
     list_init( &bucket->waiting );
+    bucket->retired_handles = NULL; /* WINESKIN */
+    bucket->retired_count = bucket->retired_size = 0;
 
     status = NtCreateEvent( &bucket->update_event, EVENT_ALL_ACCESS,
                             NULL, SynchronizationEvent, FALSE );
@@ -2200,6 +2249,41 @@ static void tp_object_prepare_shutdown( struct threadpool_object *object )
         tp_waitqueue_unlock( object );
     else if (object->type == TP_OBJECT_TYPE_IO)
         tp_ioqueue_unlock( object );
+}
+
+/* WINESKIN: the duplicate of a wait that its bucket's thread may be waiting on (the wait is pending)
+ * goes to the bucket's retired handles, which that thread closes once out of its wait; called with
+ * waitqueue.cs held */
+static void tp_wait_retire_duped_handle( struct threadpool_object *wait )
+{
+    struct waitqueue_bucket *bucket = wait->u.wait.bucket;
+
+    if (wait->u.wait.duped_handle && wait->u.wait.wait_pending && bucket)
+    {
+        if (bucket->retired_count == bucket->retired_size)
+        {
+            unsigned int size = max( 8, bucket->retired_size * 2 );
+            HANDLE *handles = bucket->retired_handles
+                    ? RtlReAllocateHeap( GetProcessHeap(), 0, bucket->retired_handles, size * sizeof(*handles) )
+                    : RtlAllocateHeap( GetProcessHeap(), 0, size * sizeof(*handles) );
+            if (handles)
+            {
+                bucket->retired_handles = handles;
+                bucket->retired_size = size;
+            }
+        }
+        if (bucket->retired_count < bucket->retired_size)
+        {
+            bucket->retired_handles[bucket->retired_count++] = wait->u.wait.duped_handle;
+            wait->u.wait.duped_handle = NULL;
+            return;
+        }
+    }
+    if (wait->u.wait.duped_handle)
+    {
+        NtClose( wait->u.wait.duped_handle );
+        wait->u.wait.duped_handle = NULL;
+    }
 }
 
 static void tp_wait_close_duped_handle( struct threadpool_object *wait )
@@ -3196,7 +3280,8 @@ VOID WINAPI TpSetWait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
     assert( this->u.wait.bucket );
 
     same_handle = this->u.wait.handle == handle;
-    tp_wait_close_duped_handle( this );
+    /* tp_wait_close_duped_handle( this ); */
+    tp_wait_retire_duped_handle( this ); /* WINESKIN */
     if (handle && NtDuplicateObject( NtCurrentProcess(), handle, NtCurrentProcess(),
         &this->u.wait.duped_handle, 0, 0, DUPLICATE_SAME_ACCESS ) != STATUS_SUCCESS)
     {
