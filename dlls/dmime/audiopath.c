@@ -259,10 +259,14 @@ static HRESULT WINAPI IDirectMusicAudioPathImpl_SetVolume (IDirectMusicAudioPath
   return S_OK;
 }
 
+/* WINESKIN: an audio path's PChannels are the performance's own here (no path has PChannels of its
+ * own mapped onto the performance's), so a PChannel converts to itself. */
 static HRESULT WINAPI IDirectMusicAudioPathImpl_ConvertPChannel (IDirectMusicAudioPath *iface, DWORD dwPChannelIn, DWORD* pdwPChannelOut)
 {
   struct IDirectMusicAudioPathImpl *This = impl_from_IDirectMusicAudioPath(iface);
-  FIXME("(%p, %ld, %p): stub\n", This, dwPChannelIn, pdwPChannelOut);
+  TRACE("(%p, %ld, %p)\n", This, dwPChannelIn, pdwPChannelOut);
+  if (!pdwPChannelOut) return E_POINTER;
+  *pdwPChannelOut = dwPChannelIn;
   return S_OK;
 }
 
