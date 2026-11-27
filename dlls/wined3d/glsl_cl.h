@@ -1521,6 +1521,10 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
         shader_addline(buffer, "wlod = fmin(fmax(wlod + cs_s%u_lod.w, fmax(cs_s%u_lod.y, 0.0f)), "
                 "fmin(cs_s%u_lod.z, (float)wlc));\n", sampler_idx, sampler_idx, sampler_idx);
         shader_addline(buffer, "wlod = fmax(wlod, 0.0f);\n");
+        /* GPUs take the level of detail in fixed point, with 8 bits of fraction: a level of detail a
+         * rounding error under a half (from log2() of a length) selects the next level, as it does
+         * there, and the blend between levels moves in steps of 1/256. */
+        shader_addline(buffer, "wlod = rint(wlod * 256.0f) * (1.0f / 256.0f);\n");
         /* Level 0 alone is read as it is: a view of one level, or a level of detail of 0 (the
          * selection below would take level 0 at these coordinates and blend nothing). */
         c = string_buffer_get(priv->string_buffers);
