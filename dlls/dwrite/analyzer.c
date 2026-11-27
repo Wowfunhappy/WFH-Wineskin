@@ -294,6 +294,7 @@ system_fallback_config[] =
     { "1720-173F",              L"Noto Sans Hanunoo" },
     { "1740-175F",              L"Noto Sans Buhid" },
     { "1760-177F",              L"Noto Sans Tagbanwa" },
+    { "1780-17FF, 19E0-19FF",   L"Noto Sans Khmer" }, /* WINESKIN */
 
     { "1800-18AF, 202F, 11660-1167F", L"Noto Sans Mongolian" },
 
@@ -3094,7 +3095,8 @@ static void system_fallback_parse_families(WCHAR *str, WCHAR **families, unsigne
  * Mac doesn't have (the system font collection includes the Mac's fonts). They follow the entry's own
  * families, so a Noto font that is installed still comes first. Without them DirectWrite found no font
  * for Japanese, Chinese, Korean, Hebrew, Arabic, Thai, Indic scripts and symbols: a program relying on
- * the system fallback (Chrome's text) showed boxes. Keyed by the entry's first family. */
+ * the system fallback (Chrome's text) showed boxes. Keyed by the entry's first family. Khmer has an entry of
+ * its own in system_fallback_config. */
 static const struct
 {
     const WCHAR *first;
@@ -3106,6 +3108,8 @@ system_fallback_mac[] =
     { L"Noto Sans Hebrew",      L"Arial Hebrew" },
     { L"Noto Sans Arabic",      L"Geeza Pro" },
     { L"Noto Sans Devanagari",  L"Devanagari MT" },
+    { L"Noto Sans Bengali",     L"Bangla MN" },
+    { L"Noto Sans Oriya",       L"Oriya MN" },
     { L"Noto Sans Gurmukhi",    L"Gurmukhi MN" },
     { L"Noto Sans Gujarati",    L"Gujarati MT" },
     { L"Noto Sans Tamil",       L"Tamil MN" },
@@ -3116,6 +3120,9 @@ system_fallback_mac[] =
     { L"Noto Sans Thai",        L"Thonburi" },
     { L"Noto Sans Lao",         L"Lao MN" },
     { L"Noto Sans Myanmar",     L"Myanmar MN" },
+    { L"Noto Sans Khmer",       L"Khmer MN" },
+    { L"Noto Serif Tibetan",    L"Kailasa" },
+    { L"Noto Sans Georgian",    L"Helvetica, Arial Unicode MS" },
     { L"Noto Sans Symbols",     L"Apple Symbols" },
     { L"Noto Sans Symbols2",    L"Apple Symbols" },
     { L"Noto Sans CJK KR",      L"Apple SD Gothic Neo, Arial Unicode MS" },
