@@ -889,7 +889,9 @@ static void shader_cl_store_uav(const struct wined3d_shader_instruction *ins)
     shader_addline(buffer, "{\n");
     shader_cl_declare_coord(ins, &ins->src[0], resource_type_info[resource_type].coord_size, "wc", false);
     shader_glsl_add_src_param_ext(ins->ctx, &ins->src[1], WINED3DSP_WRITEMASK_ALL, &data, data_type);
-    shader_addline(buffer, "uint4 wv = as_uint4(%s);\n", data.param_str);
+    /* WINESKIN: the value may be a scalar immediate, for every component. */
+    shader_addline(buffer, "uint4 wv = as_uint4((%s4)(%s));\n", data_type == WINED3D_DATA_UINT ? "uint"
+            : data_type == WINED3D_DATA_INT ? "int" : "float", data.param_str);
     if (resource_type == WINED3D_SHADER_RESOURCE_BUFFER)
     {
         shader_cl_append_typed_buffer_access(buffer, name, priv->cl_key->uav[uav_idx], "wc.x", "wv");
@@ -1281,6 +1283,47 @@ static bool shader_cl_ld_level_zero(const struct wined3d_shader_src_param *src)
     return !src->reg.u.immconst_data[src->reg.immconst_type == WINED3D_IMMCONST_SCALAR ? 0 : component];
 }
 
+/* Whether a read from texture view "idx" reaches the view's first level alone
+ * (wined3d_cl_kernel_key.srv_one_level, lod_zero_samplers): the view bound has
+ * one level, or "lod", a sample's level of detail, is an immediate 0 and
+ * sampler "sampler_idx" neither biases it nor raises its minimum. Such a read
+ * takes the view's first image as it is, without the images of its other
+ * levels. The bits of the key it looks at are noted (cl_one_level_deps,
+ * cl_lod_zero_deps): the shader's kernels are looked up by those alone
+ * (shader_cl_mask_key()). */
+static bool shader_cl_first_level(const struct wined3d_shader_instruction *ins, unsigned int idx,
+        unsigned int sampler_idx, const struct wined3d_shader_src_param *lod)
+{
+    struct shader_glsl_ctx_priv *priv = shader_cl_priv(ins);
+    const struct wined3d_cl_kernel_key *key = priv->cl_key;
+    bool lod_zero = false;
+    unsigned int component;
+
+    if (lod && sampler_idx < 32 && lod->reg.type == WINED3DSPR_IMMCONST && lod->modifiers == WINED3DSPSM_NONE)
+    {
+        component = shader_glsl_swizzle_get_component(lod->swizzle, 0);
+        lod_zero = !lod->reg.u.immconst_data[lod->reg.immconst_type == WINED3D_IMMCONST_SCALAR ? 0 : component];
+    }
+    priv->cl_one_level_deps[idx / 32] |= 1u << (idx % 32);
+    if (lod_zero)
+        priv->cl_lod_zero_deps |= 1u << sampler_idx;
+
+    if (key->srv_one_level[idx / 32] & (1u << (idx % 32)))
+        return true;
+    return lod_zero && (key->lod_zero_samplers & (1u << sampler_idx));
+}
+
+/* Clears the bits of wined3d_cl_kernel_key.srv_one_level and lod_zero_samplers
+ * no kernel of the shader depends on. */
+static void shader_cl_mask_key(struct wined3d_cl_kernel_key *key, const struct glsl_shader_private *shader_data)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(key->srv_one_level); ++i)
+        key->srv_one_level[i] &= shader_data->cl_one_level_mask[i];
+    key->lod_zero_samplers &= shader_data->cl_lod_zero_mask;
+}
+
 /* Marks texture view "idx" as read at levels beyond the first: the kernel
  * then takes an image per level of it (WINED3D_CL_BINDING_SRV_LEVEL),
  * "cs_t<idx>_l<n>" for level n > 0, and defines CS_T<idx>_LEVELS, the count
@@ -1361,7 +1404,8 @@ static void shader_cl_ld(const struct wined3d_shader_instruction *ins)
         shader_cl_unsupported(ins, "a cube texture");
         shader_addline(buffer, "(uint4)(0u);\n");
     }
-    else if (!is_multisampled(resource_type) && !shader_cl_ld_level_zero(&ins->src[0]))
+    else if (!is_multisampled(resource_type) && !shader_cl_ld_level_zero(&ins->src[0])
+            && !shader_cl_first_level(ins, resource_idx, ~0u, NULL))
     {
         unsigned int dim = WINED3D_CL_IMAGE_KIND_DIM(kind);
         struct glsl_src_param lod;
@@ -1383,13 +1427,13 @@ static void shader_cl_ld(const struct wined3d_shader_instruction *ins)
             shader_addline(buffer, " && (uint)wc.y < wls.y");
         if (coord_size >= 3)
             shader_addline(buffer, " && (uint)wc.z < wls.z");
-        shader_addline(buffer, ")\n{\nfloat4 wn = (float4)(((float)wc.x + 0.5f) / (float)wls.x, ");
+        shader_addline(buffer, ")\n{\nfloat4 wn = (float4)(WDIV((float)wc.x + 0.5f, (float)wls.x), ");
         if (dim == WINED3D_CL_IMAGE_1D || dim == WINED3D_CL_IMAGE_1D_ARRAY)
             shader_addline(buffer, "(float)wc.y, 0.0f, 0.0f);\n");
         else if (dim == WINED3D_CL_IMAGE_3D)
-            shader_addline(buffer, "((float)wc.y + 0.5f) / (float)wls.y, ((float)wc.z + 0.5f) / (float)wls.z, 0.0f);\n");
+            shader_addline(buffer, "WDIV((float)wc.y + 0.5f, (float)wls.y), WDIV((float)wc.z + 0.5f, (float)wls.z), 0.0f);\n");
         else
-            shader_addline(buffer, "((float)wc.y + 0.5f) / (float)wls.y, (float)wc.z, 0.0f);\n");
+            shader_addline(buffer, "WDIV((float)wc.y + 0.5f, (float)wls.y), (float)wc.z, 0.0f);\n");
         shader_cl_append_level_read(ins, resource_idx, resource_type, kind, "wsmp_ldn", "wv", "wl", "wn");
         shader_addline(buffer, "}\n");
     }
@@ -1401,15 +1445,23 @@ static void shader_cl_ld(const struct wined3d_shader_instruction *ins)
 
         shader_cl_append_image_coord(c, resource_type, kind, "wc", info, false);
         /* "wn": the texel's centre, normalised; array layers stay indices. */
-        shader_addline(buffer, "(uint4)(0u);\nfloat4 wn = (float4)(((float)wc.x + 0.5f) / (float)%s.s0, ", info);
+        shader_addline(buffer, "(uint4)(0u);\nfloat4 wn = (float4)(WDIV((float)wc.x + 0.5f, (float)%s.s0), ", info);
         if (dim == WINED3D_CL_IMAGE_1D || dim == WINED3D_CL_IMAGE_1D_ARRAY)
             shader_addline(buffer, "(float)wc.y, 0.0f, 0.0f);\n");
         else if (dim == WINED3D_CL_IMAGE_3D)
-            shader_addline(buffer, "((float)wc.y + 0.5f) / (float)%s.s1, ((float)wc.z + 0.5f) / (float)%s.s2, 0.0f);\n",
+            shader_addline(buffer, "WDIV((float)wc.y + 0.5f, (float)%s.s1), WDIV((float)wc.z + 0.5f, (float)%s.s2), 0.0f);\n",
                     info, info);
         else
-            shader_addline(buffer, "((float)wc.y + 0.5f) / (float)%s.s1, (float)wc.z, 0.0f);\n", info);
+            shader_addline(buffer, "WDIV((float)wc.y + 0.5f, (float)%s.s1), (float)wc.z, 0.0f);\n", info);
         shader_addline(buffer, "wv = (");
+        /* A view of one level read at a mip level the address gives: only level 0 has texels. */
+        if (!is_multisampled(resource_type) && !shader_cl_ld_level_zero(&ins->src[0]))
+        {
+            struct glsl_src_param lod;
+
+            shader_glsl_add_src_param_ext(ins->ctx, &ins->src[0], WINED3DSP_WRITEMASK_3, &lod, WINED3D_DATA_INT);
+            shader_addline(buffer, "(%s) == 0 && ", lod.param_str);
+        }
         shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
         shader_addline(buffer, ") ? ");
         if (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
@@ -1438,7 +1490,8 @@ static void shader_cl_ld(const struct wined3d_shader_instruction *ins)
 }
 
 /* sample_l and sample_d read the level their level of detail selects (two,
- * blended, with a linear mip filter); sample, sample_b, sample_c and
+ * blended, with a linear mip filter), or the first alone where
+ * shader_cl_first_level() finds that is all they reach; sample, sample_b, sample_c and
  * sample_c_lz read the view's first level with the bound sampler; a
  * comparison compares one texel. */
 static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
@@ -1515,7 +1568,8 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
         shader_addline(buffer, "wf += wo;\n");
     }
     if (!compare && sampler_idx < 32 && (ins->handler_idx == WINED3DSIH_SAMPLE_LOD
-            || ins->handler_idx == WINED3DSIH_SAMPLE_GRAD))
+            || ins->handler_idx == WINED3DSIH_SAMPLE_GRAD) && !shader_cl_first_level(ins, resource_idx,
+            sampler_idx, ins->handler_idx == WINED3DSIH_SAMPLE_LOD ? &ins->src[3] : NULL))
     {
         unsigned int channel = WINED3D_CL_IMAGE_KIND_CHANNEL(kind);
         bool blend = channel == WINED3D_CL_CHANNEL_FLOAT || channel == WINED3D_CL_CHANNEL_DEPTH;
@@ -1701,10 +1755,81 @@ static void shader_cl_mul_extended(const struct wined3d_shader_instruction *ins)
     }
 }
 
+/* div multiplies by the divisor's reciprocal (wdiv(), native_recip()), as the
+ * OpenGL drivers' GLSL compilers do in the shaders of draws, rcp is
+ * native_recip(), and loads normalise texel centres with native_divide()
+ * (WDIV); Direct3D lets a division be 2.5 ULP off and flush denormals. A
+ * divisor past 2^126, whose reciprocal is a denormal the GPU flushes to 0, is
+ * scaled by 1/4 first, with the dividend, and a denormal one, whose
+ * reciprocal can be infinite where the quotient isn't, by 2^24: the quotient
+ * is 2 ULP at most from a correctly rounded division, with denormal operands
+ * read as they are or as 0 (~/WineskinTests/perf/tools/cldivide.c). NVIDIA's
+ * OpenCL compiler on OS X 10.9 makes each float "/" a call of a correctly
+ * rounded division, whatever the build options, and the calls take
+ * registers. WINESKIN_CL_DIVIDE=1 uses "/". */
+static const char shader_cl_prelude_divide[] =
+    "float W wdiv(float a, float b)\n"
+    "{\n"
+    "    float s = fabs(b) > 0x1p126f ? 0.25f : fabs(b) < 0x1p-126f ? 0x1p24f : 1.0f;\n"
+    "    return (a * s) * native_recip(b * s);\n"
+    "}\n"
+    "float2 W wdiv(float2 a, float2 b)\n"
+    "{\n"
+    "    float2 s = fabs(b) > 0x1p126f ? (float2)(0.25f) : fabs(b) < 0x1p-126f ? (float2)(0x1p24f) : (float2)(1.0f);\n"
+    "    return (a * s) * native_recip(b * s);\n"
+    "}\n"
+    "float3 W wdiv(float3 a, float3 b)\n"
+    "{\n"
+    "    float3 s = fabs(b) > 0x1p126f ? (float3)(0.25f) : fabs(b) < 0x1p-126f ? (float3)(0x1p24f) : (float3)(1.0f);\n"
+    "    return (a * s) * native_recip(b * s);\n"
+    "}\n"
+    "float4 W wdiv(float4 a, float4 b)\n"
+    "{\n"
+    "    float4 s = fabs(b) > 0x1p126f ? (float4)(0.25f) : fabs(b) < 0x1p-126f ? (float4)(0x1p24f) : (float4)(1.0f);\n"
+    "    return (a * s) * native_recip(b * s);\n"
+    "}\n"
+    "#define WDIV(a, b) native_divide(a, b)\n";
+
+static bool shader_cl_native_divide(void)
+{
+    static int keep = -1;
+
+    if (keep < 0)
+        keep = !!getenv("WINESKIN_CL_DIVIDE");
+    return !keep;
+}
+
+static void shader_cl_div(const struct wined3d_shader_instruction *ins)
+{
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    struct glsl_src_param src0_param, src1_param;
+    DWORD write_mask;
+
+    write_mask = shader_glsl_append_dst(buffer, ins);
+    shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
+    shader_glsl_add_src_param(ins, &ins->src[1], write_mask, &src1_param);
+    shader_addline(buffer, "wdiv(%s, %s));\n", src0_param.param_str, src1_param.param_str);
+}
+
+static void shader_cl_rcp(const struct wined3d_shader_instruction *ins)
+{
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    struct glsl_src_param src0_param;
+    DWORD write_mask;
+
+    write_mask = shader_glsl_append_dst(buffer, ins);
+    shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
+    shader_addline(buffer, "native_recip(%s));\n", src0_param.param_str);
+}
+
 static SHADER_HANDLER shader_cl_get_handler(enum WINED3D_SHADER_INSTRUCTION_HANDLER handler_idx)
 {
     switch (handler_idx)
     {
+        case WINED3DSIH_DIV:
+            return shader_cl_native_divide() ? shader_cl_div : NULL;
+        case WINED3DSIH_RCP:
+            return shader_cl_native_divide() ? shader_cl_rcp : NULL;
         case WINED3DSIH_ATOMIC_AND:
         case WINED3DSIH_ATOMIC_CMP_STORE:
         case WINED3DSIH_ATOMIC_IADD:
@@ -1800,6 +1925,7 @@ static void shader_cl_add_binding(struct wined3d_cl_kernel *kernel, enum wined3d
  * 512 threads is split in halves along its dimensions until it has 512 or
  * fewer, the kernel takes its group and thread numbers from the global
  * number, and a dispatch has "split" times the groups. */
+
 static void shader_cl_split_groups(const struct wined3d_shader *shader, bool shares, unsigned int *split)
 {
     unsigned int size[3] = {shader->u.cs.thread_group_size.x, shader->u.cs.thread_group_size.y,
@@ -1831,6 +1957,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     uint32_t samplers = 0, compare_samplers = 0;
     struct shader_glsl_ctx_priv priv_ctx;
     unsigned int i, j, count = 0, read_images = 0, level_views = 0, levels = 1;
+    struct glsl_shader_private *shader_data;
     struct wined3d_string_buffer body;
     bool first = true;
 
@@ -1869,6 +1996,14 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         string_buffer_free(&body);
         return false;
     }
+    /* The bits of the key a body looks at are the same for every key a body is generated for: a key that
+     * leaves an instruction without a translation generates none. */
+    if ((shader_data = shader->backend_data) && !shader_data->cl_key_masked)
+    {
+        memcpy(shader_data->cl_one_level_mask, priv_ctx.cl_one_level_deps, sizeof(shader_data->cl_one_level_mask));
+        shader_data->cl_lod_zero_mask = priv_ctx.cl_lod_zero_deps;
+        shader_data->cl_key_masked = true;
+    }
     /* Read-only image arguments: OpenCL guarantees 128. Each view read at
      * levels gets an equal share of what the other images leave. */
     for (i = 0; i < ARRAY_SIZE(reg_maps->resource_info); ++i)
@@ -1903,6 +2038,8 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     }
 
     shader_cl_append_prelude(buffer);
+    /* See shader_cl_native_divide(). */
+    shader_addline(buffer, "%s", shader_cl_native_divide() ? shader_cl_prelude_divide : "#define WDIV(a, b) ((a) / (b))\n");
     shader_addline(buffer, "%s", shader_cl_prelude_formats);
     shader_addline(buffer, "int W wcmp(uint f, float r, float t)\n{\n"
             "    switch (f)\n    {\n"
@@ -2195,6 +2332,7 @@ const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_contex
     struct wined3d_device *device = shader->device;
     struct shader_glsl_priv *priv = device->shader_priv;
     struct glsl_shader_private *shader_data;
+    struct wined3d_cl_kernel_key masked;
     struct wined3d_cl_kernel *kernel;
     unsigned int work_group[3];
     unsigned int i;
@@ -2212,6 +2350,10 @@ const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_contex
         shader->backend_data = shader_data;
     }
 
+    masked = *key;
+    if (shader_data->cl_key_masked)
+        shader_cl_mask_key(&masked, shader_data);
+    key = &masked;
     for (i = 0; i < shader_data->cl_kernel_count; ++i)
     {
         kernel = &shader_data->cl_kernels[i];
@@ -2234,6 +2376,7 @@ const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_contex
         FIXME_(d3d_cl)("Compute shader %p has no OpenCL translation; its dispatches do nothing.\n", shader);
         return NULL;
     }
+    shader_cl_mask_key(&kernel->key, shader_data);
     if (TRACE_ON(d3d_cl))
         shader_cl_dump_source(priv->shader_buffer.buffer);
     work_group[0] = shader->u.cs.thread_group_size.x / kernel->split[0];

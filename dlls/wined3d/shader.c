@@ -1104,6 +1104,69 @@ static void uav_store_tracker_source(const struct uav_store_tracker *tracker,
     }
 }
 
+/* WINESKIN: the control flow an instruction is in, innermost last, for the switches the GLSL backend
+ * writes as a loop (wined3d_shader_reg_maps.written_switches): those that a break inside an if, or a
+ * conditional break, leaves. */
+struct switch_break_tracker
+{
+    enum {SWITCH_TRACK_IF, SWITCH_TRACK_LOOP, SWITCH_TRACK_SWITCH} kinds[32];
+    unsigned int switches[32];
+    unsigned int depth, switch_count;
+};
+
+static void shader_track_switch_breaks(struct switch_break_tracker *tracker,
+        struct wined3d_shader_reg_maps *reg_maps, const struct wined3d_shader_instruction *ins)
+{
+    unsigned int i;
+
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_IF:
+        case WINED3DSIH_IFC:
+        case WINED3DSIH_LOOP:
+        case WINED3DSIH_REP:
+        case WINED3DSIH_SWITCH:
+            if (tracker->depth < ARRAY_SIZE(tracker->kinds))
+            {
+                tracker->kinds[tracker->depth] = ins->handler_idx == WINED3DSIH_SWITCH ? SWITCH_TRACK_SWITCH
+                        : ins->handler_idx == WINED3DSIH_IF || ins->handler_idx == WINED3DSIH_IFC
+                        ? SWITCH_TRACK_IF : SWITCH_TRACK_LOOP;
+                tracker->switches[tracker->depth] = tracker->switch_count;
+            }
+            ++tracker->depth;
+            if (ins->handler_idx == WINED3DSIH_SWITCH)
+                ++tracker->switch_count;
+            break;
+
+        case WINED3DSIH_ENDIF:
+        case WINED3DSIH_ENDLOOP:
+        case WINED3DSIH_ENDREP:
+        case WINED3DSIH_ENDSWITCH:
+            if (tracker->depth)
+                --tracker->depth;
+            break;
+
+        case WINED3DSIH_BREAK:
+        case WINED3DSIH_BREAKC:
+        case WINED3DSIH_BREAKP:
+            for (i = min(tracker->depth, ARRAY_SIZE(tracker->kinds)); i; --i)
+            {
+                if (tracker->kinds[i - 1] == SWITCH_TRACK_LOOP)
+                    break;
+                if (tracker->kinds[i - 1] == SWITCH_TRACK_SWITCH)
+                {
+                    if ((ins->handler_idx != WINED3DSIH_BREAK || i < tracker->depth) && tracker->switches[i - 1] < 64)
+                        reg_maps->written_switches |= (UINT64)1 << tracker->switches[i - 1];
+                    break;
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
 static void shader_track_uav_store(struct uav_store_tracker *tracker, struct wined3d_shader_reg_maps *reg_maps,
         const struct wined3d_shader_instruction *ins)
 {
@@ -1213,10 +1276,12 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
     const DWORD *ptr, *prev_ins, *current_ins;
     void *fe_data = shader->frontend_data;
     struct uav_store_tracker uav_stores; /* WINESKIN */
+    struct switch_break_tracker switch_breaks; /* WINESKIN */
     unsigned int i;
     HRESULT hr;
 
     memset(&uav_stores, 0, sizeof(uav_stores)); /* WINESKIN */
+    memset(&switch_breaks, 0, sizeof(switch_breaks)); /* WINESKIN */
     uav_stores.primitive_id_register = ~0u;
     memset(reg_maps, 0, sizeof(*reg_maps));
     memset(input_signature_elements, 0, sizeof(input_signature_elements));
@@ -1254,6 +1319,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
 
         if (shader_version.type == WINED3D_SHADER_TYPE_PIXEL && shader_version.major >= 5) /* WINESKIN */
             shader_track_uav_store(&uav_stores, reg_maps, &ins);
+        if (shader_version.major >= 4) /* WINESKIN */
+            shader_track_switch_breaks(&switch_breaks, reg_maps, &ins);
 
         /* Handle declarations. */
         if (ins.handler_idx == WINED3DSIH_DCL
@@ -1430,14 +1497,22 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                         ins.handler_idx, shader_version.type);
         }
         /* WINESKIN: system values a pixel shader reads from a varying (the render target array
-         * index without ARB_fragment_layer_viewport) are integers: constant interpolation. */
+         * index without ARB_fragment_layer_viewport, the primitive ID a geometry shader writes) are
+         * integers: constant interpolation. */
         else if ((ins.handler_idx == WINED3DSIH_DCL_INPUT_PS_SGV || ins.handler_idx == WINED3DSIH_DCL_INPUT_PS_SIV)
                 && shader_version.type == WINED3D_SHADER_TYPE_PIXEL
-                && ins.declaration.register_semantic.sysval_semantic == WINED3D_SIV_RENDER_TARGET_ARRAY_INDEX
+                && (ins.declaration.register_semantic.sysval_semantic == WINED3D_SIV_RENDER_TARGET_ARRAY_INDEX
+                || ins.declaration.register_semantic.sysval_semantic == WINED3D_SIV_PRIMITIVE_ID)
                 && ins.declaration.register_semantic.reg.reg.idx[0].offset < MAX_REG_INPUT)
         {
             wined3d_insert_interpolation_mode(shader->u.ps.interpolation_mode,
                     ins.declaration.register_semantic.reg.reg.idx[0].offset, WINED3DSIM_CONSTANT);
+        }
+        else if (ins.handler_idx == WINED3DSIH_DCL_INPUT_PS_SIV && shader_version.type == WINED3D_SHADER_TYPE_PIXEL
+                && ins.declaration.register_semantic.sysval_semantic == WINED3D_SIV_POSITION
+                && (ins.flags == WINED3DSIM_LINEAR_SAMPLE || ins.flags == WINED3DSIM_LINEAR_NOPERSPECTIVE_SAMPLE))
+        {
+            shader->u.ps.sample_position = TRUE; /* WINESKIN */
         }
         else if (ins.handler_idx == WINED3DSIH_DCL_OUTPUT)
         {
@@ -1911,7 +1986,10 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                 ++cur_loop_depth;
                 if (cur_loop_depth > max_loop_depth)
                     max_loop_depth = cur_loop_depth;
+                reg_maps->nvfp_flow_unsafe = 1; /* WINESKIN */
             }
+            else if (ins.handler_idx == WINED3DSIH_TEXKILL) /* WINESKIN: discard */
+                reg_maps->nvfp_flow_unsafe = 1;
             else if (ins.handler_idx == WINED3DSIH_ENDLOOP
                     || ins.handler_idx == WINED3DSIH_ENDREP)
             {
@@ -1919,6 +1997,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             }
             else if (ins.handler_idx == WINED3DSIH_GATHER4
                     || ins.handler_idx == WINED3DSIH_GATHER4_C
+                    || ins.handler_idx == WINED3DSIH_LOD /* WINESKIN */
                     || ins.handler_idx == WINED3DSIH_SAMPLE
                     || ins.handler_idx == WINED3DSIH_SAMPLE_B
                     || ins.handler_idx == WINED3DSIH_SAMPLE_C
@@ -1946,6 +2025,13 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             {
                 shader_record_sample(reg_maps, ins.src[0].reg.idx[0].offset,
                         WINED3D_SAMPLER_DEFAULT, reg_maps->sampler_map.count);
+            }
+            else if (ins.handler_idx == WINED3DSIH_SAMPLE_POS) /* WINESKIN */
+            {
+                reg_maps->sample_pos = 1;
+                if (ins.src[0].reg.type == WINED3DSPR_RESOURCE)
+                    shader_record_sample(reg_maps, ins.src[0].reg.idx[0].offset,
+                            WINED3D_SAMPLER_DEFAULT, reg_maps->sampler_map.count);
             }
             else if (ins.handler_idx == WINED3DSIH_LD
                     || ins.handler_idx == WINED3DSIH_LD2DMS

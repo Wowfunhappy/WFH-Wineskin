@@ -38,6 +38,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(d3d_shader);
 WINE_DECLARE_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
+WINE_DECLARE_DEBUG_CHANNEL(d3d_nvfp); /* WINESKIN: nv_fastpath.c */
 
 #define WINED3D_GLSL_SAMPLE_PROJECTED   0x01
 #define WINED3D_GLSL_SAMPLE_LOD         0x02
@@ -158,6 +159,11 @@ struct shader_glsl_priv
     /* WINESKIN: see struct glsl_shared_shader */
     struct wine_rb_tree shared_by_hash;
     struct wine_rb_tree shared_by_id;
+    /* WINESKIN: the translation the fragment shader just generated carries
+     * (struct glsl_nvfp_program), taken by find_glsl_fragment_shader(), and
+     * whether to generate without one (a carrier that did not compile). */
+    struct glsl_nvfp_program *nvfp_pending;
+    bool nvfp_suppress;
 };
 
 struct glsl_vs_program
@@ -248,6 +254,9 @@ struct glsl_ps_program
     GLint color_key_location;
     /* WINESKIN: see shader_glsl_declare_uav_store(). */
     GLint uav_store_layer_location;
+    /* WINESKIN: the nvfp_base[] uniform holding each buffer unordered access
+     * view's GPU address for the NVIDIA fast path (nv_fastpath.c). */
+    GLint nvfp_base_location;
     /* WINESKIN: texture_pool_gl.c: the locations of ps_pool<n> and the values they hold. */
     GLint pool_location[WINED3D_MAX_POOL_SAMPLERS];
     float pool_value[WINED3D_MAX_POOL_SAMPLERS][4];
@@ -289,6 +298,11 @@ struct glsl_shader_prog_link
     /* WINESKIN: constant buffers as uniform arrays, of the program and of
      * its stream output program; see cb_uniforms_gl.c. */
     struct wined3d_cb_uniforms cb_uniforms, so_emu_cb_uniforms;
+    /* WINESKIN: the program's own copy of a translated pixel shader's carrier
+     * and the id it registered the translation under; see
+     * shader_glsl_nvfp_carrier_copy(). */
+    GLuint nvfp_ps_id;
+    unsigned int nvfp_id;
 };
 
 struct glsl_program_key
@@ -299,6 +313,14 @@ struct glsl_program_key
     GLuint gs_id;
     GLuint ps_id;
     GLuint cs_id;
+};
+
+/* WINESKIN: see shader_glsl_switch() */
+enum shader_glsl_flow_kind
+{
+    SHADER_GLSL_FLOW_LOOP,
+    SHADER_GLSL_FLOW_SWITCH,            /* a GLSL switch statement */
+    SHADER_GLSL_FLOW_WRITTEN_SWITCH,    /* a switch written as if blocks in a do-while loop */
 };
 
 struct shader_glsl_ctx_priv
@@ -318,10 +340,44 @@ struct shader_glsl_ctx_priv
     uint32_t cl_level_srvs[MAX_SHADER_RESOURCE_VIEWS / 32];
     bool cl_barrier; /* WINESKIN: the OpenCL kernel synchronises the threads of a group */
     uint32_t cl_lod_samplers;
+    /* WINESKIN: the bits of wined3d_cl_kernel_key.srv_one_level and lod_zero_samplers the kernel's
+     * source depends on (glsl_cl.h shader_cl_first_level()). */
+    uint32_t cl_one_level_deps[MAX_SHADER_RESOURCE_VIEWS / 32];
+    uint32_t cl_lod_zero_deps;
+    /* WINESKIN: a compute shader is being generated as a fragment shader (glsl_cs_ps.h), with outputs
+     * for its stores into the unordered access views "cs_ps_targets". */
+    bool cs_ps;
+    uint32_t cs_ps_targets;
+    /* WINESKIN: the loops and switches the instruction being written is in, innermost last; see
+     * shader_glsl_switch(). */
+    struct
+    {
+        enum shader_glsl_flow_kind kind;
+        bool open_case;     /* a written switch's case or default block is open */
+        bool continued;     /* a continue in the switch leaves the written switch "cont_id" */
+        bool has_default;
+        unsigned int id, cont_id;
+        /* of a written switch: where its "wswN_none" flag is declared, in "buffer", and the test that
+         * flag holds, which the case labels add to */
+        struct wined3d_string_buffer *buffer, *none;
+        unsigned int none_pos;
+    } flow[32];
+    unsigned int flow_depth;
+    unsigned int switch_count;
     /* WINESKIN: the index of the output a hull shader instruction writes at a computed index, stored by
      * hs_out_set() after the instruction (see shader_glsl_generate_hull_shader()). */
     char hs_dyn_index[128];
     bool hs_dyn_pending;
+    /* WINESKIN: the NVIDIA pixel-shader buffer UAV fast path (nv_fastpath.c).
+     * A store or atomic routes its target address and data through a fragment
+     * output at one of the stage's free locations; the assembler hook turns
+     * that output into a real STORE/ATOM. nvfp_loc holds those free locations
+     * and nvfp_next the next unused one. */
+    bool nvfp;
+    unsigned int nvfp_loc[8];
+    unsigned int nvfp_loc_count;
+    unsigned int nvfp_next;
+    unsigned int nvfp_salt; /* varies the generated text to miss the driver's cache */
 };
 
 struct glsl_context_data
@@ -337,6 +393,7 @@ struct glsl_ps_compiled_shader
 {
     struct ps_compile_args          args;
     GLuint                          id;
+    struct glsl_nvfp_program       *nvfp; /* WINESKIN */
 };
 
 struct glsl_vs_compiled_shader
@@ -379,9 +436,14 @@ struct glsl_shader_private
         struct glsl_cs_compiled_shader *cs;
     } gl_shaders;
     unsigned int num_gl_shaders, shader_array_size;
-    /* WINESKIN: a compute shader's OpenCL kernels (glsl_cl.h). */
+    /* WINESKIN: a compute shader's OpenCL kernels (glsl_cl.h), and once one has been generated, the
+     * bits of wined3d_cl_kernel_key.srv_one_level and lod_zero_samplers their sources depend on. */
     struct wined3d_cl_kernel *cl_kernels;
     unsigned int cl_kernel_count;
+    uint32_t cl_one_level_mask[MAX_SHADER_RESOURCE_VIEWS / 32];
+    uint32_t cl_lod_zero_mask;
+    bool cl_key_masked;
+    struct wined3d_cs_ps *cs_ps; /* WINESKIN: see glsl_cs_ps.h */
 };
 
 struct glsl_ffp_vertex_shader
@@ -405,6 +467,9 @@ struct glsl_ffp_destroy_ctx
 };
 
 static void shader_glsl_generate_shader_epilogue(const struct wined3d_shader_context *ctx);
+/* WINESKIN: see glsl_cs_ps.h. */
+static void shader_cs_ps_store(const struct wined3d_shader_instruction *ins, unsigned int uav_idx, const char *value);
+static void shader_cs_ps_destroy(struct wined3d_device *device, struct glsl_shader_private *shader_data);
 
 static const char *debug_gl_shader_type(GLenum type)
 {
@@ -1449,6 +1514,13 @@ static void shader_glsl_load_images(const struct wined3d_gl_info *gl_info, struc
                     reg_maps->shader_version.type, reg_maps->sampler_map.count, i);
 
             if (unit != ~0u)
+                GL_EXTCALL(glUniform1i(location, unit));
+            /* WINESKIN: a translated pixel shader's counter texture
+             * (shader_glsl_nvfp_translate()). */
+            string_buffer_sprintf(name, "nvfp_counter%u", i);
+            if ((location = GL_EXTCALL(glGetUniformLocation(program_id, name->buffer))) != -1
+                    && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps->shader_version.type,
+                    reg_maps->sampler_map.count, MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
                 GL_EXTCALL(glUniform1i(location, unit));
             continue;
         }
@@ -3125,8 +3197,10 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
         shader_addline(buffer, "uniform vec4 %s_icb[%u];\n", prefix, reg_maps->icb->vec4_count);
 
     /* Declare constant buffers */
-    wined3d_gl_limits_get_uniform_block_range(&gl_info->limits, version->type,
-            &uniform_block_base, &uniform_block_count);
+    /* WINESKIN: a compute shader drawn as a fragment shader takes the pixel shader's bindings
+     * (glsl_cs_ps.h). */
+    wined3d_gl_limits_get_uniform_block_range(&gl_info->limits,
+            ctx_priv->cs_ps ? WINED3D_SHADER_TYPE_PIXEL : version->type, &uniform_block_base, &uniform_block_count);
     for (i = 0; i < min(uniform_block_count, WINED3D_MAX_CBS); ++i)
     {
         /* WINESKIN: see cb_uniforms_gl.c. */
@@ -3280,8 +3354,32 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
     if (version->major >= 4 && !gl_info->supported[ARB_TEXTURE_QUERY_LEVELS] && reg_maps->sampler_map.count)
         shader_addline(buffer, "uniform int %s_levels[%u];\n", prefix, (unsigned int)reg_maps->sampler_map.count);
 
+    /* WINESKIN: see shader_glsl_sample_pos(). */
+    if (reg_maps->sample_pos)
+    {
+        static const int positions[][2] =
+        {
+            {0, 0},
+            {4, 4}, {-4, -4},
+            {-2, -6}, {6, -2}, {-6, 2}, {2, 6},
+            {1, -3}, {-1, 3}, {5, 1}, {-3, -5}, {-5, 5}, {-7, -1}, {3, 7}, {7, -7},
+            {1, 1}, {-1, -3}, {-3, 2}, {4, -1}, {-5, -2}, {2, 5}, {5, 3}, {3, -5},
+            {-2, 6}, {0, -7}, {-4, -6}, {-6, 4}, {-8, 0}, {7, -4}, {6, 7}, {-7, -8},
+        };
+
+        shader_addline(buffer, "const vec2 %s_sample_positions[%u] = vec2[%u](", prefix,
+                (unsigned int)ARRAY_SIZE(positions), (unsigned int)ARRAY_SIZE(positions));
+        for (i = 0; i < ARRAY_SIZE(positions); ++i)
+            shader_addline(buffer, "%svec2(%d.0, %d.0) / 16.0", i ? ", " : "", positions[i][0], positions[i][1]);
+        shader_addline(buffer, ");\n");
+        shader_addline(buffer, "int sample_pos_index(int count, int index)\n{\n"
+                "    return index >= 0 && index < count && count <= 16 ? count + index - 1 : 0;\n}\n");
+    }
+
     /* Declare images */
-    for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
+    /* WINESKIN: a compute shader drawn as a fragment shader declares no images: its stores go to fragment
+     * outputs (glsl_cs_ps.h). */
+    for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info) && !ctx_priv->cs_ps; ++i)
     {
         const char *image_type_prefix, *image_type, *read_format;
 
@@ -3525,12 +3623,12 @@ static void shader_glsl_fixup_scalar_register_variable(struct wined3d_string_buf
  * integer among them) reached registers changed. An immediate with such bits gets
  * wined3d_nan_guard (an unset uniform: 0) added, which the compiler can't fold. */
 static bool shader_glsl_imm_has_nan_bits(const struct wined3d_shader_register *reg,
-        const struct wined3d_shader_version *version)
+        const struct wined3d_shader_version *version, const struct shader_glsl_ctx_priv *priv)
 {
     unsigned int i, count = reg->immconst_type == WINED3D_IMMCONST_SCALAR ? 1 : 4;
 
-    /* Compute shaders become OpenCL kernels (glsl_cl.h), which have no such uniform. */
-    if (version->major < 4 || version->type == WINED3D_SHADER_TYPE_COMPUTE)
+    /* OpenCL kernels (glsl_cl.h) have no such uniform. */
+    if (version->major < 4 || priv->cl_key)
         return false;
     for (i = 0; i < count; ++i)
     {
@@ -3833,7 +3931,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                         case WINED3D_DATA_SNORM:
                         case WINED3D_DATA_FLOAT:
                             /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version))
+                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name, "intBitsToFloat(%#x + wined3d_nan_guard)",
                                         reg->u.immconst_data[0]);
@@ -3844,7 +3942,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                             break;
                         case WINED3D_DATA_INT:
                             /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version))
+                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name, "(%#x + wined3d_nan_guard)", reg->u.immconst_data[0]);
                                 break;
@@ -3855,7 +3953,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                         case WINED3D_DATA_SAMPLER:
                         case WINED3D_DATA_UINT:
                             /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version))
+                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name, "(%#xu + uint(wined3d_nan_guard))",
                                         reg->u.immconst_data[0]);
@@ -3876,7 +3974,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                         case WINED3D_DATA_SNORM:
                         case WINED3D_DATA_FLOAT:
                             /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version))
+                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name,
                                         "intBitsToFloat(ivec4(%#x, %#x, %#x, %#x) + wined3d_nan_guard)",
@@ -3889,7 +3987,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                             break;
                         case WINED3D_DATA_INT:
                             /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version))
+                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name, "(ivec4(%#x, %#x, %#x, %#x) + wined3d_nan_guard)",
                                         reg->u.immconst_data[0], reg->u.immconst_data[1],
@@ -3904,7 +4002,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                         case WINED3D_DATA_SAMPLER:
                         case WINED3D_DATA_UINT:
                             /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version))
+                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name,
                                         "(uvec4(%#xu, %#xu, %#xu, %#xu) + uint(wined3d_nan_guard))",
@@ -3971,8 +4069,9 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             break;
 
         case WINED3DSPR_LOCALTHREADINDEX:
+            /* WINESKIN: see glsl_cs_ps.h. */
             shader_glsl_fixup_scalar_register_variable(register_name,
-                    "int(gl_LocalInvocationIndex)", gl_info);
+                    priv->cs_ps ? "cs_ps_local_index" : "int(gl_LocalInvocationIndex)", gl_info);
             break;
 
         /* WINESKIN: vOutputControlPointID and vGSInstanceID are scalar registers (shader_is_scalar()),
@@ -3984,16 +4083,17 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             string_buffer_sprintf(register_name, "gl_InvocationID"); /* WINESKIN */
             break; /* WINESKIN */
 
+        /* WINESKIN: the IDs of a compute shader drawn as a fragment shader, see glsl_cs_ps.h. */
         case WINED3DSPR_THREADID:
-            string_buffer_sprintf(register_name, "ivec3(gl_GlobalInvocationID)");
+            string_buffer_sprintf(register_name, priv->cs_ps ? "cs_ps_id" : "ivec3(gl_GlobalInvocationID)");
             break;
 
         case WINED3DSPR_THREADGROUPID:
-            string_buffer_sprintf(register_name, "ivec3(gl_WorkGroupID)");
+            string_buffer_sprintf(register_name, priv->cs_ps ? "(cs_ps_id / cs_ps_group)" : "ivec3(gl_WorkGroupID)");
             break;
 
         case WINED3DSPR_LOCALTHREADID:
-            string_buffer_sprintf(register_name, "ivec3(gl_LocalInvocationID)");
+            string_buffer_sprintf(register_name, priv->cs_ps ? "(cs_ps_id %% cs_ps_group)" : "ivec3(gl_LocalInvocationID)");
             break;
 
         case WINED3DSPR_FORKINSTID:
@@ -4221,9 +4321,10 @@ static void shader_glsl_add_src_param_ext(const struct wined3d_shader_context *c
     struct wined3d_string_buffer *param_str = string_buffer_get(priv->string_buffers);
     struct wined3d_string_buffer *reg_name = string_buffer_get(priv->string_buffers);
     enum wined3d_data_type param_data_type;
+    unsigned int size, count;
+    bool broadcast = false;
     BOOL is_color = FALSE;
     char swizzle_str[6];
-    unsigned int size;
 
     glsl_src->param_str[0] = '\0';
     swizzle_str[0] = '\0';
@@ -4238,13 +4339,22 @@ static void shader_glsl_add_src_param_ext(const struct wined3d_shader_context *c
             size = wined3d_src->reg.immconst_type == WINED3D_IMMCONST_SCALAR ? 1 : 4;
             break;
         case WINED3DSPR_FORKINSTID:
-        case WINED3DSPR_GSINSTID:
         case WINED3DSPR_JOININSTID:
         case WINED3DSPR_LOCALTHREADINDEX:
+            param_data_type = WINED3D_DATA_INT;
+            /* WINESKIN: without ARB_shading_language_420pack the name is an ivec2, which a cast to
+             * unsigned keeps a vector for the swizzle (shader_glsl_fixup_scalar_register_variable()). */
+            size = ((const struct shader_glsl_ctx_priv *)ctx->backend_data)->gl_info
+                    ->supported[ARB_SHADING_LANGUAGE_420PACK] ? 1 : 2;
+            break;
+        /* WINESKIN: scalar registers (shader_is_scalar()): the variable itself, without a swizzle,
+         * repeated below when the instruction reads more than one component of it. */
+        case WINED3DSPR_GSINSTID:
         case WINED3DSPR_OUTPOINTID:
         case WINED3DSPR_PRIMID:
             param_data_type = WINED3D_DATA_INT;
             size = 1;
+            broadcast = true;
             break;
         case WINED3DSPR_LOCALTHREADID:
         case WINED3DSPR_THREADGROUPID:
@@ -4259,6 +4369,12 @@ static void shader_glsl_add_src_param_ext(const struct wined3d_shader_context *c
     }
 
     shader_glsl_sprintf_cast(param_str, reg_name->buffer, data_type, param_data_type, size);
+    if (broadcast && (count = shader_glsl_get_write_mask_size(mask)) > 1) /* WINESKIN */
+    {
+        string_buffer_sprintf(reg_name, "%s%u(%s)", data_type == WINED3D_DATA_UINT ? "uvec"
+                : data_type == WINED3D_DATA_INT ? "ivec" : "vec", count, param_str->buffer);
+        string_buffer_sprintf(param_str, "%s", reg_name->buffer);
+    }
     shader_glsl_gen_modifier(wined3d_src->modifiers, param_str->buffer, swizzle_str, glsl_src->param_str);
 
     string_buffer_release(priv->string_buffers, reg_name);
@@ -5554,10 +5670,10 @@ static void shader_glsl_to_float(const struct wined3d_shader_instruction *ins)
     unsigned int mask_size;
     DWORD write_mask;
 
-    /* WINESKIN: an itof where wined3d_nan_guard is declared, see above; compute shaders become OpenCL
-     * kernels (glsl_cl.h), which have no such uniform and another compiler. */
+    /* WINESKIN: an itof where wined3d_nan_guard is declared, see above; OpenCL kernels (glsl_cl.h) have
+     * no such uniform and another compiler. */
     if (ins->handler_idx != WINED3DSIH_ITOF || ins->ctx->reg_maps->shader_version.major < 4
-            || ins->ctx->reg_maps->shader_version.type == WINED3D_SHADER_TYPE_COMPUTE)
+            || ((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cl_key)
     {
         shader_glsl_cast(ins, "vec", "float");
         return;
@@ -6089,6 +6205,45 @@ static void shader_glsl_sgn(const struct wined3d_shader_instruction *ins)
  *  Need to use a temporary variable for this operation.
  */
 /* FIXME: I don't think nested loops will work correctly this way. */
+/* WINESKIN: the loops and switches an instruction is in (struct shader_glsl_ctx_priv's flow), see
+ * shader_glsl_switch(). */
+static bool shader_glsl_flow_push(struct shader_glsl_ctx_priv *priv, enum shader_glsl_flow_kind kind,
+        unsigned int id)
+{
+    if (priv->flow_depth == ARRAY_SIZE(priv->flow))
+    {
+        FIXME("Control flow nested too deeply.\n");
+        return false;
+    }
+    memset(&priv->flow[priv->flow_depth], 0, sizeof(priv->flow[priv->flow_depth]));
+    priv->flow[priv->flow_depth].kind = kind;
+    priv->flow[priv->flow_depth].id = id;
+    ++priv->flow_depth;
+    return true;
+}
+
+/* The depth, counted from 1, of the switch written as a loop that the instruction is directly in; 0 when it
+ * is directly in a loop, in a GLSL switch statement or in neither. */
+static unsigned int shader_glsl_flow_written_switch(const struct shader_glsl_ctx_priv *priv)
+{
+    return priv->flow_depth && priv->flow[priv->flow_depth - 1].kind == SHADER_GLSL_FLOW_WRITTEN_SWITCH
+            ? priv->flow_depth : 0;
+}
+
+/* The depth, counted from 1, of the loop or switch written as a loop that a continue leaves: GLSL switch
+ * statements pass it on. */
+static unsigned int shader_glsl_flow_continue_target(const struct shader_glsl_ctx_priv *priv)
+{
+    unsigned int i;
+
+    for (i = priv->flow_depth; i; --i)
+    {
+        if (priv->flow[i - 1].kind != SHADER_GLSL_FLOW_SWITCH)
+            return i;
+    }
+    return 0;
+}
+
 static void shader_glsl_loop(const struct wined3d_shader_instruction *ins)
 {
     struct wined3d_shader_parser_state *state = ins->ctx->state;
@@ -6099,6 +6254,7 @@ static void shader_glsl_loop(const struct wined3d_shader_instruction *ins)
     struct wined3d_string_buffer *reg_name;
     const unsigned int *control_values = NULL;
 
+    shader_glsl_flow_push(priv, SHADER_GLSL_FLOW_LOOP, 0); /* WINESKIN: see shader_glsl_switch() */
     if (ins->ctx->reg_maps->shader_version.major < 4)
     {
         /* Try to hardcode the loop control parameters if possible. Direct3D 9
@@ -6173,6 +6329,7 @@ static void shader_glsl_loop(const struct wined3d_shader_instruction *ins)
 
 static void shader_glsl_end(const struct wined3d_shader_instruction *ins)
 {
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
     struct wined3d_shader_parser_state *state = ins->ctx->state;
 
     shader_addline(ins->ctx->buffer, "}\n");
@@ -6187,6 +6344,11 @@ static void shader_glsl_end(const struct wined3d_shader_instruction *ins)
     {
         --state->current_loop_depth;
     }
+
+    /* WINESKIN: see shader_glsl_switch() */
+    if ((ins->handler_idx == WINED3DSIH_ENDLOOP || ins->handler_idx == WINED3DSIH_ENDREP) && priv->flow_depth
+            && priv->flow[priv->flow_depth - 1].kind == SHADER_GLSL_FLOW_LOOP)
+        --priv->flow_depth;
 }
 
 static void shader_glsl_rep(const struct wined3d_shader_instruction *ins)
@@ -6196,6 +6358,8 @@ static void shader_glsl_rep(const struct wined3d_shader_instruction *ins)
     const struct wined3d_shader_lconst *constant;
     struct glsl_src_param src0_param;
     const unsigned int *control_values = NULL;
+
+    shader_glsl_flow_push(ins->ctx->backend_data, SHADER_GLSL_FLOW_LOOP, 0); /* WINESKIN: see shader_glsl_switch() */
 
     /* Try to hardcode local values to help the GLSL compiler to unroll and optimize the loop */
     if (ins->src[0].reg.type == WINED3DSPR_CONSTINT)
@@ -6227,24 +6391,187 @@ static void shader_glsl_rep(const struct wined3d_shader_instruction *ins)
     ++state->current_loop_depth;
 }
 
+/* WINESKIN: macOS 10.9's GLSL compiler for the NVIDIA GPU miscompiles a break inside an if in a switch's
+ * case: the statements after that if are left out, and the code of a later default is not reached either
+ * (vkd3d's test_shader_instructions, nested_switch). A switch with such a break, or with a conditional
+ * break (reg_maps->written_switches, shader.c), is therefore written as one pass of if blocks in a
+ * do-while loop, one block for each case and the default, in their order:
+ *
+ *     wswN_fall: execution has entered a block and falls through into the next ones;
+ *     the block of a case is entered when its value matches, the default's when no case value does
+ *     (wswN_none, declared before the loop once the switch's case values are known);
+ *     a break leaves the loop.
+ *
+ * A continue in such a switch that refers to an enclosing loop sets wswN_cont and leaves the do-while loop
+ * with a break, and the switch statements it is in with a break each; after the do-while loop, the
+ * enclosing loop is continued, or the enclosing written switch left in the same way. Other switches are
+ * GLSL switch statements, as are all switches in OpenCL kernels (glsl_cl.h). */
 static void shader_glsl_switch(const struct wined3d_shader_instruction *ins)
 {
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     struct glsl_src_param src0_param;
+    struct wined3d_string_buffer *none;
+    unsigned int id;
 
     shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0, &src0_param);
-    shader_addline(ins->ctx->buffer, "switch (%s)\n{\n", src0_param.param_str);
+    id = priv->switch_count++;
+    if (priv->cl_key || id >= 64 || !(ins->ctx->reg_maps->written_switches & ((UINT64)1 << id))
+            || priv->flow_depth == ARRAY_SIZE(priv->flow))
+    {
+        shader_glsl_flow_push(priv, SHADER_GLSL_FLOW_SWITCH, id);
+        shader_addline(buffer, "switch (%s)\n{\n", src0_param.param_str);
+        return;
+    }
+    shader_glsl_flow_push(priv, SHADER_GLSL_FLOW_WRITTEN_SWITCH, id);
+    shader_addline(buffer, "{\n");
+    shader_addline(buffer, "uint wsw%u = %s;\n", id, src0_param.param_str);
+    shader_addline(buffer, "bool wsw%u_fall = false, wsw%u_cont = false;\n", id, id);
+    none = string_buffer_get(priv->string_buffers);
+    priv->flow[priv->flow_depth - 1].buffer = buffer;
+    priv->flow[priv->flow_depth - 1].none = none;
+    priv->flow[priv->flow_depth - 1].none_pos = buffer->content_size;
+    shader_addline(buffer, "do\n{\n");
+}
+
+/* Closes the open case or default block of the written switch the instruction is directly in. */
+static void shader_glsl_close_case(struct shader_glsl_ctx_priv *priv, struct wined3d_string_buffer *buffer)
+{
+    if (priv->flow[priv->flow_depth - 1].open_case)
+        shader_addline(buffer, "}\n");
+    priv->flow[priv->flow_depth - 1].open_case = true;
+}
+
+/* Inserts "text" into "buffer" at "pos". */
+static bool shader_glsl_insert(struct wined3d_string_buffer *buffer, unsigned int pos, const char *text)
+{
+    unsigned int len = strlen(text);
+
+    while (buffer->content_size + len + 1 > buffer->buffer_size)
+    {
+        if (!string_buffer_resize(buffer, len))
+            return false;
+    }
+    memmove(buffer->buffer + pos + len, buffer->buffer + pos, buffer->content_size - pos + 1);
+    memcpy(buffer->buffer + pos, text, len);
+    buffer->content_size += len;
+    return true;
+}
+
+/* The statement a continue is written as, at the instruction's place in the flow. */
+static const char *shader_glsl_continue_statement(struct shader_glsl_ctx_priv *priv, char *statement, size_t size)
+{
+    unsigned int target, i;
+
+    if (!(target = shader_glsl_flow_continue_target(priv))
+            || priv->flow[target - 1].kind != SHADER_GLSL_FLOW_WRITTEN_SWITCH)
+        return "continue;";
+    for (i = target - 1; i < priv->flow_depth; ++i)
+    {
+        priv->flow[i].continued = true;
+        priv->flow[i].cont_id = priv->flow[target - 1].id;
+    }
+    snprintf(statement, size, "{ wsw%u_cont = true; break; }", priv->flow[target - 1].id);
+    return statement;
+}
+
+static void shader_glsl_endswitch(const struct wined3d_shader_instruction *ins)
+{
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    struct wined3d_string_buffer *declaration;
+    unsigned int id, cont_id, sw;
+    char statement[64];
+    bool continued;
+
+    if (!(sw = shader_glsl_flow_written_switch(priv)))
+    {
+        continued = false;
+        cont_id = 0;
+        if (priv->flow_depth && priv->flow[priv->flow_depth - 1].kind == SHADER_GLSL_FLOW_SWITCH)
+        {
+            continued = priv->flow[priv->flow_depth - 1].continued;
+            cont_id = priv->flow[priv->flow_depth - 1].cont_id;
+            --priv->flow_depth;
+        }
+        shader_addline(buffer, "}\n");
+        if (continued)
+            shader_addline(buffer, "if (wsw%u_cont) break;\n", cont_id);
+        return;
+    }
+    id = priv->flow[sw - 1].id;
+    continued = priv->flow[sw - 1].continued;
+    if (priv->flow[sw - 1].open_case)
+        shader_addline(buffer, "}\n");
+    shader_addline(buffer, "} while (false);\n");
+    if (priv->flow[sw - 1].has_default)
+    {
+        declaration = string_buffer_get(priv->string_buffers);
+        shader_addline(declaration, "bool wsw%u_none = %s;\n", id,
+                priv->flow[sw - 1].none->content_size ? priv->flow[sw - 1].none->buffer : "true");
+        if (priv->flow[sw - 1].buffer != buffer
+                || !shader_glsl_insert(buffer, priv->flow[sw - 1].none_pos, declaration->buffer))
+            ERR("Failed to declare the default flag of switch %u.\n", id);
+        string_buffer_release(priv->string_buffers, declaration);
+    }
+    string_buffer_release(priv->string_buffers, priv->flow[sw - 1].none);
+    --priv->flow_depth;
+    if (continued)
+        shader_addline(buffer, "if (wsw%u_cont) %s\n", id,
+                shader_glsl_continue_statement(priv, statement, sizeof(statement)));
+    shader_addline(buffer, "}\n");
 }
 
 static void shader_glsl_case(const struct wined3d_shader_instruction *ins)
 {
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     struct glsl_src_param src0_param;
+    struct wined3d_string_buffer *none;
+    char label[256];
+    unsigned int id;
 
-    shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0, &src0_param);
-    shader_addline(ins->ctx->buffer, "case %s:\n", src0_param.param_str);
+    /* WINESKIN: a case label is a constant expression, so an immediate one is written as it is, without
+     * wined3d_nan_guard (shader_glsl_imm_has_nan_bits()); the switch compares integers, which no float
+     * register holds. */
+    if (ins->src[0].reg.type == WINED3DSPR_IMMCONST && ins->src[0].reg.immconst_type == WINED3D_IMMCONST_SCALAR
+            && !ins->src[0].modifiers)
+    {
+        snprintf(label, sizeof(label), "%#xu", ins->src[0].reg.u.immconst_data[0]);
+    }
+    else
+    {
+        shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0, &src0_param);
+        snprintf(label, sizeof(label), "%s", src0_param.param_str);
+    }
+
+    /* WINESKIN: see shader_glsl_switch() */
+    if (shader_glsl_flow_written_switch(priv))
+    {
+        id = priv->flow[priv->flow_depth - 1].id;
+        none = priv->flow[priv->flow_depth - 1].none;
+        shader_glsl_close_case(priv, buffer);
+        shader_addline(none, "%swsw%u != %s", none->content_size ? " && " : "", id, label);
+        shader_addline(buffer, "if (wsw%u_fall || wsw%u == %s)\n{\nwsw%u_fall = true;\n", id, id, label, id);
+        return;
+    }
+    shader_addline(buffer, "case %s:\n", label);
 }
 
 static void shader_glsl_default(const struct wined3d_shader_instruction *ins)
 {
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    unsigned int id;
+
+    /* WINESKIN: see shader_glsl_switch() */
+    if (shader_glsl_flow_written_switch(priv))
+    {
+        id = priv->flow[priv->flow_depth - 1].id;
+        priv->flow[priv->flow_depth - 1].has_default = true;
+        shader_glsl_close_case(priv, ins->ctx->buffer);
+        shader_addline(ins->ctx->buffer, "if (wsw%u_fall || wsw%u_none)\n{\nwsw%u_fall = true;\n", id, id, id);
+        return;
+    }
     shader_addline(ins->ctx->buffer, "default:\n");
 }
 
@@ -6325,6 +6652,7 @@ static void shader_glsl_breakc(const struct wined3d_shader_instruction *ins)
 
 static void shader_glsl_conditional_op(const struct wined3d_shader_instruction *ins)
 {
+    char statement[64];
     const char *op;
 
     switch (ins->handler_idx)
@@ -6333,7 +6661,8 @@ static void shader_glsl_conditional_op(const struct wined3d_shader_instruction *
             op = "break;";
             break;
         case WINED3DSIH_CONTINUEP:
-            op = "continue;";
+            /* WINESKIN: see shader_glsl_switch() */
+            op = shader_glsl_continue_statement(ins->ctx->backend_data, statement, sizeof(statement));
             break;
         case WINED3DSIH_RETP:
             op = "return;";
@@ -6356,7 +6685,11 @@ static void shader_glsl_conditional_op(const struct wined3d_shader_instruction *
 
 static void shader_glsl_continue(const struct wined3d_shader_instruction *ins)
 {
-    shader_addline(ins->ctx->buffer, "continue;\n");
+    char statement[64];
+
+    /* WINESKIN: see shader_glsl_switch() */
+    shader_addline(ins->ctx->buffer, "%s\n",
+            shader_glsl_continue_statement(ins->ctx->backend_data, statement, sizeof(statement)));
 }
 
 static void shader_glsl_label(const struct wined3d_shader_instruction *ins)
@@ -6560,6 +6893,620 @@ static unsigned int shader_glsl_find_sampler(const struct wined3d_shader_sampler
     return ~0u;
 }
 
+/* WINESKIN: the number of sentinel outputs a pixel shader's buffer
+ * unordered-access-view writes need on the NVIDIA fast path (one per stored
+ * word or returnless atomic, two for a compare-and-store), or -1 when the
+ * shader has a buffer write the fast path does not carry (a typed store, an
+ * atomic that returns its result, a counter). The fast path applies to a
+ * shader only when it carries all of them, so a shader never has some of its
+ * writes done and others not. */
+static int shader_glsl_nvfp_count_ops(const struct wined3d_shader *shader)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    const struct wined3d_shader_frontend *fe = shader->frontend;
+    void *fe_data = shader->frontend_data;
+    struct wined3d_shader_version version;
+    struct wined3d_shader_instruction ins;
+    struct wined3d_shader_context ctx;
+    const DWORD *ptr;
+    int count = 0;
+
+    if (!fe || !fe_data)
+        return -1;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.shader = shader;
+    ctx.reg_maps = reg_maps;
+    ins.ctx = &ctx;
+    fe->shader_read_header(fe_data, &ptr, &version);
+    while (!fe->shader_is_end(fe_data, &ptr))
+    {
+        const struct wined3d_shader_register *uav = NULL;
+        enum WINED3D_SHADER_INSTRUCTION_HANDLER h;
+        int need = 0;
+
+        fe->shader_read_instruction(fe_data, &ptr, &ins);
+        if ((h = ins.handler_idx) == WINED3DSIH_TABLE_SIZE)
+            return -1;
+        if (h == WINED3DSIH_STORE_RAW || h == WINED3DSIH_STORE_STRUCTURED)
+        {
+            uav = &ins.dst[0].reg;
+            need = wined3d_popcount(ins.dst[0].write_mask & WINED3DSP_WRITEMASK_ALL);
+        }
+        else if (WINED3DSIH_ATOMIC_AND <= h && h <= WINED3DSIH_ATOMIC_XOR)
+        {
+            uav = &ins.dst[0].reg;
+            need = h == WINED3DSIH_ATOMIC_CMP_STORE ? 2 : 1;
+        }
+        else if (h == WINED3DSIH_STORE_UAV_TYPED)
+        {
+            uav = &ins.dst[0].reg;
+            need = -1;
+        }
+        else if (h == WINED3DSIH_IMM_ATOMIC_ALLOC || h == WINED3DSIH_IMM_ATOMIC_CONSUME)
+        {
+            uav = &ins.src[0].reg;
+            need = -1;
+        }
+        else if (WINED3DSIH_IMM_ATOMIC_AND <= h && h <= WINED3DSIH_IMM_ATOMIC_XOR)
+        {
+            uav = &ins.dst[1].reg;
+            need = -1;
+        }
+        if (!uav || uav->type != WINED3DSPR_UAV || uav->idx[0].offset >= MAX_UNORDERED_ACCESS_VIEWS
+                || reg_maps->uav_resource_info[uav->idx[0].offset].type != WINED3D_SHADER_RESOURCE_BUFFER)
+            continue;
+        if (need < 0)
+            return -1;
+        count += need;
+    }
+    return count;
+}
+
+/* WINESKIN: the NVIDIA pixel-shader buffer UAV fast path (nv_fastpath.c). The
+ * operation is carried to the assembler hook in a fragment output whose .w is
+ * NVFP_GLSL_MAGIC | (salt << 12) | (location << 8) | (partner location << 4) |
+ * kind; the kinds match enum nvfp_kind there. The salt
+ * (WINESKIN_NV_FASTPATH_SALT) only varies the generated text so a development
+ * build can bypass the driver's program cache; the hook ignores it. */
+#define NVFP_GLSL_MAGIC 0x4e560000u
+enum nvfp_glsl_kind
+{
+    NVFP_GLSL_STORE = 0,
+    NVFP_GLSL_ADD = 1,
+    NVFP_GLSL_AND = 2,
+    NVFP_GLSL_OR = 3,
+    NVFP_GLSL_XOR = 4,
+    NVFP_GLSL_UMIN = 5,
+    NVFP_GLSL_UMAX = 6,
+    NVFP_GLSL_IMIN = 7,
+    NVFP_GLSL_IMAX = 8,
+    NVFP_GLSL_EXCH = 9,
+    NVFP_GLSL_CSWAP = 10,
+    NVFP_GLSL_CSWAP_VALUE = 11,
+    NVFP_GLSL_FULLBODY = 15,
+};
+
+/* True if the fast path is on and this is a buffer unordered access view: its
+ * stores and atomics can run through the assembler hook. */
+static bool shader_glsl_nvfp_buffer_uav(const struct wined3d_shader_instruction *ins, unsigned int uav_idx)
+{
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
+
+    return priv->nvfp && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL
+            && uav_idx < ARRAY_SIZE(reg_maps->uav_resource_info)
+            && reg_maps->uav_resource_info[uav_idx].type == WINED3D_SHADER_RESOURCE_BUFFER;
+}
+
+/* Emits one buffer store or atomic as a marked fragment output. word_expr is
+ * the element index (of 32-bit words), data_uint_expr the value as a uint.
+ * Returns false when no output location is free, leaving the caller to emit its
+ * usual (storeless) code. A reference to the view's texels keeps the driver
+ * binding the buffer for the draw (the hook needs it resident). */
+/* A reference to a view's texels the driver cannot fold away, so it binds the
+ * buffer for the draw (the hook's store needs it resident). Bit 31 of
+ * nvfp_base.w is zero (wined3d_glsl_set_nvfp_base), so this is zero at run
+ * time but not a constant. */
+static void shader_glsl_nvfp_view_keep(char *out, size_t size, const struct wined3d_shader_reg_maps *reg_maps,
+        const char *prefix, unsigned int uav_idx)
+{
+    switch (reg_maps->uav_resource_info[uav_idx].data_type)
+    {
+        case WINED3D_DATA_FLOAT:
+            snprintf(out, size, "(floatBitsToUint(imageLoad(%s_image%u, 0).x) & (nvfp_base[%u].w >> 31u))",
+                    prefix, uav_idx, uav_idx);
+            break;
+        case WINED3D_DATA_INT:
+            snprintf(out, size, "(uint(imageLoad(%s_image%u, 0).x) & (nvfp_base[%u].w >> 31u))",
+                    prefix, uav_idx, uav_idx);
+            break;
+        default:
+            snprintf(out, size, "(imageLoad(%s_image%u, 0).x & (nvfp_base[%u].w >> 31u))", prefix, uav_idx, uav_idx);
+            break;
+    }
+}
+
+static bool shader_glsl_nvfp_emit(const struct wined3d_shader_instruction *ins, unsigned int uav_idx,
+        const char *word_expr, const char *data_uint_expr, const char *value_uint_expr,
+        enum nvfp_glsl_kind kind)
+{
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
+    const char *prefix = shader_glsl_get_prefix(reg_maps->shader_version.type);
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    unsigned int loc, marker, partner = 0;
+    char keep[128];
+
+    /* A compare-and-store takes a second output, for the value stored. */
+    if (priv->nvfp_next + (value_uint_expr ? 2 : 1) > priv->nvfp_loc_count)
+    {
+        TRACE_(d3d_nvfp)("no free output for uav %u kind %d.\n", uav_idx, kind);
+        return false;
+    }
+    loc = priv->nvfp_loc[priv->nvfp_next++];
+    if (value_uint_expr)
+        partner = priv->nvfp_loc[priv->nvfp_next++];
+    TRACE_(d3d_nvfp)("emit uav %u kind %d at location %u.\n", uav_idx, kind, loc);
+
+    /* The low byte is the kind, bits 8-11 the output location carrying the
+     * operation, bits 12-15 the salt (see nv_fastpath.c). */
+    marker = NVFP_GLSL_MAGIC | (unsigned int)kind | (partner << 4) | (loc << 8) | ((priv->nvfp_salt & 0xfu) << 12);
+
+    shader_glsl_nvfp_view_keep(keep, sizeof(keep), reg_maps, prefix, uav_idx);
+
+    /* The element index as a word index. An index outside the view gives the
+     * operation a zero high address word, which the hook skips, as D3D drops an
+     * out-of-bounds unordered-access-view write; the byte offset is formed only
+     * for an in-bounds index, so it cannot overflow. */
+    shader_addline(buffer, "{\n");
+    shader_addline(buffer, "    uint nvfp_word = (%s);\n", word_expr);
+    shader_addline(buffer, "    bool nvfp_in = nvfp_word < nvfp_base[%u].z / 4u;\n", uav_idx);
+    shader_addline(buffer, "    uint nvfp_lo = nvfp_base[%u].x + (nvfp_in ? nvfp_word * 4u : 0u);\n", uav_idx);
+    shader_addline(buffer, "    uint nvfp_hi = nvfp_in ? nvfp_base[%u].y"
+            " + (nvfp_lo < nvfp_base[%u].x ? 1u : 0u) : 0u;\n", uav_idx, uav_idx);
+    shader_addline(buffer, "    nvfp_s%u = uvec4(nvfp_lo, nvfp_hi, (%s) + %s, 0x%08xu);\n",
+            loc, data_uint_expr, keep, marker);
+    if (value_uint_expr)
+        shader_addline(buffer, "    nvfp_s%u = uvec4(%s, 0u, 0u, 0x%08xu);\n", partner, value_uint_expr,
+                NVFP_GLSL_MAGIC | NVFP_GLSL_CSWAP_VALUE | (partner << 8) | ((priv->nvfp_salt & 0xfu) << 12));
+    shader_addline(buffer, "}\n");
+    return true;
+}
+
+/* WINESKIN: a pixel shader the sentinel splice can't carry (an operation that
+ * returns a value, a load from a view, more operations than free outputs, or
+ * flow control the splice leaves out) is drawn with a program the
+ * NV_gpu_program5 translator builds from its instructions (nvfp_shader.c)
+ * where the translator covers them. wined3d's GLSL for the shader still goes
+ * to the driver as the "carrier": an output at a free location carries a
+ * marker with the translation's id, for which the assembler hook substitutes
+ * the translated body (nv_fastpath.c), and the start of main() reads all the
+ * body reads (constant-buffer vectors, view bases, the views' textures,
+ * inputs), so the driver's program declares each of them and wined3d loads
+ * them. The carrier's own instructions never run. A uniform's location, and
+ * so the body, depends on the whole program, so each program links its own
+ * copy of the carrier with an id of its own (shader_glsl_nvfp_carrier_copy())
+ * and registers the body resolved to its locations (shader_glsl_nvfp_register()).
+ * WINESKIN_NV_TRANSLATE enables it. */
+struct glsl_nvfp_program
+{
+    char *body;
+    /* The carrier GLSL; its marker's id is the eight hex digits at
+     * carrier_id_offset, zero here and the program's own in each program's
+     * copy. */
+    char *carrier;
+    size_t carrier_id_offset;
+    struct wined3d_nvfp_uses uses;
+};
+
+static bool shader_glsl_nvfp_translate_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *env = getenv("WINESKIN_NV_TRANSLATE");
+
+        enabled = env && *env && *env != '0';
+    }
+    return enabled;
+}
+
+static void shader_glsl_nvfp_free(struct glsl_nvfp_program *program)
+{
+    if (!program)
+        return;
+    free(program->body);
+    free(program->carrier);
+    free(program);
+}
+
+static void shader_glsl_nvfp_write_mask(char *out, uint32_t mask)
+{
+    char *p = out;
+
+    *p++ = '.';
+    if (mask & WINED3DSP_WRITEMASK_0) *p++ = 'x';
+    if (mask & WINED3DSP_WRITEMASK_1) *p++ = 'y';
+    if (mask & WINED3DSP_WRITEMASK_2) *p++ = 'z';
+    if (mask & WINED3DSP_WRITEMASK_3) *p++ = 'w';
+    *p = 0;
+}
+
+/* The body's inputs are temporaries NVI<register> its prologue fills the way
+ * shader_glsl_input_pack() fills ps_in[]: a varying is @NVFPVAR<packed index>@,
+ * which the assembler hook resolves to the driver's name for it, and the
+ * system values are the program's own bindings. The carrier reads the same
+ * sources ("keep"). Returns false for an input the prologue doesn't form. */
+static bool shader_glsl_nvfp_inputs(const struct wined3d_gl_info *gl_info, const struct wined3d_shader *shader,
+        const struct ps_compile_args *args, uint32_t input_mask,
+        struct wined3d_string_buffer *prologue, struct wined3d_string_buffer *keep)
+{
+    const struct wined3d_shader_signature *signature = &shader->input_signature;
+    const char *input_name = shader_glsl_shader_input_name(gl_info);
+    unsigned int r, i;
+    char mask[6];
+
+    while (input_mask)
+    {
+        r = wined3d_bit_scan(&input_mask);
+        shader_addline(prologue, "TEMP NVI%u;\nMOV.U NVI%u, {0, 0, 0, 0};\n", r, r);
+        for (i = 0; i < signature->element_count; ++i)
+        {
+            const struct wined3d_shader_signature_element *e = &signature->elements[i];
+            unsigned int map;
+
+            if (e->register_idx != r || !(e->mask & WINED3DSP_WRITEMASK_ALL))
+                continue;
+            map = shader->u.ps.input_reg_map[r];
+            shader_glsl_nvfp_write_mask(mask, e->mask & WINED3DSP_WRITEMASK_ALL);
+            if (e->sysval_semantic == WINED3D_SV_POSITION && !e->semantic_idx)
+            {
+                if (shader->u.ps.sample_position && gl_info->supported[ARB_SAMPLE_SHADING])
+                    return false;
+                shader_addline(prologue, "MOV.F NVI%u%s, fragment.position;\n", r, mask);
+                if (e->mask & WINED3DSP_WRITEMASK_3)
+                    shader_addline(prologue, "RCP.F NVI%u.w, fragment.position.w;\n", r);
+                shader_addline(keep, "nvfp_keep ^= floatBitsToUint(gl_FragCoord);\n");
+            }
+            else if (args->pointsprite && shader_match_semantic(e->semantic_name, WINED3D_DECL_USAGE_TEXCOORD))
+            {
+                return false;
+            }
+            else if (e->sysval_semantic == WINED3D_SV_IS_FRONT_FACE)
+            {
+                /* Front-facing is a positive fragment.facing. */
+                shader_addline(prologue, "SGT.S NVI%u%s, fragment.facing.x, {0, 0, 0, 0}.x;\n", r, mask);
+                shader_addline(keep, "nvfp_keep.x ^= gl_FrontFacing ? 1u : 0u;\n");
+            }
+            else if (e->sysval_semantic == WINED3D_SV_PRIMITIVE_ID && args->primitive_id)
+            {
+                shader_addline(prologue, "MOV.S NVI%u%s, primitive.id.x;\n", r, mask);
+                shader_addline(keep, "nvfp_keep.x ^= uint(gl_PrimitiveID);\n");
+            }
+            else if (e->sysval_semantic == WINED3D_SV_SAMPLE_INDEX)
+            {
+                if (!gl_info->supported[ARB_SAMPLE_SHADING])
+                    return false;
+                shader_addline(prologue, "MOV.S NVI%u%s, fragment.sampleid.x;\n", r, mask);
+                shader_addline(keep, "nvfp_keep.x ^= uint(gl_SampleID);\n");
+            }
+            else if ((e->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX
+                    && !e->semantic_idx && gl_info->supported[ARB_FRAGMENT_LAYER_VIEWPORT])
+                    || (e->sysval_semantic == WINED3D_SV_VIEWPORT_ARRAY_INDEX && !e->semantic_idx))
+            {
+                return false;
+            }
+            else
+            {
+                /* The tag names the varying in the driver's program
+                 * (nv_fastpath.c, nvfp_resolve_varying()). */
+                shader_addline(prologue, "MOV.U NVI%u%s, @NVFPVAR%u@;\n", r, mask, map);
+                shader_addline(keep, "nvfp_keep ^= floatBitsToUint(%s%u) * 0x%08xu;\n", input_name, map,
+                        0x7a5e0001u | (map << 8));
+            }
+        }
+    }
+    return true;
+}
+
+/* Replaces every "@NVFPIN<r>@" in text with "NVI<r>". Returns a new string. */
+static char *shader_glsl_nvfp_bind_inputs(const char *text)
+{
+    size_t len = strlen(text);
+    const char *p = text;
+    char *out, *o;
+
+    if (!(out = malloc(len + 1)))
+        return NULL;
+    o = out;
+    while (*p)
+    {
+        unsigned int r;
+        int n = 0;
+
+        if (*p == '@' && sscanf(p, "@NVFPIN%u@%n", &r, &n) == 1 && n > 0)
+        {
+            o += sprintf(o, "NVI%u", r);
+            p += n;
+            continue;
+        }
+        *o++ = *p++;
+    }
+    *o = 0;
+    return out;
+}
+
+/* Builds the translation and the carrier's GLSL ("keep", ending with the marker
+ * written to output "loc") for a shader, or returns NULL where it doesn't apply. */
+static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d_gl_info *gl_info,
+        const struct wined3d_shader *shader, const struct ps_compile_args *args, unsigned int loc,
+        struct wined3d_string_buffer *keep)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    struct wined3d_string_buffer body, prologue;
+    struct glsl_nvfp_program *program;
+    char keep_view[160];
+    uint32_t mask;
+    unsigned int i;
+    bool ok = false;
+
+    /* The translated body writes the outputs itself, so a variant whose
+     * epilogue changes them (shader_glsl_generate_ps_epilogue()) is not
+     * translated. */
+    if (reg_maps->shader_version.major < 4 || args->vp_mode != WINED3D_VP_MODE_SHADER
+            || !shader_glsl_use_interface_blocks(gl_info) || args->srgb_correction || args->rt_alpha_swizzle
+            || args->alpha_test_func + 1 != WINED3D_CMP_ALWAYS || args->coverage_test
+            || reg_maps->sample_mask || reg_maps->stencil_ref)
+        return NULL;
+    if (!(program = calloc(1, sizeof(*program))))
+        return NULL;
+    if (!string_buffer_init(&body))
+    {
+        free(program);
+        return NULL;
+    }
+    if (!string_buffer_init(&prologue))
+    {
+        string_buffer_free(&body);
+        free(program);
+        return NULL;
+    }
+
+    if (!wined3d_nvfp_generate_ps_body(shader, &body, &program->uses))
+    {
+        TRACE_(d3d_nvfp)("pixel shader %p: not translated.\n", shader);
+        goto done;
+    }
+    /* A counter is read through a buffer texture on the unit after the
+     * views' (wined3d_context_gl_bind_unordered_access_view_textures()). */
+    mask = program->uses.counter_mask;
+    while (mask)
+    {
+        i = wined3d_bit_scan(&mask);
+        if (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, WINED3D_SHADER_TYPE_PIXEL,
+                reg_maps->sampler_map.count, MAX_UNORDERED_ACCESS_VIEWS + i) == ~0u)
+        {
+            TRACE_(d3d_nvfp)("pixel shader %p: no texture unit for counter %u.\n", shader, i);
+            goto done;
+        }
+    }
+    for (i = 0; i < program->uses.cb_count; ++i)
+    {
+        unsigned int slot = program->uses.cb[i].slot;
+
+        if (slot >= WINED3D_MAX_CBS || !wined3d_shader_cb_is_uniform(gl_info, reg_maps, slot)
+                || program->uses.cb[i].offset >= reg_maps->cb_sizes[slot])
+        {
+            TRACE_(d3d_nvfp)("pixel shader %p: constant buffer %u is not a uniform array.\n", shader, slot);
+            goto done;
+        }
+    }
+
+    shader_addline(keep, "uvec4 nvfp_keep = uvec4(0u);\n");
+    for (i = 0; i < program->uses.cb_count; ++i)
+        shader_addline(keep, "nvfp_keep ^= ps_cb%u[%u];\n", program->uses.cb[i].slot, program->uses.cb[i].offset);
+    mask = program->uses.uav_mask;
+    while (mask)
+    {
+        i = wined3d_bit_scan(&mask);
+        shader_glsl_nvfp_view_keep(keep_view, sizeof(keep_view), reg_maps, "ps", i);
+        shader_addline(keep, "nvfp_keep ^= nvfp_base[%u];\n", i);
+        shader_addline(keep, "nvfp_keep.x ^= %s;\n", keep_view);
+    }
+    mask = program->uses.counter_mask;
+    while (mask)
+    {
+        i = wined3d_bit_scan(&mask);
+        shader_addline(keep, "nvfp_keep ^= nvfp_base[%u];\n", MAX_UNORDERED_ACCESS_VIEWS + i);
+        shader_addline(keep, "nvfp_keep.x ^= texelFetch(nvfp_counter%u, 0).x & (nvfp_base[%u].w >> 31u);\n",
+                i, MAX_UNORDERED_ACCESS_VIEWS + i);
+    }
+    if (!shader_glsl_nvfp_inputs(gl_info, shader, args, program->uses.input_mask, &prologue, keep))
+    {
+        TRACE_(d3d_nvfp)("pixel shader %p: an input the translation doesn't form.\n", shader);
+        goto done;
+    }
+
+    {
+        char *joined, *bound;
+        size_t size = strlen(prologue.buffer) + strlen(body.buffer) + 1;
+
+        if (!(joined = malloc(size)))
+            goto done;
+        strcpy(joined, prologue.buffer);
+        strcat(joined, body.buffer);
+        bound = shader_glsl_nvfp_bind_inputs(joined);
+        free(joined);
+        if (!(program->body = bound))
+            goto done;
+    }
+    shader_addline(keep, "nvfp_s%u = uvec4(nvfp_keep.x ^ nvfp_keep.y ^ nvfp_keep.z ^ nvfp_keep.w, 0u, "
+            "0x00000000u, 0x%08xu);\n", loc, NVFP_GLSL_MAGIC | NVFP_GLSL_FULLBODY);
+    TRACE_(d3d_nvfp)("pixel shader %p: translated (%u bytes).\n", shader, (unsigned int)strlen(program->body));
+    ok = true;
+
+done:
+    string_buffer_free(&prologue);
+    string_buffer_free(&body);
+    if (!ok)
+    {
+        shader_glsl_nvfp_free(program);
+        return NULL;
+    }
+    return program;
+}
+
+/* The translation a pixel shader's variant "ps_id" carries, or NULL. */
+static const struct glsl_nvfp_program *shader_glsl_nvfp_find(const struct wined3d_shader *shader, GLuint ps_id)
+{
+    const struct glsl_shader_private *shader_data = shader->backend_data;
+    unsigned int i;
+
+    if (!shader_data)
+        return NULL;
+    for (i = 0; i < shader_data->num_gl_shaders; ++i)
+        if (shader_data->gl_shaders.ps[i].id == ps_id)
+            return shader_data->gl_shaders.ps[i].nvfp;
+    return NULL;
+}
+
+/* A program's own copy of a translation's carrier, with a marker id no other
+ * program has, compiled for the program to link in place of the shared
+ * variant. An id's high 12 bits are a per-process nonce, so a carrier
+ * recorded by an earlier run and compiled ahead from that record
+ * (shader_precompile.h) never carries an id this run registers. The copy is
+ * compiled directly, outside the precompile cache, which would gain a source
+ * per program and run. Returns 0 if it doesn't compile. */
+static GLuint shader_glsl_nvfp_carrier_copy(const struct wined3d_gl_info *gl_info,
+        const struct glsl_nvfp_program *program, unsigned int *id)
+{
+    static LONG counter;
+    static unsigned int nonce;
+    GLint status = GL_FALSE;
+    char digits[9], *text;
+    const char *src;
+    GLuint shader;
+
+    if (!program->carrier)
+        return 0;
+    if (!nonce)
+    {
+        LARGE_INTEGER now;
+
+        QueryPerformanceCounter(&now);
+        nonce = (((unsigned int)now.QuadPart ^ GetCurrentProcessId() * 2654435761u) & 0xfffu) | 1u;
+    }
+    *id = (nonce << 20) | ((unsigned int)InterlockedIncrement(&counter) & 0xfffffu);
+    if (!(text = strdup(program->carrier)))
+        return 0;
+    sprintf(digits, "%08x", *id);
+    memcpy(text + program->carrier_id_offset, digits, 8);
+    shader = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
+    src = text;
+    GL_EXTCALL(glShaderSource(shader, 1, &src, NULL));
+    GL_EXTCALL(glCompileShader(shader));
+    GL_EXTCALL(glGetShaderiv(shader, GL_COMPILE_STATUS, &status));
+    free(text);
+    if (!status)
+    {
+        char log[512] = "";
+
+        GL_EXTCALL(glGetShaderInfoLog(shader, sizeof(log), NULL, log));
+        WARN_(d3d_nvfp)("Carrier copy %#x did not compile: %s\n", *id, debugstr_a(log));
+        GL_EXTCALL(glDeleteShader(shader));
+        return 0;
+    }
+    return shader;
+}
+
+/* Resolves a translated body's uniform tokens to the locations the linked
+ * program "program_id" gives them (a constant-buffer vector or view base
+ * becomes @NVFPC<location>@, which the assembler hook checks against the
+ * driver's declarations) and registers the body under the program's id. That
+ * is done right after the link: the driver generates and assembles a
+ * program's code at its first draw. A uniform the program lacks leaves the
+ * body unregistered, and the driver's own program, without the shader's view
+ * accesses, is used. Returns whether the body was registered. */
+static bool shader_glsl_nvfp_register(const struct wined3d_gl_info *gl_info, GLuint program_id,
+        const struct glsl_nvfp_program *program, unsigned int id)
+{
+    struct { char name[32]; GLint location; } cache[64];
+    unsigned int i, cached = 0;
+    struct wined3d_string_buffer out;
+    bool ok = false;
+    const char *p;
+
+    if (!string_buffer_init(&out))
+        return false;
+
+    for (p = program->body; *p;)
+    {
+        const char *at = strchr(p, '@');
+        GLint location = -1;
+        unsigned int a, b;
+        char name[32];
+        int n = 0;
+
+        if (!at)
+        {
+            shader_addline(&out, "%s", p);
+            break;
+        }
+        if (at > p)
+            shader_addline(&out, "%.*s", (int)(at - p), p);
+        p = at;
+        if (sscanf(p, "@NVFPCB%u_%u@%n", &a, &b, &n) == 2 && n)
+            snprintf(name, sizeof(name), "ps_cb%u[%u]", a, b);
+        else if (sscanf(p, "@NVFPUAV%u@%n", &a, &n) == 1 && n)
+            snprintf(name, sizeof(name), "nvfp_base[%u]", a);
+        else if (sscanf(p, "@NVFPCTR%u@%n", &a, &n) == 1 && n)
+            snprintf(name, sizeof(name), "nvfp_base[%u]", MAX_UNORDERED_ACCESS_VIEWS + a);
+        else
+        {
+            /* A token the hook resolves (@NVFPVAR..@, @NVFPRESIDENCY@) passes through. */
+            const char *end = strchr(p + 1, '@');
+
+            if (!end)
+                goto done;
+            shader_addline(&out, "%.*s", (int)(end + 1 - p), p);
+            p = end + 1;
+            continue;
+        }
+        p += n;
+        for (i = 0; i < cached; ++i)
+        {
+            if (!strcmp(cache[i].name, name))
+            {
+                location = cache[i].location;
+                break;
+            }
+        }
+        if (i == cached)
+        {
+            location = GL_EXTCALL(glGetUniformLocation(program_id, name));
+            if (cached < ARRAY_SIZE(cache))
+            {
+                strcpy(cache[cached].name, name);
+                cache[cached++].location = location;
+            }
+        }
+        if (location < 0)
+        {
+            TRACE_(d3d_nvfp)("program %u: no location for %s; translation %#x not registered.\n",
+                    program_id, name, id);
+            goto done;
+        }
+        shader_addline(&out, "@NVFPC%d@", location);
+    }
+    wined3d_nv_fastpath_register_program(id, out.buffer);
+    TRACE_(d3d_nvfp)("program %u: registered translation %#x.\n", program_id, id);
+    ok = true;
+done:
+    string_buffer_free(&out);
+    return ok;
+}
+
 static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
 {
     const BOOL is_imm_instruction = WINED3DSIH_IMM_ATOMIC_AND <= ins->handler_idx
@@ -6576,6 +7523,7 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
     const char *op, *resource;
     DWORD coord_mask;
     BOOL is_tgsm;
+    bool nvfp_atomic, type_mismatch = false; /* WINESKIN */
 
     resource_idx = ins->dst[is_imm_instruction].reg.idx[0].offset;
     is_tgsm = ins->dst[is_imm_instruction].reg.type == WINED3DSPR_GROUPSHAREDMEM;
@@ -6610,6 +7558,12 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
         stride = reg_maps->uav_resource_info[resource_idx].stride;
     }
 
+    /* WINESKIN: a returnless buffer atomic that goes through the NVIDIA fast
+     * path (below) takes a signed or unsigned min/max on a view of either
+     * signedness, as the shader bytecode defines it on the bits; the storeless
+     * path keeps its type check. */
+    nvfp_atomic = !is_tgsm && !is_imm_instruction && shader_glsl_nvfp_buffer_uav(ins, resource_idx);
+
     switch (ins->handler_idx)
     {
         case WINED3DSIH_ATOMIC_AND:
@@ -6639,11 +7593,12 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
                 op = "atomicMax";
             else
                 op = "imageAtomicMax";
-            if (data_type != WINED3D_DATA_INT)
+            if (data_type != WINED3D_DATA_INT && !nvfp_atomic)
             {
                 FIXME("Unhandled opcode %#x for unsigned integers.\n", ins->handler_idx);
                 return;
             }
+            type_mismatch = data_type != WINED3D_DATA_INT;
             break;
         case WINED3DSIH_ATOMIC_IMIN:
         case WINED3DSIH_IMM_ATOMIC_IMIN:
@@ -6651,11 +7606,12 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
                 op = "atomicMin";
             else
                 op = "imageAtomicMin";
-            if (data_type != WINED3D_DATA_INT)
+            if (data_type != WINED3D_DATA_INT && !nvfp_atomic)
             {
                 FIXME("Unhandled opcode %#x for unsigned integers.\n", ins->handler_idx);
                 return;
             }
+            type_mismatch = data_type != WINED3D_DATA_INT;
             break;
         case WINED3DSIH_ATOMIC_OR:
         case WINED3DSIH_IMM_ATOMIC_OR:
@@ -6670,11 +7626,12 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
                 op = "atomicMax";
             else
                 op = "imageAtomicMax";
-            if (data_type != WINED3D_DATA_UINT)
+            if (data_type != WINED3D_DATA_UINT && !nvfp_atomic)
             {
                 FIXME("Unhandled opcode %#x for signed integers.\n", ins->handler_idx);
                 return;
             }
+            type_mismatch = data_type != WINED3D_DATA_UINT;
             break;
         case WINED3DSIH_ATOMIC_UMIN:
         case WINED3DSIH_IMM_ATOMIC_UMIN:
@@ -6682,11 +7639,12 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
                 op = "atomicMin";
             else
                 op = "imageAtomicMin";
-            if (data_type != WINED3D_DATA_UINT)
+            if (data_type != WINED3D_DATA_UINT && !nvfp_atomic)
             {
                 FIXME("Unhandled opcode %#x for signed integers.\n", ins->handler_idx);
                 return;
             }
+            type_mismatch = data_type != WINED3D_DATA_UINT;
             break;
         case WINED3DSIH_ATOMIC_XOR:
         case WINED3DSIH_IMM_ATOMIC_XOR:
@@ -6719,6 +7677,61 @@ static void shader_glsl_atomic(const struct wined3d_shader_instruction *ins)
         string_buffer_sprintf(address, "%s", offset.param_str);
         if (is_tgsm || (reg_maps->uav_resource_info[resource_idx].flags & WINED3D_VIEW_BUFFER_RAW))
             shader_addline(address, "/ 4");
+    }
+
+    /* WINESKIN: a buffer-UAV atomic that discards its result runs for real
+     * through the assembler hook (nv_fastpath.c); one that returns the old
+     * value, or a compare-exchange, stays on the storeless path below. */
+    if (nvfp_atomic)
+    {
+        enum nvfp_glsl_kind kind;
+        bool mapped = true;
+
+        switch (ins->handler_idx)
+        {
+            case WINED3DSIH_ATOMIC_IADD: kind = NVFP_GLSL_ADD; break;
+            case WINED3DSIH_ATOMIC_AND:  kind = NVFP_GLSL_AND; break;
+            case WINED3DSIH_ATOMIC_OR:   kind = NVFP_GLSL_OR; break;
+            case WINED3DSIH_ATOMIC_XOR:  kind = NVFP_GLSL_XOR; break;
+            case WINED3DSIH_ATOMIC_UMIN: kind = NVFP_GLSL_UMIN; break;
+            case WINED3DSIH_ATOMIC_UMAX: kind = NVFP_GLSL_UMAX; break;
+            case WINED3DSIH_ATOMIC_IMIN: kind = NVFP_GLSL_IMIN; break;
+            case WINED3DSIH_ATOMIC_IMAX: kind = NVFP_GLSL_IMAX; break;
+            case WINED3DSIH_ATOMIC_CMP_STORE: kind = NVFP_GLSL_CSWAP; break;
+            default: mapped = false; break;
+        }
+        if (mapped)
+        {
+            char data_uint[512], value_buf[512], *value_uint = NULL;
+
+            /* For compare-and-store, src[1] is the value compared and src[2]
+             * the value stored. */
+            shader_glsl_add_src_param_ext(ins->ctx, &ins->src[1], WINED3DSP_WRITEMASK_0, &data, data_type);
+            if (data_type == WINED3D_DATA_INT)
+                snprintf(data_uint, sizeof(data_uint), "uint(%s)", data.param_str);
+            else
+                snprintf(data_uint, sizeof(data_uint), "%s", data.param_str);
+            if (kind == NVFP_GLSL_CSWAP)
+            {
+                shader_glsl_add_src_param_ext(ins->ctx, &ins->src[2], WINED3DSP_WRITEMASK_0, &data2, data_type);
+                if (data_type == WINED3D_DATA_INT)
+                    snprintf(value_buf, sizeof(value_buf), "uint(%s)", data2.param_str);
+                else
+                    snprintf(value_buf, sizeof(value_buf), "%s", data2.param_str);
+                value_uint = value_buf;
+            }
+            if (shader_glsl_nvfp_emit(ins, resource_idx, address->buffer, data_uint, value_uint, kind))
+            {
+                string_buffer_release(priv->string_buffers, address);
+                return;
+            }
+        }
+        if (type_mismatch)
+        {
+            FIXME("Unhandled opcode %#x for the view's integer type.\n", ins->handler_idx);
+            string_buffer_release(priv->string_buffers, address);
+            return;
+        }
     }
 
     if (is_imm_instruction)
@@ -6977,6 +7990,12 @@ static void shader_glsl_store_uav(const struct wined3d_shader_instruction *ins)
 
     shader_glsl_add_src_param(ins, &ins->src[0], coord_mask, &image_coord_param);
     shader_glsl_add_src_param_ext(ins->ctx, &ins->src[1], WINED3DSP_WRITEMASK_ALL, &image_data_param, data_type);
+    /* WINESKIN: see glsl_cs_ps.h. */
+    if (((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cs_ps)
+    {
+        shader_cs_ps_store(ins, uav_idx, image_data_param.param_str);
+        return;
+    }
     /* WINESKIN: see ps_compile_args.uav_store. */
     if (version->type == WINED3D_SHADER_TYPE_PIXEL && uav_idx == reg_maps->uav_store_idx
             && ((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cur_ps_args->uav_store)
@@ -6985,6 +8004,10 @@ static void shader_glsl_store_uav(const struct wined3d_shader_instruction *ins)
                 image_coord_param.param_str, image_data_param.param_str);
         return;
     }
+    /* WINESKIN: a typed store's element is a texel of the view's format, whose
+     * size is not known when the shader is built, so the fast path (which
+     * addresses 32-bit words) is not taken for it; a raw or structured store,
+     * whose address is a byte offset, is (shader_glsl_store_raw_structured). */
     shader_addline(ins->ctx->buffer, "imageStore(%s_image%u, %s, %s);\n",
             shader_glsl_get_prefix(version->type), uav_idx,
             image_coord_param.param_str, image_data_param.param_str);
@@ -7042,9 +8065,20 @@ static void shader_glsl_store_raw_structured(const struct wined3d_shader_instruc
         if (is_tgsm)
             shader_addline(buffer, "%s_g%u[%s + %u] = %s;\n",
                     prefix, resource_idx, address->buffer, i, data.param_str);
-        else
-            shader_addline(buffer, "imageStore(%s_image%u, %s + %u, uvec4(%s, 0, 0, 0));\n",
-                    prefix, resource_idx, address->buffer, i, data.param_str);
+        else /* WINESKIN */
+        {
+            char word_expr[512];
+            bool done = false;
+
+            if (shader_glsl_nvfp_buffer_uav(ins, resource_idx))
+            {
+                snprintf(word_expr, sizeof(word_expr), "%s + %u", address->buffer, i);
+                done = shader_glsl_nvfp_emit(ins, resource_idx, word_expr, data.param_str, NULL, NVFP_GLSL_STORE);
+            }
+            if (!done)
+                shader_addline(buffer, "imageStore(%s_image%u, %s + %u, uvec4(%s, 0, 0, 0));\n",
+                        prefix, resource_idx, address->buffer, i, data.param_str);
+        }
     }
 
     string_buffer_release(priv->string_buffers, address);
@@ -7249,6 +8283,24 @@ static void shader_glsl_resinfo(const struct wined3d_shader_instruction *ins)
     shader_addline(buffer, ")%s);\n", dst_swizzle);
 }
 
+/* WINESKIN: the sample count of the resource of a sampler: without textureSamples() (OpenGL 4.5), the
+ * uniform of shader_glsl_load_level_counts(), which holds it for a multisample resource. */
+static void shader_glsl_append_sample_count(struct wined3d_string_buffer *buffer,
+        const struct wined3d_gl_info *gl_info, const struct wined3d_shader_reg_maps *reg_maps, unsigned int bind_idx)
+{
+    const char *prefix = shader_glsl_get_prefix(reg_maps->shader_version.type);
+
+    if (gl_info->supported[ARB_SHADER_TEXTURE_IMAGE_SAMPLES])
+        shader_addline(buffer, "textureSamples(%s_sampler%u)", prefix, bind_idx);
+    else if (!gl_info->supported[ARB_TEXTURE_QUERY_LEVELS])
+        shader_addline(buffer, "%s_levels[%u]", prefix, bind_idx);
+    else
+    {
+        FIXME("textureSamples() is not supported.\n");
+        shader_addline(buffer, "1");
+    }
+}
+
 static void shader_glsl_sample_info(const struct wined3d_shader_instruction *ins)
 {
     const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
@@ -7279,9 +8331,10 @@ static void shader_glsl_sample_info(const struct wined3d_shader_instruction *ins
 
     if (src->reg.type == WINED3DSPR_RASTERIZER)
     {
+        /* WINESKIN: macOS's gl_NumSamples is 0 for a framebuffer that is not multisampled. */
         if (gl_info->supported[ARB_SAMPLE_SHADING])
         {
-            shader_addline(buffer, "gl_NumSamples");
+            shader_addline(buffer, "max(gl_NumSamples, 1)");
         }
         else
         {
@@ -7300,19 +8353,44 @@ static void shader_glsl_sample_info(const struct wined3d_shader_instruction *ins
         }
         bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, WINED3D_SAMPLER_DEFAULT);
 
-        if (gl_info->supported[ARB_SHADER_TEXTURE_IMAGE_SAMPLES])
-        {
-            shader_addline(buffer, "textureSamples(%s_sampler%u)",
-                    shader_glsl_get_prefix(reg_maps->shader_version.type), bind_idx);
-        }
-        else
-        {
-            FIXME("textureSamples() is not supported.\n");
-            shader_addline(buffer, "1");
-        }
+        shader_glsl_append_sample_count(buffer, gl_info, reg_maps, bind_idx);
     }
 
     shader_addline(buffer, ", 0, 0, 0)%s);\n", dst_swizzle);
+}
+
+/* WINESKIN: sample_pos, the standard sample positions of Direct3D for a resource or the render target
+ * of 1, 2, 4, 8 or 16 samples, (0, 0) for another sample count or a sample index past it. */
+static void shader_glsl_sample_pos(const struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
+    const char *prefix = shader_glsl_get_prefix(reg_maps->shader_version.type);
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    const struct wined3d_gl_info *gl_info = priv->gl_info;
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    const struct wined3d_shader_src_param *src = ins->src;
+    struct glsl_src_param index_param;
+    char dst_swizzle[6];
+    DWORD write_mask;
+
+    write_mask = shader_glsl_append_dst(buffer, ins);
+    shader_glsl_get_swizzle(src, FALSE, write_mask, dst_swizzle);
+    shader_glsl_add_src_param(ins, &src[1], WINED3DSP_WRITEMASK_0, &index_param);
+
+    shader_addline(buffer, "vec4(%s_sample_positions[sample_pos_index(int(", prefix);
+    if (src->reg.type == WINED3DSPR_RASTERIZER)
+    {
+        if (gl_info->supported[ARB_SAMPLE_SHADING] && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
+            shader_addline(buffer, "gl_NumSamples");
+        else
+            shader_addline(buffer, "1");
+    }
+    else
+    {
+        shader_glsl_append_sample_count(buffer, gl_info, reg_maps,
+                shader_glsl_find_sampler(&reg_maps->sampler_map, src->reg.idx[0].offset, WINED3D_SAMPLER_DEFAULT));
+    }
+    shader_addline(buffer, "), int(%s))], 0.0, 0.0)%s);\n", index_param.param_str, dst_swizzle);
 }
 
 static void shader_glsl_interpolate(const struct wined3d_shader_instruction *ins)
@@ -7679,6 +8757,60 @@ static void shader_glsl_gather4(const struct wined3d_shader_instruction *ins)
         shader_addline(buffer, ", %u", component_idx);
 
     shader_addline(buffer, ")%s);\n", dst_swizzle);
+}
+
+/* WINESKIN: lod, with ARB_texture_query_lod's textureQueryLOD(), whose x is the level of detail a sample
+ * reads (clamped) and y the one it computes (unclamped), as lod's x and y; its resource swizzle selects
+ * from (x, y, 0, 0). */
+static void shader_glsl_lod(const struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
+    const char *prefix = shader_glsl_get_prefix(reg_maps->shader_version.type);
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    unsigned int resource_idx, sampler_idx, sampler_bind_idx, coord_size;
+    const struct wined3d_shader_resource_info *resource_info;
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    struct glsl_src_param coord_param;
+    char dst_swizzle[6];
+    DWORD write_mask;
+
+    if (!priv->gl_info->supported[ARB_TEXTURE_QUERY_LOD])
+    {
+        FIXME("OpenGL implementation does not support textureQueryLOD().\n");
+        return;
+    }
+
+    resource_idx = ins->src[1].reg.idx[0].offset;
+    sampler_idx = ins->src[2].reg.idx[0].offset;
+    sampler_bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, sampler_idx);
+    if (!(resource_info = shader_glsl_get_resource_info(ins, &ins->src[1].reg)))
+        return;
+
+    switch (resource_info->type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+            coord_size = 1;
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+            coord_size = 2;
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBE:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY:
+            coord_size = 3;
+            break;
+        default:
+            FIXME("Unhandled resource type %#x.\n", resource_info->type);
+            return;
+    }
+
+    write_mask = shader_glsl_append_dst(buffer, ins);
+    shader_glsl_swizzle_to_str(ins->src[1].swizzle, FALSE, write_mask, dst_swizzle);
+    shader_glsl_add_src_param(ins, &ins->src[0], wined3d_mask_from_size(coord_size), &coord_param);
+    shader_addline(buffer, "vec4(textureQueryLOD(%s_sampler%u, %s), 0.0, 0.0)%s);\n",
+            prefix, sampler_bind_idx, coord_param.param_str, dst_swizzle);
 }
 
 static void shader_glsl_texcoord(const struct wined3d_shader_instruction *ins)
@@ -8174,7 +9306,15 @@ static void shader_glsl_input_pack(const struct wined3d_shader *shader, struct w
 
         if (args->vp_mode == WINED3D_VP_MODE_SHADER)
         {
-            if (input->sysval_semantic == WINED3D_SV_POSITION && !semantic_idx)
+            /* WINESKIN: a position with sample interpolation is the sample's; reading gl_SamplePosition runs
+             * the fragment shader once a sample. */
+            if (input->sysval_semantic == WINED3D_SV_POSITION && !semantic_idx && shader->u.ps.sample_position
+                    && gl_info->supported[ARB_SAMPLE_SHADING])
+            {
+                shader_addline(buffer, "ps_in[%u]%s = vec4(floor(vpos.xy) + gl_SamplePosition, vpos.zw)%s;\n",
+                        shader->u.ps.input_reg_map[input->register_idx], reg_mask, reg_mask);
+            }
+            else if (input->sysval_semantic == WINED3D_SV_POSITION && !semantic_idx)
             {
                 shader_addline(buffer, "ps_in[%u]%s = vpos%s;\n",
                         shader->u.ps.input_reg_map[input->register_idx], reg_mask, reg_mask);
@@ -8306,6 +9446,11 @@ static void delete_glsl_program_entry(struct shader_glsl_priv *priv, const struc
     GL_EXTCALL(glDeleteProgram(entry->id));
     if (entry->so_emu_id) /* WINESKIN */
         GL_EXTCALL(glDeleteProgram(entry->so_emu_id));
+    if (entry->nvfp_ps_id) /* WINESKIN */
+    {
+        GL_EXTCALL(glDeleteShader(entry->nvfp_ps_id));
+        wined3d_nv_fastpath_register_program(entry->nvfp_id, NULL);
+    }
     wined3d_cb_uniforms_cleanup(&entry->cb_uniforms); /* WINESKIN */
     wined3d_cb_uniforms_cleanup(&entry->so_emu_cb_uniforms); /* WINESKIN */
     if (entry->vs.id)
@@ -8554,6 +9699,11 @@ static void shader_glsl_setup_sm3_rasterizer_input(struct shader_glsl_priv *priv
              * primitive that is drawn looks like. */
             if (gl_info->supported[ARB_CULL_DISTANCE])
                 shader_glsl_generate_clip_or_cull_distances(buffer, output, reg_maps_out->cull_distance_mask);
+        }
+        /* WINESKIN: the primitive ID a geometry shader writes reaches the pixel shader as a varying. */
+        else if (output->sysval_semantic == WINED3D_SV_PRIMITIVE_ID
+                && reg_maps_out->shader_version.type == WINED3D_SHADER_TYPE_GEOMETRY)
+        {
         }
         else if (output->sysval_semantic)
         {
@@ -9056,6 +10206,8 @@ static void shader_glsl_enable_extensions(struct wined3d_string_buffer *buffer,
         shader_addline(buffer, "#extension GL_ARB_texture_gather : enable\n");
     if (gl_info->supported[ARB_TEXTURE_QUERY_LEVELS])
         shader_addline(buffer, "#extension GL_ARB_texture_query_levels : enable\n");
+    if (gl_info->supported[ARB_TEXTURE_QUERY_LOD]) /* WINESKIN */
+        shader_addline(buffer, "#extension GL_ARB_texture_query_lod : enable\n");
     if (gl_info->supported[ARB_UNIFORM_BUFFER_OBJECT])
         shader_addline(buffer, "#extension GL_ARB_uniform_buffer_object : enable\n");
     if (gl_info->supported[ARB_VIEWPORT_ARRAY])
@@ -9260,12 +10412,17 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
     const char *prefix = shader_glsl_get_prefix(version->type);
     BOOL legacy_syntax = needs_legacy_glsl_syntax(gl_info);
     unsigned int i, extra_constants_needed = 0;
+    struct wined3d_string_buffer *nvfp_keep = NULL; /* WINESKIN */
     struct shader_glsl_ctx_priv priv_ctx;
     GLuint shader_id;
     uint32_t map;
 
     if (priv->use_vkd3d)
         return shader_glsl_generate_vkd3d_shader(context_gl, priv, shader, GL_FRAGMENT_SHADER);
+
+    /* WINESKIN: see shader_glsl_nvfp_translate(). */
+    shader_glsl_nvfp_free(priv->nvfp_pending);
+    priv->nvfp_pending = NULL;
 
     memset(&priv_ctx, 0, sizeof(priv_ctx));
     priv_ctx.gl_info = gl_info;
@@ -9433,6 +10590,79 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         }
     }
 
+    /* WINESKIN: the NVIDIA pixel-shader buffer UAV fast path (nv_fastpath.c).
+     * A store or atomic on a buffer unordered access view is carried to the
+     * assembler hook in a fragment output at a location the render targets
+     * leave free, plus a per-draw uniform holding each view's GPU address. The
+     * outputs and uniform are harmless where no store or atomic uses them. */
+    if (gl_info->nv_fastpath && !use_legacy_fragment_output(gl_info)
+            && !args->uav_store && !args->dual_source_blend
+            && shader_glsl_use_explicit_attrib_location(gl_info))
+    {
+        bool has_buffer_uav = false;
+
+        for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
+            if (reg_maps->uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER)
+                has_buffer_uav = true;
+
+        if (has_buffer_uav)
+        {
+            const struct wined3d_shader_signature *os = &shader->output_signature;
+            uint32_t used_mask = 0;
+            unsigned int count;
+            int ops;
+
+            if (os->element_count)
+            {
+                for (i = 0; i < os->element_count; ++i)
+                    if (os->elements[i].register_idx != ~0u)
+                        used_mask |= 1u << os->elements[i].semantic_idx;
+            }
+            else
+            {
+                used_mask = reg_maps->rt_mask;
+            }
+
+            count = min(gl_info->limits.buffers, ARRAY_SIZE(priv_ctx.nvfp_loc));
+            shader_addline(buffer, "uniform uvec4 nvfp_base[%u];\n", 2 * MAX_UNORDERED_ACCESS_VIEWS);
+            for (i = 0; i < count; ++i)
+            {
+                if (used_mask & (1u << i))
+                    continue;
+                shader_addline(buffer, "layout(location = %u) out uvec4 nvfp_s%u;\n", i, i);
+                priv_ctx.nvfp_loc[priv_ctx.nvfp_loc_count++] = i;
+            }
+            ops = shader_glsl_nvfp_count_ops(shader);
+            priv_ctx.nvfp = !reg_maps->nvfp_flow_unsafe && ops > 0 && (unsigned int)ops <= priv_ctx.nvfp_loc_count;
+            TRACE_(d3d_nvfp)("pixel shader %p: %d buffer write(s) for %u output(s), fast path %s.\n",
+                    shader, ops, priv_ctx.nvfp_loc_count, priv_ctx.nvfp ? "on" : "off");
+            if (!priv_ctx.nvfp && priv_ctx.nvfp_loc_count && shader_glsl_nvfp_translate_enabled()
+                    && !priv->nvfp_suppress && (nvfp_keep = string_buffer_get(string_buffers)))
+            {
+                shader_glsl_nvfp_free(priv->nvfp_pending);
+                if (!(priv->nvfp_pending = shader_glsl_nvfp_translate(gl_info, shader, args,
+                        priv_ctx.nvfp_loc[0], nvfp_keep)))
+                {
+                    string_buffer_release(string_buffers, nvfp_keep);
+                    nvfp_keep = NULL;
+                }
+                else
+                {
+                    uint32_t counters = priv->nvfp_pending->uses.counter_mask;
+
+                    while (counters)
+                        shader_addline(buffer, "uniform usamplerBuffer nvfp_counter%u;\n", wined3d_bit_scan(&counters));
+                }
+            }
+            if (priv_ctx.nvfp)
+            {
+                const char *salt_env = getenv("WINESKIN_NV_FASTPATH_SALT");
+
+                priv_ctx.nvfp_salt = salt_env ? strtoul(salt_env, NULL, 0) : 0;
+            }
+        }
+    }
+
     if (shader->limits->constant_float + extra_constants_needed >= gl_info->limits.glsl_ps_float_constants)
         FIXME("Insufficient uniforms to run this shader.\n");
 
@@ -9442,6 +10672,13 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         shader_addline(buffer, "layout(early_fragment_tests) in;\n");
 
     shader_addline(buffer, "void main()\n{\n");
+
+    /* WINESKIN: see shader_glsl_nvfp_translate(). */
+    if (nvfp_keep)
+    {
+        shader_addline(buffer, "%s", nvfp_keep->buffer);
+        string_buffer_release(string_buffers, nvfp_keep);
+    }
 
     /* WINESKIN: see shader_glsl_declare_uav_store(). */
     if (args->uav_store && reg_maps->uav_store_mode == WINED3D_UAV_STORE_PRIMITIVE_ID)
@@ -10436,6 +11673,45 @@ static GLuint find_glsl_fragment_shader(const struct wined3d_context_gl *context
 
     string_buffer_clear(&priv->shader_buffer);
     ret = shader_glsl_generate_fragment_shader(context_gl, priv, shader, args);
+    /* WINESKIN: see shader_glsl_nvfp_translate(). A carrier that does not
+     * compile would leave the shader's programs unlinked; the shader is then
+     * generated again without the translation. */
+    if (priv->nvfp_pending && ret)
+    {
+        const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+        GLint status = GL_FALSE;
+
+        GL_EXTCALL(glGetShaderiv(ret, GL_COMPILE_STATUS, &status));
+        if (!status)
+        {
+            WARN_(d3d_nvfp)("Carrier for shader %p did not compile; generating it without the translation.\n", shader);
+            shader_glsl_nvfp_free(priv->nvfp_pending);
+            priv->nvfp_pending = NULL;
+            shader_glsl_release_object(gl_info, ret);
+            string_buffer_clear(&priv->shader_buffer);
+            priv->nvfp_suppress = true;
+            ret = shader_glsl_generate_fragment_shader(context_gl, priv, shader, args);
+            priv->nvfp_suppress = false;
+        }
+    }
+    if (priv->nvfp_pending && ret)
+    {
+        char marker[48], *at;
+
+        sprintf(marker, "0x00000000u, 0x%08xu)", NVFP_GLSL_MAGIC | NVFP_GLSL_FULLBODY);
+        if ((priv->nvfp_pending->carrier = strdup(priv->shader_buffer.buffer))
+                && (at = strstr(priv->nvfp_pending->carrier, marker)))
+        {
+            priv->nvfp_pending->carrier_id_offset = at + 2 - priv->nvfp_pending->carrier;
+        }
+        else
+        {
+            shader_glsl_nvfp_free(priv->nvfp_pending);
+            priv->nvfp_pending = NULL;
+        }
+    }
+    gl_shaders[shader_data->num_gl_shaders].nvfp = priv->nvfp_pending; /* WINESKIN */
+    priv->nvfp_pending = NULL;
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
 
     return ret;
@@ -11949,6 +13225,7 @@ static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *
 
     ps->color_key_location = GL_EXTCALL(glGetUniformLocation(program_id, "color_key"));
     ps->uav_store_layer_location = GL_EXTCALL(glGetUniformLocation(program_id, "uav_store_layer")); /* WINESKIN */
+    ps->nvfp_base_location = GL_EXTCALL(glGetUniformLocation(program_id, "nvfp_base")); /* WINESKIN */
 
     string_buffer_release(&priv->string_buffers, name);
 }
@@ -12008,6 +13285,8 @@ static HRESULT shader_glsl_compile_compute_shader(struct shader_glsl_priv *priv,
     entry->constant_version = 0;
     entry->shader_controlled_clip_distances = 0;
     entry->so_emu_id = 0; /* WINESKIN */
+    entry->nvfp_ps_id = 0; /* WINESKIN */
+    entry->nvfp_id = 0; /* WINESKIN */
     memset(&entry->cb_uniforms, 0, sizeof(entry->cb_uniforms)); /* WINESKIN */
     memset(&entry->so_emu_cb_uniforms, 0, sizeof(entry->so_emu_cb_uniforms)); /* WINESKIN */
     add_glsl_program_entry(priv, entry);
@@ -12082,7 +13361,9 @@ static void set_glsl_compute_shader_program(const struct wined3d_context_gl *con
 /* WINESKIN: without textureQueryLevels() (OpenGL 4.3), the number of levels
  * resinfo returns for a resource is the uniform "<stage>_levels[sampler]",
  * loaded for each draw of a program that reads it from the level count of
- * the view bound to that sampler. */
+ * the view bound to that sampler; for a multisample resource it holds the
+ * sample count, which sample_info and sample_pos read without textureSamples()
+ * (OpenGL 4.5). */
 static void shader_glsl_init_level_count_locations(const struct wined3d_gl_info *gl_info,
         struct glsl_shader_prog_link *entry)
 {
@@ -12122,7 +13403,8 @@ static void shader_glsl_load_level_counts(const struct wined3d_context_gl *conte
             map_entry = &shader->reg_maps.sampler_map.entries[j];
             if (map_entry->bind_idx < count && (view = state->shader_resource_view[i][map_entry->resource_idx])
                     && view->resource->type != WINED3D_RTYPE_BUFFER)
-                levels[map_entry->bind_idx] = view->desc.u.texture.level_count;
+                levels[map_entry->bind_idx] = view->resource->multisample_type
+                        ? wined3d_resource_get_sample_count(view->resource) : view->desc.u.texture.level_count;
         }
         GL_EXTCALL(glUniform1iv(entry->levels_location[i], count, levels));
     }
@@ -12304,6 +13586,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     entry->constant_version = 0;
     entry->shader_controlled_clip_distances = 0;
     entry->so_emu_id = 0; /* WINESKIN */
+    entry->nvfp_ps_id = 0; /* WINESKIN */
+    entry->nvfp_id = 0; /* WINESKIN */
     entry->so_emu_state = 0; /* WINESKIN */
     memset(&entry->cb_uniforms, 0, sizeof(entry->cb_uniforms)); /* WINESKIN */
     memset(&entry->so_emu_cb_uniforms, 0, sizeof(entry->so_emu_cb_uniforms)); /* WINESKIN */
@@ -12436,8 +13720,14 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     /* Attach GLSL pshader */
     if (ps_id)
     {
-        TRACE("Attaching GLSL shader object %u to program %u.\n", ps_id, program_id);
-        GL_EXTCALL(glAttachShader(program_id, ps_id));
+        const struct glsl_nvfp_program *nvfp; /* WINESKIN: see shader_glsl_nvfp_carrier_copy(). */
+        GLuint attach_id = ps_id;
+
+        if (pshader && gl_info->nv_fastpath && (nvfp = shader_glsl_nvfp_find(pshader, ps_id))
+                && (entry->nvfp_ps_id = shader_glsl_nvfp_carrier_copy(gl_info, nvfp, &entry->nvfp_id)))
+            attach_id = entry->nvfp_ps_id;
+        TRACE("Attaching GLSL shader object %u to program %u.\n", attach_id, program_id);
+        GL_EXTCALL(glAttachShader(program_id, attach_id));
         checkGLcall("glAttachShader");
 
         list_add_head(ps_list, &entry->ps.shader_entry);
@@ -12465,6 +13755,10 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         if ((entry->link_failed = !link_status))
             ERR("Program %u did not link; draws with it are skipped.\n", program_id);
     }
+    /* WINESKIN: see shader_glsl_nvfp_register(). */
+    if (entry->nvfp_ps_id && !entry->link_failed
+            && !shader_glsl_nvfp_register(gl_info, program_id, shader_glsl_nvfp_find(pshader, ps_id), entry->nvfp_id))
+        entry->nvfp_id = 0;
     if (hitch_start) /* WINESKIN: see hitch_log.c */
         wined3d_hitch_end(WINED3D_HITCH_PROGRAM, hitch_start, program_id);
     shader_glsl_init_level_count_locations(gl_info, entry); /* WINESKIN */
@@ -12742,6 +14036,69 @@ void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int
     checkGLcall("glUniform2i");
 }
 
+/* WINESKIN: records a buffer unordered access view's GPU address and size in the
+ * current pixel shader's nvfp_base[] uniform, for the NVIDIA fast path's store
+ * and atomic address arithmetic (nv_fastpath.c, shader_glsl_nvfp_emit()). */
+/* WINESKIN: all of a draw's buffer unordered-access-view bases are cleared
+ * before the views are bound, so a view that is not bound or whose address
+ * does not resolve keeps a zero high word and its stores are skipped. */
+void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl)
+{
+    memset(context_gl->nvfp_base, 0, sizeof(context_gl->nvfp_base));
+}
+
+/* WINESKIN: records one buffer unordered-access-view's base address and size
+ * for the NVIDIA fast path; the values are uploaded to the draw's program by
+ * wined3d_glsl_upload_nvfp_bases() once it is selected. .w holds the number of
+ * 32-bit channels of a typed view's format (0 for any other format, which a
+ * translated typed access then leaves out, nvfp_shader.c); its bit 31 is zero,
+ * which the shaders' residency references rely on. */
+void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
+        unsigned int idx, UINT64 va, UINT64 size, unsigned int channels)
+{
+    if (idx >= ARRAY_SIZE(context_gl->nvfp_base))
+        return;
+    context_gl->nvfp_base[idx][0] = (GLuint)va;
+    context_gl->nvfp_base[idx][1] = (GLuint)(va >> 32);
+    context_gl->nvfp_base[idx][2] = size > 0xffffffffu ? 0xffffffffu : (GLuint)size;
+    context_gl->nvfp_base[idx][3] = channels <= 4 ? channels : 0;
+}
+
+/* WINESKIN: uploads the recorded buffer unordered-access-view bases to the
+ * nvfp_base[] uniform of the program now selected for the draw (nv_fastpath.c,
+ * shader_glsl_nvfp_emit()). Called after the program is chosen, so a store or
+ * atomic reads this draw's addresses from this draw's program. */
+void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct glsl_shader_prog_link *program;
+
+    if (!gl_info->nv_fastpath || context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data)
+        return;
+    if (!(program = ctx_data->glsl_program) || program->ps.nvfp_base_location == -1)
+    {
+        TRACE_(d3d_nvfp)("program %p has no nvfp_base.\n", program);
+        return;
+    }
+    TRACE_(d3d_nvfp)("program %u location %d: bases %08x:%08x/%#x %08x:%08x/%#x.\n", program->id,
+            program->ps.nvfp_base_location, context_gl->nvfp_base[0][1], context_gl->nvfp_base[0][0],
+            context_gl->nvfp_base[0][2], context_gl->nvfp_base[1][1], context_gl->nvfp_base[1][0],
+            context_gl->nvfp_base[1][2]);
+    /* The program is named explicitly, so the upload does not depend on which
+     * program is bound; wined3d loads the unsigned-integer setters only as
+     * glProgramUniform4uiv and the EXT_gpu_shader4 glUniform4uivEXT. */
+    if (gl_info->gl_ops.ext.p_glProgramUniform4uiv)
+        GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.nvfp_base_location,
+                ARRAY_SIZE(context_gl->nvfp_base), &context_gl->nvfp_base[0][0]));
+    else if (gl_info->gl_ops.ext.p_glUniform4uivEXT)
+        GL_EXTCALL(glUniform4uivEXT(program->ps.nvfp_base_location, ARRAY_SIZE(context_gl->nvfp_base),
+                &context_gl->nvfp_base[0][0]));
+    else
+        WARN_(d3d_nvfp)("No unsigned-integer uniform setter is loaded.\n");
+    checkGLcall("upload nvfp_base");
+}
+
 /* WINESKIN: the uniforms of the samplers that read texture copies, for the program in use and the state's
  * bindings (texture_pool_gl.c). Context activation is done by the caller. */
 void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
@@ -12969,6 +14326,7 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
         free(shader_data->cl_kernels);
         shader_data->cl_kernels = NULL;
         shader_data->cl_kernel_count = 0;
+        shader_cs_ps_destroy(device, shader_data); /* WINESKIN: see glsl_cs_ps.h */
     }
 
     if (!shader_data || !shader_data->num_gl_shaders)
@@ -13003,6 +14361,7 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
                     /* GL_EXTCALL(glDeleteShader(gl_shaders[i].id)); */
                     shader_glsl_release_object(gl_info, gl_shaders[i].id); /* WINESKIN */
                     checkGLcall("glDeleteShader");
+                    shader_glsl_nvfp_free(gl_shaders[i].nvfp); /* WINESKIN */
                 }
                 free(shader_data->gl_shaders.ps);
 
@@ -13479,6 +14838,7 @@ static BOOL shader_glsl_color_fixup_supported(struct color_fixup_desc fixup)
 }
 
 #include "glsl_cl.h" /* WINESKIN */
+#include "glsl_cs_ps.h" /* WINESKIN */
 
 static const SHADER_HANDLER shader_glsl_instruction_handler_table[WINED3DSIH_TABLE_SIZE] =
 {
@@ -13574,7 +14934,7 @@ static const SHADER_HANDLER shader_glsl_instruction_handler_table[WINED3DSIH_TAB
     /* WINED3DSIH_ENDIF                            */ shader_glsl_end,
     /* WINED3DSIH_ENDLOOP                          */ shader_glsl_end,
     /* WINED3DSIH_ENDREP                           */ shader_glsl_end,
-    /* WINED3DSIH_ENDSWITCH                        */ shader_glsl_end,
+    /* WINED3DSIH_ENDSWITCH                        */ shader_glsl_endswitch, /* WINESKIN */
     /* WINED3DSIH_EQ                               */ shader_glsl_relop,
     /* WINED3DSIH_EVAL_CENTROID                    */ shader_glsl_interpolate, /* WINESKIN */
     /* WINED3DSIH_EVAL_SAMPLE_INDEX                */ shader_glsl_interpolate,
@@ -13634,7 +14994,7 @@ static const SHADER_HANDLER shader_glsl_instruction_handler_table[WINED3DSIH_TAB
     /* WINED3DSIH_LD_STRUCTURED                    */ shader_glsl_ld_raw_structured,
     /* WINED3DSIH_LD_UAV_TYPED                     */ shader_glsl_ld_uav,
     /* WINED3DSIH_LIT                              */ shader_glsl_lit,
-    /* WINED3DSIH_LOD                              */ NULL,
+    /* WINED3DSIH_LOD                              */ shader_glsl_lod, /* WINESKIN */
     /* WINED3DSIH_LOG                              */ shader_glsl_scalar_op,
     /* WINED3DSIH_LOGP                             */ shader_glsl_scalar_op,
     /* WINED3DSIH_LOOP                             */ shader_glsl_loop,
@@ -13676,7 +15036,7 @@ static const SHADER_HANDLER shader_glsl_instruction_handler_table[WINED3DSIH_TAB
     /* WINED3DSIH_SAMPLE_GRAD                      */ shader_glsl_sample,
     /* WINED3DSIH_SAMPLE_INFO                      */ shader_glsl_sample_info,
     /* WINED3DSIH_SAMPLE_LOD                       */ shader_glsl_sample,
-    /* WINED3DSIH_SAMPLE_POS                       */ NULL,
+    /* WINED3DSIH_SAMPLE_POS                       */ shader_glsl_sample_pos, /* WINESKIN */
     /* WINED3DSIH_SETP                             */ NULL,
     /* WINED3DSIH_SGE                              */ shader_glsl_compare,
     /* WINED3DSIH_SGN                              */ shader_glsl_sgn,

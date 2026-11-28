@@ -2336,6 +2336,11 @@ static NTSTATUS va_unsupported(void *args)
     return STATUS_NOT_SUPPORTED;
 }
 
+/* WINESKIN: the NVIDIA pixel-shader UAV fast path (nv_fastpath.c). */
+extern NTSTATUS nv_fastpath_init(void *args);
+extern NTSTATUS nv_fastpath_buffer_va(void *args);
+extern NTSTATUS nv_fastpath_register_program(void *args);
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     [unix_va_get_profiles_vk] = va_unsupported,
@@ -2352,6 +2357,9 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     [unix_cl_register] = cl_register,
     [unix_cl_flush] = cl_flush,
     [unix_cl_collect] = cl_collect,
+    [unix_nv_fastpath_init] = nv_fastpath_init,
+    [unix_nv_fastpath_buffer_va] = nv_fastpath_buffer_va,
+    [unix_nv_fastpath_register_program] = nv_fastpath_register_program,
 };
 
 /* The parameter structures hold no pointer-sized fields. */
@@ -2371,6 +2379,9 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     [unix_cl_register] = cl_register,
     [unix_cl_flush] = cl_flush,
     [unix_cl_collect] = cl_collect,
+    [unix_nv_fastpath_init] = nv_fastpath_init,
+    [unix_nv_fastpath_buffer_va] = nv_fastpath_buffer_va,
+    [unix_nv_fastpath_register_program] = nv_fastpath_register_program,
 };
 
 #endif

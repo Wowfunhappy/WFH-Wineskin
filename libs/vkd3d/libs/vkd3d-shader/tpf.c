@@ -3562,7 +3562,10 @@ static void sm4_write_src_register(struct tpf_compiler *tpf, const struct vsir_s
     uint32_t token = 0, mod_token = 0;
     unsigned int j;
 
-    token = sm4_encode_register(tpf, &src->reg, VKD3D_SM4_SWIZZLE_DEFAULT, swizzle_to_sm4(src->swizzle));
+    /* WINESKIN: the rasterizer operand of sample_pos is a 4-component swizzle (the components of the position
+     * for those of the destination); a 4-component swizzle is that of sample_info's too. */
+    token = sm4_encode_register(tpf, &src->reg, src->reg.type == VSIR_REGISTER_RASTERIZER
+            ? VKD3D_SM4_SWIZZLE_VEC4 : VKD3D_SM4_SWIZZLE_DEFAULT, swizzle_to_sm4(src->swizzle));
 
     switch (src->modifiers)
     {

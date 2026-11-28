@@ -500,9 +500,17 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
 
         if (n == ~0u)
         {
-            /* An unbounded array takes the slots its stage has left. */
-            n = slot_limit[type] - next_slot[type];
-            WARN("Stage %u: unbounded %u array at register %u, space %u, limited to %u descriptors.\n",
+            /* An unbounded array reaches the registers the root signature provides from its first one on,
+             * within the slots its stage has left. */
+            struct d3d12_gl_general_binding probe;
+            UINT limit = slot_limit[type] - next_slot[type];
+            for (n = 0; n < limit; ++n)
+            {
+                memset(&probe, 0, sizeof(probe));
+                if (FAILED(find_source(root, stage, type, d->register_space, d->register_index + n, &probe))) break;
+            }
+            if (!n) n = 1;
+            TRACE("Stage %u: unbounded %u array at register %u, space %u, has %u descriptors.\n",
                     stage, type, d->register_index, d->register_space, n);
         }
         if (!n || n > slot_limit[type] - next_slot[type])
@@ -883,23 +891,42 @@ void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct
     ID3D11DeviceContext_OMSetDepthStencilState(context, pipeline->depth, stencil_ref);
 }
 
+static const BYTE zero_constants[D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16];
+
+/* Writes "bytes" bytes of "data" to the start of a pipeline-owned constant buffer of "cb_size" bytes, and zeros
+ * after them. Data that fills the buffer goes to it as it is, without a copy. */
+static HRESULT write_constant_buffer(struct d3d12_gl_device *device, ID3D11Buffer *cb, UINT cb_size,
+        const void *data, UINT bytes)
+{
+    BYTE *copy;
+
+    if (!bytes) data = zero_constants;
+    else if (bytes < cb_size)
+    {
+        if (!(copy = malloc(cb_size))) return E_OUTOFMEMORY;
+        memcpy(copy, data, bytes);
+        memset(copy + bytes, 0, cb_size - bytes);
+        ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, copy, 0, 0);
+        free(copy);
+        return S_OK;
+    }
+    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, data, 0, 0);
+    return S_OK;
+}
+
 /* Fills a pipeline-owned constant buffer from GPU memory (or with zeros for a null address). */
 static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buffer *cb, UINT cb_size,
         D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 size)
 {
     struct d3d12_gl_buffer_reference reference = {0};
     D3D11_BOX box = {0, 0, 0, 0, 1, 1};
-    BYTE *zero;
     UINT bytes;
     HRESULT hr;
 
     if (!address || FAILED(d3d12_gl_buffer_reference_acquire(device, address, &reference)))
     {
         if (address) WARN("Constant buffer address %s is not in a buffer.\n", wine_dbgstr_longlong(address));
-        if (!(zero = calloc(1, cb_size))) return E_OUTOFMEMORY;
-        ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, zero, 0, 0);
-        free(zero);
-        return S_OK;
+        return write_constant_buffer(device, cb, cb_size, NULL, 0);
     }
     bytes = (UINT)min(min(size, (UINT64)cb_size), reference.size);
     ++d3d12_gl_perf.general_cb_updates;
@@ -908,15 +935,7 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buff
             reference.cpu_data ? "CPU" : "GPU", reference.buffer, reference.offset, bytes);
     hr = S_OK;
     if (reference.cpu_data)
-    {
-        if (!(zero = calloc(1, cb_size))) hr = E_OUTOFMEMORY;
-        else
-        {
-            memcpy(zero, reference.cpu_data, bytes);
-            ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, zero, 0, 0);
-            free(zero);
-        }
-    }
+        hr = write_constant_buffer(device, cb, cb_size, reference.cpu_data, bytes);
     else if (reference.buffer)
     {
         /* Only the view's bytes are copied: what a shader reads past a view's size is undefined. */
@@ -933,12 +952,7 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buff
 static HRESULT update_root_constants(struct d3d12_gl_device *device, ID3D11Buffer *cb, UINT cb_size,
         const UINT *values, UINT count)
 {
-    BYTE *data;
-    if (!(data = calloc(1, cb_size))) return E_OUTOFMEMORY;
-    memcpy(data, values, min(count * 4, cb_size));
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, data, 0, 0);
-    free(data);
-    return S_OK;
+    return write_constant_buffer(device, cb, cb_size, values, min(count * 4, cb_size));
 }
 
 /* A view of a root SRV or UAV: a buffer from the given address to its end, raw or structured as the shader

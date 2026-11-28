@@ -5,6 +5,10 @@ IMPORTS   = $(VKD3D_PE_LIBS) opengl32 user32 gdi32 advapi32
 EXTRAINCL = $(VKD3D_PE_CFLAGS)
 UNIX_CFLAGS = $(VA_CFLAGS)
 # UNIX_LIBS = -lwin32u (WINESKIN)
+# WINESKIN: the NVIDIA pixel-shader UAV fast path (nv_fastpath.c) resolves an
+# OpenGL buffer to its GPU address through IOAccelerator and libGFXShared, which
+# it finds with dlsym at install time (they are loaded with the GL driver), so
+# wined3d.so does not link against them and loads on any GPU.
 UNIX_LIBS = -lwin32u -framework OpenCL -framework OpenGL
 
 VER_FILEDESCRIPTION_STR = "Wine D3D"
@@ -35,6 +39,8 @@ SOURCES = \
 	view_copy_gl.c \
 	cl.c \
 	cl_compute.c \
+	nv_fastpath.c \
+	nvfp_shader.c \
 	bo_pool_gl.c \
 	gl_filter.c \
 	map_shadow.c \

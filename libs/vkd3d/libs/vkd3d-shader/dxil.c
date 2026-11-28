@@ -7245,9 +7245,11 @@ static void sm6_parser_emit_dx_sample(struct sm6_parser *dxil, enum dx_intrinsic
 {
     unsigned int clamp_idx = 0, component_count = VKD3D_VEC4_SIZE;
     const struct sm6_value *resource, *sampler;
+    struct vsir_src_operand clamped_lod = {0};
     struct vkd3d_shader_instruction *ins;
     struct vsir_src_operand *src_params;
     struct vsir_operand coord, ddx, ddy;
+    bool clamped = false;
 
     resource = operands[0];
     sampler = operands[1];
@@ -7268,10 +7270,47 @@ static void sm6_parser_emit_dx_sample(struct sm6_parser *dxil, enum dx_intrinsic
             return;
     }
 
+    /* WINESKIN: shader model 5.0 has no LOD clamp but in the tiled resource instructions. Sample and
+     * SampleBias with a clamp are sample_l at the level of detail lod computes (unclamped, plus the bias),
+     * raised to the clamp. */
+    if ((op == DX_SAMPLE || op == DX_SAMPLE_B) && !sm6_value_is_undef(operands[op == DX_SAMPLE ? 9 : 10]))
+    {
+        struct vsir_src_operand srcs[3];
+
+        src_param_init_vector_from_reg(&srcs[0], &coord);
+        sm6_register_from_handle(dxil, &resource->u.handle, &srcs[1].reg);
+        src_param_init_scalar(&srcs[1], 1);
+        src_param_init_vector_from_handle(dxil, &srcs[2], &sampler->u.handle);
+        if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_LOD, VSIR_DATA_F32, srcs, 3, &clamped_lod))
+            return;
+        if (op == DX_SAMPLE_B)
+        {
+            srcs[0] = clamped_lod;
+            src_param_init_from_value(&srcs[1], operands[9], 0, dxil);
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_ADD, VSIR_DATA_F32, srcs, 2, &clamped_lod))
+                return;
+        }
+        srcs[0] = clamped_lod;
+        src_param_init_from_value(&srcs[1], operands[op == DX_SAMPLE ? 9 : 10], 0, dxil);
+        if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_MAX, VSIR_DATA_F32, srcs, 2, &clamped_lod))
+            return;
+        clamped = true;
+    }
+
     if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
         return;
 
-    switch (op)
+    if (clamped)
+    {
+        instruction_init_with_resource(ins, VSIR_OP_SAMPLE_LOD, resource, dxil);
+        if (!(src_params = instruction_src_params_alloc(ins, 4, dxil)))
+        {
+            vkd3d_shader_instruction_make_nop(ins);
+            return;
+        }
+        src_params[3] = clamped_lod;
+    }
+    else switch (op)
     {
         case DX_SAMPLE:
             instruction_init_with_resource(ins, VSIR_OP_SAMPLE, resource, dxil);

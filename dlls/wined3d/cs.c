@@ -3505,6 +3505,50 @@ static void *wined3d_cs_st_require_space(struct wined3d_device_context *context,
     return (BYTE *)cs->data + cs->start;
 }
 
+/* WINESKIN: macOS's OpenGL deadlocks when two threads make calls in contexts of one share group at the
+ * same time (the command stream thread in glClientWaitSync() and the shader precompile thread in
+ * glGetShaderiv(), each waiting for a lock of GLEngine the other holds; with or without the multithreaded
+ * engine), and the other thread's calls can also wait forever on what the command stream's context has
+ * queued and not flushed. While such another thread exists (wined3d_gl_workers, shader_precompile.h), the
+ * command stream thread holds wined3d_command_cs while it runs an operation, polls queries or flushes, and
+ * flushes its context before it lets the lock go to that thread (wined3d_gl_worker_waiting) or goes idle;
+ * the other thread makes its calls holding the lock, between those. */
+LONG wined3d_gl_workers;
+LONG wined3d_gl_worker_waiting;
+
+static void wined3d_cs_command_lock(struct wined3d_cs *cs)
+{
+    if ((cs->serialize_commands || ReadNoFence(&wined3d_gl_workers)) && !cs->command_lock_depth++)
+        EnterCriticalSection(&wined3d_command_cs);
+}
+
+static void wined3d_cs_gl_worker_flush(void)
+{
+    struct wined3d_context_gl *context_gl;
+
+    if ((context_gl = wined3d_context_gl_get_current()))
+        context_gl->gl_info->gl_ops.gl.p_glFlush();
+}
+
+static void wined3d_cs_command_unlock(struct wined3d_cs *cs)
+{
+    if (cs->command_lock_depth && !--cs->command_lock_depth)
+    {
+        if (ReadNoFence(&wined3d_gl_worker_waiting))
+            wined3d_cs_gl_worker_flush();
+        LeaveCriticalSection(&wined3d_command_cs);
+    }
+}
+
+/* WINESKIN: called on the command stream's thread, in an operation, before another thread of the share group
+ * makes its first OpenGL call: the rest of the operation holds wined3d_command_cs already. */
+void wined3d_cs_begin_gl_worker(struct wined3d_cs *cs)
+{
+    InterlockedIncrement(&wined3d_gl_workers);
+    if (!cs->command_lock_depth++)
+        EnterCriticalSection(&wined3d_command_cs);
+}
+
 static void wined3d_cs_st_submit(struct wined3d_device_context *context, enum wined3d_cs_queue_id queue_id)
 {
     struct wined3d_cs *cs = wined3d_cs_from_context(context);
@@ -3521,9 +3565,11 @@ static void wined3d_cs_st_submit(struct wined3d_device_context *context, enum wi
         ERR("Invalid opcode %#x.\n", opcode);
     else
     {
+        wined3d_cs_command_lock(cs); /* WINESKIN */
         if (cs->c.device->cl_batch) /* WINESKIN */
             wined3d_cs_cl_before_op(cs, &data[start]);
         wined3d_cs_op_handlers[opcode](cs, &data[start]);
+        wined3d_cs_command_unlock(cs); /* WINESKIN */
     }
 
     if (cs->data == data)
@@ -3957,18 +4003,6 @@ static void wined3d_cs_wait_event(struct wined3d_cs *cs)
         NtWaitForSingleObject(cs->event, FALSE, timeout);
 }
 
-static void wined3d_cs_command_lock(const struct wined3d_cs *cs)
-{
-    if (cs->serialize_commands)
-        EnterCriticalSection(&wined3d_command_cs);
-}
-
-static void wined3d_cs_command_unlock(const struct wined3d_cs *cs)
-{
-    if (cs->serialize_commands)
-        LeaveCriticalSection(&wined3d_command_cs);
-}
-
 /* WINESKIN: WINESKIN_CS_STATS=1 prints, every 300 presents, how many
  * milliseconds a frame the command stream thread spends in each operation,
  * in enqueuing OpenCL batches before operations, in polling queries, and
@@ -4217,6 +4251,13 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
                     wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_STOP);
                     if (cs_stats > 0)
                         cs_stat(CS_STAT_BATCH);
+                    wined3d_cs_command_unlock(cs);
+                }
+                /* WINESKIN: see wined3d_cs_command_lock() */
+                if (!spin_count && ReadNoFence(&wined3d_gl_workers))
+                {
+                    wined3d_cs_command_lock(cs);
+                    wined3d_cs_gl_worker_flush();
                     wined3d_cs_command_unlock(cs);
                 }
                 YieldProcessor();

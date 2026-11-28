@@ -1,0 +1,1842 @@
+/*
+ * WINESKIN: NVIDIA fast path for pixel-shader unordered-access-view stores and
+ * atomics on macOS 10.9 (OpenGL 4.1, no ARB_shader_image_load_store).
+ *
+ * The NVIDIA GL driver compiles every shader through its own Cg compiler into
+ * NV_gpu_program5 assembly text ("!!NVfp5.0 ..."), then hands that text to an
+ * internal assembler. That assembler accepts LOAD/STORE/ATOM on a global GPU
+ * address even though nothing in front of it (the GL API, Apple's GLSL front
+ * end) can express those operations. This file installs an in-process hook on
+ * the assembler and, for pixel shaders that wined3d marked, rewrites the
+ * generated text to perform the real memory operations.
+ *
+ * wined3d (glsl_shader.c) emits, for each marked unordered-access-view store or
+ * atomic, a fragment output whose four components carry the operation: x and y
+ * the low and high 32 bits of the target GPU address, z the data, and w a
+ * constant NVFP_MAGIC | kind. The hook recognises those outputs in the
+ * generated text by the magic constant, redirects the component writes to
+ * temporaries (which captures the address and data whatever instructions the
+ * compiler emits for them; they start zeroed), and appends a STORE or ATOM on
+ * that address. The operation is thus self-describing: the splice needs no
+ * shared table.
+ *
+ * The target GPU address is the unordered access view's buffer base (a uniform
+ * wined3d sets per draw, nv_fastpath_buffer_va()) plus a byte offset the shader
+ * computes. The shader gives the operation a zero high address word, which
+ * skips it, unless the offset lies inside the view, so an operation never
+ * addresses memory outside a buffer wined3d owns.
+ *
+ * Everything is gated. At initialisation the GeForce GL driver image must be
+ * loaded, independent locators (the assembler's body, the call site that hands
+ * it the generated text, and its program-header check; no fixed address) must
+ * agree on the assembler entry (nvfp_find_assembler()), and the assembler must
+ * be hooked; otherwise, for a non-NVIDIA or pre-Fermi (Tesla driver) GPU, or
+ * with WINESKIN_NO_NV_FASTPATH in the environment, the hook is not installed
+ * and wined3d uses its storeless GLSL path. Per shader, the driver's assembler
+ * must accept the spliced text, or that shader keeps the driver's program. Per
+ * draw, a view's address is used only when the resource the OpenGL-buffer chain
+ * reaches is one the driver created (nvfp_res_table), and the shader skips a
+ * store whose address is zero.
+ *
+ * This library is free software; you can redistribute it and/or modify it under
+ * the terms of the GNU Lesser General Public License as published by the Free
+ * Software Foundation; either version 2.1 of the License, or (at your option)
+ * any later version.
+ *
+ * This library is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this library; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#if 0
+#pragma makedep unix
+#endif
+
+#include "config.h"
+
+#ifdef __APPLE__
+
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <pthread.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <sys/mman.h>
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl3.h>
+#undef APIENTRY
+
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "unixlib.h"
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(d3d_nvfp);
+
+#ifndef GL_COPY_READ_BUFFER_BINDING
+#define GL_COPY_READ_BUFFER_BINDING 0x8f36
+#endif
+
+/* GPU-address helpers from the private frameworks the NVIDIA stack is built on,
+ * looked up at installation (nvfp_install_once()) so that wined3d.so does not
+ * depend on them being present. */
+static void *(*p_gfxFindGFXBufferForName)(void *shared, unsigned int name);
+static const uint64_t *(*p_IOAccelResourceGetClientSharedPrivate)(void *resource, void **rw);
+
+/* The marker in a sentinel output's .w component: the high 16 bits identify the
+ * fast path; bits 0-3 are the operation kind, bits 4-7 a partner output's
+ * location (for an operation with two data values), bits 8-11 the output
+ * location that carries the operation, and bits 12-15 a salt the hook ignores
+ * (it only changes the driver-generated text so a development build can miss
+ * the driver's program cache). The location is in the marker because the
+ * driver's compiler may build the output in a temporary and write it whole. */
+#define NVFP_MAGIC         0x4e560000u
+#define NVFP_MAGIC_MASK    0xffff0000u
+#define NVFP_KIND_MASK     0x0000000fu
+#define NVFP_PARTNER_SHIFT 4
+#define NVFP_LOC_SHIFT     8
+#define NVFP_LOC_MASK      0xfu
+
+enum nvfp_kind
+{
+    NVFP_STORE = 0,
+    NVFP_ATOM_ADD = 1,
+    NVFP_ATOM_AND = 2,
+    NVFP_ATOM_OR = 3,
+    NVFP_ATOM_XOR = 4,
+    NVFP_ATOM_UMIN = 5,
+    NVFP_ATOM_UMAX = 6,
+    NVFP_ATOM_IMIN = 7,
+    NVFP_ATOM_IMAX = 8,
+    NVFP_ATOM_EXCH = 9,
+    /* Compare-and-store: this output carries the address and the compare
+     * value; its partner (NVFP_CSWAP_VALUE) carries the value stored. */
+    NVFP_ATOM_CSWAP = 10,
+    NVFP_CSWAP_VALUE = 11,
+    NVFP_KIND_COUNT
+};
+
+/* A marker kind (outside the splice kinds) that asks the hook to replace the
+ * whole program with a translated body (nvfp_shader.c), not to splice stores
+ * into the driver's. The marked output's .z carries the registered body's id. */
+#define NVFP_FULLBODY 0xfu
+
+static const char *const nvfp_atom_op[NVFP_KIND_COUNT] =
+{
+    NULL,           /* NVFP_STORE handled separately */
+    "ATOM.ADD.U32",
+    "ATOM.AND.U32",
+    "ATOM.OR.U32",
+    "ATOM.XOR.U32",
+    "ATOM.MIN.U32",
+    "ATOM.MAX.U32",
+    "ATOM.MIN.S32",
+    "ATOM.MAX.S32",
+    "ATOM.EXCH.U32",
+    "ATOM.CSWAP.U32",
+    NULL,           /* NVFP_CSWAP_VALUE: data only */
+};
+
+#define NVFP_MAX_OPS 16
+
+/* ------------------------------------------------------------------ */
+/* Loaded-image inspection and in-process hooking (Mach-O, x86_64).   */
+/* ------------------------------------------------------------------ */
+
+struct nvfp_image
+{
+    const struct mach_header_64 *mh;
+    intptr_t slide;
+    uintptr_t text_start, text_size;
+};
+
+static int nvfp_find_image(const char *substr, struct nvfp_image *out)
+{
+    uint32_t i, n = _dyld_image_count();
+
+    for (i = 0; i < n; ++i)
+    {
+        const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
+        const struct load_command *lc;
+        uint32_t c;
+
+        if (!strstr(_dyld_get_image_name(i), substr) || !mh || mh->magic != MH_MAGIC_64)
+            continue;
+        out->mh = mh;
+        out->slide = _dyld_get_image_vmaddr_slide(i);
+        out->text_start = out->text_size = 0;
+        lc = (const void *)(mh + 1);
+        for (c = 0; c < mh->ncmds; ++c, lc = (const void *)((const char *)lc + lc->cmdsize))
+        {
+            const struct segment_command_64 *seg = (const void *)lc;
+
+            if (lc->cmd == LC_SEGMENT_64 && !strcmp(seg->segname, "__TEXT"))
+            {
+                out->text_start = seg->vmaddr + out->slide;
+                out->text_size = seg->vmsize;
+            }
+        }
+        return out->text_start != 0;
+    }
+    return 0;
+}
+
+/* Rebinds every lazy/non-lazy import of `symbol` (with leading underscore) in
+ * the image to `replacement` (fishhook-style). Returns the number rebound. */
+static int nvfp_rebind_import(const struct mach_header_64 *mh, intptr_t slide,
+        const char *symbol, void *replacement)
+{
+    const struct load_command *lc;
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    uint32_t c;
+    int done = 0;
+
+    lc = (const void *)(mh + 1);
+    for (c = 0; c < mh->ncmds; ++c, lc = (const void *)((const char *)lc + lc->cmdsize))
+    {
+        if (lc->cmd == LC_SYMTAB) symtab = (const void *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dysymtab = (const void *)lc;
+        else if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, "__LINKEDIT"))
+            linkedit = (const void *)lc;
+    }
+    if (!symtab || !dysymtab || !linkedit)
+        return 0;
+    {
+        uintptr_t base = slide + linkedit->vmaddr - linkedit->fileoff;
+        const struct nlist_64 *syms = (const void *)(base + symtab->symoff);
+        const char *strs = (const char *)(base + symtab->stroff);
+        const uint32_t *indirect = (const void *)(base + dysymtab->indirectsymoff);
+
+        lc = (const void *)(mh + 1);
+        for (c = 0; c < mh->ncmds; ++c, lc = (const void *)((const char *)lc + lc->cmdsize))
+        {
+            const struct segment_command_64 *seg = (const void *)lc;
+            const struct section_64 *sect;
+            uint32_t s;
+
+            if (lc->cmd != LC_SEGMENT_64 || strcmp(seg->segname, "__DATA"))
+                continue;
+            sect = (const void *)(seg + 1);
+            for (s = 0; s < seg->nsects; ++s, ++sect)
+            {
+                uint32_t type = sect->flags & SECTION_TYPE, k;
+                void **ptrs = (void **)(slide + sect->addr);
+
+                if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS)
+                    continue;
+                for (k = 0; k < sect->size / sizeof(void *); ++k)
+                {
+                    uint32_t idx = indirect[sect->reserved1 + k];
+
+                    if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL) || idx >= symtab->nsyms)
+                        continue;
+                    if (strcmp(strs + syms[idx].n_un.n_strx, symbol))
+                        continue;
+                    ptrs[k] = replacement;
+                    ++done;
+                }
+            }
+        }
+    }
+    return done;
+}
+
+/* Writes a "movabs rax, hook; jmp rax" over the first prologue_len bytes of
+ * target (which must be whole, position-independent instructions). Before the
+ * jump is written, a trampoline that runs the saved prologue then jumps past it
+ * is built and stored in *original, so a call that reaches the hook at once
+ * finds it. The pages stay executable while they are written. Returns false,
+ * with target unchanged, on failure. */
+static bool nvfp_inline_hook(void *target, size_t prologue_len, void *hook, void **original)
+{
+    unsigned char *t = target, *tramp;
+    mach_vm_address_t page = (mach_vm_address_t)t & ~(mach_vm_address_t)4095;
+    size_t k;
+
+    if (prologue_len < 12 || prologue_len > 32)
+        return false;
+    tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (tramp == MAP_FAILED)
+        return false;
+    memcpy(tramp, t, prologue_len);
+    tramp[prologue_len] = 0x48;
+    tramp[prologue_len + 1] = 0xb8;
+    *(uint64_t *)(tramp + prologue_len + 2) = (uint64_t)(t + prologue_len);
+    tramp[prologue_len + 10] = 0xff;
+    tramp[prologue_len + 11] = 0xe0;
+    if (mach_vm_protect(mach_task_self(), page, 8192, FALSE,
+            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY))
+    {
+        munmap(tramp, 4096);
+        return false;
+    }
+    *original = tramp;
+    __sync_synchronize();
+    /* A thread that enters while the rest is written spins on a two-byte
+     * "jmp $" (one store within a cache line), until the final two bytes
+     * replace it. */
+    *(volatile uint16_t *)t = 0xfeeb;
+    __sync_synchronize();
+    for (k = 12; k < prologue_len; ++k)
+        t[k] = 0x90;
+    *(uint64_t *)(t + 2) = (uint64_t)hook;
+    t[10] = 0xff;
+    t[11] = 0xe0;
+    __sync_synchronize();
+    *(volatile uint16_t *)t = 0xb848;
+    if (mach_vm_protect(mach_task_self(), page, 8192, FALSE, VM_PROT_READ | VM_PROT_EXECUTE))
+        WARN("Could not restore the protection of the patched pages.\n");
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Locating the NVIDIA assembler (three independent locators).        */
+/* ------------------------------------------------------------------ */
+
+/* The assembler entry point is found with no fixed address. Three locators
+ * look at different traits of the image's __TEXT segment; each returns the
+ * function it finds, NULL for none, or NVFP_AMBIGUOUS when its candidates name
+ * more than one function. The entry is used only when the locators that find a
+ * function agree. */
+#define NVFP_AMBIGUOUS ((void *)~(uintptr_t)0)
+
+static const unsigned char nvfp_prologue[13] =
+    {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+
+static void *nvfp_add_candidate(void *found, void *candidate)
+{
+    if (found == NVFP_AMBIGUOUS || (found && found != candidate))
+        return NVFP_AMBIGUOUS;
+    return candidate;
+}
+
+/* The function whose 13-byte prologue is nearest at or before text[at], at
+ * most `window` bytes back, as an offset into text; (size_t)-1 if none. */
+static size_t nvfp_prologue_before(const unsigned char *text, size_t size, size_t at, size_t window)
+{
+    size_t back;
+
+    for (back = at; back + sizeof(nvfp_prologue) <= size && at - back <= window; --back)
+    {
+        if (!memcmp(text + back, nvfp_prologue, sizeof(nvfp_prologue)))
+            return back;
+        if (!back)
+            break;
+    }
+    return (size_t)-1;
+}
+
+/* The address of the symbol stub through which the image calls `symbol` (with
+ * leading underscore), or 0. */
+static uintptr_t nvfp_stub_address(const struct mach_header_64 *mh, intptr_t slide, const char *symbol)
+{
+    const struct load_command *lc;
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+    const struct nlist_64 *syms;
+    const uint32_t *indirect;
+    const char *strs;
+    uintptr_t base;
+    uint32_t c;
+
+    lc = (const void *)(mh + 1);
+    for (c = 0; c < mh->ncmds; ++c, lc = (const void *)((const char *)lc + lc->cmdsize))
+    {
+        if (lc->cmd == LC_SYMTAB) symtab = (const void *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dysymtab = (const void *)lc;
+        else if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, "__LINKEDIT"))
+            linkedit = (const void *)lc;
+    }
+    if (!symtab || !dysymtab || !linkedit)
+        return 0;
+    base = slide + linkedit->vmaddr - linkedit->fileoff;
+    syms = (const void *)(base + symtab->symoff);
+    strs = (const char *)(base + symtab->stroff);
+    indirect = (const void *)(base + dysymtab->indirectsymoff);
+
+    lc = (const void *)(mh + 1);
+    for (c = 0; c < mh->ncmds; ++c, lc = (const void *)((const char *)lc + lc->cmdsize))
+    {
+        const struct segment_command_64 *seg = (const void *)lc;
+        const struct section_64 *sect;
+        uint32_t s, k;
+
+        if (lc->cmd != LC_SEGMENT_64 || strcmp(seg->segname, "__TEXT"))
+            continue;
+        sect = (const void *)(seg + 1);
+        for (s = 0; s < seg->nsects; ++s, ++sect)
+        {
+            if ((sect->flags & SECTION_TYPE) != S_SYMBOL_STUBS || !sect->reserved2)
+                continue;
+            for (k = 0; k < sect->size / sect->reserved2; ++k)
+            {
+                uint32_t idx = indirect[sect->reserved1 + k];
+
+                if (idx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL) || idx >= symtab->nsyms)
+                    continue;
+                if (!strcmp(strs + syms[idx].n_un.n_strx, symbol))
+                    return slide + sect->addr + (uintptr_t)k * sect->reserved2;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The target of a "call rel32" at text[at], or 0 if there is none. */
+static uintptr_t nvfp_call_target(const unsigned char *text, size_t size, size_t at)
+{
+    int32_t rel;
+
+    if (at + 5 > size || text[at] != 0xe8)
+        return 0;
+    memcpy(&rel, text + at + 1, sizeof(rel));
+    return (uintptr_t)(text + at + 5) + (intptr_t)rel;
+}
+
+/* Locator 1, the function body. The assembler builds its symbol table in a
+ * 0x2000-byte malloc ("mov edi, 0x2000" within its first 160 bytes) and hashes
+ * its input tokens with the golden-ratio constant 0x9E3779B97F4A7C13 ("movabs
+ * r64, imm64" within 400 bytes of the prologue), and has a stack frame of its
+ * own ("sub rsp, imm32" of at least 0x100 right after the prologue). */
+static void *nvfp_find_assembler_by_body(const struct nvfp_image *img)
+{
+    static const unsigned char golden[8] = {0x13, 0x7c, 0x4a, 0x7f, 0xb9, 0x79, 0x37, 0x9e};
+    static const unsigned char malloc2000[5] = {0xbf, 0x00, 0x20, 0x00, 0x00};
+    const unsigned char *text = (const unsigned char *)img->text_start;
+    size_t size = img->text_size, i, start;
+    void *found = NULL;
+    uint32_t subimm;
+
+    for (i = 2; i + sizeof(golden) <= size; ++i)
+    {
+        if (memcmp(text + i, golden, sizeof(golden)))
+            continue;
+        if ((text[i - 2] != 0x48 && text[i - 2] != 0x49) || text[i - 1] < 0xb8 || text[i - 1] > 0xbf)
+            continue;
+        if ((start = nvfp_prologue_before(text, size, i - 2, 400)) == (size_t)-1 || start + 160 > size)
+            continue;
+        if (text[start + 13] != 0x48 || text[start + 14] != 0x81 || text[start + 15] != 0xec)
+            continue;
+        memcpy(&subimm, text + start + 16, sizeof(subimm));
+        if (subimm < 0x100)
+            continue;
+        if (!memmem(text + start, 160, malloc2000, sizeof(malloc2000)))
+            continue;
+        found = nvfp_add_candidate(found, (void *)(text + start));
+    }
+    return found;
+}
+
+/* Locator 2, the call site. The driver compiles a program as
+ *     linearized = glpPPShaderLinearize(...);  text = <to NV assembly>(...);
+ *     len = strlen(text);  prog = assembler(..., profile, text, len, ...);
+ * so the assembler is the first direct call within 0x80 bytes after a call to
+ * strlen() that comes within 0x100 bytes after a call to
+ * glpPPShaderLinearize(), with "mov r9d, eax" (the length as the sixth
+ * argument) right before it. */
+static void *nvfp_find_assembler_by_call(const struct nvfp_image *img)
+{
+    static const unsigned char mov_r9d_eax[3] = {0x41, 0x89, 0xc1};
+    const unsigned char *text = (const unsigned char *)img->text_start;
+    size_t size = img->text_size, i, s, c;
+    uintptr_t linearize, strlen_stub;
+    void *found = NULL;
+
+    if (!(linearize = nvfp_stub_address(img->mh, img->slide, "_glpPPShaderLinearize"))
+            || !(strlen_stub = nvfp_stub_address(img->mh, img->slide, "_strlen")))
+        return NULL;
+    for (i = 0; i + 5 <= size; ++i)
+    {
+        if (nvfp_call_target(text, size, i) != linearize)
+            continue;
+        for (s = i + 5; s < i + 0x100; ++s)
+            if (nvfp_call_target(text, size, s) == strlen_stub)
+                break;
+        if (s >= i + 0x100)
+            continue;
+        for (c = s + 5; c < s + 0x80 && c + 5 <= size; ++c)
+        {
+            uintptr_t target;
+
+            if (memcmp(text + c - sizeof(mov_r9d_eax), mov_r9d_eax, sizeof(mov_r9d_eax)))
+                continue;
+            if (!(target = nvfp_call_target(text, size, c)))
+                continue;
+            if (target < img->text_start || target + sizeof(nvfp_prologue) > img->text_start + size)
+                continue;
+            found = nvfp_add_candidate(found, (void *)target);
+            break;
+        }
+    }
+    return found;
+}
+
+/* Locator 3, the program header. The assembler checks the header of its input
+ * with strncmp(text, "!!NVfp5.0", 9) (among the other profiles' headers): a
+ * call to strncmp() with "lea rsi|rdi, [rip + "!!NVfp5.0"]" and "mov edx, 9"
+ * in the 24 bytes before it, inside the function whose prologue is nearest
+ * before it (at most 0x4000 bytes back). */
+static void *nvfp_find_assembler_by_header(const struct nvfp_image *img)
+{
+    static const unsigned char header[] = "\0!!NVfp5.0";
+    static const unsigned char mov_edx_9[5] = {0xba, 0x09, 0x00, 0x00, 0x00};
+    const unsigned char *text = (const unsigned char *)img->text_start, *h;
+    size_t size = img->text_size, c, j, start;
+    uintptr_t strncmp_stub, strings[4];
+    unsigned int string_count = 0, k;
+    void *found = NULL;
+
+    if (!(strncmp_stub = nvfp_stub_address(img->mh, img->slide, "_strncmp")))
+        return NULL;
+    /* The NUL-terminated string, preceded by the end of another one. */
+    for (h = text; (h = memmem(h, size - (h - text), header, sizeof(header))); ++h)
+    {
+        if (string_count == ARRAY_SIZE(strings))
+            return NVFP_AMBIGUOUS;
+        strings[string_count++] = (uintptr_t)h + 1;
+    }
+    if (!string_count)
+        return NULL;
+    for (c = 24; c + 5 <= size; ++c)
+    {
+        bool lea = false;
+
+        if (nvfp_call_target(text, size, c) != strncmp_stub)
+            continue;
+        if (!memmem(text + c - 24, 24, mov_edx_9, sizeof(mov_edx_9)))
+            continue;
+        for (j = c - 24; j + 7 <= c; ++j)
+        {
+            int32_t rel;
+
+            if (text[j] != 0x48 || text[j + 1] != 0x8d || (text[j + 2] != 0x35 && text[j + 2] != 0x3d))
+                continue;
+            memcpy(&rel, text + j + 3, sizeof(rel));
+            for (k = 0; k < string_count; ++k)
+                if ((uintptr_t)(text + j + 7) + (intptr_t)rel == strings[k])
+                    lea = true;
+        }
+        if (!lea)
+            continue;
+        if ((start = nvfp_prologue_before(text, size, c, 0x4000)) == (size_t)-1)
+            continue;
+        found = nvfp_add_candidate(found, (void *)(text + start));
+    }
+    return found;
+}
+
+/* The assembler entry: no locator ambiguous, at least two finding a function,
+ * all that find one naming the same function, and that function starting with
+ * the 13-byte prologue the inline hook relocates. Otherwise NULL. */
+static void *nvfp_find_assembler(const struct nvfp_image *img)
+{
+    void *found[3], *agreed = NULL;
+    unsigned int i, count = 0;
+
+    found[0] = nvfp_find_assembler_by_body(img);
+    found[1] = nvfp_find_assembler_by_call(img);
+    found[2] = nvfp_find_assembler_by_header(img);
+    TRACE("Assembler by body %p, by call site %p, by header %p.\n", found[0], found[1], found[2]);
+    for (i = 0; i < ARRAY_SIZE(found); ++i)
+    {
+        if (!found[i])
+            continue;
+        if (found[i] == NVFP_AMBIGUOUS || (agreed && agreed != found[i]))
+            return NULL;
+        agreed = found[i];
+        ++count;
+    }
+    if (count < 2 || memcmp(agreed, nvfp_prologue, sizeof(nvfp_prologue)))
+        return NULL;
+    return agreed;
+}
+
+/* ------------------------------------------------------------------ */
+/* The splice: cgc text -> text with real STORE/ATOM.                 */
+/* ------------------------------------------------------------------ */
+
+struct nvfp_op
+{
+    int loc;
+    int kind;
+    int partner; /* NVFP_ATOM_CSWAP: the location of its NVFP_CSWAP_VALUE output */
+    unsigned int marker;
+    int have; /* the components (x, y, z, w bits) the program writes */
+};
+
+/* The output location of "result_color<n>" at p, with *adv its length; -1 if p
+ * does not name one. */
+static int nvfp_output_loc(const char *p, int *adv)
+{
+    int n = 0;
+    const char *s;
+
+    if (strncmp(p, "result_color", 12))
+        return -1;
+    p += 12;
+    if (!isdigit((unsigned char)*p))
+        return -1;
+    s = p;
+    while (isdigit((unsigned char)*p))
+        n = n * 10 + (*p++ - '0');
+    *adv = 12 + (int)(p - s);
+    return n;
+}
+
+/* Whether a line of the driver's text belongs to its declaration block: the
+ * header, OPTION and comment lines, the declarations, and the continuation lines
+ * of a declaration whose braces are still open (*depth). */
+static int nvfp_is_declaration(const char *line, int *depth)
+{
+    static const char *const keywords[] =
+    {
+        "!!", "#", "OPTION", "PARAM", "ATTRIB", "TEMP", "LONG TEMP", "SHORT TEMP",
+        "OUTPUT", "TEXTURE", "ALIAS", "IMAGE", "STORAGE", "BUFFER",
+    };
+    const char *c;
+    int decl = *depth > 0;
+    unsigned int i;
+
+    if (!decl)
+    {
+        const char *q = line;
+
+        while (*q == ' ' || *q == '\t')
+            ++q;
+        if (*q == '\n' || !*q)
+            return 1;
+        for (i = 0; i < sizeof(keywords) / sizeof(keywords[0]); ++i)
+            if (!strncmp(q, keywords[i], strlen(keywords[i])))
+                decl = 1;
+    }
+    if (decl)
+        for (c = line; *c; ++c)
+        {
+            if (*c == '{') ++*depth;
+            else if (*c == '}' && *depth > 0) --*depth;
+        }
+    return decl;
+}
+
+/* Finds the operations marked in the program: every number in a "{...}"
+ * immediate is checked for NVFP_MAGIC. Returns the count, or -1 for a marker
+ * that names an unknown kind or location, or too many operations. */
+static int nvfp_find_ops(const char *text, struct nvfp_op *ops)
+{
+    const char *p = text;
+    int count = 0, i;
+
+    while ((p = strchr(p, '{')) != NULL)
+    {
+        const char *end = strchr(p, '}');
+        const char *q = p + 1;
+
+        if (!end)
+            break;
+        while (q < end)
+        {
+            char *next;
+            unsigned long v = strtoul(q, &next, 0);
+            int kind, loc;
+
+            if (next == q)
+            {
+                ++q;
+                continue;
+            }
+            q = next;
+            if ((v & NVFP_MAGIC_MASK) != NVFP_MAGIC)
+                continue;
+            kind = v & NVFP_KIND_MASK;
+            loc = (v >> NVFP_LOC_SHIFT) & NVFP_LOC_MASK;
+            if (kind >= NVFP_KIND_COUNT || loc >= 8)
+                return -1;
+            for (i = 0; i < count; ++i)
+                if (ops[i].loc == loc)
+                    break;
+            if (i < count)
+            {
+                if (ops[i].marker != (unsigned int)v)
+                    return -1;
+                continue;
+            }
+            if (count >= NVFP_MAX_OPS)
+                return -1;
+            ops[count].loc = loc;
+            ops[count].kind = kind;
+            ops[count].partner = (v >> NVFP_PARTNER_SHIFT) & NVFP_LOC_MASK;
+            ops[count].marker = (unsigned int)v;
+            ops[count].have = 0;
+            ++count;
+        }
+        p = end + 1;
+    }
+    /* A compare-and-store needs its value output. */
+    for (i = 0; i < count; ++i)
+    {
+        int j;
+
+        if (ops[i].kind != NVFP_ATOM_CSWAP)
+            continue;
+        for (j = 0; j < count; ++j)
+            if (ops[j].loc == ops[i].partner && ops[j].kind == NVFP_CSWAP_VALUE)
+                break;
+        if (j == count)
+            return -1;
+    }
+    return count;
+}
+
+/* Returns a newly malloc'd spliced program, or NULL to leave the driver's text
+ * unchanged (which, for a marked shader, performs no store, as wined3d's GLSL
+ * does without image load/store).
+ *
+ * Every write to a marked output, whatever its mask, goes to a capture
+ * temporary NVO<n> instead, so the address (x, y), data (z) and marker (w)
+ * are captured however the compiler builds the output. The temporaries start
+ * zeroed. At the end, an operation runs only if its captured marker is exactly
+ * its own and its high address word is not zero: an operation the program does
+ * not reach (an untaken branch) keeps a zero marker and is skipped, and the
+ * shader gives an operation outside its view a zero high word. */
+static char *nvfp_splice(const char *text)
+{
+    struct nvfp_op ops[NVFP_MAX_OPS];
+    int op_count, i, injected = 0, zeroed = 0, depth = 0;
+    const char *p;
+    char *out;
+    size_t cap, len = 0;
+
+    if (strncmp(text, "!!NVfp5.0", 9))
+        return NULL;
+    if ((op_count = nvfp_find_ops(text, ops)) <= 0)
+        return NULL;
+
+    cap = strlen(text) + 4096 + (size_t)op_count * 640;
+    if (!(out = malloc(cap)))
+        return NULL;
+    out[0] = 0;
+
+    p = text;
+    while (*p)
+    {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p + 1) : strlen(p);
+        char line[1024];
+
+        if (linelen >= sizeof(line) - 64)
+        {
+            free(out);
+            return NULL;
+        }
+        memcpy(line, p, linelen);
+        line[linelen] = 0;
+
+        /* Before the first instruction, declare and zero what captures each
+         * operation. */
+        if (!zeroed && !nvfp_is_declaration(line, &depth))
+        {
+            if (!injected)
+            {
+                for (i = 0; i < op_count; ++i)
+                    len += snprintf(out + len, cap - len, "TEMP NVO%d, NVC%d;\nLONG TEMP NVU%d;\n",
+                            ops[i].loc, ops[i].loc, ops[i].loc);
+                injected = 1;
+            }
+            for (i = 0; i < op_count; ++i)
+                len += snprintf(out + len, cap - len, "MOV.U NVO%d, {0, 0, 0, 0};\n", ops[i].loc);
+            zeroed = 1;
+        }
+
+        if (!strncmp(line, "END", 3) && !isalpha((unsigned char)line[3]))
+        {
+            for (i = 0; i < op_count; ++i)
+            {
+                int l = ops[i].loc;
+
+                if ((ops[i].have & 0xf) != 0xf)
+                {
+                    free(out);
+                    return NULL;
+                }
+                if (ops[i].kind == NVFP_CSWAP_VALUE)
+                    continue; /* data for its compare-and-store */
+                len += snprintf(out + len, cap - len, "PK64.U NVU%d.x, NVO%d;\n", l, l);
+                len += snprintf(out + len, cap - len, "SEQ.U NVC%d.x, NVO%d.w, {%u, 0, 0, 0}.x;\n",
+                        l, l, ops[i].marker);
+                len += snprintf(out + len, cap - len, "AND.U NVC%d.x, NVC%d.x, NVO%d.y;\n", l, l, l);
+                if (ops[i].kind == NVFP_ATOM_CSWAP)
+                {
+                    int k, pl = ops[i].partner;
+
+                    for (k = 0; k < op_count; ++k)
+                        if (ops[k].loc == pl)
+                            break;
+                    /* The value output must hold its own marker too. */
+                    len += snprintf(out + len, cap - len, "SEQ.U NVC%d.y, NVO%d.w, {%u, 0, 0, 0}.x;\n",
+                            l, pl, ops[k].marker);
+                    len += snprintf(out + len, cap - len, "AND.U NVC%d.x, NVC%d.x, NVC%d.y;\n", l, l, l);
+                }
+                len += snprintf(out + len, cap - len, "MOV.U.CC NVC%d.x, NVC%d.x;\nIF NE.x;\n", l, l);
+                if (ops[i].kind == NVFP_STORE)
+                    len += snprintf(out + len, cap - len, "STORE.U32 NVO%d.z, NVU%d.x;\n", l, l);
+                else if (ops[i].kind == NVFP_ATOM_CSWAP)
+                    /* x: the value compared with memory, y: the value stored. */
+                    len += snprintf(out + len, cap - len,
+                            "MOV.U NVC%d.z, NVO%d.z;\nMOV.U NVC%d.w, NVO%d.x;\n%s NVC%d.y, NVC%d.zwzw, NVU%d.x;\n",
+                            l, l, l, ops[i].partner, nvfp_atom_op[ops[i].kind], l, l, l);
+                else
+                    len += snprintf(out + len, cap - len, "%s NVC%d.y, NVO%d.z, NVU%d.x;\n",
+                            nvfp_atom_op[ops[i].kind], l, l, l);
+                len += snprintf(out + len, cap - len, "ENDIF;\n");
+            }
+            len += snprintf(out + len, cap - len, "%s", line);
+            p += linelen;
+            if (!nl)
+                break;
+            continue;
+        }
+
+        if (!injected && !strncmp(line, "TEMP ", 5))
+        {
+            len += snprintf(out + len, cap - len, "%s", line);
+            for (i = 0; i < op_count; ++i)
+                len += snprintf(out + len, cap - len, "TEMP NVO%d, NVC%d;\nLONG TEMP NVU%d;\n",
+                        ops[i].loc, ops[i].loc, ops[i].loc);
+            injected = 1;
+            p += linelen;
+            continue;
+        }
+
+        if (zeroed)
+        {
+            /* A write to a marked output: its destination (before the first
+             * comma) names result_color<n>. */
+            char *rc = strstr(line, "result_color");
+            const char *comma = strchr(line, ',');
+            int adv = 0, loc = rc ? nvfp_output_loc(rc, &adv) : -1;
+
+            for (i = 0; loc >= 0 && i < op_count; ++i)
+                if (ops[i].loc == loc)
+                    break;
+            if (loc >= 0 && i < op_count && (!comma || rc < comma))
+            {
+                char rep[16], tail[1024];
+                const char *m = rc + adv;
+                int mask = 0;
+
+                if (*m == '.')
+                {
+                    for (++m; *m == 'x' || *m == 'y' || *m == 'z' || *m == 'w'; ++m)
+                        mask |= 1 << (*m == 'x' ? 0 : *m == 'y' ? 1 : *m == 'z' ? 2 : 3);
+                }
+                else
+                {
+                    mask = 0xf;
+                }
+                ops[i].have |= mask;
+                strcpy(tail, rc + adv);
+                snprintf(rep, sizeof(rep), "NVO%d", loc);
+                snprintf(rc, sizeof(line) - (rc - line), "%s%s", rep, tail);
+            }
+        }
+        len += snprintf(out + len, cap - len, "%s", line);
+        p += linelen;
+        if (!nl)
+            break;
+    }
+
+    if (len >= cap - 1)
+    {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Whole-program substitution: resolving a translated body's texture  */
+/* tokens against the driver's generated declaration header.          */
+/* ------------------------------------------------------------------ */
+
+/* A translated body (nvfp_shader.c) arrives with its bindings as tokens the
+ * PE side resolved to uniform locations when the program linked
+ * (glsl_shader.c, shader_glsl_nvfp_register()). The driver's generated header
+ * names each uniform it declares by location ("#var uint4 uniform11 : C11 :
+ * c[11]"), as c[location], and each sampler's texture unit ("#var <type>
+ * uniform<location> : TEXUNIT<n>"). So "@NVFPC<location>@" becomes
+ * "c[location]" only where the header declares that location as an unsigned
+ * vector, and "@NVFPTEXLOC<location>@" becomes "texture[n]" for the unit the
+ * header gives that sampler; a token the header doesn't back leaves the
+ * driver's program in place. */
+
+#define NVFP_MAX_SAMPLERS 64
+
+struct nvfp_bindings
+{
+    unsigned int count;
+    struct
+    {
+        unsigned int location, unit;
+    } samplers[NVFP_MAX_SAMPLERS];
+};
+
+static void nvfp_parse_bindings(const char *header, struct nvfp_bindings *b)
+{
+    const char *p = header;
+
+    b->count = 0;
+    while ((p = strstr(p, "#var ")) != NULL && b->count < NVFP_MAX_SAMPLERS)
+    {
+        const char *eol = strchr(p, '\n');
+        const char *u = strstr(p, " uniform");
+        const char *t = strstr(p, ": TEXUNIT");
+        unsigned int location, unit;
+
+        if (u && t && (!eol || t < eol) && u < t
+                && sscanf(u, " uniform%u", &location) == 1 && sscanf(t, ": TEXUNIT%u", &unit) == 1)
+        {
+            b->samplers[b->count].location = location;
+            b->samplers[b->count].unit = unit;
+            ++b->count;
+        }
+        p = eol ? eol + 1 : p + 5;
+    }
+}
+
+/* A varying the translated body reads is tagged by the carrier GLSL
+ * (glsl_shader.c, shader_glsl_nvfp_inputs()): it multiplies the varying by
+ * NVFP_VAR_TAG(packed index), and the driver's program names the varying in
+ * that instruction, e.g. "MUL.U R1, fragment.texcoord[2], {2053112577, 0, 0,
+ * 0}.x;". The linker places varyings (fragment.texcoord[n]) by what both
+ * stages use, so the program is the only record of where one went. The line
+ * must name exactly one fragment input. */
+#define NVFP_VAR_TAG(k) (0x7a5e0001u | ((unsigned int)(k) << 8))
+
+static int nvfp_resolve_varying(const char *text, unsigned int index, char *out, size_t out_size)
+{
+    char tag[16];
+    const char *p = text;
+    size_t tag_len;
+
+    snprintf(tag, sizeof(tag), "%u", NVFP_VAR_TAG(index));
+    tag_len = strlen(tag);
+    while ((p = strstr(p, tag)))
+    {
+        const char *bol = p, *eol = strchr(p, '\n'), *q;
+        char found[64] = "";
+        int names = 0;
+
+        if (!eol)
+            eol = p + strlen(p);
+        if ((p[-1] != '{' && p[-1] != ' ') || (p[tag_len] != ',' && p[tag_len] != '}'))
+        {
+            p += tag_len;
+            continue;
+        }
+        while (bol > text && bol[-1] != '\n')
+            --bol;
+        for (q = bol; q < eol && (q = strstr(q, "fragment")) && q < eol; )
+        {
+            size_t len = 0;
+            const char *e = q;
+
+            if (q[8] != '.' && q[8] != '_')
+            {
+                q += 8;
+                continue;
+            }
+            /* The name up to its closing bracket, without the swizzle. */
+            while (e < eol && *e != ']' && *e != ',' && *e != ';' && *e != ' ')
+                ++e;
+            if (e < eol && *e == ']')
+                ++e;
+            len = e - q;
+            if (len >= sizeof(found))
+                return 0;
+            if (!names || strncmp(found, q, len) || found[len])
+            {
+                memcpy(found, q, len);
+                found[len] = 0;
+                ++names;
+            }
+            q = e;
+        }
+        if (names != 1 || !strchr(found, '['))
+            return 0;
+        snprintf(out, out_size, "%s", found);
+        return 1;
+    }
+    return 0;
+}
+
+/* The body's "@NVFPRESIDENCY@" line becomes a fetch from each buffer texture
+ * the driver's program reads (the carrier reads every view's texture), each
+ * masked by NVK.w, which the body sets to zero at run time, into NVK.x. A
+ * program that reads no buffer texture gets NULL: its views would not be known
+ * to be resident. Returns a newly malloc'd string. */
+static char *nvfp_residency_fetches(const char *text)
+{
+    char names[16][32], *out;
+    unsigned int count = 0, i;
+    const char *p = text;
+    size_t size;
+
+    while ((p = strstr(p, ", BUFFER;")) && count < 16)
+    {
+        const char *e = p, *b = p;
+
+        while (b > text && b[-1] != ' ' && b[-1] != ',' && b[-1] != '\n')
+            --b;
+        p += 9;
+        if ((size_t)(e - b) >= sizeof(names[0]) || strncmp(b, "texture", 7))
+            continue;
+        for (i = 0; i < count; ++i)
+            if (!strncmp(names[i], b, e - b) && !names[i][e - b])
+                break;
+        if (i < count)
+            continue;
+        memcpy(names[count], b, e - b);
+        names[count++][e - b] = 0;
+    }
+    if (!count)
+        return NULL;
+    size = count * 160 + 1;
+    if (!(out = malloc(size)))
+        return NULL;
+    out[0] = 0;
+    for (i = 0; i < count; ++i)
+        snprintf(out + strlen(out), size - strlen(out),
+                "TXF.U NVK.y, {0, 0, 0, 0}, %s, BUFFER;\nAND.U NVK.y, NVK.y, NVK.w;\nOR.U NVK.x, NVK.x, NVK.y;\n",
+                names[i]);
+    return out;
+}
+
+/* Writes the replacement for one "@NVFP...@" token (without the @@) into out.
+ * Returns 0 for a token that cannot be resolved. */
+static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header,
+        const struct nvfp_bindings *b, char *out, size_t out_size)
+{
+    char buf[64], needle[96];
+    unsigned int location, i;
+    int n = 0;
+
+    if (toklen >= sizeof(buf))
+        return 0;
+    memcpy(buf, tok, toklen);
+    buf[toklen] = 0;
+
+    if (sscanf(buf, "NVFPC%u%n", &location, &n) == 1 && (size_t)n == toklen)
+    {
+        if (strstr(header, "\n#var "))
+        {
+            snprintf(needle, sizeof(needle), "\n#var uint4 uniform%u : C%u : c[%u] ", location, location, location);
+            if (!strstr(header, needle))
+                return 0;
+        }
+        else
+        {
+            /* The driver's cached copy of a program it generated before has
+             * no comments; the location must lie in its constant range. */
+            const char *param = strstr(header, "\nPARAM c[");
+            unsigned int count;
+
+            if (!param || sscanf(param, "\nPARAM c[%u]", &count) != 1 || location >= count)
+                return 0;
+        }
+        snprintf(out, out_size, "c[%u]", location);
+        return 1;
+    }
+    if (sscanf(buf, "NVFPVAR%u%n", &location, &n) == 1 && (size_t)n == toklen)
+        return nvfp_resolve_varying(header, location, out, out_size);
+    if (sscanf(buf, "NVFPTEXLOC%u", &location) == 1)
+    {
+        for (i = 0; i < b->count; ++i)
+        {
+            if (b->samplers[i].location == location)
+            {
+                snprintf(out, out_size, "texture[%u]", b->samplers[i].unit);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Appends n bytes to *out, growing it. Returns 0 (with *out freed) when memory
+ * runs out. */
+static int nvfp_append(char **out, size_t *len, size_t *cap, const char *src, size_t n)
+{
+    char *grown;
+
+    if (*len + n + 1 > *cap)
+    {
+        size_t want = *cap * 2 > *len + n + 1 ? *cap * 2 : *len + n + 1;
+
+        if (!(grown = realloc(*out, want)))
+        {
+            free(*out);
+            *out = NULL;
+            return 0;
+        }
+        *out = grown;
+        *cap = want;
+    }
+    memcpy(*out + *len, src, n);
+    *len += n;
+    (*out)[*len] = 0;
+    return 1;
+}
+
+/* Replaces every "@NVFP...@" token in body. Returns a newly malloc'd string, or
+ * NULL if a token cannot be resolved (the program is then not substituted). */
+static char *nvfp_resolve_body(const char *header, const char *body)
+{
+    struct nvfp_bindings b;
+    size_t cap = strlen(body) + 256, len = 0;
+    const char *p = body;
+    char *out;
+
+    nvfp_parse_bindings(header, &b);
+    if (!(out = malloc(cap)))
+        return NULL;
+    out[0] = 0;
+
+    while (*p)
+    {
+        const char *at = strchr(p, '@'), *end;
+        char reg[64];
+
+        if (!at)
+            return nvfp_append(&out, &len, &cap, p, strlen(p)) ? out : NULL;
+        if (!nvfp_append(&out, &len, &cap, p, at - p))
+            return NULL;
+        if ((end = strchr(at + 1, '@')) && end - at - 1 == 13 && !strncmp(at + 1, "NVFPRESIDENCY", 13))
+        {
+            char *fetches = nvfp_residency_fetches(header);
+
+            if (!fetches || !nvfp_append(&out, &len, &cap, fetches, strlen(fetches)))
+            {
+                free(fetches);
+                free(out);
+                return NULL;
+            }
+            free(fetches);
+            p = end + 1;
+            continue;
+        }
+        if (!end || !nvfp_resolve_token(at + 1, end - at - 1, header, &b, reg, sizeof(reg)))
+        {
+            free(out);
+            return NULL;
+        }
+        if (!nvfp_append(&out, &len, &cap, reg, strlen(reg)))
+            return NULL;
+        p = end + 1;
+    }
+    return out;
+}
+
+/* Builds the program to assemble from the driver's generated text and a
+ * translated, already-resolved body: the driver's binding declarations are
+ * kept (so the program binds as the driver's did), its temporaries and its
+ * body are dropped, and the translated body (which declares its own
+ * temporaries) and a closing END are appended. Returns a newly malloc'd
+ * string, or NULL. */
+static char *nvfp_substitute_body(const char *driver_text, const char *body)
+{
+    size_t cap = strlen(driver_text) + strlen(body) + 64, len = 0;
+    const char *p = driver_text;
+    char *out;
+
+    if (!(out = malloc(cap)))
+        return NULL;
+
+    /* Keep the binding declarations and comments; drop TEMP lines, the body
+     * and END. */
+    while (*p)
+    {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p + 1) : strlen(p);
+        int keep = p[0] == '#' || p[0] == '!'
+                || !strncmp(p, "OPTION", 6) || !strncmp(p, "PARAM", 5)
+                || !strncmp(p, "ATTRIB", 6) || !strncmp(p, "OUTPUT", 6)
+                || !strncmp(p, "TEXTURE", 7);
+
+        if (keep)
+        {
+            memcpy(out + len, p, linelen);
+            len += linelen;
+        }
+        p += linelen;
+        if (!nl)
+            break;
+    }
+    len += snprintf(out + len, cap - len, "%s\nEND\n", body);
+    if (len >= cap - 1)
+    {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Registry: the translated program bodies the PE side registers, keyed */
+/* by the marker the driver's generated text carries.                  */
+/* ------------------------------------------------------------------ */
+
+#define NVFP_PROG_SLOTS 4096
+static struct nvfp_program
+{
+    uint32_t id;
+    char *body; /* resolved against this program's own driver header on use */
+} nvfp_programs[NVFP_PROG_SLOTS];
+static unsigned int nvfp_program_count;
+static pthread_mutex_t nvfp_prog_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Linear probing; an empty slot ends a probe and a removal shifts the run
+ * after it back (as nvfp_res_forget() does), so ids reused over a long run
+ * never leave tombstones. */
+static void nvfp_program_remove_slot(unsigned int j)
+{
+    unsigned int i = j, k;
+
+    free(nvfp_programs[j].body);
+    for (;;)
+    {
+        nvfp_programs[j].body = NULL;
+        nvfp_programs[j].id = 0;
+        for (;;)
+        {
+            i = (i + 1) % NVFP_PROG_SLOTS;
+            if (!nvfp_programs[i].body)
+                return;
+            k = nvfp_programs[i].id % NVFP_PROG_SLOTS;
+            if (j <= i ? (j < k && k <= i) : (j < k || k <= i))
+                continue;
+            break;
+        }
+        nvfp_programs[j] = nvfp_programs[i];
+        j = i;
+    }
+}
+
+/* Registers body for id, or with body NULL removes id's body. */
+static void nvfp_program_register(uint32_t id, const char *body)
+{
+    unsigned int j, n;
+    char *copy = body ? strdup(body) : NULL;
+
+    if (body && !copy)
+        return;
+    pthread_mutex_lock(&nvfp_prog_mutex);
+    for (j = id % NVFP_PROG_SLOTS, n = 0; n < NVFP_PROG_SLOTS; ++n, j = (j + 1) % NVFP_PROG_SLOTS)
+    {
+        if (!nvfp_programs[j].body)
+        {
+            /* One slot stays empty so every probe ends. */
+            if (copy && nvfp_program_count < NVFP_PROG_SLOTS - 1)
+            {
+                nvfp_programs[j].id = id;
+                nvfp_programs[j].body = copy;
+                copy = NULL;
+                ++nvfp_program_count;
+            }
+            break;
+        }
+        if (nvfp_programs[j].id == id)
+        {
+            if (copy)
+            {
+                free(nvfp_programs[j].body);
+                nvfp_programs[j].body = copy;
+                copy = NULL;
+            }
+            else
+            {
+                nvfp_program_remove_slot(j);
+                --nvfp_program_count;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&nvfp_prog_mutex);
+    free(copy);
+}
+
+/* Returns a newly malloc'd copy of the body registered for id, or NULL. */
+static char *nvfp_program_lookup(uint32_t id)
+{
+    unsigned int j, n;
+    char *body = NULL;
+
+    pthread_mutex_lock(&nvfp_prog_mutex);
+    for (j = id % NVFP_PROG_SLOTS, n = 0; n < NVFP_PROG_SLOTS; ++n, j = (j + 1) % NVFP_PROG_SLOTS)
+    {
+        if (!nvfp_programs[j].body)
+            break;
+        if (nvfp_programs[j].id == id)
+        {
+            body = strdup(nvfp_programs[j].body);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&nvfp_prog_mutex);
+    return body;
+}
+
+/* ------------------------------------------------------------------ */
+/* The assembler hook.                                                */
+/* ------------------------------------------------------------------ */
+
+
+typedef void *(*nvfp_assemble_fn)(void *, void *, void *, unsigned int,
+        const char *, unsigned int, uint64_t, uint64_t);
+static nvfp_assemble_fn nvfp_orig_assemble;
+
+#define NV_PROFILE_FRAGMENT 0x8804u
+
+/* Parses one instruction line that writes a result_color<loc> output.
+ * Returns the written mask (bit c for component c) and sets *loc, or 0 for a
+ * line that writes no output. For "MOV<.type> result_color<loc>[.mask],
+ * {v0, ...}[.swizzle];" *is_const is set and value[c] holds the constant each
+ * written component gets: the immediate's component the swizzle picks at that
+ * position, or the only one of a one-component swizzle; cgc writes a marker as,
+ * e.g., "MOV.U result_color3.yzw, {0, 4660, 1314258959, 0}.xxyz;". */
+static unsigned int nvfp_parse_output_write(const char *line, int *loc, int *is_const, unsigned long value[4])
+{
+    static const char comps[] = "xyzw";
+    unsigned long imm[4] = {0};
+    const char *p = line, *c;
+    unsigned int mask = 0, i, count = 0, swizzle_count = 0;
+    int is_mov, adv;
+    char swizzle[4];
+
+    *is_const = 0;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    is_mov = !strncmp(p, "MOV", 3);
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+        ++p;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    if ((*loc = nvfp_output_loc(p, &adv)) < 0)
+        return 0;
+    p += adv;
+    if (*p == '.')
+    {
+        for (++p; *p && (c = strchr(comps, *p)); ++p)
+            mask |= 1u << (c - comps);
+    }
+    else
+    {
+        mask = 0xf;
+    }
+    if (!mask || !is_mov)
+        return mask;
+    while (*p == ' ')
+        ++p;
+    if (*p++ != ',')
+        return mask;
+    while (*p == ' ')
+        ++p;
+    if (*p++ != '{')
+        return mask;
+    while (count < 4)
+    {
+        char *end;
+        unsigned long v = strtoul(p, &end, 0);
+
+        if (end == p)
+            break;
+        imm[count++] = v;
+        p = end;
+        while (*p == ' ')
+            ++p;
+        if (*p == ',')
+            ++p;
+        while (*p == ' ')
+            ++p;
+    }
+    if (*p++ != '}' || !count)
+        return mask;
+    if (*p == '.')
+    {
+        for (++p; swizzle_count < 4 && *p && (c = strchr(comps, *p)); ++p)
+            swizzle[swizzle_count++] = (char)(c - comps);
+    }
+    if (*p != ';' || (swizzle_count != 0 && swizzle_count != 1 && swizzle_count != 4))
+        return mask;
+    for (i = 0; i < 4; ++i)
+    {
+        unsigned int src = swizzle_count == 1 ? swizzle[0] : swizzle_count == 4 ? swizzle[i] : i;
+
+        if (src >= count)
+            return mask;
+        value[i] = imm[src];
+    }
+    *is_const = 1;
+    return mask;
+}
+
+/* Finds a whole-program-substitution marker: an output whose final .w is the
+ * constant NVFP_MAGIC | NVFP_FULLBODY; its final .z, also a constant, is the
+ * registered body's id. A later non-constant write to a component cancels it. */
+static int nvfp_find_fullbody(const char *text, uint32_t *id)
+{
+    unsigned long values[8][4] = {{0}};
+    unsigned int have[8] = {0}, loc_count = 8, i;
+    const char *line = text;
+    int depth = 0, l;
+
+    for (; *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : line + strlen(line))
+    {
+        unsigned long v[4];
+        unsigned int mask, c;
+        int is_const;
+
+        if (nvfp_is_declaration(line, &depth))
+            continue;
+        if (!(mask = nvfp_parse_output_write(line, &l, &is_const, v)) || l < 0 || l >= (int)loc_count)
+            continue;
+        for (c = 0; c < 4; ++c)
+        {
+            if (!(mask & (1u << c)))
+                continue;
+            if (is_const)
+            {
+                values[l][c] = v[c];
+                have[l] |= 1u << c;
+            }
+            else
+            {
+                have[l] &= ~(1u << c);
+            }
+        }
+    }
+    for (i = 0; i < loc_count; ++i)
+    {
+        unsigned long w = values[i][3];
+
+        if ((have[i] & 0xc) == 0xc && (w & NVFP_MAGIC_MASK) == NVFP_MAGIC
+                && (w & NVFP_KIND_MASK) == NVFP_FULLBODY)
+        {
+            *id = (uint32_t)values[i][2];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* WINESKIN_NV_DUMP=<directory>: writes each spliced program, with the driver's
+ * text it was made from and whether the assembler accepted it, for inspection. */
+static void nvfp_dump(const char *original, const char *spliced, int accepted)
+{
+    static unsigned int counter;
+    const char *dir = getenv("WINESKIN_NV_DUMP");
+    char path[1024];
+    FILE *f;
+
+    if (!dir)
+        return;
+    snprintf(path, sizeof(path), "%s/fp%03u_%s.txt", dir, __sync_fetch_and_add(&counter, 1),
+            accepted ? "ok" : "rejected");
+    if (!(f = fopen(path, "w")))
+        return;
+    fprintf(f, "#### driver text\n%s\n#### spliced\n%s\n", original, spliced);
+    fclose(f);
+}
+
+static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
+        const char *text, unsigned int len, uint64_t s0, uint64_t s1)
+{
+    if (profile == NV_PROFILE_FRAGMENT && text && !strncmp(text, "!!NVfp5.0", 9))
+    {
+        uint32_t id;
+        char *spliced;
+
+        /* Whole-program substitution: a translated body registered by the PE
+         * side, resolved against this program's declarations and assembled in
+         * place of the driver's program. Only a program with a registered body
+         * is scanned for its marker. */
+        if (nvfp_program_count && nvfp_find_fullbody(text, &id))
+        {
+            char *body = nvfp_program_lookup(id);
+
+            if (body)
+            {
+                char *resolved = nvfp_resolve_body(text, body);
+
+                free(body);
+                if (!resolved)
+                    TRACE("translation %u: a token the driver's program doesn't declare.\n", id);
+                if (resolved)
+                {
+                    char *full = nvfp_substitute_body(text, resolved);
+
+                    free(resolved);
+                    if (full)
+                    {
+                        void *r = nvfp_orig_assemble(a, b, c, profile, full,
+                                (unsigned int)strlen(full), s0, s1);
+
+                        TRACE("translation %u %s (%u bytes).\n", id, r ? "accepted" : "rejected",
+                                (unsigned int)strlen(full));
+                        nvfp_dump(text, full, r != NULL);
+                        free(full);
+                        if (r)
+                            return r;
+                        WARN("Assembler rejected translated program; using the driver's.\n");
+                    }
+                }
+            }
+            else
+            {
+                TRACE("translation %u: no body registered.\n", id);
+            }
+        }
+
+        spliced = nvfp_splice(text);
+
+        if (spliced)
+        {
+            void *r = nvfp_orig_assemble(a, b, c, profile, spliced, (unsigned int)strlen(spliced), s0, s1);
+
+            TRACE("spliced program %s (%u bytes).\n", r ? "accepted" : "rejected", (unsigned int)strlen(spliced));
+            nvfp_dump(text, spliced, r != NULL);
+            free(spliced);
+            if (r)
+                return r;
+            WARN("Assembler rejected spliced program; using the driver's.\n");
+        }
+    }
+    return nvfp_orig_assemble(a, b, c, profile, text, len, s0, s1);
+}
+
+/* ------------------------------------------------------------------ */
+/* GL buffer -> GPU virtual address.                                  */
+/* ------------------------------------------------------------------ */
+
+#define NVFP_PTR_OK(x) ((uintptr_t)(x) > 0x10000 && (uintptr_t)(x) < 0x7fffffffffffULL)
+
+/* Every IOAccelResource the driver creates is recorded here with the GPU
+ * address and size its kernel-provided client-shared private data gives. The
+ * per-draw address lookup is only trusted when the resource it reaches through
+ * the OpenGL-buffer chain is one of these, which validates the chain's field
+ * offsets at runtime (a different driver build that laid them out otherwise
+ * would read a pointer that is not a known resource, and the fast path would
+ * leave that draw's store out rather than aim at the wrong memory). */
+#define NVFP_RES_SLOTS 65536
+static struct nvfp_res_entry
+{
+    void *res;
+    uint64_t va, size;
+} nvfp_res_table[NVFP_RES_SLOTS];
+static unsigned int nvfp_res_count;
+static pthread_mutex_t nvfp_res_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Open addressing with linear probing; an empty slot ends every probe, and
+ * removal shifts the following run back (nvfp_res_forget), so the table holds
+ * no tombstones and a long-running process reuses every slot it frees. */
+static unsigned int nvfp_res_hash(const void *res)
+{
+    uint64_t h = (uint64_t)(uintptr_t)res * 0x9e3779b97f4a7c15ULL;
+
+    return (unsigned int)(h >> 48) % NVFP_RES_SLOTS;
+}
+
+static void nvfp_res_record(void *res)
+{
+    void *rw = NULL;
+    const uint64_t *ro;
+    uint64_t va, size;
+    unsigned int j, n;
+
+    if (!NVFP_PTR_OK(res))
+        return;
+    ro = p_IOAccelResourceGetClientSharedPrivate(res, &rw);
+    if (!NVFP_PTR_OK(ro) || !NVFP_PTR_OK(rw))
+        return;
+    va = ro[2];
+    size = ((const uint64_t *)rw)[2];
+    if (!va)
+        return;
+    pthread_mutex_lock(&nvfp_res_mutex);
+    /* One slot always stays empty so every probe ends; when the table is that
+     * full, the resource is not recorded and the fast path leaves out the
+     * operations that reach it rather than aim at the wrong memory. */
+    for (j = nvfp_res_hash(res), n = 0; n < NVFP_RES_SLOTS - 1; ++n, j = (j + 1) % NVFP_RES_SLOTS)
+    {
+        if (!nvfp_res_table[j].res || nvfp_res_table[j].res == res)
+        {
+            if (!nvfp_res_table[j].res && nvfp_res_count == NVFP_RES_SLOTS - 1)
+                break;
+            if (!nvfp_res_table[j].res)
+                ++nvfp_res_count;
+            nvfp_res_table[j].res = res;
+            nvfp_res_table[j].va = va;
+            nvfp_res_table[j].size = size;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&nvfp_res_mutex);
+}
+
+static int nvfp_res_lookup(void *res, uint64_t *va, uint64_t *size)
+{
+    unsigned int j, n;
+    int found = 0;
+
+    pthread_mutex_lock(&nvfp_res_mutex);
+    for (j = nvfp_res_hash(res), n = 0; n < NVFP_RES_SLOTS; ++n, j = (j + 1) % NVFP_RES_SLOTS)
+    {
+        if (!nvfp_res_table[j].res)
+            break;
+        if (nvfp_res_table[j].res == res)
+        {
+            *va = nvfp_res_table[j].va;
+            *size = nvfp_res_table[j].size;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&nvfp_res_mutex);
+    return found;
+}
+
+/* Drops a released resource from the table, so its slot is reused and a later
+ * resource at the same address is not taken for it. Each entry after the freed
+ * slot, up to the next empty one, moves back into the hole unless its own hash
+ * slot lies cyclically between the hole and its current slot (backward-shift
+ * deletion), which keeps every remaining entry reachable from its hash slot. */
+static void nvfp_res_forget(void *res)
+{
+    unsigned int i, j, k, n;
+
+    if (!NVFP_PTR_OK(res))
+        return;
+    pthread_mutex_lock(&nvfp_res_mutex);
+    for (j = nvfp_res_hash(res), n = 0; n < NVFP_RES_SLOTS; ++n, j = (j + 1) % NVFP_RES_SLOTS)
+    {
+        if (!nvfp_res_table[j].res)
+            goto done;
+        if (nvfp_res_table[j].res == res)
+            break;
+    }
+    if (n == NVFP_RES_SLOTS)
+        goto done;
+    --nvfp_res_count;
+    for (i = j;;)
+    {
+        nvfp_res_table[j].res = NULL;
+        nvfp_res_table[j].va = nvfp_res_table[j].size = 0;
+        for (;;)
+        {
+            i = (i + 1) % NVFP_RES_SLOTS;
+            if (!nvfp_res_table[i].res)
+                goto done;
+            k = nvfp_res_hash(nvfp_res_table[i].res);
+            if (j <= i ? (j < k && k <= i) : (j < k || k <= i))
+                continue;
+            break;
+        }
+        nvfp_res_table[j] = nvfp_res_table[i];
+        j = i;
+    }
+done:
+    pthread_mutex_unlock(&nvfp_res_mutex);
+}
+
+typedef void *(*nvfp_rescreate_fn)(void *, void *, void *, void *, void *, void *);
+static nvfp_rescreate_fn nvfp_orig_rescreate;
+
+static void *nvfp_hook_rescreate(void *a, void *b, void *c, void *d, void *e, void *f)
+{
+    void *r = nvfp_orig_rescreate(a, b, c, d, e, f);
+
+    nvfp_res_record(r);
+    return r;
+}
+
+typedef void (*nvfp_resrelease_fn)(void *);
+static nvfp_resrelease_fn nvfp_orig_resrelease;
+static long (*p_CFGetRetainCount)(const void *);
+
+/* IOAccelResourceRelease() drops one reference (it is CFRelease()); the
+ * resource is freed only when the last one goes, so it leaves the table then. */
+static void nvfp_hook_resrelease(void *res)
+{
+    if (NVFP_PTR_OK(res) && p_CFGetRetainCount && p_CFGetRetainCount(res) <= 1)
+        nvfp_res_forget(res);
+    nvfp_orig_resrelease(res);
+}
+
+/* The buffer must be bound to GL_COPY_READ_BUFFER (its resource created by an
+ * earlier draw). shared = CGLGetShareGroup(current context);
+ * gfxFindGFXBufferForName gives the shared buffer entry, whose first pointer is
+ * the plugin GLD buffer; its per-buffer kernel data (+0x10) holds the
+ * IOAccelResource, whose read-only client-shared private word 2 is the GPU
+ * address. The resource is validated against the table before its address is
+ * used. */
+static int nvfp_buffer_va_for_host_name(unsigned int host_name, uint64_t *va, uint64_t *size)
+{
+    CGLContextObj ctx = CGLGetCurrentContext();
+    void *shared, *gfxbuf, *gld, *pbd, *res;
+
+    if (!ctx || !host_name)
+        return 0;
+    if (!(shared = CGLGetShareGroup(ctx)))
+        return 0;
+    if (!(gfxbuf = p_gfxFindGFXBufferForName(shared, host_name)))
+        return 0;
+    gld = *(void **)gfxbuf;
+    if (!NVFP_PTR_OK(gld))
+        return 0;
+    pbd = *(void **)((char *)gld + 0x10);
+    if (!NVFP_PTR_OK(pbd))
+        return 0;
+    res = *(void **)pbd;
+    if (!NVFP_PTR_OK(res))
+        return 0;
+    return nvfp_res_lookup(res, va, size);
+}
+
+/* ------------------------------------------------------------------ */
+/* Installation.                                                      */
+/* ------------------------------------------------------------------ */
+
+static int nvfp_enabled;
+static pthread_once_t nvfp_once = PTHREAD_ONCE_INIT;
+
+/* Rebinds an import of "symbol" in the driver and, if present, Mercury. */
+static int nvfp_rebind_both(const struct nvfp_image *drv, const struct nvfp_image *merc,
+        int have_merc, const char *symbol, void *replacement)
+{
+    int n = nvfp_rebind_import(drv->mh, drv->slide, symbol, replacement);
+
+    if (have_merc)
+        n += nvfp_rebind_import(merc->mh, merc->slide, symbol, replacement);
+    return n;
+}
+
+/* Installs the fast path once per process: the private-framework helpers are
+ * resolved, the assembler is located (nvfp_find_assembler()) and inline-hooked,
+ * and the driver's and Mercury's IOAccelResource create/release imports are
+ * rebound so every GPU resource's address is tracked. A failure leaves nothing
+ * rebound and the fast path off. No work runs on the GPU here. */
+static void nvfp_install_once(void)
+{
+    struct nvfp_image drv, merc;
+    void *create, *release, *asm_fn;
+    int have_merc;
+
+    if (getenv("WINESKIN_NO_NV_FASTPATH"))
+    {
+        TRACE("Disabled by WINESKIN_NO_NV_FASTPATH.\n");
+        return;
+    }
+    if (!(p_gfxFindGFXBufferForName = dlsym(RTLD_DEFAULT, "gfxFindGFXBufferForName"))
+            || !(p_IOAccelResourceGetClientSharedPrivate = dlsym(RTLD_DEFAULT,
+            "IOAccelResourceGetClientSharedPrivate"))
+            || !(create = dlsym(RTLD_DEFAULT, "IOAccelResourceCreate"))
+            || !(release = dlsym(RTLD_DEFAULT, "IOAccelResourceRelease"))
+            || !(p_CFGetRetainCount = dlsym(RTLD_DEFAULT, "CFGetRetainCount")))
+    {
+        TRACE("The private GPU helpers are not available; fast path off.\n");
+        return;
+    }
+    /* The non-Tesla GeForce GL bundle; a Tesla, AMD or Intel GPU has no such
+     * image loaded and the fast path stays off. */
+    if (!nvfp_find_image("GeForceGLDriver", &drv))
+    {
+        TRACE("No GeForceGLDriver image; fast path off.\n");
+        return;
+    }
+    if (!(asm_fn = nvfp_find_assembler(&drv)))
+    {
+        TRACE("Assembler not located; fast path off.\n");
+        return;
+    }
+    have_merc = nvfp_find_image("libGPUSupportMercury", &merc);
+    nvfp_orig_rescreate = create;
+    nvfp_orig_resrelease = release;
+    if (!nvfp_rebind_both(&drv, &merc, have_merc, "_IOAccelResourceCreate", (void *)nvfp_hook_rescreate))
+    {
+        TRACE("IOAccelResourceCreate not imported; fast path off.\n");
+        return;
+    }
+    nvfp_rebind_both(&drv, &merc, have_merc, "_IOAccelResourceRelease", (void *)nvfp_hook_resrelease);
+    if (!nvfp_inline_hook(asm_fn, 13, (void *)nvfp_hook_assemble, (void **)&nvfp_orig_assemble))
+    {
+        /* Unwind the rebinding so the create/release imports call the driver's
+         * own functions again, not hooks of a path that is not installed. */
+        nvfp_rebind_both(&drv, &merc, have_merc, "_IOAccelResourceCreate", create);
+        nvfp_rebind_both(&drv, &merc, have_merc, "_IOAccelResourceRelease", release);
+        WARN("Could not hook the assembler; fast path off.\n");
+        return;
+    }
+    nvfp_enabled = 1;
+    TRACE("NVIDIA pixel-shader UAV fast path enabled.\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Unix entry points (called from the PE side through WINE_UNIX_CALL). */
+/* ------------------------------------------------------------------ */
+
+NTSTATUS nv_fastpath_init(void *args)
+{
+    struct wined3d_nv_fastpath_init_params *params = args;
+
+    pthread_once(&nvfp_once, nvfp_install_once);
+    params->enabled = nvfp_enabled;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS nv_fastpath_buffer_va(void *args)
+{
+    struct wined3d_nv_fastpath_va_params *params = args;
+    GLint host_name = 0;
+    uint64_t va = 0, size = 0;
+
+    params->ok = 0;
+    if (!nvfp_enabled)
+        return STATUS_SUCCESS;
+    /* The caller has bound the buffer to GL_COPY_READ_BUFFER; read the host
+     * OpenGL's name for it, as the GPU-address chain is keyed by that name. */
+    glGetIntegerv(GL_COPY_READ_BUFFER_BINDING, &host_name);
+    if (host_name && nvfp_buffer_va_for_host_name((unsigned int)host_name, &va, &size))
+    {
+        params->va = va;
+        params->size = size;
+        params->ok = 1;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS nv_fastpath_register_program(void *args)
+{
+    struct wined3d_nv_fastpath_register_params *params = args;
+    const char *body = (const char *)(uintptr_t)params->body;
+
+    if (nvfp_enabled)
+        nvfp_program_register(params->id, body);
+    return STATUS_SUCCESS;
+}
+
+#endif /* __APPLE__ */

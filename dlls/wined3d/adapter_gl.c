@@ -146,6 +146,7 @@ static const struct wined3d_extension_map gl_extension_map[] =
     {"GL_ARB_texture_multisample",          ARB_TEXTURE_MULTISAMPLE       },
     {"GL_ARB_texture_non_power_of_two",     ARB_TEXTURE_NON_POWER_OF_TWO  },
     {"GL_ARB_texture_query_levels",         ARB_TEXTURE_QUERY_LEVELS      },
+    {"GL_ARB_texture_query_lod",            ARB_TEXTURE_QUERY_LOD         }, /* WINESKIN */
     {"GL_ARB_texture_rg",                   ARB_TEXTURE_RG                },
     {"GL_ARB_texture_rgb10_a2ui",           ARB_TEXTURE_RGB10_A2UI        },
     {"GL_ARB_texture_storage",              ARB_TEXTURE_STORAGE           },
@@ -4868,6 +4869,7 @@ static void wined3d_sampler_gl_destroy_object(void *object)
     struct wined3d_sampler_gl *sampler_gl = object;
     const struct wined3d_gl_info *gl_info;
     struct wined3d_context *context;
+    unsigned int i; /* WINESKIN */
 
     TRACE("sampler_gl %p.\n", sampler_gl);
 
@@ -4879,6 +4881,8 @@ static void wined3d_sampler_gl_destroy_object(void *object)
         GL_EXTCALL(glDeleteSamplers(1, &sampler_gl->name));
         if (sampler_gl->skip_decode_name) /* WINESKIN */
             GL_EXTCALL(glDeleteSamplers(1, &sampler_gl->skip_decode_name));
+        for (i = 0; i < sampler_gl->min_lod_name_count; ++i) /* WINESKIN */
+            GL_EXTCALL(glDeleteSamplers(1, &sampler_gl->min_lod_names[i].name));
         context_release(context);
     }
 
@@ -5209,6 +5213,14 @@ static BOOL wined3d_adapter_gl_init(struct wined3d_adapter_gl *adapter_gl,
         return FALSE;
     }
     wined3d_gl_filter_install(gl_info); /* WINESKIN: see gl_filter.c */
+
+    /* WINESKIN: without ARB_shader_image_load_store, a pixel shader's buffer
+     * unordered-access-view stores and atomics can still run through the NVIDIA
+     * assembler hook (nv_fastpath.c, glsl_shader.c). It installs wherever the
+     * GeForce GL driver and its assembler are found, unless
+     * WINESKIN_NO_NV_FASTPATH is set; no GPU work runs to decide it. */
+    if (!gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE])
+        gl_info->nv_fastpath = wined3d_nv_fastpath_available();
 
     for (unsigned int i = 0; i < ARRAY_SIZE(required_extensions); ++i)
     {

@@ -1716,8 +1716,11 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
 
     if (!(dst_texture->resource.access & WINED3D_RESOURCE_ACCESS_GPU))
         dst_location = dst_texture->resource.map_binding;
+    /* WINESKIN: a raw copy between multisample textures of one sample count copies their samples, into
+     * the destination's multisample location (texture2d_blt_fbo()). */
     else if (dst_texture->resource.multisample_type != WINED3D_MULTISAMPLE_NONE
-            && (scale || convert || !wined3d_is_colour_blit(blit_op)))
+            && (scale || convert || !wined3d_is_colour_blit(blit_op))
+            && (blit_op != WINED3D_BLIT_OP_RAW_BLIT || scale || resolve))
         dst_location = WINED3D_LOCATION_RB_RESOLVED;
     else
         dst_location = dst_texture->resource.draw_binding;

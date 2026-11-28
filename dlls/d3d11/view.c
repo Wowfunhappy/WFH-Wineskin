@@ -1889,6 +1889,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_shader_resource_view_GetPrivateData(ID3D1
 /* WINESKIN: see d3d11_shader_resource_view_SetPrivateData(). */
 static const GUID wineskin_component_mapping_guid =
         {0x5d0c8f2e, 0x3b71, 0x4c5a, {0x9e, 0x44, 0x1a, 0x6f, 0x0b, 0xd2, 0x77, 0x31}};
+static const GUID wineskin_min_lod_guid =
+        {0x7c3e91a4, 0x2d58, 0x4f0b, {0x8a, 0x61, 0x3e, 0x9d, 0x14, 0xc2, 0x55, 0x08}};
 
 static HRESULT STDMETHODCALLTYPE d3d11_shader_resource_view_SetPrivateData(ID3D11ShaderResourceView *iface,
         REFGUID guid, UINT data_size, const void *data)
@@ -1902,6 +1904,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_shader_resource_view_SetPrivateData(ID3D1
      * frontend sets them. */
     if (IsEqualGUID(guid, &wineskin_component_mapping_guid) && data_size == 4 && data)
         wined3d_shader_resource_view_set_component_mapping(view->wined3d_view, data);
+    /* WINESKIN: a float under this GUID is the view's minimum level of detail
+     * (wined3d_shader_resource_view_set_min_lod()), Direct3D 12's ResourceMinLODClamp. */
+    if (IsEqualGUID(guid, &wineskin_min_lod_guid) && data_size == sizeof(float) && data)
+        wined3d_shader_resource_view_set_min_lod(view->wined3d_view, *(const float *)data);
 
     return d3d_set_private_data(&view->private_store, guid, data_size, data);
 }

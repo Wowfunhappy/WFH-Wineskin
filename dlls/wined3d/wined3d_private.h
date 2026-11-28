@@ -1181,6 +1181,11 @@ struct wined3d_shader_reg_maps
     DWORD uav_store_mode : 2;
     DWORD uav_store_idx : 3;
     DWORD primitive_id_input : 1; /* WINESKIN: a pixel shader reads the primitive ID. */
+    /* WINESKIN: the shader has a loop or a discard, so the NVIDIA fast path's
+     * splice (which performs the marked buffer stores and atomics once at the
+     * program's end) would run a looped operation only once or drop one before
+     * a discard; such a shader keeps the storeless path (nv_fastpath.c). */
+    DWORD nvfp_flow_unsafe : 1;
     uint32_t uav_store_layers;
 
     DWORD clip_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */
@@ -1204,6 +1209,7 @@ struct wined3d_shader_reg_maps
     DWORD viewport_array : 1;
     DWORD sample_mask    : 1;
     DWORD stencil_ref    : 1;
+    DWORD sample_pos     : 1; /* WINESKIN */
 
     DWORD rt_mask; /* Used render targets, 32 max. */
 
@@ -1214,6 +1220,10 @@ struct wined3d_shader_reg_maps
     struct wined3d_shader_tgsm *tgsm;
     SIZE_T tgsm_capacity;
     unsigned int tgsm_count;
+
+    /* WINESKIN: the switches, the first 64 in the order of the shader's code, that the GLSL backend writes
+     * as a loop (shader_glsl_switch()) */
+    UINT64 written_switches;
 };
 
 /* WINESKIN: whether a GLSL shader reads resource "idx" as texels of four 32-bit words (see
@@ -3878,6 +3888,7 @@ struct wined3d_cs
     HANDLE thread;
     DWORD thread_id;
     BOOL serialize_commands;
+    unsigned int command_lock_depth; /* WINESKIN: see wined3d_cs_command_lock() */
 
     struct wined3d_cs_queue queue[WINED3D_CS_QUEUE_COUNT];
     size_t data_size, start, end;
@@ -4211,6 +4222,9 @@ struct wined3d_shader_resource_view
     /* WINESKIN: the mapping is set on the view's own OpenGL texture (gl_view.name), which only it uses. */
     bool component_mapping_applied;
     uint8_t component_mapping[4];
+    /* WINESKIN: the lowest level of detail sampling reads, a level of the resource; see
+     * wined3d_shader_resource_view_set_min_lod(). */
+    float min_lod;
 };
 
 void wined3d_shader_resource_view_cleanup(struct wined3d_shader_resource_view *view);
@@ -4492,6 +4506,7 @@ struct wined3d_pixel_shader
     unsigned int color0_reg;
 
     BOOL force_early_depth_stencil;
+    BOOL sample_position; /* WINESKIN: SV_Position has sample interpolation. */
     enum wined3d_shader_register_type depth_output;
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
 };
@@ -5351,5 +5366,9 @@ static inline bool wined3d_map_persistent(void)
 #define WINED3D_OPENGL_WINDOW_CLASS_NAME "WineD3D_OpenGL"
 
 extern CRITICAL_SECTION wined3d_command_cs;
+/* WINESKIN: see wined3d_cs_command_lock() */
+extern LONG wined3d_gl_workers;
+extern LONG wined3d_gl_worker_waiting;
+void wined3d_cs_begin_gl_worker(struct wined3d_cs *cs);
 
 #endif

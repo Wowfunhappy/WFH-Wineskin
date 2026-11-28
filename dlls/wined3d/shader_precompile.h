@@ -774,6 +774,31 @@ static GLuint precompile_create_fbo(const struct wined3d_gl_info *gl_info, unsig
  * goes), and last the file's other sources compiled one by one. A window needs
  * its thread to answer messages, so the thread looks at its queue between
  * programs and shaders and is gone when the list is done. */
+/* The worker makes its OpenGL calls holding wined3d_command_cs, between the command stream thread's
+ * operations (wined3d_cs_command_lock()): it takes the lock when the command stream thread doesn't hold it,
+ * so that the worker only uses the time that thread leaves; FALSE when the device stops first, whose thread
+ * holds the lock and waits for the worker. */
+static BOOL precompile_gl_lock(void)
+{
+    InterlockedExchange(&wined3d_gl_worker_waiting, 1);
+    while (!TryEnterCriticalSection(&wined3d_command_cs))
+    {
+        if (precompile.stop)
+        {
+            InterlockedExchange(&wined3d_gl_worker_waiting, 0);
+            return FALSE;
+        }
+        Sleep(1);
+    }
+    InterlockedExchange(&wined3d_gl_worker_waiting, 0);
+    return TRUE;
+}
+
+static void precompile_gl_unlock(void)
+{
+    LeaveCriticalSection(&wined3d_command_cs);
+}
+
 static DWORD WINAPI precompile_thread(void *arg)
 {
     const struct wined3d_gl_info *gl_info = precompile.gl_info;
@@ -784,6 +809,7 @@ static DWORD WINAPI precompile_thread(void *arg)
     HGLRC ctx = NULL;
     HDC dc = NULL;
     HWND window;
+    BOOL locked = FALSE;
     MSG msg;
 
     SetThreadDescription(GetCurrentThread(), L"wined3d_shader_precompile");
@@ -804,6 +830,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         TRACE_(d3d_perf)("Failed to set pixel format %d, error %lu.\n", precompile.pixel_format, GetLastError());
         goto done;
     }
+    if (!(locked = precompile_gl_lock()))
+        goto done;
     if (!(ctx = context_create_wgl_attribs(gl_info, dc, precompile.share_ctx)) || !wglMakeCurrent(dc, ctx))
     {
         ERR("Failed to create the shader precompile context, error %lu.\n", GetLastError());
@@ -825,6 +853,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         fbo[0] = precompile_create_fbo(gl_info, 0);
         GL_EXTCALL(glGenVertexArrays(1, &vao));
     }
+    precompile_gl_unlock();
+    locked = FALSE;
     for (i = 0; i < precompile.programs_loaded && !precompile.stop; ++i)
     {
         struct precompile_program_data data;
@@ -834,6 +864,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         LeaveCriticalSection(&precompile_cs);
         if (data.samples > 1 && data.samples != samples)
             continue;
+        if (!(locked = precompile_gl_lock()))
+            break;
 #ifndef _WIN64
         if (!(i & 31) && precompile_space_low() && !precompile_evict(gl_info))
         {
@@ -843,13 +875,20 @@ static DWORD WINAPI precompile_thread(void *arg)
 #endif
         if (precompile_warm_program(gl_info, &data, fbo, vao, &compiled))
             ++warmed;
+        precompile_gl_unlock();
+        locked = FALSE;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
             DispatchMessageW(&msg);
     }
-    if (vao)
+    if (vao && (locked || (locked = precompile_gl_lock())))
     {
         GL_EXTCALL(glDeleteVertexArrays(1, &vao));
         GL_EXTCALL(glDeleteFramebuffers(fbo[1] ? 2 : 1, fbo));
+    }
+    if (locked)
+    {
+        precompile_gl_unlock();
+        locked = FALSE;
     }
     QueryPerformanceCounter(&now);
     TRACE_(d3d_perf)("Drew with %u of %u programs in %u ms.\n", warmed, precompile.programs_loaded,
@@ -862,6 +901,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         GLenum type;
         GLuint id;
 
+        if (!(locked = precompile_gl_lock()))
+            break;
 #ifndef _WIN64
         if (!(i & 31) && precompile_space_low() && !precompile_evict(gl_info))
         {
@@ -874,6 +915,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         if (entry->state != PRECOMPILE_PENDING)
         {
             LeaveCriticalSection(&precompile_cs);
+            precompile_gl_unlock();
+            locked = FALSE;
             continue;
         }
         entry->state = PRECOMPILE_BUSY;
@@ -890,10 +933,18 @@ static DWORD WINAPI precompile_thread(void *arg)
         entry->state = id ? PRECOMPILE_READY : PRECOMPILE_DONE;
         SetEvent(precompile.progress);
         LeaveCriticalSection(&precompile_cs);
+        precompile_gl_unlock();
+        locked = FALSE;
         if (id) ++compiled; else ++failed;
 
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
             DispatchMessageW(&msg);
+    }
+
+    if (locked)
+    {
+        precompile_gl_unlock();
+        locked = FALSE;
     }
 
     QueryPerformanceCounter(&now);
@@ -928,14 +979,23 @@ static DWORD WINAPI precompile_thread(void *arg)
             save_use_file();
             LeaveCriticalSection(&precompile_cs);
         }
-        if (precompile_space_low() && (count = precompile_evict(gl_info)))
-            TRACE_(d3d_perf)("Little address space is left: gave up %u compiled shaders.\n", count);
+        if (precompile_space_low() && precompile_gl_lock())
+        {
+            if ((count = precompile_evict(gl_info)))
+                TRACE_(d3d_perf)("Little address space is left: gave up %u compiled shaders.\n", count);
+            precompile_gl_unlock();
+        }
     }
 #endif
 
 done:
+    /* without the lock when the device stops: its thread waits for this one meanwhile */
+    if (!locked)
+        locked = precompile_gl_lock();
     wglMakeCurrent(NULL, NULL);
     if (ctx) wglDeleteContext(ctx);
+    if (locked)
+        precompile_gl_unlock();
     if (dc) ReleaseDC(window, dc);
     if (window) DestroyWindow(window);
 
@@ -948,6 +1008,7 @@ done:
     }
     SetEvent(precompile.progress);
     LeaveCriticalSection(&precompile_cs);
+    InterlockedDecrement(&wined3d_gl_workers);
     return 0;
 }
 
@@ -976,11 +1037,18 @@ static void precompile_start(const struct wined3d_gl_info *gl_info)
         precompile.share_ctx = context_gl->gl_ctx;
         precompile.pixel_format = context_gl->pixel_format;
     }
+    /* while the worker exists, the command stream thread holds wined3d_command_cs for its OpenGL calls,
+     * starting with this operation's */
+    if (context_gl && precompile.share_ctx && precompile.pixel_format)
+        wined3d_cs_begin_gl_worker(context_gl->c.device->cs);
     if (!precompile.share_ctx || !precompile.pixel_format
             || !(precompile.progress = CreateEventW(NULL, TRUE, FALSE, NULL))
             || !(precompile.thread = CreateThread(NULL, 0, precompile_thread, NULL, 0, NULL)))
     {
         unsigned int i;
+
+        if (context_gl && precompile.share_ctx && precompile.pixel_format)
+            InterlockedDecrement(&wined3d_gl_workers);
 
         ERR("Not precompiling shaders, error %lu.\n", GetLastError());
         TRACE_(d3d_perf)("Not precompiling shaders: context %p, pixel format %d, error %lu.\n",

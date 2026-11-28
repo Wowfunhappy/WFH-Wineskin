@@ -526,6 +526,18 @@ static inline void wined3d_context_gl_set_fbo_key_for_render_target(const struct
     struct wined3d_resource *resource = render_target->resource;
     struct wined3d_texture_gl *texture_gl;
 
+    /* WINESKIN: a render target that is only a GL object, with no wined3d
+     * resource behind it (the NVIDIA fast path's throwaway colour target,
+     * nvfp_dummy_rt). */
+    if (!resource && render_target->gl_view.name)
+    {
+        key->objects[idx].object = render_target->gl_view.name;
+        key->objects[idx].target = render_target->gl_view.target;
+        key->objects[idx].level = 0;
+        key->objects[idx].layer = 0;
+        return;
+    }
+
     if (!resource || resource->format->id == WINED3DFMT_NULL || resource->type == WINED3D_RTYPE_BUFFER)
     {
         if (resource && resource->type == WINED3D_RTYPE_BUFFER)
@@ -1415,6 +1427,10 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
 
         if (context_gl->blit_vbo)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
+        if (context_gl->nvfp_dummy_rt) /* WINESKIN: nv_fastpath.c */
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->nvfp_dummy_rt);
+        gl_info->gl_ops.gl.p_glDeleteTextures(ARRAY_SIZE(context_gl->nvfp_counter_tex),
+                context_gl->nvfp_counter_tex); /* WINESKIN: names 0 are ignored */
         if (context_gl->upload_pbo) /* WINESKIN */
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbo));
         wined3d_context_gl_so_emu_cleanup(context_gl); /* WINESKIN */
@@ -3609,6 +3625,16 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         color_location = WINED3D_LOCATION_TEXTURE_RGB;
         rt_mask = 1;
     }
+    /* WINESKIN: a fast-path buffer-UAV pixel shader with no render target of
+     * its own draws into the throwaway colour target (nv_fastpath.c). */
+    else if (context_gl->ps_nvfp_dummy_rt && context_gl->nvfp_dummy_rt)
+    {
+        context_gl->blit_targets[0].gl_view.name = context_gl->nvfp_dummy_rt;
+        context_gl->blit_targets[0].gl_view.target = GL_TEXTURE_2D;
+        context_gl->blit_targets[0].layer_count = 1;
+        color_location = WINED3D_LOCATION_TEXTURE_RGB;
+        rt_mask = 1;
+    }
 
     wined3d_context_gl_apply_fbo_state(context_gl, GL_FRAMEBUFFER, context_gl->blit_targets, &ds_info,
             color_location, fb->depth_stencil ? fb->depth_stencil->resource->draw_binding : 0);
@@ -4168,6 +4194,34 @@ static void context_gl_load_shader_resources(struct wined3d_context_gl *context_
     }
 }
 
+/* WINESKIN: the framebuffer of a compute shader's draws (glsl_cs_ps.h): "count" colour targets, drawn
+ * to in order, and no depth buffer. Context activation is done by the caller. */
+void wined3d_context_gl_apply_fbo_state_targets(struct wined3d_context_gl *context_gl,
+        const struct wined3d_rendertarget_info *targets, unsigned int count)
+{
+    struct wined3d_rendertarget_info ds_info = {{0}};
+    uint32_t rt_mask = (1u << count) - 1, *cur_mask;
+
+    memset(context_gl->blit_targets, 0, sizeof(context_gl->blit_targets));
+    memcpy(context_gl->blit_targets, targets, count * sizeof(*targets));
+    wined3d_context_gl_apply_fbo_state(context_gl, GL_FRAMEBUFFER, context_gl->blit_targets, &ds_info,
+            WINED3D_LOCATION_TEXTURE_RGB, 0);
+    cur_mask = context_gl->current_fbo ? &context_gl->current_fbo->rt_mask : &context_gl->draw_buffers_mask;
+    if (rt_mask != *cur_mask)
+    {
+        wined3d_context_gl_apply_draw_buffers(context_gl, rt_mask);
+        *cur_mask = rt_mask;
+    }
+    context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
+}
+
+/* WINESKIN: the constant buffers and resource views of a compute shader drawn as a fragment shader
+ * (glsl_cs_ps.h). Context activation is done by the caller. */
+void wined3d_context_gl_load_compute_resources(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    context_gl_load_shader_resources(context_gl, state, 1u << WINED3D_SHADER_TYPE_COMPUTE);
+}
+
 static void context_gl_load_unordered_access_resources(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views)
 {
@@ -4215,6 +4269,86 @@ static void context_gl_load_unordered_access_resources(struct wined3d_context_gl
     }
 }
 
+/* WINESKIN: whether this draw's pixel shader writes a buffer unordered access
+ * view through the NVIDIA fast path (nv_fastpath.c) and has no render target or
+ * depth buffer of its own: it needs a throwaway colour attachment so the
+ * fragment stage runs (wined3d_context_gl_ensure_nvfp_dummy_rt). */
+static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    bool has_buffer_uav = false;
+    unsigned int i;
+
+    if (!context_gl->gl_info->nv_fastpath || !ps)
+        return false;
+    if (state->fb.depth_stencil)
+        return false;
+    for (i = 0; i < ARRAY_SIZE(state->fb.render_targets); ++i)
+        if (state->fb.render_targets[i])
+            return false;
+    for (i = 0; i < ARRAY_SIZE(ps->reg_maps.uav_resource_info); ++i)
+        if (ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER)
+            has_buffer_uav = true;
+    return has_buffer_uav;
+}
+
+/* WINESKIN: the throwaway colour texture for a no-render-target fast-path draw,
+ * grown to cover the viewport. Returns its GL name, or 0 on failure (the draw,
+ * which has no other attachment, is then skipped). STATE_FRAMEBUFFER is invalidated
+ * when the texture is (re)created so the framebuffer re-binds it. */
+static GLuint wined3d_context_gl_ensure_nvfp_dummy_rt(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int width = 1, height = 1, limit = gl_info->limits.texture_size;
+    GLenum error;
+
+    for (unsigned int i = 0; i < state->viewport_count; ++i)
+    {
+        double right = (double)state->viewports[i].x + state->viewports[i].width;
+        double bottom = (double)state->viewports[i].y + state->viewports[i].height;
+
+        /* The viewport bounds the fragments produced; the attachment clips to
+         * its own size, so it must cover the viewport, up to the texture limit. */
+        if (right > width)
+            width = right >= limit ? limit : (unsigned int)right + ((double)(unsigned int)right < right);
+        if (bottom > height)
+            height = bottom >= limit ? limit : (unsigned int)bottom + ((double)(unsigned int)bottom < bottom);
+    }
+    if (context_gl->nvfp_dummy_rt && width <= context_gl->nvfp_dummy_rt_width
+            && height <= context_gl->nvfp_dummy_rt_height)
+        return context_gl->nvfp_dummy_rt;
+
+    if (!context_gl->nvfp_dummy_rt)
+        gl_info->gl_ops.gl.p_glGenTextures(1, &context_gl->nvfp_dummy_rt);
+    if (!context_gl->nvfp_dummy_rt)
+        return 0;
+    /* Binds on the active unit; the shader-resource bindings are invalidated so
+     * the unit is restored for the next draw. */
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, context_gl->nvfp_dummy_rt);
+    context_invalidate_state(&context_gl->c, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
+    /* An unsigned-integer format: the sentinel fragment output at location 0 is
+     * a uvec4, so the attachment there must be integer too. The contents are
+     * discarded, so the 8-bit components do not matter. */
+    while (gl_info->gl_ops.gl.p_glGetError());
+    gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8UI, width, height, 0,
+            GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, NULL);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    if ((error = gl_info->gl_ops.gl.p_glGetError()))
+    {
+        WARN("Could not size the fast-path dummy render target %ux%u, error %#x.\n", width, height, error);
+        context_gl->nvfp_dummy_rt_width = context_gl->nvfp_dummy_rt_height = 0;
+        return 0;
+    }
+    context_gl->nvfp_dummy_rt_width = width;
+    context_gl->nvfp_dummy_rt_height = height;
+    context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
+    return context_gl->nvfp_dummy_rt;
+}
+
 static void context_gl_load_stream_output_buffers(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
@@ -4251,10 +4385,32 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
 
     context->uses_fbo_attached_resources = 0;
 
+    /* WINESKIN: a fast-path pixel shader that writes a buffer unordered access
+     * view with no render target of its own draws into a throwaway colour
+     * target (nv_fastpath.c), so the fragment stage runs. The flag follows the
+     * draw; its change invalidates the framebuffer, which binds or drops that
+     * target (context_state_fb). */
+    if (wined3d_ps_needs_nvfp_dummy_rt(context_gl, state))
+    {
+        if (!wined3d_context_gl_ensure_nvfp_dummy_rt(context_gl, state))
+            return FALSE;
+        if (!context_gl->ps_nvfp_dummy_rt)
+        {
+            context_gl->ps_nvfp_dummy_rt = true;
+            context_invalidate_state(context, STATE_FRAMEBUFFER);
+        }
+    }
+    else if (context_gl->ps_nvfp_dummy_rt)
+    {
+        context_gl->ps_nvfp_dummy_rt = false;
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+    }
+
     /* WINESKIN: upstream's condition:
     if (!have_framebuffer_attachment(gl_info->limits.buffers, fb->render_targets, fb->depth_stencil)) */
     if (!have_framebuffer_attachment(gl_info->limits.buffers, fb->render_targets, fb->depth_stencil)
-            && !wined3d_state_uses_uav_store(state, context->d3d_info))
+            && !wined3d_state_uses_uav_store(state, context->d3d_info)
+            && !context_gl->ps_nvfp_dummy_rt)
     {
         if (!gl_info->supported[ARB_FRAMEBUFFER_NO_ATTACHMENTS])
         {
@@ -4427,6 +4583,11 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         wined3d_glsl_load_ps_pool(context_gl, state);
         context_gl->ps_pool_dirty = false;
     }
+    /* WINESKIN: the fast path's buffer unordered-access-view bases, resolved
+     * while the views were bound, go to the program just selected for the draw
+     * (nv_fastpath.c, wined3d_glsl_upload_nvfp_bases()). */
+    if (gl_info->nv_fastpath && context->uses_uavs)
+        wined3d_glsl_upload_nvfp_bases(context_gl);
     context->shader_update_mask &= 1u << WINED3D_SHADER_TYPE_COMPUTE;
     context->constant_update_mask = 0;
 
@@ -4690,10 +4851,11 @@ void dispatch_compute(struct wined3d_device *device, const struct wined3d_state 
 
     if (!gl_info->supported[ARB_COMPUTE_SHADER])
     {
-        /* WINESKIN: the dispatch runs on OpenCL (cl_compute.c). */
+        /* WINESKIN: the dispatch runs as draws (glsl_cs_ps.h) or on OpenCL (cl_compute.c). */
         if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
             wined3d_gl_frame_dump_dispatch(context_gl, state, parameters, false);
-        if (wined3d_cl_dispatch_compute(context_gl, state, parameters))
+        if (wined3d_glsl_dispatch_as_draw(context_gl, state, parameters)
+                || wined3d_cl_dispatch_compute(context_gl, state, parameters))
         {
             if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
                 wined3d_gl_frame_dump_dispatch(context_gl, state, parameters, true);

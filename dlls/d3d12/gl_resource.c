@@ -918,6 +918,7 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
     {
         for (cursor = &device->buffers; *cursor; cursor = &(*cursor)->next)
             if (*cursor == resource) { *cursor = resource->next; break; }
+        memset(device->buffer_lookup, 0, sizeof(device->buffer_lookup));
     }
     if (!ref && resource->texture_slot) --resource->texture_slot->users;
     if (!ref && resource->memory == &resource->own_memory) cpu_memory_cleanup(device, &resource->own_memory);
@@ -946,6 +947,7 @@ static void register_buffer(struct gl_resource *resource)
     EnterCriticalSection(&resource->device->mutex);
     resource->next = resource->device->buffers;
     resource->device->buffers = resource;
+    memset(resource->device->buffer_lookup, 0, sizeof(resource->device->buffer_lookup));
     LeaveCriticalSection(&resource->device->mutex);
 }
 
@@ -3426,6 +3428,26 @@ HRESULT d3d12_gl_rtv_acquire(struct d3d12_gl_device *device, D3D12_CPU_DESCRIPTO
  * Direct3D 11 layer passes them to WineD3D. */
 static const GUID component_mapping_guid =
         {0x5d0c8f2e, 0x3b71, 0x4c5a, {0x9e, 0x44, 0x1a, 0x6f, 0x0b, 0xd2, 0x77, 0x31}};
+/* A float under this GUID gives a native view its minimum level of detail
+ * (ResourceMinLODClamp); the Direct3D 11 layer passes it to WineD3D. */
+static const GUID min_lod_guid =
+        {0x7c3e91a4, 0x2d58, 0x4f0b, {0x8a, 0x61, 0x3e, 0x9d, 0x14, 0xc2, 0x55, 0x08}};
+
+/* The ResourceMinLODClamp of a texture view, 0 for other views. */
+static float srv_min_lod_clamp(const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+{
+    switch (desc->ViewDimension)
+    {
+        case D3D12_SRV_DIMENSION_TEXTURE1D: return desc->Texture1D.ResourceMinLODClamp;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: return desc->Texture1DArray.ResourceMinLODClamp;
+        case D3D12_SRV_DIMENSION_TEXTURE2D: return desc->Texture2D.ResourceMinLODClamp;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: return desc->Texture2DArray.ResourceMinLODClamp;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: return desc->Texture3D.ResourceMinLODClamp;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: return desc->TextureCube.ResourceMinLODClamp;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: return desc->TextureCubeArray.ResourceMinLODClamp;
+        default: return 0.0f;
+    }
+}
 
 
 static HRESULT srv_desc_from_d3d12(const struct gl_resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
@@ -3594,6 +3616,7 @@ HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *device, ID3D12Resource *ifac
     ID3D11ShaderResourceView *view = NULL;
     ID3D11Resource *target;
     BOOL mapped = FALSE;
+    float min_lod;
     UINT i;
     BYTE mapping[4];
     HRESULT hr;
@@ -3687,6 +3710,12 @@ HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *device, ID3D12Resource *ifac
     }
     if (mapped && FAILED(hr = ID3D11ShaderResourceView_SetPrivateData(view,
             &component_mapping_guid, sizeof(mapping), mapping)))
+    {
+        ID3D11ShaderResourceView_Release(view);
+        return hr;
+    }
+    if (desc && (min_lod = srv_min_lod_clamp(desc)) > 0.0f && FAILED(hr = ID3D11ShaderResourceView_SetPrivateData(view,
+            &min_lod_guid, sizeof(min_lod), &min_lod)))
     {
         ID3D11ShaderResourceView_Release(view);
         return hr;
@@ -4381,15 +4410,62 @@ HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *device, ID3D12Resource
     return S_OK;
 }
 
+/* Fills "out" for "address" in "resource", whose range starts at "base" and spans "size" bytes; FALSE if the
+ * resource has neither CPU memory nor a buffer there. */
+static BOOL buffer_reference_fill(struct gl_resource *resource, UINT64 base, UINT64 size,
+        D3D12_GPU_VIRTUAL_ADDRESS address, struct d3d12_gl_buffer_reference *out)
+{
+    UINT64 offset = address - base;
+
+    memset(out, 0, sizeof(*out));
+    if (resource->heap)
+    {
+        out->owner = (IUnknown *)&resource->heap->ID3D12Heap_iface;
+        if (resource->cpu) out->cpu_data = resource->heap->memory.data + (SIZE_T)offset;
+        else out->buffer = resource->heap->buffer;
+    }
+    else
+    {
+        out->owner = (IUnknown *)&resource->ID3D12Resource_iface;
+        if (resource->cpu) out->cpu_data = resource->cpu + (SIZE_T)offset;
+        else out->buffer = resource->buffer;
+    }
+    if (!out->cpu_data && !out->buffer)
+    {
+        memset(out, 0, sizeof(*out));
+        return FALSE;
+    }
+    out->offset = offset;
+    out->size = size - offset;
+    out->storage = resource->storage;
+    IUnknown_AddRef(out->owner);
+    return TRUE;
+}
+
+/* The buffer is the first of the device's buffers whose range has the address: a placed buffer's range is
+ * its heap's. Ranges found recently are looked up first (struct d3d12_gl_device's buffer_lookup); the
+ * buffers a range is found in all give the same reference. */
 HRESULT d3d12_gl_buffer_reference_acquire_aligned(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
         UINT alignment, struct d3d12_gl_buffer_reference *out)
 {
     struct gl_resource *resource;
-    UINT64 base, size, offset;
+    UINT64 base, size;
     HRESULT hr = E_INVALIDARG;
+    UINT i;
     memset(out, 0, sizeof(*out));
     if (!address || !alignment || address % alignment) return E_INVALIDARG;
     EnterCriticalSection(&device->mutex);
+    for (i = 0; i < ARRAY_SIZE(device->buffer_lookup); ++i)
+    {
+        if (!(resource = device->buffer_lookup[i].resource)) break;
+        if (address - device->buffer_lookup[i].base >= device->buffer_lookup[i].size) continue;
+        if (buffer_reference_fill(resource, device->buffer_lookup[i].base, device->buffer_lookup[i].size, address, out))
+        {
+            LeaveCriticalSection(&device->mutex);
+            return S_OK;
+        }
+        break;
+    }
     for (resource = device->buffers; resource; resource = resource->next)
     {
         if (resource->heap)
@@ -4403,28 +4479,12 @@ HRESULT d3d12_gl_buffer_reference_acquire_aligned(struct d3d12_gl_device *device
             size = resource->desc.Width;
         }
         if (address < base || address - base >= size) continue;
-        offset = address - base;
-        if (resource->heap)
-        {
-            out->owner = (IUnknown *)&resource->heap->ID3D12Heap_iface;
-            if (resource->cpu) out->cpu_data = resource->heap->memory.data + (SIZE_T)offset;
-            else out->buffer = resource->heap->buffer;
-        }
-        else
-        {
-            out->owner = (IUnknown *)&resource->ID3D12Resource_iface;
-            if (resource->cpu) out->cpu_data = resource->cpu + (SIZE_T)offset;
-            else out->buffer = resource->buffer;
-        }
-        if (!out->cpu_data && !out->buffer)
-        {
-            memset(out, 0, sizeof(*out));
-            continue;
-        }
-        out->offset = offset;
-        out->size = size - offset;
-        out->storage = resource->storage;
-        IUnknown_AddRef(out->owner);
+        if (!buffer_reference_fill(resource, base, size, address, out)) continue;
+        memmove(&device->buffer_lookup[1], &device->buffer_lookup[0],
+                sizeof(device->buffer_lookup) - sizeof(device->buffer_lookup[0]));
+        device->buffer_lookup[0].base = base;
+        device->buffer_lookup[0].size = size;
+        device->buffer_lookup[0].resource = resource;
         hr = S_OK;
         break;
     }

@@ -1367,6 +1367,19 @@ static DWORD fbo_blitter_blit(struct wined3d_blitter *blitter, enum wined3d_blit
         else
             blit_op = WINED3D_BLIT_OP_COLOR_BLIT;
     }
+    /* WINESKIN: a raw copy between multisample colour textures of one sample count and one OpenGL
+     * internal format (a typeless format and a typed one of its family) is a blit of their samples. */
+    else if (blit_op == WINED3D_BLIT_OP_RAW_BLIT && src_resource->multisample_type != WINED3D_MULTISAMPLE_NONE
+            && src_resource->multisample_type == dst_resource->multisample_type
+            && !(src_resource->format->depth_size || src_resource->format->stencil_size)
+            && !(dst_resource->format->depth_size || dst_resource->format->stencil_size)
+            && wined3d_gl_linear_internal(wined3d_gl_get_internal_format(src_resource,
+                    wined3d_format_gl(src_resource->format), false))
+            == wined3d_gl_linear_internal(wined3d_gl_get_internal_format(dst_resource,
+                    wined3d_format_gl(dst_resource->format), false)))
+    {
+        blit_op = WINED3D_BLIT_OP_COLOR_BLIT;
+    }
 
     if (!fbo_blitter_supported(blit_op, context_gl->gl_info,
             src_resource, src_location, dst_resource, dst_location))

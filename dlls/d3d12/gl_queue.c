@@ -12,6 +12,7 @@
 #include "wine/winedxgi.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "winternl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 WINE_DECLARE_DEBUG_CHANNEL(d3d12_cmd);
@@ -1911,6 +1912,14 @@ struct general_exec
     struct gl_upload_copies copies;
     struct gl_vertex_binding vertex_buffers[32];
     struct gl_index_binding index_buffer;
+    /* The Direct3D 11 index buffer bound, the offset and format it is bound with, and its view's size. */
+    ID3D11Buffer *index_d3d11;
+    UINT index_d3d11_offset, index_d3d11_size;
+    DXGI_FORMAT index_d3d11_format;
+    /* Where an indexed draw from GPU arguments reads its indices from when the index buffer is bound at an
+     * offset (general_indirect_gpu()). */
+    ID3D11Buffer *index_scratch;
+    UINT index_scratch_size;
     FLOAT blend_factor[4];
     UINT stencil_ref;
     D3D12_PRIMITIVE_TOPOLOGY topology;
@@ -2130,8 +2139,9 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
     return hr;
 }
 
+/* A draw with the given arguments, or with those at "indirect_offset" in "indirect" when that buffer is given. */
 static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UINT instances, UINT start,
-        INT base_vertex, UINT start_instance)
+        INT base_vertex, UINT start_instance, ID3D11Buffer *indirect, UINT indirect_offset)
 {
     struct d3d12_gl_general_writes writes;
     ID3D11RenderTargetView *const *rtvs;
@@ -2175,7 +2185,11 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         return hr;
     }
     if (FAILED(hr = so_begin(e, &so))) return hr;
-    if (indexed)
+    if (indirect && indexed)
+        ID3D11DeviceContext_DrawIndexedInstancedIndirect(e->context, indirect, indirect_offset);
+    else if (indirect)
+        ID3D11DeviceContext_DrawInstancedIndirect(e->context, indirect, indirect_offset);
+    else if (indexed)
         ID3D11DeviceContext_DrawIndexedInstanced(e->context, count, instances, start, base_vertex, start_instance);
     else
         ID3D11DeviceContext_DrawInstanced(e->context, count, instances, start, start_instance);
@@ -2186,7 +2200,10 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
     return S_OK;
 }
 
-static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z)
+/* A dispatch of the given thread groups, or of those at "indirect_offset" in "indirect" when that buffer is
+ * given. */
+static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z, ID3D11Buffer *indirect,
+        UINT indirect_offset)
 {
     struct d3d12_gl_general_writes writes;
     HRESULT hr;
@@ -2203,7 +2220,8 @@ static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z)
         WARN("Binding the dispatch's resources failed, hr %#lx.\n", hr);
         return hr;
     }
-    ID3D11DeviceContext_Dispatch(e->context, x, y, z);
+    if (indirect) ID3D11DeviceContext_DispatchIndirect(e->context, indirect, indirect_offset);
+    else ID3D11DeviceContext_Dispatch(e->context, x, y, z);
     d3d12_gl_general_writes_finish(e->device, &writes);
     return S_OK;
 }
@@ -2232,6 +2250,115 @@ static HRESULT general_read(struct general_exec *e, ID3D12Resource *resource, UI
 static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_command *command);
 static HRESULT general_index_buffer(struct general_exec *e, const struct gl_command *command);
 
+/* Whether a graphics pipeline's draws can take their arguments from a GPU buffer: WineD3D emulates stream
+ * output and pixel shader stores to unordered access views per draw, from arguments it knows. */
+static BOOL general_pipeline_draws_indirect(const struct d3d12_gl_general_pipeline *pipeline)
+{
+    UINT stage, i;
+
+    if (!pipeline || pipeline->compute || pipeline->stream_output) return FALSE;
+    for (stage = D3D12_GL_STAGE_VS; stage <= D3D12_GL_STAGE_PS; ++stage)
+    {
+        const struct d3d12_gl_general_stage *s = &pipeline->stages[stage];
+        for (i = 0; i < s->binding_count; ++i)
+            if (s->bindings[i].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && s->bindings[i].source != D3D12_GL_SOURCE_NONE)
+                return FALSE;
+    }
+    return TRUE;
+}
+
+/* Binds a copy of the bound index buffer's view at offset 0: an indirect draw doesn't apply the offset an
+ * index buffer is bound at. */
+static HRESULT general_index_scratch_bind(struct general_exec *e)
+{
+    D3D11_BOX box = {e->index_d3d11_offset, 0, 0, e->index_d3d11_offset + e->index_d3d11_size, 1, 1};
+    D3D11_BUFFER_DESC desc;
+    HRESULT hr;
+
+    ID3D11Buffer_GetDesc(e->index_d3d11, &desc);
+    if (!e->index_d3d11_size || e->index_d3d11_offset >= desc.ByteWidth) return E_INVALIDARG;
+    box.right = min(box.right, desc.ByteWidth);
+    if (e->index_scratch_size < box.right - box.left)
+    {
+        if (e->index_scratch) ID3D11Buffer_Release(e->index_scratch);
+        e->index_scratch = NULL;
+        e->index_scratch_size = 0;
+        memset(&desc, 0, sizeof(desc));
+        desc.ByteWidth = (box.right - box.left + 255) & ~255u;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        if (FAILED(hr = ID3D11Device_CreateBuffer(e->device->d3d11_device, &desc, NULL, &e->index_scratch))) return hr;
+        e->index_scratch_size = desc.ByteWidth;
+    }
+    ID3D11DeviceContext_CopySubresourceRegion(e->context, (ID3D11Resource *)e->index_scratch, 0, 0, 0, 0,
+            (ID3D11Resource *)e->index_d3d11, 0, &box);
+    ID3D11DeviceContext_IASetIndexBuffer(e->context, e->index_scratch, e->index_d3d11_format, 0);
+    return S_OK;
+}
+
+/* An ExecuteIndirect whose signature is a single draw or dispatch, without a count buffer, and whose arguments
+ * are in a GPU buffer draws or dispatches from that buffer, so the GPU reads the arguments: reading them back
+ * would wait for the GPU to finish everything queued before them. Returns FALSE, having done nothing, for other
+ * forms. */
+static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command *command,
+        const D3D12_COMMAND_SIGNATURE_DESC *signature, HRESULT *hr)
+{
+    const D3D12_INDIRECT_ARGUMENT_DESC *argument = &signature->pArgumentDescs[0];
+    struct d3d12_gl_buffer_reference reference = {0};
+    UINT count = command->u.indirect.max_count, size, i;
+    BOOL scratch = FALSE;
+    D3D11_BUFFER_DESC desc;
+    UINT64 extent;
+
+    if (signature->NumArgumentDescs != 1 || command->u.indirect.count) return FALSE;
+    switch (argument->Type)
+    {
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+            size = sizeof(D3D12_DISPATCH_ARGUMENTS);
+            break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+            if (!general_pipeline_draws_indirect(e->general)) return FALSE;
+            size = sizeof(D3D12_DRAW_ARGUMENTS);
+            break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+            if (!general_pipeline_draws_indirect(e->general) || !e->index_d3d11) return FALSE;
+            size = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+            scratch = !!e->index_d3d11_offset;
+            break;
+        default:
+            return FALSE;
+    }
+    if (FAILED(d3d12_gl_buffer_reference_acquire(e->device, ID3D12Resource_GetGPUVirtualAddress(
+            command->u.indirect.arguments) + command->u.indirect.argument_offset, &reference))) return FALSE;
+    extent = (UINT64)(count - 1) * signature->ByteStride + size;
+    if (reference.cpu_data || !reference.buffer || extent > reference.size || reference.offset + extent > 0xffffffffu)
+    {
+        d3d12_gl_buffer_reference_release(&reference);
+        return FALSE;
+    }
+    /* Direct3D 11 draws and dispatches from a buffer that allows indirect arguments. */
+    ID3D11Buffer_GetDesc(reference.buffer, &desc);
+    if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) || (scratch && FAILED(general_index_scratch_bind(e))))
+    {
+        d3d12_gl_buffer_reference_release(&reference);
+        return FALSE;
+    }
+    *hr = S_OK;
+    for (i = 0; i < count && SUCCEEDED(*hr); ++i)
+    {
+        UINT offset = (UINT)reference.offset + i * signature->ByteStride;
+        if (argument->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
+            *hr = general_dispatch(e, 0, 0, 0, reference.buffer, offset);
+        else
+            *hr = general_draw(e, argument->Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 0, 0, 0, 0, 0,
+                    reference.buffer, offset);
+    }
+    if (scratch)
+        ID3D11DeviceContext_IASetIndexBuffer(e->context, e->index_d3d11, e->index_d3d11_format, e->index_d3d11_offset);
+    d3d12_gl_buffer_reference_release(&reference);
+    return TRUE;
+}
+
 /* ExecuteIndirect: the argument buffer is read when the command runs, and each of its commands sets the
  * arguments its signature names before drawing or dispatching. */
 static HRESULT general_indirect(struct general_exec *e, const struct gl_command *command)
@@ -2244,6 +2371,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
     BYTE *data;
 
     if (e->predicated || !count) return S_OK;
+    if (general_indirect_gpu(e, command, signature, &hr)) return hr;
     if (command->u.indirect.count)
     {
         UINT value;
@@ -2274,7 +2402,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
                     D3D12_DRAW_ARGUMENTS draw;
                     memcpy(&draw, value, sizeof(draw));
                     hr = general_draw(e, FALSE, draw.VertexCountPerInstance, draw.InstanceCount,
-                            draw.StartVertexLocation, 0, draw.StartInstanceLocation);
+                            draw.StartVertexLocation, 0, draw.StartInstanceLocation, NULL, 0);
                     break;
                 }
                 case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
@@ -2282,7 +2410,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
                     D3D12_DRAW_INDEXED_ARGUMENTS draw;
                     memcpy(&draw, value, sizeof(draw));
                     hr = general_draw(e, TRUE, draw.IndexCountPerInstance, draw.InstanceCount,
-                            draw.StartIndexLocation, draw.BaseVertexLocation, draw.StartInstanceLocation);
+                            draw.StartIndexLocation, draw.BaseVertexLocation, draw.StartInstanceLocation, NULL, 0);
                     break;
                 }
                 case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
@@ -2290,7 +2418,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
                     D3D12_DISPATCH_ARGUMENTS dispatch;
                     memcpy(&dispatch, value, sizeof(dispatch));
                     hr = general_dispatch(e, dispatch.ThreadGroupCountX, dispatch.ThreadGroupCountY,
-                            dispatch.ThreadGroupCountZ);
+                            dispatch.ThreadGroupCountZ, NULL, 0);
                     break;
                 }
                 case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
@@ -2372,6 +2500,8 @@ static HRESULT list_execute_general(struct gl_list *list)
     for (i = 0; i < e->copies.count; ++i) ID3D11Buffer_Release(e->copies.entries[i].buffer);
     if (e->context1) ID3D11DeviceContext1_Release(e->context1);
     if (e->dummy_rtv) ID3D11RenderTargetView_Release(e->dummy_rtv);
+    if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
+    if (e->index_scratch) ID3D11Buffer_Release(e->index_scratch);
     free(e);
     if (FAILED(hr)) return hr;
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
@@ -2412,7 +2542,11 @@ static HRESULT general_index_buffer(struct general_exec *e, const struct gl_comm
             command->u.index_buffer.view.SizeInBytes, &buffer, &offset)))
         return hr;
     ID3D11DeviceContext_IASetIndexBuffer(e->context, buffer, command->u.index_buffer.view.Format, offset);
-    if (buffer) ID3D11Buffer_Release(buffer);
+    if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
+    e->index_d3d11 = buffer;
+    e->index_d3d11_offset = offset;
+    e->index_d3d11_size = buffer ? command->u.index_buffer.view.SizeInBytes : 0;
+    e->index_d3d11_format = command->u.index_buffer.view.Format;
     return S_OK;
 }
 
@@ -2595,10 +2729,11 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 break;
             case GL_COMMAND_DRAW:
                 hr = general_draw(e, command->u.draw.indexed, command->u.draw.vertices, command->u.draw.instances,
-                        command->u.draw.start_vertex, command->u.draw.base_vertex, command->u.draw.start_instance);
+                        command->u.draw.start_vertex, command->u.draw.base_vertex, command->u.draw.start_instance,
+                        NULL, 0);
                 break;
             case GL_COMMAND_DISPATCH:
-                hr = general_dispatch(e, command->u.dispatch.x, command->u.dispatch.y, command->u.dispatch.z);
+                hr = general_dispatch(e, command->u.dispatch.x, command->u.dispatch.y, command->u.dispatch.z, NULL, 0);
                 break;
             case GL_COMMAND_INDIRECT:
                 hr = general_indirect(e, command);
@@ -2625,6 +2760,8 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 memset(e->rtvs, 0, sizeof(e->rtvs));
                 memset(e->vertex_buffers, 0, sizeof(e->vertex_buffers));
                 memset(&e->index_buffer, 0, sizeof(e->index_buffer));
+                if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
+                e->index_d3d11 = NULL;
                 memset(e->so_targets, 0, sizeof(e->so_targets));
                 e->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
                 e->rtv_count = 0;
@@ -3171,7 +3308,20 @@ static DWORD WINAPI signal_worker_proc(void *argument)
         {
             /* WineD3D can spend many seconds compiling shaders before work behind them runs; only a signal that
              * waits two minutes counts as a hung device. */
-            if (GetTickCount() - signal->start < 120000) { Sleep(1); continue; }
+            if (GetTickCount() - signal->start < 120000)
+            {
+                /* The next poll comes 100 microseconds later while the signal has waited less than 30 ms,
+                 * which keeps a fence wait within a frame at most that long past its signal (games wait on
+                 * many fences a frame), and a millisecond later after that, which keeps the wakeups of a long
+                 * wait few. */
+                static const LARGE_INTEGER short_interval = {.QuadPart = -1000}, long_interval = {.QuadPart = -10000};
+                LARGE_INTEGER frequency;
+
+                QueryPerformanceFrequency(&frequency);
+                NtDelayExecution(FALSE, (d3d12_gl_perf_ticks() - signal->issued) * 33 < frequency.QuadPart
+                        ? &short_interval : &long_interval);
+                continue;
+            }
             hr = DXGI_ERROR_DEVICE_HUNG;
         }
         if (SUCCEEDED(hr))

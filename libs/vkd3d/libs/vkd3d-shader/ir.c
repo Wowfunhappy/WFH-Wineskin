@@ -18329,6 +18329,27 @@ static struct vsir_src_operand sm5_i32(int32_t value)
     return src;
 }
 
+/* |a| of a signed integer. A constant's is computed here: the negated constant would be a constant float
+ * register value with a NaN's bits, which a GLSL compiler may fold into another NaN (WineD3D keeps
+ * integers in float registers). */
+static bool sm5_emit_iabs(struct sm5_lowering *l, struct vsir_src_operand *result, struct vsir_src_operand a)
+{
+    unsigned int i;
+
+    if (a.reg.type == VSIR_REGISTER_IMMCONST && a.modifiers == VKD3DSPSM_NONE)
+    {
+        *result = a;
+        for (i = 0; i < VKD3D_VEC4_SIZE; ++i)
+        {
+            if ((int32_t)result->reg.u.immconst_u32[i] < 0)
+                result->reg.u.immconst_u32[i] = -result->reg.u.immconst_u32[i];
+        }
+        return true;
+    }
+    return sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, result, a)
+            && sm5_emit_op2(l, VSIR_OP_IMAX, VSIR_DATA_I32, result, a, *result);
+}
+
 static struct vsir_src_operand sm5_f32_bits(uint32_t bits)
 {
     struct vsir_src_operand src;
@@ -18638,10 +18659,8 @@ static enum vkd3d_result sm5_lower_instruction(struct sm5_lowering *l, struct vs
              * (the remainder). */
             a = sm5_typed(a, VSIR_DATA_I32);
             b = sm5_typed(b, VSIR_DATA_I32);
-            ok = sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, &t, a)
-                    && sm5_emit_op2(l, VSIR_OP_IMAX, VSIR_DATA_I32, &t, a, t)
-                    && sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, &u, b)
-                    && sm5_emit_op2(l, VSIR_OP_IMAX, VSIR_DATA_I32, &u, b, u)
+            ok = sm5_emit_iabs(l, &t, a)
+                    && sm5_emit_iabs(l, &u, b)
                     && sm5_emit_udiv(l, sm5_typed(t, VSIR_DATA_U32), sm5_typed(u, VSIR_DATA_U32),
                             opcode == VSIR_OP_IREM, &v)
                     && sm5_emit_op1(l, VSIR_OP_INEG, VSIR_DATA_I32, &w, sm5_typed(v, VSIR_DATA_I32));
@@ -19155,6 +19174,47 @@ static void sm5_assign_free_registers(struct vsir_signature *signature, bool out
     }
 }
 
+/* DXIL numbers SV_ClipDistance and SV_CullDistance elements freely; in shader model 4.x/5.0 bytecode the
+ * semantic index of such an element is that of the register holding it among the registers holding that
+ * system value (0 for the first, 1 for the second). */
+static void sm5_renumber_clip_cull_elements(struct vsir_signature *signature)
+{
+    static const enum vkd3d_shader_sysval_semantic sysvals[] =
+            {VKD3D_SHADER_SV_CLIP_DISTANCE, VKD3D_SHADER_SV_CULL_DISTANCE};
+    unsigned int i, j, k, rank;
+
+    for (k = 0; k < ARRAY_SIZE(sysvals); ++k)
+    {
+        for (i = 0; i < signature->element_count; ++i)
+        {
+            struct vsir_signature_element *e = &signature->elements[i];
+
+            if (e->sysval_semantic != sysvals[k] || e->register_index == UINT_MAX)
+                continue;
+            /* The number of other registers below this one that hold the system value. */
+            for (j = 0, rank = 0; j < signature->element_count; ++j)
+            {
+                const struct vsir_signature_element *f = &signature->elements[j];
+                unsigned int l;
+                bool counted = false;
+
+                if (f->sysval_semantic != sysvals[k] || f->register_index == UINT_MAX
+                        || f->register_index >= e->register_index)
+                    continue;
+                for (l = 0; l < j; ++l)
+                {
+                    if (signature->elements[l].sysval_semantic == sysvals[k]
+                            && signature->elements[l].register_index == f->register_index)
+                        counted = true;
+                }
+                if (!counted)
+                    ++rank;
+            }
+            e->semantic_index = rank;
+        }
+    }
+}
+
 /* The declarations of an element (one per row), and its index range if the program indexes it. */
 static enum vkd3d_result sm5_declare_element(struct vsir_program *program, struct sm5_dcls *dcls,
         const struct sm5_io_segment *segment, enum sm5_io_file file, unsigned int element)
@@ -19381,6 +19441,24 @@ static void sm5_fix_operand(struct vsir_operand *reg, bool atomic_dst)
         default:
             reg->dimension = shader_sm4_is_scalar_register(reg) ? VSIR_DIMENSION_SCALAR : VSIR_DIMENSION_VEC4;
             break;
+    }
+}
+
+static bool sm5_is_gather(enum vkd3d_shader_opcode opcode)
+{
+    switch (opcode)
+    {
+        case VSIR_OP_GATHER4:
+        case VSIR_OP_GATHER4_C:
+        case VSIR_OP_GATHER4_C_S:
+        case VSIR_OP_GATHER4_PO:
+        case VSIR_OP_GATHER4_PO_C:
+        case VSIR_OP_GATHER4_PO_C_S:
+        case VSIR_OP_GATHER4_PO_S:
+        case VSIR_OP_GATHER4_S:
+            return true;
+        default:
+            return false;
     }
 }
 
@@ -19664,6 +19742,8 @@ static enum vkd3d_result sm5_lower_io_and_operands(struct vsir_program *program,
 
     sm5_assign_free_registers(&program->input_signature, false);
     sm5_assign_free_registers(&program->output_signature, true);
+    sm5_renumber_clip_cull_elements(&program->input_signature);
+    sm5_renumber_clip_cull_elements(&program->output_signature);
 
     if ((ins = vsir_program_iterator_head(&it)))
         location = ins->location;
@@ -19761,6 +19841,9 @@ static enum vkd3d_result sm5_lower_io_and_operands(struct vsir_program *program,
             dimension = src->reg.dimension;
             sm5_fix_operand(&src->reg, ins->opcode == VSIR_OP_IMM_ATOMIC_ALLOC
                     || ins->opcode == VSIR_OP_IMM_ATOMIC_CONSUME);
+            /* The sampler operand of a gather selects the component it gathers, with a scalar swizzle. */
+            if (src->reg.type == VSIR_REGISTER_SAMPLER && sm5_is_gather(ins->opcode))
+                src->reg.dimension = VSIR_DIMENSION_VEC4;
             if (src->reg.dimension == VSIR_DIMENSION_NONE)
                 src->swizzle = 0;
             /* A scalar register read as a 4-component one (vGSInstanceID, vThreadIDInGroupFlattened...)

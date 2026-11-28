@@ -139,6 +139,7 @@ enum wined3d_gl_extension
     ARB_TEXTURE_MULTISAMPLE,
     ARB_TEXTURE_NON_POWER_OF_TWO,
     ARB_TEXTURE_QUERY_LEVELS,
+    ARB_TEXTURE_QUERY_LOD, /* WINESKIN */
     ARB_TEXTURE_RG,
     ARB_TEXTURE_RGB10_A2UI,
     ARB_TEXTURE_STORAGE,
@@ -373,6 +374,10 @@ struct wined3d_gl_info
     BOOL supported[WINED3D_GL_EXT_COUNT];
     GLint wrap_lookup[WINED3D_TADDRESS_MIRROR_ONCE - WINED3D_TADDRESS_WRAP + 1];
     float filling_convention_offset;
+    /* WINESKIN: the NVIDIA assembler hook is installed and a pixel shader's
+     * buffer unordered-access-view stores and atomics run for real
+     * (nv_fastpath.c, glsl_shader.c). */
+    BOOL nv_fastpath;
 
     HGLRC (WINAPI *p_wglCreateContextAttribsARB)(HDC dc, HGLRC share, const GLint *attribs);
     struct wined3d_ffp_attrib_ops ffp_attrib_ops;
@@ -811,6 +816,28 @@ struct wined3d_context_gl
      * layer of the view they are drawn into. */
     bool ps_uav_store;
     unsigned int uav_store_layer;
+    /* WINESKIN: a draw whose pixel shader writes a buffer unordered access
+     * view through the NVIDIA fast path (nv_fastpath.c) with no render target
+     * or depth buffer bound still needs a colour attachment for the fragment
+     * stage to run. "nvfp_dummy_rt" is a throwaway GL colour texture, sized to
+     * cover the viewport, attached only to make such a draw's framebuffer
+     * complete; the fragment shader's outputs to it are discarded (the stores
+     * go to memory through the assembler hook). "ps_nvfp_dummy_rt" is set while
+     * the current draw uses it. */
+    GLuint nvfp_dummy_rt;
+    unsigned int nvfp_dummy_rt_width, nvfp_dummy_rt_height;
+    bool ps_nvfp_dummy_rt;
+    /* WINESKIN: each buffer unordered-access-view's base address, high word and
+     * size, resolved while the view is bound and uploaded to the selected
+     * program's nvfp_base[] after the draw's program is chosen
+     * (wined3d_glsl_upload_nvfp_bases). A high word of zero (an unresolved view)
+     * makes the shader skip its stores. Entries MAX_UNORDERED_ACCESS_VIEWS + i
+     * hold view i's counter buffer the same way. */
+    GLuint nvfp_base[2 * MAX_UNORDERED_ACCESS_VIEWS][4];
+    /* WINESKIN: buffer textures, one per view slot, over the counter buffer of
+     * the view bound there, which a translated pixel shader's carrier reads so
+     * the counter is resident for its draws (shader_glsl_nvfp_translate). */
+    GLuint nvfp_counter_tex[MAX_UNORDERED_ACCESS_VIEWS];
     /* WINESKIN: the draw's geometry shader has a function (ps_compile_args.primitive_id). */
     bool ps_gs_function;
     /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
@@ -1345,9 +1372,19 @@ struct wined3d_sampler_gl
 
     GLuint name;
     GLuint skip_decode_name; /* WINESKIN: see wined3d_sampler_gl_get_skip_decode_name() */
+    /* WINESKIN: see wined3d_sampler_gl_get_min_lod_name() */
+    struct
+    {
+        GLuint source;
+        float min_lod;
+        GLuint name;
+    } min_lod_names[4];
+    unsigned int min_lod_name_count;
 };
 
 GLuint wined3d_sampler_gl_get_skip_decode_name(struct wined3d_sampler_gl *sampler_gl,
+        const struct wined3d_gl_info *gl_info); /* WINESKIN */
+GLuint wined3d_sampler_gl_get_min_lod_name(struct wined3d_sampler_gl *sampler_gl, GLuint source, float min_lod,
         const struct wined3d_gl_info *gl_info); /* WINESKIN */
 
 static inline struct wined3d_sampler_gl *wined3d_sampler_gl(struct wined3d_sampler *sampler)
@@ -1530,12 +1567,19 @@ static inline GLuint wined3d_gl_get_internal_format(struct wined3d_resource *res
 
 struct wined3d_cl_kernel_key
 {
+    /* WINESKIN: the texture views bound with one level (or none), and the samplers bound that neither
+     * bias the level of detail nor raise its minimum above 0 (or none): a kernel reads such a view, and
+     * samples with such a sampler at an immediate level of detail of 0, from the view's first level
+     * alone (shader_cl_first_level()). */
+    uint32_t srv_one_level[MAX_SHADER_RESOURCE_VIEWS / 32];
+    uint32_t lod_zero_samplers;
     uint8_t srv[MAX_SHADER_RESOURCE_VIEWS];
     uint8_t uav[MAX_UNORDERED_ACCESS_VIEWS];
     /* WINESKIN: the kernel takes its group counts from the buffer of an indirect dispatch
      * (WINED3D_CL_BINDING_INDIRECT) and runs every thread group in the work groups it is launched
-     * with; see shader_glsl_generate_cl_kernel(). */
-    uint8_t indirect;
+     * with; see shader_glsl_generate_cl_kernel(). Four bytes, so that the key has no padding: keys are
+     * compared whole (memcmp()). */
+    uint32_t indirect;
 };
 
 enum wined3d_cl_binding_type
@@ -1602,6 +1646,28 @@ void wined3d_context_gl_bind_pool_texture(struct wined3d_context_gl *context_gl,
         unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl);
 void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
 bool wined3d_cl_available(struct wined3d_context_gl *context_gl);
+/* WINESKIN: the NVIDIA pixel-shader unordered-access-view fast path (nv_fastpath.c). */
+bool wined3d_nv_fastpath_available(void);
+bool wined3d_nv_fastpath_buffer_va(UINT64 *va, UINT64 *size);
+/* WINESKIN: the SM5 -> NV_gpu_program5 fragment-program translator (nvfp_shader.c).
+ * struct wined3d_nvfp_uses lists what a translated body reads: the carrier
+ * GLSL program keeps each of these live, so the driver's program declares
+ * them, and the program link resolves their tokens (glsl_shader.c). */
+#define WINED3D_NVFP_MAX_CB_REFS 256
+struct wined3d_nvfp_uses
+{
+    uint32_t uav_mask;      /* views whose base, nvfp_base[i], the body reads */
+    uint32_t counter_mask;  /* views whose counter base, nvfp_base[MAX_UNORDERED_ACCESS_VIEWS + i], it reads */
+    uint32_t input_mask;    /* input registers it reads */
+    unsigned int cb_count;
+    struct
+    {
+        unsigned short slot, offset;
+    } cb[WINED3D_NVFP_MAX_CB_REFS];
+};
+bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
+        struct wined3d_string_buffer *buffer, struct wined3d_nvfp_uses *uses);
+void wined3d_nv_fastpath_register_program(unsigned int id, const char *body);
 uint32_t wined3d_cl_get_caps(void);
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle);
 bool wined3d_cl_copy_uav_counter(struct wined3d_context_gl *context_gl, struct wined3d_unordered_access_view *view,
@@ -1650,10 +1716,23 @@ void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         enum wined3d_shader_type shader_type, unsigned int sampler_count, unsigned int uav_idx);
 void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int layer, int first_primitive);
+/* WINESKIN: see nv_fastpath.c. */
+void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl);
+void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
+        unsigned int idx, UINT64 va, UINT64 size, unsigned int channels);
+void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl);
 void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
 const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_context_gl *context_gl,
         struct wined3d_shader *shader, const struct wined3d_cl_kernel_key *key);
+/* WINESKIN: compute shaders drawn as fragment shaders (glsl_cs_ps.h). */
+bool wined3d_glsl_dispatch_as_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
+        const struct wined3d_dispatch_parameters *parameters);
+void wined3d_context_gl_apply_fbo_state_targets(struct wined3d_context_gl *context_gl,
+        const struct wined3d_rendertarget_info *targets, unsigned int count);
+void wined3d_context_gl_load_compute_resources(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+const void *wined3d_cl_cb_host_data(const struct wined3d_state *state, const struct wined3d_shader_reg_maps *reg_maps,
+        unsigned int slot, uint32_t *size);
 bool wined3d_glsl_build_cl_clear_kernel(uint8_t kind, const unsigned int *group_size, uint64_t *handle);
 
 /* WINESKIN: see wined3d_context_gl_gen_texture() in context_gl.c */

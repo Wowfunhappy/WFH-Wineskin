@@ -134,6 +134,67 @@ static void wined3d_sampler_gl_cs_init(void *object)
     context_release(context);
 }
 
+/* WINESKIN: a copy of the sampler object "source" (the sampler's own or its skip decode one) whose minimum
+ * level of detail is "min_lod", for views with a minimum level of detail of their own
+ * (wined3d_shader_resource_view_set_min_lod()). The sampler keeps four; a fifth replaces the last.
+ * Context activation is done by the caller. */
+GLuint wined3d_sampler_gl_get_min_lod_name(struct wined3d_sampler_gl *sampler_gl, GLuint source, float min_lod,
+        const struct wined3d_gl_info *gl_info)
+{
+    static const GLenum int_params[] =
+    {
+        GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
+        GL_TEXTURE_COMPARE_MODE, GL_TEXTURE_COMPARE_FUNC,
+    };
+    static const GLenum float_params[] = {GL_TEXTURE_LOD_BIAS, GL_TEXTURE_MAX_LOD};
+    GLfloat border_color[4], f;
+    unsigned int i, j;
+    GLint v;
+
+    for (i = 0; i < sampler_gl->min_lod_name_count; ++i)
+    {
+        if (sampler_gl->min_lod_names[i].source == source && sampler_gl->min_lod_names[i].min_lod == min_lod)
+            return sampler_gl->min_lod_names[i].name;
+    }
+    if (sampler_gl->min_lod_name_count < ARRAY_SIZE(sampler_gl->min_lod_names))
+        GL_EXTCALL(glGenSamplers(1, &sampler_gl->min_lod_names[sampler_gl->min_lod_name_count++].name));
+    i = sampler_gl->min_lod_name_count - 1;
+    sampler_gl->min_lod_names[i].source = source;
+    sampler_gl->min_lod_names[i].min_lod = min_lod;
+
+    for (j = 0; j < ARRAY_SIZE(int_params); ++j)
+    {
+        GL_EXTCALL(glGetSamplerParameteriv(source, int_params[j], &v));
+        GL_EXTCALL(glSamplerParameteri(sampler_gl->min_lod_names[i].name, int_params[j], v));
+    }
+    for (j = 0; j < ARRAY_SIZE(float_params); ++j)
+    {
+        GL_EXTCALL(glGetSamplerParameterfv(source, float_params[j], &f));
+        GL_EXTCALL(glSamplerParameterf(sampler_gl->min_lod_names[i].name, float_params[j], f));
+    }
+    GL_EXTCALL(glSamplerParameterf(sampler_gl->min_lod_names[i].name, GL_TEXTURE_MIN_LOD, min_lod));
+    GL_EXTCALL(glGetSamplerParameterfv(source, GL_TEXTURE_BORDER_COLOR, border_color));
+    GL_EXTCALL(glSamplerParameterfv(sampler_gl->min_lod_names[i].name, GL_TEXTURE_BORDER_COLOR, border_color));
+    if (gl_info->supported[ARB_TEXTURE_FILTER_ANISOTROPIC])
+    {
+        GL_EXTCALL(glGetSamplerParameterfv(source, GL_TEXTURE_MAX_ANISOTROPY, &f));
+        GL_EXTCALL(glSamplerParameterf(sampler_gl->min_lod_names[i].name, GL_TEXTURE_MAX_ANISOTROPY, f));
+    }
+    if (gl_info->supported[ARB_TEXTURE_FILTER_MINMAX])
+    {
+        GL_EXTCALL(glGetSamplerParameteriv(source, GL_TEXTURE_REDUCTION_MODE_ARB, &v));
+        GL_EXTCALL(glSamplerParameteri(sampler_gl->min_lod_names[i].name, GL_TEXTURE_REDUCTION_MODE_ARB, v));
+    }
+    if (gl_info->supported[EXT_TEXTURE_SRGB_DECODE])
+    {
+        GL_EXTCALL(glGetSamplerParameteriv(source, GL_TEXTURE_SRGB_DECODE_EXT, &v));
+        GL_EXTCALL(glSamplerParameteri(sampler_gl->min_lod_names[i].name, GL_TEXTURE_SRGB_DECODE_EXT, v));
+    }
+    checkGLcall("create min LOD sampler");
+
+    return sampler_gl->min_lod_names[i].name;
+}
+
 /* WINESKIN: a copy of the sampler that skips sRGB decoding, for views that
  * read a texture allocated with an sRGB internal format as linear
  * (wined3d_format_gl.srgb_view_internal). Context activation is done by the

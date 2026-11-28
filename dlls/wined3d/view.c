@@ -22,6 +22,7 @@
 #include "wined3d_vk.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
+WINE_DECLARE_DEBUG_CHANNEL(d3d_nvfp); /* WINESKIN: nv_fastpath.c */
 
 #define WINED3D_VIEW_CUBE_ARRAY (WINED3D_VIEW_TEXTURE_CUBE | WINED3D_VIEW_TEXTURE_ARRAY)
 
@@ -1468,6 +1469,36 @@ void CDECL wined3d_shader_resource_view_set_component_mapping(struct wined3d_sha
     view->component_mapping_set = true;
 }
 
+/* WINESKIN: makes sampling through the view read no level of detail below "min_lod", a level of the
+ * resource (Direct3D 12's ResourceMinLODClamp): the sampler object bound with the view has the larger
+ * of its own minimum and this one (wined3d_sampler_gl_get_min_lod_name()). It is called before the
+ * view is first bound. */
+void CDECL wined3d_shader_resource_view_set_min_lod(struct wined3d_shader_resource_view *view, float min_lod)
+{
+    TRACE("view %p, min_lod %.8e.\n", view, min_lod);
+
+    view->min_lod = min_lod;
+}
+
+/* WINESKIN: binds the sampler object of "sampler_gl" with the view's minimum level of detail to the unit,
+ * where the view has one above the sampler's; "source" is the sampler object bound to the unit. */
+static void wined3d_shader_resource_view_gl_bind_min_lod(const struct wined3d_shader_resource_view_gl *view_gl,
+        unsigned int unit, struct wined3d_sampler_gl *sampler_gl, GLuint source, const struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    float min_lod;
+
+    if (view_gl->v.min_lod <= 0.0f || !gl_info->supported[ARB_SAMPLER_OBJECTS] || !source
+            || view_gl->v.resource->type == WINED3D_RTYPE_BUFFER)
+        return;
+    /* The sampler's minimum is relative to the view's first level, as the texture's base level is. */
+    min_lod = view_gl->v.min_lod - view_gl->v.desc.u.texture.level_idx;
+    if (min_lod <= sampler_gl->s.desc.min_lod)
+        return;
+    GL_EXTCALL(glBindSampler(unit, wined3d_sampler_gl_get_min_lod_name(sampler_gl, source, min_lod, gl_info)));
+    checkGLcall("bind min LOD sampler");
+}
+
 /* WINESKIN: without ARB_texture_view a view is bound as its texture, with
  * what the view selects applied to the texture and the unit:
  *
@@ -1482,7 +1513,8 @@ void CDECL wined3d_shader_resource_view_set_component_mapping(struct wined3d_sha
  *
  * Two views of one texture that differ in these and are bound for the same
  * draw both read as the one bound last. */
-static void wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_resource_view_gl *view_gl,
+/* WINESKIN: returns the sampler object it binds to the unit, or 0 for none. */
+static GLuint wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_resource_view_gl *view_gl,
         struct wined3d_texture_gl *texture_gl, unsigned int unit, struct wined3d_sampler_gl *sampler_gl,
         struct wined3d_context_gl *context_gl)
 {
@@ -1540,7 +1572,7 @@ static void wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_res
 
     if (!format_gl->srgb_view_internal || wined3d_gl_get_internal_format(&texture_gl->t.resource,
             format_gl, false) != format_gl->srgb_view_internal)
-        return;
+        return 0;
 
     decode = !!(view_gl->v.format->caps[texture_gl->t.resource.gl_type] & WINED3D_FORMAT_CAP_SRGB_READ);
     if (gl_tex->sampler_desc.srgb_decode != decode)
@@ -1552,9 +1584,13 @@ static void wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_res
     }
     if (!decode && gl_info->supported[ARB_SAMPLER_OBJECTS])
     {
-        GL_EXTCALL(glBindSampler(unit, wined3d_sampler_gl_get_skip_decode_name(sampler_gl, gl_info)));
+        GLuint name = wined3d_sampler_gl_get_skip_decode_name(sampler_gl, gl_info);
+
+        GL_EXTCALL(glBindSampler(unit, name));
         checkGLcall("bind sampler");
+        return name;
     }
+    return 0;
 }
 
 /* WINESKIN: "words4": the shader reads the resource as texels of four words; see struct wined3d_gl_view. */
@@ -1565,6 +1601,7 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_texture_gl *texture_gl;
+    GLuint bound = 0; /* WINESKIN */
 
     wined3d_context_gl_active_texture(context_gl, gl_info, unit);
 
@@ -1602,6 +1639,7 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
         }
         sampler_gl = wined3d_sampler_gl_pair(sampler_gl, view_gl->gl_view.name, context_gl); /* WINESKIN */
         wined3d_sampler_gl_bind(sampler_gl, unit, NULL, context_gl);
+        wined3d_shader_resource_view_gl_bind_min_lod(view_gl, unit, sampler_gl, sampler_gl->name, context_gl);
         return;
     }
 
@@ -1618,7 +1656,9 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
             texture_gl->t.flags & WINED3D_TEXTURE_IS_SRGB)->name, context_gl);
     wined3d_sampler_gl_bind(sampler_gl, unit, texture_gl, context_gl);
     if (!gl_info->supported[ARB_TEXTURE_VIEW]) /* WINESKIN */
-        wined3d_shader_resource_view_gl_apply_view(view_gl, texture_gl, unit, sampler_gl, context_gl);
+        bound = wined3d_shader_resource_view_gl_apply_view(view_gl, texture_gl, unit, sampler_gl, context_gl);
+    wined3d_shader_resource_view_gl_bind_min_lod(view_gl, unit, sampler_gl, bound ? bound : sampler_gl->name,
+            context_gl); /* WINESKIN */
 }
 
 /* WINESKIN: the texture unit unordered access view "uav_idx" of a shader with
@@ -1635,6 +1675,21 @@ unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limi
     return base + count - 1 - uav_idx;
 }
 
+/* WINESKIN: only a translated pixel shader (WINESKIN_NV_TRANSLATE) reads view
+ * counters, so their buffers are bound for the draw only then. */
+static bool nvfp_counters_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *env = getenv("WINESKIN_NV_TRANSLATE");
+
+        enabled = env && *env && *env != '0';
+    }
+    return enabled;
+}
+
 /* WINESKIN: binds the unordered access views a graphics shader reads to their
  * texture units (shader_glsl_declare_image_emulation). A view of the first
  * level and all layers of a texture is that texture; another view has a
@@ -1648,6 +1703,8 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
     unsigned int i, unit;
 
     sampler_gl = wined3d_sampler_gl(context_gl->c.device->default_sampler);
+    if (gl_info->nv_fastpath) /* WINESKIN: see wined3d_glsl_clear_nvfp_bases() */
+        wined3d_glsl_clear_nvfp_bases(context_gl);
     for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
     {
         if (!shader->reg_maps.uav_resource_info[i].type || !views[i])
@@ -1672,6 +1729,69 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
 
             wined3d_texture_gl_bind(texture_gl, context_gl, FALSE);
             wined3d_sampler_gl_bind(sampler_gl, unit, texture_gl, context_gl);
+        }
+
+        /* WINESKIN: give the NVIDIA fast path this buffer view's GPU address so
+         * a store or atomic the pixel shader runs addresses the right memory
+         * (nv_fastpath.c, shader_glsl_nvfp_emit()). At this point the view's
+         * buffer is resident, bound as a texture buffer for the draw. */
+        if (gl_info->nv_fastpath && shader->reg_maps.shader_version.type == WINED3D_SHADER_TYPE_PIXEL
+                && view_gl->v.resource->type == WINED3D_RTYPE_BUFFER)
+        {
+            struct wined3d_buffer *buffer = buffer_from_resource(view_gl->v.resource);
+            struct wined3d_bo_gl *bo_gl;
+            unsigned int view_offset, view_size, total_offset;
+            UINT64 va = 0, size = 0;
+
+            /* The address a store or atomic targets is the OpenGL buffer's own
+             * address plus where the view starts in it: the suballocation offset
+             * plus the view's byte offset, matching the buffer texture's range
+             * (create_buffer_texture). The size bounds the address to the view. */
+            if (!buffer->buffer_object)
+                continue;
+            bo_gl = wined3d_bo_gl(buffer->buffer_object);
+            get_buffer_view_range(buffer, &view_gl->v.desc, view_gl->v.format, &view_offset, &view_size);
+            total_offset = view_offset + bo_gl->b.buffer_offset;
+            wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, bo_gl->id);
+            if (wined3d_nv_fastpath_buffer_va(&va, &size) && total_offset < size)
+            {
+                const struct wined3d_format *format = view_gl->v.format;
+                unsigned int channels = 0;
+
+                /* A typed view's format with 32-bit channels only. */
+                if (format->component_count >= 1 && format->component_count <= 4
+                        && format->byte_count == 4 * format->component_count && format->red_size == 32)
+                    channels = format->component_count;
+                wined3d_glsl_set_nvfp_base(context_gl, i, va + total_offset,
+                        min((UINT64)view_size, size - total_offset), channels);
+            }
+            TRACE_(d3d_nvfp)("uav %u: bo %u offset %#x size %#x -> va %#llx resource size %#llx.\n",
+                    i, bo_gl->id, total_offset, view_size, (unsigned long long)va, (unsigned long long)size);
+
+            /* The view's counter, for a translated pixel shader's
+             * imm_atomic_alloc/consume: its 32-bit word in the counter buffer,
+             * which the context's buffer texture for the slot, bound to the
+             * slot's counter unit, keeps resident for the draw. */
+            if (view_gl->counter_bo.id && nvfp_counters_enabled()
+                    && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
+                    WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
+                    MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
+            {
+                if (!context_gl->nvfp_counter_tex[i])
+                    gl_info->gl_ops.gl.p_glGenTextures(1, &context_gl->nvfp_counter_tex[i]);
+                wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+                wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, context_gl->nvfp_counter_tex[i]);
+                GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, view_gl->counter_bo.id));
+                wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->counter_bo.id);
+                va = size = 0;
+                if (wined3d_nv_fastpath_buffer_va(&va, &size) && view_gl->counter_bo.b.buffer_offset + 4 <= size)
+                    wined3d_glsl_set_nvfp_base(context_gl, MAX_UNORDERED_ACCESS_VIEWS + i,
+                            va + view_gl->counter_bo.b.buffer_offset, 4, 0);
+                TRACE_(d3d_nvfp)("uav %u counter: bo %u offset %#lx -> va %#llx resource size %#llx.\n", i,
+                        view_gl->counter_bo.id, (unsigned long)view_gl->counter_bo.b.buffer_offset,
+                        (unsigned long long)va, (unsigned long long)size);
+            }
+            wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
         }
     }
     checkGLcall("bind unordered access view textures");

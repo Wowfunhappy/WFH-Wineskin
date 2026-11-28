@@ -105,6 +105,50 @@ bool wined3d_cl_available(struct wined3d_context_gl *context_gl)
     return true;
 }
 
+/* WINESKIN: install the NVIDIA pixel-shader unordered-access-view fast path
+ * once and report whether it works (nv_fastpath.c). Off for a non-NVIDIA or
+ * pre-Fermi GPU, or when WINESKIN_NO_NV_FASTPATH is set. */
+bool wined3d_nv_fastpath_available(void)
+{
+    static LONG state; /* 0 unknown, 1 available, -1 unavailable */
+    struct wined3d_nv_fastpath_init_params params = {0};
+
+    if (state)
+        return state > 0;
+    if (__wine_init_unix_call() || WINE_UNIX_CALL(unix_nv_fastpath_init, &params) || !params.enabled)
+    {
+        state = -1;
+        return false;
+    }
+    state = 1;
+    TRACE("NVIDIA pixel-shader UAV fast path available.\n");
+    return true;
+}
+
+/* WINESKIN: the GPU address and size of the OpenGL buffer the caller has bound
+ * to GL_COPY_READ_BUFFER (nv_fastpath.c). */
+bool wined3d_nv_fastpath_buffer_va(UINT64 *va, UINT64 *size)
+{
+    struct wined3d_nv_fastpath_va_params params = {0};
+
+    if (WINE_UNIX_CALL(unix_nv_fastpath_buffer_va, &params) || !params.ok)
+        return false;
+    *va = params.va;
+    *size = params.size;
+    return true;
+}
+
+/* WINESKIN: registers a translated NV_gpu_program5 body for the assembler hook
+ * to substitute for the driver's program of the same id (nv_fastpath.c). */
+void wined3d_nv_fastpath_register_program(unsigned int id, const char *body)
+{
+    struct wined3d_nv_fastpath_register_params params = {0};
+
+    params.id = id;
+    params.body = (UINT64)(ULONG_PTR)body;
+    WINE_UNIX_CALL(unix_nv_fastpath_register_program, &params);
+}
+
 /* The WINED3D_CL_CAP_* of the device; 0 before wined3d_cl_available() has
  * found OpenCL. */
 uint32_t wined3d_cl_get_caps(void)
@@ -1407,6 +1451,13 @@ static const void *cl_cb_host_data(const struct wined3d_state *state, const stru
     return mirror + cb->offset;
 }
 
+/* WINESKIN: for glsl_cs_ps.h, which reads offsets of addresses from constant buffers. */
+const void *wined3d_cl_cb_host_data(const struct wined3d_state *state, const struct wined3d_shader_reg_maps *reg_maps,
+        unsigned int slot, uint32_t *size)
+{
+    return cl_cb_host_data(state, reg_maps, slot, size);
+}
+
 static void cl_arg_value(struct wined3d_cl_arg *arg, const void *data, unsigned int size)
 {
     arg->type = WINED3D_CL_ARG_VALUE;
@@ -1506,6 +1557,11 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     return cl_dispatch_compute(context_gl, state, parameters, false);
 }
 
+/* WINESKIN: for comparisons, WINESKIN_CL_NO_FIRST_LEVEL=1 has kernels select levels at run time wherever
+ * they read a texture view at a level of detail (wined3d_cl_kernel_key.srv_one_level). */
+#define CL_KEY_NO_FIRST_LEVEL 0x1
+static int cl_key_options = -1;
+
 static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         const struct wined3d_dispatch_parameters *parameters, bool read_back)
 {
@@ -1579,6 +1635,28 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
      * for the image kinds bound. */
     memset(&key, 0, sizeof(key));
     key.indirect = gpu_counts; /* WINESKIN */
+    if (cl_key_options < 0)
+        cl_key_options = getenv("WINESKIN_CL_NO_FIRST_LEVEL") ? CL_KEY_NO_FIRST_LEVEL : 0;
+    /* WINESKIN: see wined3d_cl_kernel_key.srv_one_level. */
+    for (i = 0; i < ARRAY_SIZE(reg_maps->resource_info) && !(cl_key_options & CL_KEY_NO_FIRST_LEVEL); ++i)
+    {
+        const struct wined3d_shader_resource_view *view = state->shader_resource_view[WINED3D_SHADER_TYPE_COMPUTE][i];
+
+        if (reg_maps->resource_info[i].type > WINED3D_SHADER_RESOURCE_BUFFER && (!view
+                || view->resource->type == WINED3D_RTYPE_BUFFER || view->desc.u.texture.level_count <= 1))
+            key.srv_one_level[i / 32] |= 1u << (i % 32);
+    }
+    for (i = 0; i < reg_maps->sampler_map.count && !(cl_key_options & CL_KEY_NO_FIRST_LEVEL); ++i)
+    {
+        unsigned int idx = reg_maps->sampler_map.entries[i].sampler_idx;
+        const struct wined3d_sampler *sampler;
+
+        if (idx >= MAX_SAMPLER_OBJECTS)
+            continue;
+        sampler = state->sampler[WINED3D_SHADER_TYPE_COMPUTE][idx];
+        if (!sampler || (sampler->desc.lod_bias == 0.0f && sampler->desc.min_lod <= 0.0f))
+            key.lod_zero_samplers |= 1u << idx;
+    }
     if (gpu_counts)
     {
         buffer = parameters->u.indirect.buffer;

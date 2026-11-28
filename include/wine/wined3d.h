@@ -2821,6 +2821,7 @@ void * __cdecl wined3d_shader_resource_view_get_parent(const struct wined3d_shad
 ULONG __cdecl wined3d_shader_resource_view_incref(struct wined3d_shader_resource_view *view);
 void __cdecl wined3d_shader_resource_view_set_component_mapping(struct wined3d_shader_resource_view *view,
         const uint8_t *mapping);
+void __cdecl wined3d_shader_resource_view_set_min_lod(struct wined3d_shader_resource_view *view, float min_lod);
 
 HRESULT __cdecl wined3d_state_create(struct wined3d_device *device,
         const enum wined3d_feature_level *levels, unsigned int level_count, struct wined3d_state **state);

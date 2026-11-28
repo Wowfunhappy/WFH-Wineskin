@@ -40,6 +40,9 @@ struct d3d12_gl_device
     LUID adapter_luid;
     struct d3d12_gl_heap *descriptor_heaps;
     struct gl_resource *buffers;
+    /* The address ranges d3d12_gl_buffer_reference_acquire_aligned() found last, and the buffer each is
+     * found in, most recent first; emptied whenever "buffers" changes. */
+    struct { UINT64 base, size; struct gl_resource *resource; } buffer_lookup[8];
     UINT64 next_gpu_address;
     struct gl_fence *fences;
     /* The command queues, for running the work a queue holds back behind a Wait once fences move. */

@@ -241,6 +241,32 @@ struct wined3d_cl_flush_params
     UINT64 group;
 };
 
+/* WINESKIN: the NVIDIA pixel-shader unordered-access-view fast path
+ * (nv_fastpath.c). unix_nv_fastpath_init installs the assembler hook once and
+ * reports whether it works; unix_nv_fastpath_buffer_va returns the GPU address
+ * and size of the OpenGL buffer bound to GL_COPY_READ_BUFFER. */
+struct wined3d_nv_fastpath_init_params
+{
+    UINT32 enabled; /* out */
+};
+
+struct wined3d_nv_fastpath_va_params
+{
+    UINT64 va;   /* out */
+    UINT64 size; /* out */
+    UINT32 ok;   /* out */
+};
+
+/* WINESKIN: registers a translated NV_gpu_program5 body (nvfp_shader.c) that
+ * the assembler hook substitutes for the driver's program of the same id. The
+ * 64-bit field is first so the layout matches between a 32-bit PE side and the
+ * unix side. */
+struct wined3d_nv_fastpath_register_params
+{
+    UINT64 body;  /* in: pointer to the NUL-terminated body text */
+    UINT32 id;    /* in */
+};
+
 enum unix_funcs
 {
     unix_va_get_profiles_vk,
@@ -257,6 +283,9 @@ enum unix_funcs
     unix_cl_register, /* WINESKIN */
     unix_cl_flush, /* WINESKIN */
     unix_cl_collect, /* WINESKIN */
+    unix_nv_fastpath_init, /* WINESKIN */
+    unix_nv_fastpath_buffer_va, /* WINESKIN */
+    unix_nv_fastpath_register_program, /* WINESKIN */
 };
 
 #endif

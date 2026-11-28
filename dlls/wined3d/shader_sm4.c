@@ -229,6 +229,7 @@ enum wined3d_sm4_opcode
     WINED3D_SM4_OP_DCL_INPUT_PS_SGV                 = 0x63,
     WINED3D_SM4_OP_DCL_INPUT_PS_SIV                 = 0x64,
     WINED3D_SM4_OP_DCL_OUTPUT                       = 0x65,
+    WINED3D_SM4_OP_DCL_OUTPUT_SGV                   = 0x66, /* WINESKIN */
     WINED3D_SM4_OP_DCL_OUTPUT_SIV                   = 0x67,
     WINED3D_SM4_OP_DCL_TEMPS                        = 0x68,
     WINED3D_SM4_OP_DCL_INDEXABLE_TEMP               = 0x69,
@@ -1207,6 +1208,10 @@ static const struct wined3d_sm4_opcode_info opcode_table[] =
             shader_sm4_read_declaration_dst},
     {WINED3D_SM4_OP_DCL_OUTPUT_SIV,                   WINED3DSIH_DCL_OUTPUT_SIV,                   "",     "",
             shader_sm4_read_declaration_register_semantic},
+    /* WINESKIN: an output system value the shader generates (a geometry shader's primitive ID), read as
+     * dcl_output_siv. */
+    {WINED3D_SM4_OP_DCL_OUTPUT_SGV,                   WINED3DSIH_DCL_OUTPUT_SIV,                   "",     "",
+            shader_sm4_read_declaration_register_semantic},
     {WINED3D_SM4_OP_DCL_TEMPS,                        WINED3DSIH_DCL_TEMPS,                        "",     "",
             shader_sm4_read_declaration_count},
     {WINED3D_SM4_OP_DCL_INDEXABLE_TEMP,               WINED3DSIH_DCL_INDEXABLE_TEMP,               "",     "",
@@ -2109,6 +2114,7 @@ static void shader_sm4_read_instruction(void *data, const DWORD **ptr, struct wi
                 case WINED3D_SM4_OP_DCL_INPUT_PS_SIV:
                 case WINED3D_SM4_OP_DCL_OUTPUT:
                 case WINED3D_SM4_OP_DCL_OUTPUT_SIV:
+                case WINED3D_SM4_OP_DCL_OUTPUT_SGV: /* WINESKIN */
                 case WINED3D_SM4_OP_DCL_INDEX_RANGE:
                 case WINED3D_SM4_OP_IF:
                 case WINED3D_SM4_OP_BREAKC:
