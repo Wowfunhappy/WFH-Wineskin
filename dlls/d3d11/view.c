@@ -1709,6 +1709,8 @@ static HRESULT d3d_rendertarget_view_init(struct d3d_rendertarget_view *view, st
 {
     struct wined3d_resource *wined3d_resource;
     struct wined3d_view_desc wined3d_desc;
+    BOOL allow_srgb_toggle = FALSE;
+    UINT data_size = sizeof(allow_srgb_toggle);
     HRESULT hr;
 
     view->ID3D11RenderTargetView_iface.lpVtbl = &d3d11_rendertarget_view_vtbl;
@@ -1736,6 +1738,9 @@ static HRESULT d3d_rendertarget_view_init(struct d3d_rendertarget_view *view, st
     }
 
     wined3d_rendertarget_view_desc_from_d3d11(&wined3d_desc, &view->desc);
+    if (SUCCEEDED(ID3D11Resource_GetPrivateData(resource, &GUID_WineD3D12GLViewCasting,
+            &data_size, &allow_srgb_toggle)) && allow_srgb_toggle)
+        wined3d_desc.flags |= WINED3D_VIEW_ALLOW_SRGB_TOGGLE;
     if (FAILED(hr = wined3d_rendertarget_view_create(&wined3d_desc, wined3d_resource,
             view, &d3d_render_target_view_wined3d_parent_ops, &view->wined3d_view)))
     {

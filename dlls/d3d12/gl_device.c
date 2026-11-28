@@ -36,6 +36,12 @@ static HRESULT STDMETHODCALLTYPE gl_device_QueryInterface(ID3D12Device9 *iface,
 {
     if (!object) return E_POINTER;
     *object = NULL;
+    if (IsEqualGUID(riid, &IID_WineD3D12GLDevice))
+    {
+        *object = impl_from_ID3D12Device(iface)->d3d11_device;
+        ID3D11Device_AddRef((ID3D11Device *)*object);
+        return S_OK;
+    }
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ID3D12Object)
             || IsEqualGUID(riid, &IID_ID3D12Device) || IsEqualGUID(riid, &IID_ID3D12Device1)
             || IsEqualGUID(riid, &IID_ID3D12Device2) || IsEqualGUID(riid, &IID_ID3D12Device3)

@@ -31,10 +31,12 @@
 
 #include "dxgi1_6.h"
 #include "d3d11_4.h"
+#include "d3d11on12.h"
 #ifdef D3D11_INIT_GUID
 #include "initguid.h"
 #endif
 #include "wine/wined3d.h"
+#include "wine/d3d12_gl.h"
 #include "wine/winedxgi.h"
 #include "wine/rbtree.h"
 
@@ -571,6 +573,7 @@ struct d3d_device
 {
     IUnknown IUnknown_inner;
     ID3D11Device5 ID3D11Device5_iface;
+    ID3D11On12Device2 ID3D11On12Device2_iface;
     ID3D10Device1 ID3D10Device1_iface;
     ID3D10Multithread ID3D10Multithread_iface;
     IWineDXGIDeviceParent IWineDXGIDeviceParent_iface;
@@ -579,6 +582,7 @@ struct d3d_device
     LONG refcount;
 
     BOOL d3d11_only;
+    IUnknown *d3d12_device;
 
     struct d3d_device_context_state *state;
     struct d3d11_device_context immediate_context;
@@ -622,6 +626,7 @@ static inline struct d3d_device *impl_from_ID3D10Device(ID3D10Device1 *iface)
 }
 
 void d3d_device_init(struct d3d_device *device, void *outer_unknown);
+void d3d11_device_set_on12_parent(ID3D11Device *, IUnknown *);
 
 struct d3d_video_decoder
 {

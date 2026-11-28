@@ -25,6 +25,13 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d11);
 
+const GUID IID_ID3D11On12Device =
+        {0x85611e73, 0x70a9, 0x490e, {0x96, 0x14, 0xa9, 0xe3, 0x02, 0x77, 0x79, 0x04}};
+const GUID IID_ID3D11On12Device1 =
+        {0xbdb64df4, 0xea2f, 0x4c70, {0xb8, 0x61, 0xaa, 0xab, 0x12, 0x58, 0xbb, 0x5d}};
+const GUID IID_ID3D11On12Device2 =
+        {0xdc90f331, 0x4740, 0x43fa, {0x86, 0x6e, 0x67, 0xf1, 0x2c, 0xb5, 0x82, 0x23}};
+
 static const char *debug_d3d_driver_type(D3D_DRIVER_TYPE driver_type)
 {
     switch (driver_type)
@@ -397,11 +404,42 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
         ID3D11Device **d3d11_device, ID3D11DeviceContext **d3d11_immediate_context,
         D3D_FEATURE_LEVEL *obtained_feature_level)
 {
-    FIXME("device %p, flags %#x, feature_levels %p, feature_level_count %u, "
+    D3D_FEATURE_LEVEL native_level, selected_level = 0;
+    ID3D11Device *native_device;
+    UINT i;
+    HRESULT hr;
+
+    TRACE("device %p, flags %#x, feature_levels %p, feature_level_count %u, "
             "queues %p, queue_count %u, node_mask 0x%08x, "
-            "d3d11_device %p, d3d11_immediate_context %p, obtained_feature_level %p stub!\n",
+            "d3d11_device %p, d3d11_immediate_context %p, obtained_feature_level %p.\n",
             device, flags, feature_levels, feature_level_count, queues, queue_count,
             node_mask, d3d11_device, d3d11_immediate_context, obtained_feature_level);
-
-    return E_NOTIMPL;
+    if (d3d11_device) *d3d11_device = NULL;
+    if (d3d11_immediate_context) *d3d11_immediate_context = NULL;
+    if (obtained_feature_level) *obtained_feature_level = 0;
+    if (!device || !queues || !queue_count || node_mask > 1
+            || (feature_level_count && !feature_levels)) return E_INVALIDARG;
+    for (i = 0; i < queue_count; ++i) if (!queues[i]) return E_INVALIDARG;
+    if (FAILED(hr = IUnknown_QueryInterface(device, &IID_WineD3D12GLDevice, (void **)&native_device)))
+        return hr;
+    native_level = ID3D11Device_GetFeatureLevel(native_device);
+    if (!feature_level_count) selected_level = native_level;
+    else
+    {
+        for (i = 0; i < feature_level_count; ++i)
+            if (feature_levels[i] <= native_level && feature_levels[i] > selected_level)
+                selected_level = feature_levels[i];
+        if (!selected_level)
+        {
+            ID3D11Device_Release(native_device);
+            return E_INVALIDARG;
+        }
+    }
+    d3d11_device_set_on12_parent(native_device, device);
+    if (d3d11_immediate_context)
+        ID3D11Device_GetImmediateContext(native_device, d3d11_immediate_context);
+    if (obtained_feature_level) *obtained_feature_level = selected_level;
+    if (d3d11_device) *d3d11_device = native_device;
+    else ID3D11Device_Release(native_device);
+    return S_OK;
 }

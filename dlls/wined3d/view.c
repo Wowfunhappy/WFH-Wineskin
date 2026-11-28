@@ -780,7 +780,7 @@ static HRESULT wined3d_rendertarget_view_init(struct wined3d_rendertarget_view *
     {
         struct wined3d_texture *texture = texture_from_resource(resource);
 
-        if (texture->swapchain)
+        if (texture->swapchain || (desc->flags & WINED3D_VIEW_ALLOW_SRGB_TOGGLE))
             allow_srgb_toggle = TRUE;
     }
     if (!(view->format = validate_resource_view(desc, resource, TRUE, allow_srgb_toggle)))

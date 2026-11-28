@@ -1618,6 +1618,7 @@ enum wined3d_memory_segment_group
 /* The view shares a reference count with its resource.
  * See wined3d_texture_acquire_identity_srv(). */
 #define WINED3D_VIEW_FORWARD_REFERENCE                          0x00000080
+#define WINED3D_VIEW_ALLOW_SRGB_TOGGLE                          0x00000100
 
 #define WINED3D_MAX_VIEWPORTS                                   16
 

@@ -8,6 +8,7 @@
 #include "d3d11_1.h"
 #include "d3d12.h"
 #include "dxgi1_2.h"
+#include "wine/d3d12_gl.h"
 
 struct gl_fence;
 struct gl_queue;

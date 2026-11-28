@@ -896,8 +896,26 @@ static void memory_heap_release_internal(struct gl_memory_heap *heap)
 
 static HRESULT STDMETHODCALLTYPE resource_QueryInterface(ID3D12Resource *iface, REFIID iid, void **out)
 {
+    struct gl_resource *resource = resource_from_iface(iface);
+    ID3D11Resource *native = NULL;
+
     if (!out) return E_POINTER;
     *out = NULL;
+    if (IsEqualGUID(iid, &IID_WineD3D12GLResource))
+    {
+        if (resource->texture) native = resource->texture;
+        else if (resource->buffer) native = (ID3D11Resource *)resource->buffer;
+        else if (resource->memory)
+        {
+            EnterCriticalSection(&resource->device->mutex);
+            native = (ID3D11Resource *)cpu_memory_buffer(resource->device, resource->memory);
+            LeaveCriticalSection(&resource->device->mutex);
+        }
+        if (!native) return E_NOINTERFACE;
+        ID3D11Resource_AddRef(native);
+        *out = native;
+        return S_OK;
+    }
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object)
             && !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable)
             && !IsEqualGUID(iid, &IID_ID3D12Resource) && !IsEqualGUID(iid, &IID_ID3D12Resource1)
@@ -1511,6 +1529,7 @@ static UINT texture_bind_flags(struct d3d12_gl_device *device, const D3D12_RESOU
 static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_RESOURCE_DESC *desc,
         ID3D11Resource **out)
 {
+    const BOOL allow_view_casting = TRUE;
     HRESULT hr;
     *out = NULL;
     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
@@ -1555,6 +1574,13 @@ static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_
         WARN("Failed to create a texture: dimension %u, %I64ux%ux%u, mips %u, format %u, flags %#x, hr %#lx.\n",
                 desc->Dimension, desc->Width, desc->Height, desc->DepthOrArraySize, desc->MipLevels,
                 desc->Format, desc->Flags, hr);
+        *out = NULL;
+        return hr;
+    }
+    if (FAILED(hr = ID3D11Resource_SetPrivateData(*out, &GUID_WineD3D12GLViewCasting,
+            sizeof(allow_view_casting), &allow_view_casting)))
+    {
+        ID3D11Resource_Release(*out);
         *out = NULL;
         return hr;
     }
@@ -3361,6 +3387,8 @@ HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *device, ID3D12Resource *ifac
     struct gl_resource *resource = resource_from_iface(iface);
     struct gl_descriptor value = {GL_DESCRIPTOR_RTV};
     D3D11_RENDER_TARGET_VIEW_DESC view_desc = {0};
+    D3D11_TEXTURE2D_DESC target_desc = {0};
+    ID3D11Texture2D *target_texture;
     ID3D11RenderTargetView *view;
     ID3D11Resource *target;
     UINT first, count;
@@ -3395,7 +3423,12 @@ HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *device, ID3D12Resource *ifac
     }
     else
     {
-        if (!resource->texture || !(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return E_INVALIDARG;
+        if (!resource->texture || !(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+        {
+            WARN("Resource %p has texture %p, format %u and flags %#x; it cannot have an RTV.\n",
+                    iface, resource->texture, resource->desc.Format, resource->desc.Flags);
+            return E_INVALIDARG;
+        }
         target = resource->texture;
         if (desc)
         {
@@ -3446,9 +3479,50 @@ HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *device, ID3D12Resource *ifac
                 return E_INVALIDARG;
             if (FAILED(hr = rtv_layer_range(resource, &view_desc))) return hr;
         }
+        else
+        {
+            UINT layers = desc_layers(&resource->desc);
+            view_desc.Format = resource->desc.Format;
+            if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+            {
+                view_desc.ViewDimension = layers > 1 ? D3D11_RTV_DIMENSION_TEXTURE1DARRAY
+                        : D3D11_RTV_DIMENSION_TEXTURE1D;
+                view_desc.Texture1DArray.ArraySize = layers;
+            }
+            else if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            {
+                view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+                view_desc.Texture3D.WSize = resource->desc.DepthOrArraySize;
+            }
+            else if (resource->desc.SampleDesc.Count > 1)
+            {
+                view_desc.ViewDimension = layers > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY
+                        : D3D11_RTV_DIMENSION_TEXTURE2DMS;
+                view_desc.Texture2DMSArray.ArraySize = layers;
+            }
+            else
+            {
+                view_desc.ViewDimension = layers > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DARRAY
+                        : D3D11_RTV_DIMENSION_TEXTURE2D;
+                view_desc.Texture2DArray.ArraySize = layers;
+            }
+        }
     }
-    if (FAILED(hr = ID3D11Device_CreateRenderTargetView(device->d3d11_device, target,
-            desc ? &view_desc : NULL, &view))) return hr;
+    if (FAILED(hr = ID3D11Device_CreateRenderTargetView(device->d3d11_device, target, &view_desc, &view)))
+    {
+        if (SUCCEEDED(ID3D11Resource_QueryInterface(target, &IID_ID3D11Texture2D, (void **)&target_texture)))
+        {
+            ID3D11Texture2D_GetDesc(target_texture, &target_desc);
+            ID3D11Texture2D_Release(target_texture);
+        }
+        WARN("Native RTV creation failed for resource %p (%I64ux%u, layers %u, mips %u, format %u, flags %#x), "
+                "target %p (%ux%u, array %u, mips %u, format %u, binds %#x), view format %u, dimension %u, hr %#lx.\n",
+                iface, resource->desc.Width, resource->desc.Height, resource->desc.DepthOrArraySize,
+                resource->desc.MipLevels, resource->desc.Format, resource->desc.Flags,
+                target, target_desc.Width, target_desc.Height, target_desc.ArraySize, target_desc.MipLevels,
+                target_desc.Format, target_desc.BindFlags, view_desc.Format, view_desc.ViewDimension, hr);
+        return hr;
+    }
     value.object = (IUnknown *)view;
     hr = write_descriptor(device, handle, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, &value);
     ID3D11RenderTargetView_Release(view);

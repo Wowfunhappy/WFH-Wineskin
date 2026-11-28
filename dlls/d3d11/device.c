@@ -4141,6 +4141,98 @@ static void d3d11_device_context_init(struct d3d11_device_context *context, stru
     wined3d_private_store_init(&context->private_store);
 }
 
+static inline struct d3d_device *impl_from_ID3D11On12Device2(ID3D11On12Device2 *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d_device, ID3D11On12Device2_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_on12_QueryInterface(ID3D11On12Device2 *iface, REFIID iid, void **out)
+{
+    return IUnknown_QueryInterface(impl_from_ID3D11On12Device2(iface)->outer_unk, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_on12_AddRef(ID3D11On12Device2 *iface)
+{
+    return IUnknown_AddRef(impl_from_ID3D11On12Device2(iface)->outer_unk);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_on12_Release(ID3D11On12Device2 *iface)
+{
+    return IUnknown_Release(impl_from_ID3D11On12Device2(iface)->outer_unk);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_on12_CreateWrappedResource(ID3D11On12Device2 *iface,
+        IUnknown *d3d12_resource, const D3D11_RESOURCE_FLAGS *flags,
+        D3D12_RESOURCE_STATES input_state, D3D12_RESOURCE_STATES output_state,
+        REFIID iid, void **d3d11_resource)
+{
+    ID3D11Resource *native;
+    HRESULT hr;
+
+    TRACE("iface %p, resource %p, flags %p, states %#x/%#x, iid %s, out %p.\n",
+            iface, d3d12_resource, flags, input_state, output_state, debugstr_guid(iid), d3d11_resource);
+    if (!d3d11_resource) return E_POINTER;
+    *d3d11_resource = NULL;
+    if (!d3d12_resource || !flags) return E_INVALIDARG;
+    if (FAILED(hr = IUnknown_QueryInterface(d3d12_resource, &IID_WineD3D12GLResource, (void **)&native)))
+        return hr;
+    hr = ID3D11Resource_QueryInterface(native, iid, d3d11_resource);
+    ID3D11Resource_Release(native);
+    return hr;
+}
+
+static void STDMETHODCALLTYPE d3d11_on12_ReleaseWrappedResources(ID3D11On12Device2 *iface,
+        ID3D11Resource *const *resources, UINT count)
+{
+    struct d3d_device *device = impl_from_ID3D11On12Device2(iface);
+    TRACE("iface %p, resources %p, count %u.\n", iface, resources, count);
+    ID3D11DeviceContext4_Flush(&device->immediate_context.ID3D11DeviceContext4_iface);
+}
+
+static void STDMETHODCALLTYPE d3d11_on12_AcquireWrappedResources(ID3D11On12Device2 *iface,
+        ID3D11Resource *const *resources, UINT count)
+{
+    TRACE("iface %p, resources %p, count %u.\n", iface, resources, count);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_on12_GetD3D12Device(ID3D11On12Device2 *iface,
+        REFIID iid, ID3D12Device **d3d12_device)
+{
+    struct d3d_device *device = impl_from_ID3D11On12Device2(iface);
+    if (!device->d3d12_device) return E_FAIL;
+    return IUnknown_QueryInterface(device->d3d12_device, iid, (void **)d3d12_device);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_on12_UnwrapUnderlyingResource(ID3D11On12Device2 *iface,
+        ID3D11Resource *resource, ID3D12CommandQueue *queue, REFIID iid, void **d3d12_resource)
+{
+    FIXME("iface %p, resource %p, queue %p, iid %s, out %p stub!\n",
+            iface, resource, queue, debugstr_guid(iid), d3d12_resource);
+    if (d3d12_resource) *d3d12_resource = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_on12_ReturnUnderlyingResource(ID3D11On12Device2 *iface,
+        ID3D11Resource *resource, UINT sync_count, UINT64 *signal_values, ID3D12Fence **fences)
+{
+    FIXME("iface %p, resource %p, sync count %u, values %p, fences %p stub!\n",
+            iface, resource, sync_count, signal_values, fences);
+    return E_NOTIMPL;
+}
+
+static const ID3D11On12Device2Vtbl d3d11_on12_vtbl =
+{
+    d3d11_on12_QueryInterface,
+    d3d11_on12_AddRef,
+    d3d11_on12_Release,
+    d3d11_on12_CreateWrappedResource,
+    d3d11_on12_ReleaseWrappedResources,
+    d3d11_on12_AcquireWrappedResources,
+    d3d11_on12_GetD3D12Device,
+    d3d11_on12_UnwrapUnderlyingResource,
+    d3d11_on12_ReturnUnderlyingResource,
+};
+
 /* ID3D11Device methods */
 
 static HRESULT STDMETHODCALLTYPE d3d11_device_QueryInterface(ID3D11Device5 *iface, REFIID iid, void **out)
@@ -5669,6 +5761,12 @@ static HRESULT STDMETHODCALLTYPE d3d_device_inner_QueryInterface(IUnknown *iface
             || IsEqualGUID(riid, &IID_IUnknown))
     {
         *out = &device->ID3D11Device5_iface;
+    }
+    else if (device->d3d12_device && (IsEqualGUID(riid, &IID_ID3D11On12Device)
+            || IsEqualGUID(riid, &IID_ID3D11On12Device1)
+            || IsEqualGUID(riid, &IID_ID3D11On12Device2)))
+    {
+        *out = &device->ID3D11On12Device2_iface;
     }
     else if (!device->d3d11_only
             && (IsEqualGUID(riid, &IID_ID3D10Device1)
@@ -8309,6 +8407,7 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
 {
     device->IUnknown_inner.lpVtbl = &d3d_device_inner_unknown_vtbl;
     device->ID3D11Device5_iface.lpVtbl = &d3d11_device_vtbl;
+    device->ID3D11On12Device2_iface.lpVtbl = &d3d11_on12_vtbl;
     device->ID3D10Device1_iface.lpVtbl = &d3d10_device1_vtbl;
     device->ID3D10Multithread_iface.lpVtbl = &d3d10_multithread_vtbl;
     device->ID3D11VideoDevice1_iface.lpVtbl = &d3d11_video_device1_vtbl;
@@ -8318,6 +8417,7 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
     /* COM aggregation always takes place */
     device->outer_unk = outer_unknown;
     device->d3d11_only = FALSE;
+    device->d3d12_device = NULL;
     device->state = NULL;
 
     d3d11_device_context_init(&device->immediate_context, device, D3D11_DEVICE_CONTEXT_IMMEDIATE);
@@ -8327,4 +8427,9 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
     wine_rb_init(&device->depthstencil_states, d3d_depthstencil_state_compare);
     wine_rb_init(&device->rasterizer_states, d3d_rasterizer_state_compare);
     wine_rb_init(&device->sampler_states, d3d_sampler_state_compare);
+}
+
+void d3d11_device_set_on12_parent(ID3D11Device *iface, IUnknown *d3d12_device)
+{
+    impl_from_ID3D11Device(iface)->d3d12_device = d3d12_device;
 }
