@@ -435,6 +435,13 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
             data->ExecuteIndirectTier = D3D12_EXECUTE_INDIRECT_TIER_1_0;
             return S_OK;
         }
+        case D3D12_FEATURE_D3D12_OPTIONS18:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS18 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            data->RenderPassesValid = TRUE;
+            return S_OK;
+        }
         case D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT:
             zeroed_size = sizeof(D3D12_FEATURE_DATA_TIGHT_ALIGNMENT);
             break;
@@ -455,7 +462,6 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
         case D3D12_FEATURE_D3D12_OPTIONS15: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS15); break;
         case D3D12_FEATURE_D3D12_OPTIONS16: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16); break;
         case D3D12_FEATURE_D3D12_OPTIONS17: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17); break;
-        case D3D12_FEATURE_D3D12_OPTIONS18: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18); break;
         case D3D12_FEATURE_D3D12_OPTIONS20: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS20); break;
         default:
             WARN("Feature %u is not known to the frontend.\n", feature);

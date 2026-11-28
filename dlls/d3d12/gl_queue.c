@@ -324,6 +324,11 @@ struct gl_graphics_bindings
     D3D12_GPU_DESCRIPTOR_HANDLE handles[D3D12_GL_MAX_ROOT_PARAMETERS];
     BOOL set[D3D12_GL_MAX_ROOT_PARAMETERS];
 };
+struct gl_render_pass_end
+{
+    D3D12_RENDER_PASS_ENDING_ACCESS access;
+    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS *subresources;
+};
 struct gl_list
 {
     ID3D12GraphicsCommandList iface;
@@ -351,6 +356,10 @@ struct gl_list
     struct d3d12_gl_root_argument record_arguments[D3D12_GL_MAX_ROOT_PARAMETERS];
     struct gl_vertex_binding record_vertex_buffers[32];
     struct gl_index_binding record_index_buffer;
+    BOOL render_pass;
+    D3D12_RENDER_PASS_FLAGS render_pass_flags;
+    struct gl_render_pass_end render_pass_targets[8];
+    struct gl_render_pass_end render_pass_depth, render_pass_stencil;
 };
 static const ID3D12CommandQueueVtbl queue_vtbl;
 static const IWineDXGISwapChainFactoryVtbl swapchain_factory_vtbl;
@@ -587,10 +596,55 @@ void d3d12_gl_device_mark_removed_at(struct d3d12_gl_device *device, HRESULT rea
 
 /* Command lists own snapshots of CPU descriptors and retain their resources.
  * No immediate-context calls are made during recording. */
+static void render_pass_end_clear(struct gl_render_pass_end *end)
+{
+    if (end->access.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
+    {
+        if (end->access.Resolve.pSrcResource) d3d12_gl_resource_drop(end->access.Resolve.pSrcResource);
+        if (end->access.Resolve.pDstResource) d3d12_gl_resource_drop(end->access.Resolve.pDstResource);
+    }
+    free(end->subresources);
+    memset(end, 0, sizeof(*end));
+}
+
+static HRESULT render_pass_end_set(struct gl_render_pass_end *end,
+        const D3D12_RENDER_PASS_ENDING_ACCESS *access)
+{
+    SIZE_T size;
+
+    memset(end, 0, sizeof(*end));
+    if (!access) return S_OK;
+    if (access->Type > D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS) return E_INVALIDARG;
+    end->access = *access;
+    if (access->Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE) return S_OK;
+    if (!access->Resolve.pSrcResource || !access->Resolve.pDstResource
+            || (access->Resolve.SubresourceCount && !access->Resolve.pSubresourceParameters))
+        return E_INVALIDARG;
+    size = (SIZE_T)access->Resolve.SubresourceCount * sizeof(*end->subresources);
+    if (access->Resolve.SubresourceCount && !(end->subresources = malloc(size))) return E_OUTOFMEMORY;
+    if (size) memcpy(end->subresources, access->Resolve.pSubresourceParameters, size);
+    end->access.Resolve.pSubresourceParameters = end->subresources;
+    d3d12_gl_resource_hold(end->access.Resolve.pSrcResource);
+    d3d12_gl_resource_hold(end->access.Resolve.pDstResource);
+    return S_OK;
+}
+
+static void list_render_pass_clear(struct gl_list *list)
+{
+    UINT i;
+    for (i = 0; i < ARRAY_SIZE(list->render_pass_targets); ++i)
+        render_pass_end_clear(&list->render_pass_targets[i]);
+    render_pass_end_clear(&list->render_pass_depth);
+    render_pass_end_clear(&list->render_pass_stencil);
+    list->render_pass = FALSE;
+    list->render_pass_flags = 0;
+}
+
 static void list_clear_commands(struct gl_list *list)
 {
     struct gl_command *command;
     UINT i;
+    list_render_pass_clear(list);
     while ((command = list->commands))
     {
         list->commands = command->next;
@@ -3789,6 +3843,7 @@ static HRESULT STDMETHODCALLTYPE list_Close(ID3D12GraphicsCommandList *This)
     struct gl_list *object = (struct gl_list *)This;
     EnterCriticalSection(&object->device->mutex);
     if (!object->recording) list_set_error(object, E_FAIL, __func__, __LINE__);
+    else if (object->render_pass) list_set_error(object, E_FAIL, __func__, __LINE__);
     else
     {
         object->recording = FALSE;
@@ -4997,9 +5052,67 @@ static void STDMETHODCALLTYPE list_ResolveSubresourceRegion(ID3D12GraphicsComman
         ID3D12Resource *src, UINT src_subresource, D3D12_RECT *src_rect,
         DXGI_FORMAT format, D3D12_RESOLVE_MODE mode)
 {
+    struct gl_list *list = (struct gl_list *)iface;
+    D3D12_TEXTURE_COPY_LOCATION dst_location = {0}, src_location = {0};
+    D3D12_HEAP_PROPERTIES properties = {0};
+    D3D12_RESOURCE_DESC desc;
+    D3D12_BOX box;
+    ID3D12Resource *temporary;
+    HRESULT hr;
+
+    if (!dst || !src)
+    {
+        list_set_error(list, E_INVALIDARG, __func__, __LINE__);
+        return;
+    }
     if (mode == D3D12_RESOLVE_MODE_DECOMPRESS && dst == src) return;
-    WARN("ResolveSubresourceRegion mode %u is not supported.\n", mode);
-    list_set_error((struct gl_list *)iface, E_NOTIMPL, __func__, __LINE__);
+    if (mode == D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK
+            || mode == D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK)
+    {
+        list_set_error(list, E_INVALIDARG, __func__, __LINE__);
+        return;
+    }
+    if (mode != D3D12_RESOLVE_MODE_AVERAGE)
+    {
+        WARN("ResolveSubresourceRegion mode %u is not supported.\n", mode);
+        list_set_error(list, E_NOTIMPL, __func__, __LINE__);
+        return;
+    }
+
+    desc = ID3D12Resource_GetDesc(src);
+    desc.Alignment = 0;
+    desc.Format = format == DXGI_FORMAT_UNKNOWN ? desc.Format : format;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (FAILED(hr = d3d12_gl_resource_create(list->device, &properties, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_RESOLVE_DEST, NULL, &IID_ID3D12Resource, (void **)&temporary)))
+    {
+        list_set_error(list, hr, __func__, __LINE__);
+        return;
+    }
+
+    list_ResolveSubresource((ID3D12GraphicsCommandList *)iface, temporary, src_subresource,
+            src, src_subresource, format);
+    dst_location.pResource = dst;
+    dst_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst_location.SubresourceIndex = dst_subresource;
+    src_location.pResource = temporary;
+    src_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src_location.SubresourceIndex = src_subresource;
+    if (src_rect)
+    {
+        box.left = src_rect->left;
+        box.top = src_rect->top;
+        box.front = 0;
+        box.right = src_rect->right;
+        box.bottom = src_rect->bottom;
+        box.back = 1;
+    }
+    list_CopyTextureRegion((ID3D12GraphicsCommandList *)iface, &dst_location, dst_x, dst_y, 0,
+            &src_location, src_rect ? &box : NULL);
+    ID3D12Resource_Release(temporary);
 }
 
 static void STDMETHODCALLTYPE list_SetViewInstanceMask(ID3D12GraphicsCommandList6 *iface, UINT mask)
@@ -5052,13 +5165,108 @@ static void STDMETHODCALLTYPE list_BeginRenderPass(ID3D12GraphicsCommandList6 *i
         const D3D12_RENDER_PASS_RENDER_TARGET_DESC *targets,
         const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *depth_stencil, D3D12_RENDER_PASS_FLAGS flags)
 {
-    WARN("Render passes are not supported.\n");
-    list_set_error((struct gl_list *)iface, E_NOTIMPL, __func__, __LINE__);
+    const D3D12_RENDER_PASS_FLAGS valid_flags = D3D12_RENDER_PASS_FLAG_ALLOW_UAV_WRITES
+            | D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS
+            | D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH | D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_STENCIL;
+    struct gl_list *list = (struct gl_list *)iface;
+    D3D12_CPU_DESCRIPTOR_HANDLE descriptors[8];
+    D3D12_CPU_DESCRIPTOR_HANDLE depth_descriptor;
+    HRESULT hr = S_OK;
+    UINT i;
+
+    if (!list->recording || list->render_pass)
+    {
+        list_set_error(list, E_FAIL, __func__, __LINE__);
+        return;
+    }
+    if (target_count > ARRAY_SIZE(descriptors) || (target_count && !targets) || (flags & ~valid_flags))
+    {
+        list_set_error(list, E_INVALIDARG, __func__, __LINE__);
+        return;
+    }
+    for (i = 0; i < target_count; ++i)
+    {
+        if (targets[i].BeginningAccess.Type > D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS)
+        {
+            hr = E_INVALIDARG;
+            break;
+        }
+        if (FAILED(hr = render_pass_end_set(&list->render_pass_targets[i], &targets[i].EndingAccess))) break;
+        descriptors[i] = targets[i].cpuDescriptor;
+    }
+    if (SUCCEEDED(hr) && depth_stencil)
+    {
+        if (depth_stencil->DepthBeginningAccess.Type > D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS
+                || depth_stencil->StencilBeginningAccess.Type > D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS)
+            hr = E_INVALIDARG;
+        else
+        {
+            hr = render_pass_end_set(&list->render_pass_depth, &depth_stencil->DepthEndingAccess);
+            if (SUCCEEDED(hr))
+                hr = render_pass_end_set(&list->render_pass_stencil, &depth_stencil->StencilEndingAccess);
+        }
+    }
+    if (FAILED(hr))
+    {
+        list_render_pass_clear(list);
+        list_set_error(list, hr, __func__, __LINE__);
+        return;
+    }
+
+    list->render_pass = TRUE;
+    list->render_pass_flags = flags;
+    if (depth_stencil) depth_descriptor = depth_stencil->cpuDescriptor;
+    list_OMSetRenderTargets((ID3D12GraphicsCommandList *)iface, target_count, descriptors, FALSE,
+            depth_stencil ? &depth_descriptor : NULL);
+    if (flags & D3D12_RENDER_PASS_FLAG_RESUMING_PASS) return;
+    for (i = 0; i < target_count; ++i)
+        if (targets[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+            list_ClearRenderTargetView((ID3D12GraphicsCommandList *)iface, targets[i].cpuDescriptor,
+                    targets[i].BeginningAccess.Clear.ClearValue.Color, 0, NULL);
+    if (depth_stencil
+            && depth_stencil->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+        list_ClearDepthStencilView((ID3D12GraphicsCommandList *)iface, depth_stencil->cpuDescriptor,
+                D3D12_CLEAR_FLAG_DEPTH, depth_stencil->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
+                0, 0, NULL);
+    if (depth_stencil
+            && depth_stencil->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+        list_ClearDepthStencilView((ID3D12GraphicsCommandList *)iface, depth_stencil->cpuDescriptor,
+                D3D12_CLEAR_FLAG_STENCIL, 1.0f,
+                depth_stencil->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, NULL);
 }
 
 static void STDMETHODCALLTYPE list_EndRenderPass(ID3D12GraphicsCommandList6 *iface)
 {
-    list_set_error((struct gl_list *)iface, E_NOTIMPL, __func__, __LINE__);
+    struct gl_list *list = (struct gl_list *)iface;
+    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS *subresource;
+    struct gl_render_pass_end *end;
+    UINT i, j;
+
+    if (!list->render_pass)
+    {
+        list_set_error(list, E_FAIL, __func__, __LINE__);
+        return;
+    }
+    if (!(list->render_pass_flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS))
+    {
+        for (i = 0; i < ARRAY_SIZE(list->render_pass_targets) + 2; ++i)
+        {
+            if (i < ARRAY_SIZE(list->render_pass_targets)) end = &list->render_pass_targets[i];
+            else if (i == ARRAY_SIZE(list->render_pass_targets)) end = &list->render_pass_depth;
+            else end = &list->render_pass_stencil;
+            if (end->access.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE) continue;
+            for (j = 0; j < end->access.Resolve.SubresourceCount; ++j)
+            {
+                subresource = &end->subresources[j];
+                list_ResolveSubresourceRegion(iface, end->access.Resolve.pDstResource,
+                        subresource->DstSubresource, subresource->DstX, subresource->DstY,
+                        end->access.Resolve.pSrcResource, subresource->SrcSubresource,
+                        &subresource->SrcRect, end->access.Resolve.Format,
+                        end->access.Resolve.ResolveMode);
+            }
+        }
+    }
+    list_render_pass_clear(list);
 }
 
 static void STDMETHODCALLTYPE list_InitializeMetaCommand(ID3D12GraphicsCommandList6 *iface,
