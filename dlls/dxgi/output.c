@@ -213,8 +213,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_QueryInterface(IDXGIOutput6 *iface,
 {
     TRACE("iface %p, iid %s, object %p.\n", iface, debugstr_guid(iid), object);
 
-    if (IsEqualGUID(iid, &IID_IDXGIOutput6)
-            || IsEqualGUID(iid, &IID_IDXGIOutput5)
+    /* Advanced color metadata is unavailable, so IDXGIOutput6 is not exposed. */
+    if (IsEqualGUID(iid, &IID_IDXGIOutput5)
             || IsEqualGUID(iid, &IID_IDXGIOutput4)
             || IsEqualGUID(iid, &IID_IDXGIOutput3)
             || IsEqualGUID(iid, &IID_IDXGIOutput2)
