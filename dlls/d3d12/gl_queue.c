@@ -226,7 +226,7 @@ enum gl_command_type
     GL_COMMAND_CLEAR_DSV, GL_COMMAND_STENCIL_REF,
     GL_COMMAND_GRAPHICS_CONSTANTS, GL_COMMAND_GRAPHICS_CBV,
     GL_COMMAND_VERTEX_BUFFERS, GL_COMMAND_INDEX_BUFFER, GL_COMMAND_COPY_RESOURCE,
-    GL_COMMAND_RESOLVE,
+    GL_COMMAND_RESOLVE, GL_COMMAND_WRITE_IMMEDIATE,
     /* Commands only the general executor runs. */
     GL_COMMAND_ROOT_TABLE, GL_COMMAND_ROOT_CONSTANTS, GL_COMMAND_ROOT_ADDRESS,
     GL_COMMAND_VIEWPORTS, GL_COMMAND_SCISSORS, GL_COMMAND_BLEND_FACTOR,
@@ -290,6 +290,7 @@ struct gl_command
             UINT64 dst_offset, src_offset, size;
         } buffer_copy;
         struct { ID3D12Resource *dst, *src; UINT dst_sub, src_sub; DXGI_FORMAT format; } resolve;
+        struct { UINT count; D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *parameters; } write_immediate;
         struct { BOOL compute; UINT parameter; D3D12_GPU_DESCRIPTOR_HANDLE handle; } root_table;
         struct { BOOL compute; UINT parameter, offset, count; UINT *values; } root_constants;
         struct { BOOL compute; UINT parameter; D3D12_GPU_VIRTUAL_ADDRESS address; } root_address;
@@ -355,7 +356,46 @@ static const ID3D12CommandQueueVtbl queue_vtbl;
 static const IWineDXGISwapChainFactoryVtbl swapchain_factory_vtbl;
 static const ID3D12FenceVtbl fence_vtbl;
 static const ID3D12CommandAllocatorVtbl allocator_vtbl;
-static const ID3D12GraphicsCommandListVtbl list_vtbl;
+static const struct gl_list_vtbl
+{
+    ID3D12GraphicsCommandListVtbl list;
+    void (STDMETHODCALLTYPE *AtomicCopyBufferUINT)(ID3D12GraphicsCommandList6 *, ID3D12Resource *, UINT64,
+            ID3D12Resource *, UINT64, UINT, ID3D12Resource *const *, const D3D12_SUBRESOURCE_RANGE_UINT64 *);
+    void (STDMETHODCALLTYPE *AtomicCopyBufferUINT64)(ID3D12GraphicsCommandList6 *, ID3D12Resource *, UINT64,
+            ID3D12Resource *, UINT64, UINT, ID3D12Resource *const *, const D3D12_SUBRESOURCE_RANGE_UINT64 *);
+    void (STDMETHODCALLTYPE *OMSetDepthBounds)(ID3D12GraphicsCommandList6 *, FLOAT, FLOAT);
+    void (STDMETHODCALLTYPE *SetSamplePositions)(ID3D12GraphicsCommandList6 *, UINT, UINT, D3D12_SAMPLE_POSITION *);
+    void (STDMETHODCALLTYPE *ResolveSubresourceRegion)(ID3D12GraphicsCommandList6 *, ID3D12Resource *, UINT,
+            UINT, UINT, ID3D12Resource *, UINT, D3D12_RECT *, DXGI_FORMAT, D3D12_RESOLVE_MODE);
+    void (STDMETHODCALLTYPE *SetViewInstanceMask)(ID3D12GraphicsCommandList6 *, UINT);
+    void (STDMETHODCALLTYPE *WriteBufferImmediate)(ID3D12GraphicsCommandList6 *, UINT,
+            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *, const D3D12_WRITEBUFFERIMMEDIATE_MODE *);
+    void (STDMETHODCALLTYPE *SetProtectedResourceSession)(ID3D12GraphicsCommandList6 *,
+            ID3D12ProtectedResourceSession *);
+    void (STDMETHODCALLTYPE *BeginRenderPass)(ID3D12GraphicsCommandList6 *, UINT,
+            const D3D12_RENDER_PASS_RENDER_TARGET_DESC *, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *,
+            D3D12_RENDER_PASS_FLAGS);
+    void (STDMETHODCALLTYPE *EndRenderPass)(ID3D12GraphicsCommandList6 *);
+    void (STDMETHODCALLTYPE *InitializeMetaCommand)(ID3D12GraphicsCommandList6 *, ID3D12MetaCommand *,
+            const void *, SIZE_T);
+    void (STDMETHODCALLTYPE *ExecuteMetaCommand)(ID3D12GraphicsCommandList6 *, ID3D12MetaCommand *,
+            const void *, SIZE_T);
+    void (STDMETHODCALLTYPE *BuildRaytracingAccelerationStructure)(ID3D12GraphicsCommandList6 *,
+            const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *, UINT,
+            const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *);
+    void (STDMETHODCALLTYPE *EmitRaytracingAccelerationStructurePostbuildInfo)(ID3D12GraphicsCommandList6 *,
+            const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *, UINT,
+            const D3D12_GPU_VIRTUAL_ADDRESS *);
+    void (STDMETHODCALLTYPE *CopyRaytracingAccelerationStructure)(ID3D12GraphicsCommandList6 *,
+            D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE);
+    void (STDMETHODCALLTYPE *SetPipelineState1)(ID3D12GraphicsCommandList6 *, ID3D12StateObject *);
+    void (STDMETHODCALLTYPE *DispatchRays)(ID3D12GraphicsCommandList6 *, const D3D12_DISPATCH_RAYS_DESC *);
+    void (STDMETHODCALLTYPE *RSSetShadingRate)(ID3D12GraphicsCommandList6 *, D3D12_SHADING_RATE,
+            const D3D12_SHADING_RATE_COMBINER *);
+    void (STDMETHODCALLTYPE *RSSetShadingRateImage)(ID3D12GraphicsCommandList6 *, ID3D12Resource *);
+    void (STDMETHODCALLTYPE *DispatchMesh)(ID3D12GraphicsCommandList6 *, UINT, UINT, UINT);
+} list_vtbl;
 
 /* Names the texture behind a native view for command traces. */
 static const char *debug_view(void *view)
@@ -651,6 +691,9 @@ static void list_clear_commands(struct gl_list *list)
                 break;
             case GL_COMMAND_SO_TARGETS:
                 free(command->u.so_targets.views);
+                break;
+            case GL_COMMAND_WRITE_IMMEDIATE:
+                free(command->u.write_immediate.parameters);
                 break;
             case GL_COMMAND_CLEAR_STATE:
                 if (command->u.pipeline) ID3D12PipelineState_Release(command->u.pipeline);
@@ -2613,6 +2656,14 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                         command->u.buffer_copy.src_offset, command->u.buffer_copy.size);
                 d3d12_gl_resource_gpu_written(device, command->u.buffer_copy.dst);
                 break;
+            case GL_COMMAND_WRITE_IMMEDIATE:
+                for (i = 0; i < command->u.write_immediate.count && SUCCEEDED(hr); ++i)
+                {
+                    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *parameter = &command->u.write_immediate.parameters[i];
+                    hr = d3d12_gl_buffer_write(device, parameter->Dest, &parameter->Value, sizeof(parameter->Value));
+                    if (SUCCEEDED(hr)) d3d12_gl_buffer_gpu_written(device, parameter->Dest, sizeof(parameter->Value));
+                }
+                break;
             case GL_COMMAND_COPY_RESOURCE:
                 if (e->predicated) break;
                 hr = d3d12_gl_copy_resource(device, command->u.buffer_copy.dst, command->u.buffer_copy.src, TRUE);
@@ -2907,6 +2958,16 @@ static HRESULT list_execute(struct gl_list *list)
                         command->u.buffer_copy.dst_offset, command->u.buffer_copy.src,
                         command->u.buffer_copy.src_offset, command->u.buffer_copy.size);
                 break;
+            case GL_COMMAND_WRITE_IMMEDIATE:
+                for (i = 0; i < command->u.write_immediate.count && SUCCEEDED(hr); ++i)
+                {
+                    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *parameter = &command->u.write_immediate.parameters[i];
+                    hr = d3d12_gl_buffer_write(list->device, parameter->Dest,
+                            &parameter->Value, sizeof(parameter->Value));
+                    if (SUCCEEDED(hr)) d3d12_gl_buffer_gpu_written(list->device,
+                            parameter->Dest, sizeof(parameter->Value));
+                }
+                break;
             case GL_COMMAND_COPY_RESOURCE:
                 CMD_TRACE("copy resource %p -> %p.\n", command->u.buffer_copy.src, command->u.buffer_copy.dst);
                 hr = d3d12_gl_copy_resource(list->device, command->u.buffer_copy.dst, command->u.buffer_copy.src, TRUE);
@@ -3059,7 +3120,7 @@ static ULONG STDMETHODCALLTYPE queue_Release(ID3D12CommandQueue *This)
             free(op);
         }
         LeaveCriticalSection(&object->device->mutex);
-        ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&object->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(This);
         free(object);
     }
@@ -3137,7 +3198,7 @@ static HRESULT STDMETHODCALLTYPE queue_GetDevice(ID3D12CommandQueue *This,
         void **device)
 {
     struct gl_queue *object = (struct gl_queue *)This;
-    return ID3D12Device2_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
+    return ID3D12Device9_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
 }
 
 static void STDMETHODCALLTYPE queue_UpdateTileMappings(ID3D12CommandQueue *This,
@@ -3194,7 +3255,7 @@ static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
     for (i = 0; i < command_list_count; ++i)
     {
         if (!command_lists || !command_lists[i]
-                || (const void *)command_lists[i]->lpVtbl != &list_vtbl)
+                || (const void *)command_lists[i]->lpVtbl != &list_vtbl.list)
             break;
         list = (struct gl_list *)command_lists[i];
         if (list->device != object->device || list->recording || FAILED(list->error)
@@ -3541,7 +3602,7 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
     else
     {
         for (i = 0; i < command_list_count; ++i)
-            if (!command_lists || !command_lists[i] || (const void *)command_lists[i]->lpVtbl != &list_vtbl) break;
+            if (!command_lists || !command_lists[i] || (const void *)command_lists[i]->lpVtbl != &list_vtbl.list) break;
         if (i != command_list_count) d3d12_gl_device_mark_removed(object->device, DXGI_ERROR_INVALID_CALL);
         else if (FAILED(queue_hold(object, GL_QUEUE_OP_EXECUTE, command_list_count, command_lists, NULL, 0)))
             d3d12_gl_device_mark_removed(object->device, E_OUTOFMEMORY);
@@ -3642,6 +3703,12 @@ static HRESULT STDMETHODCALLTYPE list_QueryInterface(ID3D12GraphicsCommandList *
             || IsEqualGUID(riid, &IID_ID3D12Object)
             || IsEqualGUID(riid, &IID_ID3D12DeviceChild)
             || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList)
+            || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList1)
+            || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList2)
+            || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList3)
+            || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList4)
+            || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList5)
+            || IsEqualGUID(riid, &IID_ID3D12GraphicsCommandList6)
             || IsEqualGUID(riid, &IID_ID3D12CommandList))
     {
         *ppvObject = This;
@@ -3664,11 +3731,11 @@ static ULONG STDMETHODCALLTYPE list_Release(ID3D12GraphicsCommandList *This)
     if (!count)
     {
         EnterCriticalSection(&object->device->mutex);
-        if (object->recording) --object->allocator->recording;
+        if (object->recording && object->allocator) --object->allocator->recording;
         list_clear_commands(object);
         allocator_internal_release(object->allocator);
         LeaveCriticalSection(&object->device->mutex);
-        ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&object->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(This);
         free(object);
     }
@@ -3709,7 +3776,7 @@ static HRESULT STDMETHODCALLTYPE list_GetDevice(ID3D12GraphicsCommandList *This,
         void **device)
 {
     struct gl_list *object = (struct gl_list *)This;
-    return ID3D12Device2_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
+    return ID3D12Device9_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
 }
 
 static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE list_GetType(ID3D12GraphicsCommandList *This)
@@ -3750,7 +3817,7 @@ static void list_detach_held(struct gl_list *list)
     copy->refcount = 0;
     if (!copy->commands) copy->tail = &copy->commands;
     allocator_internal_addref(copy->allocator);
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     for (queue = device->queues; queue; queue = queue->next)
     {
         for (op = queue->ops; op; op = op->next)
@@ -4178,7 +4245,7 @@ static void STDMETHODCALLTYPE list_ExecuteBundle(ID3D12GraphicsCommandList *This
 {
     struct gl_list *object = (struct gl_list *)This, *bundle = (struct gl_list *)command_list;
     struct gl_command *command;
-    if (!command_list || command_list->lpVtbl != &list_vtbl || bundle->type != D3D12_COMMAND_LIST_TYPE_BUNDLE
+    if (!command_list || command_list->lpVtbl != &list_vtbl.list || bundle->type != D3D12_COMMAND_LIST_TYPE_BUNDLE
             || object->type != D3D12_COMMAND_LIST_TYPE_DIRECT)
     { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
     if (!(command = list_new_command(object, GL_COMMAND_BUNDLE))) return;
@@ -4877,8 +4944,189 @@ static void STDMETHODCALLTYPE list_ExecuteIndirect(ID3D12GraphicsCommandList *Th
     list_append_command(object, command);
 }
 
-static const ID3D12GraphicsCommandListVtbl list_vtbl =
+static BOOL list_atomic_dependencies_valid(UINT count, ID3D12Resource *const *resources)
 {
+    UINT i;
+    if (count > 31 || (count && !resources)) return FALSE;
+    for (i = 0; i < count; ++i) if (!resources[i]) return FALSE;
+    return TRUE;
+}
+
+static void list_atomic_copy(ID3D12GraphicsCommandList6 *iface, ID3D12Resource *dst, UINT64 dst_offset,
+        ID3D12Resource *src, UINT64 src_offset, UINT dependent_count,
+        ID3D12Resource *const *dependent_resources, UINT64 size)
+{
+    struct gl_list *list = (struct gl_list *)iface;
+    if (!dst || !src || !list_atomic_dependencies_valid(dependent_count, dependent_resources))
+    {
+        list_set_error(list, E_INVALIDARG, __func__, __LINE__);
+        return;
+    }
+    list_CopyBufferRegion((ID3D12GraphicsCommandList *)iface, dst, dst_offset, src, src_offset, size);
+}
+
+static void STDMETHODCALLTYPE list_AtomicCopyBufferUINT(ID3D12GraphicsCommandList6 *iface,
+        ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset,
+        UINT dependent_count, ID3D12Resource *const *dependent_resources,
+        const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_ranges)
+{
+    list_atomic_copy(iface, dst, dst_offset, src, src_offset, dependent_count, dependent_resources, 4);
+}
+
+static void STDMETHODCALLTYPE list_AtomicCopyBufferUINT64(ID3D12GraphicsCommandList6 *iface,
+        ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset,
+        UINT dependent_count, ID3D12Resource *const *dependent_resources,
+        const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_ranges)
+{
+    list_atomic_copy(iface, dst, dst_offset, src, src_offset, dependent_count, dependent_resources, 8);
+}
+
+static void STDMETHODCALLTYPE list_OMSetDepthBounds(ID3D12GraphicsCommandList6 *iface, FLOAT min, FLOAT max)
+{
+    WARN("Depth bounds are not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_SetSamplePositions(ID3D12GraphicsCommandList6 *iface,
+        UINT sample_count, UINT pixel_count, D3D12_SAMPLE_POSITION *positions)
+{
+    WARN("Programmable sample positions are not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_ResolveSubresourceRegion(ID3D12GraphicsCommandList6 *iface,
+        ID3D12Resource *dst, UINT dst_subresource, UINT dst_x, UINT dst_y,
+        ID3D12Resource *src, UINT src_subresource, D3D12_RECT *src_rect,
+        DXGI_FORMAT format, D3D12_RESOLVE_MODE mode)
+{
+    if (mode == D3D12_RESOLVE_MODE_DECOMPRESS && dst == src) return;
+    WARN("ResolveSubresourceRegion mode %u is not supported.\n", mode);
+    list_set_error((struct gl_list *)iface, E_NOTIMPL, __func__, __LINE__);
+}
+
+static void STDMETHODCALLTYPE list_SetViewInstanceMask(ID3D12GraphicsCommandList6 *iface, UINT mask)
+{
+    if (mask) WARN("View instancing is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_WriteBufferImmediate(ID3D12GraphicsCommandList6 *iface, UINT count,
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *parameters, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes)
+{
+    struct gl_list *list = (struct gl_list *)iface;
+    struct gl_command *command;
+    UINT i;
+
+    if (count && !parameters)
+    {
+        list_set_error(list, E_INVALIDARG, __func__, __LINE__);
+        return;
+    }
+    for (i = 0; modes && i < count; ++i)
+    {
+        if (modes[i] != D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT
+                && modes[i] != D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN
+                && modes[i] != D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT)
+        {
+            list_set_error(list, E_INVALIDARG, __func__, __LINE__);
+            return;
+        }
+    }
+    if (!count) return;
+    if (!(command = list_new_command(list, GL_COMMAND_WRITE_IMMEDIATE))) return;
+    if (!(command->u.write_immediate.parameters = malloc(count * sizeof(*parameters))))
+    {
+        free(command);
+        list_set_error(list, E_OUTOFMEMORY, __func__, __LINE__);
+        return;
+    }
+    command->u.write_immediate.count = count;
+    memcpy(command->u.write_immediate.parameters, parameters, count * sizeof(*parameters));
+    list_append_command(list, command);
+}
+
+static void STDMETHODCALLTYPE list_SetProtectedResourceSession(ID3D12GraphicsCommandList6 *iface,
+        ID3D12ProtectedResourceSession *session)
+{
+    if (session) list_set_error((struct gl_list *)iface, E_INVALIDARG, __func__, __LINE__);
+}
+
+static void STDMETHODCALLTYPE list_BeginRenderPass(ID3D12GraphicsCommandList6 *iface, UINT target_count,
+        const D3D12_RENDER_PASS_RENDER_TARGET_DESC *targets,
+        const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *depth_stencil, D3D12_RENDER_PASS_FLAGS flags)
+{
+    WARN("Render passes are not supported.\n");
+    list_set_error((struct gl_list *)iface, E_NOTIMPL, __func__, __LINE__);
+}
+
+static void STDMETHODCALLTYPE list_EndRenderPass(ID3D12GraphicsCommandList6 *iface)
+{
+    list_set_error((struct gl_list *)iface, E_NOTIMPL, __func__, __LINE__);
+}
+
+static void STDMETHODCALLTYPE list_InitializeMetaCommand(ID3D12GraphicsCommandList6 *iface,
+        ID3D12MetaCommand *meta_command, const void *data, SIZE_T size)
+{
+    WARN("Meta commands are not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_ExecuteMetaCommand(ID3D12GraphicsCommandList6 *iface,
+        ID3D12MetaCommand *meta_command, const void *data, SIZE_T size)
+{
+    WARN("Meta commands are not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_BuildRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT postbuild_count,
+        const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild)
+{
+    WARN("Raytracing is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_EmitRaytracingAccelerationStructurePostbuildInfo(
+        ID3D12GraphicsCommandList6 *iface,
+        const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc,
+        UINT source_count, const D3D12_GPU_VIRTUAL_ADDRESS *sources)
+{
+    WARN("Raytracing is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_CopyRaytracingAccelerationStructure(ID3D12GraphicsCommandList6 *iface,
+        D3D12_GPU_VIRTUAL_ADDRESS dst, D3D12_GPU_VIRTUAL_ADDRESS src,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+{
+    WARN("Raytracing is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_SetPipelineState1(ID3D12GraphicsCommandList6 *iface,
+        ID3D12StateObject *state_object)
+{
+    WARN("Raytracing is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_DispatchRays(ID3D12GraphicsCommandList6 *iface,
+        const D3D12_DISPATCH_RAYS_DESC *desc)
+{
+    WARN("Raytracing is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_RSSetShadingRate(ID3D12GraphicsCommandList6 *iface,
+        D3D12_SHADING_RATE rate, const D3D12_SHADING_RATE_COMBINER *combiners)
+{
+    WARN("Variable-rate shading is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_RSSetShadingRateImage(ID3D12GraphicsCommandList6 *iface,
+        ID3D12Resource *image)
+{
+    WARN("Variable-rate shading is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE list_DispatchMesh(ID3D12GraphicsCommandList6 *iface, UINT x, UINT y, UINT z)
+{
+    WARN("Mesh shaders are not supported.\n");
+}
+
+static const struct gl_list_vtbl list_vtbl =
+{
+    {
     list_QueryInterface,
     list_AddRef,
     list_Release,
@@ -4939,6 +5187,27 @@ static const ID3D12GraphicsCommandListVtbl list_vtbl =
     list_BeginEvent,
     list_EndEvent,
     list_ExecuteIndirect
+    },
+    list_AtomicCopyBufferUINT,
+    list_AtomicCopyBufferUINT64,
+    list_OMSetDepthBounds,
+    list_SetSamplePositions,
+    list_ResolveSubresourceRegion,
+    list_SetViewInstanceMask,
+    list_WriteBufferImmediate,
+    list_SetProtectedResourceSession,
+    list_BeginRenderPass,
+    list_EndRenderPass,
+    list_InitializeMetaCommand,
+    list_ExecuteMetaCommand,
+    list_BuildRaytracingAccelerationStructure,
+    list_EmitRaytracingAccelerationStructurePostbuildInfo,
+    list_CopyRaytracingAccelerationStructure,
+    list_SetPipelineState1,
+    list_DispatchRays,
+    list_RSSetShadingRate,
+    list_RSSetShadingRateImage,
+    list_DispatchMesh,
 };
 
 static HRESULT STDMETHODCALLTYPE allocator_QueryInterface(ID3D12CommandAllocator *This,
@@ -4968,7 +5237,7 @@ static ULONG STDMETHODCALLTYPE allocator_AddRef(ID3D12CommandAllocator *This)
 
 static void allocator_destroy(struct gl_allocator *object)
 {
-    ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+    ID3D12Device9_Release(&object->device->ID3D12Device_iface);
     d3d12_gl_private_destroy(&object->iface);
     free(object);
 }
@@ -4984,11 +5253,13 @@ static ULONG STDMETHODCALLTYPE allocator_Release(ID3D12CommandAllocator *This)
 
 static void allocator_internal_addref(struct gl_allocator *object)
 {
+    if (!object) return;
     InterlockedIncrement(&object->internal_refcount);
 }
 
 static void allocator_internal_release(struct gl_allocator *object)
 {
+    if (!object) return;
     if (!InterlockedDecrement(&object->internal_refcount)
             && !InterlockedCompareExchange(&object->refcount, 0, 0))
         allocator_destroy(object);
@@ -5028,7 +5299,7 @@ static HRESULT STDMETHODCALLTYPE allocator_GetDevice(ID3D12CommandAllocator *Thi
         void **device)
 {
     struct gl_allocator *object = (struct gl_allocator *)This;
-    return ID3D12Device2_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
+    return ID3D12Device9_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
 }
 
 static HRESULT STDMETHODCALLTYPE allocator_Reset(ID3D12CommandAllocator *This)
@@ -5098,7 +5369,7 @@ static ULONG STDMETHODCALLTYPE fence_Release(ID3D12Fence *This)
             waiter_discard(waiter);
         }
         DeleteCriticalSection(&object->mutex);
-        ID3D12Device2_Release(&object->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&object->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(This);
         free(object);
     }
@@ -5139,7 +5410,7 @@ static HRESULT STDMETHODCALLTYPE fence_GetDevice(ID3D12Fence *This,
         void **device)
 {
     struct gl_fence *object = (struct gl_fence *)This;
-    return ID3D12Device2_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
+    return ID3D12Device9_QueryInterface(&object->device->ID3D12Device_iface, riid, device);
 }
 
 static UINT64 STDMETHODCALLTYPE fence_GetCompletedValue(ID3D12Fence *This)
@@ -5263,7 +5534,7 @@ HRESULT d3d12_gl_queue_create(struct d3d12_gl_device *device,
     object->next = device->queues;
     device->queues = object;
     LeaveCriticalSection(&device->mutex);
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     hr = ID3D12CommandQueue_QueryInterface(&object->iface, iid, out);
     ID3D12CommandQueue_Release(&object->iface);
     return hr;
@@ -5284,7 +5555,7 @@ HRESULT d3d12_gl_fence_create(struct d3d12_gl_device *device,
     object->value = value;
     InitializeCriticalSection(&object->mutex);
     InitializeConditionVariable(&object->changed);
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     EnterCriticalSection(&device->mutex);
     hr = device_removed_reason(device);
     if (SUCCEEDED(hr))
@@ -5312,7 +5583,7 @@ HRESULT d3d12_gl_allocator_create(struct d3d12_gl_device *device,
     object->refcount = 1;
     object->type = type;
     object->device = device;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     hr = ID3D12CommandAllocator_QueryInterface(&object->iface, iid, out);
     ID3D12CommandAllocator_Release(&object->iface);
     return hr;
@@ -5341,7 +5612,7 @@ HRESULT d3d12_gl_list_create(struct d3d12_gl_device *device,
     ++arena->recording;
     object->generation = arena->generation;
     LeaveCriticalSection(&device->mutex);
-    object->iface.lpVtbl = &list_vtbl;
+    object->iface.lpVtbl = &list_vtbl.list;
     object->refcount = 1;
     object->device = device;
     object->allocator = arena;
@@ -5349,10 +5620,33 @@ HRESULT d3d12_gl_list_create(struct d3d12_gl_device *device,
     object->recording = TRUE;
     object->tail = &object->commands;
     allocator_internal_addref(arena);
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     if (pipeline) ID3D12GraphicsCommandList_SetPipelineState(&object->iface, pipeline);
     hr = object->error;
     if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_QueryInterface(&object->iface, iid, out);
+    ID3D12GraphicsCommandList_Release(&object->iface);
+    return hr;
+}
+
+HRESULT d3d12_gl_list_create_closed(struct d3d12_gl_device *device, UINT node_mask,
+        D3D12_COMMAND_LIST_TYPE type, REFIID iid, void **out)
+{
+    struct gl_list *object;
+    HRESULT hr;
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (node_mask > 1 || (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_BUNDLE
+            && type != D3D12_COMMAND_LIST_TYPE_COMPUTE && type != D3D12_COMMAND_LIST_TYPE_COPY))
+        return E_INVALIDARG;
+    if (!(object = calloc(1, sizeof(*object)))) return E_OUTOFMEMORY;
+    object->iface.lpVtbl = &list_vtbl.list;
+    object->refcount = 1;
+    object->device = device;
+    object->type = type;
+    object->tail = &object->commands;
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
+    hr = ID3D12GraphicsCommandList_QueryInterface(&object->iface, iid, out);
     ID3D12GraphicsCommandList_Release(&object->iface);
     return hr;
 }

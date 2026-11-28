@@ -26,33 +26,36 @@ static HRESULT log_creation_result(const char *name, HRESULT hr)
     return hr;
 }
 
-static struct d3d12_gl_device *impl_from_ID3D12Device(ID3D12Device2 *iface)
+static struct d3d12_gl_device *impl_from_ID3D12Device(ID3D12Device9 *iface)
 {
     return CONTAINING_RECORD(iface, struct d3d12_gl_device, ID3D12Device_iface);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_QueryInterface(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_QueryInterface(ID3D12Device9 *iface,
         REFIID riid, void **object)
 {
     if (!object) return E_POINTER;
     *object = NULL;
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ID3D12Object)
             || IsEqualGUID(riid, &IID_ID3D12Device) || IsEqualGUID(riid, &IID_ID3D12Device1)
-            || IsEqualGUID(riid, &IID_ID3D12Device2))
+            || IsEqualGUID(riid, &IID_ID3D12Device2) || IsEqualGUID(riid, &IID_ID3D12Device3)
+            || IsEqualGUID(riid, &IID_ID3D12Device4) || IsEqualGUID(riid, &IID_ID3D12Device5)
+            || IsEqualGUID(riid, &IID_ID3D12Device6) || IsEqualGUID(riid, &IID_ID3D12Device7)
+            || IsEqualGUID(riid, &IID_ID3D12Device8) || IsEqualGUID(riid, &IID_ID3D12Device9))
     {
         *object = iface;
-        ID3D12Device2_AddRef(iface);
+        ID3D12Device9_AddRef(iface);
         return S_OK;
     }
     return E_NOINTERFACE;
 }
 
-static ULONG STDMETHODCALLTYPE gl_device_AddRef(ID3D12Device2 *iface)
+static ULONG STDMETHODCALLTYPE gl_device_AddRef(ID3D12Device9 *iface)
 {
     return InterlockedIncrement(&impl_from_ID3D12Device(iface)->refcount);
 }
 
-static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device2 *iface)
+static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
 {
     struct d3d12_gl_device *device = impl_from_ID3D12Device(iface);
     ULONG refcount = InterlockedDecrement(&device->refcount);
@@ -69,25 +72,25 @@ static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device2 *iface)
     return refcount;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_GetPrivateData(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_GetPrivateData(ID3D12Device9 *iface,
         REFGUID guid, UINT *data_size, void *data)
 {
     return ID3D11Device_GetPrivateData(impl_from_ID3D12Device(iface)->d3d11_device, guid, data_size, data);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_SetPrivateData(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_SetPrivateData(ID3D12Device9 *iface,
         REFGUID guid, UINT data_size, const void *data)
 {
     return ID3D11Device_SetPrivateData(impl_from_ID3D12Device(iface)->d3d11_device, guid, data_size, data);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_SetPrivateDataInterface(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_SetPrivateDataInterface(ID3D12Device9 *iface,
         REFGUID guid, const IUnknown *data)
 {
     return ID3D11Device_SetPrivateDataInterface(impl_from_ID3D12Device(iface)->d3d11_device, guid, data);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_SetName(ID3D12Device2 *iface, const WCHAR *name)
+static HRESULT STDMETHODCALLTYPE gl_device_SetName(ID3D12Device9 *iface, const WCHAR *name)
 {
     char *utf8;
     int length;
@@ -104,12 +107,12 @@ static HRESULT STDMETHODCALLTYPE gl_device_SetName(ID3D12Device2 *iface, const W
     return hr;
 }
 
-static UINT STDMETHODCALLTYPE gl_device_GetNodeCount(ID3D12Device2 *iface)
+static UINT STDMETHODCALLTYPE gl_device_GetNodeCount(ID3D12Device9 *iface)
 {
     return 1;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandQueue(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandQueue(ID3D12Device9 *iface,
         const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **command_queue)
 {
     if (desc) TRACE("type %u, priority %d, flags %#x, node mask %#x.\n",
@@ -117,25 +120,25 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandQueue(ID3D12Device2 *ifa
     return log_creation_result(__func__, d3d12_gl_queue_create(impl_from_ID3D12Device(iface), desc, riid, command_queue));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandAllocator(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandAllocator(ID3D12Device9 *iface,
         D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **command_allocator)
 {
     return log_creation_result(__func__, d3d12_gl_allocator_create(impl_from_ID3D12Device(iface), type, riid, command_allocator));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateGraphicsPipelineState(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateGraphicsPipelineState(ID3D12Device9 *iface,
         const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state)
 {
     return log_creation_result(__func__, d3d12_gl_pipeline_create(impl_from_ID3D12Device(iface), desc, riid, pipeline_state));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateComputePipelineState(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateComputePipelineState(ID3D12Device9 *iface,
         const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state)
 {
     return log_creation_result(__func__, d3d12_gl_compute_pipeline_create(impl_from_ID3D12Device(iface), desc, riid, pipeline_state));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandList(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandList(ID3D12Device9 *iface,
         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *command_allocator,
         ID3D12PipelineState *initial_pipeline_state, REFIID riid, void **command_list)
 {
@@ -148,7 +151,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandList(ID3D12Device2 *ifac
  * tiers, one sample per pixel, and the formats its resource and input-layout
  * code accepts. A capability structure it has nothing for is all zeroes, which
  * in each of them means "not supported". */
-static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *iface,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
 {
     struct d3d12_gl_device *device = impl_from_ID3D12Device(iface);
@@ -353,13 +356,91 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
         {
             D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY *data = feature_data;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            if (data->CommandListType != D3D12_COMMAND_LIST_TYPE_DIRECT
+                    && data->CommandListType != D3D12_COMMAND_LIST_TYPE_BUNDLE
+                    && data->CommandListType != D3D12_COMMAND_LIST_TYPE_COMPUTE
+                    && data->CommandListType != D3D12_COMMAND_LIST_TYPE_COPY) return E_INVALIDARG;
             data->PriorityForTypeIsSupported = data->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
             return S_OK;
         }
+        case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT:
+        {
+            D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT *data = feature_data;
+            if (feature_data_size != sizeof(*data) || data->NodeIndex) return E_INVALIDARG;
+            data->Support = D3D12_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_NONE;
+            return S_OK;
+        }
+        case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT:
+        {
+            D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT *data = feature_data;
+            if (feature_data_size != sizeof(*data) || data->NodeIndex) return E_INVALIDARG;
+            data->Count = 0;
+            return S_OK;
+        }
+        case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES:
+        {
+            D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES *data = feature_data;
+            if (feature_data_size != sizeof(*data) || data->NodeIndex || data->Count) return E_INVALIDARG;
+            return S_OK;
+        }
+        case D3D12_FEATURE_SERIALIZATION:
+        {
+            D3D12_FEATURE_DATA_SERIALIZATION *data = feature_data;
+            if (feature_data_size != sizeof(*data) || data->NodeIndex) return E_INVALIDARG;
+            data->HeapSerializationTier = D3D12_HEAP_SERIALIZATION_TIER_0;
+            return S_OK;
+        }
+        case D3D12_FEATURE_CROSS_NODE:
+            zeroed_size = sizeof(D3D12_FEATURE_DATA_CROSS_NODE);
+            break;
+        case D3D12_FEATURE_DISPLAYABLE:
+            zeroed_size = sizeof(D3D12_FEATURE_DATA_DISPLAYABLE);
+            break;
+        case D3D12_FEATURE_QUERY_META_COMMAND:
+            return E_INVALIDARG;
+        case D3D12_FEATURE_D3D12_OPTIONS3:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS3 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            memset(data, 0, sizeof(*data));
+            data->WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT
+                    | D3D12_COMMAND_LIST_SUPPORT_FLAG_BUNDLE | D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE
+                    | D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS12:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            memset(data, 0, sizeof(*data));
+            data->MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_UNKNOWN;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS19:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS19 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            memset(data, 0, sizeof(*data));
+            data->SupportedSampleCountsWithNoOutputs = 1;
+            data->MaxSamplerDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
+            data->MaxSamplerDescriptorHeapSizeWithStaticSamplers = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
+            data->MaxViewDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS21:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS21 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            memset(data, 0, sizeof(*data));
+            data->ExecuteIndirectTier = D3D12_EXECUTE_INDIRECT_TIER_1_0;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT:
+            zeroed_size = sizeof(D3D12_FEATURE_DATA_TIGHT_ALIGNMENT);
+            break;
         case D3D12_FEATURE_D3D12_OPTIONS1: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1); break;
         case D3D12_FEATURE_D3D12_OPTIONS2: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2); break;
         case D3D12_FEATURE_SHADER_CACHE: zeroed_size = sizeof(D3D12_FEATURE_DATA_SHADER_CACHE); break;
-        case D3D12_FEATURE_D3D12_OPTIONS3: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3); break;
         case D3D12_FEATURE_EXISTING_HEAPS: zeroed_size = sizeof(D3D12_FEATURE_DATA_EXISTING_HEAPS); break;
         case D3D12_FEATURE_D3D12_OPTIONS4: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS4); break;
         case D3D12_FEATURE_D3D12_OPTIONS5: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5); break;
@@ -369,8 +450,13 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
         case D3D12_FEATURE_D3D12_OPTIONS9: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9); break;
         case D3D12_FEATURE_D3D12_OPTIONS10: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10); break;
         case D3D12_FEATURE_D3D12_OPTIONS11: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11); break;
-        case D3D12_FEATURE_D3D12_OPTIONS12: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12); break;
         case D3D12_FEATURE_D3D12_OPTIONS13: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS13); break;
+        case D3D12_FEATURE_D3D12_OPTIONS14: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS14); break;
+        case D3D12_FEATURE_D3D12_OPTIONS15: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS15); break;
+        case D3D12_FEATURE_D3D12_OPTIONS16: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS16); break;
+        case D3D12_FEATURE_D3D12_OPTIONS17: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17); break;
+        case D3D12_FEATURE_D3D12_OPTIONS18: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18); break;
+        case D3D12_FEATURE_D3D12_OPTIONS20: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS20); break;
         default:
             WARN("Feature %u is not known to the frontend.\n", feature);
             return E_INVALIDARG;
@@ -380,7 +466,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device2 *if
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateDescriptorHeap(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateDescriptorHeap(ID3D12Device9 *iface,
         const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **descriptor_heap)
 {
     if (desc) TRACE("type %u, count %u, flags %#x, node mask %#x.\n",
@@ -388,20 +474,20 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateDescriptorHeap(ID3D12Device2 *i
     return log_creation_result(__func__, d3d12_gl_heap_create(impl_from_ID3D12Device(iface), desc, riid, descriptor_heap));
 }
 
-static UINT STDMETHODCALLTYPE gl_device_GetDescriptorHandleIncrementSize(ID3D12Device2 *iface,
+static UINT STDMETHODCALLTYPE gl_device_GetDescriptorHandleIncrementSize(ID3D12Device9 *iface,
         D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
 {
     return d3d12_gl_descriptor_size(descriptor_heap_type);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateRootSignature(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateRootSignature(ID3D12Device9 *iface,
         UINT node_mask, const void *bytecode, SIZE_T bytecode_length,
         REFIID riid, void **root_signature)
 {
     return log_creation_result(__func__, d3d12_gl_root_create(impl_from_ID3D12Device(iface), node_mask, bytecode, bytecode_length, riid, root_signature));
 }
 
-static void STDMETHODCALLTYPE gl_device_CreateConstantBufferView(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CreateConstantBufferView(ID3D12Device9 *iface,
         const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
     struct d3d12_gl_device *device = impl_from_ID3D12Device(iface);
@@ -409,7 +495,7 @@ static void STDMETHODCALLTYPE gl_device_CreateConstantBufferView(ID3D12Device2 *
     if (FAILED(hr)) d3d12_gl_device_mark_removed(device, hr);
 }
 
-static void STDMETHODCALLTYPE gl_device_CreateShaderResourceView(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CreateShaderResourceView(ID3D12Device9 *iface,
         ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
         D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
@@ -429,7 +515,7 @@ static void STDMETHODCALLTYPE gl_device_CreateShaderResourceView(ID3D12Device2 *
     }
 }
 
-static void STDMETHODCALLTYPE gl_device_CreateUnorderedAccessView(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CreateUnorderedAccessView(ID3D12Device9 *iface,
         ID3D12Resource *resource, ID3D12Resource *counter_resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
@@ -438,7 +524,7 @@ static void STDMETHODCALLTYPE gl_device_CreateUnorderedAccessView(ID3D12Device2 
     if (FAILED(hr)) d3d12_gl_device_mark_removed(device, hr);
 }
 
-static void STDMETHODCALLTYPE gl_device_CreateRenderTargetView(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CreateRenderTargetView(ID3D12Device9 *iface,
         ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc,
         D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
@@ -447,7 +533,7 @@ static void STDMETHODCALLTYPE gl_device_CreateRenderTargetView(ID3D12Device2 *if
     if (FAILED(hr)) d3d12_gl_device_mark_removed(device, hr);
 }
 
-static void STDMETHODCALLTYPE gl_device_CreateDepthStencilView(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CreateDepthStencilView(ID3D12Device9 *iface,
         ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc,
         D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
@@ -456,7 +542,7 @@ static void STDMETHODCALLTYPE gl_device_CreateDepthStencilView(ID3D12Device2 *if
     if (FAILED(hr)) d3d12_gl_device_mark_removed(device, hr);
 }
 
-static void STDMETHODCALLTYPE gl_device_CreateSampler(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CreateSampler(ID3D12Device9 *iface,
         const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
 {
     struct d3d12_gl_device *device = impl_from_ID3D12Device(iface);
@@ -464,7 +550,7 @@ static void STDMETHODCALLTYPE gl_device_CreateSampler(ID3D12Device2 *iface,
     if (FAILED(hr)) d3d12_gl_device_mark_removed(device, hr);
 }
 
-static void STDMETHODCALLTYPE gl_device_CopyDescriptors(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CopyDescriptors(ID3D12Device9 *iface,
         UINT dst_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_descriptor_range_offsets,
         const UINT *dst_descriptor_range_sizes,
         UINT src_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_descriptor_range_offsets,
@@ -478,7 +564,7 @@ static void STDMETHODCALLTYPE gl_device_CopyDescriptors(ID3D12Device2 *iface,
     if (FAILED(hr)) d3d12_gl_device_mark_removed(device, hr);
 }
 
-static void STDMETHODCALLTYPE gl_device_CopyDescriptorsSimple(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_CopyDescriptorsSimple(ID3D12Device9 *iface,
         UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
         const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
         D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
@@ -490,7 +576,7 @@ static void STDMETHODCALLTYPE gl_device_CopyDescriptorsSimple(ID3D12Device2 *ifa
 }
 
 static D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE gl_device_GetResourceAllocationInfo(
-        ID3D12Device2 *iface, D3D12_RESOURCE_ALLOCATION_INFO *info, UINT visible_mask,
+        ID3D12Device9 *iface, D3D12_RESOURCE_ALLOCATION_INFO *info, UINT visible_mask,
         UINT count, const D3D12_RESOURCE_DESC *resource_descs)
 {
     UINT i;
@@ -501,19 +587,19 @@ static D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE gl_device_GetResourceA
                 resource_descs[i].Height, resource_descs[i].DepthOrArraySize, resource_descs[i].MipLevels,
                 resource_descs[i].Format, resource_descs[i].SampleDesc.Count, resource_descs[i].SampleDesc.Quality,
                 resource_descs[i].Layout, resource_descs[i].Flags);
-    d3d12_gl_allocation_info(visible_mask, count, resource_descs, info);
+    d3d12_gl_allocation_info(visible_mask, count, resource_descs, info, NULL);
     TRACE("allocation result: size %#I64x alignment %#I64x.\n", info->SizeInBytes, info->Alignment);
     return info;
 }
 
-static D3D12_HEAP_PROPERTIES * STDMETHODCALLTYPE gl_device_GetCustomHeapProperties(ID3D12Device2 *iface,
+static D3D12_HEAP_PROPERTIES * STDMETHODCALLTYPE gl_device_GetCustomHeapProperties(ID3D12Device9 *iface,
         D3D12_HEAP_PROPERTIES *heap_properties, UINT node_mask, D3D12_HEAP_TYPE heap_type)
 {
     d3d12_gl_custom_heap_properties(impl_from_ID3D12Device(iface), heap_type, heap_properties);
     return heap_properties;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateCommittedResource(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommittedResource(ID3D12Device9 *iface,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID iid, void **resource)
@@ -535,7 +621,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommittedResource(ID3D12Device2
     return log_creation_result(__func__, hr);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateHeap(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateHeap(ID3D12Device9 *iface,
         const D3D12_HEAP_DESC *desc, REFIID iid, void **heap)
 {
     TRACE("desc %p, iid %s.\n", desc, debugstr_guid(iid));
@@ -547,7 +633,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateHeap(ID3D12Device2 *iface,
     return log_creation_result(__func__, d3d12_gl_memory_heap_create(impl_from_ID3D12Device(iface), desc, iid, heap));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreatePlacedResource(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreatePlacedResource(ID3D12Device9 *iface,
         ID3D12Heap *heap, UINT64 heap_offset,
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID iid, void **resource)
@@ -571,7 +657,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreatePlacedResource(ID3D12Device2 *i
     return log_creation_result(__func__, hr);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateReservedResource(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateReservedResource(ID3D12Device9 *iface,
         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID iid, void **resource)
 {
@@ -579,7 +665,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateReservedResource(ID3D12Device2 
             desc, initial_state, optimized_clear_value, iid, resource));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateSharedHandle(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateSharedHandle(ID3D12Device9 *iface,
         ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access,
         const WCHAR *name, HANDLE *handle)
 {
@@ -588,7 +674,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateSharedHandle(ID3D12Device2 *ifa
     return E_NOTIMPL;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandle(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandle(ID3D12Device9 *iface,
         HANDLE handle, REFIID riid, void **object)
 {
     FIXME("OpenSharedHandle is not implemented.\n");
@@ -596,7 +682,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandle(ID3D12Device2 *iface
     return E_NOTIMPL;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandleByName(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandleByName(ID3D12Device9 *iface,
         const WCHAR *name, DWORD access, HANDLE *handle)
 {
     FIXME("OpenSharedHandleByName is not implemented.\n");
@@ -604,7 +690,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_OpenSharedHandleByName(ID3D12Device2 
     return E_NOTIMPL;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_MakeResident(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_MakeResident(ID3D12Device9 *iface,
         UINT object_count, ID3D12Pageable * const *objects)
 {
     /* Every object stays resident. */
@@ -612,21 +698,21 @@ static HRESULT STDMETHODCALLTYPE gl_device_MakeResident(ID3D12Device2 *iface,
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_Evict(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_Evict(ID3D12Device9 *iface,
         UINT object_count, ID3D12Pageable * const *objects)
 {
     TRACE("object count %u.\n", object_count);
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateFence(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateFence(ID3D12Device9 *iface,
         UINT64 initial_value, D3D12_FENCE_FLAGS flags, REFIID riid, void **fence)
 {
     TRACE("initial value %#I64x, flags %#x, iid %s.\n", initial_value, flags, debugstr_guid(riid));
     return log_creation_result(__func__, d3d12_gl_fence_create(impl_from_ID3D12Device(iface), initial_value, flags, riid, fence));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_GetDeviceRemovedReason(ID3D12Device2 *iface)
+static HRESULT STDMETHODCALLTYPE gl_device_GetDeviceRemovedReason(ID3D12Device9 *iface)
 {
     struct d3d12_gl_device *device = impl_from_ID3D12Device(iface);
     HRESULT hr = InterlockedCompareExchange(&device->removed_reason, S_OK, S_OK);
@@ -638,7 +724,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_GetDeviceRemovedReason(ID3D12Device2 
     return hr;
 }
 
-static void STDMETHODCALLTYPE gl_device_GetCopyableFootprints(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_GetCopyableFootprints(ID3D12Device9 *iface,
         const D3D12_RESOURCE_DESC *desc, UINT first_sub_resource, UINT sub_resource_count,
         UINT64 base_offset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
         UINT *row_counts, UINT64 *row_sizes, UINT64 *total_bytes)
@@ -647,20 +733,20 @@ static void STDMETHODCALLTYPE gl_device_GetCopyableFootprints(ID3D12Device2 *ifa
             layouts, row_counts, row_sizes, total_bytes);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateQueryHeap(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateQueryHeap(ID3D12Device9 *iface,
         const D3D12_QUERY_HEAP_DESC *desc, REFIID iid, void **heap)
 {
     TRACE("desc %p, iid %s, heap %p.\n", desc, debugstr_guid(iid), heap);
     return log_creation_result(__func__, d3d12_gl_query_heap_create(impl_from_ID3D12Device(iface), desc, iid, heap));
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_SetStablePowerState(ID3D12Device2 *iface, BOOL enable)
+static HRESULT STDMETHODCALLTYPE gl_device_SetStablePowerState(ID3D12Device9 *iface, BOOL enable)
 {
     FIXME("SetStablePowerState is not implemented.\n");
     return E_NOTIMPL;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandSignature(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandSignature(ID3D12Device9 *iface,
         const D3D12_COMMAND_SIGNATURE_DESC *desc, ID3D12RootSignature *root_signature,
         REFIID iid, void **command_signature)
 {
@@ -669,7 +755,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandSignature(ID3D12Device2 
             root_signature, iid, command_signature));
 }
 
-static void STDMETHODCALLTYPE gl_device_GetResourceTiling(ID3D12Device2 *iface,
+static void STDMETHODCALLTYPE gl_device_GetResourceTiling(ID3D12Device9 *iface,
         ID3D12Resource *resource, UINT *total_tile_count,
         D3D12_PACKED_MIP_INFO *packed_mip_info, D3D12_TILE_SHAPE *standard_tile_shape,
         UINT *sub_resource_tiling_count, UINT first_sub_resource_tiling,
@@ -679,13 +765,13 @@ static void STDMETHODCALLTYPE gl_device_GetResourceTiling(ID3D12Device2 *iface,
             standard_tile_shape, sub_resource_tiling_count, first_sub_resource_tiling, sub_resource_tilings);
 }
 
-static LUID * STDMETHODCALLTYPE gl_device_GetAdapterLuid(ID3D12Device2 *iface, LUID *luid)
+static LUID * STDMETHODCALLTYPE gl_device_GetAdapterLuid(ID3D12Device9 *iface, LUID *luid)
 {
     *luid = impl_from_ID3D12Device(iface)->adapter_luid;
     return luid;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineLibrary(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineLibrary(ID3D12Device9 *iface,
         const void *blob, SIZE_T size, REFIID iid, void **library)
 {
     FIXME("Pipeline libraries are not implemented.\n");
@@ -693,7 +779,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineLibrary(ID3D12Device2 *
     return E_NOTIMPL;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_SetEventOnMultipleFenceCompletion(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_SetEventOnMultipleFenceCompletion(ID3D12Device9 *iface,
         ID3D12Fence *const *fences, const UINT64 *values, UINT count,
         D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE event)
 {
@@ -701,21 +787,271 @@ static HRESULT STDMETHODCALLTYPE gl_device_SetEventOnMultipleFenceCompletion(ID3
     return d3d12_gl_fences_set_event(impl_from_ID3D12Device(iface), fences, values, count, flags, event);
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_SetResidencyPriority(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_SetResidencyPriority(ID3D12Device9 *iface,
         UINT count, ID3D12Pageable *const *objects, const D3D12_RESIDENCY_PRIORITY *priorities)
 {
     FIXME("Residency priorities are not implemented.\n");
     return E_NOTIMPL;
 }
 
-static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineState(ID3D12Device2 *iface,
+static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineState(ID3D12Device9 *iface,
         const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID iid, void **pipeline)
 {
     TRACE("desc %p, iid %s, pipeline %p.\n", desc, debugstr_guid(iid), pipeline);
     return log_creation_result(__func__, d3d12_gl_pipeline_stream_create(impl_from_ID3D12Device(iface), desc, iid, pipeline));
 }
 
-static const ID3D12Device2Vtbl gl_device_vtbl =
+static HRESULT STDMETHODCALLTYPE gl_device_OpenExistingHeapFromAddress(ID3D12Device9 *iface,
+        const void *address, REFIID iid, void **heap)
+{
+    FIXME("Existing heaps are not implemented.\n");
+    if (heap) *heap = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_OpenExistingHeapFromFileMapping(ID3D12Device9 *iface,
+        HANDLE mapping, REFIID iid, void **heap)
+{
+    FIXME("Existing heaps are not implemented.\n");
+    if (heap) *heap = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_EnqueueMakeResident(ID3D12Device9 *iface,
+        D3D12_RESIDENCY_FLAGS flags, UINT count, ID3D12Pageable *const *objects,
+        ID3D12Fence *fence, UINT64 value)
+{
+    if ((flags & ~D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET) || !fence) return E_INVALIDARG;
+    return ID3D12Fence_Signal(fence, value);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandList1(ID3D12Device9 *iface,
+        UINT node_mask, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS flags,
+        REFIID iid, void **list)
+{
+    if (flags) return E_INVALIDARG;
+    return d3d12_gl_list_create_closed(impl_from_ID3D12Device(iface), node_mask, type, iid, list);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateProtectedResourceSession(ID3D12Device9 *iface,
+        const D3D12_PROTECTED_RESOURCE_SESSION_DESC *desc, REFIID iid, void **session)
+{
+    if (session) *session = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommittedResource1(ID3D12Device9 *iface,
+        const D3D12_HEAP_PROPERTIES *properties, D3D12_HEAP_FLAGS flags,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+        const D3D12_CLEAR_VALUE *clear_value, ID3D12ProtectedResourceSession *session,
+        REFIID iid, void **resource)
+{
+    if (session) return E_INVALIDARG;
+    return gl_device_CreateCommittedResource(iface, properties, flags, desc, state, clear_value, iid, resource);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateHeap1(ID3D12Device9 *iface,
+        const D3D12_HEAP_DESC *desc, ID3D12ProtectedResourceSession *session, REFIID iid, void **heap)
+{
+    if (session) return E_INVALIDARG;
+    return gl_device_CreateHeap(iface, desc, iid, heap);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateReservedResource1(ID3D12Device9 *iface,
+        const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+        const D3D12_CLEAR_VALUE *clear_value, ID3D12ProtectedResourceSession *session,
+        REFIID iid, void **resource)
+{
+    if (session) return E_INVALIDARG;
+    return gl_device_CreateReservedResource(iface, desc, state, clear_value, iid, resource);
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE gl_device_GetResourceAllocationInfo1(
+        ID3D12Device9 *iface, D3D12_RESOURCE_ALLOCATION_INFO *info, UINT visible_mask,
+        UINT count, const D3D12_RESOURCE_DESC *descs, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
+{
+    d3d12_gl_allocation_info(visible_mask, count, descs, info, info1);
+    return info;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateLifetimeTracker(ID3D12Device9 *iface,
+        ID3D12LifetimeOwner *owner, REFIID iid, void **tracker)
+{
+    FIXME("Lifetime trackers are not implemented.\n");
+    if (tracker) *tracker = NULL;
+    return E_NOTIMPL;
+}
+
+static void STDMETHODCALLTYPE gl_device_RemoveDevice(ID3D12Device9 *iface)
+{
+    d3d12_gl_device_mark_removed(impl_from_ID3D12Device(iface), DXGI_ERROR_DEVICE_REMOVED);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_EnumerateMetaCommands(ID3D12Device9 *iface,
+        UINT *count, D3D12_META_COMMAND_DESC *descs)
+{
+    if (!count) return E_INVALIDARG;
+    *count = 0;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_EnumerateMetaCommandParameters(ID3D12Device9 *iface,
+        REFGUID command_id, D3D12_META_COMMAND_PARAMETER_STAGE stage, UINT *total_size,
+        UINT *count, D3D12_META_COMMAND_PARAMETER_DESC *descs)
+{
+    return E_INVALIDARG;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateMetaCommand(ID3D12Device9 *iface,
+        REFGUID command_id, UINT node_mask, const void *data, SIZE_T size,
+        REFIID iid, void **meta_command)
+{
+    if (meta_command) *meta_command = NULL;
+    return E_INVALIDARG;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateStateObject(ID3D12Device9 *iface,
+        const D3D12_STATE_OBJECT_DESC *desc, REFIID iid, void **state_object)
+{
+    if (state_object) *state_object = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static void STDMETHODCALLTYPE gl_device_GetRaytracingAccelerationStructurePrebuildInfo(ID3D12Device9 *iface,
+        const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *desc,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *info)
+{
+    WARN("Raytracing acceleration structures are not supported.\n");
+    if (info) memset(info, 0, sizeof(*info));
+}
+
+static D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE gl_device_CheckDriverMatchingIdentifier(
+        ID3D12Device9 *iface, D3D12_SERIALIZED_DATA_TYPE type,
+        const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *identifier)
+{
+    return D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_SetBackgroundProcessingMode(ID3D12Device9 *iface,
+        D3D12_BACKGROUND_PROCESSING_MODE mode, D3D12_MEASUREMENTS_ACTION action,
+        HANDLE event, BOOL *further_measurements_desired)
+{
+    if (mode > D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM
+            || action > D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS) return E_INVALIDARG;
+    if (further_measurements_desired) *further_measurements_desired = FALSE;
+    if (event) SetEvent(event);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_AddToStateObject(ID3D12Device9 *iface,
+        const D3D12_STATE_OBJECT_DESC *addition, ID3D12StateObject *state_object,
+        REFIID iid, void **new_state_object)
+{
+    if (new_state_object) *new_state_object = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateProtectedResourceSession1(ID3D12Device9 *iface,
+        const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *desc, REFIID iid, void **session)
+{
+    if (session) *session = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static BOOL resource_desc_from_desc1(D3D12_RESOURCE_DESC *dst, const D3D12_RESOURCE_DESC1 *src)
+{
+    if (!src || src->SamplerFeedbackMipRegion.Width || src->SamplerFeedbackMipRegion.Height
+            || src->SamplerFeedbackMipRegion.Depth) return FALSE;
+    dst->Dimension = src->Dimension;
+    dst->Alignment = src->Alignment;
+    dst->Width = src->Width;
+    dst->Height = src->Height;
+    dst->DepthOrArraySize = src->DepthOrArraySize;
+    dst->MipLevels = src->MipLevels;
+    dst->Format = src->Format;
+    dst->SampleDesc = src->SampleDesc;
+    dst->Layout = src->Layout;
+    dst->Flags = src->Flags;
+    return TRUE;
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE gl_device_GetResourceAllocationInfo2(
+        ID3D12Device9 *iface, D3D12_RESOURCE_ALLOCATION_INFO *info, UINT visible_mask,
+        UINT count, const D3D12_RESOURCE_DESC1 *descs, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
+{
+    D3D12_RESOURCE_DESC *converted;
+    UINT i;
+
+    info->SizeInBytes = ~(UINT64)0;
+    info->Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (!count) { info->SizeInBytes = 0; return info; }
+    if (!descs || !(converted = calloc(count, sizeof(*converted)))) return info;
+    for (i = 0; i < count; ++i)
+        if (!resource_desc_from_desc1(&converted[i], &descs[i])) { free(converted); return info; }
+    gl_device_GetResourceAllocationInfo1(iface, info, visible_mask, count, converted, info1);
+    free(converted);
+    return info;
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommittedResource2(ID3D12Device9 *iface,
+        const D3D12_HEAP_PROPERTIES *properties, D3D12_HEAP_FLAGS flags,
+        const D3D12_RESOURCE_DESC1 *desc1, D3D12_RESOURCE_STATES state,
+        const D3D12_CLEAR_VALUE *clear_value, ID3D12ProtectedResourceSession *session,
+        REFIID iid, void **resource)
+{
+    D3D12_RESOURCE_DESC desc;
+    if (session || !resource_desc_from_desc1(&desc, desc1)) return E_INVALIDARG;
+    return gl_device_CreateCommittedResource(iface, properties, flags, &desc, state, clear_value, iid, resource);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreatePlacedResource1(ID3D12Device9 *iface,
+        ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC1 *desc1,
+        D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear_value,
+        REFIID iid, void **resource)
+{
+    D3D12_RESOURCE_DESC desc;
+    if (!resource_desc_from_desc1(&desc, desc1)) return E_INVALIDARG;
+    return gl_device_CreatePlacedResource(iface, heap, offset, &desc, state, clear_value, iid, resource);
+}
+
+static void STDMETHODCALLTYPE gl_device_CreateSamplerFeedbackUnorderedAccessView(ID3D12Device9 *iface,
+        ID3D12Resource *target, ID3D12Resource *feedback, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
+{
+    WARN("Sampler feedback is not supported.\n");
+}
+
+static void STDMETHODCALLTYPE gl_device_GetCopyableFootprints1(ID3D12Device9 *iface,
+        const D3D12_RESOURCE_DESC1 *desc1, UINT first, UINT count, UINT64 base_offset,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts, UINT *rows, UINT64 *row_sizes, UINT64 *total)
+{
+    D3D12_RESOURCE_DESC desc;
+    if (!resource_desc_from_desc1(&desc, desc1))
+    {
+        if (total) *total = ~(UINT64)0;
+        return;
+    }
+    d3d12_gl_footprints(&desc, first, count, base_offset, layouts, rows, row_sizes, total);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateShaderCacheSession(ID3D12Device9 *iface,
+        const D3D12_SHADER_CACHE_SESSION_DESC *desc, REFIID iid, void **session)
+{
+    return d3d12_gl_cache_session_create(impl_from_ID3D12Device(iface), desc, iid, session);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_ShaderCacheControl(ID3D12Device9 *iface,
+        D3D12_SHADER_CACHE_KIND_FLAGS kinds, D3D12_SHADER_CACHE_CONTROL_FLAGS control)
+{
+    return d3d12_gl_cache_control(impl_from_ID3D12Device(iface), kinds, control);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandQueue1(ID3D12Device9 *iface,
+        const D3D12_COMMAND_QUEUE_DESC *desc, REFIID creator_id, REFIID iid, void **queue)
+{
+    return d3d12_gl_queue_create(impl_from_ID3D12Device(iface), desc, iid, queue);
+}
+
+static const ID3D12Device9Vtbl gl_device_vtbl =
 {
     gl_device_QueryInterface,
     gl_device_AddRef,
@@ -765,6 +1101,34 @@ static const ID3D12Device2Vtbl gl_device_vtbl =
     gl_device_SetEventOnMultipleFenceCompletion,
     gl_device_SetResidencyPriority,
     gl_device_CreatePipelineState,
+    gl_device_OpenExistingHeapFromAddress,
+    gl_device_OpenExistingHeapFromFileMapping,
+    gl_device_EnqueueMakeResident,
+    gl_device_CreateCommandList1,
+    gl_device_CreateProtectedResourceSession,
+    gl_device_CreateCommittedResource1,
+    gl_device_CreateHeap1,
+    gl_device_CreateReservedResource1,
+    gl_device_GetResourceAllocationInfo1,
+    gl_device_CreateLifetimeTracker,
+    gl_device_RemoveDevice,
+    gl_device_EnumerateMetaCommands,
+    gl_device_EnumerateMetaCommandParameters,
+    gl_device_CreateMetaCommand,
+    gl_device_CreateStateObject,
+    gl_device_GetRaytracingAccelerationStructurePrebuildInfo,
+    gl_device_CheckDriverMatchingIdentifier,
+    gl_device_SetBackgroundProcessingMode,
+    gl_device_AddToStateObject,
+    gl_device_CreateProtectedResourceSession1,
+    gl_device_GetResourceAllocationInfo2,
+    gl_device_CreateCommittedResource2,
+    gl_device_CreatePlacedResource1,
+    gl_device_CreateSamplerFeedbackUnorderedAccessView,
+    gl_device_GetCopyableFootprints1,
+    gl_device_CreateShaderCacheSession,
+    gl_device_ShaderCacheControl,
+    gl_device_CreateCommandQueue1,
 };
 
 HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFIID iid, void **out)
@@ -814,8 +1178,8 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
     }
     /* Without an output the call only asks whether the device can be made: S_FALSE, whatever the iid. */
     if (SUCCEEDED(hr) && !out) hr = S_FALSE;
-    else if (SUCCEEDED(hr)) hr = ID3D12Device2_QueryInterface(&device->ID3D12Device_iface, iid, out);
-    ID3D12Device2_Release(&device->ID3D12Device_iface);
+    else if (SUCCEEDED(hr)) hr = ID3D12Device9_QueryInterface(&device->ID3D12Device_iface, iid, out);
+    ID3D12Device9_Release(&device->ID3D12Device_iface);
     return hr;
 }
 

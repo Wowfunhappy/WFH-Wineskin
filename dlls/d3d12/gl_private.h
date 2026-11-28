@@ -29,7 +29,7 @@ struct d3d12_gl_so_query
 
 struct d3d12_gl_device
 {
-    ID3D12Device2 ID3D12Device_iface;
+    ID3D12Device9 ID3D12Device_iface;
     LONG refcount;
     struct d3d12_gl_so_query so_queries[16];
     UINT so_query_count;
@@ -68,11 +68,16 @@ struct d3d12_gl_device
     struct gl_cpu_memory *cpu_memories;
     /* Counts executions: CPU-visible memory is uploaded once per execution (gl_resource.c). */
     UINT64 upload_serial, next_memory_id;
+    BOOL application_shader_cache_disabled;
 };
 
 void d3d12_gl_device_mark_removed_at(struct d3d12_gl_device *, HRESULT, const char *, unsigned int);
 #define d3d12_gl_device_mark_removed(device, reason) d3d12_gl_device_mark_removed_at(device, reason, __func__, __LINE__)
 void d3d12_gl_target_dump_present(void);
+HRESULT d3d12_gl_cache_session_create(struct d3d12_gl_device *,
+        const D3D12_SHADER_CACHE_SESSION_DESC *, REFIID, void **);
+HRESULT d3d12_gl_cache_control(struct d3d12_gl_device *,
+        D3D12_SHADER_CACHE_KIND_FLAGS, D3D12_SHADER_CACHE_CONTROL_FLAGS);
 
 /* Counters for the "d3d12_perf" debug channel, summed over one report interval
  * and printed by d3d12_gl_perf_present(). Times are QueryPerformanceCounter
@@ -410,6 +415,8 @@ HRESULT d3d12_gl_allocator_create(struct d3d12_gl_device *device,
 HRESULT d3d12_gl_list_create(struct d3d12_gl_device *device,
         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *allocator,
         ID3D12PipelineState *pipeline, REFIID iid, void **out);
+HRESULT d3d12_gl_list_create_closed(struct d3d12_gl_device *, UINT,
+        D3D12_COMMAND_LIST_TYPE, REFIID, void **);
 
 HRESULT d3d12_gl_resource_create(struct d3d12_gl_device *, const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS,
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
@@ -462,7 +469,8 @@ HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *, ID3D12Resource *, ID
 HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *, const D3D12_HEAP_DESC *, REFIID, void **);
 HRESULT d3d12_gl_placed_resource_create(struct d3d12_gl_device *, ID3D12Heap *, UINT64,
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
-void d3d12_gl_allocation_info(UINT, UINT, const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_ALLOCATION_INFO *);
+void d3d12_gl_allocation_info(UINT, UINT, const D3D12_RESOURCE_DESC *,
+        D3D12_RESOURCE_ALLOCATION_INFO *, D3D12_RESOURCE_ALLOCATION_INFO1 *);
 HRESULT d3d12_gl_texture_acquire(struct d3d12_gl_device *, ID3D12Resource *, ID3D11Texture2D **);
 HRESULT d3d12_gl_descriptor_heap_validate(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_DESCRIPTOR_HEAP_TYPE);
 HRESULT d3d12_gl_descriptor_handle_validate(struct d3d12_gl_device *, ID3D12DescriptorHeap *,

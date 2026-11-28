@@ -91,7 +91,7 @@ static ULONG STDMETHODCALLTYPE query_heap_Release(ID3D12QueryHeap *iface)
         so_query_remove(heap->device, iface, NULL);
         LeaveCriticalSection(&heap->device->mutex);
         d3d12_gl_private_destroy(iface);
-        ID3D12Device2_Release(&heap->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&heap->device->ID3D12Device_iface);
         free(heap->so_data);
         free(heap->queries);
         free(heap);
@@ -121,7 +121,7 @@ static HRESULT STDMETHODCALLTYPE query_heap_SetName(ID3D12QueryHeap *iface, cons
 
 static HRESULT STDMETHODCALLTYPE query_heap_GetDevice(ID3D12QueryHeap *iface, REFIID iid, void **out)
 {
-    return ID3D12Device2_QueryInterface(&query_heap_from_iface(iface)->device->ID3D12Device_iface, iid, out);
+    return ID3D12Device9_QueryInterface(&query_heap_from_iface(iface)->device->ID3D12Device_iface, iid, out);
 }
 
 static const ID3D12QueryHeapVtbl query_heap_vtbl =
@@ -168,7 +168,7 @@ HRESULT d3d12_gl_query_heap_create(struct d3d12_gl_device *device, const D3D12_Q
     heap->refcount = 1;
     heap->device = device;
     heap->desc = *desc;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     if (!out) hr = S_FALSE;
     else hr = ID3D12QueryHeap_QueryInterface(&heap->ID3D12QueryHeap_iface, iid, out);
     ID3D12QueryHeap_Release(&heap->ID3D12QueryHeap_iface);
@@ -528,7 +528,7 @@ static ULONG STDMETHODCALLTYPE signature_AddRef(ID3D12CommandSignature *iface)
 static void signature_destroy(struct gl_command_signature *signature)
 {
     d3d12_gl_private_destroy(&signature->ID3D12CommandSignature_iface);
-    ID3D12Device2_Release(&signature->device->ID3D12Device_iface);
+    ID3D12Device9_Release(&signature->device->ID3D12Device_iface);
     free(signature->arguments);
     free(signature);
 }
@@ -575,7 +575,7 @@ static HRESULT STDMETHODCALLTYPE signature_SetName(ID3D12CommandSignature *iface
 
 static HRESULT STDMETHODCALLTYPE signature_GetDevice(ID3D12CommandSignature *iface, REFIID iid, void **out)
 {
-    return ID3D12Device2_QueryInterface(&signature_from_iface(iface)->device->ID3D12Device_iface, iid, out);
+    return ID3D12Device9_QueryInterface(&signature_from_iface(iface)->device->ID3D12Device_iface, iid, out);
 }
 
 static const ID3D12CommandSignatureVtbl command_signature_vtbl =
@@ -656,7 +656,7 @@ HRESULT d3d12_gl_command_signature_create(struct d3d12_gl_device *device, const 
     signature->device = device;
     signature->desc = *desc;
     signature->desc.pArgumentDescs = signature->arguments;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     if (!out) hr = S_FALSE;
     else hr = ID3D12CommandSignature_QueryInterface(&signature->ID3D12CommandSignature_iface, iid, out);
     ID3D12CommandSignature_Release(&signature->ID3D12CommandSignature_iface);

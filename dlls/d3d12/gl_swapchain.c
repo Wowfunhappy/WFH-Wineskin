@@ -230,7 +230,7 @@ static ULONG STDMETHODCALLTYPE swapchain_Release(IDXGISwapChain3 *This)
         swapchain_destroy_buffers(chain);
         if (chain->native) IDXGISwapChain3_Release(chain->native);
         ID3D12CommandQueue_Release(chain->queue);
-        ID3D12Device2_Release(&chain->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&chain->device->ID3D12Device_iface);
         free(chain);
     }
     return refcount;
@@ -275,7 +275,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_GetDevice(IDXGISwapChain3 *This,
         void **device)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)This;
-    return ID3D12Device2_QueryInterface(&chain->device->ID3D12Device_iface, riid, device);
+    return ID3D12Device9_QueryInterface(&chain->device->ID3D12Device_iface, riid, device);
 }
 
 static HRESULT STDMETHODCALLTYPE swapchain_Present(IDXGISwapChain3 *This,
@@ -705,7 +705,7 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
     chain->refcount = 1;
     chain->device = device;
     chain->queue = queue;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     ID3D12CommandQueue_AddRef(queue);
     hr = IDXGISwapChain1_QueryInterface(native, &IID_IDXGISwapChain3, (void **)&chain->native);
     IDXGISwapChain1_Release(native);

@@ -840,12 +840,21 @@ struct d3d12_gl_heap
     UINT64 gpu_address;
 };
 
-static const ID3D12ResourceVtbl resource_vtbl;
+static const struct gl_resource_vtbl
+{
+    ID3D12ResourceVtbl resource;
+    HRESULT (STDMETHODCALLTYPE *GetProtectedResourceSession)(ID3D12Resource2 *, REFIID, void **);
+    D3D12_RESOURCE_DESC1 *(STDMETHODCALLTYPE *GetDesc1)(ID3D12Resource2 *, D3D12_RESOURCE_DESC1 *);
+} resource_vtbl;
 static const ID3D12DescriptorHeapVtbl heap_vtbl;
-static const ID3D12HeapVtbl memory_heap_vtbl;
+static const struct gl_memory_heap_vtbl
+{
+    ID3D12HeapVtbl heap;
+    HRESULT (STDMETHODCALLTYPE *GetProtectedResourceSession)(ID3D12Heap1 *, REFIID, void **);
+} memory_heap_vtbl;
 static struct gl_resource *resource_from_iface(ID3D12Resource *iface)
 {
-    if (!iface || iface->lpVtbl != &resource_vtbl) return NULL;
+    if (!iface || iface->lpVtbl != &resource_vtbl.resource) return NULL;
     return CONTAINING_RECORD(iface, struct gl_resource, ID3D12Resource_iface);
 }
 static struct d3d12_gl_heap *heap_from_iface(ID3D12DescriptorHeap *iface)
@@ -854,7 +863,7 @@ static struct d3d12_gl_heap *heap_from_iface(ID3D12DescriptorHeap *iface)
 }
 static struct gl_memory_heap *memory_heap_from_iface(ID3D12Heap *iface)
 {
-    if (!iface || iface->lpVtbl != &memory_heap_vtbl) return NULL;
+    if (!iface || iface->lpVtbl != &memory_heap_vtbl.heap) return NULL;
     return CONTAINING_RECORD(iface, struct gl_memory_heap, ID3D12Heap_iface);
 }
 
@@ -888,7 +897,8 @@ static HRESULT STDMETHODCALLTYPE resource_QueryInterface(ID3D12Resource *iface, 
     *out = NULL;
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object)
             && !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable)
-            && !IsEqualGUID(iid, &IID_ID3D12Resource)) return E_NOINTERFACE;
+            && !IsEqualGUID(iid, &IID_ID3D12Resource) && !IsEqualGUID(iid, &IID_ID3D12Resource1)
+            && !IsEqualGUID(iid, &IID_ID3D12Resource2)) return E_NOINTERFACE;
     *out = iface;
     ID3D12Resource_AddRef(iface);
     return S_OK;
@@ -937,7 +947,7 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
         if (resource->heap) memory_heap_release_internal(resource->heap);
         d3d12_gl_private_destroy(iface);
         free(resource);
-        ID3D12Device2_Release(&device->ID3D12Device_iface);
+        ID3D12Device9_Release(&device->ID3D12Device_iface);
     }
     return ref;
 }
@@ -970,7 +980,7 @@ static HRESULT STDMETHODCALLTYPE resource_SetName(ID3D12Resource *iface, const W
 }
 static HRESULT STDMETHODCALLTYPE resource_GetDevice(ID3D12Resource *iface, REFIID iid, void **out)
 {
-    return ID3D12Device2_QueryInterface(&resource_from_iface(iface)->device->ID3D12Device_iface, iid, out);
+    return ID3D12Device9_QueryInterface(&resource_from_iface(iface)->device->ID3D12Device_iface, iid, out);
 }
 
 /* A buffer's CPU memory stays at one address for the resource's lifetime, so
@@ -1092,12 +1102,39 @@ static HRESULT STDMETHODCALLTYPE resource_GetHeapProperties(ID3D12Resource *ifac
     if (flags) *flags = resource->flags;
     return S_OK;
 }
-static const ID3D12ResourceVtbl resource_vtbl =
+static HRESULT STDMETHODCALLTYPE resource_GetProtectedResourceSession(ID3D12Resource2 *iface,
+        REFIID iid, void **session)
 {
-    resource_QueryInterface, resource_AddRef, resource_Release,
-    resource_GetPrivateData, resource_SetPrivateData, resource_SetPrivateDataInterface, resource_SetName,
-    resource_GetDevice, resource_Map, resource_Unmap, resource_GetDesc, resource_GetGPUVirtualAddress,
-    resource_WriteToSubresource, resource_ReadFromSubresource, resource_GetHeapProperties,
+    if (session) *session = NULL;
+    return DXGI_ERROR_NOT_FOUND;
+}
+static D3D12_RESOURCE_DESC1 * STDMETHODCALLTYPE resource_GetDesc1(ID3D12Resource2 *iface,
+        D3D12_RESOURCE_DESC1 *out)
+{
+    const D3D12_RESOURCE_DESC *desc = &resource_from_iface((ID3D12Resource *)iface)->desc;
+    memset(out, 0, sizeof(*out));
+    out->Dimension = desc->Dimension;
+    out->Alignment = desc->Alignment;
+    out->Width = desc->Width;
+    out->Height = desc->Height;
+    out->DepthOrArraySize = desc->DepthOrArraySize;
+    out->MipLevels = desc->MipLevels;
+    out->Format = desc->Format;
+    out->SampleDesc = desc->SampleDesc;
+    out->Layout = desc->Layout;
+    out->Flags = desc->Flags;
+    return out;
+}
+static const struct gl_resource_vtbl resource_vtbl =
+{
+    {
+        resource_QueryInterface, resource_AddRef, resource_Release,
+        resource_GetPrivateData, resource_SetPrivateData, resource_SetPrivateDataInterface, resource_SetName,
+        resource_GetDevice, resource_Map, resource_Unmap, resource_GetDesc, resource_GetGPUVirtualAddress,
+        resource_WriteToSubresource, resource_ReadFromSubresource, resource_GetHeapProperties,
+    },
+    resource_GetProtectedResourceSession,
+    resource_GetDesc1,
 };
 
 static BOOL is_write_state(D3D12_RESOURCE_STATES state)
@@ -1144,7 +1181,7 @@ static BOOL valid_heap_properties(struct d3d12_gl_device *device, const D3D12_HE
             {
                 /* L1 is the GPU's own memory: never CPU-visible here. */
                 if (properties->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE) return FALSE;
-                ID3D12Device2_CheckFeatureSupport(&device->ID3D12Device_iface, D3D12_FEATURE_ARCHITECTURE,
+                ID3D12Device9_CheckFeatureSupport(&device->ID3D12Device_iface, D3D12_FEATURE_ARCHITECTURE,
                         &architecture, sizeof(architecture));
                 if (architecture.UMA) return FALSE;
             }
@@ -1158,7 +1195,7 @@ void d3d12_gl_custom_heap_properties(struct d3d12_gl_device *device, D3D12_HEAP_
         D3D12_HEAP_PROPERTIES *properties)
 {
     D3D12_FEATURE_DATA_ARCHITECTURE architecture = {0};
-    ID3D12Device2_CheckFeatureSupport(&device->ID3D12Device_iface, D3D12_FEATURE_ARCHITECTURE,
+    ID3D12Device9_CheckFeatureSupport(&device->ID3D12Device_iface, D3D12_FEATURE_ARCHITECTURE,
             &architecture, sizeof(architecture));
     memset(properties, 0, sizeof(*properties));
     properties->Type = D3D12_HEAP_TYPE_CUSTOM;
@@ -1413,7 +1450,7 @@ static BOOL resource_allocation(struct d3d12_gl_device *device, const D3D12_RESO
 }
 
 void d3d12_gl_allocation_info(UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC *descs,
-        D3D12_RESOURCE_ALLOCATION_INFO *info)
+        D3D12_RESOURCE_ALLOCATION_INFO *info, D3D12_RESOURCE_ALLOCATION_INFO1 *info1)
 {
     UINT64 total = 0, size, alignment, max_alignment = 0;
     UINT i;
@@ -1431,6 +1468,12 @@ void d3d12_gl_allocation_info(UINT visible_mask, UINT count, const D3D12_RESOURC
         }
         total = (total + alignment - 1) & ~(alignment - 1);
         if (total > ~(UINT64)0 - size) return;
+        if (info1)
+        {
+            info1[i].Offset = total;
+            info1[i].Alignment = alignment;
+            info1[i].SizeInBytes = size;
+        }
         total += size;
         max_alignment = max(max_alignment, alignment);
     }
@@ -1583,12 +1626,12 @@ static struct gl_resource *resource_alloc(struct d3d12_gl_device *device, const 
 {
     struct gl_resource *resource;
     if (!(resource = calloc(1, sizeof(*resource)))) return NULL;
-    resource->ID3D12Resource_iface.lpVtbl = &resource_vtbl;
+    resource->ID3D12Resource_iface.lpVtbl = &resource_vtbl.resource;
     resource->refcount = 1;
     resource->device = device;
     resource->desc = *desc;
     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) resource->desc.MipLevels = texture_mip_count(desc);
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     return resource;
 }
 
@@ -2932,7 +2975,7 @@ static ULONG STDMETHODCALLTYPE heap_Release(ID3D12DescriptorHeap *iface)
         for (i = 0; i < heap->desc.NumDescriptors; ++i) descriptor_cleanup(&heap->entries[i]);
         LeaveCriticalSection(&heap->device->mutex);
         free(heap->entries);
-        ID3D12Device2_Release(&heap->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&heap->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(iface);
         free(heap);
     }
@@ -2955,7 +2998,7 @@ static HRESULT STDMETHODCALLTYPE heap_SetName(ID3D12DescriptorHeap *iface, const
     return d3d12_gl_private_set_name(iface, name);
 }
 static HRESULT STDMETHODCALLTYPE heap_GetDevice(ID3D12DescriptorHeap *iface, REFIID iid, void **out)
-{ return ID3D12Device2_QueryInterface(&heap_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
+{ return ID3D12Device9_QueryInterface(&heap_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
 static D3D12_DESCRIPTOR_HEAP_DESC * STDMETHODCALLTYPE heap_GetDesc(ID3D12DescriptorHeap *iface, D3D12_DESCRIPTOR_HEAP_DESC *out)
 { *out = heap_from_iface(iface)->desc; return out; }
 static D3D12_CPU_DESCRIPTOR_HANDLE * STDMETHODCALLTYPE heap_GetCPUDescriptorHandleForHeapStart(
@@ -3008,7 +3051,7 @@ HRESULT d3d12_gl_heap_create(struct d3d12_gl_device *device, const D3D12_DESCRIP
     heap->refcount = 1;
     heap->device = device;
     heap->desc = *desc;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     EnterCriticalSection(&device->mutex);
     if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
     {
@@ -4104,7 +4147,7 @@ static HRESULT STDMETHODCALLTYPE memory_heap_QueryInterface(ID3D12Heap *iface, R
     *out = NULL;
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID3D12Object)
             && !IsEqualGUID(iid, &IID_ID3D12DeviceChild) && !IsEqualGUID(iid, &IID_ID3D12Pageable)
-            && !IsEqualGUID(iid, &IID_ID3D12Heap)) return E_NOINTERFACE;
+            && !IsEqualGUID(iid, &IID_ID3D12Heap) && !IsEqualGUID(iid, &IID_ID3D12Heap1)) return E_NOINTERFACE;
     *out = iface;
     ID3D12Heap_AddRef(iface);
     return S_OK;
@@ -4136,7 +4179,7 @@ static void memory_heap_destroy(struct gl_memory_heap *heap)
     if (heap->buffer) ID3D11Buffer_Release(heap->buffer);
     d3d12_gl_private_destroy(&heap->ID3D12Heap_iface);
     free(heap);
-    ID3D12Device2_Release(&device->ID3D12Device_iface);
+    ID3D12Device9_Release(&device->ID3D12Device_iface);
 }
 static ULONG STDMETHODCALLTYPE memory_heap_Release(ID3D12Heap *iface)
 {
@@ -4162,14 +4205,23 @@ static HRESULT STDMETHODCALLTYPE memory_heap_SetName(ID3D12Heap *iface, const WC
     return d3d12_gl_private_set_name(iface, name);
 }
 static HRESULT STDMETHODCALLTYPE memory_heap_GetDevice(ID3D12Heap *iface, REFIID iid, void **out)
-{ return ID3D12Device2_QueryInterface(&memory_heap_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
+{ return ID3D12Device9_QueryInterface(&memory_heap_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
 static D3D12_HEAP_DESC * STDMETHODCALLTYPE memory_heap_GetDesc(ID3D12Heap *iface, D3D12_HEAP_DESC *out)
 { *out = memory_heap_from_iface(iface)->desc; return out; }
-static const ID3D12HeapVtbl memory_heap_vtbl =
+static HRESULT STDMETHODCALLTYPE memory_heap_GetProtectedResourceSession(ID3D12Heap1 *iface,
+        REFIID iid, void **session)
 {
-    memory_heap_QueryInterface, memory_heap_AddRef, memory_heap_Release,
-    memory_heap_GetPrivateData, memory_heap_SetPrivateData, memory_heap_SetPrivateDataInterface,
-    memory_heap_SetName, memory_heap_GetDevice, memory_heap_GetDesc,
+    if (session) *session = NULL;
+    return DXGI_ERROR_NOT_FOUND;
+}
+static const struct gl_memory_heap_vtbl memory_heap_vtbl =
+{
+    {
+        memory_heap_QueryInterface, memory_heap_AddRef, memory_heap_Release,
+        memory_heap_GetPrivateData, memory_heap_SetPrivateData, memory_heap_SetPrivateDataInterface,
+        memory_heap_SetName, memory_heap_GetDevice, memory_heap_GetDesc,
+    },
+    memory_heap_GetProtectedResourceSession,
 };
 
 HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *device, const D3D12_HEAP_DESC *desc,
@@ -4196,7 +4248,7 @@ HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *device, const D3D12_
         free(heap);
         return hr;
     }
-    heap->ID3D12Heap_iface.lpVtbl = &memory_heap_vtbl;
+    heap->ID3D12Heap_iface.lpVtbl = &memory_heap_vtbl.heap;
     heap->refcount = 1;
     heap->internal = 1;
     heap->device = device;
@@ -4204,7 +4256,7 @@ HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *device, const D3D12_
     heap->desc.Alignment = alignment;
     if (!heap->desc.Properties.CreationNodeMask) heap->desc.Properties.CreationNodeMask = 1;
     if (!heap->desc.Properties.VisibleNodeMask) heap->desc.Properties.VisibleNodeMask = 1;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     /* Virtual addresses are opaque device-local tokens. Reserve the entire heap
      * once, so overlapping placed buffers expose the same address range. */
     hr = allocate_gpu_address(device, allocation_size, &heap->gpu_address);

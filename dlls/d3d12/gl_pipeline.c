@@ -116,7 +116,7 @@ static void root_destroy(struct gl_root *root)
 {
     ID3D12RootSignatureDeserializer_Release(root->deserializer);
     d3d12_gl_general_root_destroy(root->general);
-    ID3D12Device2_Release(&root->device->ID3D12Device_iface);
+    ID3D12Device9_Release(&root->device->ID3D12Device_iface);
     d3d12_gl_private_destroy(&root->ID3D12RootSignature_iface);
     free(root);
 }
@@ -153,7 +153,7 @@ static HRESULT STDMETHODCALLTYPE root_SetName(ID3D12RootSignature *iface, const 
     return d3d12_gl_private_set_name(iface, name);
 }
 static HRESULT STDMETHODCALLTYPE root_GetDevice(ID3D12RootSignature *iface, REFIID iid, void **out)
-{ return ID3D12Device2_QueryInterface(&root_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
+{ return ID3D12Device9_QueryInterface(&root_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
 static const ID3D12RootSignatureVtbl root_vtbl =
 {
     root_QueryInterface, root_AddRef, root_Release,
@@ -310,7 +310,7 @@ HRESULT d3d12_gl_root_create(struct d3d12_gl_device *device, UINT node, const vo
         root->deserializer = deserializer;
         root->desc = desc;
         ID3D12RootSignatureDeserializer_AddRef(deserializer);
-        ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+        ID3D12Device9_AddRef(&device->ID3D12Device_iface);
         hr = ID3D12RootSignature_QueryInterface(&root->ID3D12RootSignature_iface, iid, &object);
         if (SUCCEEDED(hr))
         {
@@ -513,7 +513,7 @@ static ULONG STDMETHODCALLTYPE pipeline_Release(ID3D12PipelineState *iface)
         if (pipeline->input_layout) ID3D11InputLayout_Release(pipeline->input_layout);
         d3d12_gl_general_pipeline_destroy(pipeline->general);
         root_internal_release(pipeline->root);
-        ID3D12Device2_Release(&pipeline->device->ID3D12Device_iface);
+        ID3D12Device9_Release(&pipeline->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(iface);
         free(pipeline);
     }
@@ -536,7 +536,7 @@ static HRESULT STDMETHODCALLTYPE pipeline_SetName(ID3D12PipelineState *iface, co
     return d3d12_gl_private_set_name(iface, name);
 }
 static HRESULT STDMETHODCALLTYPE pipeline_GetDevice(ID3D12PipelineState *iface, REFIID iid, void **out)
-{ return ID3D12Device2_QueryInterface(&pipeline_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
+{ return ID3D12Device9_QueryInterface(&pipeline_from_iface(iface)->device->ID3D12Device_iface, iid, out); }
 static HRESULT STDMETHODCALLTYPE pipeline_GetCachedBlob(ID3D12PipelineState *iface, ID3DBlob **out)
 { if (out) *out = NULL; return E_NOTIMPL; }
 static const ID3D12PipelineStateVtbl pipeline_vtbl =
@@ -1356,7 +1356,7 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
     pipeline->vertex_specialization = vertex_specialization;
     memcpy(pipeline->cb_sizes, cb_sizes, sizeof(cb_sizes));
     memcpy(pipeline->cb_parameters, cb_parameters, sizeof(cb_parameters));
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     root_internal_addref(root);
     failure_stage = "native vertex shader creation";
     if (FAILED(hr = ID3D11Device_CreateVertexShader(device->d3d11_device, vs_bytecode.pShaderBytecode,
@@ -1540,7 +1540,7 @@ static HRESULT tailored_compute_create(struct d3d12_gl_device *device, const D3D
     pipeline->device = device;
     pipeline->root = root;
     pipeline->tailored = TRUE;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     root_internal_addref(root);
     if (SUCCEEDED(hr = ID3D11Device_CreateComputeShader(device->d3d11_device, desc->CS.pShaderBytecode,
             desc->CS.BytecodeLength, NULL, &pipeline->cs)))
@@ -1954,7 +1954,7 @@ static HRESULT pipeline_finish(struct d3d12_gl_device *device, struct gl_root *r
     pipeline->topology_type = general->topology_type;
     pipeline->strip_cut = general->strip_cut;
     pipeline->dsv_format = general->dsv_format;
-    ID3D12Device2_AddRef(&device->ID3D12Device_iface);
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     root_internal_addref(root);
     hr = ID3D12PipelineState_QueryInterface(&pipeline->ID3D12PipelineState_iface, iid, out ? out : (void **)&tailored);
     if (SUCCEEDED(hr) && !out)
