@@ -562,6 +562,14 @@ static BOOL wined3d_occlusion_query_ops_poll(struct wined3d_query *query, uint32
 
     TRACE("query %p, flags %#x.\n", query, flags);
 
+    /* WINESKIN: see wined3d_context_gl.active_occlusion_query; as with a query of another thread, the
+     * samples are counted as drawn. */
+    if (oq->overlapped)
+    {
+        oq->samples = 1;
+        return TRUE;
+    }
+
     if (!(context_gl = wined3d_context_gl_reacquire(oq->context_gl)))
     {
         FIXME("%p Wrong thread, returning 1.\n", query);
@@ -669,8 +677,12 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
             if ((context_gl = wined3d_context_gl_reacquire(oq->context_gl)))
             {
                 gl_info = context_gl->gl_info;
-                GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
-                checkGLcall("glEndQuery()");
+                if (!oq->overlapped) /* WINESKIN */
+                {
+                    GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
+                    checkGLcall("glEndQuery()");
+                    context_gl->active_occlusion_query = NULL;
+                }
             }
             else
             {
@@ -689,8 +701,18 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
         }
         gl_info = context_gl->gl_info;
 
-        GL_EXTCALL(glBeginQuery(GL_SAMPLES_PASSED, oq->id));
-        checkGLcall("glBeginQuery()");
+        /* WINESKIN: see wined3d_context_gl.active_occlusion_query. */
+        if ((oq->overlapped = context_gl->active_occlusion_query && context_gl->active_occlusion_query != oq))
+        {
+            WARN("Occlusion query %p overlaps query %p; it counts every sample as drawn.\n",
+                    oq, context_gl->active_occlusion_query);
+        }
+        else
+        {
+            GL_EXTCALL(glBeginQuery(GL_SAMPLES_PASSED, oq->id));
+            checkGLcall("glBeginQuery()");
+            context_gl->active_occlusion_query = oq;
+        }
 
         context_release(&context_gl->c);
         oq->started = TRUE;
@@ -705,9 +727,13 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
             if ((context_gl = wined3d_context_gl_reacquire(oq->context_gl)))
             {
                 gl_info = context_gl->gl_info;
-                GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
-                checkGLcall("glEndQuery()");
-                wined3d_query_buffer_queue_result(context_gl, query, oq->id);
+                if (!oq->overlapped) /* WINESKIN: see wined3d_context_gl.active_occlusion_query */
+                {
+                    GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
+                    checkGLcall("glEndQuery()");
+                    context_gl->active_occlusion_query = NULL;
+                    wined3d_query_buffer_queue_result(context_gl, query, oq->id);
+                }
 
                 context_release(&context_gl->c);
                 poll = TRUE;
@@ -810,6 +836,13 @@ static BOOL wined3d_so_statistics_query_ops_poll(struct wined3d_query *query, ui
 
     TRACE("query %p, flags %#x.\n", query, flags);
 
+    /* WINESKIN: see wined3d_context_gl.active_so_statistics_query. */
+    if (pq->overlapped)
+    {
+        memset(&pq->statistics, 0, sizeof(pq->statistics));
+        return TRUE;
+    }
+
     if (!(context_gl = wined3d_context_gl_reacquire(pq->context_gl)))
     {
         FIXME("%p Wrong thread, returning 0 primitives.\n", query);
@@ -839,10 +872,23 @@ static BOOL wined3d_so_statistics_query_ops_poll(struct wined3d_query *query, ui
     return written_available && generated_available;
 }
 
+/* WINESKIN: the slot of wined3d_context_gl.active_so_statistics_query the query counts in. */
+static unsigned int so_statistics_query_slot(const struct wined3d_so_statistics_query *query,
+        const struct wined3d_gl_info *gl_info)
+{
+    return gl_info->supported[ARB_TRANSFORM_FEEDBACK3]
+            ? min(query->stream_idx, WINED3D_MAX_STREAM_OUTPUT_BUFFERS - 1) : 0;
+}
+
 static void wined3d_so_statistics_query_end(struct wined3d_so_statistics_query *query,
         struct wined3d_context_gl *context_gl)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    /* WINESKIN: see wined3d_context_gl.active_so_statistics_query. */
+    if (query->overlapped)
+        return;
+    context_gl->active_so_statistics_query[so_statistics_query_slot(query, gl_info)] = NULL;
 
     if (gl_info->supported[ARB_TRANSFORM_FEEDBACK3])
     {
@@ -892,7 +938,20 @@ static BOOL wined3d_so_statistics_query_ops_issue(struct wined3d_query *query, u
         }
         gl_info = context_gl->gl_info;
 
-        if (gl_info->supported[ARB_TRANSFORM_FEEDBACK3])
+        /* WINESKIN: see wined3d_context_gl.active_so_statistics_query. */
+        {
+            struct wined3d_so_statistics_query **active
+                    = &context_gl->active_so_statistics_query[so_statistics_query_slot(pq, gl_info)];
+
+            if ((pq->overlapped = *active && *active != pq))
+                WARN("Stream output statistics query %p overlaps query %p; it counts nothing.\n", pq, *active);
+            else
+                *active = pq;
+        }
+
+        if (pq->overlapped)
+            ;
+        else if (gl_info->supported[ARB_TRANSFORM_FEEDBACK3])
         {
             GL_EXTCALL(glBeginQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,
                     pq->stream_idx, pq->u.query.written));
@@ -1117,7 +1176,22 @@ static HRESULT wined3d_event_query_create(struct wined3d_device *device,
 static void wined3d_occlusion_query_ops_destroy(struct wined3d_query *query)
 {
     struct wined3d_occlusion_query *oq = wined3d_occlusion_query_from_query(query);
+    struct wined3d_context_gl *context_gl;
 
+    /* WINESKIN: a query destroyed while it counts ends, so that the next can begin
+     * (wined3d_context_gl.active_occlusion_query). */
+    if (oq->context_gl && oq->context_gl->active_occlusion_query == oq)
+    {
+        if ((context_gl = wined3d_context_gl_reacquire(oq->context_gl)))
+        {
+            const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+            GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
+            checkGLcall("glEndQuery()");
+            context_release(&context_gl->c);
+        }
+        oq->context_gl->active_occlusion_query = NULL;
+    }
     if (oq->context_gl)
         wined3d_context_gl_free_occlusion_query(oq);
     free(oq);
@@ -1304,7 +1378,22 @@ static HRESULT wined3d_timestamp_disjoint_query_create(struct wined3d_device *de
 static void wined3d_so_statistics_query_ops_destroy(struct wined3d_query *query)
 {
     struct wined3d_so_statistics_query *pq = wined3d_so_statistics_query_from_query(query);
+    struct wined3d_context_gl *context_gl;
+    unsigned int i;
 
+    /* WINESKIN: a query destroyed while it counts ends, so that the next can begin
+     * (wined3d_context_gl.active_so_statistics_query). */
+    for (i = 0; pq->context_gl && i < WINED3D_MAX_STREAM_OUTPUT_BUFFERS; ++i)
+    {
+        if (pq->context_gl->active_so_statistics_query[i] != pq)
+            continue;
+        if ((context_gl = wined3d_context_gl_reacquire(pq->context_gl)))
+        {
+            wined3d_so_statistics_query_end(pq, context_gl);
+            context_release(&context_gl->c);
+        }
+        pq->context_gl->active_so_statistics_query[i] = NULL;
+    }
     if (pq->context_gl)
         wined3d_context_gl_free_so_statistics_query(pq);
     free(pq);
@@ -1374,33 +1463,424 @@ static const struct wined3d_query_ops pipeline_query_ops =
     wined3d_pipeline_query_ops_destroy,
 };
 
-/* WINESKIN: macOS's OpenGL has no pipeline statistics queries, which Direct3D
- * 10 and later always provide. A query there completes when it ends, counting
- * nothing. */
-static BOOL wined3d_pipeline_query_empty_ops_poll(struct wined3d_query *query, uint32_t flags)
+/* WINESKIN: macOS's OpenGL has no pipeline statistics queries, which Direct3D 10 and later always
+ * provide. They are emulated: while a query is active (on wined3d_device_gl.pipeline_emu_queries) each
+ * draw and dispatch adds to it
+ * - from the draw's parameters: the input assembler's vertices and primitives, the vertex shader's
+ *   invocations (one per vertex), the hull shader's (one per patch), the geometry shader's (one per
+ *   primitive and instance of the shader, without tessellation) and the compute shader's (one per
+ *   thread); with neither geometry shader nor tessellation, also the primitives the clipper takes in
+ *   and puts out, which are the input assembler's;
+ * - from OpenGL's GL_PRIMITIVES_GENERATED query around the draw, with a geometry shader or
+ *   tessellation: the geometry shader's primitives, the clipper's primitives (the same in and out)
+ *   and, without a geometry shader, the domain shader's invocations (one per primitive the
+ *   tessellator makes);
+ * - from OpenGL's GL_SAMPLES_PASSED query around the draw, with a pixel shader: its invocations, one
+ *   per sample that passes the depth and stencil tests over the samples of a pixel.
+ * OpenGL has one query of a kind active at a time: a draw while the application's occlusion query or
+ * a stream output statistics query of stream 0 is active counts nothing of that query's kind. An
+ * indirect draw or dispatch counts its arguments where its buffer holds them in system memory, and
+ * nothing otherwise. The queries active at a draw share its OpenGL counts (struct
+ * wined3d_pipeline_emu_part); a query has its result once all of its parts have theirs. */
+
+static unsigned int pipeline_emu_primitive_count(enum wined3d_primitive_type type,
+        unsigned int vertex_count, unsigned int patch_vertex_count)
 {
+    switch (type)
+    {
+        case WINED3D_PT_POINTLIST:
+            return vertex_count;
+        case WINED3D_PT_LINELIST:
+            return vertex_count / 2;
+        case WINED3D_PT_LINESTRIP:
+            return vertex_count > 1 ? vertex_count - 1 : 0;
+        case WINED3D_PT_TRIANGLELIST:
+            return vertex_count / 3;
+        case WINED3D_PT_TRIANGLESTRIP:
+        case WINED3D_PT_TRIANGLEFAN:
+            return vertex_count > 2 ? vertex_count - 2 : 0;
+        case WINED3D_PT_LINELIST_ADJ:
+            return vertex_count / 4;
+        case WINED3D_PT_LINESTRIP_ADJ:
+            return vertex_count > 3 ? vertex_count - 3 : 0;
+        case WINED3D_PT_TRIANGLELIST_ADJ:
+            return vertex_count / 6;
+        case WINED3D_PT_TRIANGLESTRIP_ADJ:
+            return vertex_count >= 6 ? vertex_count / 2 - 2 : 0;
+        case WINED3D_PT_PATCH:
+            return patch_vertex_count ? vertex_count / patch_vertex_count : 0;
+        default:
+            return 0;
+    }
+}
+
+/* The arguments of an indirect draw or dispatch, where its buffer holds them in system memory. */
+static bool pipeline_emu_indirect_args(struct wined3d_buffer *buffer, unsigned int offset,
+        unsigned int count, uint32_t *args)
+{
+    static unsigned int once;
+
+    if ((buffer->locations & WINED3D_LOCATION_SYSMEM) && buffer->resource.heap_memory
+            && offset + count * sizeof(*args) <= buffer->resource.size)
+    {
+        memcpy(args, (const uint8_t *)buffer->resource.heap_memory + offset, count * sizeof(*args));
+        return true;
+    }
+    if (!once++)
+        FIXME("Pipeline statistics of an indirect draw or dispatch with its arguments on the GPU count nothing.\n");
+    return false;
+}
+
+static void pipeline_emu_add(struct wined3d_device *device, const struct wined3d_query_data_pipeline_statistics *s)
+{
+    struct wined3d_pipeline_statistics_query *pq;
+
+    LIST_FOR_EACH_ENTRY(pq, &wined3d_device_gl(device)->pipeline_emu_queries,
+            struct wined3d_pipeline_statistics_query, emu_entry)
+    {
+        pq->statistics.vertices_submitted += s->vertices_submitted;
+        pq->statistics.primitives_submitted += s->primitives_submitted;
+        pq->statistics.vs_invocations += s->vs_invocations;
+        pq->statistics.gs_invocations += s->gs_invocations;
+        pq->statistics.gs_primitives += s->gs_primitives;
+        pq->statistics.clipping_input_primitives += s->clipping_input_primitives;
+        pq->statistics.clipping_output_primitives += s->clipping_output_primitives;
+        pq->statistics.ps_invocations += s->ps_invocations;
+        pq->statistics.hs_invocations += s->hs_invocations;
+        pq->statistics.ds_invocations += s->ds_invocations;
+        pq->statistics.cs_invocations += s->cs_invocations;
+    }
+}
+
+struct wined3d_pipeline_emu_part *wined3d_pipeline_emu_draw_begin(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, const struct wined3d_draw_parameters *parameters)
+{
+    const struct wined3d_shader *gs = state->shader[WINED3D_SHADER_TYPE_GEOMETRY];
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_device *device = context_gl->c.device;
+    struct wined3d_query_data_pipeline_statistics s = {0};
+    struct wined3d_pipeline_statistics_query *pq;
+    unsigned int vertex_count, instance_count;
+    struct wined3d_rendertarget_view *rtv;
+    struct wined3d_pipeline_emu_part *part;
+    bool tessellation, geometry;
+    uint64_t primitives;
+    uint32_t args[5];
+
+    if (!parameters->indirect)
+    {
+        vertex_count = parameters->u.direct.index_count;
+        instance_count = parameters->u.direct.instance_count;
+    }
+    else if (pipeline_emu_indirect_args(parameters->u.indirect.buffer,
+            parameters->u.indirect.offset, parameters->indexed ? 5 : 4, args))
+    {
+        vertex_count = args[0];
+        instance_count = args[1];
+    }
+    else
+    {
+        vertex_count = instance_count = 0;
+    }
+    if (!instance_count)
+        instance_count = parameters->indirect ? 0 : 1;
+
+    tessellation = state->shader[WINED3D_SHADER_TYPE_HULL] && state->primitive_type == WINED3D_PT_PATCH;
+    geometry = gs && gs->function;
+    primitives = (uint64_t)pipeline_emu_primitive_count(state->primitive_type,
+            vertex_count, state->patch_vertex_count) * instance_count;
+
+    s.vertices_submitted = (uint64_t)vertex_count * instance_count;
+    s.primitives_submitted = primitives;
+    s.vs_invocations = s.vertices_submitted;
+    if (tessellation)
+        s.hs_invocations = primitives;
+    if (geometry && !tessellation)
+        s.gs_invocations = primitives * max(gs->u.gs.instance_count, 1);
+    if (!geometry && !tessellation)
+        s.clipping_input_primitives = s.clipping_output_primitives = primitives;
+    pipeline_emu_add(device, &s);
+
+    if (!(part = calloc(1, sizeof(*part))))
+        return NULL;
+    part->context_gl = context_gl;
+    part->sample_count = 1;
+
+    if (state->shader[WINED3D_SHADER_TYPE_PIXEL])
+    {
+        if (context_gl->active_occlusion_query)
+        {
+            static unsigned int once;
+
+            if (!once++)
+                FIXME("Pixel shader invocations during an occlusion query count nothing.\n");
+        }
+        else
+        {
+            if ((rtv = state->fb.render_targets[0]) || (rtv = state->fb.depth_stencil))
+                part->sample_count = max(wined3d_resource_get_sample_count(rtv->resource), 1);
+            GL_EXTCALL(glGenQueries(1, &part->samples_query));
+            GL_EXTCALL(glBeginQuery(GL_SAMPLES_PASSED, part->samples_query));
+        }
+    }
+
+    if (geometry || tessellation)
+    {
+        if (context_gl->active_so_statistics_query[0])
+        {
+            static unsigned int once;
+
+            if (!once++)
+                FIXME("Geometry and clipping statistics during a stream output statistics query count nothing.\n");
+        }
+        else
+        {
+            part->primitive_counts = WINED3D_PIPELINE_EMU_CLIPPING;
+            if (geometry)
+                part->primitive_counts |= WINED3D_PIPELINE_EMU_GS_PRIMITIVES;
+            else
+                part->primitive_counts |= WINED3D_PIPELINE_EMU_DS_INVOCATIONS;
+            GL_EXTCALL(glGenQueries(1, &part->primitives_query));
+            GL_EXTCALL(glBeginQuery(GL_PRIMITIVES_GENERATED, part->primitives_query));
+        }
+    }
+    checkGLcall("begin pipeline statistics emulation");
+
+    if (!part->samples_query && !part->primitives_query)
+    {
+        free(part);
+        return NULL;
+    }
+
+    list_add_tail(&context_gl->pipeline_emu_parts, &part->entry);
+    LIST_FOR_EACH_ENTRY(pq, &wined3d_device_gl(device)->pipeline_emu_queries,
+            struct wined3d_pipeline_statistics_query, emu_entry)
+    {
+        if (!wined3d_array_reserve((void **)&pq->emu_parts, &pq->emu_parts_size,
+                pq->emu_part_count + 1, sizeof(*pq->emu_parts)))
+            continue;
+        pq->emu_parts[pq->emu_part_count++] = part;
+        ++part->refcount;
+    }
+    return part;
+}
+
+void wined3d_pipeline_emu_draw_end(struct wined3d_context_gl *context_gl, struct wined3d_pipeline_emu_part *part)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (part->samples_query)
+        GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
+    if (part->primitives_query)
+        GL_EXTCALL(glEndQuery(GL_PRIMITIVES_GENERATED));
+    checkGLcall("end pipeline statistics emulation");
+}
+
+void wined3d_pipeline_emu_dispatch(struct wined3d_device *device, const struct wined3d_state *state,
+        const struct wined3d_dispatch_parameters *parameters)
+{
+    const struct wined3d_shader *cs = state->shader[WINED3D_SHADER_TYPE_COMPUTE];
+    struct wined3d_query_data_pipeline_statistics s = {0};
+    const struct wined3d_shader_thread_group_size *size;
+    uint32_t groups[3];
+
+    if (!cs)
+        return;
+    if (!parameters->indirect)
+    {
+        groups[0] = parameters->u.direct.group_count_x;
+        groups[1] = parameters->u.direct.group_count_y;
+        groups[2] = parameters->u.direct.group_count_z;
+    }
+    else if (!pipeline_emu_indirect_args(parameters->u.indirect.buffer, parameters->u.indirect.offset, 3, groups))
+    {
+        return;
+    }
+    size = &cs->u.cs.thread_group_size;
+    s.cs_invocations = (uint64_t)groups[0] * groups[1] * groups[2] * size->x * size->y * size->z;
+    pipeline_emu_add(device, &s);
+}
+
+static void pipeline_emu_part_delete_queries(struct wined3d_context_gl *context_gl, struct wined3d_pipeline_emu_part *part)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (context_gl->valid)
+    {
+        if (part->samples_query)
+            GL_EXTCALL(glDeleteQueries(1, &part->samples_query));
+        if (part->primitives_query)
+            GL_EXTCALL(glDeleteQueries(1, &part->primitives_query));
+        checkGLcall("delete pipeline statistics emulation queries");
+    }
+    part->samples_query = part->primitives_query = 0;
+    list_remove(&part->entry);
+    part->context_gl = NULL;
+}
+
+void wined3d_context_gl_destroy_pipeline_emu_parts(struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_pipeline_emu_part *part, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE(part, next, &context_gl->pipeline_emu_parts, struct wined3d_pipeline_emu_part, entry)
+    {
+        pipeline_emu_part_delete_queries(context_gl, part);
+        part->done = TRUE;
+    }
+}
+
+/* Whether the part has its counts; its context is current. */
+static BOOL pipeline_emu_part_poll(struct wined3d_context_gl *context_gl, struct wined3d_pipeline_emu_part *part)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLuint available = GL_TRUE;
+
+    if (part->samples_query)
+        GL_EXTCALL(glGetQueryObjectuiv(part->samples_query, GL_QUERY_RESULT_AVAILABLE, &available));
+    if (available && part->primitives_query)
+        GL_EXTCALL(glGetQueryObjectuiv(part->primitives_query, GL_QUERY_RESULT_AVAILABLE, &available));
+    checkGLcall("poll pipeline statistics emulation");
+    if (!available)
+        return FALSE;
+
+    if (part->samples_query)
+        part->samples = get_query_result64(part->samples_query, gl_info);
+    if (part->primitives_query)
+        part->primitives = get_query_result64(part->primitives_query, gl_info);
+    pipeline_emu_part_delete_queries(context_gl, part);
+    part->done = TRUE;
+    return TRUE;
+}
+
+static void pipeline_emu_part_release(struct wined3d_pipeline_emu_part *part)
+{
+    struct wined3d_context_gl *context_gl;
+
+    if (--part->refcount)
+        return;
+    if (part->context_gl)
+    {
+        if ((context_gl = wined3d_context_gl_reacquire(part->context_gl)))
+        {
+            pipeline_emu_part_delete_queries(context_gl, part);
+            context_release(&context_gl->c);
+        }
+        else
+        {
+            list_remove(&part->entry);
+        }
+    }
+    free(part);
+}
+
+static void pipeline_emu_release_parts(struct wined3d_pipeline_statistics_query *pq)
+{
+    SIZE_T i;
+
+    for (i = 0; i < pq->emu_part_count; ++i)
+        pipeline_emu_part_release(pq->emu_parts[i]);
+    pq->emu_part_count = 0;
+}
+
+static BOOL wined3d_pipeline_query_emu_ops_poll(struct wined3d_query *query, uint32_t flags)
+{
+    struct wined3d_pipeline_statistics_query *pq = wined3d_pipeline_statistics_query_from_query(query);
+    struct wined3d_pipeline_emu_part *part;
+    struct wined3d_context_gl *context_gl;
+    SIZE_T i;
+
     TRACE("query %p, flags %#x.\n", query, flags);
+
+    for (i = pq->emu_part_count; i; --i)
+    {
+        part = pq->emu_parts[i - 1];
+        if (part->done)
+            continue;
+        if (!(context_gl = wined3d_context_gl_reacquire(part->context_gl)))
+        {
+            FIXME("%p Wrong thread, counting nothing for a draw.\n", query);
+            continue;
+        }
+        if (!pipeline_emu_part_poll(context_gl, part))
+        {
+            context_release(&context_gl->c);
+            return FALSE;
+        }
+        context_release(&context_gl->c);
+    }
+
+    for (i = 0; i < pq->emu_part_count; ++i)
+    {
+        part = pq->emu_parts[i];
+        if (part->sample_count)
+            pq->statistics.ps_invocations += part->samples / part->sample_count;
+        if (part->primitive_counts & WINED3D_PIPELINE_EMU_GS_PRIMITIVES)
+            pq->statistics.gs_primitives += part->primitives;
+        if (part->primitive_counts & WINED3D_PIPELINE_EMU_CLIPPING)
+        {
+            pq->statistics.clipping_input_primitives += part->primitives;
+            pq->statistics.clipping_output_primitives += part->primitives;
+        }
+        if (part->primitive_counts & WINED3D_PIPELINE_EMU_DS_INVOCATIONS)
+            pq->statistics.ds_invocations += part->primitives;
+    }
+    pipeline_emu_release_parts(pq);
 
     return TRUE;
 }
 
-static BOOL wined3d_pipeline_query_empty_ops_issue(struct wined3d_query *query, uint32_t flags)
+static BOOL wined3d_pipeline_query_emu_ops_issue(struct wined3d_query *query, uint32_t flags)
 {
+    struct wined3d_pipeline_statistics_query *pq = wined3d_pipeline_statistics_query_from_query(query);
+    struct wined3d_context_gl *context_gl;
+
     TRACE("query %p, flags %#x.\n", query, flags);
 
-    return !!(flags & WINED3DISSUE_END);
+    if (flags & WINED3DISSUE_BEGIN)
+    {
+        pipeline_emu_release_parts(pq);
+        memset(&pq->statistics, 0, sizeof(pq->statistics));
+        if (!pq->emu_active)
+        {
+            list_add_tail(&wined3d_device_gl(query->device)->pipeline_emu_queries, &pq->emu_entry);
+            pq->emu_active = TRUE;
+        }
+    }
+    if (flags & WINED3DISSUE_END)
+    {
+        if (!pq->emu_active)
+            return FALSE;
+        list_remove(&pq->emu_entry);
+        pq->emu_active = FALSE;
+        if (pq->emu_part_count && (context_gl = wined3d_context_gl_reacquire(pq->emu_parts[pq->emu_part_count - 1]->context_gl)))
+        {
+            const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+            gl_info->gl_ops.gl.p_glFlush();
+            context_release(&context_gl->c);
+        }
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
-static void wined3d_pipeline_query_empty_ops_destroy(struct wined3d_query *query)
+static void wined3d_pipeline_query_emu_ops_destroy(struct wined3d_query *query)
 {
-    free(wined3d_pipeline_statistics_query_from_query(query));
+    struct wined3d_pipeline_statistics_query *pq = wined3d_pipeline_statistics_query_from_query(query);
+
+    if (pq->emu_active)
+        list_remove(&pq->emu_entry);
+    pipeline_emu_release_parts(pq);
+    free(pq->emu_parts);
+    free(pq);
 }
 
-static const struct wined3d_query_ops pipeline_query_empty_ops =
+static const struct wined3d_query_ops pipeline_query_emu_ops =
 {
-    wined3d_pipeline_query_empty_ops_poll,
-    wined3d_pipeline_query_empty_ops_issue,
-    wined3d_pipeline_query_empty_ops_destroy,
+    wined3d_pipeline_query_emu_ops_poll,
+    wined3d_pipeline_query_emu_ops_issue,
+    wined3d_pipeline_query_emu_ops_destroy,
 };
 
 static HRESULT wined3d_pipeline_query_create(struct wined3d_device *device,
@@ -1413,7 +1893,7 @@ static HRESULT wined3d_pipeline_query_create(struct wined3d_device *device,
     TRACE("device %p, type %#x, parent %p, parent_ops %p, query %p.\n",
             device, type, parent, parent_ops, query);
 
-    /* WINESKIN: see wined3d_pipeline_query_empty_ops_issue.
+    /* WINESKIN: see pipeline_query_emu_ops.
     if (!gl_info->supported[ARB_PIPELINE_STATISTICS_QUERY])
     {
         WARN("OpenGL implementation does not support pipeline statistics queries.\n");
@@ -1424,9 +1904,9 @@ static HRESULT wined3d_pipeline_query_create(struct wined3d_device *device,
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    /* WINESKIN: see wined3d_pipeline_query_empty_ops_issue. */
+    /* WINESKIN: see pipeline_query_emu_ops. */
     wined3d_query_init(&object->query, device, type, &object->statistics, sizeof(object->statistics),
-            gl_info->supported[ARB_PIPELINE_STATISTICS_QUERY] ? &pipeline_query_ops : &pipeline_query_empty_ops,
+            gl_info->supported[ARB_PIPELINE_STATISTICS_QUERY] ? &pipeline_query_ops : &pipeline_query_emu_ops,
             parent, parent_ops);
     /* wined3d_query_init(&object->query, device, type, &object->statistics,
             sizeof(object->statistics), &pipeline_query_ops, parent, parent_ops); */

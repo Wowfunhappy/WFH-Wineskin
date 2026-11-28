@@ -1468,6 +1468,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
     free(context_gl->free_fences);
     free(context_gl->free_occlusion_queries);
 
+    wined3d_context_gl_destroy_pipeline_emu_parts(context_gl); /* WINESKIN */
+
     LIST_FOR_EACH_ENTRY(pipeline_statistics_query, &context_gl->pipeline_statistics_queries,
             struct wined3d_pipeline_statistics_query, entry)
     {
@@ -2072,6 +2074,7 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
     list_init(&context_gl->timestamp_queries);
     list_init(&context_gl->so_statistics_queries);
     list_init(&context_gl->pipeline_statistics_queries);
+    list_init(&context_gl->pipeline_emu_parts); /* WINESKIN */
 
     for (i = 0; i < ARRAY_SIZE(context_gl->tex_unit_map); ++i)
         context_gl->tex_unit_map[i] = WINED3D_UNMAPPED_STAGE;
@@ -4682,6 +4685,9 @@ void dispatch_compute(struct wined3d_device *device, const struct wined3d_state 
     }
     gl_info = context_gl->gl_info;
 
+    if (wined3d_pipeline_emu_active(device)) /* WINESKIN */
+        wined3d_pipeline_emu_dispatch(device, state, parameters);
+
     if (!gl_info->supported[ARB_COMPUTE_SHADER])
     {
         /* WINESKIN: the dispatch runs on OpenCL (cl_compute.c). */
@@ -5125,6 +5131,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     const struct wined3d_gl_info *gl_info;
     struct wined3d_context_gl *context_gl;
     struct wined3d_so_emu_draw so_emu; /* WINESKIN */
+    struct wined3d_pipeline_emu_part *emu_part = NULL; /* WINESKIN */
     struct wined3d_context *context;
     bool rasterizer_discard = false;
     unsigned int i, idx_size = 0;
@@ -5327,6 +5334,10 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
         checkGLcall("glTextureBarrier");
     }
 
+    /* WINESKIN: see wined3d_pipeline_emu_draw_begin(). */
+    if (wined3d_pipeline_emu_active(device))
+        emu_part = wined3d_pipeline_emu_draw_begin(context_gl, state, parameters);
+
     if (parameters->indirect)
     {
         wined3d_context_gl_draw_indirect(context_gl, state, &parameters->u.indirect, idx_size);
@@ -5346,6 +5357,8 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
                 parameters->u.direct.index_count, parameters->u.direct.start_instance,
                 parameters->u.direct.instance_count);
     }
+    if (emu_part) /* WINESKIN */
+        wined3d_pipeline_emu_draw_end(context_gl, emu_part);
     if (so_emu.active) /* WINESKIN */
         wined3d_context_gl_so_emu_end(context_gl, state, &so_emu);
 

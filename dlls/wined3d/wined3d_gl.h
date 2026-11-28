@@ -517,6 +517,7 @@ struct wined3d_occlusion_query
     struct wined3d_context_gl *context_gl;
     uint64_t samples;
     BOOL started;
+    BOOL overlapped; /* WINESKIN: see wined3d_context_gl.active_occlusion_query */
 };
 
 struct wined3d_timestamp_query
@@ -549,6 +550,7 @@ struct wined3d_so_statistics_query
     unsigned int stream_idx;
     struct wined3d_query_data_so_statistics statistics;
     BOOL started;
+    BOOL overlapped; /* WINESKIN: see wined3d_context_gl.active_so_statistics_query */
 };
 
 union wined3d_gl_pipeline_statistics_query
@@ -570,6 +572,26 @@ union wined3d_gl_pipeline_statistics_query
     } query;
 };
 
+/* WINESKIN: the counts OpenGL makes for a draw while pipeline statistics queries are emulated
+ * (wined3d_pipeline_emu_draw_begin()); the queries active at the draw share it. */
+struct wined3d_pipeline_emu_part
+{
+    struct list entry; /* in wined3d_context_gl.pipeline_emu_parts */
+    struct wined3d_context_gl *context_gl;
+    GLuint samples_query;
+    GLuint primitives_query;
+    unsigned int sample_count;
+    uint32_t primitive_counts; /* WINED3D_PIPELINE_EMU_* */
+    unsigned int refcount;
+    BOOL done;
+    UINT64 samples;
+    UINT64 primitives;
+};
+
+#define WINED3D_PIPELINE_EMU_GS_PRIMITIVES  0x1u
+#define WINED3D_PIPELINE_EMU_CLIPPING       0x2u
+#define WINED3D_PIPELINE_EMU_DS_INVOCATIONS 0x4u
+
 struct wined3d_pipeline_statistics_query
 {
     struct wined3d_query query;
@@ -579,6 +601,13 @@ struct wined3d_pipeline_statistics_query
     struct wined3d_context_gl *context_gl;
     struct wined3d_query_data_pipeline_statistics statistics;
     BOOL started;
+
+    /* WINESKIN: see wined3d_pipeline_emu_draw_begin(). */
+    struct list emu_entry; /* in wined3d_device_gl.pipeline_emu_queries while active */
+    BOOL emu_active;
+    struct wined3d_pipeline_emu_part **emu_parts;
+    SIZE_T emu_parts_size;
+    SIZE_T emu_part_count;
 };
 
 struct wined3d_gl_view
@@ -793,10 +822,17 @@ struct wined3d_context_gl
 
     /* Queries. */
     struct list occlusion_queries;
+    /* WINESKIN: the query OpenGL counts samples passed for, and the one it counts each stream's stream
+     * output statistics for: OpenGL has one active query of a kind (and stream), where Direct3D's may
+     * overlap. A query begun while another of its kind is active has no OpenGL query and completes
+     * at once (see query.c). */
+    struct wined3d_occlusion_query *active_occlusion_query;
+    struct wined3d_so_statistics_query *active_so_statistics_query[WINED3D_MAX_STREAM_OUTPUT_BUFFERS];
     struct list fences;
     struct list timestamp_queries;
     struct list so_statistics_queries;
     struct list pipeline_statistics_queries;
+    struct list pipeline_emu_parts; /* WINESKIN: struct wined3d_pipeline_emu_part */
 
     GLuint *free_occlusion_queries;
     SIZE_T free_occlusion_query_size;
@@ -1049,6 +1085,9 @@ struct wined3d_device_gl
     struct wined3d_gl_copy_state *copy_state; /* WINESKIN: see texture_copy_gl.c */
     struct wined3d_gl_resolve_state *resolve_state; /* WINESKIN: see resolve_gl.c */
     struct wined3d_gl_buffer_convert_state *buffer_convert_state; /* WINESKIN: see buffer_convert_gl.c */
+
+    /* WINESKIN: the active emulated pipeline statistics queries, see wined3d_pipeline_emu_draw_begin(). */
+    struct list pipeline_emu_queries;
 };
 
 /* WINESKIN: cb_uniforms_gl.c */
@@ -1126,6 +1165,19 @@ void wined3d_device_gl_destroy_buffer_convert_state(struct wined3d_device_gl *de
 static inline struct wined3d_device_gl *wined3d_device_gl(struct wined3d_device *device)
 {
     return CONTAINING_RECORD(device, struct wined3d_device_gl, d);
+}
+
+/* WINESKIN: pipeline statistics query emulation, see wined3d_pipeline_emu_draw_begin(). */
+struct wined3d_pipeline_emu_part *wined3d_pipeline_emu_draw_begin(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, const struct wined3d_draw_parameters *parameters);
+void wined3d_pipeline_emu_draw_end(struct wined3d_context_gl *context_gl, struct wined3d_pipeline_emu_part *part);
+void wined3d_pipeline_emu_dispatch(struct wined3d_device *device, const struct wined3d_state *state,
+        const struct wined3d_dispatch_parameters *parameters);
+void wined3d_context_gl_destroy_pipeline_emu_parts(struct wined3d_context_gl *context_gl);
+
+static inline bool wined3d_pipeline_emu_active(struct wined3d_device *device)
+{
+    return !list_empty(&wined3d_device_gl(device)->pipeline_emu_queries);
 }
 
 static inline struct wined3d_device_gl *wined3d_device_gl_from_allocator(struct wined3d_allocator *allocator)

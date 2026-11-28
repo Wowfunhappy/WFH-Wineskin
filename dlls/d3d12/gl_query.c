@@ -18,7 +18,40 @@ struct gl_query_heap
     struct d3d12_gl_device *device;
     D3D12_QUERY_HEAP_DESC desc;
     ID3D11Query **queries;
+    /* Stream-output statistics count on the CPU from each stream-output draw's statistics: Direct3D 11
+     * stream-output queries on one stream cannot overlap in OpenGL, and the draws use their own. */
+    D3D12_QUERY_DATA_SO_STATISTICS *so_data;
 };
+
+static BOOL so_query_type(D3D12_QUERY_TYPE type)
+{
+    return type >= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 && type <= D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3;
+}
+
+static void so_query_remove(struct d3d12_gl_device *device, ID3D12QueryHeap *heap,
+        const D3D12_QUERY_DATA_SO_STATISTICS *data)
+{
+    UINT i;
+    for (i = 0; i < device->so_query_count;)
+    {
+        if (device->so_queries[i].heap == heap && (!data || device->so_queries[i].data == data))
+            device->so_queries[i] = device->so_queries[--device->so_query_count];
+        else ++i;
+    }
+}
+
+void d3d12_gl_query_so_record(struct d3d12_gl_device *device, UINT stream, UINT64 written, UINT64 needed)
+{
+    UINT i;
+    EnterCriticalSection(&device->mutex);
+    for (i = 0; i < device->so_query_count; ++i)
+    {
+        if (device->so_queries[i].stream != stream) continue;
+        device->so_queries[i].data->NumPrimitivesWritten += written;
+        device->so_queries[i].data->PrimitivesStorageNeeded += needed;
+    }
+    LeaveCriticalSection(&device->mutex);
+}
 
 static const ID3D12QueryHeapVtbl query_heap_vtbl;
 
@@ -54,8 +87,12 @@ static ULONG STDMETHODCALLTYPE query_heap_Release(ID3D12QueryHeap *iface)
     {
         for (i = 0; i < heap->desc.Count; ++i)
             if (heap->queries[i]) ID3D11Query_Release(heap->queries[i]);
+        EnterCriticalSection(&heap->device->mutex);
+        so_query_remove(heap->device, iface, NULL);
+        LeaveCriticalSection(&heap->device->mutex);
         d3d12_gl_private_destroy(iface);
         ID3D12Device2_Release(&heap->device->ID3D12Device_iface);
+        free(heap->so_data);
         free(heap->queries);
         free(heap);
     }
@@ -119,7 +156,14 @@ HRESULT d3d12_gl_query_heap_create(struct d3d12_gl_device *device, const D3D12_Q
             return E_INVALIDARG;
     }
     if (!(heap = calloc(1, sizeof(*heap)))) return E_OUTOFMEMORY;
-    if (!(heap->queries = calloc(desc->Count, sizeof(*heap->queries)))) { free(heap); return E_OUTOFMEMORY; }
+    if (!(heap->queries = calloc(desc->Count, sizeof(*heap->queries)))
+            || (desc->Type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS
+            && !(heap->so_data = calloc(desc->Count, sizeof(*heap->so_data)))))
+    {
+        free(heap->queries);
+        free(heap);
+        return E_OUTOFMEMORY;
+    }
     heap->ID3D12QueryHeap_iface.lpVtbl = &query_heap_vtbl;
     heap->refcount = 1;
     heap->device = device;
@@ -205,6 +249,21 @@ HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *if
     struct gl_query_heap *heap = query_heap_from_iface(iface);
     ID3D11Query *query;
     HRESULT hr;
+    if (so_query_type(type))
+    {
+        EnterCriticalSection(&device->mutex);
+        memset(&heap->so_data[index], 0, sizeof(heap->so_data[index]));
+        so_query_remove(device, iface, &heap->so_data[index]);
+        if (device->so_query_count < ARRAY_SIZE(device->so_queries))
+        {
+            device->so_queries[device->so_query_count].heap = iface;
+            device->so_queries[device->so_query_count].stream = type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0;
+            device->so_queries[device->so_query_count++].data = &heap->so_data[index];
+        }
+        else FIXME("Too many stream-output statistics queries at once.\n");
+        LeaveCriticalSection(&device->mutex);
+        return S_OK;
+    }
     if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
     ID3D11DeviceContext_Begin(device->d3d11_context, (ID3D11Asynchronous *)query);
     return S_OK;
@@ -215,6 +274,13 @@ HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *ifac
     struct gl_query_heap *heap = query_heap_from_iface(iface);
     ID3D11Query *query;
     HRESULT hr;
+    if (so_query_type(type))
+    {
+        EnterCriticalSection(&device->mutex);
+        so_query_remove(device, iface, &heap->so_data[index]);
+        LeaveCriticalSection(&device->mutex);
+        return S_OK;
+    }
     if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
     ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
     return S_OK;
@@ -285,6 +351,16 @@ HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *
     UINT size = query_result_size(type), i;
     BYTE *results;
     HRESULT hr;
+
+    /* Stream-output statistics are known here: the draws before this point counted them. */
+    if (so_query_type(type))
+    {
+        EnterCriticalSection(&device->mutex);
+        hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset,
+                heap->so_data + start, (UINT64)count * size);
+        LeaveCriticalSection(&device->mutex);
+        return hr;
+    }
 
     /* A readback buffer receives the results once the GPU has passed them, without waiting here. */
     if ((resolve = calloc(1, FIELD_OFFSET(struct deferred_resolve, queries[count]))))

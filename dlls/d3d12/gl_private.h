@@ -19,10 +19,20 @@ struct gl_signal_worker;
 struct gl_upload_mirrors;
 struct gl_cpu_memory;
 
+/* A stream-output statistics query between its Begin and End: the draws of its stream add to "data". */
+struct d3d12_gl_so_query
+{
+    ID3D12QueryHeap *heap;
+    UINT stream;
+    D3D12_QUERY_DATA_SO_STATISTICS *data;
+};
+
 struct d3d12_gl_device
 {
     ID3D12Device2 ID3D12Device_iface;
     LONG refcount;
+    struct d3d12_gl_so_query so_queries[16];
+    UINT so_query_count;
     ID3D11Device *d3d11_device;
     ID3D11DeviceContext *d3d11_context;
     CRITICAL_SECTION mutex;
@@ -53,6 +63,8 @@ struct d3d12_gl_device
     void *pixel_views[16], *pixel_samplers[16];
     /* CPU-visible memories that have a Direct3D 11 copy (gl_resource.c). */
     struct gl_cpu_memory *cpu_memories;
+    /* Counts executions: CPU-visible memory is uploaded once per execution (gl_resource.c). */
+    UINT64 upload_serial, next_memory_id;
 };
 
 void d3d12_gl_device_mark_removed_at(struct d3d12_gl_device *, HRESULT, const char *, unsigned int);
@@ -370,6 +382,7 @@ HRESULT d3d12_gl_query_heap_create(struct d3d12_gl_device *, const D3D12_QUERY_H
 HRESULT d3d12_gl_query_validate(struct d3d12_gl_device *, ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT, UINT, BOOL);
 HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *, ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT);
 HRESULT d3d12_gl_query_end(struct d3d12_gl_device *, ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT);
+void d3d12_gl_query_so_record(struct d3d12_gl_device *, UINT stream, UINT64 written, UINT64 needed);
 HRESULT d3d12_gl_query_resolve_validate(struct d3d12_gl_device *, ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT, UINT,
         ID3D12Resource *, UINT64);
 HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *, ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT, UINT,
@@ -482,8 +495,9 @@ struct d3d12_gl_descriptor_value
 HRESULT d3d12_gl_descriptor_read(struct d3d12_gl_device *, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE,
         struct d3d12_gl_descriptor_value *);
 void d3d12_gl_descriptor_value_cleanup(struct d3d12_gl_descriptor_value *);
-/* Brings the Direct3D 11 copies of CPU-visible memory up to date with the
- * CPU's writes; called before command lists execute. */
+/* Called before each command list executes: the bytes of CPU-visible memory
+ * the list's commands read through Direct3D 11 copies are uploaded once each
+ * for the execution, when the commands bind them. */
 void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *);
 BOOL d3d12_gl_buffer_alive(struct d3d12_gl_device *, ID3D12Resource *);
 void d3d12_gl_resource_attach_swapchain(ID3D12Resource *, IUnknown *);
@@ -491,6 +505,8 @@ void d3d12_gl_resource_detach_swapchain(ID3D12Resource *);
 void d3d12_gl_resource_hold(ID3D12Resource *);
 void d3d12_gl_resource_drop(ID3D12Resource *);
 HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, ID3D11Buffer **, UINT *);
+HRESULT d3d12_gl_buffer_gpu_copy_range(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64,
+        ID3D11Buffer **, UINT *);
 /* Called after a GPU command wrote "resource" through its Direct3D 11 objects:
  * CPU-visible memory receives the GPU copy's contents and cached GPU buffer
  * contents are dropped. */

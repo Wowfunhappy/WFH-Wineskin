@@ -4793,6 +4793,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CheckFormatSupport(ID3D11Device5 *
     if (feature_level < D3D_FEATURE_LEVEL_10_0)
         *format_support &= ~D3D11_FORMAT_SUPPORT_BUFFER;
 
+    /* WINESKIN: BC6H and BC7 are formats of feature level 11_0; wined3d offers them at every level
+     * (WINED3D_FORMAT_CAP_DECOMPRESS on macOS). */
+    if (feature_level < D3D_FEATURE_LEVEL_11_0 && format >= DXGI_FORMAT_BC6H_TYPELESS
+            && format <= DXGI_FORMAT_BC7_UNORM_SRGB)
+        *format_support = 0;
+
     if (*format_support & (D3D11_FORMAT_SUPPORT_TEXTURE1D
             | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D))
     {

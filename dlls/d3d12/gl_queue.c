@@ -2111,6 +2111,9 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
         const D3D12_STREAM_OUTPUT_BUFFER_VIEW *view = &e->so_targets[i];
         UINT64 filled;
 
+        if (i < D3D11_SO_STREAM_COUNT && so->queries[i])
+            d3d12_gl_query_so_record(e->device, i, statistics[i].NumPrimitivesWritten,
+                    statistics[i].PrimitivesStorageNeeded);
         /* The vertices the draw wrote are on the GPU. */
         if (view->BufferLocation && view->SizeInBytes)
             d3d12_gl_buffer_gpu_written(e->device, view->BufferLocation, view->SizeInBytes);
@@ -2386,7 +2389,8 @@ static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_co
         const struct gl_vertex_binding *binding = &command->u.vertex_buffers.bindings[i];
         strides[i] = binding->view.StrideInBytes;
         if (binding->reference.owner
-                && FAILED(hr = d3d12_gl_buffer_gpu_copy(e->device, &binding->reference, &buffers[i], &offsets[i])))
+                && FAILED(hr = d3d12_gl_buffer_gpu_copy_range(e->device, &binding->reference,
+                binding->view.SizeInBytes, &buffers[i], &offsets[i])))
             break;
     }
     if (SUCCEEDED(hr))
@@ -2404,7 +2408,8 @@ static HRESULT general_index_buffer(struct general_exec *e, const struct gl_comm
     HRESULT hr = S_OK;
 
     if (command->u.index_buffer.reference.owner
-            && FAILED(hr = d3d12_gl_buffer_gpu_copy(e->device, &command->u.index_buffer.reference, &buffer, &offset)))
+            && FAILED(hr = d3d12_gl_buffer_gpu_copy_range(e->device, &command->u.index_buffer.reference,
+            command->u.index_buffer.view.SizeInBytes, &buffer, &offset)))
         return hr;
     ID3D11DeviceContext_IASetIndexBuffer(e->context, buffer, command->u.index_buffer.view.Format, offset);
     if (buffer) ID3D11Buffer_Release(buffer);
@@ -2670,6 +2675,7 @@ static HRESULT list_execute(struct gl_list *list)
     LONGLONG scan_start = d3d12_gl_perf_ticks();
     if (list->general) return list_execute_general(list);
     CMD_TRACE("executing list %p.\n", list);
+    d3d12_gl_sync_upload_heaps(list->device);
     list_scan_upload_extents(list, &copies);
     d3d12_gl_perf.scan_ticks += d3d12_gl_perf_ticks() - scan_start;
     ++d3d12_gl_perf.lists;

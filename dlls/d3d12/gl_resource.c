@@ -542,9 +542,17 @@ static void compressed_texture_destroy(struct gl_compressed_texture *texture)
 }
 
 /* CPU-visible memory. "data" is authoritative; "buffer" is a Direct3D 11 copy
- * for GPU access, created when a view, copy or draw needs one and brought up
- * to date from the pages written since (write watches) by
- * d3d12_gl_sync_upload_heaps(). Memories with a copy are on the device's list. */
+ * for GPU access, created when a view, copy or draw needs one. Direct3D 12
+ * applications finish their CPU writes before they execute the command lists
+ * that read them, so the bytes a command reads through the copy are uploaded
+ * when it executes (cpu_memory_prepare()), once each per execution:
+ * "ranges" are the byte ranges uploaded since the device's upload serial was
+ * "serial", sorted and disjoint. Memories with a copy are on the device's list
+ * and "id" names them for the device's lifetime. */
+struct gl_upload_range
+{
+    UINT64 begin, end;
+};
 struct gl_cpu_memory
 {
     struct gl_cpu_memory *next;
@@ -554,6 +562,9 @@ struct gl_cpu_memory
     ID3D11Buffer *buffer;
     UINT bind_flags;
     BOOL listed;
+    UINT64 id, serial;
+    struct gl_upload_range *ranges;
+    SIZE_T range_count, range_capacity;
 };
 
 static HRESULT cpu_memory_init(struct gl_cpu_memory *memory, UINT64 size, BOOL unordered_access)
@@ -565,8 +576,8 @@ static HRESULT cpu_memory_init(struct gl_cpu_memory *memory, UINT64 size, BOOL u
     if (!size || size > ~(UINT64)0 - info.dwPageSize) return E_OUTOFMEMORY;
     allocation = (size + info.dwPageSize - 1) & ~(UINT64)(info.dwPageSize - 1);
     if ((UINT64)(SIZE_T)allocation != allocation) return E_OUTOFMEMORY;
-    if (!(memory->data = VirtualAlloc(NULL, (SIZE_T)allocation, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE))) return E_OUTOFMEMORY;
+    if (!(memory->data = VirtualAlloc(NULL, (SIZE_T)allocation, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
+        return E_OUTOFMEMORY;
     memory->size = size;
     memory->allocation = (SIZE_T)allocation;
     memory->bind_flags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE
@@ -585,6 +596,7 @@ static void cpu_memory_cleanup(struct d3d12_gl_device *device, struct gl_cpu_mem
     }
     if (memory->buffer) ID3D11Buffer_Release(memory->buffer);
     if (memory->data) VirtualFree(memory->data, 0, MEM_RELEASE);
+    free(memory->ranges);
     memset(memory, 0, sizeof(*memory));
 }
 
@@ -604,7 +616,6 @@ static ID3D11Buffer *cpu_memory_buffer(struct d3d12_gl_device *device, struct gl
     desc.BindFlags = memory->bind_flags;
     desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
     data.pSysMem = memory->data;
-    ResetWriteWatch(memory->data, memory->allocation);
     if (FAILED(ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, &memory->buffer)))
     {
         WARN("Failed to create a GPU copy of %#I64x bytes of CPU-visible memory.\n", memory->size);
@@ -615,48 +626,114 @@ static ID3D11Buffer *cpu_memory_buffer(struct d3d12_gl_device *device, struct gl
     memory->next = device->cpu_memories;
     device->cpu_memories = memory;
     memory->listed = TRUE;
+    memory->id = ++device->next_memory_id;
+    /* The copy holds all of the memory as it is now. */
+    memory->serial = device->upload_serial;
+    memory->range_count = 0;
+    if (memory->range_capacity || (memory->ranges = malloc(16 * sizeof(*memory->ranges))))
+    {
+        if (!memory->range_capacity) memory->range_capacity = 16;
+        memory->ranges[0].begin = 0;
+        memory->ranges[0].end = memory->size;
+        memory->range_count = 1;
+    }
     return memory->buffer;
 }
 
-/* Uploads the pages written since the last call. Caller holds the device mutex. */
-static void cpu_memory_sync(struct d3d12_gl_device *device, struct gl_cpu_memory *memory)
+static void cpu_memory_upload(struct d3d12_gl_device *device, struct gl_cpu_memory *memory, UINT64 begin, UINT64 end)
 {
-    void *pages[256];
-    ULONG_PTR count;
-    ULONG granularity;
-    SIZE_T position = 0, begin, end;
     D3D11_BOX box = {0, 0, 0, 0, 1, 1};
-    unsigned int i;
-    if (!memory->buffer) return;
-    while (position < memory->allocation)
-    {
-        count = ARRAY_SIZE(pages);
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, memory->data + position, memory->allocation - position,
-                pages, &count, &granularity)) return;
-        for (i = 0; i < count; )
-        {
-            begin = (BYTE *)pages[i] - memory->data;
-            end = begin + granularity;
-            while (++i < count && (BYTE *)pages[i] - memory->data == end) end += granularity;
-            if (begin >= memory->size) continue;
-            end = min(end, (SIZE_T)memory->size);
-            box.left = begin;
-            box.right = end;
-            ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)memory->buffer,
-                    0, &box, memory->data + begin, 0, 0);
-            ++d3d12_gl_perf.upload_copies;
-            d3d12_gl_perf.upload_copy_bytes += end - begin;
-        }
-        if (count < ARRAY_SIZE(pages)) break;
-        position = (BYTE *)pages[count - 1] - memory->data + granularity;
-    }
+    box.left = begin;
+    box.right = end;
+    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)memory->buffer,
+            0, &box, memory->data + (SIZE_T)begin, 0, 0);
+    ++d3d12_gl_perf.upload_copies;
+    d3d12_gl_perf.upload_copy_bytes += end - begin;
 }
 
+/* Brings "size" bytes at "offset" of the GPU copy up to date with the CPU's
+ * writes, unless this execution has uploaded them already. Caller holds the
+ * device mutex. */
+static void cpu_memory_prepare(struct d3d12_gl_device *device, struct gl_cpu_memory *memory, UINT64 offset, UINT64 size)
+{
+    struct gl_upload_range *ranges;
+    SIZE_T low, high, first, last, j;
+    UINT64 begin, end, cursor, gap_end;
+    if (!memory->buffer || !size || offset >= memory->size) return;
+    begin = offset;
+    end = offset + min(size, memory->size - offset);
+    if (memory->serial != device->upload_serial)
+    {
+        memory->serial = device->upload_serial;
+        memory->range_count = 0;
+    }
+    ranges = memory->ranges;
+    /* The first range that ends at or after "begin". */
+    low = 0;
+    high = memory->range_count;
+    while (low < high)
+    {
+        SIZE_T middle = (low + high) / 2;
+        if (ranges[middle].end < begin) low = middle + 1;
+        else high = middle;
+    }
+    first = low;
+    /* Upload the gaps between the ranges already uploaded. */
+    cursor = begin;
+    for (j = first; cursor < end; )
+    {
+        if (j < memory->range_count && ranges[j].begin <= cursor)
+        {
+            cursor = max(cursor, ranges[j].end);
+            ++j;
+            continue;
+        }
+        gap_end = j < memory->range_count ? min(end, ranges[j].begin) : end;
+        if (gap_end > cursor) cpu_memory_upload(device, memory, cursor, gap_end);
+        cursor = gap_end;
+    }
+    /* Record [begin, end), merged with the ranges it overlaps or touches. */
+    for (last = first; last < memory->range_count && ranges[last].begin <= end; ++last);
+    if (first < last)
+    {
+        ranges[first].begin = min(ranges[first].begin, begin);
+        ranges[first].end = max(ranges[last - 1].end, end);
+        memmove(&ranges[first + 1], &ranges[last], (memory->range_count - last) * sizeof(*ranges));
+        memory->range_count -= last - first - 1;
+        return;
+    }
+    if (memory->range_count == memory->range_capacity)
+    {
+        SIZE_T capacity = max(16, memory->range_capacity * 2);
+        if (!(ranges = realloc(memory->ranges, capacity * sizeof(*ranges))))
+        {
+            /* Without a record the range is uploaded again when read again. */
+            return;
+        }
+        memory->ranges = ranges;
+        memory->range_capacity = capacity;
+    }
+    memmove(&ranges[first + 1], &ranges[first], (memory->range_count - first) * sizeof(*ranges));
+    ranges[first].begin = begin;
+    ranges[first].end = end;
+    ++memory->range_count;
+}
+
+/* Whether "memory" is a live memory with a GPU copy named "id". Caller holds the device mutex. */
+static BOOL cpu_memory_listed(struct d3d12_gl_device *device, const struct gl_cpu_memory *memory, UINT64 id)
+{
+    const struct gl_cpu_memory *cursor;
+    for (cursor = device->cpu_memories; cursor; cursor = cursor->next)
+        if (cursor == memory) return cursor->id == id;
+    return FALSE;
+}
+
+/* Starts a new execution: what commands read of CPU-visible memory is
+ * uploaded again. */
 void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *device)
 {
-    struct gl_cpu_memory *memory;
     EnterCriticalSection(&device->mutex);
-    for (memory = device->cpu_memories; memory; memory = memory->next) cpu_memory_sync(device, memory);
+    ++device->upload_serial;
     LeaveCriticalSection(&device->mutex);
 }
 
@@ -746,6 +823,9 @@ struct gl_descriptor
     ID3D12Resource *counter;
     UINT64 counter_offset;
     ID3D12Resource *resource;
+    /* A buffer view of CPU-visible memory: the bytes of the memory it reads. */
+    struct gl_cpu_memory *memory;
+    UINT64 memory_id, memory_offset, memory_size;
 };
 
 struct d3d12_gl_heap
@@ -2725,17 +2805,41 @@ static HRESULT readback_defer(struct d3d12_gl_device *device, ID3D11Buffer *stag
     return S_OK;
 }
 
+static void buffer_gpu_readback(struct d3d12_gl_device *device, struct gl_resource *resource, UINT64 offset,
+        UINT64 size);
+
+/* Caller holds the device mutex. */
 static void buffer_gpu_written(struct d3d12_gl_device *device, struct gl_resource *resource, UINT64 offset, UINT64 size)
+{
+    struct gl_cpu_memory *memory;
+    UINT64 begin, end;
+    SIZE_T i;
+    if (offset > resource->desc.Width) return;
+    size = min(size, resource->desc.Width - offset);
+    if (!size) return;
+    if (resource->storage) buffer_cache_invalidate(resource->storage, resource->buffer_offset + offset, size);
+    if (!resource->cpu || !(memory = resource->memory)->buffer) return;
+    /* Only bytes uploaded for this execution can have been read or written
+     * by the GPU since; the rest of the copy is older than the CPU memory. */
+    if (memory->serial != device->upload_serial) return;
+    begin = resource->buffer_offset + offset;
+    end = begin + size;
+    for (i = 0; i < memory->range_count; ++i)
+    {
+        UINT64 a = max(begin, memory->ranges[i].begin), b = min(end, memory->ranges[i].end);
+        if (a < b) buffer_gpu_readback(device, resource, a - resource->buffer_offset, b - a);
+    }
+}
+
+/* Reads "size" bytes at "offset" of a CPU-visible buffer back from its GPU copy when the GPU has passed this
+ * point. Caller holds the device mutex. */
+static void buffer_gpu_readback(struct d3d12_gl_device *device, struct gl_resource *resource, UINT64 offset,
+        UINT64 size)
 {
     D3D11_BUFFER_DESC desc = {0};
     D3D11_BOX box = {0, 0, 0, 0, 1, 1};
     struct gl_readback *readback;
     ID3D11Buffer *staging;
-    if (offset > resource->desc.Width) return;
-    size = min(size, resource->desc.Width - offset);
-    if (!size) return;
-    if (resource->storage) buffer_cache_invalidate(resource->storage, resource->buffer_offset + offset, size);
-    if (!resource->cpu || !resource->memory->buffer) return;
     desc.ByteWidth = size;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -2995,6 +3099,13 @@ HRESULT d3d12_gl_descriptor_handle_validate(struct d3d12_gl_device *device, ID3D
     return offset % sizeof(*heap->entries) || offset / sizeof(*heap->entries) >= heap->desc.NumDescriptors
             ? E_INVALIDARG : S_OK;
 }
+/* Uploads what a descriptor's view reads of CPU-visible memory. Caller holds the device mutex. */
+static void descriptor_prepare(struct d3d12_gl_device *device, struct gl_descriptor *entry)
+{
+    if (entry->memory && cpu_memory_listed(device, entry->memory, entry->memory_id))
+        cpu_memory_prepare(device, entry->memory, entry->memory_offset, entry->memory_size);
+}
+
 static HRESULT acquire_gpu_descriptor(struct d3d12_gl_device *device, ID3D12DescriptorHeap *iface,
         D3D12_GPU_DESCRIPTOR_HANDLE handle, D3D12_DESCRIPTOR_HEAP_TYPE type, enum gl_descriptor_kind kind, IUnknown **out)
 {
@@ -3006,6 +3117,7 @@ static HRESULT acquire_gpu_descriptor(struct d3d12_gl_device *device, ID3D12Desc
     heap = heap_from_iface(iface);
     EnterCriticalSection(&device->mutex);
     entry = &heap->entries[(handle.ptr - heap->gpu_address) / sizeof(*heap->entries)];
+    descriptor_prepare(device, entry);
     if (entry->kind != kind) hr = E_INVALIDARG;
     else
     {
@@ -3052,6 +3164,7 @@ HRESULT d3d12_gl_descriptor_read(struct d3d12_gl_device *device, D3D12_GPU_DESCR
     else
     {
         entry = &heap->entries[index];
+        descriptor_prepare(device, entry);
         switch (entry->kind)
         {
             case GL_DESCRIPTOR_SRV: value->type = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; break;
@@ -3110,7 +3223,8 @@ static HRESULT buffer_view_storage(struct d3d12_gl_device *device, struct gl_res
 /* A buffer view's element range as Direct3D 11 elements: raw and structured
  * views are raw views in four-byte units, typed views use the format. */
 static HRESULT buffer_view_range(const struct gl_resource *resource, UINT64 offset, DXGI_FORMAT format, BOOL raw,
-        UINT stride, UINT64 first, UINT count, UINT *d3d11_first, UINT *d3d11_count, BOOL *as_raw)
+        UINT stride, UINT64 first, UINT count, UINT *d3d11_first, UINT *d3d11_count, BOOL *as_raw,
+        UINT64 *byte_offset, UINT64 *byte_size)
 {
     const struct gl_format *info;
     UINT64 element, begin, size;
@@ -3133,6 +3247,8 @@ static HRESULT buffer_view_range(const struct gl_resource *resource, UINT64 offs
         return E_INVALIDARG;
     begin = offset + first * element;
     size = (UINT64)count * element;
+    *byte_offset = begin;
+    *byte_size = size;
     *as_raw = raw || stride;
     if (*as_raw)
     {
@@ -3199,6 +3315,7 @@ HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *device, ID3D12Resource *ifac
     ID3D11RenderTargetView *view;
     ID3D11Resource *target;
     UINT first, count;
+    UINT64 byte_offset, byte_size;
     BOOL as_raw;
     HRESULT hr;
     TRACE("resource %p, desc %p, destination %#Ix.\n", iface, desc, handle.ptr);
@@ -3220,7 +3337,7 @@ HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *device, ID3D12Resource *ifac
         LeaveCriticalSection(&device->mutex);
         if (FAILED(hr)) return hr;
         if (FAILED(hr = buffer_view_range(resource, offset, desc->Format, FALSE, 0, desc->Buffer.FirstElement,
-                desc->Buffer.NumElements, &first, &count, &as_raw))) return hr;
+                desc->Buffer.NumElements, &first, &count, &as_raw, &byte_offset, &byte_size))) return hr;
         view_desc.Format = desc->Format;
         view_desc.ViewDimension = D3D11_RTV_DIMENSION_BUFFER;
         view_desc.Buffer.FirstElement = first;
@@ -3503,6 +3620,7 @@ HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *device, ID3D12Resource *ifac
         UINT64 offset;
         ID3D11Buffer *buffer;
         UINT first, count;
+        UINT64 byte_offset, byte_size;
         BOOL as_raw;
         if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return E_INVALIDARG;
         EnterCriticalSection(&device->mutex);
@@ -3511,7 +3629,14 @@ HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *device, ID3D12Resource *ifac
         if (FAILED(hr)) return hr;
         if (FAILED(hr = buffer_view_range(resource, offset, desc->Format, !!(desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW),
                 desc->Buffer.StructureByteStride, desc->Buffer.FirstElement, desc->Buffer.NumElements,
-                &first, &count, &as_raw))) return hr;
+                &first, &count, &as_raw, &byte_offset, &byte_size))) return hr;
+        if (resource->cpu)
+        {
+            value.memory = resource->memory;
+            value.memory_id = resource->memory->id;
+            value.memory_offset = byte_offset;
+            value.memory_size = byte_size;
+        }
         if (as_raw && desc->Buffer.StructureByteStride && !(desc->Buffer.StructureByteStride % 16) && !(first % 4))
         {
             /* The GL layer reads structures that are whole texels of four
@@ -3597,6 +3722,7 @@ HRESULT d3d12_gl_create_uav(struct d3d12_gl_device *device, ID3D12Resource *ifac
         UINT64 offset;
         ID3D11Buffer *buffer;
         UINT first, count;
+        UINT64 byte_offset, byte_size;
         BOOL as_raw;
         if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return E_INVALIDARG;
         if (counter)
@@ -3613,7 +3739,14 @@ HRESULT d3d12_gl_create_uav(struct d3d12_gl_device *device, ID3D12Resource *ifac
         if (FAILED(hr)) return hr;
         if (FAILED(hr = buffer_view_range(resource, offset, desc->Format, !!(desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW),
                 desc->Buffer.StructureByteStride, desc->Buffer.FirstElement, desc->Buffer.NumElements,
-                &first, &count, &as_raw))) return hr;
+                &first, &count, &as_raw, &byte_offset, &byte_size))) return hr;
+        if (resource->cpu)
+        {
+            value.memory = resource->memory;
+            value.memory_id = resource->memory->id;
+            value.memory_offset = byte_offset;
+            value.memory_size = byte_size;
+        }
         view_desc.Format = as_raw ? DXGI_FORMAT_R32_TYPELESS : desc->Format;
         view_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
         view_desc.Buffer.FirstElement = first;
@@ -4516,14 +4649,16 @@ HRESULT d3d12_gl_buffer_write(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_
     return hr;
 }
 
-/* The Direct3D 11 buffer that holds the bytes a reference names: CPU-visible memory's own GPU copy (made on
- * first use, then kept current by d3d12_gl_sync_upload_heaps()), or a GPU buffer. */
-HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
-        ID3D11Buffer **out, UINT *offset)
+/* The Direct3D 11 buffer that holds "size" bytes a reference names: CPU-visible memory's own GPU copy (made
+ * on first use, with those bytes uploaded for this execution), or a GPU buffer. A size of ~0 names the rest
+ * of the buffer resource the reference points into. */
+HRESULT d3d12_gl_buffer_gpu_copy_range(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
+        UINT64 size, ID3D11Buffer **out, UINT *offset)
 {
-    struct gl_cpu_memory *memory;
+    struct gl_cpu_memory *memory = NULL;
     struct gl_resource *resource;
     ID3D11Buffer *buffer;
+    UINT64 memory_offset, end = 0;
     HRESULT hr = E_INVALIDARG;
 
     *out = NULL;
@@ -4538,20 +4673,36 @@ HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *device, const struct d3
     EnterCriticalSection(&device->mutex);
     for (resource = device->buffers; resource; resource = resource->next)
     {
+        struct gl_cpu_memory *candidate;
         if (!resource->cpu) continue;
-        memory = resource->heap ? &resource->heap->memory : resource->memory;
-        if (!memory || !memory->data || reference->cpu_data < memory->data
-                || reference->cpu_data >= memory->data + memory->size) continue;
-        if ((buffer = cpu_memory_buffer(device, memory)))
+        candidate = resource->heap ? &resource->heap->memory : resource->memory;
+        if (!candidate || !candidate->data || reference->cpu_data < candidate->data
+                || reference->cpu_data >= candidate->data + candidate->size) continue;
+        memory = candidate;
+        /* The resource the address is in bounds the bytes a reference without a size names. */
+        if (reference->cpu_data >= resource->cpu && reference->cpu_data < resource->cpu + resource->desc.Width)
         {
-            ID3D11Buffer_AddRef(*out = buffer);
-            *offset = (UINT)(reference->cpu_data - memory->data);
-            hr = S_OK;
+            end = resource->buffer_offset + resource->desc.Width;
+            break;
         }
-        break;
+    }
+    if (memory && (buffer = cpu_memory_buffer(device, memory)))
+    {
+        memory_offset = reference->cpu_data - memory->data;
+        if (size == ~(UINT64)0) size = (end > memory_offset ? end : memory->size) - memory_offset;
+        cpu_memory_prepare(device, memory, memory_offset, size);
+        ID3D11Buffer_AddRef(*out = buffer);
+        *offset = (UINT)memory_offset;
+        hr = S_OK;
     }
     LeaveCriticalSection(&device->mutex);
     return hr;
+}
+
+HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
+        ID3D11Buffer **out, UINT *offset)
+{
+    return d3d12_gl_buffer_gpu_copy_range(device, reference, ~(UINT64)0, out, offset);
 }
 
 /* Runs "callback" with the CPU memory at "offset" in the buffer once the GPU has passed this point, or when

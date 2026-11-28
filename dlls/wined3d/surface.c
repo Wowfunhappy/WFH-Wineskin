@@ -1594,6 +1594,12 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
 
     TRACE("Colour blit.\n");
 
+    /* WINESKIN: the blocks of a texture OpenGL holds decompressed are in its map binding
+     * (wined3d_texture_update_blocks()); copies of them are copies there. */
+    if (((src_texture->resource.format_caps | dst_texture->resource.format_caps) & WINED3D_FORMAT_CAP_DECOMPRESS)
+            && ((flags & WINED3D_BLT_RAW) || (!convert && !scale)) && !resolve)
+        goto cpu;
+
     /* In principle this would apply to depth blits as well, but we don't
      * implement those in the CPU blitter at the moment. */
     if ((dst_sub_resource->locations & dst_texture->resource.map_binding)

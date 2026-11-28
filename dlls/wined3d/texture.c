@@ -2099,6 +2099,55 @@ static void wined3d_texture_set_bo(struct wined3d_texture *texture,
     sub_resource->bo = bo;
 }
 
+/* WINESKIN: a texture OpenGL holds decompressed (WINED3D_FORMAT_CAP_DECOMPRESS: BC6H and BC7 on macOS) keeps
+ * its blocks in its map binding, the location copies and maps read (surface_cpu_blt()), and OpenGL's texture
+ * is decoded from there when it is loaded. An update writes the blocks of its box there. */
+static void wined3d_texture_update_blocks(struct wined3d_texture *texture, unsigned int sub_resource_idx,
+        struct wined3d_context *context, const struct upload_bo *upload_bo, const struct wined3d_box *box,
+        unsigned int row_pitch, unsigned int slice_pitch, bool full_box)
+{
+    const struct wined3d_format *format = texture->resource.format;
+    unsigned int level = sub_resource_idx % texture->level_count;
+    unsigned int dst_row_pitch, dst_slice_pitch, row_count, row_size, y, z;
+    uint32_t location = texture->resource.map_binding;
+    struct wined3d_bo_address dst_addr;
+    struct wined3d_range range;
+    const uint8_t *src;
+    uint8_t *dst;
+
+    if (full_box)
+        wined3d_texture_prepare_location(texture, sub_resource_idx, context, location);
+    else if (!wined3d_texture_load_location(texture, sub_resource_idx, context, location))
+        ERR("Failed to load sub-resource %u of texture %p into %s.\n",
+                sub_resource_idx, texture, wined3d_debug_location(location));
+
+    wined3d_texture_get_pitch(texture, level, &dst_row_pitch, &dst_slice_pitch);
+    wined3d_texture_get_bo_address(texture, sub_resource_idx, &dst_addr, location);
+    range.offset = 0;
+    range.size = texture->sub_resources[sub_resource_idx].size;
+    dst = wined3d_context_map_bo_address(context, &dst_addr, range.size,
+            WINED3D_MAP_WRITE | (full_box ? WINED3D_MAP_DISCARD : WINED3D_MAP_READ));
+    src = wined3d_context_map_bo_address(context, (const struct wined3d_bo_address *)&upload_bo->addr,
+            (size_t)slice_pitch * (box->back - box->front) + row_pitch * ((box->bottom - box->top
+            + format->block_height - 1) / format->block_height), WINED3D_MAP_READ);
+
+    row_count = (box->bottom - box->top + format->block_height - 1) / format->block_height;
+    row_size = ((box->right - box->left + format->block_width - 1) / format->block_width) * format->block_byte_count;
+    dst += box->front * dst_slice_pitch + (box->top / format->block_height) * dst_row_pitch
+            + (box->left / format->block_width) * format->block_byte_count;
+    for (z = 0; z < box->back - box->front; ++z)
+    {
+        for (y = 0; y < row_count; ++y)
+            memcpy(dst + z * dst_slice_pitch + y * dst_row_pitch, src + z * slice_pitch + y * row_pitch, row_size);
+    }
+
+    wined3d_context_unmap_bo_address(context, (const struct wined3d_bo_address *)&upload_bo->addr, 0, NULL);
+    wined3d_context_unmap_bo_address(context, &dst_addr, 1, &range);
+
+    wined3d_texture_validate_location(texture, sub_resource_idx, location);
+    wined3d_texture_invalidate_location(texture, sub_resource_idx, ~location);
+}
+
 void wined3d_texture_update_sub_resource(struct wined3d_texture *texture, unsigned int sub_resource_idx,
         struct wined3d_context *context, const struct upload_bo *upload_bo, const struct wined3d_box *box,
         unsigned int row_pitch, unsigned int slice_pitch)
@@ -2124,6 +2173,15 @@ void wined3d_texture_update_sub_resource(struct wined3d_texture *texture, unsign
     full_box = !box->left && !box->top && !box->front
             && box->right == width && box->bottom == height && box->back == depth;
 
+    /* WINESKIN: see wined3d_texture_update_blocks() */
+    if (texture->resource.format_caps & WINED3D_FORMAT_CAP_DECOMPRESS)
+    {
+        /* The renamed buffer already holds the blocks. */
+        if (!(upload_bo->flags & UPLOAD_BO_RENAME_ON_UNMAP))
+            wined3d_texture_update_blocks(texture, sub_resource_idx, context, upload_bo, box, row_pitch, slice_pitch, full_box);
+        return;
+    }
+
     if (texture->resource.access & WINED3D_RESOURCE_ACCESS_GPU || !full_box)
         location = WINED3D_LOCATION_TEXTURE_RGB;
     else if (upload_bo->addr.buffer_object)
@@ -2131,11 +2189,9 @@ void wined3d_texture_update_sub_resource(struct wined3d_texture *texture, unsign
     else
         location = WINED3D_LOCATION_SYSMEM;
 
-    /* Only load the sub-resource for partial updates. */
-    if (!full_box)
-        wined3d_texture_prepare_location(texture, sub_resource_idx, context, location);
-    else
-        wined3d_texture_load_location(texture, sub_resource_idx, context, location);
+    /* WINESKIN: the sub-resource is loaded before a full update too (GenerateMips() on a render target
+     * array, test_generate_mips, depends on it). */
+    wined3d_texture_load_location(texture, sub_resource_idx, context, location);
 
     wined3d_box_set(&src_box, 0, 0, box->right - box->left, box->bottom - box->top, 0, box->back - box->front);
     if (location == WINED3D_LOCATION_TEXTURE_RGB)
