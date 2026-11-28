@@ -2374,7 +2374,16 @@ static HRESULT copy_region_init(struct d3d12_gl_device *device, const D3D12_TEXT
         limit.bottom = f->Height;
         limit.back = f->Depth;
     }
-    else subresource_full_box(region->src, region->src_sub, &limit);
+    else
+    {
+        subresource_full_box(region->src, region->src_sub, &limit);
+        if (!(src_info = get_format(region->src_format))) return E_INVALIDARG;
+        if (src_info->block_width > 1)
+        {
+            limit.right = (limit.right + src_info->block_width - 1) & ~(src_info->block_width - 1);
+            limit.bottom = (limit.bottom + src_info->block_height - 1) & ~(src_info->block_height - 1);
+        }
+    }
     if (box)
     {
         if (box->left >= box->right || box->top >= box->bottom || box->front >= box->back)
@@ -2404,6 +2413,12 @@ static HRESULT copy_region_init(struct d3d12_gl_device *device, const D3D12_TEXT
     {
         width = region->src_box.right - region->src_box.left;
         height = region->src_box.bottom - region->src_box.top;
+    }
+    if (src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+    {
+        subresource_full_box(region->src, region->src_sub, &limit);
+        region->src_box.right = min(region->src_box.right, limit.right);
+        region->src_box.bottom = min(region->src_box.bottom, limit.bottom);
     }
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
     {
@@ -2453,7 +2468,44 @@ HRESULT d3d12_gl_validate_copy_texture(struct d3d12_gl_device *device, const D3D
 {
     struct copy_region region;
     HRESULT hr = copy_region_init(device, dst, x, y, z, src, box, &region);
-    if (FAILED(hr)) WARN("Invalid texture copy, hr %#lx.\n", hr);
+    if (FAILED(hr))
+    {
+        D3D12_RESOURCE_DESC resource_desc;
+        WARN("Invalid texture copy, hr %#lx: dst %p type %u sub %u at %u,%u,%u; "
+                "src %p type %u sub %u; box %s.\n", hr,
+                dst ? dst->pResource : NULL, dst ? dst->Type : 0,
+                dst && dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? dst->SubresourceIndex : 0,
+                x, y, z, src ? src->pResource : NULL, src ? src->Type : 0,
+                src && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? src->SubresourceIndex : 0,
+                box ? wine_dbg_sprintf("%u,%u,%u-%u,%u,%u", box->left, box->top, box->front,
+                box->right, box->bottom, box->back) : "full");
+        if (dst && dst->pResource)
+        {
+            resource_desc = ID3D12Resource_GetDesc(dst->pResource);
+            WARN("Destination resource dimension %u, %I64ux%u, layers %u, mips %u, format %u, samples %u.\n",
+                    resource_desc.Dimension, resource_desc.Width, resource_desc.Height,
+                    resource_desc.DepthOrArraySize, resource_desc.MipLevels, resource_desc.Format,
+                    resource_desc.SampleDesc.Count);
+        }
+        if (src && src->pResource)
+        {
+            resource_desc = ID3D12Resource_GetDesc(src->pResource);
+            WARN("Source resource dimension %u, %I64ux%u, layers %u, mips %u, format %u, samples %u.\n",
+                    resource_desc.Dimension, resource_desc.Width, resource_desc.Height,
+                    resource_desc.DepthOrArraySize, resource_desc.MipLevels, resource_desc.Format,
+                    resource_desc.SampleDesc.Count);
+        }
+        if (dst && dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+            WARN("Destination footprint offset %#I64x, format %u, %ux%ux%u, pitch %u.\n",
+                    dst->PlacedFootprint.Offset, dst->PlacedFootprint.Footprint.Format,
+                    dst->PlacedFootprint.Footprint.Width, dst->PlacedFootprint.Footprint.Height,
+                    dst->PlacedFootprint.Footprint.Depth, dst->PlacedFootprint.Footprint.RowPitch);
+        if (src && src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+            WARN("Source footprint offset %#I64x, format %u, %ux%ux%u, pitch %u.\n",
+                    src->PlacedFootprint.Offset, src->PlacedFootprint.Footprint.Format,
+                    src->PlacedFootprint.Footprint.Width, src->PlacedFootprint.Footprint.Height,
+                    src->PlacedFootprint.Footprint.Depth, src->PlacedFootprint.Footprint.RowPitch);
+    }
     return hr;
 }
 
