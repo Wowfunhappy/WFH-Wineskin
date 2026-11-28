@@ -496,9 +496,10 @@ static BOOL texture_samples_supported(struct d3d12_gl_device *device, const D3D1
             desc->SampleDesc.Count, &levels)) && desc->SampleDesc.Quality < levels;
 }
 
-/* Direct3D 11 textures are created as cube maps or not, and the GL layer
- * below cannot view one kind as the other. Square sampled arrays of whole
- * cubes are created as cube maps. */
+/* Direct3D 11 textures are created as cube maps or not. Square sampled arrays
+ * of whole cubes are created as cube maps, which cube views read directly; a
+ * cube view of another array is a texture of its own in WineD3D, a copy of the
+ * array's layers (view_copy_gl.c). */
 static BOOL cube_capable_desc(const D3D12_RESOURCE_DESC *desc)
 {
     return desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && sampled_format(desc->Format)
@@ -3514,16 +3515,6 @@ static HRESULT srv_desc_from_d3d12(const struct gl_resource *resource, const D3D
             break;
         case D3D12_SRV_DIMENSION_TEXTURECUBE:
             if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ms || layers < 6) return E_INVALIDARG;
-            if (!cube_capable_desc(&resource->desc))
-            {
-                FIXME("Cube view of a texture not created as a cube map; viewing it as an array.\n");
-                out->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-                out->Texture2DArray.MostDetailedMip = desc->TextureCube.MostDetailedMip;
-                out->Texture2DArray.MipLevels = desc->TextureCube.MipLevels;
-                out->Texture2DArray.ArraySize = 6;
-                hr = texture_view_range(out->Texture2DArray.MostDetailedMip, &out->Texture2DArray.MipLevels, mips);
-                break;
-            }
             out->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
             out->TextureCube.MostDetailedMip = desc->TextureCube.MostDetailedMip;
             out->TextureCube.MipLevels = desc->TextureCube.MipLevels;
@@ -3531,20 +3522,6 @@ static HRESULT srv_desc_from_d3d12(const struct gl_resource *resource, const D3D
             break;
         case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
             if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ms || layers < 6) return E_INVALIDARG;
-            if (!cube_capable_desc(&resource->desc))
-            {
-                FIXME("Cube array view of a texture not created as a cube map; viewing it as an array.\n");
-                out->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-                out->Texture2DArray.MostDetailedMip = desc->TextureCubeArray.MostDetailedMip;
-                out->Texture2DArray.MipLevels = desc->TextureCubeArray.MipLevels;
-                out->Texture2DArray.FirstArraySlice = desc->TextureCubeArray.First2DArrayFace;
-                out->Texture2DArray.ArraySize = desc->TextureCubeArray.NumCubes == ~0u ? ~0u
-                        : desc->TextureCubeArray.NumCubes * 6;
-                if (SUCCEEDED(hr = texture_view_range(out->Texture2DArray.MostDetailedMip,
-                        &out->Texture2DArray.MipLevels, mips)))
-                    hr = texture_view_range(out->Texture2DArray.FirstArraySlice, &out->Texture2DArray.ArraySize, layers);
-                break;
-            }
             out->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
             out->TextureCubeArray.MostDetailedMip = desc->TextureCubeArray.MostDetailedMip;
             out->TextureCubeArray.MipLevels = desc->TextureCubeArray.MipLevels;

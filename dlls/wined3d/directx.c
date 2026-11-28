@@ -2866,6 +2866,7 @@ static const struct wined3d_state_entry_template misc_state_template_no3d[] =
     {STATE_STENCIL_REF,                                   {STATE_VDECL}},
     {STATE_DEPTH_BOUNDS,                                  {STATE_VDECL}},
     {STATE_STREAMSRC,                                     {STATE_VDECL}},
+    {STATE_RENDER(WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART), {STATE_VDECL}},
     {STATE_VDECL,                                         {STATE_VDECL, state_nop}},
     {STATE_RASTERIZER,                                    {STATE_VDECL}},
     {STATE_SCISSORRECT,                                   {STATE_VDECL}},

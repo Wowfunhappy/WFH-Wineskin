@@ -1411,6 +1411,8 @@ const struct wined3d_state_entry_template misc_state_template_gl[] =
     { STATE_STENCIL_REF,                                  { STATE_DEPTH_STENCIL,                                NULL                }, WINED3D_GL_EXT_NONE             },
     { STATE_DEPTH_BOUNDS,                                 { STATE_DEPTH_STENCIL,                                NULL                }, WINED3D_GL_EXT_NONE             },
     { STATE_STREAMSRC,                                    { STATE_STREAMSRC,                                    streamsrc           }, WINED3D_GL_EXT_NONE             },
+    /* WINESKIN: read at each draw by wined3d_context_gl_set_restart_index(). */
+    { STATE_RENDER(WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART), { STATE_RENDER(WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART), state_nop }, WINED3D_GL_EXT_NONE },
     { STATE_VDECL,                                        { STATE_VDECL,                                        vdecl_miscpart      }, WINED3D_GL_EXT_NONE             },
     { STATE_RASTERIZER,                                   { STATE_RASTERIZER,                                   rasterizer_cc       }, ARB_CLIP_CONTROL                },
     { STATE_RASTERIZER,                                   { STATE_RASTERIZER,                                   rasterizer          }, WINED3D_GL_EXT_NONE             },

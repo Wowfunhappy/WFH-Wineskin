@@ -412,8 +412,12 @@ enum wined3d_render_state
     WINED3D_RS_SRCBLENDALPHA                = 207,
     WINED3D_RS_DESTBLENDALPHA               = 208,
     WINED3D_RS_BLENDOPALPHA                 = 209,
+    /* WINESKIN: nonzero disables primitive restart for indexed strip draws
+     * (Direct3D 12's IBStripCutValue DISABLED); see
+     * wined3d_device_context_set_primitive_restart(). */
+    WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART = 210,
 };
-#define WINEHIGHEST_RENDER_STATE                                WINED3D_RS_BLENDOPALPHA
+#define WINEHIGHEST_RENDER_STATE                                WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART
 
 enum wined3d_blend
 {
@@ -2578,6 +2582,7 @@ void __cdecl wined3d_device_context_resolve_sub_resource(struct wined3d_device_c
         struct wined3d_resource *dst_resource, unsigned int dst_sub_resource_idx,
         struct wined3d_resource *src_resource, unsigned int src_sub_resource_idx,
         uint32_t flags, enum wined3d_format_id format_id);
+void __cdecl wined3d_device_context_set_primitive_restart(struct wined3d_device_context *context, BOOL enable);
 void __cdecl wined3d_device_context_set_blend_state(struct wined3d_device_context *context,
         struct wined3d_blend_state *state, const struct wined3d_color *blend_factor, unsigned int sample_mask);
 void __cdecl wined3d_device_context_set_constant_buffers(struct wined3d_device_context *context,

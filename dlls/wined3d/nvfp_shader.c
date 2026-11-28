@@ -17,14 +17,17 @@
  * have one or four components and are positional (destination component c
  * reads source swizzle component c), as in the shader bytecode; set-on-compare
  * opcodes give all-ones/zero for integer types and 1.0/0.0 for float; the
- * transcendental opcodes take a scalar operand.
+ * transcendental opcodes take a scalar operand; LOAD.U32 and ATOM return their
+ * scalar in the .x of their result, so each lands in NVT8.x and is moved to
+ * the component it is for.
  *
  * An output register is result_color<n>, the name the driver's compiler
  * declares for the same output. The other bindings are tokens: an input
  * register is @NVFPIN<register>@, a constant buffer's vec4
  * @NVFPCB<slot>_<vec4 offset>@ and a view's base @NVFPUAV<view>@ (a counter's
- * @NVFPCTR<view>@), and "@NVFPRESIDENCY@" stands for the fetches that keep the
- * views resident (nvfp_residency()). The program link resolves them (glsl_shader.c) to what the
+ * @NVFPCTR<view>@), a view's buffer texture @NVFPVIEWTEX<view>@, and
+ * "@NVFPRESIDENCY@" stands for the fetches that keep the views resident
+ * (nvfp_residency()). The program link resolves them (glsl_shader.c) to what the
  * driver's program names them, and the assembler hook (nv_fastpath.c,
  * nvfp_resolve_body()) checks each against that program's declarations. The
  * caller gets the list of what the body reads (struct wined3d_nvfp_uses).
@@ -54,7 +57,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d_nvfp);
 
-#define NVFP_SCRATCH_MAX 8
+#define NVFP_SCRATCH_MAX 9
 
 struct nvfp_ctx
 {
@@ -68,6 +71,7 @@ struct nvfp_ctx
     bool uses_address;                       /* the 64-bit address temporary NVA is used */
     bool ended;                              /* the final ret was seen */
     bool failed;                             /* an unhandled construct was hit */
+    bool float_imm;                          /* immediates are operands of a float opcode */
 };
 
 static void nvfp_fail(struct nvfp_ctx *ctx, const char *what)
@@ -212,7 +216,25 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
 
             for (i = 0; i < 4; ++i)
                 v[i] = reg->u.immconst_data[i < count ? i : 0];
-            snprintf(out, size, "{%#x, %#x, %#x, %#x}", v[0], v[1], v[2], v[3]);
+            /* The assembler reads an immediate as a number of the opcode's
+             * type: an operand of a float opcode is written as the float its
+             * bits are (nine significant digits give the same float back), and
+             * one of an integer opcode as its bits. A float with no decimal
+             * form (NaN, infinity) is not translated. */
+            if (ctx->float_imm)
+            {
+                float f[4];
+
+                memcpy(f, v, sizeof(f));
+                for (i = 0; i < 4; ++i)
+                    if (!isfinite(f[i]))
+                        nvfp_fail(ctx, "non-finite float immediate");
+                snprintf(out, size, "{%.9g, %.9g, %.9g, %.9g}", f[0], f[1], f[2], f[3]);
+            }
+            else
+            {
+                snprintf(out, size, "{%#x, %#x, %#x, %#x}", v[0], v[1], v[2], v[3]);
+            }
             break;
         }
 
@@ -349,8 +371,10 @@ static void nvfp_vector(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         return;
     nvfp_opcode(ctx, opcode, sizeof(opcode), op, type, &ins->dst[dst_idx]);
     nvfp_dst(ctx, dst, sizeof(dst), &ins->dst[dst_idx]);
+    ctx->float_imm = !strcmp(type, "F");
     for (i = 0; i < src_count; ++i)
         nvfp_src(ctx, s[i], sizeof(s[i]), &ins->src[i]);
+    ctx->float_imm = false;
     switch (src_count)
     {
         case 1: nvfp_line(ctx, "%s %s, %s;\n", opcode, dst, s[0]); break;
@@ -387,7 +411,9 @@ static void nvfp_scalar(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
     {
         if (!(d->write_mask & (WINED3DSP_WRITEMASK_0 << c)))
             continue;
+        ctx->float_imm = true;
         nvfp_src_scalar(ctx, s, sizeof(s), &ins->src[0], c);
+        ctx->float_imm = false;
         nvfp_line(ctx, "%s %s.%c, %s;\n", opcode, dreg, nvfp_comp[c], s);
     }
     if (alias)
@@ -659,7 +685,8 @@ static void nvfp_load(struct nvfp_ctx *ctx, const struct wined3d_shader_instruct
     for (c = 0; c < 4; ++c)
     {
         nvfp_address(ctx, base, k);
-        nvfp_line(ctx, "IF NE.x;\nLOAD.U32 NVT%u.%c, NVA.x;\nENDIF;\n", t, nvfp_comp[c]);
+        nvfp_scratch(ctx, 8);
+        nvfp_line(ctx, "IF NE.x;\nLOAD.U32 NVT8.x, NVA.x;\nMOV.U NVT%u.%c, NVT8.x;\nENDIF;\n", t, nvfp_comp[c]);
         ++k;
     }
     for (c = 0; c < 4; ++c)
@@ -673,7 +700,9 @@ static void nvfp_load(struct nvfp_ctx *ctx, const struct wined3d_shader_instruct
 
 /* A typed buffer view's element is base.w & 7 consecutive words: the
  * view's format has that many 32-bit channels (wined3d_glsl_set_nvfp_base()).
- * A view of any other format has 0 there, and no element of it is accessed.
+ * A view of any other format has 0 there, and none of its elements is
+ * accessed through these words (a packed format has its class in bits 3-7;
+ * nvfp_store_packed()).
  * Sets NVT6.x to the channel count, NVT6.z to an all-ones mask if element
  * "index" lies inside the view, and NVT3.x to the element's first word. */
 static void nvfp_typed_element(struct nvfp_ctx *ctx, const char *base, const struct wined3d_shader_src_param *index)
@@ -693,7 +722,83 @@ static void nvfp_typed_element(struct nvfp_ctx *ctx, const char *base, const str
     nvfp_line(ctx, "MUL.U NVT3.x, %s, NVT6.x;\n", a);
 }
 
-/* store_uav_typed to a buffer view: every channel of the format is written. */
+/* The packed formats a typed buffer view can have, by the class bits 3-7 of
+ * its base's .w hold (wined3d_glsl_set_nvfp_base(), view.c): how a store
+ * packs the data vector in NVT4 into NVT5.x, and the element's size in bytes.
+ * The packing instructions clamp and round as Direct3D's conversions do. */
+static const struct
+{
+    unsigned int class, bytes;
+    const char *pack;
+}
+nvfp_packed_formats[] =
+{
+    {1, 4, "PK4UB NVT5.x, NVT4;\n"},                                        /* R8G8B8A8_UNORM */
+    {2, 4, "PK4B NVT5.x, NVT4;\n"},                                         /* R8G8B8A8_SNORM */
+    {3, 4, "AND.U NVT8, NVT4, {255, 255, 255, 255};\nSHL.U NVT8.y, NVT8.y, {8, 0, 0, 0}.x;\n"
+           "SHL.U NVT8.z, NVT8.z, {16, 0, 0, 0}.x;\nSHL.U NVT8.w, NVT8.w, {24, 0, 0, 0}.x;\n"
+           "OR.U NVT5.x, NVT8.x, NVT8.y;\nOR.U NVT5.x, NVT5.x, NVT8.z;\nOR.U NVT5.x, NVT5.x, NVT8.w;\n"}, /* R8G8B8A8_[US]INT */
+    {4, 4, "PK2H NVT5.x, NVT4;\n"},                                         /* R16G16_FLOAT */
+    {5, 4, "PK2US NVT5.x, NVT4;\n"},                                        /* R16G16_UNORM */
+    {6, 4, "MAX.F NVT8, NVT4, {-1, -1, -1, -1};\nMIN.F NVT8, NVT8, {1, 1, 1, 1};\n"
+           "MUL.F NVT8, NVT8, {32767, 32767, 32767, 32767};\nROUND.F NVT8, NVT8;\nTRUNC.S NVT8, NVT8;\n"
+           "AND.U NVT8, NVT8, {65535, 65535, 65535, 65535};\nSHL.U NVT8.y, NVT8.y, {16, 0, 0, 0}.x;\n"
+           "OR.U NVT5.x, NVT8.x, NVT8.y;\n"},                               /* R16G16_SNORM */
+    {7, 4, "AND.U NVT8, NVT4, {65535, 65535, 65535, 65535};\nSHL.U NVT8.y, NVT8.y, {16, 0, 0, 0}.x;\n"
+           "OR.U NVT5.x, NVT8.x, NVT8.y;\n"},                               /* R16G16_[US]INT */
+    {8, 4, "MOV.F.SAT NVT8, NVT4;\nMUL.F NVT8, NVT8, {1023, 1023, 1023, 3};\nROUND.F NVT8, NVT8;\nTRUNC.U NVT8, NVT8;\n"
+           "SHL.U NVT8.y, NVT8.y, {10, 0, 0, 0}.x;\nSHL.U NVT8.z, NVT8.z, {20, 0, 0, 0}.x;\n"
+           "SHL.U NVT8.w, NVT8.w, {30, 0, 0, 0}.x;\nOR.U NVT5.x, NVT8.x, NVT8.y;\n"
+           "OR.U NVT5.x, NVT5.x, NVT8.z;\nOR.U NVT5.x, NVT5.x, NVT8.w;\n"},  /* R10G10B10A2_UNORM */
+    {9, 4, "AND.U NVT8, NVT4, {1023, 1023, 1023, 3};\nSHL.U NVT8.y, NVT8.y, {10, 0, 0, 0}.x;\n"
+           "SHL.U NVT8.z, NVT8.z, {20, 0, 0, 0}.x;\nSHL.U NVT8.w, NVT8.w, {30, 0, 0, 0}.x;\n"
+           "OR.U NVT5.x, NVT8.x, NVT8.y;\nOR.U NVT5.x, NVT5.x, NVT8.z;\nOR.U NVT5.x, NVT5.x, NVT8.w;\n"}, /* R10G10B10A2_UINT */
+    {10, 2, "PK2H NVT5.x, NVT4;\n"},                                        /* R16_FLOAT */
+    {11, 2, "PK2US NVT5.x, NVT4;\n"},                                       /* R16_UNORM */
+    {12, 2, "MAX.F NVT8.x, NVT4.x, {-1, 0, 0, 0}.x;\nMIN.F NVT8.x, NVT8.x, {1, 0, 0, 0}.x;\n"
+            "MUL.F NVT8.x, NVT8.x, {32767, 0, 0, 0}.x;\nROUND.F NVT8.x, NVT8.x;\nTRUNC.S NVT5.x, NVT8.x;\n"}, /* R16_SNORM */
+    {13, 2, "MOV.U NVT5.x, NVT4.x;\n"},                                     /* R16_[US]INT */
+    {14, 1, "PK4UB NVT5.x, NVT4;\n"},                                       /* R8_UNORM */
+    {15, 1, "PK4B NVT5.x, NVT4;\n"},                                        /* R8_SNORM */
+    {16, 1, "MOV.U NVT5.x, NVT4.x;\n"},                                     /* R8_[US]INT */
+};
+
+/* store_uav_typed to a buffer view of a packed format: the element is packed
+ * into one word, which is stored whole when the element is four bytes and
+ * merged into its word otherwise (an atomic AND clearing the element's bits,
+ * then an atomic OR setting them, so elements sharing the word are kept). */
+static void nvfp_store_packed(struct nvfp_ctx *ctx, const char *base, const struct wined3d_shader_instruction *ins)
+{
+    char data[160], index[128];
+    unsigned int i;
+
+    nvfp_scratch(ctx, 8);
+    nvfp_src(ctx, data, sizeof(data), &ins->src[1]);
+    nvfp_src_scalar(ctx, index, sizeof(index), &ins->src[0], 0);
+    /* NVT6.y: the class; NVT6.w: the element's bytes, 0 for no packed format. */
+    nvfp_line(ctx, "SHR.U NVT6.y, %s.w, {3, 0, 0, 0}.x;\nAND.U NVT6.y, NVT6.y, {31, 0, 0, 0}.x;\n"
+            "MOV.U NVT6.w, {0, 0, 0, 0}.x;\nMOV.U NVT5, {0, 0, 0, 0};\nMOV.U NVT4, %s;\n", base, data);
+    for (i = 0; i < ARRAY_SIZE(nvfp_packed_formats); ++i)
+        nvfp_line(ctx, "SEQ.U NVT6.x, NVT6.y, {%u, 0, 0, 0}.x;\nMOV.U.CC RC.x, NVT6.x;\nIF NE.x;\n%s"
+                "MOV.U NVT6.w, {%u, 0, 0, 0}.x;\nENDIF;\n", nvfp_packed_formats[i].class,
+                nvfp_packed_formats[i].pack, nvfp_packed_formats[i].bytes);
+    /* NVT6.z: the byte offset; NVT3.x: its word; NVT6.x: the bit shift in it;
+     * NVT8.z: an all-ones mask if the element lies inside the view. */
+    nvfp_line(ctx, "MUL.U NVT6.z, %s, NVT6.w;\nSHR.U NVT3.x, NVT6.z, {2, 0, 0, 0}.x;\n"
+            "AND.U NVT6.x, NVT6.z, {3, 0, 0, 0}.x;\nSHL.U NVT6.x, NVT6.x, {3, 0, 0, 0}.x;\n"
+            "MAX.U NVT8.y, NVT6.w, {1, 0, 0, 0}.x;\nDIV.U NVT8.z, %s.z, NVT8.y;\nSLT.U NVT8.z, %s, NVT8.z;\n"
+            "SNE.U NVT8.y, NVT6.w, {0, 0, 0, 0}.x;\nAND.U NVT8.z, NVT8.z, NVT8.y;\n", index, base, index);
+    nvfp_address_cond(ctx, base, 0, "NVT8.z");
+    nvfp_line(ctx, "IF NE.x;\nSEQ.U NVT8.y, NVT6.w, {4, 0, 0, 0}.x;\nMOV.U.CC RC.y, NVT8.y;\n"
+            "IF NE.y;\nSTORE.U32 NVT5.x, NVA.x;\nELSE;\n"
+            "SHL.U NVT8.y, NVT6.w, {3, 0, 0, 0}.x;\nSHL.U NVT8.w, {1, 0, 0, 0}.x, NVT8.y;\n"
+            "ADD.U NVT8.w, NVT8.w, {4294967295, 0, 0, 0}.x;\nAND.U NVT5.x, NVT5.x, NVT8.w;\n"
+            "SHL.U NVT5.x, NVT5.x, NVT6.x;\nSHL.U NVT8.w, NVT8.w, NVT6.x;\nNOT.U NVT8.y, NVT8.w;\n"
+            "ATOM.AND.U32 NVT8.x, NVT8.y, NVA.x;\nATOM.OR.U32 NVT8.x, NVT5.x, NVA.x;\nENDIF;\nENDIF;\n");
+}
+
+/* store_uav_typed to a buffer view: every channel of a format of 32-bit
+ * channels is written; a packed format goes through nvfp_store_packed(). */
 static void nvfp_store_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
 {
     char base[32], value[128];
@@ -710,29 +815,33 @@ static void nvfp_store_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_i
         nvfp_src_scalar(ctx, value, sizeof(value), &ins->src[1], c);
         nvfp_line(ctx, "IF NE.x;\nSTORE.U32 %s, NVA.x;\nENDIF;\n", value);
     }
+    nvfp_store_packed(ctx, base, ins);
 }
 
-/* ld_uav_typed from a buffer view: the format's channels, and for the ones it
- * lacks 0 (1 for alpha); an element outside the view reads as zero. */
+/* ld_uav_typed from a buffer view reads the view's buffer texture, which
+ * converts every format the view can have (0 for the channels it lacks, 1 for
+ * alpha, all zero outside the view). The texture is named
+ * @NVFPVIEWTEX<view>@, resolved by the assembler hook from the carrier's
+ * tagged read of the view (nv_fastpath.c, nvfp_resolve_view_texture()). */
 static void nvfp_load_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
 {
     const struct wined3d_shader_src_param *res = &ins->src[1];
-    char base[32], dst[128];
     unsigned int uav, c, t = nvfp_scratch(ctx, 7);
+    char dst[128], a[128];
+    const char *type;
 
     if (!nvfp_buffer_uav(ctx, &res->reg, &uav))
         return;
-    snprintf(base, sizeof(base), "@NVFPUAV%u@", uav);
-    nvfp_typed_element(ctx, base, &ins->src[0]);
-    nvfp_line(ctx, "MOV.U NVT%u, {0, 0, 0, 0};\n", t);
-    nvfp_line(ctx, "AND.U NVT%u.w, NVT6.z, {%#x, 0, 0, 0}.x;\n", t,
-            ctx->reg_maps->uav_resource_info[uav].data_type == WINED3D_DATA_FLOAT ? 0x3f800000u : 1u);
-    for (c = 0; c < 4; ++c)
+    nvfp_scratch(ctx, 6);
+    switch (ctx->reg_maps->uav_resource_info[uav].data_type)
     {
-        nvfp_line(ctx, "SLT.U NVT6.w, {%u, 0, 0, 0}.x, NVT6.x;\nAND.U NVT6.w, NVT6.w, NVT6.z;\n", c);
-        nvfp_address_cond(ctx, base, c, "NVT6.w");
-        nvfp_line(ctx, "IF NE.x;\nLOAD.U32 NVT%u.%c, NVA.x;\nENDIF;\n", t, nvfp_comp[c]);
+        case WINED3D_DATA_FLOAT: type = "F"; break;
+        case WINED3D_DATA_INT:   type = "S"; break;
+        default:                 type = "U"; break;
     }
+    nvfp_src_scalar(ctx, a, sizeof(a), &ins->src[0], 0);
+    nvfp_line(ctx, "MOV.U NVT6, {0, 0, 0, 0};\nMOV.U NVT6.x, %s;\n", a);
+    nvfp_line(ctx, "TXF.%s NVT%u, NVT6, @NVFPVIEWTEX%u@, BUFFER;\n", type, t, uav);
     for (c = 0; c < 4; ++c)
     {
         if (!(ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << c)))
@@ -758,25 +867,27 @@ static void nvfp_atomic(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
     nvfp_word_index(ctx, uav, &ins->src[0], &ins->src[0], 1);
     nvfp_address(ctx, base, 0);
     nvfp_src_scalar(ctx, data, sizeof(data), &ins->src[1], 0);
-    if (returns && ins->dst[0].reg.type != WINED3DSPR_NULL)
-        nvfp_dst_component(ctx, result, sizeof(result), &ins->dst[0], nvfp_first_component(ins->dst[0].write_mask));
-    else
-        snprintf(result, sizeof(result), "NVT%u.w", t);
-    if (returns)
-        nvfp_line(ctx, "MOV.U %s, {0, 0, 0, 0}.x;\n", result);
-    nvfp_line(ctx, "IF NE.x;\n");
+    nvfp_scratch(ctx, 8);
+    /* The old value lands in NVT8.x, written to the destination only after
+     * every operand is read (the destination may be one of them). */
+    nvfp_line(ctx, "MOV.U NVT8.x, {0, 0, 0, 0}.x;\nIF NE.x;\n");
     if (cswap)
     {
         nvfp_src_scalar(ctx, value, sizeof(value), &ins->src[2], 0);
         /* x: the value compared with memory, y: the value stored. */
         nvfp_line(ctx, "MOV.U NVT%u.x, %s;\nMOV.U NVT%u.y, %s;\n", t, data, t, value);
-        nvfp_line(ctx, "%s %s, NVT%u.xyxy, NVA.x;\n", op, result, t);
+        nvfp_line(ctx, "%s NVT8.x, NVT%u.xyxy, NVA.x;\n", op, t);
     }
     else
     {
-        nvfp_line(ctx, "%s %s, %s, NVA.x;\n", op, result, data);
+        nvfp_line(ctx, "%s NVT8.x, %s, NVA.x;\n", op, data);
     }
     nvfp_line(ctx, "ENDIF;\n");
+    if (returns && ins->dst[0].reg.type != WINED3DSPR_NULL)
+    {
+        nvfp_dst_component(ctx, result, sizeof(result), &ins->dst[0], nvfp_first_component(ins->dst[0].write_mask));
+        nvfp_line(ctx, "MOV.U %s, NVT8.x;\n", result);
+    }
 }
 
 /* An unordered-access-view counter (imm_atomic_alloc / imm_atomic_consume):
@@ -795,14 +906,14 @@ static void nvfp_counter(struct nvfp_ctx *ctx, const struct wined3d_shader_instr
     nvfp_line(ctx, "MOV.U NVT3.x, {0, 0, 0, 0}.x;\n");
     nvfp_address(ctx, base, 0);
     nvfp_dst_component(ctx, result, sizeof(result), &ins->dst[0], nvfp_first_component(ins->dst[0].write_mask));
-    nvfp_line(ctx, "MOV.U %s, {0, 0, 0, 0}.x;\n", result);
-    nvfp_line(ctx, "IF NE.x;\n");
+    nvfp_scratch(ctx, 8);
+    nvfp_line(ctx, "MOV.U NVT8.x, {0, 0, 0, 0}.x;\nIF NE.x;\n");
     if (consume)
-        nvfp_line(ctx, "ATOM.ADD.U32 %s, {4294967295, 0, 0, 0}.x, NVA.x;\nADD.U %s, %s, {4294967295, 0, 0, 0}.x;\n",
-                result, result, result);
+        nvfp_line(ctx, "ATOM.ADD.U32 NVT8.x, {4294967295, 0, 0, 0}.x, NVA.x;\n"
+                "ADD.U NVT8.x, NVT8.x, {4294967295, 0, 0, 0}.x;\n");
     else
-        nvfp_line(ctx, "ATOM.ADD.U32 %s, {1, 0, 0, 0}.x, NVA.x;\n", result);
-    nvfp_line(ctx, "ENDIF;\n");
+        nvfp_line(ctx, "ATOM.ADD.U32 NVT8.x, {1, 0, 0, 0}.x, NVA.x;\n");
+    nvfp_line(ctx, "ENDIF;\nMOV.U %s, NVT8.x;\n", result);
 }
 
 /* ------------------------------------------------------------------ */

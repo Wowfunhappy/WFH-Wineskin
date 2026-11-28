@@ -1675,6 +1675,37 @@ unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limi
     return base + count - 1 - uav_idx;
 }
 
+/* WINESKIN: the class of a packed typed-view format for the NVIDIA fast
+ * path's translated stores (nvfp_shader.c, nvfp_packed_formats[]); 0 for any
+ * other format. */
+static unsigned int nvfp_packed_format_class(enum wined3d_format_id id)
+{
+    switch (id)
+    {
+        case WINED3DFMT_R8G8B8A8_UNORM:     return 1;
+        case WINED3DFMT_R8G8B8A8_SNORM:     return 2;
+        case WINED3DFMT_R8G8B8A8_UINT:
+        case WINED3DFMT_R8G8B8A8_SINT:      return 3;
+        case WINED3DFMT_R16G16_FLOAT:       return 4;
+        case WINED3DFMT_R16G16_UNORM:       return 5;
+        case WINED3DFMT_R16G16_SNORM:       return 6;
+        case WINED3DFMT_R16G16_UINT:
+        case WINED3DFMT_R16G16_SINT:        return 7;
+        case WINED3DFMT_R10G10B10A2_UNORM:  return 8;
+        case WINED3DFMT_R10G10B10A2_UINT:   return 9;
+        case WINED3DFMT_R16_FLOAT:          return 10;
+        case WINED3DFMT_R16_UNORM:          return 11;
+        case WINED3DFMT_R16_SNORM:          return 12;
+        case WINED3DFMT_R16_UINT:
+        case WINED3DFMT_R16_SINT:           return 13;
+        case WINED3DFMT_R8_UNORM:           return 14;
+        case WINED3DFMT_R8_SNORM:           return 15;
+        case WINED3DFMT_R8_UINT:
+        case WINED3DFMT_R8_SINT:            return 16;
+        default:                            return 0;
+    }
+}
+
 /* WINESKIN: only a translated pixel shader (WINESKIN_NV_TRANSLATE) reads view
  * counters, so their buffers are bound for the draw only then. */
 static bool nvfp_counters_enabled(void)
@@ -1758,10 +1789,14 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
                 const struct wined3d_format *format = view_gl->v.format;
                 unsigned int channels = 0;
 
-                /* A typed view's format with 32-bit channels only. */
+                /* A typed view's format: the number of its channels if they
+                 * are 32-bit, or the class of a packed format in bits 3-7
+                 * (nvfp_shader.c, nvfp_packed_formats[]). */
                 if (format->component_count >= 1 && format->component_count <= 4
                         && format->byte_count == 4 * format->component_count && format->red_size == 32)
                     channels = format->component_count;
+                else
+                    channels = nvfp_packed_format_class(format->id) << 3;
                 wined3d_glsl_set_nvfp_base(context_gl, i, va + total_offset,
                         min((UINT64)view_size, size - total_offset), channels);
             }

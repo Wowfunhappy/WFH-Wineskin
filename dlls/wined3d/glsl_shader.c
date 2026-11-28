@@ -7313,6 +7313,9 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
         shader_glsl_nvfp_view_keep(keep_view, sizeof(keep_view), reg_maps, "ps", i);
         shader_addline(keep, "nvfp_keep ^= nvfp_base[%u];\n", i);
         shader_addline(keep, "nvfp_keep.x ^= %s;\n", keep_view);
+        /* A read at the view's tag coordinate names the view's texture in
+         * the driver's program (nv_fastpath.c, nvfp_resolve_view_texture()). */
+        shader_addline(keep, "nvfp_keep ^= uvec4(imageLoad(ps_image%u, %d));\n", i, (int)(0x7a5e8000u + i));
     }
     mask = program->uses.counter_mask;
     while (mask)
@@ -14050,9 +14053,9 @@ void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl)
 /* WINESKIN: records one buffer unordered-access-view's base address and size
  * for the NVIDIA fast path; the values are uploaded to the draw's program by
  * wined3d_glsl_upload_nvfp_bases() once it is selected. .w holds the number of
- * 32-bit channels of a typed view's format (0 for any other format, which a
- * translated typed access then leaves out, nvfp_shader.c); its bit 31 is zero,
- * which the shaders' residency references rely on. */
+ * 32-bit channels of a typed view's format, or a packed format's class in
+ * bits 3-7 (view.c, nvfp_packed_format_class()); its bit 31 is zero, which the
+ * shaders' residency references rely on. */
 void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
         unsigned int idx, UINT64 va, UINT64 size, unsigned int channels)
 {
@@ -14061,7 +14064,7 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
     context_gl->nvfp_base[idx][0] = (GLuint)va;
     context_gl->nvfp_base[idx][1] = (GLuint)(va >> 32);
     context_gl->nvfp_base[idx][2] = size > 0xffffffffu ? 0xffffffffu : (GLuint)size;
-    context_gl->nvfp_base[idx][3] = channels <= 4 ? channels : 0;
+    context_gl->nvfp_base[idx][3] = channels & 0xffu;
 }
 
 /* WINESKIN: uploads the recorded buffer unordered-access-view bases to the

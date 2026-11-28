@@ -2152,6 +2152,25 @@ out:
     wined3d_device_context_unlock(context);
 }
 
+/* WINESKIN: whether indexed strip draws restart at the all-ones index (the
+ * Direct3D 10/11 behaviour and the default). Direct3D 12 pipelines whose
+ * IBStripCutValue is DISABLED turn it off. */
+void CDECL wined3d_device_context_set_primitive_restart(struct wined3d_device_context *context, BOOL enable)
+{
+    struct wined3d_state *state = context->state;
+    unsigned int value = !enable;
+
+    TRACE("context %p, enable %#x.\n", context, enable);
+
+    wined3d_device_context_lock(context);
+    if (state->render_states[WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART] != value)
+    {
+        state->render_states[WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART] = value;
+        wined3d_device_context_emit_set_render_state(context, WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART, value);
+    }
+    wined3d_device_context_unlock(context);
+}
+
 void CDECL wined3d_device_context_set_depth_stencil_state(struct wined3d_device_context *context,
         struct wined3d_depth_stencil_state *depth_stencil_state, unsigned int stencil_ref)
 {

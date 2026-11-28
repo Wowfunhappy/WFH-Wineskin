@@ -985,6 +985,46 @@ static int nvfp_resolve_varying(const char *text, unsigned int index, char *out,
     return 0;
 }
 
+/* A typed load reads its view's buffer texture. The carrier GLSL reads each
+ * view at the coordinate NVFP_VIEW_TAG(view) (glsl_shader.c,
+ * shader_glsl_nvfp_translate()), so the driver's program names the view's
+ * texture in that fetch, e.g. "TXF.F R0, {2053013504, 0, 0, 0}, texture1,
+ * BUFFER;". */
+#define NVFP_VIEW_TAG(i) (0x7a5e8000u + (unsigned int)(i))
+
+static int nvfp_resolve_view_texture(const char *text, unsigned int view, char *out, size_t out_size)
+{
+    char tag[16];
+    const char *p = text;
+    size_t tag_len;
+
+    snprintf(tag, sizeof(tag), "%u", NVFP_VIEW_TAG(view));
+    tag_len = strlen(tag);
+    while ((p = strstr(p, tag)))
+    {
+        const char *eol = strchr(p, '\n'), *b, *e;
+
+        if (!eol)
+            eol = p + strlen(p);
+        if (p[-1] != '{' || (p[tag_len] != ',' && p[tag_len] != '}'))
+        {
+            p += tag_len;
+            continue;
+        }
+        /* "..., texture<n>, BUFFER;" on the same line. */
+        if (!(e = strstr(p, ", BUFFER;")) || e > eol)
+            return 0;
+        for (b = e; b > p && b[-1] != ' ' && b[-1] != ','; --b)
+            ;
+        if (strncmp(b, "texture", 7) || (size_t)(e - b) >= out_size)
+            return 0;
+        memcpy(out, b, e - b);
+        out[e - b] = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* The body's "@NVFPRESIDENCY@" line becomes a fetch from each buffer texture
  * the driver's program reads (the carrier reads every view's texture), each
  * masked by NVK.w, which the body sets to zero at run time, into NVK.x. A
@@ -1064,6 +1104,8 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
     }
     if (sscanf(buf, "NVFPVAR%u%n", &location, &n) == 1 && (size_t)n == toklen)
         return nvfp_resolve_varying(header, location, out, out_size);
+    if (sscanf(buf, "NVFPVIEWTEX%u%n", &location, &n) == 1 && (size_t)n == toklen)
+        return nvfp_resolve_view_texture(header, location, out, out_size);
     if (sscanf(buf, "NVFPTEXLOC%u", &location) == 1)
     {
         for (i = 0; i < b->count; ++i)

@@ -696,12 +696,27 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_context_GetPrivateData(ID3D11Devic
     return d3d_get_private_data(&context->private_store, guid, data_size, data);
 }
 
+/* WINESKIN: a BOOL set as private data under this GUID enables or disables
+ * primitive restart for the context's indexed strip draws
+ * (wined3d_device_context_set_primitive_restart()); the Direct3D 12 frontend
+ * sets it from each pipeline's IBStripCutValue. It is applied, not stored. */
+static const GUID wineskin_primitive_restart_guid =
+        {0x3a9f6c12, 0x8e4b, 0x4d27, {0xb1, 0xf5, 0x6c, 0x0d, 0x92, 0xe4, 0xa7, 0x13}};
+
 static HRESULT STDMETHODCALLTYPE d3d11_device_context_SetPrivateData(ID3D11DeviceContext4 *iface, REFGUID guid,
         UINT data_size, const void *data)
 {
     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
 
     TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
+
+    if (IsEqualGUID(guid, &wineskin_primitive_restart_guid))
+    {
+        if (data_size != sizeof(BOOL) || !data)
+            return E_INVALIDARG;
+        wined3d_device_context_set_primitive_restart(context->wined3d_context, *(const BOOL *)data);
+        return S_OK;
+    }
 
     return d3d_set_private_data(&context->private_store, guid, data_size, data);
 }

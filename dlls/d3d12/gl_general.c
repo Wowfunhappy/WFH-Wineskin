@@ -868,6 +868,18 @@ done:
 
 /* Binding. */
 
+/* Indexed strip draws restart at the all-ones index unless the pipeline's
+ * IBStripCutValue is DISABLED (a WINESKIN private-data GUID on the D3D11
+ * context, applied by wined3d; it skips unchanged values). */
+void d3d12_gl_set_strip_cut(struct d3d12_gl_device *device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut)
+{
+    static const GUID primitive_restart_guid =
+            {0x3a9f6c12, 0x8e4b, 0x4d27, {0xb1, 0xf5, 0x6c, 0x0d, 0x92, 0xe4, 0xa7, 0x13}};
+    BOOL enable = strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+
+    ID3D11DeviceContext_SetPrivateData(device->d3d11_context, &primitive_restart_guid, sizeof(enable), &enable);
+}
+
 void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct d3d12_gl_general_pipeline *pipeline,
         const float blend_factor[4], UINT stencil_ref)
 {
@@ -889,6 +901,7 @@ void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct
     ID3D11DeviceContext_RSSetState(context, pipeline->rasterizer);
     ID3D11DeviceContext_OMSetBlendState(context, pipeline->blend, blend_factor, pipeline->sample_mask);
     ID3D11DeviceContext_OMSetDepthStencilState(context, pipeline->depth, stencil_ref);
+    d3d12_gl_set_strip_cut(device, pipeline->strip_cut);
 }
 
 static const BYTE zero_constants[D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16];

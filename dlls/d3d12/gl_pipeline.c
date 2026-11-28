@@ -47,6 +47,7 @@ struct gl_pipeline
     UINT sample_mask;
     UINT color_count;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type;
+    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
     DXGI_FORMAT dsv_format;
     BOOL textured;
     BOOL order_dependent;
@@ -1343,6 +1344,7 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
     pipeline->sample_mask = desc->SampleMask;
     pipeline->color_count = desc->NumRenderTargets;
     pipeline->topology_type = desc->PrimitiveTopologyType;
+    pipeline->strip_cut = desc->IBStripCutValue;
     pipeline->dsv_format = desc->DSVFormat;
     pipeline->textured = textured;
     pipeline->vs_hash = shader_hash(&desc->VS);
@@ -1510,6 +1512,7 @@ HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *device, ID3D12PipelineSta
     ID3D11DeviceContext_RSSetState(device->d3d11_context, pipeline->rasterizer);
     ID3D11DeviceContext_OMSetBlendState(device->d3d11_context, pipeline->blend, blend_factor, pipeline->sample_mask);
     ID3D11DeviceContext_OMSetDepthStencilState(device->d3d11_context, pipeline->depth, 0);
+    d3d12_gl_set_strip_cut(device, pipeline->strip_cut);
     return S_OK;
 }
 
@@ -1949,6 +1952,7 @@ static HRESULT pipeline_finish(struct d3d12_gl_device *device, struct gl_root *r
     pipeline->general = general;
     pipeline->color_count = general->rt_count;
     pipeline->topology_type = general->topology_type;
+    pipeline->strip_cut = general->strip_cut;
     pipeline->dsv_format = general->dsv_format;
     ID3D12Device2_AddRef(&device->ID3D12Device_iface);
     root_internal_addref(root);

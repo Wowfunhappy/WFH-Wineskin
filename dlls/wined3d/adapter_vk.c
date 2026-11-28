@@ -38,6 +38,7 @@ static const struct wined3d_state_entry_template misc_state_template_vk[] =
     {STATE_BLEND_FACTOR,                                  {STATE_BLEND_FACTOR,                                  state_nop}},
     {STATE_SAMPLE_MASK,                                   {STATE_SAMPLE_MASK,                                   state_nop}},
     {STATE_STREAMSRC,                                     {STATE_STREAMSRC,                                     state_nop}},
+    {STATE_RENDER(WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART), {STATE_RENDER(WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART), state_nop}},
     {STATE_VDECL,                                         {STATE_VDECL,                                         state_nop}},
     {STATE_DEPTH_STENCIL,                                 {STATE_DEPTH_STENCIL,                                 state_nop}},
     {STATE_STENCIL_REF,                                   {STATE_STENCIL_REF,                                   state_nop}},

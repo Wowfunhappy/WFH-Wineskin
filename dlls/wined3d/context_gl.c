@@ -5414,7 +5414,10 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
         else
             idx_size = 4;
     }
-    wined3d_context_gl_set_restart_index(context_gl, idx_size, state->primitive_type);
+    /* WINESKIN: WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART draws strips without
+     * restarting at the all-ones index. */
+    wined3d_context_gl_set_restart_index(context_gl,
+            state->render_states[WINED3D_RS_WINESKIN_NO_PRIMITIVE_RESTART] ? 0 : idx_size, state->primitive_type);
 
     /* WINESKIN: see so_emu_gl.c. */
     so_emu.active = false;
