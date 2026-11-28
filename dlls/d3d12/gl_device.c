@@ -792,9 +792,7 @@ static LUID * STDMETHODCALLTYPE gl_device_GetAdapterLuid(ID3D12Device9 *iface, L
 static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineLibrary(ID3D12Device9 *iface,
         const void *blob, SIZE_T size, REFIID iid, void **library)
 {
-    FIXME("Pipeline libraries are not implemented.\n");
-    if (library) *library = NULL;
-    return E_NOTIMPL;
+    return d3d12_gl_pipeline_library_create(impl_from_ID3D12Device(iface), blob, size, iid, library);
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_SetEventOnMultipleFenceCompletion(ID3D12Device9 *iface,

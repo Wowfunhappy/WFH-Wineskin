@@ -447,6 +447,7 @@ void d3d12_gl_set_strip_cut(struct d3d12_gl_device *, D3D12_INDEX_BUFFER_STRIP_C
 HRESULT d3d12_gl_validate_draw(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
         D3D12_PRIMITIVE_TOPOLOGY);
 HRESULT d3d12_gl_pipeline_stream_create(struct d3d12_gl_device *, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID, void **);
+HRESULT d3d12_gl_pipeline_library_create(struct d3d12_gl_device *, const void *, SIZE_T, REFIID, void **);
 HRESULT d3d12_gl_compute_pipeline_create(struct d3d12_gl_device *, const D3D12_COMPUTE_PIPELINE_STATE_DESC *, REFIID, void **);
 HRESULT d3d12_gl_compute_root_validate(struct d3d12_gl_device *, ID3D12RootSignature *, UINT);
 HRESULT d3d12_gl_validate_dispatch(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
