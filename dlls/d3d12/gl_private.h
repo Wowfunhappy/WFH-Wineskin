@@ -467,6 +467,7 @@ HRESULT d3d12_gl_resolve_subresource(struct d3d12_gl_device *, ID3D12Resource *,
         DXGI_FORMAT, BOOL);
 HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *, ID3D12Resource *, ID3D12Resource *, BOOL);
 HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *, const D3D12_HEAP_DESC *, REFIID, void **);
+HRESULT d3d12_gl_existing_heap_create(struct d3d12_gl_device *, void *, SIZE_T, BOOL, REFIID, void **);
 HRESULT d3d12_gl_placed_resource_create(struct d3d12_gl_device *, ID3D12Heap *, UINT64,
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 void d3d12_gl_allocation_info(UINT, UINT, const D3D12_RESOURCE_DESC *,

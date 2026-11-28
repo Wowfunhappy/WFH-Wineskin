@@ -560,6 +560,7 @@ struct gl_cpu_memory
     BYTE *data;
     UINT64 size;
     SIZE_T allocation;
+    BOOL virtual_allocated, mapped_view;
     ID3D11Buffer *buffer;
     UINT bind_flags;
     BOOL listed;
@@ -581,6 +582,7 @@ static HRESULT cpu_memory_init(struct gl_cpu_memory *memory, UINT64 size, BOOL u
         return E_OUTOFMEMORY;
     memory->size = size;
     memory->allocation = (SIZE_T)allocation;
+    memory->virtual_allocated = TRUE;
     memory->bind_flags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE
             | D3D11_BIND_STREAM_OUTPUT | (unordered_access ? D3D11_BIND_UNORDERED_ACCESS : 0);
     return S_OK;
@@ -596,7 +598,8 @@ static void cpu_memory_cleanup(struct d3d12_gl_device *device, struct gl_cpu_mem
             if (*cursor == memory) { *cursor = memory->next; break; }
     }
     if (memory->buffer) ID3D11Buffer_Release(memory->buffer);
-    if (memory->data) VirtualFree(memory->data, 0, MEM_RELEASE);
+    if (memory->mapped_view) UnmapViewOfFile(memory->data);
+    else if (memory->virtual_allocated) VirtualFree(memory->data, 0, MEM_RELEASE);
     free(memory->ranges);
     memset(memory, 0, sizeof(*memory));
 }
@@ -4259,6 +4262,61 @@ HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *device, const D3D12_
     ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     /* Virtual addresses are opaque device-local tokens. Reserve the entire heap
      * once, so overlapping placed buffers expose the same address range. */
+    hr = allocate_gpu_address(device, allocation_size, &heap->gpu_address);
+    if (SUCCEEDED(hr))
+    {
+        hr = ID3D12Heap_QueryInterface(&heap->ID3D12Heap_iface, iid, &object);
+        if (SUCCEEDED(hr))
+        {
+            if (out) *out = object;
+            else { IUnknown_Release((IUnknown *)object); hr = S_FALSE; }
+        }
+    }
+    ID3D12Heap_Release(&heap->ID3D12Heap_iface);
+    return hr;
+}
+
+HRESULT d3d12_gl_existing_heap_create(struct d3d12_gl_device *device, void *data, SIZE_T size,
+        BOOL mapped_view, REFIID iid, void **out)
+{
+    const UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    struct gl_memory_heap *heap;
+    UINT64 allocation_size;
+    void *object;
+    HRESULT hr;
+
+    if (out) *out = NULL;
+    if (!data || !size || size > ~(UINT64)0 - (alignment - 1))
+    {
+        if (mapped_view && data) UnmapViewOfFile(data);
+        return E_INVALIDARG;
+    }
+    allocation_size = ((UINT64)size + alignment - 1) & ~(alignment - 1);
+    if (!(heap = calloc(1, sizeof(*heap))))
+    {
+        if (mapped_view) UnmapViewOfFile(data);
+        return E_OUTOFMEMORY;
+    }
+    heap->ID3D12Heap_iface.lpVtbl = &memory_heap_vtbl.heap;
+    heap->refcount = 1;
+    heap->internal = 1;
+    heap->device = device;
+    heap->cpu_visible = TRUE;
+    heap->desc.SizeInBytes = size;
+    heap->desc.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    heap->desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    heap->desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    heap->desc.Properties.CreationNodeMask = 1;
+    heap->desc.Properties.VisibleNodeMask = 1;
+    heap->desc.Alignment = alignment;
+    heap->desc.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER;
+    heap->memory.data = data;
+    heap->memory.size = size;
+    heap->memory.allocation = size;
+    heap->memory.mapped_view = mapped_view;
+    heap->memory.bind_flags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER
+            | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_UNORDERED_ACCESS;
+    ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     hr = allocate_gpu_address(device, allocation_size, &heap->gpu_address);
     if (SUCCEEDED(hr))
     {

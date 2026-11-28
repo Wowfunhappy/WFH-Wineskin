@@ -442,13 +442,19 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
             data->RenderPassesValid = TRUE;
             return S_OK;
         }
+        case D3D12_FEATURE_EXISTING_HEAPS:
+        {
+            D3D12_FEATURE_DATA_EXISTING_HEAPS *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            data->Supported = TRUE;
+            return S_OK;
+        }
         case D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT:
             zeroed_size = sizeof(D3D12_FEATURE_DATA_TIGHT_ALIGNMENT);
             break;
         case D3D12_FEATURE_D3D12_OPTIONS1: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1); break;
         case D3D12_FEATURE_D3D12_OPTIONS2: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2); break;
         case D3D12_FEATURE_SHADER_CACHE: zeroed_size = sizeof(D3D12_FEATURE_DATA_SHADER_CACHE); break;
-        case D3D12_FEATURE_EXISTING_HEAPS: zeroed_size = sizeof(D3D12_FEATURE_DATA_EXISTING_HEAPS); break;
         case D3D12_FEATURE_D3D12_OPTIONS4: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS4); break;
         case D3D12_FEATURE_D3D12_OPTIONS5: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5); break;
         case D3D12_FEATURE_D3D12_OPTIONS6: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6); break;
@@ -810,17 +816,34 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineState(ID3D12Device9 *if
 static HRESULT STDMETHODCALLTYPE gl_device_OpenExistingHeapFromAddress(ID3D12Device9 *iface,
         const void *address, REFIID iid, void **heap)
 {
-    FIXME("Existing heaps are not implemented.\n");
-    if (heap) *heap = NULL;
-    return E_NOTIMPL;
+    MEMORY_BASIC_INFORMATION info;
+    SIZE_T offset;
+
+    if (!address || !VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT
+            || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return E_INVALIDARG;
+    offset = (const BYTE *)address - (const BYTE *)info.BaseAddress;
+    if (offset >= info.RegionSize) return E_INVALIDARG;
+    return d3d12_gl_existing_heap_create(impl_from_ID3D12Device(iface), (void *)address,
+            info.RegionSize - offset, FALSE, iid, heap);
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_OpenExistingHeapFromFileMapping(ID3D12Device9 *iface,
         HANDLE mapping, REFIID iid, void **heap)
 {
-    FIXME("Existing heaps are not implemented.\n");
-    if (heap) *heap = NULL;
-    return E_NOTIMPL;
+    MEMORY_BASIC_INFORMATION info;
+    void *address;
+
+    if (!mapping || mapping == INVALID_HANDLE_VALUE) return E_INVALIDARG;
+    if (!(address = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0)))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (!VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT || !info.RegionSize)
+    {
+        UnmapViewOfFile(address);
+        return E_INVALIDARG;
+    }
+    return d3d12_gl_existing_heap_create(impl_from_ID3D12Device(iface), address,
+            info.RegionSize, TRUE, iid, heap);
 }
 
 static HRESULT STDMETHODCALLTYPE gl_device_EnqueueMakeResident(ID3D12Device9 *iface,
