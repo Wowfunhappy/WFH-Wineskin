@@ -1706,19 +1706,11 @@ static unsigned int nvfp_packed_format_class(enum wined3d_format_id id)
     }
 }
 
-/* WINESKIN: only a translated pixel shader (WINESKIN_NV_TRANSLATE) reads view
- * counters, so their buffers are bound for the draw only then. */
+/* WINESKIN: only a translated pixel shader reads view counters, so their
+ * buffers are bound for the draw only while the translator is on. */
 static bool nvfp_counters_enabled(void)
 {
-    static int enabled = -1;
-
-    if (enabled < 0)
-    {
-        const char *env = getenv("WINESKIN_NV_TRANSLATE");
-
-        enabled = env && *env && *env != '0';
-    }
-    return enabled;
+    return wined3d_glsl_nvfp_translate_enabled();
 }
 
 /* WINESKIN: binds the unordered access views a graphics shader reads to their

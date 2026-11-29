@@ -7087,7 +7087,7 @@ static bool shader_glsl_nvfp_emit(const struct wined3d_shader_instruction *ins, 
  * so the body, depends on the whole program, so each program links its own
  * copy of the carrier with an id of its own (shader_glsl_nvfp_carrier_copy())
  * and registers the body resolved to its locations (shader_glsl_nvfp_register()).
- * WINESKIN_NV_TRANSLATE enables it. */
+ * WINESKIN_NV_TRANSLATE=0 turns it off (wined3d_glsl_nvfp_translate_enabled()). */
 struct glsl_nvfp_program
 {
     char *body;
@@ -7099,7 +7099,9 @@ struct glsl_nvfp_program
     struct wined3d_nvfp_uses uses;
 };
 
-static bool shader_glsl_nvfp_translate_enabled(void)
+/* The translator is on wherever the fast path is (gl_info->nv_fastpath);
+ * WINESKIN_NV_TRANSLATE=0 turns it off. */
+bool wined3d_glsl_nvfp_translate_enabled(void)
 {
     static int enabled = -1;
 
@@ -7107,7 +7109,7 @@ static bool shader_glsl_nvfp_translate_enabled(void)
     {
         const char *env = getenv("WINESKIN_NV_TRANSLATE");
 
-        enabled = env && *env && *env != '0';
+        enabled = !env || *env != '0';
     }
     return enabled;
 }
@@ -10639,7 +10641,7 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
             priv_ctx.nvfp = !reg_maps->nvfp_flow_unsafe && ops > 0 && (unsigned int)ops <= priv_ctx.nvfp_loc_count;
             TRACE_(d3d_nvfp)("pixel shader %p: %d buffer write(s) for %u output(s), fast path %s.\n",
                     shader, ops, priv_ctx.nvfp_loc_count, priv_ctx.nvfp ? "on" : "off");
-            if (!priv_ctx.nvfp && priv_ctx.nvfp_loc_count && shader_glsl_nvfp_translate_enabled()
+            if (!priv_ctx.nvfp && priv_ctx.nvfp_loc_count && wined3d_glsl_nvfp_translate_enabled()
                     && !priv->nvfp_suppress && (nvfp_keep = string_buffer_get(string_buffers)))
             {
                 shader_glsl_nvfp_free(priv->nvfp_pending);
