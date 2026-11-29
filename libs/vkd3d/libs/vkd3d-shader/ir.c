@@ -18115,6 +18115,246 @@ static const char *sm5_unsupported_opcode(enum vkd3d_shader_opcode opcode)
     }
 }
 
+struct sm5_u64_switch
+{
+    const struct vkd3d_shader_instruction *ins;
+    struct vsir_src_operand low;
+    struct vsir_src_operand high;
+    unsigned int selector_ssa;
+    unsigned int vector_ssa;
+};
+
+static void sm5_count_ssa_use(const struct vsir_operand *reg, unsigned int *uses, unsigned int count)
+{
+    unsigned int i;
+
+    for (i = 0; i < reg->idx_count; ++i)
+        if (reg->idx[i].rel_addr)
+            sm5_count_ssa_use(&reg->idx[i].rel_addr->reg, uses, count);
+    if (reg->type == VSIR_REGISTER_SSA && reg->idx[0].offset < count)
+        ++uses[reg->idx[0].offset];
+}
+
+static bool sm5_get_u64_switch(struct sm5_u64_switch *s, const struct vkd3d_shader_instruction *ins,
+        const struct vkd3d_shader_instruction * const *defs, const unsigned int *uses, unsigned int ssa_count)
+{
+    const struct vkd3d_shader_instruction *selector_def, *vector_def;
+    const struct vsir_src_operand *selector, *vector, *cb;
+    unsigned int component, i, physical;
+
+    if (ins->opcode != VSIR_OP_SWITCH_MONOLITHIC || !ins->src_count)
+        return false;
+    selector = &ins->src[0];
+    if (selector->reg.type != VSIR_REGISTER_SSA || selector->reg.data_type != VSIR_DATA_U64
+            || selector->reg.dimension != VSIR_DIMENSION_SCALAR
+            || selector->reg.idx[0].offset >= ssa_count || uses[selector->reg.idx[0].offset] != 1)
+        return false;
+    selector_def = defs[selector->reg.idx[0].offset];
+    if (!selector_def || selector_def->opcode != VSIR_OP_MOV
+            || selector_def->dst_count != 1 || selector_def->src_count != 1)
+        return false;
+    vector = &selector_def->src[0];
+    if (vector->reg.type != VSIR_REGISTER_SSA || vector->reg.data_type != VSIR_DATA_U64
+            || vector->reg.idx[0].offset >= ssa_count || uses[vector->reg.idx[0].offset] != 1 || vector->modifiers)
+        return false;
+    vector_def = defs[vector->reg.idx[0].offset];
+    if (!vector_def || vector_def->opcode != VSIR_OP_MOV
+            || vector_def->dst_count != 1 || vector_def->src_count != 1)
+        return false;
+    cb = &vector_def->src[0];
+    if (cb->reg.type != VSIR_REGISTER_CONSTBUFFER || cb->reg.data_type != VSIR_DATA_U64
+            || cb->reg.dimension != VSIR_DIMENSION_VEC4 || cb->modifiers)
+        return false;
+    for (i = 3; i < ins->src_count; i += 2)
+        if (ins->src[i].reg.type != VSIR_REGISTER_IMMCONST64
+                || ins->src[i].reg.data_type != VSIR_DATA_U64)
+            return false;
+
+    component = vsir_swizzle_get_component(vector->swizzle, 0);
+    component = vsir_swizzle_get_component(cb->swizzle, component);
+    if (component >= 2)
+        return false;
+    physical = component * 2;
+    s->ins = ins;
+    s->low = *cb;
+    s->low.reg.data_type = VSIR_DATA_U32;
+    s->low.swizzle = vkd3d_shader_create_swizzle(physical, physical, physical, physical);
+    s->high = *cb;
+    s->high.reg.data_type = VSIR_DATA_U32;
+    ++physical;
+    s->high.swizzle = vkd3d_shader_create_swizzle(physical, physical, physical, physical);
+    s->selector_ssa = selector->reg.idx[0].offset;
+    s->vector_ssa = vector->reg.idx[0].offset;
+    return true;
+}
+
+static struct vkd3d_shader_instruction *sm5_u64_switch_append(struct vsir_program *program,
+        struct vkd3d_shader_instruction_array *instructions, const struct vkd3d_shader_location *location,
+        enum vkd3d_shader_opcode opcode, unsigned int dst_count, unsigned int src_count)
+{
+    struct vkd3d_shader_instruction *ins;
+
+    if (!(ins = shader_instruction_array_append(instructions)))
+        return NULL;
+    if (!vsir_instruction_init_with_params(program, ins, location, opcode, dst_count, src_count))
+    {
+        vkd3d_shader_instruction_make_nop(ins);
+        return NULL;
+    }
+    return ins;
+}
+
+/* A DXIL switch can use a 64-bit selector even though shader model 5 cannot.
+ * Lower the conservative MOV-from-constant-buffer shape to two 32-bit
+ * comparisons before rejecting other 64-bit operations. */
+static enum vkd3d_result sm5_lower_u64_switches(struct vsir_program *program,
+        struct vsir_transformation_context *ctx)
+{
+    unsigned int block_count = program->block_count, ssa_count = program->ssa_count;
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    const struct vkd3d_shader_instruction **defs = NULL;
+    struct vkd3d_shader_instruction_array instructions;
+    struct sm5_u64_switch *switches = NULL, *s;
+    bool *skip = NULL;
+    unsigned int *uses = NULL;
+    size_t switch_capacity = 0, switch_count = 0;
+    struct vkd3d_shader_instruction *ins, *dst_ins;
+    unsigned int i;
+
+    (void)ctx;
+    if (!program->ssa_count)
+        return VKD3D_OK;
+    if (!(defs = vkd3d_calloc(program->ssa_count, sizeof(*defs)))
+            || !(uses = vkd3d_calloc(program->ssa_count, sizeof(*uses)))
+            || !(skip = vkd3d_calloc(program->ssa_count, sizeof(*skip))))
+        goto fail_alloc;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        for (i = 0; i < ins->dst_count; ++i)
+            if (ins->dst[i].reg.type == VSIR_REGISTER_SSA
+                    && ins->dst[i].reg.idx[0].offset < program->ssa_count)
+                defs[ins->dst[i].reg.idx[0].offset] = ins;
+        for (i = 0; i < ins->src_count; ++i)
+            sm5_count_ssa_use(&ins->src[i].reg, uses, program->ssa_count);
+    }
+
+    it = vsir_program_iterator(&program->instructions);
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        struct sm5_u64_switch candidate;
+
+        if (!sm5_get_u64_switch(&candidate, ins, defs, uses, program->ssa_count))
+            continue;
+        if (!vkd3d_array_reserve((void **)&switches, &switch_capacity,
+                switch_count + 1, sizeof(*switches)))
+            goto fail_alloc;
+        switches[switch_count++] = candidate;
+        skip[candidate.selector_ssa] = true;
+        skip[candidate.vector_ssa] = true;
+    }
+    if (!switch_count)
+        goto done;
+    if (!shader_instruction_array_init(&instructions, program->instructions.count + switch_count * 8))
+        goto fail_alloc;
+
+    it = vsir_program_iterator(&program->instructions);
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        unsigned int case_count, default_label, j;
+
+        if (ins->dst_count == 1 && ins->dst[0].reg.type == VSIR_REGISTER_SSA
+                && ins->dst[0].reg.idx[0].offset < program->ssa_count
+                && skip[ins->dst[0].reg.idx[0].offset])
+            continue;
+        for (i = 0, s = NULL; i < switch_count; ++i)
+            if (switches[i].ins == ins)
+                s = &switches[i];
+        if (!s)
+        {
+            if (!(dst_ins = shader_instruction_array_append(&instructions)))
+                goto fail_instructions;
+            *dst_ins = *ins;
+            continue;
+        }
+
+        case_count = (ins->src_count - 3) / 2;
+        default_label = label_from_src_operand(&ins->src[1]);
+        if (!case_count)
+        {
+            if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
+                    &ins->location, VSIR_OP_BRANCH, 0, 1)))
+                goto fail_instructions;
+            vsir_src_operand_init_label(&dst_ins->src[0], default_label);
+        }
+        for (j = 0; j < case_count; ++j)
+        {
+            uint64_t value = ins->src[3 + 2 * j].reg.u.immconst_u64[0];
+            unsigned int fallthrough_label, case_label = label_from_src_operand(&ins->src[4 + 2 * j]);
+
+            if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
+                    &ins->location, VSIR_OP_IEQ, 1, 2)))
+                goto fail_instructions;
+            vsir_dst_operand_init_ssa_bool(&dst_ins->dst[0], ssa_count);
+            dst_ins->src[0] = s->low;
+            vsir_src_operand_init_const_u32(&dst_ins->src[1], value);
+
+            if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
+                    &ins->location, VSIR_OP_IEQ, 1, 2)))
+                goto fail_instructions;
+            vsir_dst_operand_init_ssa_bool(&dst_ins->dst[0], ssa_count + 1);
+            dst_ins->src[0] = s->high;
+            vsir_src_operand_init_const_u32(&dst_ins->src[1], value >> 32);
+
+            if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
+                    &ins->location, VSIR_OP_AND, 1, 2)))
+                goto fail_instructions;
+            vsir_dst_operand_init_ssa_bool(&dst_ins->dst[0], ssa_count + 2);
+            vsir_src_operand_init_ssa_bool(&dst_ins->src[0], ssa_count);
+            vsir_src_operand_init_ssa_bool(&dst_ins->src[1], ssa_count + 1);
+
+            fallthrough_label = j == case_count - 1 ? default_label : block_count + 1;
+            if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
+                    &ins->location, VSIR_OP_BRANCH, 0, 3)))
+                goto fail_instructions;
+            vsir_src_operand_init_ssa_bool(&dst_ins->src[0], ssa_count + 2);
+            vsir_src_operand_init_label(&dst_ins->src[1], case_label);
+            vsir_src_operand_init_label(&dst_ins->src[2], fallthrough_label);
+            ssa_count += 3;
+
+            if (j != case_count - 1)
+            {
+                if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
+                        &ins->location, VSIR_OP_LABEL, 0, 1)))
+                    goto fail_instructions;
+                vsir_src_operand_init_label(&dst_ins->src[0], ++block_count);
+            }
+        }
+    }
+
+    vsir_program_replace_instructions(program, &instructions);
+    program->block_count = block_count;
+    program->ssa_count = ssa_count;
+    program->global_flags &= ~VKD3DSGF_ENABLE_INT64;
+    goto done;
+
+fail_instructions:
+    shader_instruction_array_cleanup(&instructions);
+fail_alloc:
+    vkd3d_free(defs);
+    vkd3d_free(uses);
+    vkd3d_free(skip);
+    vkd3d_free(switches);
+    return VKD3D_ERROR_OUT_OF_MEMORY;
+
+done:
+    vkd3d_free(defs);
+    vkd3d_free(uses);
+    vkd3d_free(skip);
+    vkd3d_free(switches);
+    return VKD3D_OK;
+}
+
 static enum vkd3d_result sm5_check_operand(struct vsir_transformation_context *ctx,
         const struct vkd3d_shader_instruction *ins, const struct vsir_operand *reg)
 {
@@ -20055,6 +20295,7 @@ enum vkd3d_result vsir_program_lower_sm6_for_sm5(struct vsir_program *program, u
     VKD3D_ASSERT(program->cf_type == VSIR_CF_BLOCKS);
 
     vsir_transformation_context_init(&ctx, program, config_flags, compile_info, message_context);
+    vsir_transform(&ctx, sm5_lower_u64_switches);
     vsir_transform(&ctx, sm5_check_features);
     vsir_transform(&ctx, sm5_lower_instructions);
     vsir_transform(&ctx, sm5_narrow_buffer_loads);
