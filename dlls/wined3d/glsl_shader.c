@@ -7096,6 +7096,8 @@ static bool shader_glsl_nvfp_emit(const struct wined3d_shader_instruction *ins, 
  * so the body, depends on the whole program, so each program links its own
  * copy of the carrier with an id of its own (shader_glsl_nvfp_carrier_copy())
  * and registers the body resolved to its locations (shader_glsl_nvfp_register()).
+ * The program is linked again after registration because the driver may
+ * assemble a large fragment program during linking instead of its first draw.
  * WINESKIN_NV_TRANSLATE=0 turns it off (wined3d_glsl_nvfp_translate_enabled()). */
 struct glsl_nvfp_program
 {
@@ -7449,8 +7451,8 @@ static GLuint shader_glsl_nvfp_carrier_copy(const struct wined3d_gl_info *gl_inf
  * program "program_id" gives them (a constant-buffer vector or view base
  * becomes @NVFPC<location>@, which the assembler hook checks against the
  * driver's declarations) and registers the body under the program's id. That
- * is done right after the link: the driver generates and assembles a
- * program's code at its first draw. A uniform the program lacks leaves the
+ * is done right after the link, followed by a relink so both link-time and
+ * first-draw assembly see it. A uniform the program lacks leaves the
  * body unregistered, and the driver's own program, without the shader's view
  * accesses, is used. Returns whether the body was registered. */
 static bool shader_glsl_nvfp_register(const struct wined3d_gl_info *gl_info, GLuint program_id,
@@ -13785,9 +13787,24 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
             ERR("Program %u did not link; draws with it are skipped.\n", program_id);
     }
     /* WINESKIN: see shader_glsl_nvfp_register(). */
-    if (entry->nvfp_ps_id && !entry->link_failed
-            && !shader_glsl_nvfp_register(gl_info, program_id, shader_glsl_nvfp_find(pshader, ps_id), entry->nvfp_id))
-        entry->nvfp_id = 0;
+    if (entry->nvfp_ps_id && !entry->link_failed)
+    {
+        if (!shader_glsl_nvfp_register(gl_info, program_id,
+                shader_glsl_nvfp_find(pshader, ps_id), entry->nvfp_id))
+        {
+            entry->nvfp_id = 0;
+        }
+        else
+        {
+            GLint link_status = GL_TRUE;
+
+            GL_EXTCALL(glLinkProgram(program_id));
+            shader_glsl_validate_link(gl_info, program_id);
+            GL_EXTCALL(glGetProgramiv(program_id, GL_LINK_STATUS, &link_status));
+            if ((entry->link_failed = !link_status))
+                ERR("Translated program %u did not relink; draws with it are skipped.\n", program_id);
+        }
+    }
     if (hitch_start) /* WINESKIN: see hitch_log.c */
         wined3d_hitch_end(WINED3D_HITCH_PROGRAM, hitch_start, program_id);
     shader_glsl_init_level_count_locations(gl_info, entry); /* WINESKIN */
