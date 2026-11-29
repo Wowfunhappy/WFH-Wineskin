@@ -206,18 +206,38 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
 static HRESULT ddraw_surface_present_overlay(struct ddraw_surface *surface)
 {
     struct ddraw_surface *dst = surface->overlay_dst;
+    struct wined3d_texture *back_buffer;
+    RECT primary_rect;
     HRESULT hr;
 
     if (!dst)
         return DD_OK;
 
-    hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
-            ddraw_surface_get_any_texture(dst, DDRAW_SURFACE_WRITE), dst->sub_resource_idx,
-            &surface->overlay_dst_rect, ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ),
-            surface->sub_resource_idx, &surface->overlay_src_rect, WINED3D_BLT_SYNCHRONOUS,
-            NULL, WINED3D_TEXF_LINEAR);
-    if (SUCCEEDED(hr) && dst->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
-        hr = ddraw_surface_update_frontbuffer(dst, &surface->overlay_dst_rect, FALSE, 0);
+    if (dst->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
+    {
+        SetRect(&primary_rect, 0, 0, dst->surface_desc.dwWidth, dst->surface_desc.dwHeight);
+        back_buffer = wined3d_swapchain_get_back_buffer(surface->ddraw->wined3d_swapchain, 0);
+        hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
+                back_buffer, 0, &primary_rect,
+                ddraw_surface_get_any_texture(dst, DDRAW_SURFACE_READ), dst->sub_resource_idx,
+                &primary_rect, WINED3D_BLT_SYNCHRONOUS, NULL, WINED3D_TEXF_POINT);
+        if (SUCCEEDED(hr))
+            hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
+                    back_buffer, 0, &surface->overlay_dst_rect,
+                    ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ), surface->sub_resource_idx,
+                    &surface->overlay_src_rect, WINED3D_BLT_SYNCHRONOUS, NULL, WINED3D_TEXF_LINEAR);
+        if (SUCCEEDED(hr))
+            hr = wined3d_swapchain_present(surface->ddraw->wined3d_swapchain,
+                    &primary_rect, &primary_rect, NULL, WINED3D_SWAP_INTERVAL_IMMEDIATE, 0);
+    }
+    else
+    {
+        hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
+                ddraw_surface_get_any_texture(dst, DDRAW_SURFACE_WRITE), dst->sub_resource_idx,
+                &surface->overlay_dst_rect, ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ),
+                surface->sub_resource_idx, &surface->overlay_src_rect, WINED3D_BLT_SYNCHRONOUS,
+                NULL, WINED3D_TEXF_LINEAR);
+    }
 
     return hr;
 }
