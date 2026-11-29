@@ -717,6 +717,15 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_context_SetPrivateData(ID3D11Devic
         wined3d_device_context_set_primitive_restart(context->wined3d_context, *(const BOOL *)data);
         return S_OK;
     }
+    if (IsEqualGUID(guid, &GUID_WineD3D12GLDepthBounds))
+    {
+        const struct wine_d3d12_gl_depth_bounds *bounds = data;
+        if (data_size != sizeof(*bounds) || !bounds)
+            return E_INVALIDARG;
+        wined3d_device_context_apply_depth_bounds(context->wined3d_context,
+                bounds->enable, bounds->min, bounds->max);
+        return S_OK;
+    }
 
     return d3d_set_private_data(&context->private_store, guid, data_size, data);
 }

@@ -49,6 +49,7 @@ struct gl_pipeline
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
     DXGI_FORMAT dsv_format;
+    BOOL depth_bounds;
     BOOL textured;
     BOOL order_dependent;
     BOOL used;
@@ -94,6 +95,11 @@ BOOL d3d12_gl_pipeline_tailored(ID3D12PipelineState *iface)
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(iface);
     return pipeline && pipeline->tailored;
+}
+BOOL d3d12_gl_pipeline_depth_bounds_enabled(ID3D12PipelineState *iface)
+{
+    struct gl_pipeline *pipeline = pipeline_from_iface(iface);
+    return pipeline && pipeline->depth_bounds;
 }
 BOOL d3d12_gl_root_tailored(ID3D12RootSignature *iface)
 {
@@ -2131,6 +2137,8 @@ HRESULT d3d12_gl_pipeline_stream_create(struct d3d12_gl_device *device, const D3
     if (desc.vs.BytecodeLength)
     {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics = {0};
+        struct gl_pipeline *pipeline;
+        HRESULT hr;
         graphics.pRootSignature = desc.root_signature;
         graphics.VS = desc.vs;
         graphics.PS = desc.ps;
@@ -2152,7 +2160,11 @@ HRESULT d3d12_gl_pipeline_stream_create(struct d3d12_gl_device *device, const D3
         graphics.NodeMask = desc.node_mask;
         graphics.CachedPSO = desc.cached_pso;
         graphics.Flags = desc.flags;
-        return d3d12_gl_pipeline_create(device, &graphics, iid, out);
+        hr = d3d12_gl_pipeline_create(device, &graphics, iid, out);
+        if (SUCCEEDED(hr) && out && *out
+                && (pipeline = pipeline_from_iface((ID3D12PipelineState *)*out)))
+            pipeline->depth_bounds = desc.depth_stencil_state.DepthBoundsTestEnable;
+        return hr;
     }
     return E_INVALIDARG;
 }

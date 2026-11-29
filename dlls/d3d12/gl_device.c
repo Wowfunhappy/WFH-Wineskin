@@ -459,7 +459,14 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
             zeroed_size = sizeof(D3D12_FEATURE_DATA_TIGHT_ALIGNMENT);
             break;
         case D3D12_FEATURE_D3D12_OPTIONS1: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1); break;
-        case D3D12_FEATURE_D3D12_OPTIONS2: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2); break;
+        case D3D12_FEATURE_D3D12_OPTIONS2:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS2 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            memset(data, 0, sizeof(*data));
+            data->DepthBoundsTestSupported = TRUE;
+            return S_OK;
+        }
         case D3D12_FEATURE_SHADER_CACHE: zeroed_size = sizeof(D3D12_FEATURE_DATA_SHADER_CACHE); break;
         case D3D12_FEATURE_D3D12_OPTIONS4: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS4); break;
         case D3D12_FEATURE_D3D12_OPTIONS5: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5); break;

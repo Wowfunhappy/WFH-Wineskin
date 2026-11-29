@@ -880,6 +880,14 @@ void d3d12_gl_set_strip_cut(struct d3d12_gl_device *device, D3D12_INDEX_BUFFER_S
     ID3D11DeviceContext_SetPrivateData(device->d3d11_context, &primitive_restart_guid, sizeof(enable), &enable);
 }
 
+void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *device, BOOL enable, FLOAT min, FLOAT max)
+{
+    struct wine_d3d12_gl_depth_bounds bounds = {enable, min, max};
+
+    ID3D11DeviceContext_SetPrivateData(device->d3d11_context, &GUID_WineD3D12GLDepthBounds,
+            sizeof(bounds), &bounds);
+}
+
 void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct d3d12_gl_general_pipeline *pipeline,
         const float blend_factor[4], UINT stencil_ref)
 {

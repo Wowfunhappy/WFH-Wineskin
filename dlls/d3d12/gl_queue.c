@@ -223,7 +223,7 @@ enum gl_command_type
     GL_COMMAND_COMPUTE_ROOT, GL_COMMAND_COMPUTE_UAV, GL_COMMAND_DISPATCH,
     GL_COMMAND_COPY_BUFFER, GL_COMMAND_UAV_BARRIER, GL_COMMAND_ALIASING_BARRIER,
     GL_COMMAND_DESCRIPTOR_HEAPS, GL_COMMAND_GRAPHICS_TABLE, GL_COMMAND_COMPUTE_TABLE,
-    GL_COMMAND_CLEAR_DSV, GL_COMMAND_STENCIL_REF,
+    GL_COMMAND_CLEAR_DSV, GL_COMMAND_STENCIL_REF, GL_COMMAND_DEPTH_BOUNDS,
     GL_COMMAND_GRAPHICS_CONSTANTS, GL_COMMAND_GRAPHICS_CBV,
     GL_COMMAND_VERTEX_BUFFERS, GL_COMMAND_INDEX_BUFFER, GL_COMMAND_COPY_RESOURCE,
     GL_COMMAND_RESOLVE, GL_COMMAND_WRITE_IMMEDIATE,
@@ -265,6 +265,7 @@ struct gl_command
         struct { UINT count; ID3D11RenderTargetView *rtv[8]; ID3D11DepthStencilView *dsv; } render_targets;
         struct { ID3D11DepthStencilView *view; UINT flags; FLOAT depth; UINT8 stencil; } clear_depth;
         UINT stencil_ref;
+        struct { FLOAT min, max; } depth_bounds;
         D3D11_VIEWPORT viewport;
         RECT scissor;
         D3D12_PRIMITIVE_TOPOLOGY topology;
@@ -2002,6 +2003,7 @@ struct general_exec
     ID3D11DeviceContext1 *context1;
     struct d3d12_gl_general_arguments arguments[2];
     struct d3d12_gl_general_pipeline *general;
+    ID3D12PipelineState *pipeline;
     ID3D12RootSignature *roots[2];
     ID3D11RenderTargetView *rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT rtv_count;
@@ -2019,6 +2021,7 @@ struct general_exec
     UINT index_scratch_size;
     FLOAT blend_factor[4];
     UINT stencil_ref;
+    FLOAT depth_min, depth_max;
     D3D12_PRIMITIVE_TOPOLOGY topology;
     D3D12_STREAM_OUTPUT_BUFFER_VIEW so_targets[D3D12_SO_BUFFER_SLOT_COUNT];
     /* Set predication skips draws, dispatches, clears and copies. */
@@ -2588,6 +2591,7 @@ static HRESULT list_execute_general(struct gl_list *list)
     e->device = device;
     e->context = device->d3d11_context;
     e->blend_factor[0] = e->blend_factor[1] = e->blend_factor[2] = e->blend_factor[3] = 1.0f;
+    e->depth_max = 1.0f;
     ++d3d12_gl_perf.lists;
     ID3D11DeviceContext_QueryInterface(e->context, &IID_ID3D11DeviceContext1, (void **)&e->context1);
     ID3D11DeviceContext_ClearState(e->context);
@@ -2738,6 +2742,7 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                         command->u.aliasing.pResourceAfter, TRUE);
                 break;
             case GL_COMMAND_PIPELINE:
+                e->pipeline = command->u.pipeline;
                 if (!(e->general = d3d12_gl_pipeline_general(command->u.pipeline)))
                 {
                     WARN("Pipeline %p has no general form.\n", command->u.pipeline);
@@ -2746,6 +2751,8 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 }
                 ++d3d12_gl_perf.pipeline_binds;
                 d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                d3d12_gl_set_depth_bounds(device,
+                        d3d12_gl_pipeline_depth_bounds_enabled(e->pipeline), e->depth_min, e->depth_max);
                 break;
             case GL_COMMAND_ROOT:
             case GL_COMMAND_COMPUTE_ROOT:
@@ -2796,6 +2803,13 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 e->stencil_ref = command->u.stencil_ref;
                 if (e->general && !e->general->compute)
                     ID3D11DeviceContext_OMSetDepthStencilState(e->context, e->general->depth, e->stencil_ref);
+                break;
+            case GL_COMMAND_DEPTH_BOUNDS:
+                e->depth_min = command->u.depth_bounds.min;
+                e->depth_max = command->u.depth_bounds.max;
+                if (e->pipeline)
+                    d3d12_gl_set_depth_bounds(device,
+                            d3d12_gl_pipeline_depth_bounds_enabled(e->pipeline), e->depth_min, e->depth_max);
                 break;
             case GL_COMMAND_BLEND_FACTOR:
                 memcpy(e->blend_factor, command->u.blend_factor, sizeof(e->blend_factor));
@@ -2872,9 +2886,17 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 e->rtv_count = 0;
                 e->dsv = NULL;
                 e->stencil_ref = 0;
+                e->depth_min = 0.0f;
+                e->depth_max = 1.0f;
                 e->blend_factor[0] = e->blend_factor[1] = e->blend_factor[2] = e->blend_factor[3] = 1.0f;
                 e->general = command->u.pipeline ? d3d12_gl_pipeline_general(command->u.pipeline) : NULL;
-                if (e->general) d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                e->pipeline = command->u.pipeline;
+                if (e->general)
+                {
+                    d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                    d3d12_gl_set_depth_bounds(device,
+                            d3d12_gl_pipeline_depth_bounds_enabled(e->pipeline), e->depth_min, e->depth_max);
+                }
                 break;
             case GL_COMMAND_PREDICATION:
             {
@@ -2909,6 +2931,7 @@ static HRESULT list_execute(struct gl_list *list)
     struct gl_upload_copies copies = {{{0}}};
     UINT64 vs_hash, ps_hash;
     UINT stencil_ref = 0, i;
+    FLOAT depth_min = 0.0f, depth_max = 1.0f;
     struct d3d12_gl_root_argument arguments[D3D12_GL_MAX_ROOT_PARAMETERS] = {{0}};
     struct gl_vertex_binding vertex_buffers[32] = {{0}};
     struct gl_index_binding index_buffer = {0};
@@ -2952,6 +2975,8 @@ static HRESULT list_execute(struct gl_list *list)
                 CMD_TRACE("pipeline %p VS %s PS %s.\n", pipeline, wine_dbgstr_longlong(vs_hash),
                         wine_dbgstr_longlong(ps_hash));
                 hr = d3d12_gl_pipeline_bind(list->device, pipeline);
+                if (SUCCEEDED(hr)) d3d12_gl_set_depth_bounds(list->device,
+                        d3d12_gl_pipeline_depth_bounds_enabled(pipeline), depth_min, depth_max);
                 break;
             case GL_COMMAND_ROOT:
                 /* Root arguments stay set when the root signature changes. */
@@ -3056,6 +3081,12 @@ static HRESULT list_execute(struct gl_list *list)
                 break;
             case GL_COMMAND_STENCIL_REF:
                 stencil_ref = command->u.stencil_ref;
+                break;
+            case GL_COMMAND_DEPTH_BOUNDS:
+                depth_min = command->u.depth_bounds.min;
+                depth_max = command->u.depth_bounds.max;
+                if (pipeline) d3d12_gl_set_depth_bounds(list->device,
+                        d3d12_gl_pipeline_depth_bounds_enabled(pipeline), depth_min, depth_max);
                 break;
             case GL_COMMAND_VIEWPORT:
                 CMD_TRACE("viewport (%g, %g) %gx%g depth %g-%g.\n", command->u.viewport.TopLeftX,
@@ -5038,7 +5069,13 @@ static void STDMETHODCALLTYPE list_AtomicCopyBufferUINT64(ID3D12GraphicsCommandL
 
 static void STDMETHODCALLTYPE list_OMSetDepthBounds(ID3D12GraphicsCommandList6 *iface, FLOAT min, FLOAT max)
 {
-    WARN("Depth bounds are not supported.\n");
+    struct gl_list *list = (struct gl_list *)iface;
+    struct gl_command *command;
+
+    if (!(command = list_new_command(list, GL_COMMAND_DEPTH_BOUNDS))) return;
+    command->u.depth_bounds.min = min;
+    command->u.depth_bounds.max = max;
+    list_append_command(list, command);
 }
 
 static void STDMETHODCALLTYPE list_SetSamplePositions(ID3D12GraphicsCommandList6 *iface,

@@ -2586,6 +2586,8 @@ void __cdecl wined3d_device_context_resolve_sub_resource(struct wined3d_device_c
         struct wined3d_resource *src_resource, unsigned int src_sub_resource_idx,
         uint32_t flags, enum wined3d_format_id format_id);
 void __cdecl wined3d_device_context_set_primitive_restart(struct wined3d_device_context *context, BOOL enable);
+void __cdecl wined3d_device_context_apply_depth_bounds(struct wined3d_device_context *context,
+        BOOL enable, float min_depth, float max_depth);
 void __cdecl wined3d_device_context_set_blend_state(struct wined3d_device_context *context,
         struct wined3d_blend_state *state, const struct wined3d_color *blend_factor, unsigned int sample_mask);
 void __cdecl wined3d_device_context_set_constant_buffers(struct wined3d_device_context *context,

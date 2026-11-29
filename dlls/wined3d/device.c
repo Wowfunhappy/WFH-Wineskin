@@ -2171,6 +2171,16 @@ void CDECL wined3d_device_context_set_primitive_restart(struct wined3d_device_co
     wined3d_device_context_unlock(context);
 }
 
+void CDECL wined3d_device_context_apply_depth_bounds(struct wined3d_device_context *context,
+        BOOL enable, float min_depth, float max_depth)
+{
+    TRACE("context %p, enable %#x, bounds %g-%g.\n", context, enable, min_depth, max_depth);
+
+    wined3d_device_context_lock(context);
+    wined3d_device_context_set_depth_bounds(context, enable, min_depth, max_depth);
+    wined3d_device_context_unlock(context);
+}
+
 void CDECL wined3d_device_context_set_depth_stencil_state(struct wined3d_device_context *context,
         struct wined3d_depth_stencil_state *depth_stencil_state, unsigned int stencil_ref)
 {
