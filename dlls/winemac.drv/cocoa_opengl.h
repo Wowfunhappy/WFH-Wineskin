@@ -40,6 +40,7 @@
 }
 
 @property BOOL needsUpdate;
+@property (retain, nonatomic) NSView* latentView;
 @property BOOL needsReattach;
 @property BOOL backingSizeEnabled; /* WINESKIN */
 /* WINESKIN: mach_absolute_time() of the context's last buffer swap (see wine_paceToDisplay:) */

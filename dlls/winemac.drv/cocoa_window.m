@@ -687,7 +687,13 @@ static BOOL wineskin_layer_views(void)
         {
             context.needsUpdate = TRUE;
             if (reattach)
+            {
                 context.needsReattach = TRUE;
+                /* WINESKIN: a context this view refused ("invalid drawable") waits for it; see
+                   -[WineOpenGLContext wine_waitIfRefusedByView:]. */
+                if (!context.view && !context.latentView)
+                    context.latentView = self;
+            }
         }
     }
 
@@ -3364,6 +3370,11 @@ static BOOL wineskin_layer_views(void)
             [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
         [self wine_noteDisplay]; /* WINESKIN */
         [self wine_updateCoversScreen]; /* WINESKIN */
+        /* WINESKIN: a window entering a full-screen Space has no drawable, so the OpenGL contexts it
+           refused meanwhile ("invalid drawable") attach now; see -[WineContentView
+           wine_reattachGLContextsOfTree]. */
+        if ([[self contentView] isKindOfClass:[WineContentView class]])
+            [(WineContentView*)[self contentView] wine_reattachGLContextsOfTree];
     }
 
     - (void) windowDidExitFullScreen:(NSNotification*)notification

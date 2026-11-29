@@ -1524,6 +1524,11 @@ static void test_media_types(void)
         }
     }
 
+    wfx.wFormatTag = WAVE_FORMAT_MPEG;
+    req_mt.subtype = MEDIASUBTYPE_MPEG1AudioPayload;
+    hr = IPin_QueryAccept(pin, &req_mt);
+    ok(hr == S_FALSE, "Got hr %#lx for MPEG audio.\n", hr);
+
     IPin_Release(pin);
     ref = IBaseFilter_Release(filter);
     ok(!ref, "Got outstanding refcount %ld.\n", ref);

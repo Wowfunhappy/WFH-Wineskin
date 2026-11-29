@@ -243,6 +243,7 @@ static void AskToOpenAgain(void)
 - (NSString *)wineserverBinary;
 - (NSDictionary *)environment;
 - (BOOL)prefixExists;
+- (BOOL)ensureRequiredDriveLinks;
 - (BOOL)usesWineskinUser;
 - (BOOL)hasOtherUserFolder;
 - (void)save;
@@ -394,6 +395,33 @@ static NSString *UnpackedLibraries(NSString *lib)
 
     return [fm fileExistsAtPath:[self.prefixPath stringByAppendingPathComponent:@"system.reg"]] &&
            [fm fileExistsAtPath:[self.prefixPath stringByAppendingPathComponent:@"drive_c/windows/system32/kernel32.dll"]];
+}
+
+/* The launcher and the registry use Z: for absolute Unix paths, and C: is the prefix's Windows
+   directory. A copied wrapper must keep those links byte-for-byte: some file-copy implementations
+   can produce a symlink with trailing bytes in its destination. Restore either required link before
+   starting Wine instead of leaving a valid-looking but unusable drive mapping in the prefix. */
+- (BOOL)ensureRequiredDriveLinks
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dosdevices = [self.prefixPath stringByAppendingPathComponent:@"dosdevices"];
+    NSDictionary *required = @{ @"c:": @"../drive_c", @"z:": @"/" };
+
+    if (![fm createDirectoryAtPath:dosdevices withIntermediateDirectories:YES attributes:nil error:NULL])
+        return NO;
+    for (NSString *name in required)
+    {
+        NSString *path = [dosdevices stringByAppendingPathComponent:name];
+        NSString *target = [fm destinationOfSymbolicLinkAtPath:path error:NULL];
+
+        if ([target isEqual:required[name]])
+            continue;
+        if (![fm removeItemAtPath:path error:NULL] && [fm fileExistsAtPath:path])
+            return NO;
+        if (![fm createSymbolicLinkAtPath:path withDestinationPath:required[name] error:NULL])
+            return NO;
+    }
+    return YES;
 }
 
 - (void)save
@@ -2165,7 +2193,11 @@ int main(int argc, const char *argv[])
             Wrapper *w = [[Wrapper alloc] init];
             NSMutableArray *args = [NSMutableArray array];
             for (int i = 2; i < argc; i++) [args addObject:@(argv[i])];
-            if ([w prefixExists]) ApplyDataFolders(w);
+            if ([w prefixExists])
+            {
+                if (![w ensureRequiredDriveLinks]) return 1;
+                ApplyDataFolders(w);
+            }
             NSTask *task = [[NSTask alloc] init];
             task.launchPath = [w wineBinary];
             task.arguments = args;
@@ -2185,6 +2217,7 @@ int main(int argc, const char *argv[])
             [task waitUntilExit];
             WaitForWineserver(w);
             if (![w prefixExists]) return 1;
+            if (![w ensureRequiredDriveLinks]) return 1;
             KeepDesktopInPrefix(w);
             w.config[kRetinaModeKey] = @(MainDisplayIsRetina());
             [w save];
@@ -2196,6 +2229,8 @@ int main(int argc, const char *argv[])
         for (int i = 1; i < argc; i++)
             if (!strcmp(argv[i], kConfigureArgument.UTF8String)) optionHeld = YES;
         Wrapper *wrapper = [[Wrapper alloc] init];
+        if ([wrapper prefixExists] && ![wrapper ensureRequiredDriveLinks])
+            return 1;
         BOOL configChanged;
         IdentityChange change = UpdateIdentity(wrapper.config, &configChanged);
         if (configChanged) [wrapper save];

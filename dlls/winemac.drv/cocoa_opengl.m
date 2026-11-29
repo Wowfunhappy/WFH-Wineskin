@@ -114,12 +114,12 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
 
 
 @interface WineOpenGLContext ()
-@property (retain, nonatomic) NSView* latentView;
 @property (nullable, weak) NSView *view;    /* redeclare this to avoid NSOpenGLContext's deprecation warnings */
 
     + (NSView*) dummyView;
     - (void) wine_updateBackingSize:(const CGSize*)size;
     - (void) wine_reattach; /* WINESKIN */
+    - (void) wine_waitIfRefusedByView:(NSView*)view; /* WINESKIN */
 
 @end
 
@@ -340,20 +340,40 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
        attached to the same view again draws into a surface that doesn't follow the view: the
        drawing shows scaled down at the screen's top-left corner, over the view's last frame.
        Moving the context to the off-screen dummy view and back gives the view a working surface,
-       as -[WineOpenGLContext setView:] does when a context changes views. */
+       as -[WineOpenGLContext setView:] does when a context changes views. A context without a view
+       of its own has nothing to reattach; it attaches through its latent view. */
     - (void) wine_reattach
     {
         NSView* view = [[self.view retain] autorelease];
 
+        if (!view || view == [[self class] dummyView])
+            return;
         [self setView:[[self class] dummyView]];
         self.view = view;
+        [self wine_waitIfRefusedByView:view];
+    }
+
+    /* WINESKIN: a view whose window has no drawable yet (off the active Space, or still entering a
+       full-screen Space) refuses a context ("invalid drawable"), which -setView: then leaves where it
+       was: on the off-screen dummy view, or on no view. Such a context leaves the dummy view and waits
+       for the view as its latent view; -[WineContentView wine_reattachGLContextsOfTree] attaches it
+       when the window is visible. */
+    - (void) wine_waitIfRefusedByView:(NSView*)view
+    {
+        if (self.view == view)
+            return;
+        if (self.view)
+            [self clearDrawable];
+        self.latentView = view;
     }
 
     - (void) removeFromViews:(BOOL)removeViews
     {
         if ([self view])
         {
-            macdrv_remove_view_opengl_context((WineContentView *)[self view], self);
+            /* WINESKIN: the dummy view holds no contexts of its own. */
+            if ([self view] != [[self class] dummyView])
+                macdrv_remove_view_opengl_context((WineContentView *)[self view], self);
             if (removeViews)
                 [self clearDrawableLeavingSurfaceOnScreen];
         }
@@ -442,6 +462,7 @@ void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *vi
                 [context wine_updateBackingSize:&r.size];
                 [context setView:(NSView *)view];
                 [context setLatentView:nil];
+                [context wine_waitIfRefusedByView:(NSView *)view];
                 [context resetSurfaceIfBackingSizeChanged];
             }
             else
@@ -503,8 +524,11 @@ void macdrv_update_opengl_context(WineOpenGLContext *context)
         context.needsReattach = FALSE;
         if (context.latentView)
         {
-            [context setView:context.latentView];
+            NSView* view = [[context.latentView retain] autorelease];
+
+            [context setView:view];
             context.latentView = nil;
+            [context wine_waitIfRefusedByView:view];
 
             [context resetSurfaceIfBackingSizeChanged];
         }

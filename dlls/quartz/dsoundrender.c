@@ -29,6 +29,7 @@
 #include "strmif.h"
 #include "dsound.h"
 #include "amaudio.h"
+#include "mmreg.h"
 
 #include "wine/debug.h"
 
@@ -466,7 +467,17 @@ static HRESULT dsound_render_sink_query_interface(struct strmbase_pin *iface, RE
 
 static HRESULT dsound_render_sink_query_accept(struct strmbase_pin *iface, const AM_MEDIA_TYPE * pmt)
 {
+    const WAVEFORMATEX *format;
+
     if (!IsEqualIID(&pmt->majortype, &MEDIATYPE_Audio))
+        return S_FALSE;
+    if (!IsEqualGUID(&pmt->formattype, &FORMAT_WaveFormatEx)
+            || pmt->cbFormat < sizeof(WAVEFORMATEX) || !pmt->pbFormat)
+        return S_FALSE;
+
+    format = (const WAVEFORMATEX *)pmt->pbFormat;
+    if (format->wFormatTag != WAVE_FORMAT_PCM && format->wFormatTag != WAVE_FORMAT_IEEE_FLOAT
+            && format->wFormatTag != WAVE_FORMAT_EXTENSIBLE)
         return S_FALSE;
 
     return S_OK;
