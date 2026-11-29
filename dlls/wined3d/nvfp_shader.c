@@ -568,6 +568,20 @@ static bool nvfp_atomic_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_re
     return true;
 }
 
+static bool nvfp_typed_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_register *reg, unsigned int *idx)
+{
+    if (reg->type == WINED3DSPR_UAV && !reg->idx[0].rel_addr
+            && reg->idx[0].offset < MAX_UNORDERED_ACCESS_VIEWS
+            && ctx->reg_maps->uav_resource_info[reg->idx[0].offset].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+    {
+        *idx = reg->idx[0].offset;
+        ctx->uses->uav_mask |= 1u << *idx;
+        ctx->uses->texture_mask |= 1u << *idx;
+        return true;
+    }
+    return nvfp_buffer_uav(ctx, reg, idx);
+}
+
 static void nvfp_atomic_word_index(struct nvfp_ctx *ctx, unsigned int uav, const char *base,
         const struct wined3d_shader_src_param *index)
 {
@@ -581,7 +595,8 @@ static void nvfp_atomic_word_index(struct nvfp_ctx *ctx, unsigned int uav, const
     nvfp_scratch(ctx, 3);
     nvfp_src_scalar(ctx, x, sizeof(x), index, 0);
     nvfp_src_scalar(ctx, y, sizeof(y), index, 1);
-    nvfp_line(ctx, "MUL.U NVT3.x, %s, %s.w;\nADD.U NVT3.x, NVT3.x, %s;\n", y, base, x);
+    nvfp_line(ctx, "AND.U NVT3.z, %s.w, {65535, 0, 0, 0}.x;\n", base);
+    nvfp_line(ctx, "MUL.U NVT3.x, %s, NVT3.z;\nADD.U NVT3.x, NVT3.x, %s;\n", y, x);
 }
 
 /* Puts a view's word index in NVT3.x: for a raw view the byte offset (src.x)
@@ -843,16 +858,30 @@ static void nvfp_store_packed(struct nvfp_ctx *ctx, const char *base, const stru
             "ATOM.AND.U32 NVT8.x, NVT8.y, NVA.x;\nATOM.OR.U32 NVT8.x, NVT5.x, NVA.x;\nENDIF;\nENDIF;\n");
 }
 
-/* store_uav_typed to a buffer view: every channel of a format of 32-bit
- * channels is written; a packed format goes through nvfp_store_packed(). */
+/* store_uav_typed writes each 32-bit channel to a texture shadow or buffer
+ * view; a packed buffer format goes through nvfp_store_packed(). */
 static void nvfp_store_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
 {
     char base[32], value[128];
     unsigned int uav, c;
 
-    if (!nvfp_buffer_uav(ctx, &ins->dst[0].reg, &uav))
+    if (!nvfp_typed_uav(ctx, &ins->dst[0].reg, &uav))
         return;
     snprintf(base, sizeof(base), "@NVFPUAV%u@", uav);
+    if (ctx->reg_maps->uav_resource_info[uav].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+    {
+        nvfp_atomic_word_index(ctx, uav, base, &ins->src[0]);
+        nvfp_scratch(ctx, 6);
+        nvfp_line(ctx, "SHR.U NVT6.x, %s.w, {16, 0, 0, 0}.x;\nMUL.U NVT3.x, NVT3.x, NVT6.x;\n", base);
+        for (c = 0; c < 4; ++c)
+        {
+            nvfp_line(ctx, "SLT.U NVT6.y, {%u, 0, 0, 0}.x, NVT6.x;\n", c);
+            nvfp_address_cond(ctx, base, c, "NVT6.y");
+            nvfp_src_scalar(ctx, value, sizeof(value), &ins->src[1], c);
+            nvfp_line(ctx, "IF NE.x;\nSTORE.U32 %s, NVA.x;\nENDIF;\n", value);
+        }
+        return;
+    }
     nvfp_typed_element(ctx, base, &ins->src[0]);
     for (c = 0; c < 4; ++c)
     {
@@ -864,9 +893,10 @@ static void nvfp_store_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_i
     nvfp_store_packed(ctx, base, ins);
 }
 
-/* ld_uav_typed from a buffer view reads the view's buffer texture, which
- * converts every format the view can have (0 for the channels it lacks, 1 for
- * alpha, all zero outside the view). The texture is named
+/* ld_uav_typed reads texture views from their linear shadows. Buffer views
+ * use the view's buffer texture, which converts every format the view can
+ * have (0 for the channels it lacks, 1 for alpha, all zero outside the view).
+ * The buffer texture is named
  * @NVFPVIEWTEX<view>@, resolved by the assembler hook from the carrier's
  * tagged read of the view (nv_fastpath.c, nvfp_resolve_view_texture()). */
 static void nvfp_load_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
@@ -876,8 +906,35 @@ static void nvfp_load_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_in
     char dst[128], a[128];
     const char *type;
 
-    if (!nvfp_buffer_uav(ctx, &res->reg, &uav))
+    if (!nvfp_typed_uav(ctx, &res->reg, &uav))
         return;
+    if (ctx->reg_maps->uav_resource_info[uav].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+    {
+        char base[32];
+
+        snprintf(base, sizeof(base), "@NVFPUAV%u@", uav);
+        nvfp_atomic_word_index(ctx, uav, base, &ins->src[0]);
+        nvfp_scratch(ctx, 6);
+        nvfp_line(ctx, "SHR.U NVT6.x, %s.w, {16, 0, 0, 0}.x;\nMUL.U NVT3.x, NVT3.x, NVT6.x;\n", base);
+        nvfp_scratch(ctx, 8);
+        nvfp_line(ctx, "MOV.U NVT%u, {0, 0, 0, 1};\n", t);
+        for (c = 0; c < 4; ++c)
+        {
+            nvfp_line(ctx, "SLT.U NVT6.y, {%u, 0, 0, 0}.x, NVT6.x;\n", c);
+            nvfp_address_cond(ctx, base, c, "NVT6.y");
+            nvfp_line(ctx, "IF NE.x;\nLOAD.U32 NVT8.x, NVA.x;\nMOV.U NVT%u.%c, NVT8.x;\nENDIF;\n",
+                    t, nvfp_comp[c]);
+        }
+        for (c = 0; c < 4; ++c)
+        {
+            if (!(ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+                continue;
+            nvfp_dst_component(ctx, dst, sizeof(dst), &ins->dst[0], c);
+            nvfp_line(ctx, "MOV.U %s, NVT%u.%c;\n", dst, t,
+                    nvfp_comp[nvfp_swizzle_component(res->swizzle, c)]);
+        }
+        return;
+    }
     nvfp_scratch(ctx, 6);
     switch (ctx->reg_maps->uav_resource_info[uav].data_type)
     {

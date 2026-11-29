@@ -1454,10 +1454,14 @@ static unsigned int nvfp_parse_output_write(const char *line, int *loc, int *is_
 
 /* Finds a whole-program-substitution marker: an output whose final .w is the
  * constant NVFP_MAGIC | NVFP_FULLBODY; its final .z, also a constant, is the
- * registered body's id. A later non-constant write to a component cancels it. */
+ * registered body's id. A later non-constant write to a component cancels it.
+ * Cg may build the marker's yzw in a temporary and move the vector to the
+ * output at the end; a later write to that temporary cancels it too. */
 static int nvfp_find_fullbody(const char *text, uint32_t *id)
 {
     unsigned long values[8][4] = {{0}};
+    uint32_t temp_id[32] = {0};
+    uint32_t temp_valid = 0;
     unsigned int have[8] = {0}, loc_count = 8, i;
     const char *line = text;
     int depth = 0, l;
@@ -1467,9 +1471,33 @@ static int nvfp_find_fullbody(const char *text, uint32_t *id)
         unsigned long v[4];
         unsigned int mask, c;
         int is_const;
+        unsigned int temp;
+        long marker_id, marker;
 
         if (nvfp_is_declaration(line, &depth))
             continue;
+        if (sscanf(line, "MOV.U R%u.yzw, {0, %li, %li, 0}.xxyz;", &temp, &marker_id, &marker) == 3
+                && temp < ARRAY_SIZE(temp_id) && ((uint32_t)marker & NVFP_MAGIC_MASK) == NVFP_MAGIC
+                && ((uint32_t)marker & NVFP_KIND_MASK) == NVFP_FULLBODY)
+        {
+            temp_id[temp] = marker_id;
+            temp_valid |= 1u << temp;
+            continue;
+        }
+        if (sscanf(line, "MOV.U result_color%*u, R%u;", &temp) == 1
+                && temp < ARRAY_SIZE(temp_id) && (temp_valid & (1u << temp)))
+        {
+            *id = temp_id[temp];
+            return 1;
+        }
+        {
+            const char *dst = strchr(line, ' ');
+            int n = 0;
+
+            if (dst && sscanf(dst + 1, "R%u%n", &temp, &n) == 1 && n > 0
+                    && temp < ARRAY_SIZE(temp_id) && (dst[1 + n] == '.' || dst[1 + n] == ','))
+                temp_valid &= ~(1u << temp);
+        }
         if (!(mask = nvfp_parse_output_write(line, &l, &is_const, v)) || l < 0 || l >= (int)loc_count)
             continue;
         for (c = 0; c < 4; ++c)

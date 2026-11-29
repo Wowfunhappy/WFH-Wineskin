@@ -13796,9 +13796,37 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         }
         else
         {
+            const struct glsl_nvfp_program *nvfp = shader_glsl_nvfp_find(pshader, ps_id);
+            unsigned int replacement_id;
+            GLuint replacement;
             GLint link_status = GL_TRUE;
 
-            GL_EXTCALL(glLinkProgram(program_id));
+            if (nvfp && (replacement = shader_glsl_nvfp_carrier_copy(gl_info, nvfp, &replacement_id)))
+            {
+                GL_EXTCALL(glDetachShader(program_id, entry->nvfp_ps_id));
+                GL_EXTCALL(glAttachShader(program_id, replacement));
+                if (shader_glsl_nvfp_register(gl_info, program_id, nvfp, replacement_id))
+                {
+                    GLuint previous = entry->nvfp_ps_id;
+
+                    wined3d_nv_fastpath_register_program(entry->nvfp_id, NULL);
+                    entry->nvfp_ps_id = replacement;
+                    entry->nvfp_id = replacement_id;
+                    GL_EXTCALL(glLinkProgram(program_id));
+                    GL_EXTCALL(glDeleteShader(previous));
+                }
+                else
+                {
+                    GL_EXTCALL(glDetachShader(program_id, replacement));
+                    GL_EXTCALL(glAttachShader(program_id, entry->nvfp_ps_id));
+                    GL_EXTCALL(glDeleteShader(replacement));
+                    GL_EXTCALL(glLinkProgram(program_id));
+                }
+            }
+            else
+            {
+                GL_EXTCALL(glLinkProgram(program_id));
+            }
             shader_glsl_validate_link(gl_info, program_id);
             GL_EXTCALL(glGetProgramiv(program_id, GL_LINK_STATUS, &link_status));
             if ((entry->link_failed = !link_status))
@@ -14107,7 +14135,7 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
     context_gl->nvfp_base[idx][0] = (GLuint)va;
     context_gl->nvfp_base[idx][1] = (GLuint)(va >> 32);
     context_gl->nvfp_base[idx][2] = size > 0xffffffffu ? 0xffffffffu : (GLuint)size;
-    context_gl->nvfp_base[idx][3] = channels & 0xffu;
+    context_gl->nvfp_base[idx][3] = channels;
 }
 
 /* WINESKIN: uploads the recorded buffer unordered-access-view bases to the
@@ -14143,6 +14171,13 @@ void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl)
     else
         WARN_(d3d_nvfp)("No unsigned-integer uniform setter is loaded.\n");
     checkGLcall("upload nvfp_base");
+}
+
+bool wined3d_glsl_nvfp_program_active(const struct wined3d_context_gl *context_gl)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+
+    return ctx_data && ctx_data->glsl_program && ctx_data->glsl_program->nvfp_id;
 }
 
 /* WINESKIN: the uniforms of the samplers that read texture copies, for the program in use and the state's

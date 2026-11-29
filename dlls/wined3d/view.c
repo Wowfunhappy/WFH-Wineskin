@@ -1719,14 +1719,17 @@ static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl 
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_texture_gl *texture_gl;
     struct gl_texture *gl_texture;
-    unsigned int width, height, level, size;
+    unsigned int width, height, level, size, channels;
     UINT64 va = 0, resource_size = 0;
-    GLenum type;
+    GLenum format, type;
 
     if (!wined3d_glsl_nvfp_translate_enabled() || view_gl->v.resource->type != WINED3D_RTYPE_TEXTURE_2D
             || view_gl->gl_view.name || view_gl->v.desc.u.texture.layer_idx
-            || view_gl->v.desc.u.texture.layer_count != 1
-            || (view_gl->v.format->id != WINED3DFMT_R32_UINT && view_gl->v.format->id != WINED3DFMT_R32_SINT))
+            || view_gl->v.desc.u.texture.layer_count != 1)
+        return false;
+    channels = view_gl->v.format->component_count;
+    if ((channels != 1 && channels != 2 && channels != 4)
+            || view_gl->v.format->byte_count != channels * 4 || view_gl->v.format->red_size != 32)
         return false;
     texture_gl = wined3d_texture_gl(texture_from_resource(view_gl->v.resource));
     if (texture_gl->t.layer_count != 1)
@@ -1734,10 +1737,18 @@ static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl 
     level = view_gl->v.desc.u.texture.level_idx;
     width = wined3d_texture_get_level_width(&texture_gl->t, level);
     height = wined3d_texture_get_level_height(&texture_gl->t, level);
-    if (width > UINT_MAX / height / 4)
+    if (width > UINT_MAX / height / 4 / channels)
         return false;
-    size = width * height * 4;
-    type = view_gl->v.format->id == WINED3DFMT_R32_SINT ? GL_INT : GL_UNSIGNED_INT;
+    size = width * height * channels * 4;
+    format = channels == 1 ? GL_RED : channels == 2 ? GL_RG : GL_RGBA;
+    type = GL_FLOAT;
+    if (view_gl->v.format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
+    {
+        format = channels == 1 ? GL_RED_INTEGER : channels == 2 ? GL_RG_INTEGER : GL_RGBA_INTEGER;
+        type = view_gl->v.format->id == WINED3DFMT_R32_SINT
+                || view_gl->v.format->id == WINED3DFMT_R32G32_SINT
+                || view_gl->v.format->id == WINED3DFMT_R32G32B32A32_SINT ? GL_INT : GL_UNSIGNED_INT;
+    }
     if (!view_gl->nvfp_shadow_bo || view_gl->nvfp_shadow_size != size)
     {
         if (view_gl->nvfp_shadow_texture)
@@ -1759,14 +1770,14 @@ static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl 
     wined3d_context_gl_bind_texture(context_gl, texture_gl->target, gl_texture->name);
     wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, view_gl->nvfp_shadow_bo);
     context_gl->gl_info->gl_ops.gl.p_glGetTexImage(texture_gl->target,
-            level, GL_RED_INTEGER, type, NULL);
+            level, format, type, NULL);
     gl_info->gl_ops.gl.p_glFinish();
     wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
     wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view_gl->nvfp_shadow_texture);
     GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, view_gl->nvfp_shadow_bo));
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);
     if (wined3d_nv_fastpath_buffer_va(&va, &resource_size) && size <= resource_size)
-        wined3d_glsl_set_nvfp_base(context_gl, uav_idx, va, size, width);
+        wined3d_glsl_set_nvfp_base(context_gl, uav_idx, va, size, width | (channels << 16));
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
     checkGLcall("prepare NVIDIA texture UAV shadow");
     return va && size <= resource_size;
@@ -1897,15 +1908,16 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     unsigned int i, unit;
 
-    if (!shader || !gl_info->nv_fastpath || !wined3d_glsl_nvfp_translate_enabled())
+    if (!shader || !gl_info->nv_fastpath || !wined3d_glsl_nvfp_translate_enabled()
+            || !wined3d_glsl_nvfp_program_active(context_gl))
         return;
     for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
     {
         struct wined3d_unordered_access_view_gl *view_gl;
         struct wined3d_texture_gl *texture_gl;
         struct gl_texture *gl_texture;
-        unsigned int level;
-        GLenum type;
+        unsigned int channels, level;
+        GLenum format, type;
 
         if (!views[i] || !(shader->reg_maps.nvfp_texture_uav_mask & (1u << i)))
             continue;
@@ -1914,7 +1926,16 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
             continue;
         texture_gl = wined3d_texture_gl(texture_from_resource(view_gl->v.resource));
         level = view_gl->v.desc.u.texture.level_idx;
-        type = view_gl->v.format->id == WINED3DFMT_R32_SINT ? GL_INT : GL_UNSIGNED_INT;
+        channels = view_gl->v.format->component_count;
+        format = channels == 1 ? GL_RED : channels == 2 ? GL_RG : GL_RGBA;
+        type = GL_FLOAT;
+        if (view_gl->v.format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
+        {
+            format = channels == 1 ? GL_RED_INTEGER : channels == 2 ? GL_RG_INTEGER : GL_RGBA_INTEGER;
+            type = view_gl->v.format->id == WINED3DFMT_R32_SINT
+                    || view_gl->v.format->id == WINED3DFMT_R32G32_SINT
+                    || view_gl->v.format->id == WINED3DFMT_R32G32B32A32_SINT ? GL_INT : GL_UNSIGNED_INT;
+        }
         wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);
         wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, view_gl->nvfp_shadow_bo);
         GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
@@ -1930,7 +1951,7 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
         gl_info->gl_ops.gl.p_glTexSubImage2D(texture_gl->target, level, 0, 0,
                 wined3d_texture_get_level_width(&texture_gl->t, level),
                 wined3d_texture_get_level_height(&texture_gl->t, level),
-                GL_RED_INTEGER, type, NULL);
+                format, type, NULL);
         wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_UNPACK_BUFFER, 0);
         wined3d_texture_validate_location(&texture_gl->t, level, WINED3D_LOCATION_TEXTURE_RGB);
         wined3d_texture_invalidate_location(&texture_gl->t, level, ~WINED3D_LOCATION_TEXTURE_RGB);
