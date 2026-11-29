@@ -2659,6 +2659,12 @@ static void check_fbo_compat(struct wined3d_caps_gl_ctx *ctx, struct wined3d_for
                 }
             }
 
+            /* WINESKIN: A8 is stored as R8; generated pixel shaders map their
+             * alpha output to red. The raw GL probe above does not apply that
+             * mapping, but blending the mapped output is supported. */
+            if (format->f.id == WINED3DFMT_A8_UNORM && status == GL_FRAMEBUFFER_COMPLETE)
+                format->f.caps[type] |= WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING;
+
             if (gl_info->supported[EXT_PACKED_DEPTH_STENCIL])
             {
                 gl_info->fbo_ops.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
