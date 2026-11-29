@@ -187,6 +187,10 @@ struct ddraw_surface
     struct wined3d_rendertarget_view *wined3d_rtv;
     struct wined3d_private_store private_store;
     struct d3d_device *device1;
+    /* The scanout destination of a visible hardware-overlay surface. */
+    struct ddraw_surface *overlay_dst;
+    RECT overlay_src_rect;
+    RECT overlay_dst_rect;
 
     /* This implementation handles attaching surfaces to other surfaces */
     struct ddraw_surface *next_attached;

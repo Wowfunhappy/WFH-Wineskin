@@ -203,6 +203,25 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
     return DD_OK;
 }
 
+static HRESULT ddraw_surface_present_overlay(struct ddraw_surface *surface)
+{
+    struct ddraw_surface *dst = surface->overlay_dst;
+    HRESULT hr;
+
+    if (!dst)
+        return DD_OK;
+
+    hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
+            ddraw_surface_get_any_texture(dst, DDRAW_SURFACE_WRITE), dst->sub_resource_idx,
+            &surface->overlay_dst_rect, ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ),
+            surface->sub_resource_idx, &surface->overlay_src_rect, WINED3D_BLT_SYNCHRONOUS,
+            NULL, WINED3D_TEXF_LINEAR);
+    if (SUCCEEDED(hr) && dst->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
+        hr = ddraw_surface_update_frontbuffer(dst, &surface->overlay_dst_rect, FALSE, 0);
+
+    return hr;
+}
+
 /*****************************************************************************
  * IUnknown parts follow
  *****************************************************************************/
@@ -592,6 +611,12 @@ static void ddraw_surface_cleanup(struct ddraw_surface *surface)
     /* The refcount test shows that the palette is detached when the surface
      * is destroyed. */
     ddraw_surface_set_palette(surface, NULL);
+
+    LIST_FOR_EACH_ENTRY(surf, &surface->ddraw->surface_list, struct ddraw_surface, surface_list_entry)
+    {
+        if (surf->overlay_dst == surface)
+            surf->overlay_dst = NULL;
+    }
 
     /* Loop through all complex attached surfaces and destroy them.
      *
@@ -1304,6 +1329,8 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_Unlock(IDirectDrawSurface
     wined3d_mutex_lock();
     hr = wined3d_resource_unmap(wined3d_texture_get_resource
             (ddraw_surface_get_default_texture(surface, 0)), surface->sub_resource_idx);
+    if (SUCCEEDED(hr))
+        hr = ddraw_surface_present_overlay(surface);
     if (SUCCEEDED(hr) && surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
         hr = ddraw_surface_update_frontbuffer(surface, &surface->ddraw->primary_lock, FALSE, 0);
     wined3d_mutex_unlock();
@@ -1915,6 +1942,8 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_Blt(IDirectDrawSurface *i
 
     hr = ddraw_surface_blt_clipped(dst_impl, dst_rect, src_impl,
             src_rect, flags, fill_colour, fx ? &wined3d_fx : NULL, WINED3D_TEXF_LINEAR);
+    if (SUCCEEDED(hr))
+        hr = ddraw_surface_present_overlay(dst_impl);
 
     wined3d_mutex_unlock();
     switch(hr)
@@ -2622,7 +2651,8 @@ static HRESULT WINAPI ddraw_surface7_ReleaseDC(IDirectDrawSurface7 *iface, HDC h
             surface->sub_resource_idx, hdc)))
     {
         surface->dc = NULL;
-        if (surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
+        hr = ddraw_surface_present_overlay(surface);
+        if (SUCCEEDED(hr) && surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
             hr = ddraw_surface_update_frontbuffer(surface, NULL, FALSE, 0);
     }
     wined3d_mutex_unlock();
@@ -4076,8 +4106,6 @@ static HRESULT WINAPI ddraw_surface1_Restore(IDirectDrawSurface *iface)
  *  X:
  *  Y:
  *
- * Returns:
- *   DDERR_NOTAOVERLAYSURFACE, because we don't support overlays right now
  *****************************************************************************/
 static HRESULT WINAPI ddraw_surface7_SetOverlayPosition(IDirectDrawSurface7 *iface, LONG x, LONG y)
 {
@@ -4089,6 +4117,12 @@ static HRESULT WINAPI ddraw_surface7_SetOverlayPosition(IDirectDrawSurface7 *ifa
     wined3d_mutex_lock();
     hr = wined3d_texture_set_overlay_position(surface->wined3d_texture,
             surface->sub_resource_idx, x, y);
+    if (SUCCEEDED(hr) && surface->overlay_dst)
+    {
+        OffsetRect(&surface->overlay_dst_rect,
+                x - surface->overlay_dst_rect.left, y - surface->overlay_dst_rect.top);
+        hr = ddraw_surface_present_overlay(surface);
+    }
     wined3d_mutex_unlock();
 
     return hr;
@@ -4141,9 +4175,6 @@ static HRESULT WINAPI ddraw_surface1_SetOverlayPosition(IDirectDrawSurface *ifac
  *  DstRect: Place of the overlay
  *  Flags: some DDOVER_* flags
  *
- * Returns:
- *  DDERR_UNSUPPORTED, because we don't support overlays
- *
  *****************************************************************************/
 static HRESULT WINAPI ddraw_surface7_UpdateOverlay(IDirectDrawSurface7 *iface, RECT *src_rect,
         IDirectDrawSurface7 *dst_surface, RECT *dst_rect, DWORD flags, DDOVERLAYFX *fx)
@@ -4168,6 +4199,33 @@ static HRESULT WINAPI ddraw_surface7_UpdateOverlay(IDirectDrawSurface7 *iface, R
     }
     hr = wined3d_texture_update_overlay(src_impl->wined3d_texture, src_impl->sub_resource_idx,
             src_rect, dst_wined3d_texture, dst_sub_resource_idx, dst_rect, flags);
+    if (SUCCEEDED(hr))
+    {
+        if (flags & DDOVER_HIDE)
+        {
+            src_impl->overlay_dst = NULL;
+        }
+        else
+        {
+            if (src_rect)
+                src_impl->overlay_src_rect = *src_rect;
+            else
+                SetRect(&src_impl->overlay_src_rect, 0, 0,
+                        src_impl->surface_desc.dwWidth, src_impl->surface_desc.dwHeight);
+            if (dst_rect)
+                src_impl->overlay_dst_rect = *dst_rect;
+            else
+                SetRect(&src_impl->overlay_dst_rect, 0, 0,
+                        dst_impl->surface_desc.dwWidth, dst_impl->surface_desc.dwHeight);
+
+            if (src_impl->overlay_dst && src_impl->overlay_dst != dst_impl)
+                src_impl->overlay_dst = NULL;
+            if (flags & DDOVER_SHOW)
+                src_impl->overlay_dst = dst_impl;
+            if (src_impl->overlay_dst)
+                hr = ddraw_surface_present_overlay(src_impl);
+        }
+    }
     wined3d_mutex_unlock();
 
     return hr_ddraw_from_wined3d(hr);
@@ -4616,6 +4674,8 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurfac
                 ddraw_surface_get_any_texture(dst_impl, DDRAW_SURFACE_RW), dst_impl->sub_resource_idx, &dst_rect,
                 ddraw_surface_get_any_texture(src_impl,DDRAW_SURFACE_READ), src_impl->sub_resource_idx, src_rect,
                 flags, NULL, WINED3D_TEXF_POINT);
+    if (SUCCEEDED(hr))
+        hr = ddraw_surface_present_overlay(dst_impl);
     if (SUCCEEDED(hr) && (dst_impl->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE))
         hr = ddraw_surface_update_frontbuffer(dst_impl, &dst_rect, FALSE, 0);
     wined3d_mutex_unlock();
