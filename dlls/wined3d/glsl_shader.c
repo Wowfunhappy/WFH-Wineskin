@@ -9388,11 +9388,17 @@ static void shader_glsl_input_pack(const struct wined3d_shader *shader, struct w
             }
             else if (input->sysval_semantic == WINED3D_SV_VIEWPORT_ARRAY_INDEX && !semantic_idx)
             {
-                if (gl_info->supported[ARB_VIEWPORT_ARRAY])
+                if (gl_info->supported[ARB_FRAGMENT_LAYER_VIEWPORT])
                     shader_addline(buffer, "ps_in[%u]%s = intBitsToFloat(gl_ViewportIndex);\n",
                             input->register_idx, reg_mask);
                 else
-                    FIXME("ARB_viewport_array is not supported.\n");
+                    /* ARB_viewport_array exposes the geometry output but not
+                     * the fragment input. The geometry shader also writes
+                     * this register through the flat varying. */
+                    shader_addline(buffer, unroll ? "ps_in[%u]%s = %s%u%s;\n" : "ps_in[%u]%s = %s[%u]%s;\n",
+                            shader->u.ps.input_reg_map[input->register_idx], reg_mask,
+                            shader_glsl_shader_input_name(gl_info),
+                            shader->u.ps.input_reg_map[input->register_idx], reg_mask);
             }
             else
             {
