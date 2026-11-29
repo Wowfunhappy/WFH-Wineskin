@@ -4284,6 +4284,16 @@ void CDECL wined3d_device_context_copy_uav_counter(struct wined3d_device_context
     wined3d_device_context_unlock(context);
 }
 
+void CDECL wined3d_device_context_set_uav_counter(struct wined3d_device_context *context,
+        struct wined3d_unordered_access_view *uav, unsigned int value)
+{
+    TRACE("context %p, uav %p, value %#x.\n", context, uav, value);
+
+    wined3d_device_context_lock(context);
+    wined3d_device_context_emit_set_uav_counter(context, uav, value);
+    wined3d_device_context_unlock(context);
+}
+
 static bool resources_format_compatible(const struct wined3d_resource *src_resource,
         const struct wined3d_resource *dst_resource)
 {

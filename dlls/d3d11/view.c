@@ -2389,8 +2389,14 @@ static HRESULT STDMETHODCALLTYPE d3d11_unordered_access_view_SetPrivateData(ID3D
         REFGUID guid, UINT data_size, const void *data)
 {
     struct d3d11_unordered_access_view *view = impl_from_ID3D11UnorderedAccessView(iface);
+    struct d3d_device *device = impl_from_ID3D11Device5(view->device);
 
     TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
+
+    /* A UINT under this GUID sets the hidden structured-buffer counter. */
+    if (IsEqualGUID(guid, &GUID_WineD3D12GLUAVCounter) && data_size == sizeof(UINT) && data)
+        wined3d_device_context_set_uav_counter(device->immediate_context.wined3d_context,
+                view->wined3d_view, *(const UINT *)data);
 
     return d3d_set_private_data(&view->private_store, guid, data_size, data);
 }

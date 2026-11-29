@@ -142,6 +142,7 @@ enum wined3d_cs_op
     WINED3D_CS_OP_CLEAR_SYSMEM_TEXTURE,
     WINED3D_CS_OP_CLEAR_UNORDERED_ACCESS_VIEW,
     WINED3D_CS_OP_COPY_UAV_COUNTER,
+    WINED3D_CS_OP_SET_UAV_COUNTER,
     WINED3D_CS_OP_GENERATE_MIPMAPS,
     WINED3D_CS_OP_DECODE,
     WINED3D_CS_OP_EXECUTE_COMMAND_LIST,
@@ -535,6 +536,13 @@ struct wined3d_cs_copy_uav_counter
     struct wined3d_unordered_access_view *view;
 };
 
+struct wined3d_cs_set_uav_counter
+{
+    enum wined3d_cs_op opcode;
+    struct wined3d_unordered_access_view *view;
+    unsigned int value;
+};
+
 struct wined3d_cs_generate_mipmaps
 {
     enum wined3d_cs_op opcode;
@@ -643,6 +651,7 @@ static const char *debug_cs_op(enum wined3d_cs_op op)
         WINED3D_TO_STR(WINED3D_CS_OP_CLEAR_SYSMEM_TEXTURE);
         WINED3D_TO_STR(WINED3D_CS_OP_CLEAR_UNORDERED_ACCESS_VIEW);
         WINED3D_TO_STR(WINED3D_CS_OP_COPY_UAV_COUNTER);
+        WINED3D_TO_STR(WINED3D_CS_OP_SET_UAV_COUNTER);
         WINED3D_TO_STR(WINED3D_CS_OP_GENERATE_MIPMAPS);
         WINED3D_TO_STR(WINED3D_CS_OP_DECODE);
         WINED3D_TO_STR(WINED3D_CS_OP_EXECUTE_COMMAND_LIST);
@@ -3205,6 +3214,36 @@ void wined3d_device_context_emit_copy_uav_counter(struct wined3d_device_context 
     wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
+static void wined3d_cs_exec_set_uav_counter(struct wined3d_cs *cs, const void *data)
+{
+    const struct wined3d_cs_set_uav_counter *op = data;
+    struct wined3d_context *context;
+
+    context = context_acquire(cs->c.device, NULL, 0);
+    if (!wined3d_cl_set_uav_counter(wined3d_context_gl(context), op->view, op->value))
+    {
+        if (wined3d_cl_batch_uses_resource(cs->c.device, op->view->resource))
+            wined3d_cl_flush_batch(cs->c.device);
+        wined3d_unordered_access_view_set_counter(op->view, op->value);
+    }
+    context_release(context);
+}
+
+void wined3d_device_context_emit_set_uav_counter(struct wined3d_device_context *context,
+        struct wined3d_unordered_access_view *uav, unsigned int value)
+{
+    struct wined3d_cs_set_uav_counter *op;
+
+    op = wined3d_device_context_require_space(context, sizeof(*op), WINED3D_CS_QUEUE_DEFAULT);
+    op->opcode = WINED3D_CS_OP_SET_UAV_COUNTER;
+    op->view = uav;
+    op->value = value;
+
+    wined3d_device_context_reference_resource(context, uav->resource);
+
+    wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
+}
+
 static void wined3d_cs_exec_generate_mipmaps(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_generate_mipmaps *op = data;
@@ -3326,6 +3365,10 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
 
         /* wined3d_cs_exec_copy_uav_counter() copies in the batch, or enqueues it. */
         case WINED3D_CS_OP_COPY_UAV_COUNTER:
+            return;
+
+        /* wined3d_cs_exec_set_uav_counter() updates in the batch, or enqueues it. */
+        case WINED3D_CS_OP_SET_UAV_COUNTER:
             return;
 
         case WINED3D_CS_OP_DRAW:
@@ -3453,6 +3496,7 @@ static void (* const wined3d_cs_op_handlers[])(struct wined3d_cs *cs, const void
     /* WINED3D_CS_OP_CLEAR_SYSMEM_TEXTURE        */ wined3d_cs_exec_clear_sysmem_texture,
     /* WINED3D_CS_OP_CLEAR_UNORDERED_ACCESS_VIEW */ wined3d_cs_exec_clear_unordered_access_view,
     /* WINED3D_CS_OP_COPY_UAV_COUNTER            */ wined3d_cs_exec_copy_uav_counter,
+    /* WINED3D_CS_OP_SET_UAV_COUNTER             */ wined3d_cs_exec_set_uav_counter,
     /* WINED3D_CS_OP_GENERATE_MIPMAPS            */ wined3d_cs_exec_generate_mipmaps,
     /* WINED3D_CS_OP_DECODE                      */ wined3d_cs_exec_decode,
     /* WINED3D_CS_OP_EXECUTE_COMMAND_LIST        */ wined3d_cs_exec_execute_command_list,
@@ -4692,6 +4736,15 @@ static void wined3d_cs_packet_decref_objects(const struct wined3d_cs_packet *pac
             break;
         }
 
+        case WINED3D_CS_OP_SET_UAV_COUNTER:
+        {
+            struct wined3d_cs_set_uav_counter *op;
+
+            op = (struct wined3d_cs_set_uav_counter *)packet->data;
+            wined3d_unordered_access_view_decref(op->view);
+            break;
+        }
+
         case WINED3D_CS_OP_GENERATE_MIPMAPS:
         {
             struct wined3d_cs_generate_mipmaps *op;
@@ -4937,6 +4990,15 @@ static void wined3d_cs_packet_incref_objects(struct wined3d_cs_packet *packet)
 
             op = (struct wined3d_cs_copy_uav_counter *)packet->data;
             wined3d_buffer_incref(op->buffer);
+            wined3d_unordered_access_view_incref(op->view);
+            break;
+        }
+
+        case WINED3D_CS_OP_SET_UAV_COUNTER:
+        {
+            struct wined3d_cs_set_uav_counter *op;
+
+            op = (struct wined3d_cs_set_uav_counter *)packet->data;
             wined3d_unordered_access_view_incref(op->view);
             break;
         }

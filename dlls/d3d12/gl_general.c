@@ -1157,6 +1157,10 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                                 && d3d12_gl_buffer_alive(device, value.counter))
                         {
                             counts[b->slot] = counter_read(device, value.counter, value.counter_offset);
+                            if (counts[b->slot] == ~0u && FAILED(ID3D11UnorderedAccessView_SetPrivateData(
+                                    (ID3D11UnorderedAccessView *)object, &GUID_WineD3D12GLUAVCounter,
+                                    sizeof(counts[b->slot]), &counts[b->slot])))
+                                WARN("Failed to set UAV counter value %#x.\n", counts[b->slot]);
                             writes->counters[writes->counter_count] = value.counter;
                             writes->counter_offsets[writes->counter_count] = value.counter_offset;
                             writes->counter_views[writes->counter_count++] = object;

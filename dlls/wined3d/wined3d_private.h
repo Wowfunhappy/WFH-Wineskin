@@ -3958,6 +3958,8 @@ void wined3d_device_context_emit_clear_rendertarget_view(struct wined3d_device_c
 void wined3d_device_context_emit_copy_uav_counter(struct wined3d_device_context *context,
         struct wined3d_buffer *dst_buffer, unsigned int offset,
         struct wined3d_unordered_access_view *uav);
+void wined3d_device_context_emit_set_uav_counter(struct wined3d_device_context *context,
+        struct wined3d_unordered_access_view *uav, unsigned int value);
 void wined3d_device_context_emit_draw(struct wined3d_device_context *context,
         enum wined3d_primitive_type primitive_type, unsigned int patch_vertex_count, int base_vertex_idx,
         unsigned int start_idx, unsigned int index_count, unsigned int start_instance, unsigned int instance_count,
