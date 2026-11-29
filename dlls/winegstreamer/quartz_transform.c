@@ -670,6 +670,12 @@ static HRESULT handle_source_qc_notify(struct transform *filter, IBaseFilter *se
         return S_OK;
     }
 
+    /* A proportion of 1000 asks the upstream filter to keep every sample. Amstream reports the
+     * scheduler's small positive lateness with that proportion after every displayed frame; forwarding
+     * it as a GStreamer QoS event makes video decoders discard B-frames despite the keep-all request. */
+    if (q.Type == Famine && q.Proportion == 1000)
+        return S_OK;
+
     /* GST_QOS_TYPE_OVERFLOW is also used for buffers that arrive on time, but
      * DirectShow filters might use Famine, so check that there actually is an
      * underrun. */
