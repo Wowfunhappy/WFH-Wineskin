@@ -231,6 +231,7 @@ struct glsl_gs_program
     GLuint id;
 
     GLint pos_fixup_location;
+    GLint layer_pass_location;
 };
 
 struct glsl_ps_program
@@ -328,6 +329,7 @@ struct shader_glsl_ctx_priv
     const struct wined3d_gl_info *gl_info;
     const struct vs_compile_args    *cur_vs_args;
     const struct ds_compile_args    *cur_ds_args;
+    const struct gs_compile_args    *cur_gs_args;
     const struct ps_compile_args    *cur_ps_args;
     struct wined3d_string_buffer_list *string_buffers;
     /* WINESKIN: an OpenCL kernel is being generated (glsl_cl.h); set when
@@ -6634,7 +6636,11 @@ static void shader_glsl_emit(const struct wined3d_shader_instruction *ins)
     if (!priv->gl_info->supported[ARB_CLIP_CONTROL])
         shader_glsl_fixup_position(ins->ctx->buffer, reg_maps->viewport_array);
 
-    shader_addline(ins->ctx->buffer, "EmitVertex();\n");
+    if (priv->cur_gs_args && priv->cur_gs_args->layer_pass && reg_maps->render_target_array)
+        shader_addline(ins->ctx->buffer,
+                "if (wined3d_layer_value == wined3d_layer_pass) EmitVertex();\n");
+    else
+        shader_addline(ins->ctx->buffer, "EmitVertex();\n");
 }
 
 static void shader_glsl_break(const struct wined3d_shader_instruction *ins)
@@ -9713,7 +9719,8 @@ static void shader_glsl_setup_sm3_rasterizer_input(struct shader_glsl_priv *priv
         }
         else if (output->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX && !semantic_idx)
         {
-            shader_addline(buffer, "gl_Layer = floatBitsToInt(outputs[%u])%s;\n",
+            shader_addline(buffer, "wined3d_layer_value = floatBitsToInt(outputs[%u])%s;\n"
+                    "gl_Layer = wined3d_layer_value;\n",
                     output->register_idx, reg_mask);
         }
         else if (output->sysval_semantic == WINED3D_SV_VIEWPORT_ARRAY_INDEX && !semantic_idx)
@@ -11394,6 +11401,8 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
     shader_addline(buffer, "layout(%s) in;\n", input_type);
     shader_addline(buffer, "layout(%s, max_vertices = %u) out;\n", output_type, count);
     shader_addline(buffer, "in shader_in_out { vec4 reg[%u]; } shader_in[];\n", shader->limits->packed_input);
+    if (shader->reg_maps.render_target_array)
+        shader_addline(buffer, "int wined3d_layer_value;\n");
     if (!gl_info->supported[ARB_CLIP_CONTROL])
     {
         shader_addline(buffer, "uniform vec4 pos_fixup");
@@ -11479,6 +11488,7 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
 
     memset(&priv_ctx, 0, sizeof(priv_ctx));
     priv_ctx.gl_info = gl_info;
+    priv_ctx.cur_gs_args = args;
     priv_ctx.string_buffers = string_buffers;
 
     shader_glsl_add_version_declaration(buffer, gl_info);
@@ -11486,6 +11496,11 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
     shader_glsl_enable_extensions(buffer, gl_info);
 
     shader_generate_glsl_declarations(context_gl, buffer, shader, reg_maps, &priv_ctx);
+
+    if (reg_maps->render_target_array)
+        shader_addline(buffer, "int wined3d_layer_value;\n");
+    if (args->layer_pass)
+        shader_addline(buffer, "uniform int wined3d_layer_pass;\n");
 
     primitive_type = shader->u.gs.input_type ? shader->u.gs.input_type : args->primitive_type;
     shader_addline(buffer, "layout(%s", glsl_primitive_type_from_d3d(primitive_type));
@@ -13198,6 +13213,7 @@ static void shader_glsl_init_gs_uniform_locations(const struct wined3d_gl_info *
         struct shader_glsl_priv *priv, GLuint program_id, struct glsl_gs_program *gs)
 {
     gs->pos_fixup_location = GL_EXTCALL(glGetUniformLocation(program_id, "pos_fixup"));
+    gs->layer_pass_location = GL_EXTCALL(glGetUniformLocation(program_id, "wined3d_layer_pass"));
 }
 
 static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *gl_info,
@@ -13553,6 +13569,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         struct gs_compile_args args;
 
         find_gs_compile_args(state, gshader, &args, &context_gl->c);
+        args.layer_pass = context_gl->layered_mip_mode;
         gs_id = find_glsl_geometry_shader(context_gl, priv, gshader, &args);
     }
 
@@ -14114,6 +14131,19 @@ void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int
         return;
     GL_EXTCALL(glUniform2i(program->ps.uav_store_layer_location, layer, first_primitive));
     checkGLcall("glUniform2i");
+}
+
+void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int layer)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct glsl_shader_prog_link *program;
+
+    if (ctx_data && (program = ctx_data->glsl_program) && program->gs.layer_pass_location != -1)
+    {
+        GL_EXTCALL(glUniform1i(program->gs.layer_pass_location, layer));
+        checkGLcall("set layered mip pass");
+    }
 }
 
 /* WINESKIN: records a buffer unordered access view's GPU address and size in the

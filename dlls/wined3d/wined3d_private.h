@@ -1208,6 +1208,7 @@ struct wined3d_shader_reg_maps
     DWORD vocp           : 1;
     DWORD input_rel_addressing : 1;
     DWORD viewport_array : 1;
+    DWORD render_target_array : 1; /* WINESKIN: a rasterizer-stage output writes the array layer. */
     DWORD sample_mask    : 1;
     DWORD stencil_ref    : 1;
     DWORD sample_pos     : 1; /* WINESKIN */
@@ -1608,6 +1609,7 @@ struct gs_compile_args
     unsigned int output_count;
     enum wined3d_primitive_type primitive_type;
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
+    uint32_t layer_pass; /* WINESKIN: replay a nonzero-mip layered draw one layer at a time. */
 };
 
 struct wined3d_shader_backend_ops

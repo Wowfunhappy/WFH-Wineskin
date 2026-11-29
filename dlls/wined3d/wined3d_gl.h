@@ -827,6 +827,9 @@ struct wined3d_context_gl
     GLuint nvfp_dummy_rt;
     unsigned int nvfp_dummy_rt_width, nvfp_dummy_rt_height;
     bool ps_nvfp_dummy_rt;
+    /* WINESKIN: per-layer replay for layered colour targets at nonzero mips. */
+    bool layered_mip_mode, layered_mip_pass;
+    unsigned int layered_mip_layer;
     /* WINESKIN: each buffer unordered-access-view's base address, high word and
      * size, resolved while the view is bound and uploaded to the selected
      * program's nvfp_base[] after the draw's program is chosen
@@ -1720,6 +1723,7 @@ void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         enum wined3d_shader_type shader_type, unsigned int sampler_count, unsigned int uav_idx);
 void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int layer, int first_primitive);
+void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int layer);
 /* WINESKIN: see nv_fastpath.c. */
 void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,

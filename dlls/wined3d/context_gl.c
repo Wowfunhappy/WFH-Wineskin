@@ -3594,6 +3594,12 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         context_gl->blit_targets[i].layer_count = view_gl->v.layer_count;
         context_gl->blit_targets[i].depth_slice /* WINESKIN */
                 = wined3d_rendertarget_view_depth_slice(&view_gl->v);
+        if (context_gl->layered_mip_pass && view_gl->v.layer_count > 1)
+        {
+            const struct wined3d_texture *texture = texture_from_resource(view_gl->v.resource);
+            context_gl->blit_targets[i].sub_resource_idx += context_gl->layered_mip_layer * texture->level_count;
+            context_gl->blit_targets[i].layer_count = 1;
+        }
 
         if (!color_location)
             color_location = view_gl->v.resource->draw_binding;
@@ -4294,6 +4300,24 @@ static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *cont
     return has_fastpath_uav;
 }
 
+/* macOS routes a layered FBO at a nonzero mip to layer zero. Such a draw is
+ * replayed into one attached layer at a time, with the geometry shader
+ * emitting only vertices whose array index names that pass. */
+static bool wined3d_state_uses_layered_mip_pass(const struct wined3d_state *state)
+{
+    const struct wined3d_rendertarget_view *rtv = state->fb.render_targets[0];
+    const struct wined3d_shader *gs = state->shader[WINED3D_SHADER_TYPE_GEOMETRY];
+    unsigned int i;
+
+    if (!rtv || rtv->resource->type != WINED3D_RTYPE_TEXTURE_2D || state->fb.depth_stencil
+            || !gs || !gs->reg_maps.render_target_array || rtv->layer_count <= 1 || use_transform_feedback(state))
+        return false;
+    for (i = 1; i < ARRAY_SIZE(state->fb.render_targets); ++i)
+        if (state->fb.render_targets[i])
+            return false;
+    return rtv->sub_resource_idx % texture_from_resource(rtv->resource)->level_count != 0;
+}
+
 /* WINESKIN: the throwaway colour texture for a no-render-target fast-path draw,
  * grown to cover the viewport. Returns its GL name, or 0 on failure (the draw,
  * which has no other attachment, is then skipped). STATE_FRAMEBUFFER is invalidated
@@ -4385,6 +4409,13 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     uint32_t map;
 
     context->uses_fbo_attached_resources = 0;
+
+    if (wined3d_state_uses_layered_mip_pass(state) != context_gl->layered_mip_mode)
+    {
+        context_gl->layered_mip_mode = !context_gl->layered_mip_mode;
+        context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_GEOMETRY;
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+    }
 
     /* WINESKIN: a fast-path pixel shader that writes an unordered access
      * view with no render target of its own draws into a throwaway colour
@@ -5284,6 +5315,36 @@ static void wined3d_context_gl_draw_uav_store_layers(struct wined3d_context_gl *
     wined3d_unordered_access_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
 }
 
+/* Replays a draw into each physical layer; the geometry variant emits only
+ * the vertices whose retained D3D layer index names the current pass. */
+static bool wined3d_context_gl_draw_layered_mip(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, const struct wined3d_draw_parameters *parameters,
+        const void *idx_data, unsigned int idx_size)
+{
+    const struct wined3d_rendertarget_view *rtv = state->fb.render_targets[0];
+    unsigned int layer;
+
+    if (!context_gl->layered_mip_mode)
+        return false;
+    for (layer = 0; layer < rtv->layer_count; ++layer)
+    {
+        context_gl->layered_mip_pass = true;
+        context_gl->layered_mip_layer = layer;
+        context_state_fb(&context_gl->c, state, STATE_FRAMEBUFFER);
+        wined3d_glsl_set_layer_pass(context_gl, layer);
+        if (parameters->indirect)
+            wined3d_context_gl_draw_indirect(context_gl, state, &parameters->u.indirect, idx_size);
+        else
+            wined3d_context_gl_draw_primitive_arrays(context_gl, state, idx_data, idx_size,
+                    parameters->u.direct.base_vertex_idx, parameters->u.direct.start_idx,
+                    parameters->u.direct.index_count, parameters->u.direct.start_instance,
+                    parameters->u.direct.instance_count);
+    }
+    context_gl->layered_mip_pass = false;
+    context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
+    return true;
+}
+
 /* Routine common to the draw primitive and draw indexed primitive routines */
 void draw_primitive(struct wined3d_device *device, const struct wined3d_state *state,
         const struct wined3d_draw_parameters *parameters)
@@ -5504,17 +5565,20 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     if (wined3d_pipeline_emu_active(device))
         emu_part = wined3d_pipeline_emu_draw_begin(context_gl, state, parameters);
 
-    if (parameters->indirect)
-    {
-        wined3d_context_gl_draw_indirect(context_gl, state, &parameters->u.indirect, idx_size);
-    }
     /* WINESKIN: a stream output draw that writes nothing. */
-    else if (so_emu.active && so_emu.skip)
+    if (so_emu.active && so_emu.skip)
     {
     }
     else if (context_gl->ps_uav_store) /* WINESKIN */
     {
         wined3d_context_gl_draw_uav_store_layers(context_gl, state, parameters, idx_data, idx_size);
+    }
+    else if (wined3d_context_gl_draw_layered_mip(context_gl, state, parameters, idx_data, idx_size))
+    {
+    }
+    else if (parameters->indirect)
+    {
+        wined3d_context_gl_draw_indirect(context_gl, state, &parameters->u.indirect, idx_size);
     }
     else
     {

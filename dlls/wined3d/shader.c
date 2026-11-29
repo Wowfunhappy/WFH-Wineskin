@@ -1045,6 +1045,10 @@ static HRESULT shader_scan_output_signature(struct wined3d_shader *shader)
         {
             reg_maps->viewport_array = 1;
         }
+        else if (e->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX)
+        {
+            reg_maps->render_target_array = 1;
+        }
     }
 
     return WINED3D_OK;
@@ -3236,6 +3240,7 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     }
 
     init_interpolation_compile_args(args->interpolation_mode, pixel_shader, context->d3d_info);
+    args->layer_pass = false;
 }
 
 /* WINESKIN: a shader model 4+ shader may sample more (resource, sampler)
