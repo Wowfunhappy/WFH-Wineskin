@@ -1203,14 +1203,21 @@ static char *nvfp_resolve_body(const char *header, const char *body)
 static char *nvfp_substitute_body(const char *driver_text, const char *body)
 {
     size_t cap = strlen(driver_text) + strlen(body) + 64, len = 0;
+    const char *body_start = body, *body_option_end = NULL;
     const char *p = driver_text;
     char *out;
 
     if (!(out = malloc(cap)))
         return NULL;
+    if (!strncmp(body, "OPTION ", 7))
+    {
+        if ((body_option_end = strchr(body, '\n')))
+            body_start = body_option_end + 1;
+    }
 
     /* Keep the binding declarations and comments; drop TEMP lines, the body
-     * and END. */
+     * and END. An option from the translated body follows the program header,
+     * where the assembly grammar requires it. */
     while (*p)
     {
         const char *nl = strchr(p, '\n');
@@ -1224,12 +1231,20 @@ static char *nvfp_substitute_body(const char *driver_text, const char *body)
         {
             memcpy(out + len, p, linelen);
             len += linelen;
+            if (p[0] == '!' && body_option_end)
+            {
+                size_t option_len = body_option_end - body + 1;
+
+                memcpy(out + len, body, option_len);
+                len += option_len;
+                body_option_end = NULL;
+            }
         }
         p += linelen;
         if (!nl)
             break;
     }
-    len += snprintf(out + len, cap - len, "%s\nEND\n", body);
+    len += snprintf(out + len, cap - len, "%s\nEND\n", body_start);
     if (len >= cap - 1)
     {
         free(out);

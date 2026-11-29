@@ -1239,6 +1239,8 @@ bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
 
     if (!ctx.failed)
     {
+        if (shader->u.ps.force_early_depth_stencil)
+            shader_addline(buffer, "OPTION NV_early_fragment_tests;\n");
         if (ctx.temp_count)
         {
             shader_addline(buffer, "TEMP R0");
