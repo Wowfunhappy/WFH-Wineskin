@@ -1427,6 +1427,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
 
         if (context_gl->blit_vbo)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
+        GL_EXTCALL(glDeleteBuffers(ARRAY_SIZE(context_gl->converted_attrib_vbo),
+                context_gl->converted_attrib_vbo));
         if (context_gl->nvfp_dummy_rt) /* WINESKIN: nv_fastpath.c */
             gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->nvfp_dummy_rt);
         gl_info->gl_ops.gl.p_glDeleteTextures(ARRAY_SIZE(context_gl->nvfp_counter_tex),
@@ -5734,6 +5736,62 @@ static bool wined3d_context_gl_load_stride0_attrib(struct wined3d_context_gl *co
     return true;
 }
 
+static float wined3d_r11_float(unsigned int value, unsigned int mantissa_bits)
+{
+    unsigned int exponent = value >> mantissa_bits;
+    unsigned int mantissa = value & ((1u << mantissa_bits) - 1);
+
+    if (!exponent)
+        return ldexpf(mantissa, 1 - 15 - mantissa_bits);
+    if (exponent == 31)
+        return mantissa ? NAN : INFINITY;
+    return ldexpf((1u << mantissa_bits) + mantissa, exponent - 15 - mantissa_bits);
+}
+
+/* Converts an R11G11B10 vertex stream to RGBA32F because macOS lacks
+ * ARB_vertex_type_10f_11f_11f_rev. The converted VBO lives in the context;
+ * its contents are refreshed whenever vertex state is applied. */
+static GLuint wined3d_context_gl_load_r11g11b10_array(struct wined3d_context_gl *context_gl,
+        unsigned int attrib, const struct wined3d_stream_info_element *element,
+        const struct wined3d_stream_state *stream, const struct wined3d_state *state)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_buffer *buffer = stream->buffer;
+    ptrdiff_t offset;
+    unsigned int count, i;
+    const BYTE *src;
+    float *data;
+    GLuint vbo;
+
+    if (!buffer || !element->data.buffer_object || !element->stride)
+        return 0;
+    offset = (uintptr_t)element->data.addr;
+    offset += (ptrdiff_t)state->load_base_vertex_index * element->stride;
+    if (offset < 0 || (SIZE_T)offset + sizeof(uint32_t) > buffer->resource.size)
+        return 0;
+    count = 1 + (buffer->resource.size - offset - sizeof(uint32_t)) / element->stride;
+    if (!(data = malloc(count * 4 * sizeof(*data))))
+        return 0;
+    src = (const BYTE *)wined3d_buffer_load_sysmem(buffer, &context_gl->c) + offset;
+    for (i = 0; i < count; ++i, src += element->stride)
+    {
+        uint32_t value = *(const uint32_t *)src;
+
+        data[4 * i] = wined3d_r11_float(value & 0x7ff, 6);
+        data[4 * i + 1] = wined3d_r11_float((value >> 11) & 0x7ff, 6);
+        data[4 * i + 2] = wined3d_r11_float(value >> 22, 5);
+        data[4 * i + 3] = 1.0f;
+    }
+    if (!(vbo = context_gl->converted_attrib_vbo[attrib]))
+        GL_EXTCALL(glGenBuffers(1, &vbo));
+    context_gl->converted_attrib_vbo[attrib] = vbo;
+    GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, vbo));
+    GL_EXTCALL(glBufferData(GL_ARRAY_BUFFER, count * 4 * sizeof(*data), data, GL_STREAM_DRAW));
+    GL_EXTCALL(glVertexAttribPointer(attrib, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(*data), NULL));
+    free(data);
+    return vbo;
+}
+
 static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *context_gl,
         const struct wined3d_stream_info *stream_info, const struct wined3d_state *state)
 {
@@ -5803,6 +5861,24 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
         if (!format_gl->vtx_type && element->stride)
         {
             static unsigned int once;
+
+            if (format_gl->f.id == WINED3DFMT_R11G11B10_FLOAT && (!element->divisor
+                    || gl_info->supported[ARB_INSTANCED_ARRAYS])
+                    && (bo = wined3d_context_gl_load_r11g11b10_array(context_gl, i, element, stream, state)))
+            {
+                current_bo = bo;
+                if (gl_info->supported[ARB_INSTANCED_ARRAYS])
+                    GL_EXTCALL(glVertexAttribDivisor(i,
+                            element->instanced ? (element->divisor ? element->divisor : UINT_MAX) : 0));
+                context_gl->stale_attrib_pointers &= ~(1u << i);
+                if (!(context->numbered_array_mask & (1u << i)))
+                {
+                    GL_EXTCALL(glEnableVertexAttribArray(i));
+                    context->numbered_array_mask |= 1u << i;
+                }
+                context_gl->default_attrib_value_set &= ~(1u << i);
+                continue;
+            }
 
             if (!once++)
                 FIXME("Vertex arrays of format %s read as (0, 0, 0, 1).\n", debug_d3dformat(format_gl->f.id));

@@ -830,6 +830,7 @@ struct wined3d_context_gl
     /* WINESKIN: per-layer replay for layered colour targets at nonzero mips. */
     bool layered_mip_mode, layered_mip_pass;
     unsigned int layered_mip_layer;
+    GLuint converted_attrib_vbo[MAX_ATTRIBS]; /* WINESKIN: unsupported packed vertex formats as RGBA32F. */
     /* WINESKIN: each buffer unordered-access-view's base address, high word and
      * size, resolved while the view is bound and uploaded to the selected
      * program's nvfp_base[] after the draw's program is chosen
