@@ -1186,6 +1186,7 @@ struct wined3d_shader_reg_maps
      * program's end) would run a looped operation only once or drop one before
      * a discard; such a shader keeps the storeless path (nv_fastpath.c). */
     DWORD nvfp_flow_unsafe : 1;
+    uint32_t nvfp_texture_uav_mask; /* R32 2D views whose atomics use an NVIDIA shadow buffer. */
     uint32_t uav_store_layers;
 
     DWORD clip_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */

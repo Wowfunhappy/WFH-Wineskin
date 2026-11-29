@@ -4269,15 +4269,15 @@ static void context_gl_load_unordered_access_resources(struct wined3d_context_gl
     }
 }
 
-/* WINESKIN: whether this draw's pixel shader writes a buffer unordered access
- * view through the NVIDIA fast path (nv_fastpath.c) and has no render target or
+/* WINESKIN: whether this draw's pixel shader writes an unordered access view
+ * through the NVIDIA fast path (nv_fastpath.c) and has no render target or
  * depth buffer of its own: it needs a throwaway colour attachment so the
  * fragment stage runs (wined3d_context_gl_ensure_nvfp_dummy_rt). */
 static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
     const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
-    bool has_buffer_uav = false;
+    bool has_fastpath_uav = false;
     unsigned int i;
 
     if (!context_gl->gl_info->nv_fastpath || !ps)
@@ -4288,9 +4288,10 @@ static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *cont
         if (state->fb.render_targets[i])
             return false;
     for (i = 0; i < ARRAY_SIZE(ps->reg_maps.uav_resource_info); ++i)
-        if (ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER)
-            has_buffer_uav = true;
-    return has_buffer_uav;
+        if (ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
+                || (ps->reg_maps.nvfp_texture_uav_mask & (1u << i)))
+            has_fastpath_uav = true;
+    return has_fastpath_uav;
 }
 
 /* WINESKIN: the throwaway colour texture for a no-render-target fast-path draw,
@@ -4385,7 +4386,7 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
 
     context->uses_fbo_attached_resources = 0;
 
-    /* WINESKIN: a fast-path pixel shader that writes a buffer unordered access
+    /* WINESKIN: a fast-path pixel shader that writes an unordered access
      * view with no render target of its own draws into a throwaway colour
      * target (nv_fastpath.c), so the fragment stage runs. The flag follows the
      * draw; its change invalidates the framebuffer, which binds or drops that
@@ -5522,6 +5523,8 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
                 parameters->u.direct.index_count, parameters->u.direct.start_instance,
                 parameters->u.direct.instance_count);
     }
+    wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
+            state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
     if (emu_part) /* WINESKIN */
         wined3d_pipeline_emu_draw_end(context_gl, emu_part);
     if (so_emu.active) /* WINESKIN */

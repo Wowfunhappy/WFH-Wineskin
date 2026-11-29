@@ -4680,6 +4680,8 @@ struct wined3d_view_gl_destroy_ctx
     const struct wined3d_gl_view *gl_view;
     struct wined3d_bo_user *bo_user;
     struct wined3d_bo_gl *counter_bo;
+    GLuint extra_texture;
+    GLuint extra_buffer;
     void *object;
     struct wined3d_view_gl_destroy_ctx *free;
 };
@@ -4697,7 +4699,7 @@ static void wined3d_view_gl_destroy_object(void *object)
     device = ctx->device;
 
     counter_id = ctx->counter_bo ? ctx->counter_bo->id : 0;
-    if (ctx->gl_view->name || counter_id)
+    if (ctx->gl_view->name || counter_id || ctx->extra_texture || ctx->extra_buffer)
     {
         context = context_acquire(device, NULL, 0);
         gl_info = wined3d_context_gl(context)->gl_info;
@@ -4716,6 +4718,10 @@ static void wined3d_view_gl_destroy_object(void *object)
         }
         if (counter_id)
             wined3d_context_gl_destroy_bo(wined3d_context_gl(context), ctx->counter_bo);
+        if (ctx->extra_texture)
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->extra_texture);
+        if (ctx->extra_buffer)
+            GL_EXTCALL(glDeleteBuffers(1, &ctx->extra_buffer));
         checkGLcall("delete resources");
         context_release(context);
     }
@@ -4727,7 +4733,8 @@ static void wined3d_view_gl_destroy_object(void *object)
 }
 
 static void wined3d_view_gl_destroy(struct wined3d_device *device, const struct wined3d_gl_view *gl_view,
-        struct wined3d_bo_user *bo_user, struct wined3d_bo_gl *counter_bo, void *object)
+        struct wined3d_bo_user *bo_user, struct wined3d_bo_gl *counter_bo,
+        GLuint extra_texture, GLuint extra_buffer, void *object)
 {
     struct wined3d_view_gl_destroy_ctx *ctx, c;
 
@@ -4737,6 +4744,8 @@ static void wined3d_view_gl_destroy(struct wined3d_device *device, const struct 
     ctx->gl_view = gl_view;
     ctx->bo_user = bo_user;
     ctx->counter_bo = counter_bo;
+    ctx->extra_texture = extra_texture;
+    ctx->extra_buffer = extra_buffer;
     ctx->object = object;
     ctx->free = ctx != &c ? ctx : NULL;
 
@@ -4753,7 +4762,7 @@ static void adapter_gl_destroy_rendertarget_view(struct wined3d_rendertarget_vie
     TRACE("view_gl %p.\n", view_gl);
 
     wined3d_rendertarget_view_cleanup(&view_gl->v);
-    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, NULL, NULL, view_gl);
+    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, NULL, NULL, 0, 0, view_gl);
 }
 
 static HRESULT adapter_gl_create_shader_resource_view(const struct wined3d_view_desc *desc,
@@ -4790,7 +4799,7 @@ static void adapter_gl_destroy_shader_resource_view(struct wined3d_shader_resour
     TRACE("view_gl %p.\n", view_gl);
 
     wined3d_shader_resource_view_cleanup(&view_gl->v);
-    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, NULL, view_gl);
+    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, NULL, 0, 0, view_gl);
 }
 
 static HRESULT adapter_gl_create_unordered_access_view(const struct wined3d_view_desc *desc,
@@ -4827,7 +4836,8 @@ static void adapter_gl_destroy_unordered_access_view(struct wined3d_unordered_ac
     TRACE("view_gl %p.\n", view_gl);
 
     wined3d_unordered_access_view_cleanup(&view_gl->v);
-    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, &view_gl->counter_bo, view_gl);
+    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, &view_gl->counter_bo,
+            view_gl->nvfp_shadow_texture, view_gl->nvfp_shadow_bo, view_gl);
 }
 
 static HRESULT adapter_gl_create_video_decoder_output_view(const struct wined3d_view_desc *desc,

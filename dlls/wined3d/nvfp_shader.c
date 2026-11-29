@@ -179,6 +179,10 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             snprintf(out, size, "@NVFPIN%u@", reg->idx[0].offset);
             break;
 
+        case WINED3DSPR_COVERAGE:
+            snprintf(out, size, "fragment.samplemask");
+            break;
+
         case WINED3DSPR_OUTPUT:
         case WINED3DSPR_COLOROUT:
         {
@@ -538,6 +542,48 @@ static bool nvfp_buffer_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_re
     return true;
 }
 
+static void nvfp_word_index(struct nvfp_ctx *ctx, unsigned int uav,
+        const struct wined3d_shader_src_param *index, const struct wined3d_shader_src_param *offset,
+        unsigned int offset_component);
+
+static bool nvfp_atomic_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_register *reg, unsigned int *idx)
+{
+    enum wined3d_shader_resource_type type;
+
+    if (reg->type != WINED3DSPR_UAV || reg->idx[0].rel_addr || reg->idx[0].offset >= MAX_UNORDERED_ACCESS_VIEWS)
+    {
+        nvfp_fail(ctx, "invalid unordered access view");
+        return false;
+    }
+    *idx = reg->idx[0].offset;
+    type = ctx->reg_maps->uav_resource_info[*idx].type;
+    if (type != WINED3D_SHADER_RESOURCE_BUFFER && type != WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+    {
+        nvfp_fail(ctx, "atomic unordered access view type");
+        return false;
+    }
+    ctx->uses->uav_mask |= 1u << *idx;
+    if (type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+        ctx->uses->texture_mask |= 1u << *idx;
+    return true;
+}
+
+static void nvfp_atomic_word_index(struct nvfp_ctx *ctx, unsigned int uav, const char *base,
+        const struct wined3d_shader_src_param *index)
+{
+    char x[128], y[128];
+
+    if (ctx->reg_maps->uav_resource_info[uav].type != WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+    {
+        nvfp_word_index(ctx, uav, index, index, 1);
+        return;
+    }
+    nvfp_scratch(ctx, 3);
+    nvfp_src_scalar(ctx, x, sizeof(x), index, 0);
+    nvfp_src_scalar(ctx, y, sizeof(y), index, 1);
+    nvfp_line(ctx, "MUL.U NVT3.x, %s, %s.w;\nADD.U NVT3.x, NVT3.x, %s;\n", y, base, x);
+}
+
 /* Puts a view's word index in NVT3.x: for a raw view the byte offset (src.x)
  * divided by four, for a structured one index (src.x) * stride + offset (src.y)
  * in words (reg_maps keeps the stride in words), for a typed one (an atomic's
@@ -861,10 +907,10 @@ static void nvfp_atomic(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
     char base[32], data[128], value[128], result[128];
     unsigned int uav, t = nvfp_scratch(ctx, 5);
 
-    if (!nvfp_buffer_uav(ctx, &view->reg, &uav))
+    if (!nvfp_atomic_uav(ctx, &view->reg, &uav))
         return;
     snprintf(base, sizeof(base), "@NVFPUAV%u@", uav);
-    nvfp_word_index(ctx, uav, &ins->src[0], &ins->src[0], 1);
+    nvfp_atomic_word_index(ctx, uav, base, &ins->src[0]);
     nvfp_address(ctx, base, 0);
     nvfp_src_scalar(ctx, data, sizeof(data), &ins->src[1], 0);
     nvfp_scratch(ctx, 8);

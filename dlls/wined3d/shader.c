@@ -1174,6 +1174,21 @@ static void shader_track_uav_store(struct uav_store_tracker *tracker, struct win
     uint32_t value[4];
     uint8_t kind[4];
 
+    if (WINED3DSIH_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_ATOMIC_XOR)
+    {
+        idx = ins->dst[0].reg.idx[0].offset;
+        if (!ins->dst[0].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
+                && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+            reg_maps->nvfp_texture_uav_mask |= 1u << idx;
+    }
+    else if (WINED3DSIH_IMM_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR)
+    {
+        idx = ins->dst[1].reg.idx[0].offset;
+        if (!ins->dst[1].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
+                && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+            reg_maps->nvfp_texture_uav_mask |= 1u << idx;
+    }
+
     switch (ins->handler_idx)
     {
         case WINED3DSIH_DCL_INPUT_PS_SGV:

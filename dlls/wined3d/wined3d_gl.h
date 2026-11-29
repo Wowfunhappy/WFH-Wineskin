@@ -816,7 +816,7 @@ struct wined3d_context_gl
      * layer of the view they are drawn into. */
     bool ps_uav_store;
     unsigned int uav_store_layer;
-    /* WINESKIN: a draw whose pixel shader writes a buffer unordered access
+    /* WINESKIN: a draw whose pixel shader writes an unordered access
      * view through the NVIDIA fast path (nv_fastpath.c) with no render target
      * or depth buffer bound still needs a colour attachment for the fragment
      * stage to run. "nvfp_dummy_rt" is a throwaway GL colour texture, sized to
@@ -1463,6 +1463,9 @@ struct wined3d_unordered_access_view_gl
     struct wined3d_bo_user bo_user;
     struct wined3d_gl_view gl_view;
     struct wined3d_bo_gl counter_bo;
+    GLuint nvfp_shadow_bo;
+    GLuint nvfp_shadow_texture;
+    unsigned int nvfp_shadow_size;
 };
 
 static inline struct wined3d_unordered_access_view_gl *wined3d_unordered_access_view_gl(
@@ -1657,6 +1660,7 @@ bool wined3d_nv_fastpath_buffer_va(UINT64 *va, UINT64 *size);
 struct wined3d_nvfp_uses
 {
     uint32_t uav_mask;      /* views whose base, nvfp_base[i], the body reads */
+    uint32_t texture_mask;  /* texture views whose base addresses a linear shadow buffer */
     uint32_t counter_mask;  /* views whose counter base, nvfp_base[MAX_UNORDERED_ACCESS_VIEWS + i], it reads */
     uint32_t input_mask;    /* input registers it reads */
     unsigned int cb_count;
@@ -1723,6 +1727,8 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl);
 bool wined3d_glsl_nvfp_translate_enabled(void);
 void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_context_gl *context_gl,
+        const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
+void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
 const struct wined3d_cl_kernel *wined3d_glsl_get_cl_kernel(struct wined3d_context_gl *context_gl,
         struct wined3d_shader *shader, const struct wined3d_cl_kernel_key *key);
