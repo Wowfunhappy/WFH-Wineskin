@@ -1308,10 +1308,6 @@ static HRESULT validate_resource_desc(struct d3d12_gl_device *device, const D3D1
         if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D
                 || (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) return E_INVALIDARG;
-        /* WineD3D holds block-compressed textures whose top level is whole
-         * blocks only (D3D12_FEATURE_DATA_D3D12_OPTIONS8 reports no unaligned
-         * block textures). */
-        if (desc->Width % format->block_width || desc->Height % format->block_height) return E_INVALIDARG;
     }
     if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
     {
@@ -1398,8 +1394,7 @@ void d3d12_gl_footprints(const D3D12_RESOURCE_DESC *desc, UINT first, UINT count
             || (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT
             && desc->Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
             && desc->Alignment != D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT)) return;
-    if (format_compressed(format) && (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D
-            || desc->Width % format->block_width || desc->Height % format->block_height)) return;
+    if (format_compressed(format) && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) return;
     planes = format_plane_count(desc->Format);
     per_plane = plane_subresource_count(desc);
     if (first > per_plane * planes || count > per_plane * planes - first) return;
@@ -1529,6 +1524,7 @@ static UINT texture_bind_flags(struct d3d12_gl_device *device, const D3D12_RESOU
 static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_RESOURCE_DESC *desc,
         ID3D11Resource **out)
 {
+    const struct gl_format *format = get_format(desc->Format);
     const BOOL allow_view_casting = TRUE;
     HRESULT hr;
     *out = NULL;
@@ -1553,6 +1549,9 @@ static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_
         d.Format = desc->Format;
         d.Usage = D3D11_USAGE_DEFAULT;
         d.BindFlags = texture_bind_flags(device, desc);
+        if (format_compressed(format)
+                && (desc->Width % format->block_width || desc->Height % format->block_height))
+            d.MiscFlags |= D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS;
         hr = ID3D11Device_CreateTexture3D(device->d3d11_device, &d, NULL, (ID3D11Texture3D **)out);
     }
     else
@@ -1563,6 +1562,9 @@ static HRESULT create_d3d11_texture(struct d3d12_gl_device *device, const D3D12_
         d.MipLevels = d3d11_mip_count(desc);
         d.ArraySize = desc->DepthOrArraySize;
         d.MiscFlags = cube_capable_desc(desc) ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
+        if (format_compressed(format)
+                && (desc->Width % format->block_width || desc->Height % format->block_height))
+            d.MiscFlags |= D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS;
         d.Format = desc->Format;
         d.SampleDesc = desc->SampleDesc;
         d.Usage = D3D11_USAGE_DEFAULT;
@@ -2527,6 +2529,10 @@ static BOOL native_texture_copy(const struct copy_region *region)
     if (format_plane_count(region->src->desc.Format) > 1 && (texture_plane(region->src, region->src_sub)
             || texture_plane(region->dst, region->dst_sub))) return FALSE;
     if (src->typeless != dst->typeless) return FALSE;
+    if (format_compressed(src)
+            && (region->src_box.right - region->src_box.left != region->dst_box.right - region->dst_box.left
+            || region->src_box.bottom - region->src_box.top != region->dst_box.bottom - region->dst_box.top))
+        return FALSE;
     /* Depth and colour textures are different kinds of GL objects. */
     if (!!(src->flags & FORMAT_DEPTH) != !!(dst->flags & FORMAT_DEPTH)
             || !!resource_depth_storage(&region->src->desc) != !!resource_depth_storage(&region->dst->desc)) return FALSE;

@@ -472,7 +472,13 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
         case D3D12_FEATURE_D3D12_OPTIONS5: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5); break;
         case D3D12_FEATURE_D3D12_OPTIONS6: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6); break;
         case D3D12_FEATURE_D3D12_OPTIONS7: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7); break;
-        case D3D12_FEATURE_D3D12_OPTIONS8: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS8); break;
+        case D3D12_FEATURE_D3D12_OPTIONS8:
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS8 *data = feature_data;
+            if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
+            data->UnalignedBlockTexturesSupported = TRUE;
+            return S_OK;
+        }
         case D3D12_FEATURE_D3D12_OPTIONS9: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9); break;
         case D3D12_FEATURE_D3D12_OPTIONS10: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10); break;
         case D3D12_FEATURE_D3D12_OPTIONS11: zeroed_size = sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11); break;

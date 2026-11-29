@@ -981,6 +981,7 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
+    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS;
 
     if (wined3d_texture)
     {
@@ -1459,6 +1460,7 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
+    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS;
 
     wined3d_desc.resource_type = WINED3D_RTYPE_TEXTURE_3D;
     wined3d_desc.format = wined3dformat_from_dxgi_format(desc->Format);

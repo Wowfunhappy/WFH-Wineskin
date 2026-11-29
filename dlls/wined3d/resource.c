@@ -165,7 +165,7 @@ HRESULT resource_init(struct wined3d_resource *resource, struct wined3d_device *
 
     if (base_type != WINED3D_GL_RES_TYPE_COUNT
             && (format->attrs & (WINED3D_FORMAT_ATTR_BLOCKS | WINED3D_FORMAT_ATTR_BLOCKS_NO_VERIFY))
-            == WINED3D_FORMAT_ATTR_BLOCKS)
+            == WINED3D_FORMAT_ATTR_BLOCKS && !(usage & WINED3DUSAGE_WINESKIN_UNALIGNED_BLOCKS))
     {
         UINT width_mask = format->block_width - 1;
         UINT height_mask = format->block_height - 1;

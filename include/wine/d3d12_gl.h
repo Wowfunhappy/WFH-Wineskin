@@ -2,6 +2,8 @@
 #ifndef __WINE_D3D12_GL_H
 #define __WINE_D3D12_GL_H
 
+#define D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS 0x80000000u
+
 static const GUID IID_WineD3D12GLDevice =
         {0x5711a580, 0x2af7, 0x45d1, {0x9f, 0x89, 0x6d, 0x89, 0x87, 0xad, 0x84, 0x10}};
 static const GUID IID_WineD3D12GLResource =
