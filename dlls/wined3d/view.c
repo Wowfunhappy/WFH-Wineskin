@@ -1285,13 +1285,22 @@ static HRESULT wined3d_shader_resource_view_init(struct wined3d_shader_resource_
         const struct wined3d_view_desc *desc, struct wined3d_resource *resource,
         void *parent, const struct wined3d_parent_ops *parent_ops)
 {
+    BOOL allow_srgb_toggle = FALSE;
+
     view->refcount = 1;
     view->parent = parent;
     view->parent_ops = parent_ops;
 
     if (!(resource->bind_flags & WINED3D_BIND_SHADER_RESOURCE))
         return E_INVALIDARG;
-    if (!(view->format = validate_resource_view(desc, resource, FALSE, FALSE)))
+    /* WINESKIN: with WINED3D_VIEW_ALLOW_SRGB_TOGGLE, a texture stored for
+     * sRGB views (WINED3D_TEXTURE_WINESKIN_SRGB_VIEWS) is read through its
+     * format's sRGB or linear counterpart: the view chooses whether reads
+     * decode (wined3d_shader_resource_view_gl_apply_view()). */
+    if (resource->type != WINED3D_RTYPE_BUFFER && (desc->flags & WINED3D_VIEW_ALLOW_SRGB_TOGGLE)
+            && (texture_from_resource(resource)->flags & WINED3D_TEXTURE_WINESKIN_SRGB_VIEWS))
+        allow_srgb_toggle = TRUE;
+    if (!(view->format = validate_resource_view(desc, resource, FALSE, allow_srgb_toggle)))
         return E_INVALIDARG;
     view->desc = *desc;
 

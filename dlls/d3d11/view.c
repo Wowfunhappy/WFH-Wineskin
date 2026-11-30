@@ -2222,6 +2222,8 @@ static HRESULT d3d_shader_resource_view_init(struct d3d_shader_resource_view *vi
 {
     struct wined3d_resource *wined3d_resource;
     struct wined3d_view_desc wined3d_desc;
+    BOOL allow_srgb_toggle = FALSE;
+    UINT data_size = sizeof(allow_srgb_toggle);
     HRESULT hr;
 
     view->ID3D11ShaderResourceView_iface.lpVtbl = &d3d11_shader_resource_view_vtbl;
@@ -2251,6 +2253,11 @@ static HRESULT d3d_shader_resource_view_init(struct d3d_shader_resource_view *vi
         return E_FAIL;
     }
 
+    /* WINESKIN: a Direct3D 12 frontend texture is read through views of its
+     * format's sRGB counterpart too (GUID_WineD3D12GLViewCasting). */
+    if (SUCCEEDED(ID3D11Resource_GetPrivateData(resource, &GUID_WineD3D12GLViewCasting,
+            &data_size, &allow_srgb_toggle)) && allow_srgb_toggle)
+        wined3d_desc.flags |= WINED3D_VIEW_ALLOW_SRGB_TOGGLE;
     if (FAILED(hr = wined3d_shader_resource_view_create(&wined3d_desc, wined3d_resource,
             view, &d3d_shader_resource_view_wined3d_parent_ops, &view->wined3d_view)))
     {
