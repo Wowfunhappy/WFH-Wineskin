@@ -1713,74 +1713,250 @@ static bool nvfp_counters_enabled(void)
     return wined3d_glsl_nvfp_translate_enabled();
 }
 
-static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl *view_gl,
-        struct wined3d_context_gl *context_gl, unsigned int unit, unsigned int uav_idx)
+/* WINESKIN: the layout of a 2D texture view's linear shadow for the NVIDIA
+ * fast path (nvfp_prepare_texture_shadow()): one level of the texture, every
+ * layer, in the texture's own format of 1, 2 or 4 32-bit channels, as
+ * glGetTexImage() packs it. The view's base addresses its layer. */
+struct nvfp_shadow_layout
 {
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_texture_gl *texture_gl;
-    struct gl_texture *gl_texture;
-    unsigned int width, height, level, size, channels;
-    UINT64 va = 0, resource_size = 0;
+    unsigned int level, layer, width, height, channels;
+    unsigned int layer_size, size; /* in bytes */
     GLenum format, type;
+};
 
-    if (!wined3d_glsl_nvfp_translate_enabled() || view_gl->v.resource->type != WINED3D_RTYPE_TEXTURE_2D
-            || view_gl->gl_view.name || view_gl->v.desc.u.texture.layer_idx
-            || view_gl->v.desc.u.texture.layer_count != 1)
-        return false;
-    channels = view_gl->v.format->component_count;
-    if ((channels != 1 && channels != 2 && channels != 4)
-            || view_gl->v.format->byte_count != channels * 4 || view_gl->v.format->red_size != 32)
+static bool nvfp_texture_shadow_layout(const struct wined3d_unordered_access_view_gl *view_gl,
+        struct nvfp_shadow_layout *layout)
+{
+    const struct wined3d_format *format, *view_format = view_gl->v.format;
+    const struct wined3d_format_gl *format_gl;
+    struct wined3d_texture_gl *texture_gl;
+    unsigned int channels;
+    UINT64 size;
+
+    if (view_gl->v.resource->type != WINED3D_RTYPE_TEXTURE_2D || view_gl->v.desc.u.texture.layer_count != 1)
         return false;
     texture_gl = wined3d_texture_gl(texture_from_resource(view_gl->v.resource));
-    if (texture_gl->t.layer_count != 1)
+    if ((texture_gl->target != GL_TEXTURE_2D && texture_gl->target != GL_TEXTURE_2D_ARRAY)
+            || view_gl->v.desc.u.texture.level_idx >= texture_gl->t.level_count
+            || view_gl->v.desc.u.texture.layer_idx >= texture_gl->t.layer_count)
         return false;
-    level = view_gl->v.desc.u.texture.level_idx;
-    width = wined3d_texture_get_level_width(&texture_gl->t, level);
-    height = wined3d_texture_get_level_height(&texture_gl->t, level);
-    if (width > UINT_MAX / height / 4 / channels)
+    format = texture_gl->t.resource.format;
+    format_gl = wined3d_format_gl(format);
+    channels = format->component_count;
+    if ((channels != 1 && channels != 2 && channels != 4) || format->byte_count != channels * 4
+            || format->red_size != 32 || format->conv_byte_count || format->upload
+            || view_format->byte_count != format->byte_count || view_format->component_count != channels)
         return false;
-    size = width * height * channels * 4;
-    format = channels == 1 ? GL_RED : channels == 2 ? GL_RG : GL_RGBA;
-    type = GL_FLOAT;
-    if (view_gl->v.format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
+    switch (format_gl->format)
     {
-        format = channels == 1 ? GL_RED_INTEGER : channels == 2 ? GL_RG_INTEGER : GL_RGBA_INTEGER;
-        type = view_gl->v.format->id == WINED3DFMT_R32_SINT
-                || view_gl->v.format->id == WINED3DFMT_R32G32_SINT
-                || view_gl->v.format->id == WINED3DFMT_R32G32B32A32_SINT ? GL_INT : GL_UNSIGNED_INT;
+        case GL_RED:
+        case GL_RED_INTEGER:
+            if (channels != 1)
+                return false;
+            break;
+        case GL_RG:
+        case GL_RG_INTEGER:
+            if (channels != 2)
+                return false;
+            break;
+        case GL_RGBA:
+        case GL_RGBA_INTEGER:
+            if (channels != 4)
+                return false;
+            break;
+        default:
+            return false;
     }
-    if (!view_gl->nvfp_shadow_bo || view_gl->nvfp_shadow_size != size)
+    if (format_gl->type != GL_FLOAT && format_gl->type != GL_UNSIGNED_INT && format_gl->type != GL_INT)
+        return false;
+
+    layout->texture_gl = texture_gl;
+    layout->level = view_gl->v.desc.u.texture.level_idx;
+    layout->layer = view_gl->v.desc.u.texture.layer_idx;
+    layout->width = wined3d_texture_get_level_width(&texture_gl->t, layout->level);
+    layout->height = wined3d_texture_get_level_height(&texture_gl->t, layout->level);
+    layout->channels = channels;
+    /* The base's w has 14 bits for each of width - 1 and height - 1. */
+    if (layout->width > 16384 || layout->height > 16384)
+        return false;
+    size = (UINT64)layout->width * layout->height * channels * 4 * texture_gl->t.layer_count;
+    if (size > 0x7fff0000)
+        return false;
+    layout->layer_size = layout->width * layout->height * channels * 4;
+    layout->size = size;
+    layout->format = format_gl->format;
+    layout->type = format_gl->type;
+    return true;
+}
+
+/* WINESKIN: whether the NVIDIA fast path gives a texture view a linear shadow
+ * (nvfp_prepare_texture_shadow()), which a translated pixel shader needs to
+ * reach the view (ps_compile_args.nvfp_shadow_mask). */
+bool wined3d_unordered_access_view_gl_nvfp_shadowable(const struct wined3d_unordered_access_view *view)
+{
+    struct nvfp_shadow_layout layout;
+
+    return nvfp_texture_shadow_layout(CONTAINING_RECORD(view, struct wined3d_unordered_access_view_gl, v), &layout);
+}
+
+/* WINESKIN: a 4-byte copy within a view's shadow, from its start to the word
+ * after its texels. The draws' stores to the shadow go to its GPU address,
+ * which the driver doesn't see: to the driver a draw only reads the shadow (as
+ * the buffer texture that keeps it resident), and its own transfers from and
+ * to the shadow are reads and writes it orders only against what it sees.
+ * The copy is a write the driver orders after every earlier read of the
+ * buffer and before every later one, so it separates a draw from the
+ * transfers on either side of it. */
+static void nvfp_shadow_order(struct wined3d_unordered_access_view_gl *view_gl, struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, view_gl->nvfp_shadow_bo);
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, view_gl->nvfp_shadow_size, 4));
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
+}
+
+/* WINESKIN: makes a 2D texture view's linear shadow current for a draw whose
+ * translated pixel shader reaches view slot "slot" through it (nvfp_shader.c,
+ * nvfp_texel()): the fast path has no validated GPU address of a texture's own
+ * storage, so the shader reads and writes a buffer at its GPU address in
+ * place of the texture, and wined3d_context_gl_sync_nvfp_texture_uavs()
+ * writes it back after the draw. The shadow is read back from the texture
+ * only when the texture changed since the shadow was last in step with it
+ * (wined3d_texture.content_serial). The shadow's buffer texture goes to
+ * "unit", where the carrier reads it so the buffer is resident for the draw
+ * (shader_glsl_nvfp_translate()), and the slot's base to the view's layer of
+ * the shadow. Returns whether the base addresses the shadow; otherwise it
+ * stays zero and the shader accesses nothing through the slot. */
+static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl *view_gl,
+        struct wined3d_context_gl *context_gl, unsigned int unit, unsigned int slot)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct nvfp_shadow_layout layout;
+    UINT64 va = 0, resource_size = 0;
+    unsigned int w;
+
+    if (!nvfp_texture_shadow_layout(view_gl, &layout))
+        return false;
+    if (!view_gl->nvfp_shadow_bo || view_gl->nvfp_shadow_size != layout.size)
     {
         if (view_gl->nvfp_shadow_texture)
-            context_gl->gl_info->gl_ops.gl.p_glDeleteTextures(1, &view_gl->nvfp_shadow_texture);
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &view_gl->nvfp_shadow_texture);
         if (view_gl->nvfp_shadow_bo)
             GL_EXTCALL(glDeleteBuffers(1, &view_gl->nvfp_shadow_bo));
+        view_gl->nvfp_shadow_texture = 0;
+        view_gl->nvfp_shadow_loaded = false;
         GL_EXTCALL(glGenBuffers(1, &view_gl->nvfp_shadow_bo));
         wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, view_gl->nvfp_shadow_bo);
-        GL_EXTCALL(glBufferData(GL_PIXEL_PACK_BUFFER, size + 16, NULL, GL_DYNAMIC_DRAW));
-        wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);
-        wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, view_gl->nvfp_shadow_bo);
-        GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, size, 4));
+        GL_EXTCALL(glBufferData(GL_PIXEL_PACK_BUFFER, layout.size + 16, NULL, GL_DYNAMIC_DRAW));
+        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+        view_gl->nvfp_shadow_size = layout.size;
+        /* The driver makes the buffer's GPU resource for its first use, which
+         * the address lookup below looks for. */
+        nvfp_shadow_order(view_gl, context_gl);
         gl_info->gl_ops.gl.p_glFinish();
         gl_info->gl_ops.gl.p_glGenTextures(1, &view_gl->nvfp_shadow_texture);
-        view_gl->nvfp_shadow_size = size;
     }
-    gl_texture = wined3d_texture_gl_get_gl_texture(texture_gl, false);
-    wined3d_context_gl_active_texture(context_gl, context_gl->gl_info, unit);
-    wined3d_context_gl_bind_texture(context_gl, texture_gl->target, gl_texture->name);
-    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, view_gl->nvfp_shadow_bo);
-    context_gl->gl_info->gl_ops.gl.p_glGetTexImage(texture_gl->target,
-            level, format, type, NULL);
-    gl_info->gl_ops.gl.p_glFinish();
-    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+    wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+    if (!view_gl->nvfp_shadow_loaded || view_gl->nvfp_shadow_serial != layout.texture_gl->t.content_serial)
+    {
+        struct gl_texture *gl_texture = wined3d_texture_gl_get_gl_texture(layout.texture_gl, false);
+
+        wined3d_context_gl_bind_texture(context_gl, layout.texture_gl->target, gl_texture->name);
+        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, view_gl->nvfp_shadow_bo);
+        gl_info->gl_ops.gl.p_glGetTexImage(layout.texture_gl->target, layout.level, layout.format, layout.type, NULL);
+        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+        view_gl->nvfp_shadow_serial = layout.texture_gl->t.content_serial;
+        view_gl->nvfp_shadow_loaded = true;
+    }
+    else
+    {
+        /* The upload after the last draw through the shadow may still be
+         * reading it. */
+        nvfp_shadow_order(view_gl, context_gl);
+    }
     wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view_gl->nvfp_shadow_texture);
     GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, view_gl->nvfp_shadow_bo));
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);
-    if (wined3d_nv_fastpath_buffer_va(&va, &resource_size) && size <= resource_size)
-        wined3d_glsl_set_nvfp_base(context_gl, uav_idx, va, size, width | (channels << 16));
+    if (wined3d_nv_fastpath_buffer_va(&va, &resource_size) && va && layout.size <= resource_size)
+    {
+        w = (layout.width - 1) | (layout.height - 1) << 14 | (layout.channels == 1 ? 0 : layout.channels == 2 ? 1 : 2) << 28;
+        wined3d_glsl_set_nvfp_base(context_gl, slot, va + (UINT64)layout.layer * layout.layer_size,
+                layout.layer_size, w);
+    }
+    else
+    {
+        va = 0;
+    }
+    TRACE_(d3d_nvfp)("uav %u: shadow bo %u size %#x layer %u -> va %#llx resource size %#llx.\n", slot,
+            view_gl->nvfp_shadow_bo, layout.size, layout.layer, (unsigned long long)va,
+            (unsigned long long)resource_size);
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
     checkGLcall("prepare NVIDIA texture UAV shadow");
-    return va && size <= resource_size;
+    return !!va;
+}
+
+/* WINESKIN: whether two texture views name the same texels: one level and
+ * layer of one texture. */
+static bool nvfp_same_subresource(const struct wined3d_unordered_access_view *a,
+        const struct wined3d_unordered_access_view *b)
+{
+    return a->resource == b->resource && a->desc.u.texture.level_idx == b->desc.u.texture.level_idx
+            && a->desc.u.texture.layer_idx == b->desc.u.texture.layer_idx;
+}
+
+/* WINESKIN: prepares the linear shadows of the texture views a draw's pixel
+ * shader reaches through them (nvfp_prepare_texture_shadow()), once the
+ * draw's program is selected: only a translated program reads shadows, so
+ * nothing is prepared for any other (wined3d_glsl_nvfp_texture_views()).
+ * Views of one level and layer of a texture share the first one's shadow, so
+ * that the stores through each of them land in the one copy that is written
+ * back. context_gl->nvfp_shadow_draw_mask gets the slots whose shadows the
+ * program writes, for wined3d_context_gl_sync_nvfp_texture_uavs(). Context
+ * activation is done by the caller. */
+void wined3d_context_gl_prepare_nvfp_texture_uavs(struct wined3d_context_gl *context_gl,
+        const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    uint32_t mask, write_mask, prepared = 0;
+    unsigned int i, j, unit;
+
+    context_gl->nvfp_shadow_draw_mask = 0;
+    if (!shader || !gl_info->nv_fastpath)
+        return;
+    wined3d_glsl_nvfp_texture_views(context_gl, &mask, &write_mask);
+    while (mask)
+    {
+        struct wined3d_unordered_access_view_gl *view_gl;
+
+        i = wined3d_bit_scan(&mask);
+        if (!views[i] || (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
+                WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
+                MAX_UNORDERED_ACCESS_VIEWS + i)) == ~0u)
+            continue;
+        for (j = 0; j < i; ++j)
+            if ((prepared & (1u << j)) && nvfp_same_subresource(views[j], views[i]))
+                break;
+        if (j < i)
+        {
+            view_gl = wined3d_unordered_access_view_gl(views[j]);
+            wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+            wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view_gl->nvfp_shadow_texture);
+            memcpy(context_gl->nvfp_base[i], context_gl->nvfp_base[j], sizeof(context_gl->nvfp_base[i]));
+            if (write_mask & (1u << i))
+                context_gl->nvfp_shadow_draw_mask |= 1u << j;
+            continue;
+        }
+        view_gl = wined3d_unordered_access_view_gl(views[i]);
+        if (!nvfp_prepare_texture_shadow(view_gl, context_gl, unit, i))
+            continue;
+        prepared |= 1u << i;
+        if (write_mask & (1u << i))
+            context_gl->nvfp_shadow_draw_mask |= 1u << i;
+    }
 }
 
 /* WINESKIN: binds the unordered access views a graphics shader reads to their
@@ -1823,14 +1999,6 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
             wined3d_texture_gl_bind(texture_gl, context_gl, FALSE);
             wined3d_sampler_gl_bind(sampler_gl, unit, texture_gl, context_gl);
         }
-
-        if (gl_info->nv_fastpath && shader->reg_maps.shader_version.type == WINED3D_SHADER_TYPE_PIXEL
-                && view_gl->v.resource->type == WINED3D_RTYPE_TEXTURE_2D
-                && (shader->reg_maps.nvfp_texture_uav_mask & (1u << i))
-                && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
-                WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
-                MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
-            nvfp_prepare_texture_shadow(view_gl, context_gl, unit, i);
 
         /* WINESKIN: give the NVIDIA fast path this buffer view's GPU address so
          * a store or atomic the pixel shader runs addresses the right memory
@@ -1902,62 +2070,58 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
     checkGLcall("bind unordered access view textures");
 }
 
+/* WINESKIN: after a draw, writes the linear shadows its translated pixel
+ * shader wrote (context_gl->nvfp_shadow_draw_mask, set by
+ * wined3d_context_gl_prepare_nvfp_texture_uavs()) back to their views' level
+ * and layer of the texture, which then holds the draw's stores; the shadow
+ * stays in step with it. Nothing is written for a draw whose program the
+ * assembler hook did not translate: its shader stored nothing. Context
+ * activation is done by the caller. */
 void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    uint32_t mask = context_gl->nvfp_shadow_draw_mask;
     unsigned int i, unit;
 
-    if (!shader || !gl_info->nv_fastpath || !wined3d_glsl_nvfp_translate_enabled()
-            || !wined3d_glsl_nvfp_program_active(context_gl))
+    context_gl->nvfp_shadow_draw_mask = 0;
+    if (!mask || !shader || !wined3d_glsl_nvfp_program_active(context_gl))
         return;
-    for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
+    while (mask)
     {
         struct wined3d_unordered_access_view_gl *view_gl;
-        struct wined3d_texture_gl *texture_gl;
+        struct nvfp_shadow_layout layout;
         struct gl_texture *gl_texture;
-        unsigned int channels, level;
-        GLenum format, type;
+        unsigned int sub_resource_idx;
 
-        if (!views[i] || !(shader->reg_maps.nvfp_texture_uav_mask & (1u << i)))
-            continue;
-        view_gl = wined3d_unordered_access_view_gl(views[i]);
-        if (!view_gl->nvfp_shadow_bo || view_gl->gl_view.name)
-            continue;
-        texture_gl = wined3d_texture_gl(texture_from_resource(view_gl->v.resource));
-        level = view_gl->v.desc.u.texture.level_idx;
-        channels = view_gl->v.format->component_count;
-        format = channels == 1 ? GL_RED : channels == 2 ? GL_RG : GL_RGBA;
-        type = GL_FLOAT;
-        if (view_gl->v.format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
-        {
-            format = channels == 1 ? GL_RED_INTEGER : channels == 2 ? GL_RG_INTEGER : GL_RGBA_INTEGER;
-            type = view_gl->v.format->id == WINED3DFMT_R32_SINT
-                    || view_gl->v.format->id == WINED3DFMT_R32G32_SINT
-                    || view_gl->v.format->id == WINED3DFMT_R32G32B32A32_SINT ? GL_INT : GL_UNSIGNED_INT;
-        }
-        wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);
-        wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, view_gl->nvfp_shadow_bo);
-        GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-                0, view_gl->nvfp_shadow_size, 4));
-        if ((unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
+        i = wined3d_bit_scan(&mask);
+        if (!views[i] || (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
                 WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
                 MAX_UNORDERED_ACCESS_VIEWS + i)) == ~0u)
             continue;
-        gl_texture = wined3d_texture_gl_get_gl_texture(texture_gl, false);
+        view_gl = wined3d_unordered_access_view_gl(views[i]);
+        if (!view_gl->nvfp_shadow_bo || !nvfp_texture_shadow_layout(view_gl, &layout)
+                || view_gl->nvfp_shadow_size != layout.size)
+            continue;
+        /* The upload reads the shadow after the draw's stores. */
+        nvfp_shadow_order(view_gl, context_gl);
+        gl_texture = wined3d_texture_gl_get_gl_texture(layout.texture_gl, false);
         wined3d_context_gl_active_texture(context_gl, gl_info, unit);
-        wined3d_context_gl_bind_texture(context_gl, texture_gl->target, gl_texture->name);
+        wined3d_context_gl_bind_texture(context_gl, layout.texture_gl->target, gl_texture->name);
         wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_UNPACK_BUFFER, view_gl->nvfp_shadow_bo);
-        gl_info->gl_ops.gl.p_glTexSubImage2D(texture_gl->target, level, 0, 0,
-                wined3d_texture_get_level_width(&texture_gl->t, level),
-                wined3d_texture_get_level_height(&texture_gl->t, level),
-                format, type, NULL);
+        if (layout.texture_gl->target == GL_TEXTURE_2D_ARRAY)
+            GL_EXTCALL(glTexSubImage3D(layout.texture_gl->target, layout.level, 0, 0, layout.layer,
+                    layout.width, layout.height, 1, layout.format, layout.type,
+                    (const void *)(ULONG_PTR)((UINT64)layout.layer * layout.layer_size)));
+        else
+            gl_info->gl_ops.gl.p_glTexSubImage2D(layout.texture_gl->target, layout.level, 0, 0,
+                    layout.width, layout.height, layout.format, layout.type, NULL);
         wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_UNPACK_BUFFER, 0);
-        wined3d_texture_validate_location(&texture_gl->t, level, WINED3D_LOCATION_TEXTURE_RGB);
-        wined3d_texture_invalidate_location(&texture_gl->t, level, ~WINED3D_LOCATION_TEXTURE_RGB);
+        sub_resource_idx = layout.layer * layout.texture_gl->t.level_count + layout.level;
+        wined3d_texture_validate_location(&layout.texture_gl->t, sub_resource_idx, WINED3D_LOCATION_TEXTURE_RGB);
+        wined3d_texture_invalidate_location(&layout.texture_gl->t, sub_resource_idx, ~WINED3D_LOCATION_TEXTURE_RGB);
+        view_gl->nvfp_shadow_serial = layout.texture_gl->t.content_serial;
     }
-    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
-    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
     checkGLcall("sync NVIDIA texture UAV shadows");
 }
 

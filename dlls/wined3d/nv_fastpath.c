@@ -876,7 +876,7 @@ static char *nvfp_splice(const char *text)
 
 /* A translated body (nvfp_shader.c) arrives with its bindings as tokens the
  * PE side resolved to uniform locations when the program linked
- * (glsl_shader.c, shader_glsl_nvfp_register()). The driver's generated header
+ * (glsl_shader.c, shader_glsl_nvfp_resolve()). The driver's generated header
  * names each uniform it declares by location ("#var uint4 uniform11 : C11 :
  * c[11]"), as c[location], and each sampler's texture unit ("#var <type>
  * uniform<location> : TEXUNIT<n>"). So "@NVFPC<location>@" becomes
@@ -1194,30 +1194,48 @@ static char *nvfp_resolve_body(const char *header, const char *body)
     return out;
 }
 
+/* Appends to out the lines of body that are OPTION lines (options set) or the
+ * other lines (options clear); an appended OPTION line always ends in a
+ * newline. */
+static void nvfp_append_body_lines(char *out, size_t *len, const char *body, int options)
+{
+    const char *p = body;
+
+    while (*p)
+    {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p + 1) : strlen(p);
+
+        if (!strncmp(p, "OPTION ", 7) == !!options)
+        {
+            memcpy(out + *len, p, linelen);
+            *len += linelen;
+            if (options && !nl)
+                out[(*len)++] = '\n';
+        }
+        p += linelen;
+    }
+}
+
 /* Builds the program to assemble from the driver's generated text and a
  * translated, already-resolved body: the driver's binding declarations are
  * kept (so the program binds as the driver's did), its temporaries and its
  * body are dropped, and the translated body (which declares its own
- * temporaries) and a closing END are appended. Returns a newly malloc'd
- * string, or NULL. */
+ * temporaries) and a closing END are appended. The body's OPTION lines, which
+ * follow its input prologue, go right after the program header, where the
+ * assembly grammar requires them. Returns a newly malloc'd string, or NULL. */
 static char *nvfp_substitute_body(const char *driver_text, const char *body)
 {
     size_t cap = strlen(driver_text) + strlen(body) + 64, len = 0;
-    const char *body_start = body, *body_option_end = NULL;
     const char *p = driver_text;
+    int header_done = 0;
     char *out;
 
     if (!(out = malloc(cap)))
         return NULL;
-    if (!strncmp(body, "OPTION ", 7))
-    {
-        if ((body_option_end = strchr(body, '\n')))
-            body_start = body_option_end + 1;
-    }
 
     /* Keep the binding declarations and comments; drop TEMP lines, the body
-     * and END. An option from the translated body follows the program header,
-     * where the assembly grammar requires it. */
+     * and END. */
     while (*p)
     {
         const char *nl = strchr(p, '\n');
@@ -1231,20 +1249,25 @@ static char *nvfp_substitute_body(const char *driver_text, const char *body)
         {
             memcpy(out + len, p, linelen);
             len += linelen;
-            if (p[0] == '!' && body_option_end)
+            if (p[0] == '!' && !header_done)
             {
-                size_t option_len = body_option_end - body + 1;
-
-                memcpy(out + len, body, option_len);
-                len += option_len;
-                body_option_end = NULL;
+                if (!nl)
+                    out[len++] = '\n';
+                nvfp_append_body_lines(out, &len, body, 1);
+                header_done = 1;
             }
         }
         p += linelen;
         if (!nl)
             break;
     }
-    len += snprintf(out + len, cap - len, "%s\nEND\n", body_start);
+    if (!header_done)
+    {
+        free(out);
+        return NULL;
+    }
+    nvfp_append_body_lines(out, &len, body, 0);
+    len += snprintf(out + len, cap - len, "\nEND\n");
     if (len >= cap - 1)
     {
         free(out);
@@ -1262,6 +1285,7 @@ static char *nvfp_substitute_body(const char *driver_text, const char *body)
 static struct nvfp_program
 {
     uint32_t id;
+    int state; /* 0 not assembled yet, 1 the assembler took it, -1 the driver's own program runs */
     char *body; /* resolved against this program's own driver header on use */
 } nvfp_programs[NVFP_PROG_SLOTS];
 static unsigned int nvfp_program_count;
@@ -1279,6 +1303,7 @@ static void nvfp_program_remove_slot(unsigned int j)
     {
         nvfp_programs[j].body = NULL;
         nvfp_programs[j].id = 0;
+        nvfp_programs[j].state = 0;
         for (;;)
         {
             i = (i + 1) % NVFP_PROG_SLOTS;
@@ -1294,14 +1319,17 @@ static void nvfp_program_remove_slot(unsigned int j)
     }
 }
 
-/* Registers body for id, or with body NULL removes id's body. */
-static void nvfp_program_register(uint32_t id, const char *body)
+/* Registers body for id, or with body NULL removes id's body. Returns 0 when
+ * a body could not be registered: the registry is full or out of memory. */
+static int nvfp_program_register(uint32_t id, const char *body)
 {
+    static int warned;
     unsigned int j, n;
     char *copy = body ? strdup(body) : NULL;
+    int ret = !body;
 
     if (body && !copy)
-        return;
+        return 0;
     pthread_mutex_lock(&nvfp_prog_mutex);
     for (j = id % NVFP_PROG_SLOTS, n = 0; n < NVFP_PROG_SLOTS; ++n, j = (j + 1) % NVFP_PROG_SLOTS)
     {
@@ -1311,9 +1339,11 @@ static void nvfp_program_register(uint32_t id, const char *body)
             if (copy && nvfp_program_count < NVFP_PROG_SLOTS - 1)
             {
                 nvfp_programs[j].id = id;
+                nvfp_programs[j].state = 0;
                 nvfp_programs[j].body = copy;
                 copy = NULL;
                 ++nvfp_program_count;
+                ret = 1;
             }
             break;
         }
@@ -1323,7 +1353,9 @@ static void nvfp_program_register(uint32_t id, const char *body)
             {
                 free(nvfp_programs[j].body);
                 nvfp_programs[j].body = copy;
+                nvfp_programs[j].state = 0;
                 copy = NULL;
+                ret = 1;
             }
             else
             {
@@ -1334,7 +1366,10 @@ static void nvfp_program_register(uint32_t id, const char *body)
         }
     }
     pthread_mutex_unlock(&nvfp_prog_mutex);
+    if (copy && !warned++)
+        WARN("The translation registry is full; further programs keep the driver's code.\n");
     free(copy);
+    return ret;
 }
 
 /* Returns a newly malloc'd copy of the body registered for id, or NULL. */
@@ -1356,6 +1391,32 @@ static char *nvfp_program_lookup(uint32_t id)
     }
     pthread_mutex_unlock(&nvfp_prog_mutex);
     return body;
+}
+
+/* Records (state set) or reads (state NULL) whether the assembler took id's
+ * body the last time the driver assembled its program: 1 accepted, -1 not
+ * used (a token did not resolve or the assembler rejected it), 0 not
+ * assembled yet or not registered. */
+static int nvfp_program_state(uint32_t id, const int *state)
+{
+    unsigned int j, n;
+    int ret = 0;
+
+    pthread_mutex_lock(&nvfp_prog_mutex);
+    for (j = id % NVFP_PROG_SLOTS, n = 0; n < NVFP_PROG_SLOTS; ++n, j = (j + 1) % NVFP_PROG_SLOTS)
+    {
+        if (!nvfp_programs[j].body)
+            break;
+        if (nvfp_programs[j].id == id)
+        {
+            if (state)
+                nvfp_programs[j].state = *state;
+            ret = nvfp_programs[j].state;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&nvfp_prog_mutex);
+    return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1452,51 +1513,106 @@ static unsigned int nvfp_parse_output_write(const char *line, int *loc, int *is_
     return mask;
 }
 
+/* Whether only blanks follow p on its line. */
+static int nvfp_line_ends(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r')
+        ++p;
+    return *p == '\n' || !*p;
+}
+
+/* The temporary an instruction line writes and whether it writes any of the
+ * marker components y, z and w ("MOV.U R12.x, ..." writes only x). Returns
+ * the register number, or -1 for a line whose destination is no R register. */
+static int nvfp_temp_write(const char *line, int *writes_yzw)
+{
+    const char *dst = strchr(line, ' ');
+    unsigned int temp;
+    int n = 0;
+
+    *writes_yzw = 0;
+    if (!dst || sscanf(dst + 1, "R%u%n", &temp, &n) != 1 || n <= 0)
+        return -1;
+    dst += 1 + n;
+    if (*dst == ',' || *dst == ' ')
+    {
+        *writes_yzw = 1;
+        return (int)temp;
+    }
+    if (*dst != '.')
+        return -1;
+    for (++dst; *dst == 'x' || *dst == 'y' || *dst == 'z' || *dst == 'w'; ++dst)
+        if (*dst != 'x')
+            *writes_yzw = 1;
+    return (int)temp;
+}
+
 /* Finds a whole-program-substitution marker: an output whose final .w is the
  * constant NVFP_MAGIC | NVFP_FULLBODY; its final .z, also a constant, is the
  * registered body's id. A later non-constant write to a component cancels it.
- * Cg may build the marker's yzw in a temporary and move the vector to the
- * output at the end; a later write to that temporary cancels it too. */
+ * Cg may build the marker's yzw in a temporary of any number and move the
+ * whole temporary to the output; a write to that temporary's y, z or w in
+ * between cancels it too. Each pattern is matched up to the end of its line. */
+#define NVFP_MARKER_TEMPS 16
 static int nvfp_find_fullbody(const char *text, uint32_t *id)
 {
+    struct
+    {
+        unsigned int temp;
+        uint32_t id;
+    } temps[NVFP_MARKER_TEMPS];
     unsigned long values[8][4] = {{0}};
-    uint32_t temp_id[32] = {0};
-    uint32_t temp_valid = 0;
-    unsigned int have[8] = {0}, loc_count = 8, i;
+    unsigned int have[8] = {0}, loc_count = 8, temp_count = 0, i;
     const char *line = text;
     int depth = 0, l;
 
     for (; *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : line + strlen(line))
     {
         unsigned long v[4];
-        unsigned int mask, c;
-        int is_const;
-        unsigned int temp;
+        unsigned int mask, c, temp, loc;
         long marker_id, marker;
+        int is_const, writes_yzw, written, n = 0;
 
         if (nvfp_is_declaration(line, &depth))
             continue;
-        if (sscanf(line, "MOV.U R%u.yzw, {0, %li, %li, 0}.xxyz;", &temp, &marker_id, &marker) == 3
-                && temp < ARRAY_SIZE(temp_id) && ((uint32_t)marker & NVFP_MAGIC_MASK) == NVFP_MAGIC
+        if (sscanf(line, "MOV.U R%u.yzw, {0, %li, %li, 0}.xxyz;%n", &temp, &marker_id, &marker, &n) == 3
+                && n > 0 && nvfp_line_ends(line + n) && ((uint32_t)marker & NVFP_MAGIC_MASK) == NVFP_MAGIC
                 && ((uint32_t)marker & NVFP_KIND_MASK) == NVFP_FULLBODY)
         {
-            temp_id[temp] = marker_id;
-            temp_valid |= 1u << temp;
+            for (i = 0; i < temp_count; ++i)
+                if (temps[i].temp == temp)
+                    break;
+            if (i == temp_count && temp_count < ARRAY_SIZE(temps))
+                ++temp_count;
+            if (i < temp_count)
+            {
+                temps[i].temp = temp;
+                temps[i].id = (uint32_t)marker_id;
+            }
             continue;
         }
-        if (sscanf(line, "MOV.U result_color%*u, R%u;", &temp) == 1
-                && temp < ARRAY_SIZE(temp_id) && (temp_valid & (1u << temp)))
+        n = 0;
+        if (sscanf(line, "MOV.U result_color%u, R%u;%n", &loc, &temp, &n) == 2 && n > 0 && nvfp_line_ends(line + n))
         {
-            *id = temp_id[temp];
-            return 1;
+            for (i = 0; i < temp_count; ++i)
+            {
+                if (temps[i].temp == temp)
+                {
+                    *id = temps[i].id;
+                    return 1;
+                }
+            }
         }
+        if ((written = nvfp_temp_write(line, &writes_yzw)) >= 0 && writes_yzw)
         {
-            const char *dst = strchr(line, ' ');
-            int n = 0;
-
-            if (dst && sscanf(dst + 1, "R%u%n", &temp, &n) == 1 && n > 0
-                    && temp < ARRAY_SIZE(temp_id) && (dst[1 + n] == '.' || dst[1 + n] == ','))
-                temp_valid &= ~(1u << temp);
+            for (i = 0; i < temp_count; ++i)
+            {
+                if (temps[i].temp == (unsigned int)written)
+                {
+                    temps[i] = temps[--temp_count];
+                    break;
+                }
+            }
         }
         if (!(mask = nvfp_parse_output_write(line, &l, &is_const, v)) || l < 0 || l >= (int)loc_count)
             continue;
@@ -1567,6 +1683,7 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
             if (body)
             {
                 char *resolved = nvfp_resolve_body(text, body);
+                int state = -1;
 
                 free(body);
                 if (!resolved)
@@ -1586,10 +1703,15 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
                         nvfp_dump(text, full, r != NULL);
                         free(full);
                         if (r)
+                        {
+                            state = 1;
+                            nvfp_program_state(id, &state);
                             return r;
+                        }
                         WARN("Assembler rejected translated program; using the driver's.\n");
                     }
                 }
+                nvfp_program_state(id, &state);
             }
             else
             {
@@ -1944,8 +2066,15 @@ NTSTATUS nv_fastpath_register_program(void *args)
     struct wined3d_nv_fastpath_register_params *params = args;
     const char *body = (const char *)(uintptr_t)params->body;
 
-    if (nvfp_enabled)
-        nvfp_program_register(params->id, body);
+    params->ok = nvfp_enabled && nvfp_program_register(params->id, body);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS nv_fastpath_program_state(void *args)
+{
+    struct wined3d_nv_fastpath_state_params *params = args;
+
+    params->state = nvfp_enabled ? nvfp_program_state(params->id, NULL) : 0;
     return STATUS_SUCCESS;
 }
 

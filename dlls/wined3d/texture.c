@@ -1479,6 +1479,8 @@ HRESULT wined3d_texture_init(struct wined3d_texture *texture, const struct wined
         texture->flags |= WINED3D_TEXTURE_GET_DC;
     if (flags & WINED3D_TEXTURE_CREATE_DISCARD)
         texture->flags |= WINED3D_TEXTURE_DISCARD;
+    if (flags & WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS)
+        texture->flags |= WINED3D_TEXTURE_WINESKIN_SRGB_VIEWS;
     if (desc->usage & WINED3DUSAGE_GENERATE_MIPMAPS)
     {
         if (!(texture->resource.format_caps & WINED3D_FORMAT_CAP_GEN_MIPMAP))

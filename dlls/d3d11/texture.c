@@ -454,6 +454,7 @@ HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DE
     texture->ID3D10Texture1D_iface.lpVtbl = &d3d10_texture1d_vtbl;
     texture->refcount = 1;
     texture->desc = *desc;
+    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_PRIVATE;
     levels = desc->MipLevels ? desc->MipLevels : wined3d_log2i(desc->Width) + 1;
     texture->desc.MipLevels = levels;
 
@@ -981,7 +982,7 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
-    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS;
+    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_PRIVATE;
 
     if (wined3d_texture)
     {
@@ -1015,6 +1016,8 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
 
         if (desc->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
             flags |= WINED3D_TEXTURE_CREATE_GET_DC;
+        if (desc->MiscFlags & D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS)
+            flags |= WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS;
 
         if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
                 desc->ArraySize, levels, flags, (struct wined3d_sub_resource_data *)data,
@@ -1460,7 +1463,7 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
-    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS;
+    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_PRIVATE;
 
     wined3d_desc.resource_type = WINED3D_RTYPE_TEXTURE_3D;
     wined3d_desc.format = wined3dformat_from_dxgi_format(desc->Format);
@@ -1476,6 +1479,8 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
     wined3d_desc.size = 0;
 
     levels = desc->MipLevels ? desc->MipLevels : wined3d_log2i(max(max(desc->Width, desc->Height), desc->Depth)) + 1;
+    if (desc->MiscFlags & D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS)
+        flags |= WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS;
 
     if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
             1, levels, flags, (struct wined3d_sub_resource_data *)data, texture,

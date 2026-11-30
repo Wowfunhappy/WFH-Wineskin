@@ -19,6 +19,8 @@ struct gl_run_cache;
 struct gl_signal_worker;
 struct gl_upload_mirrors;
 struct gl_cpu_memory;
+struct gl_wrapped;
+struct gl_resolve;
 
 /* A stream-output statistics query between its Begin and End: the draws of its stream add to "data". */
 struct d3d12_gl_so_query
@@ -70,7 +72,44 @@ struct d3d12_gl_device
     /* Counts executions: CPU-visible memory is uploaded once per execution (gl_resource.c). */
     UINT64 upload_serial, next_memory_id;
     BOOL application_shader_cache_disabled;
+    /* What Direct3D 11 offers the frontend alone. */
+    IWineD3D11Frontend *d3d11_frontend;
+    /* What the frontend last set of the context's depth bounds and primitive restart, which the
+     * context's state blocks and ClearState() leave out of their reach; valid while the "known"
+     * flags are set. */
+    BOOL depth_bounds_supported, depth_bounds_known, depth_bounds_enable;
+    FLOAT depth_bounds_min, depth_bounds_max;
+    BOOL strip_cut_known, primitive_restart;
+    /* D3D11On12: once a D3D11On12 device exists, "on12" is set for good, the device lock also holds the
+     * wined3d lock, taken first, and the frontend replays queue work in "on12_state", its own Direct3D 11
+     * context state, leaving the application's to the application. "wrapped" lists the resources
+     * D3D11On12 wrapped. */
+    IWineD3D12GLOn12 IWineD3D12GLOn12_iface;
+    LONG on12;
+    ID3DDeviceContextState *on12_state;
+    struct gl_wrapped *wrapped;
+    /* Shaders, states and scratch textures of ResolveSubresourceRegion() (gl_resource.c). */
+    struct gl_resolve *resolve;
 };
+
+void d3d12_gl_device_lock_on12(struct d3d12_gl_device *);
+void d3d12_gl_device_unlock_on12(struct d3d12_gl_device *);
+/* The device lock: the device mutex, after the wined3d lock once D3D11On12 shares the context. */
+static inline void d3d12_gl_device_lock(struct d3d12_gl_device *device)
+{
+    if (!*(volatile LONG *)&device->on12)
+    {
+        EnterCriticalSection(&device->mutex);
+        if (!device->on12) return;
+        LeaveCriticalSection(&device->mutex);
+    }
+    d3d12_gl_device_lock_on12(device);
+}
+static inline void d3d12_gl_device_unlock(struct d3d12_gl_device *device)
+{
+    if (device->on12) d3d12_gl_device_unlock_on12(device);
+    else LeaveCriticalSection(&device->mutex);
+}
 
 void d3d12_gl_device_mark_removed_at(struct d3d12_gl_device *, HRESULT, const char *, unsigned int);
 #define d3d12_gl_device_mark_removed(device, reason) d3d12_gl_device_mark_removed_at(device, reason, __func__, __LINE__)
@@ -157,6 +196,7 @@ BOOL d3d12_gl_buffer_reference_identity(struct d3d12_gl_device *, const struct d
 BOOL d3d12_gl_buffer_reference_unchanged(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *,
         UINT64, UINT64, UINT64, UINT64 *);
 void d3d12_gl_run_cache_destroy(struct d3d12_gl_device *);
+void d3d12_gl_signal_worker_drain(struct d3d12_gl_device *);
 void d3d12_gl_signal_worker_stop(struct d3d12_gl_device *);
 void d3d12_gl_upload_mirrors_destroy(struct d3d12_gl_device *);
 BOOL d3d12_gl_pipeline_order_dependent(struct d3d12_gl_device *, ID3D12PipelineState *);
@@ -445,6 +485,8 @@ HRESULT d3d12_gl_pipeline_validate(struct d3d12_gl_device *, ID3D12PipelineState
 HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *, ID3D12PipelineState *);
 void d3d12_gl_set_strip_cut(struct d3d12_gl_device *, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
 void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *, BOOL, FLOAT, FLOAT);
+void d3d12_gl_clear_state(struct d3d12_gl_device *);
+void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *);
 BOOL d3d12_gl_pipeline_depth_bounds_enabled(ID3D12PipelineState *);
 HRESULT d3d12_gl_validate_draw(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
         D3D12_PRIMITIVE_TOPOLOGY);
@@ -469,6 +511,19 @@ HRESULT d3d12_gl_private_set_name(const void *owner, const WCHAR *name);
 void d3d12_gl_private_destroy(const void *owner);
 HRESULT d3d12_gl_resolve_subresource(struct d3d12_gl_device *, ID3D12Resource *, UINT, ID3D12Resource *, UINT,
         DXGI_FORMAT, BOOL);
+HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *, ID3D12Resource *, UINT, UINT, UINT, ID3D12Resource *, UINT,
+        const D3D12_RECT *, DXGI_FORMAT, D3D12_RESOLVE_MODE, BOOL);
+void d3d12_gl_resolve_destroy(struct d3d12_gl_device *);
+HRESULT d3d12_gl_dsv_read_only(struct d3d12_gl_device *, ID3D11DepthStencilView *, D3D12_RENDER_PASS_FLAGS,
+        ID3D11DepthStencilView **);
+/* D3D11On12 (gl_device.c, gl_queue.c, gl_resource.c). */
+ID3DDeviceContextState *d3d12_gl_on12_enter(struct d3d12_gl_device *);
+void d3d12_gl_on12_leave(struct d3d12_gl_device *, ID3DDeviceContextState *);
+HRESULT d3d12_gl_queue_attach_on12(struct d3d12_gl_device *, IUnknown *);
+BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *);
+HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *, IUnknown *, const D3D11_RESOURCE_FLAGS *, REFIID, void **);
+void d3d12_gl_wrapped_written(struct d3d12_gl_device *, ID3D11Resource *const *, UINT);
+void d3d12_gl_wrapped_destroy(struct d3d12_gl_device *);
 HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *, ID3D12Resource *, ID3D12Resource *, BOOL);
 HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *, const D3D12_HEAP_DESC *, REFIID, void **);
 HRESULT d3d12_gl_existing_heap_create(struct d3d12_gl_device *, void *, SIZE_T, BOOL, REFIID, void **);

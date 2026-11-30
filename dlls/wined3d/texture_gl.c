@@ -122,7 +122,8 @@ static bool clear_targets_have_integer(unsigned int rt_count, const struct wined
 
     for (i = 0; i < rt_count; ++i)
         if (fb->render_targets[i] && ((fb->render_targets[i]->format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
-                || clear_target_reinterprets(fb->render_targets[i]))) /* WINESKIN */
+                || clear_target_reinterprets(fb->render_targets[i]) /* WINESKIN */
+                || wined3d_rendertarget_view_alpha_swizzle(fb->render_targets[i]))) /* WINESKIN */
             return true;
     return false;
 }
@@ -226,6 +227,14 @@ static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsi
             clear_buffer_bits(gl_info, i, &storage, bits);
             continue;
         }
+        /* WINESKIN: see wined3d_rendertarget_view_alpha_swizzle(). */
+        if (wined3d_rendertarget_view_alpha_swizzle(rtv))
+        {
+            const float alpha_f[] = {colour->a, colour->a, colour->a, colour->a};
+
+            GL_EXTCALL(glClearBufferfv(GL_COLOR, i, alpha_f));
+            continue;
+        }
         if (!(format->attrs & WINED3D_FORMAT_ATTR_INTEGER))
         {
             GL_EXTCALL(glClearBufferfv(GL_COLOR, i, colour_f));
@@ -242,8 +251,9 @@ static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsi
 }
 
 /* WINESKIN: without texture views a view is attached as one layer (or depth slice) or as all of the texture's
- * layers; a view of some of them, more than one, clears one layer at a time. This gives that view's layer
- * count, 0 for a view that is attached as it is. */
+ * layers; a view of some of them, more than one, clears one layer at a time. So does a view of all of them at
+ * a nonzero mip: macOS clears only the first layer of a layered attachment there. This gives that view's
+ * layer count, 0 for a view that is attached as it is. */
 static unsigned int clear_view_split_layers(struct wined3d_rendertarget_view *view)
 {
     struct wined3d_texture *texture;
@@ -255,7 +265,7 @@ static unsigned int clear_view_split_layers(struct wined3d_rendertarget_view *vi
     texture = texture_from_resource(view->resource);
     total = view->resource->type == WINED3D_RTYPE_TEXTURE_3D
             ? wined3d_texture_get_level_depth(texture, view->desc.u.texture.level_idx) : texture->layer_count;
-    if (!view->desc.u.texture.layer_idx && view->layer_count >= total)
+    if (!view->desc.u.texture.layer_idx && view->layer_count >= total && !view->desc.u.texture.level_idx)
         return 0;
     return view->layer_count;
 }

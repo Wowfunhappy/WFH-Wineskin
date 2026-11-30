@@ -574,6 +574,7 @@ struct d3d_device
     IUnknown IUnknown_inner;
     ID3D11Device5 ID3D11Device5_iface;
     ID3D11On12Device2 ID3D11On12Device2_iface;
+    IWineD3D11Frontend IWineD3D11Frontend_iface;
     ID3D10Device1 ID3D10Device1_iface;
     ID3D10Multithread ID3D10Multithread_iface;
     IWineDXGIDeviceParent IWineDXGIDeviceParent_iface;
@@ -626,7 +627,6 @@ static inline struct d3d_device *impl_from_ID3D10Device(ID3D10Device1 *iface)
 }
 
 void d3d_device_init(struct d3d_device *device, void *outer_unknown);
-void d3d11_device_set_on12_parent(ID3D11Device *, IUnknown *);
 
 struct d3d_video_decoder
 {

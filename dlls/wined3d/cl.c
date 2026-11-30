@@ -2340,6 +2340,7 @@ static NTSTATUS va_unsupported(void *args)
 extern NTSTATUS nv_fastpath_init(void *args);
 extern NTSTATUS nv_fastpath_buffer_va(void *args);
 extern NTSTATUS nv_fastpath_register_program(void *args);
+extern NTSTATUS nv_fastpath_program_state(void *args);
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
@@ -2360,6 +2361,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     [unix_nv_fastpath_init] = nv_fastpath_init,
     [unix_nv_fastpath_buffer_va] = nv_fastpath_buffer_va,
     [unix_nv_fastpath_register_program] = nv_fastpath_register_program,
+    [unix_nv_fastpath_program_state] = nv_fastpath_program_state,
 };
 
 /* The parameter structures hold no pointer-sized fields. */
@@ -2382,6 +2384,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     [unix_nv_fastpath_init] = nv_fastpath_init,
     [unix_nv_fastpath_buffer_va] = nv_fastpath_buffer_va,
     [unix_nv_fastpath_register_program] = nv_fastpath_register_program,
+    [unix_nv_fastpath_program_state] = nv_fastpath_program_state,
 };
 
 #endif

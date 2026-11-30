@@ -167,6 +167,7 @@ void wined3d_stream_info_from_declaration(struct wined3d_stream_info *stream_inf
 
     stream_info->use_map = 0;
     stream_info->swizzle_map = 0;
+    stream_info->r11g11b10_map = 0; /* WINESKIN */
     stream_info->position_transformed = 0;
 
     if (!declaration)
@@ -249,6 +250,10 @@ void wined3d_stream_info_from_declaration(struct wined3d_stream_info *stream_inf
             {
                 stream_info->swizzle_map |= 1u << idx;
             }
+            /* WINESKIN: see wined3d_stream_info.r11g11b10_map. */
+            if (d3d_info->r11g11b10_vertex_unpack && use_vshader
+                    && element->format->id == WINED3DFMT_R11G11B10_FLOAT)
+                stream_info->r11g11b10_map |= 1u << idx;
             stream_info->use_map |= 1u << idx;
         }
     }
@@ -260,10 +265,14 @@ void context_update_stream_info(struct wined3d_context *context, const struct wi
     struct wined3d_stream_info *stream_info = &context->stream_info;
     const struct wined3d_d3d_info *d3d_info = context->d3d_info;
     DWORD prev_all_vbo = stream_info->all_vbo;
+    DWORD prev_r11g11b10_map = stream_info->r11g11b10_map; /* WINESKIN */
     unsigned int i;
     uint32_t map;
 
     wined3d_stream_info_from_declaration(stream_info, state, d3d_info);
+    /* WINESKIN: the vertex shader variant follows the elements it unpacks (vs_compile_args.r11g11b10_map). */
+    if (stream_info->r11g11b10_map != prev_r11g11b10_map)
+        context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_VERTEX;
 
     stream_info->all_vbo = 1;
     map = stream_info->use_map;

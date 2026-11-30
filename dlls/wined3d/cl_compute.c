@@ -139,14 +139,28 @@ bool wined3d_nv_fastpath_buffer_va(UINT64 *va, UINT64 *size)
 }
 
 /* WINESKIN: registers a translated NV_gpu_program5 body for the assembler hook
- * to substitute for the driver's program of the same id (nv_fastpath.c). */
-void wined3d_nv_fastpath_register_program(unsigned int id, const char *body)
+ * to substitute for the driver's program of the same id, or with body NULL
+ * removes it (nv_fastpath.c). Returns false when the body is not registered. */
+bool wined3d_nv_fastpath_register_program(unsigned int id, const char *body)
 {
     struct wined3d_nv_fastpath_register_params params = {0};
 
     params.id = id;
     params.body = (UINT64)(ULONG_PTR)body;
-    WINE_UNIX_CALL(unix_nv_fastpath_register_program, &params);
+    return !WINE_UNIX_CALL(unix_nv_fastpath_register_program, &params) && params.ok;
+}
+
+/* WINESKIN: whether the assembler hook used the body registered for id the
+ * last time the driver assembled its program: 1 it did, -1 the driver's own
+ * program runs, 0 not known yet (nv_fastpath.c). */
+int wined3d_nv_fastpath_program_state(unsigned int id)
+{
+    struct wined3d_nv_fastpath_state_params params = {0};
+
+    params.id = id;
+    if (WINE_UNIX_CALL(unix_nv_fastpath_program_state, &params))
+        return 0;
+    return params.state;
 }
 
 /* The WINED3D_CL_CAP_* of the device; 0 before wined3d_cl_available() has

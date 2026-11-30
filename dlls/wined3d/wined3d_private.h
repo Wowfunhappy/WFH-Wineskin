@@ -231,6 +231,9 @@ struct wined3d_d3d_info
     uint32_t uav_store_targets : 1; /* WINESKIN: see wined3d_state_uses_uav_store(). */
     uint32_t simple_instancing : 1;
     uint32_t min_max_filtering : 1;
+    uint32_t logic_op : 1; /* WINESKIN: output-merger logic operations */
+    uint32_t tir_gs : 1; /* WINESKIN: target-independent rasterization, see wined3d_state_forced_samples(). */
+    uint32_t forced_sample_count_one : 1; /* WINESKIN: see state_multisample(). */
     uint32_t stencil_export : 1;
     /* If zero, only conditional NPOT textures are supported, via
      * WINED3D_GL_NORMALIZED_TEXRECT. */
@@ -238,6 +241,7 @@ struct wined3d_d3d_info
     uint32_t draw_base_vertex_offset : 1;
     uint32_t vertex_id_base_vertex : 1; /* WINESKIN: the shader's vertex ID counts the base vertex of an indexed draw */
     uint32_t vertex_bgra : 1;
+    uint32_t r11g11b10_vertex_unpack : 1; /* WINESKIN: see wined3d_stream_info.r11g11b10_map. */
     uint32_t texture_swizzle : 1;
     uint32_t srgb_read_control : 1;
     uint32_t srgb_write_control : 1;
@@ -1186,7 +1190,10 @@ struct wined3d_shader_reg_maps
      * program's end) would run a looped operation only once or drop one before
      * a discard; such a shader keeps the storeless path (nv_fastpath.c). */
     DWORD nvfp_flow_unsafe : 1;
-    uint32_t nvfp_texture_uav_mask; /* 32-bit 2D views whose operations use an NVIDIA shadow buffer. */
+    /* WINESKIN: the 2D texture views of the pixel shader's typed loads and
+     * stores and atomics, which the NVIDIA fast path's translator reaches
+     * through linear shadows (view.c, nvfp_prepare_texture_shadow()). */
+    uint32_t nvfp_texture_uav_mask;
     uint32_t uav_store_layers;
 
     DWORD clip_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */
@@ -1564,14 +1571,23 @@ struct ps_compile_args
     DWORD uav_store : 1;
     /* WINESKIN: the shader reads the primitive ID, and no geometry shader writes it. */
     DWORD primitive_id : 1;
-    DWORD padding : 10;
+    /* WINESKIN: the forced sample count the shader computes coverage for, as its base-2
+     * logarithm (wined3d_state_forced_samples()); 0 when not emulated. */
+    DWORD forced_samples : 3;
+    /* WINESKIN: the rasterizer state forces a sample count of 1: SV_Coverage
+     * is that of the pixel centre's one sample. */
+    DWORD forced_sample_one : 1;
+    DWORD padding : 6;
     /* WINESKIN: for a shader with more samplers than the stage has texture
      * units, 1 + the sampler map entry each entry shares a unit with (itself
      * when it has its own); zeroes otherwise. */
     uint8_t sampler_alias[WINED3D_MAX_SAMPLER_ALIASES];
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
-    uint16_t pool_padding;
+    /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
+     * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). */
+    uint8_t nvfp_shadow_mask;
+    uint8_t pool_padding;
 };
 
 enum fog_src_type
@@ -1584,6 +1600,7 @@ enum fog_src_type
 struct vs_compile_args
 {
     DWORD swizzle_map;   /* MAX_ATTRIBS, 32 */
+    DWORD r11g11b10_map; /* WINESKIN: MAX_ATTRIBS, see wined3d_stream_info.r11g11b10_map */
     unsigned int next_shader_input_count;
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
     BYTE fog_src;
@@ -1610,6 +1627,7 @@ struct gs_compile_args
     enum wined3d_primitive_type primitive_type;
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
     uint32_t layer_pass; /* WINESKIN: replay a nonzero-mip layered draw one layer at a time. */
+    uint32_t forced_samples; /* WINESKIN: see wined3d_state_forced_samples(). */
 };
 
 struct wined3d_shader_backend_ops
@@ -1744,6 +1762,9 @@ struct wined3d_stream_info
     DWORD all_vbo : 1;
     DWORD swizzle_map; /* MAX_ATTRIBS, 32 */
     DWORD use_map; /* MAX_ATTRIBS, 32 */
+    /* WINESKIN: the R11G11B10_FLOAT elements, where d3d_info.r11g11b10_vertex_unpack is set: each is read as
+     * one unsigned integer that the vertex shader unpacks (vs_compile_args.r11g11b10_map). */
+    DWORD r11g11b10_map; /* MAX_ATTRIBS, 32 */
 };
 
 void wined3d_stream_info_from_declaration(struct wined3d_stream_info *stream_info,
@@ -2772,7 +2793,8 @@ struct ffp_frag_settings
     unsigned char pointsprite : 1;
     unsigned char flatshading : 1;
     unsigned char alpha_test_func : 3;
-    unsigned char padding : 2;
+    unsigned char rt_alpha_swizzle : 1; /* WINESKIN: see wined3d_rendertarget_view_alpha_swizzle(). */
+    unsigned char padding : 1;
 };
 
 struct ffp_frag_desc
@@ -3567,6 +3589,7 @@ struct wined3d_texture_ops
 #define WINED3D_TEXTURE_DISCARD             0x00002000
 #define WINED3D_TEXTURE_GET_DC              0x00004000
 #define WINED3D_TEXTURE_DOWNLOADABLE        0x00010000
+#define WINED3D_TEXTURE_WINESKIN_SRGB_VIEWS 0x00020000
 
 #define WINED3D_TEXTURE_ASYNC_COLOR_KEY     0x00000001
 
@@ -4565,6 +4588,10 @@ struct wined3d_shader
      * passes its primitives through, and the command stream binds it while the
      * application binds no geometry shader (wined3d_cs_exec_set_shader). */
     struct wined3d_shader *layer_gs;
+    /* WINESKIN: the geometry shader without a function that a vertex or domain
+     * shader without a layer_gs gets for target-independent rasterization
+     * (wined3d_shader_get_tir_gs()). */
+    struct wined3d_shader *tir_gs;
 
     union
     {
@@ -4589,6 +4616,8 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
         const struct wined3d_context *context);
 /* WINESKIN */
 bool wined3d_state_uses_coverage_test(const struct wined3d_state *state);
+unsigned int wined3d_state_forced_samples(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
+struct wined3d_shader *wined3d_shader_get_tir_gs(struct wined3d_shader *shader);
 bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 /* WINESKIN */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
@@ -4953,6 +4982,15 @@ static inline BOOL needs_srgb_write(const struct wined3d_d3d_info *d3d_info,
     return (!(d3d_info->wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL)
             || state->extra_ps_args.srgb_write)
             && fb->render_targets[0] && fb->render_targets[0]->format_caps & WINED3D_FORMAT_CAP_SRGB_WRITE;
+}
+
+/* WINESKIN: an A8_UNORM target stored in a format whose one channel is red.
+ * Pixel shaders write their alpha output to every component of it
+ * (ps_compile_args.rt_alpha_swizzle), clears write the clear colour's alpha,
+ * and its blend is Direct3D's alpha blend (ffp_gl.c). */
+static inline bool wined3d_rendertarget_view_alpha_swizzle(const struct wined3d_rendertarget_view *view)
+{
+    return view && view->format->id == WINED3DFMT_A8_UNORM && !is_identity_fixup(view->format->color_fixup);
 }
 
 static inline BOOL can_use_texture_swizzle(const struct wined3d_d3d_info *d3d_info, const struct wined3d_format *format)

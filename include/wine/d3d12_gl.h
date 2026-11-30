@@ -1,13 +1,16 @@
-/* Private identities shared by the D3D12 GL frontend and D3D11On12. */
+/* Private interfaces and identities shared by the D3D12 GL frontend, Direct3D 11 and D3D11On12. */
 #ifndef __WINE_D3D12_GL_H
 #define __WINE_D3D12_GL_H
 
-#define D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS 0x80000000u
+#include "d3d11on12.h"
 
-static const GUID IID_WineD3D12GLDevice =
-        {0x5711a580, 0x2af7, 0x45d1, {0x9f, 0x89, 0x6d, 0x89, 0x87, 0xad, 0x84, 0x10}};
-static const GUID IID_WineD3D12GLResource =
-        {0x4017492e, 0x2d10, 0x4e04, {0xa4, 0x7a, 0x7f, 0xd0, 0x56, 0xa5, 0x9e, 0x26}};
+/* Misc flags of textures the frontend creates through IWineD3D11Frontend::CreateTexture(); Direct3D 11's own
+ * entry points reject them. UNALIGNED_BLOCKS: block-compressed levels of any size. SRGB_VIEWS: storage that
+ * views of the format and of its sRGB counterpart both read and write as their formats say. */
+#define D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS 0x80000000u
+#define D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS       0x40000000u
+#define D3D11_RESOURCE_MISC_WINE_PRIVATE (D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS | D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS)
+
 static const GUID GUID_WineD3D12GLViewCasting =
         {0xe07b9e8c, 0xaf45, 0x4e2f, {0xb5, 0x36, 0x15, 0x93, 0x6f, 0x75, 0x73, 0x92}};
 static const GUID GUID_WineD3D12GLUAVCounter =
@@ -19,6 +22,60 @@ struct wine_d3d12_gl_depth_bounds
 {
     BOOL enable;
     FLOAT min, max;
+};
+
+/* What Direct3D 11 offers the frontend alone, through QueryInterface() of the Direct3D 11 device. */
+static const GUID IID_IWineD3D11Frontend =
+        {0x6fa00ff0, 0x50db, 0x40fc, {0xa0, 0x0c, 0x85, 0xe1, 0x40, 0x4b, 0x9a, 0x28}};
+
+typedef struct IWineD3D11Frontend IWineD3D11Frontend;
+typedef struct IWineD3D11FrontendVtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWineD3D11Frontend *iface, REFIID iid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IWineD3D11Frontend *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(IWineD3D11Frontend *iface);
+    /* A texture of "dimension" described by "desc" (a D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC or
+     * D3D11_TEXTURE3D_DESC), whose MiscFlags may hold D3D11_RESOURCE_MISC_WINE_* flags. */
+    HRESULT (STDMETHODCALLTYPE *CreateTexture)(IWineD3D11Frontend *iface, D3D11_RESOURCE_DIMENSION dimension,
+            const void *desc, const D3D11_SUBRESOURCE_DATA *data, ID3D11Resource **texture);
+    /* Whether the bounds set under GUID_WineD3D12GLDepthBounds are tested. */
+    BOOL (STDMETHODCALLTYPE *DepthBoundsSupported)(IWineD3D11Frontend *iface);
+    /* The Direct3D 12 device ID3D11On12Device::GetD3D12Device() gives, not referenced; NULL once it is
+     * destroyed. */
+    void (STDMETHODCALLTYPE *SetOn12Device)(IWineD3D11Frontend *iface, IUnknown *device);
+} IWineD3D11FrontendVtbl;
+struct IWineD3D11Frontend
+{
+    const IWineD3D11FrontendVtbl *lpVtbl;
+};
+
+/* D3D11On12 over the frontend, through QueryInterface() of the frontend's Direct3D 12 device. */
+static const GUID IID_IWineD3D12GLOn12 =
+        {0x8b533830, 0x84ce, 0x4d67, {0x8e, 0xe5, 0x45, 0xbb, 0x3b, 0x40, 0x01, 0x8f}};
+
+typedef struct IWineD3D12GLOn12 IWineD3D12GLOn12;
+typedef struct IWineD3D12GLOn12Vtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWineD3D12GLOn12 *iface, REFIID iid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IWineD3D12GLOn12 *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(IWineD3D12GLOn12 *iface);
+    /* Gives Direct3D 11 work its place among the work of "queues", the device's direct queues, and returns
+     * the device's Direct3D 11 device. */
+    HRESULT (STDMETHODCALLTYPE *Attach)(IWineD3D12GLOn12 *iface, IUnknown *const *queues, UINT queue_count,
+            ID3D11Device **device);
+    /* The Direct3D 11 resource of a resource of the device, for Direct3D 11 uses "flags" names. */
+    HRESULT (STDMETHODCALLTYPE *WrapResource)(IWineD3D12GLOn12 *iface, IUnknown *resource,
+            const D3D11_RESOURCE_FLAGS *flags, REFIID iid, void **out);
+    /* Direct3D 11 work on "resources" follows the work the attached queues hold back. */
+    void (STDMETHODCALLTYPE *AcquireResources)(IWineD3D12GLOn12 *iface, ID3D11Resource *const *resources,
+            UINT count);
+    /* Direct3D 12 work that follows sees what Direct3D 11 wrote to "resources". */
+    void (STDMETHODCALLTYPE *ReleaseResources)(IWineD3D12GLOn12 *iface, ID3D11Resource *const *resources,
+            UINT count);
+} IWineD3D12GLOn12Vtbl;
+struct IWineD3D12GLOn12
+{
+    const IWineD3D12GLOn12Vtbl *lpVtbl;
 };
 
 #endif

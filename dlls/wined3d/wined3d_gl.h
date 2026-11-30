@@ -812,6 +812,7 @@ struct wined3d_context_gl
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
      * ps_compile_args). */
     bool ps_coverage_test;
+    unsigned int forced_samples; /* WINESKIN: see wined3d_state_forced_samples(). */
     /* WINESKIN: the pixel shader's stores are its colour output (wined3d_state_uses_uav_store), and the
      * layer of the view they are drawn into. */
     bool ps_uav_store;
@@ -827,16 +828,23 @@ struct wined3d_context_gl
     GLuint nvfp_dummy_rt;
     unsigned int nvfp_dummy_rt_width, nvfp_dummy_rt_height;
     bool ps_nvfp_dummy_rt;
+    /* WINESKIN: the pixel shader's texture views whose bound view gets a
+     * linear shadow (ps_compile_args.nvfp_shadow_mask), and the view slots
+     * whose shadows the draw's translated program writes, to be written back
+     * after the draw (wined3d_context_gl_sync_nvfp_texture_uavs). */
+    uint32_t ps_nvfp_shadow_mask, nvfp_shadow_draw_mask;
     /* WINESKIN: per-layer replay for layered colour targets at nonzero mips. */
     bool layered_mip_mode, layered_mip_pass;
     unsigned int layered_mip_layer;
-    GLuint converted_attrib_vbo[MAX_ATTRIBS]; /* WINESKIN: unsupported packed vertex formats as RGBA32F. */
-    /* WINESKIN: each buffer unordered-access-view's base address, high word and
-     * size, resolved while the view is bound and uploaded to the selected
-     * program's nvfp_base[] after the draw's program is chosen
-     * (wined3d_glsl_upload_nvfp_bases). A high word of zero (an unresolved view)
-     * makes the shader skip its stores. Entries MAX_UNORDERED_ACCESS_VIEWS + i
-     * hold view i's counter buffer the same way. */
+    /* WINESKIN: each unordered access view's base: address low word, high
+     * word, size and layout (wined3d_glsl_set_nvfp_base), resolved while the
+     * view is bound, or for a texture view's shadow after the draw's program
+     * is chosen, and uploaded to that program's nvfp_base[]
+     * (wined3d_glsl_upload_nvfp_bases). An unresolved view has size zero,
+     * outside which a translated shader accesses nothing, and a high word of
+     * zero, for which the splice skips its stores. Entries
+     * MAX_UNORDERED_ACCESS_VIEWS + i hold view i's counter buffer the same
+     * way. */
     GLuint nvfp_base[2 * MAX_UNORDERED_ACCESS_VIEWS][4];
     /* WINESKIN: buffer textures, one per view slot, over the counter buffer of
      * the view bound there, which a translated pixel shader's carrier reads so
@@ -1467,9 +1475,17 @@ struct wined3d_unordered_access_view_gl
     struct wined3d_bo_user bo_user;
     struct wined3d_gl_view gl_view;
     struct wined3d_bo_gl counter_bo;
+    /* WINESKIN: the linear shadow of a 2D texture view for the NVIDIA fast
+     * path's translated pixel shaders (view.c, nvfp_prepare_texture_shadow()):
+     * the buffer, sized for the view's level with every layer plus a word the
+     * transfers' ordering copies write, the buffer texture over it that keeps
+     * it resident for a draw, the size of the level in bytes, and the
+     * texture's content_serial the shadow was last in step with, if loaded. */
     GLuint nvfp_shadow_bo;
     GLuint nvfp_shadow_texture;
     unsigned int nvfp_shadow_size;
+    uint32_t nvfp_shadow_serial;
+    bool nvfp_shadow_loaded;
 };
 
 static inline struct wined3d_unordered_access_view_gl *wined3d_unordered_access_view_gl(
@@ -1518,7 +1534,8 @@ struct wined3d_format_gl
     GLenum view_class;
 
     /* WINESKIN: without ARB_texture_view, the sRGB internal format typeless
-     * and swapchain textures of a format with an sRGB variant are allocated
+     * and swapchain textures of a format with an sRGB variant, and textures
+     * created with WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS, are allocated
      * with, so that their views read and write sRGB through
      * EXT_texture_sRGB_decode and ARB_framebuffer_sRGB
      * (wined3d_gl_get_internal_format); 0 for other formats. */
@@ -1539,7 +1556,8 @@ static inline GLuint wined3d_gl_get_internal_format(struct wined3d_resource *res
      * dispatch costs more than its sRGB views are worth. */
     if (format_gl->srgb_view_internal && resource->type != WINED3D_RTYPE_BUFFER
             && !(resource->bind_flags & WINED3D_BIND_UNORDERED_ACCESS)
-            && (wined3d_format_is_typeless(resource->format) || texture_from_resource(resource)->swapchain))
+            && (wined3d_format_is_typeless(resource->format) || texture_from_resource(resource)->swapchain
+            || (texture_from_resource(resource)->flags & WINED3D_TEXTURE_WINESKIN_SRGB_VIEWS)))
         return format_gl->srgb_view_internal;
     if (srgb)
         return format_gl->srgb_internal;
@@ -1665,6 +1683,7 @@ struct wined3d_nvfp_uses
 {
     uint32_t uav_mask;      /* views whose base, nvfp_base[i], the body reads */
     uint32_t texture_mask;  /* texture views whose base addresses a linear shadow buffer */
+    uint32_t texture_write_mask; /* of those, the views it stores to or runs atomics on */
     uint32_t counter_mask;  /* views whose counter base, nvfp_base[MAX_UNORDERED_ACCESS_VIEWS + i], it reads */
     uint32_t input_mask;    /* input registers it reads */
     unsigned int cb_count;
@@ -1675,7 +1694,8 @@ struct wined3d_nvfp_uses
 };
 bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
         struct wined3d_string_buffer *buffer, struct wined3d_nvfp_uses *uses);
-void wined3d_nv_fastpath_register_program(unsigned int id, const char *body);
+bool wined3d_nv_fastpath_register_program(unsigned int id, const char *body);
+int wined3d_nv_fastpath_program_state(unsigned int id);
 uint32_t wined3d_cl_get_caps(void);
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle);
 bool wined3d_cl_copy_uav_counter(struct wined3d_context_gl *context_gl, struct wined3d_unordered_access_view *view,
@@ -1724,15 +1744,19 @@ void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         enum wined3d_shader_type shader_type, unsigned int sampler_count, unsigned int uav_idx);
 void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int layer, int first_primitive);
-void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int layer);
+void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int layer); /* WINESKIN */
 /* WINESKIN: see nv_fastpath.c. */
 void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
-        unsigned int idx, UINT64 va, UINT64 size, unsigned int channels);
+        unsigned int idx, UINT64 va, UINT64 size, unsigned int w);
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl);
-bool wined3d_glsl_nvfp_program_active(const struct wined3d_context_gl *context_gl);
+bool wined3d_glsl_nvfp_program_active(struct wined3d_context_gl *context_gl);
+void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, uint32_t *mask, uint32_t *write_mask);
 bool wined3d_glsl_nvfp_translate_enabled(void);
 void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_context_gl *context_gl,
+        const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
+bool wined3d_unordered_access_view_gl_nvfp_shadowable(const struct wined3d_unordered_access_view *view);
+void wined3d_context_gl_prepare_nvfp_texture_uavs(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
 void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);

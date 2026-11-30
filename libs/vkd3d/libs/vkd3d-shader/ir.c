@@ -18296,7 +18296,10 @@ static enum vkd3d_result sm5_lower_u64_switches(struct vsir_program *program,
                     &ins->location, VSIR_OP_IEQ, 1, 2)))
                 goto fail_instructions;
             vsir_dst_operand_init_ssa_bool(&dst_ins->dst[0], ssa_count);
+            /* Each comparison owns the relative addresses of its constant buffer operand. */
             dst_ins->src[0] = s->low;
+            if (!vsir_operand_clone_indirect_indices(&dst_ins->src[0].reg, program))
+                goto fail_instructions;
             vsir_src_operand_init_const_u32(&dst_ins->src[1], value);
 
             if (!(dst_ins = sm5_u64_switch_append(program, &instructions,
@@ -18304,6 +18307,8 @@ static enum vkd3d_result sm5_lower_u64_switches(struct vsir_program *program,
                 goto fail_instructions;
             vsir_dst_operand_init_ssa_bool(&dst_ins->dst[0], ssa_count + 1);
             dst_ins->src[0] = s->high;
+            if (!vsir_operand_clone_indirect_indices(&dst_ins->src[0].reg, program))
+                goto fail_instructions;
             vsir_src_operand_init_const_u32(&dst_ins->src[1], value >> 32);
 
             if (!(dst_ins = sm5_u64_switch_append(program, &instructions,

@@ -2812,6 +2812,9 @@ HRESULT CDECL wined3d_get_device_caps(const struct wined3d_adapter *adapter,
     caps->stencil_export = d3d_info->stencil_export;
     caps->simple_instancing = d3d_info->simple_instancing;
     caps->min_max_filtering = d3d_info->min_max_filtering;
+    caps->logic_op = d3d_info->logic_op; /* WINESKIN */
+    caps->forced_sample_count_one = d3d_info->forced_sample_count_one; /* WINESKIN */
+    caps->uav_only_forced_sample_count = false; /* WINESKIN: not implemented. */
 
     caps->max_feature_level = d3d_info->feature_level;
 

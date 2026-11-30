@@ -43,14 +43,14 @@ static void so_query_remove(struct d3d12_gl_device *device, ID3D12QueryHeap *hea
 void d3d12_gl_query_so_record(struct d3d12_gl_device *device, UINT stream, UINT64 written, UINT64 needed)
 {
     UINT i;
-    EnterCriticalSection(&device->mutex);
+    d3d12_gl_device_lock(device);
     for (i = 0; i < device->so_query_count; ++i)
     {
         if (device->so_queries[i].stream != stream) continue;
         device->so_queries[i].data->NumPrimitivesWritten += written;
         device->so_queries[i].data->PrimitivesStorageNeeded += needed;
     }
-    LeaveCriticalSection(&device->mutex);
+    d3d12_gl_device_unlock(device);
 }
 
 static const ID3D12QueryHeapVtbl query_heap_vtbl;
@@ -87,9 +87,9 @@ static ULONG STDMETHODCALLTYPE query_heap_Release(ID3D12QueryHeap *iface)
     {
         for (i = 0; i < heap->desc.Count; ++i)
             if (heap->queries[i]) ID3D11Query_Release(heap->queries[i]);
-        EnterCriticalSection(&heap->device->mutex);
+        d3d12_gl_device_lock(heap->device);
         so_query_remove(heap->device, iface, NULL);
-        LeaveCriticalSection(&heap->device->mutex);
+        d3d12_gl_device_unlock(heap->device);
         d3d12_gl_private_destroy(iface);
         ID3D12Device9_Release(&heap->device->ID3D12Device_iface);
         free(heap->so_data);
@@ -251,7 +251,7 @@ HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *if
     HRESULT hr;
     if (so_query_type(type))
     {
-        EnterCriticalSection(&device->mutex);
+        d3d12_gl_device_lock(device);
         memset(&heap->so_data[index], 0, sizeof(heap->so_data[index]));
         so_query_remove(device, iface, &heap->so_data[index]);
         if (device->so_query_count < ARRAY_SIZE(device->so_queries))
@@ -261,7 +261,7 @@ HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *if
             device->so_queries[device->so_query_count++].data = &heap->so_data[index];
         }
         else FIXME("Too many stream-output statistics queries at once.\n");
-        LeaveCriticalSection(&device->mutex);
+        d3d12_gl_device_unlock(device);
         return S_OK;
     }
     if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
@@ -276,9 +276,9 @@ HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *ifac
     HRESULT hr;
     if (so_query_type(type))
     {
-        EnterCriticalSection(&device->mutex);
+        d3d12_gl_device_lock(device);
         so_query_remove(device, iface, &heap->so_data[index]);
-        LeaveCriticalSection(&device->mutex);
+        d3d12_gl_device_unlock(device);
         return S_OK;
     }
     if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
@@ -355,10 +355,10 @@ HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *
     /* Stream-output statistics are known here: the draws before this point counted them. */
     if (so_query_type(type))
     {
-        EnterCriticalSection(&device->mutex);
+        d3d12_gl_device_lock(device);
         hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset,
                 heap->so_data + start, (UINT64)count * size);
-        LeaveCriticalSection(&device->mutex);
+        d3d12_gl_device_unlock(device);
         return hr;
     }
 
@@ -458,11 +458,11 @@ HRESULT d3d12_gl_timestamp_frequency(struct d3d12_gl_device *device, UINT64 *fre
 
     if (!frequency) return E_INVALIDARG;
     if (FAILED(hr = ID3D11Device_CreateQuery(device->d3d11_device, &desc, &query))) return hr;
-    EnterCriticalSection(&device->mutex);
+    d3d12_gl_device_lock(device);
     ID3D11DeviceContext_Begin(device->d3d11_context, (ID3D11Asynchronous *)query);
     ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
     hr = query_wait(device, (ID3D11Asynchronous *)query, &data, sizeof(data));
-    LeaveCriticalSection(&device->mutex);
+    d3d12_gl_device_unlock(device);
     ID3D11Query_Release(query);
     if (SUCCEEDED(hr)) *frequency = data.Frequency;
     return hr;
@@ -477,10 +477,10 @@ HRESULT d3d12_gl_clock_calibration(struct d3d12_gl_device *device, UINT64 *gpu, 
 
     if (!gpu || !cpu) return E_INVALIDARG;
     if (FAILED(hr = ID3D11Device_CreateQuery(device->d3d11_device, &desc, &query))) return hr;
-    EnterCriticalSection(&device->mutex);
+    d3d12_gl_device_lock(device);
     ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
     hr = query_wait(device, (ID3D11Asynchronous *)query, gpu, sizeof(*gpu));
-    LeaveCriticalSection(&device->mutex);
+    d3d12_gl_device_unlock(device);
     QueryPerformanceCounter(&counter);
     *cpu = counter.QuadPart;
     ID3D11Query_Release(query);

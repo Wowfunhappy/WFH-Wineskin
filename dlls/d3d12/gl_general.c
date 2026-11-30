@@ -756,7 +756,10 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     if (desc->DepthStencilState.DepthWriteMask > D3D12_DEPTH_WRITE_MASK_ALL) return E_INVALIDARG;
     if (desc->DepthStencilState.StencilEnable && (!stencil_face_valid(&desc->DepthStencilState.FrontFace)
             || !stencil_face_valid(&desc->DepthStencilState.BackFace))) return E_INVALIDARG;
-    if (desc->RasterizerState.ConservativeRaster || desc->RasterizerState.ForcedSampleCount) return E_INVALIDARG;
+    /* Forced sample counts are the standard sample patterns' (target-independent rasterization). */
+    if (desc->RasterizerState.ConservativeRaster || desc->RasterizerState.ForcedSampleCount > 16
+            || (desc->RasterizerState.ForcedSampleCount & (desc->RasterizerState.ForcedSampleCount - 1)))
+        return E_INVALIDARG;
     if (desc->RasterizerState.FillMode < D3D12_FILL_MODE_WIREFRAME || desc->RasterizerState.FillMode > D3D12_FILL_MODE_SOLID
             || desc->RasterizerState.CullMode < D3D12_CULL_MODE_NONE || desc->RasterizerState.CullMode > D3D12_CULL_MODE_BACK)
         return E_INVALIDARG;
@@ -835,7 +838,20 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     rasterizer.ScissorEnable = TRUE; /* D3D12 rasterization always applies scissors. */
     rasterizer.MultisampleEnable = desc->RasterizerState.MultisampleEnable;
     rasterizer.AntialiasedLineEnable = desc->RasterizerState.AntialiasedLineEnable;
-    if (FAILED(hr = ID3D11Device_CreateRasterizerState(device->d3d11_device, &rasterizer, &pipeline->rasterizer)))
+    if (desc->RasterizerState.ForcedSampleCount)
+    {
+        D3D11_RASTERIZER_DESC1 rasterizer1;
+        ID3D11Device1 *device1;
+
+        memcpy(&rasterizer1, &rasterizer, sizeof(rasterizer));
+        rasterizer1.ForcedSampleCount = desc->RasterizerState.ForcedSampleCount;
+        if (FAILED(hr = ID3D11Device_QueryInterface(device->d3d11_device, &IID_ID3D11Device1, (void **)&device1)))
+            goto done;
+        hr = ID3D11Device1_CreateRasterizerState1(device1, &rasterizer1, (ID3D11RasterizerState1 **)&pipeline->rasterizer);
+        ID3D11Device1_Release(device1);
+        if (FAILED(hr)) goto done;
+    }
+    else if (FAILED(hr = ID3D11Device_CreateRasterizerState(device->d3d11_device, &rasterizer, &pipeline->rasterizer)))
         goto done;
 
     if (FAILED(hr = create_blend_state(device, &desc->BlendState, rt_count, !!desc->PS.BytecodeLength,
@@ -870,22 +886,51 @@ done:
 
 /* Indexed strip draws restart at the all-ones index unless the pipeline's
  * IBStripCutValue is DISABLED (a WINESKIN private-data GUID on the D3D11
- * context, applied by wined3d; it skips unchanged values). */
+ * context, applied by wined3d). The frontend sets it, and depth bounds, only
+ * when they differ from what it set last. */
 void d3d12_gl_set_strip_cut(struct d3d12_gl_device *device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut)
 {
     static const GUID primitive_restart_guid =
             {0x3a9f6c12, 0x8e4b, 0x4d27, {0xb1, 0xf5, 0x6c, 0x0d, 0x92, 0xe4, 0xa7, 0x13}};
     BOOL enable = strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
 
+    if (device->strip_cut_known && device->primitive_restart == enable) return;
     ID3D11DeviceContext_SetPrivateData(device->d3d11_context, &primitive_restart_guid, sizeof(enable), &enable);
+    device->primitive_restart = enable;
+    device->strip_cut_known = TRUE;
 }
 
+/* Bounds are tested only where wined3d can (OPTIONS2.DepthBoundsTestSupported); disabled bounds are
+ * equal whatever their values. */
 void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *device, BOOL enable, FLOAT min, FLOAT max)
 {
-    struct wine_d3d12_gl_depth_bounds bounds = {enable, min, max};
+    struct wine_d3d12_gl_depth_bounds bounds = {!!enable, min, max};
 
+    if (!device->depth_bounds_supported) return;
+    if (device->depth_bounds_known && device->depth_bounds_enable == bounds.enable
+            && (!bounds.enable || (device->depth_bounds_min == min && device->depth_bounds_max == max)))
+        return;
     ID3D11DeviceContext_SetPrivateData(device->d3d11_context, &GUID_WineD3D12GLDepthBounds,
             sizeof(bounds), &bounds);
+    device->depth_bounds_enable = bounds.enable;
+    device->depth_bounds_min = min;
+    device->depth_bounds_max = max;
+    device->depth_bounds_known = TRUE;
+}
+
+/* ClearState() of the Direct3D 11 context: what the frontend set of primitive restart and depth bounds
+ * is unknown after it. */
+void d3d12_gl_clear_state(struct d3d12_gl_device *device)
+{
+    ID3D11DeviceContext_ClearState(device->d3d11_context);
+    device->strip_cut_known = device->depth_bounds_known = FALSE;
+}
+
+/* Primitive restart on and depth bounds off, as Direct3D 11 has them. */
+void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *device)
+{
+    d3d12_gl_set_strip_cut(device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF);
+    d3d12_gl_set_depth_bounds(device, FALSE, 0.0f, 1.0f);
 }
 
 void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct d3d12_gl_general_pipeline *pipeline,

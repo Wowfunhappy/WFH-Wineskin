@@ -56,12 +56,13 @@ void wined3d_context_gl_offset_instanced_arrays(struct wined3d_context_gl *conte
         unsigned int location = wined3d_vs_attrib_location(vs, gl_info->limits.vertex_attribs, idx);
         const struct wined3d_stream_info_element *element = &si->elements[idx];
         const struct wined3d_format_gl *format_gl = wined3d_format_gl(element->format);
+        bool r11g11b10 = si->r11g11b10_map & (1u << idx);
         const uint8_t *offset;
 
         if (location >= gl_info->limits.vertex_attribs || (location_map & (1u << location)))
             continue;
         location_map |= 1u << location;
-        if (!element->instanced || !element->stride || !format_gl->vtx_type)
+        if (!element->instanced || !element->stride || (!format_gl->vtx_type && !r11g11b10))
             continue;
 
         offset = element->data.addr + state->load_base_vertex_index * element->stride;
@@ -75,7 +76,10 @@ void wined3d_context_gl_offset_instanced_arrays(struct wined3d_context_gl *conte
             GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, bo));
             current_bo = bo;
         }
-        if (vs && vs->reg_maps.shader_version.major >= 4 && (format_gl->f.attrs & WINED3D_FORMAT_ATTR_INTEGER))
+        /* An R11G11B10_FLOAT element is read as one unsigned integer (wined3d_stream_info.r11g11b10_map). */
+        if (r11g11b10)
+            GL_EXTCALL(glVertexAttribIPointer(location, 1, GL_UNSIGNED_INT, element->stride, offset));
+        else if (vs && vs->reg_maps.shader_version.major >= 4 && (format_gl->f.attrs & WINED3D_FORMAT_ATTR_INTEGER))
             GL_EXTCALL(glVertexAttribIPointer(location, format_gl->vtx_format,
                     format_gl->vtx_type, element->stride, offset));
         else

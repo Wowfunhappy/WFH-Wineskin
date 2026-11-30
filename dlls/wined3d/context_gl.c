@@ -1427,8 +1427,6 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
 
         if (context_gl->blit_vbo)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
-        GL_EXTCALL(glDeleteBuffers(ARRAY_SIZE(context_gl->converted_attrib_vbo),
-                context_gl->converted_attrib_vbo));
         if (context_gl->nvfp_dummy_rt) /* WINESKIN: nv_fastpath.c */
             gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->nvfp_dummy_rt);
         gl_info->gl_ops.gl.p_glDeleteTextures(ARRAY_SIZE(context_gl->nvfp_counter_tex),
@@ -3342,6 +3340,7 @@ void wined3d_context_gl_apply_blit_state(struct wined3d_context_gl *context_gl, 
         context_invalidate_state(context, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
     }
     gl_info->gl_ops.gl.p_glDisable(GL_BLEND);
+    gl_info->gl_ops.gl.p_glDisable(GL_COLOR_LOGIC_OP); /* WINESKIN: see blend_logic_op() */
     gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     context_invalidate_state(context, STATE_BLEND);
     gl_info->gl_ops.gl.p_glDisable(GL_CULL_FACE);
@@ -3596,6 +3595,7 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         context_gl->blit_targets[i].layer_count = view_gl->v.layer_count;
         context_gl->blit_targets[i].depth_slice /* WINESKIN */
                 = wined3d_rendertarget_view_depth_slice(&view_gl->v);
+        /* WINESKIN: see wined3d_context_gl_draw_layered_mip(). */
         if (context_gl->layered_mip_pass && view_gl->v.layer_count > 1)
         {
             const struct wined3d_texture *texture = texture_from_resource(view_gl->v.resource);
@@ -3633,8 +3633,9 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         color_location = WINED3D_LOCATION_TEXTURE_RGB;
         rt_mask = 1;
     }
-    /* WINESKIN: a fast-path buffer-UAV pixel shader with no render target of
-     * its own draws into the throwaway colour target (nv_fastpath.c). */
+    /* WINESKIN: a fast-path pixel shader that writes an unordered access view,
+     * with no render target or depth buffer of its own, draws into the
+     * throwaway colour target (wined3d_ps_needs_nvfp_dummy_rt). */
     else if (context_gl->ps_nvfp_dummy_rt && context_gl->nvfp_dummy_rt)
     {
         context_gl->blit_targets[0].gl_view.name = context_gl->nvfp_dummy_rt;
@@ -4277,10 +4278,51 @@ static void context_gl_load_unordered_access_resources(struct wined3d_context_gl
     }
 }
 
+/* WINESKIN: the texture views among the pixel shader's operations on them the
+ * NVIDIA fast path's translator can carry (wined3d_shader_reg_maps.nvfp_texture_uav_mask)
+ * whose bound view gets a linear shadow (view.c,
+ * wined3d_unordered_access_view_gl_nvfp_shadowable()): which variant of the
+ * shader the draw needs (ps_compile_args.nvfp_shadow_mask). None does without
+ * the translator, or when the shader's stores are drawn into the view
+ * (wined3d_state_uses_uav_store). */
+static uint32_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_unordered_access_view *view;
+    uint32_t mask, ret = 0;
+    unsigned int i;
+
+    if (!context_gl->gl_info->nv_fastpath || !ps || !(mask = ps->reg_maps.nvfp_texture_uav_mask)
+            || !wined3d_glsl_nvfp_translate_enabled() || wined3d_state_uses_uav_store(state, context_gl->c.d3d_info))
+        return 0;
+    while (mask)
+    {
+        i = wined3d_bit_scan(&mask);
+        if ((view = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][i])
+                && wined3d_unordered_access_view_gl_nvfp_shadowable(view))
+            ret |= 1u << i;
+    }
+    return ret;
+}
+
+static void wined3d_context_gl_update_nvfp_shadow_mask(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    uint32_t mask = wined3d_context_gl_nvfp_shadow_mask(context_gl, state);
+
+    if (mask != context_gl->ps_nvfp_shadow_mask)
+    {
+        context_gl->ps_nvfp_shadow_mask = mask;
+        context_gl->c.shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+    }
+}
+
 /* WINESKIN: whether this draw's pixel shader writes an unordered access view
- * through the NVIDIA fast path (nv_fastpath.c) and has no render target or
- * depth buffer of its own: it needs a throwaway colour attachment so the
- * fragment stage runs (wined3d_context_gl_ensure_nvfp_dummy_rt). */
+ * through the NVIDIA fast path (nv_fastpath.c), a buffer view or a texture
+ * view with a shadow (context_gl->ps_nvfp_shadow_mask), and has no render
+ * target or depth buffer of its own: it needs a throwaway colour attachment
+ * so the fragment stage runs (wined3d_context_gl_ensure_nvfp_dummy_rt). */
 static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
@@ -4297,14 +4339,20 @@ static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *cont
             return false;
     for (i = 0; i < ARRAY_SIZE(ps->reg_maps.uav_resource_info); ++i)
         if (ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
-                || (ps->reg_maps.nvfp_texture_uav_mask & (1u << i)))
+                || (context_gl->ps_nvfp_shadow_mask & (1u << i)))
             has_fastpath_uav = true;
     return has_fastpath_uav;
 }
 
-/* macOS routes a layered FBO at a nonzero mip to layer zero. Such a draw is
- * replayed into one attached layer at a time, with the geometry shader
- * emitting only vertices whose array index names that pass. */
+/* WINESKIN: macOS draws only into the first layer of a layered colour
+ * attachment at a nonzero mip, whatever layer the geometry stage selects. A
+ * draw that selects layers there, with one 2D array view and no other
+ * attachment, is replayed once for each layer of the view with that layer
+ * attached alone (wined3d_context_gl_draw_layered_mip()). Its geometry shader
+ * variant (gs_compile_args.layer_pass) emits only what goes to the attached
+ * layer: wined3d's own geometry shaders the primitives whose first vertex
+ * names it, the application's the vertices that name it. The vkd3d GLSL
+ * backend's geometry shaders have no such variant. */
 static bool wined3d_state_uses_layered_mip_pass(const struct wined3d_state *state)
 {
     const struct wined3d_rendertarget_view *rtv = state->fb.render_targets[0];
@@ -4312,7 +4360,9 @@ static bool wined3d_state_uses_layered_mip_pass(const struct wined3d_state *stat
     unsigned int i;
 
     if (!rtv || rtv->resource->type != WINED3D_RTYPE_TEXTURE_2D || state->fb.depth_stencil
-            || !gs || !gs->reg_maps.render_target_array || rtv->layer_count <= 1 || use_transform_feedback(state))
+            || !gs || !gs->reg_maps.render_target_array || rtv->layer_count <= 1 || use_transform_feedback(state)
+            || is_rasterization_disabled(gs)
+            || (gs->function && wined3d_settings.shader_backend == WINED3D_SHADER_BACKEND_GLSL_VKD3D))
         return false;
     for (i = 1; i < ARRAY_SIZE(state->fb.render_targets); ++i)
         if (state->fb.render_targets[i])
@@ -4412,12 +4462,18 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
 
     context->uses_fbo_attached_resources = 0;
 
+    /* WINESKIN: the geometry shader variant and the framebuffer follow
+     * wined3d_state_uses_layered_mip_pass(). */
     if (wined3d_state_uses_layered_mip_pass(state) != context_gl->layered_mip_mode)
     {
         context_gl->layered_mip_mode = !context_gl->layered_mip_mode;
         context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_GEOMETRY;
         context_invalidate_state(context, STATE_FRAMEBUFFER);
     }
+
+    /* WINESKIN: the pixel shader variant follows which texture views get a
+     * shadow (wined3d_context_gl_nvfp_shadow_mask). */
+    wined3d_context_gl_update_nvfp_shadow_mask(context_gl, state);
 
     /* WINESKIN: a fast-path pixel shader that writes an unordered access
      * view with no render target of its own draws into a throwaway colour
@@ -4562,6 +4618,20 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         context_gl->ps_coverage_test = !context_gl->ps_coverage_test;
         context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
     }
+    /* WINESKIN: the pixel and geometry shader variants follow the forced
+     * sample count (wined3d_state_forced_samples(), which is never 1, and
+     * ps_compile_args.forced_sample_one). */
+    {
+        unsigned int forced = wined3d_state_forced_samples(state, context->d3d_info);
+
+        if (!forced && state->rasterizer_state && state->rasterizer_state->desc.forced_sample_count == 1)
+            forced = 1;
+        if (forced != context_gl->forced_samples)
+        {
+            context_gl->forced_samples = forced;
+            context->shader_update_mask |= (1u << WINED3D_SHADER_TYPE_PIXEL) | (1u << WINED3D_SHADER_TYPE_GEOMETRY);
+        }
+    }
 
     /* WINESKIN: which samplers read texture copies, and with it the pixel shader variant, follows the
      * shader, the bindings and the copies (texture_pool_gl.c). */
@@ -4617,11 +4687,21 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         wined3d_glsl_load_ps_pool(context_gl, state);
         context_gl->ps_pool_dirty = false;
     }
-    /* WINESKIN: the fast path's buffer unordered-access-view bases, resolved
-     * while the views were bound, go to the program just selected for the draw
-     * (nv_fastpath.c, wined3d_glsl_upload_nvfp_bases()). */
-    if (gl_info->nv_fastpath && context->uses_uavs)
+    /* WINESKIN: the fast path's view bases (nv_fastpath.c), resolved while the
+     * views were bound, with those of the texture views' shadows, which only
+     * the selected program's translation reads, go to the program just
+     * selected for the draw (wined3d_glsl_upload_nvfp_bases()). A draw without
+     * views gives the program zero bases, in place of an earlier draw's. */
+    if (gl_info->nv_fastpath)
+    {
+        context_gl->nvfp_shadow_draw_mask = 0;
+        if (context->uses_uavs)
+            wined3d_context_gl_prepare_nvfp_texture_uavs(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
+                    state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
+        else
+            wined3d_glsl_clear_nvfp_bases(context_gl);
         wined3d_glsl_upload_nvfp_bases(context_gl);
+    }
     context->shader_update_mask &= 1u << WINED3D_SHADER_TYPE_COMPUTE;
     context->constant_update_mask = 0;
 
@@ -5317,8 +5397,9 @@ static void wined3d_context_gl_draw_uav_store_layers(struct wined3d_context_gl *
     wined3d_unordered_access_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
 }
 
-/* Replays a draw into each physical layer; the geometry variant emits only
- * the vertices whose retained D3D layer index names the current pass. */
+/* WINESKIN: see wined3d_state_uses_layered_mip_pass(). Each pass attaches
+ * one layer of the view (context_state_fb()) and tells the geometry shader
+ * that layer. Returns false for a draw that isn't replayed. */
 static bool wined3d_context_gl_draw_layered_mip(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state, const struct wined3d_draw_parameters *parameters,
         const void *idx_data, unsigned int idx_size)
@@ -5567,11 +5648,25 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     if (wined3d_pipeline_emu_active(device))
         emu_part = wined3d_pipeline_emu_draw_begin(context_gl, state, parameters);
 
-    /* WINESKIN: a stream output draw that writes nothing. */
+    /* WINESKIN: upstream's dispatch:
+    if (parameters->indirect)
+    {
+        wined3d_context_gl_draw_indirect(context_gl, state, &parameters->u.indirect, idx_size);
+    }
+    else
+    {
+        wined3d_context_gl_draw_primitive_arrays(context_gl, state, idx_data, idx_size,
+                parameters->u.direct.base_vertex_idx, parameters->u.direct.start_idx,
+                parameters->u.direct.index_count, parameters->u.direct.start_instance,
+                parameters->u.direct.instance_count);
+    } */
+    /* WINESKIN: ahead of upstream's indirect and direct draws, direct or
+     * indirect alike: a stream output draw that writes nothing, a pixel shader
+     * whose stores are its colour output, a layered draw at a nonzero mip. */
     if (so_emu.active && so_emu.skip)
     {
     }
-    else if (context_gl->ps_uav_store) /* WINESKIN */
+    else if (context_gl->ps_uav_store)
     {
         wined3d_context_gl_draw_uav_store_layers(context_gl, state, parameters, idx_data, idx_size);
     }
@@ -5589,8 +5684,11 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
                 parameters->u.direct.index_count, parameters->u.direct.start_instance,
                 parameters->u.direct.instance_count);
     }
-    wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
-            state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
+    /* WINESKIN: the texture views' shadows the draw wrote go back to their
+     * textures (nv_fastpath.c, view.c). */
+    if (context_gl->nvfp_shadow_draw_mask)
+        wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
+                state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
     if (emu_part) /* WINESKIN */
         wined3d_pipeline_emu_draw_end(context_gl, emu_part);
     if (so_emu.active) /* WINESKIN */
@@ -5736,62 +5834,6 @@ static bool wined3d_context_gl_load_stride0_attrib(struct wined3d_context_gl *co
     return true;
 }
 
-static float wined3d_r11_float(unsigned int value, unsigned int mantissa_bits)
-{
-    unsigned int exponent = value >> mantissa_bits;
-    unsigned int mantissa = value & ((1u << mantissa_bits) - 1);
-
-    if (!exponent)
-        return ldexpf(mantissa, 1 - 15 - mantissa_bits);
-    if (exponent == 31)
-        return mantissa ? NAN : INFINITY;
-    return ldexpf((1u << mantissa_bits) + mantissa, exponent - 15 - mantissa_bits);
-}
-
-/* Converts an R11G11B10 vertex stream to RGBA32F because macOS lacks
- * ARB_vertex_type_10f_11f_11f_rev. The converted VBO lives in the context;
- * its contents are refreshed whenever vertex state is applied. */
-static GLuint wined3d_context_gl_load_r11g11b10_array(struct wined3d_context_gl *context_gl,
-        unsigned int attrib, const struct wined3d_stream_info_element *element,
-        const struct wined3d_stream_state *stream, const struct wined3d_state *state)
-{
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    struct wined3d_buffer *buffer = stream->buffer;
-    ptrdiff_t offset;
-    unsigned int count, i;
-    const BYTE *src;
-    float *data;
-    GLuint vbo;
-
-    if (!buffer || !element->data.buffer_object || !element->stride)
-        return 0;
-    offset = (uintptr_t)element->data.addr;
-    offset += (ptrdiff_t)state->load_base_vertex_index * element->stride;
-    if (offset < 0 || (SIZE_T)offset + sizeof(uint32_t) > buffer->resource.size)
-        return 0;
-    count = 1 + (buffer->resource.size - offset - sizeof(uint32_t)) / element->stride;
-    if (!(data = malloc(count * 4 * sizeof(*data))))
-        return 0;
-    src = (const BYTE *)wined3d_buffer_load_sysmem(buffer, &context_gl->c) + offset;
-    for (i = 0; i < count; ++i, src += element->stride)
-    {
-        uint32_t value = *(const uint32_t *)src;
-
-        data[4 * i] = wined3d_r11_float(value & 0x7ff, 6);
-        data[4 * i + 1] = wined3d_r11_float((value >> 11) & 0x7ff, 6);
-        data[4 * i + 2] = wined3d_r11_float(value >> 22, 5);
-        data[4 * i + 3] = 1.0f;
-    }
-    if (!(vbo = context_gl->converted_attrib_vbo[attrib]))
-        GL_EXTCALL(glGenBuffers(1, &vbo));
-    context_gl->converted_attrib_vbo[attrib] = vbo;
-    GL_EXTCALL(glBindBuffer(GL_ARRAY_BUFFER, vbo));
-    GL_EXTCALL(glBufferData(GL_ARRAY_BUFFER, count * 4 * sizeof(*data), data, GL_STREAM_DRAW));
-    GL_EXTCALL(glVertexAttribPointer(attrib, 4, GL_FLOAT, GL_FALSE, 4 * sizeof(*data), NULL));
-    free(data);
-    return vbo;
-}
-
 static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *context_gl,
         const struct wined3d_stream_info *stream_info, const struct wined3d_state *state)
 {
@@ -5800,6 +5842,7 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     GLuint current_bo, bo;
     unsigned int i;
+    bool r11g11b10, r11g11b10_constant; /* WINESKIN: see wined3d_stream_info.r11g11b10_map. */
     /* WINESKIN: the stream element loaded into each attribute location
      * (wined3d_vs_attrib_location). */
     unsigned int element_idx[MAX_ATTRIBS] = {0};
@@ -5856,29 +5899,17 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
 
         format_gl = wined3d_format_gl(element->format);
         stream = &state->streams[element->stream_idx];
+        r11g11b10 = stream_info->r11g11b10_map & (1u << element_idx[i]); /* WINESKIN */
+        /* WINESKIN: a constant R11G11B10_FLOAT element in a buffer object is
+         * read from the buffer by every vertex and instance: an array whose
+         * one element every instance reads. */
+        r11g11b10_constant = r11g11b10 && !element->stride && element->data.buffer_object
+                && gl_info->supported[ARB_INSTANCED_ARRAYS];
 
         /* WINESKIN: a format without an OpenGL vertex type (init_format_vertex_info). */
-        if (!format_gl->vtx_type && element->stride)
+        if (!format_gl->vtx_type && element->stride && !r11g11b10)
         {
             static unsigned int once;
-
-            if (format_gl->f.id == WINED3DFMT_R11G11B10_FLOAT && (!element->divisor
-                    || gl_info->supported[ARB_INSTANCED_ARRAYS])
-                    && (bo = wined3d_context_gl_load_r11g11b10_array(context_gl, i, element, stream, state)))
-            {
-                current_bo = bo;
-                if (gl_info->supported[ARB_INSTANCED_ARRAYS])
-                    GL_EXTCALL(glVertexAttribDivisor(i,
-                            element->instanced ? (element->divisor ? element->divisor : UINT_MAX) : 0));
-                context_gl->stale_attrib_pointers &= ~(1u << i);
-                if (!(context->numbered_array_mask & (1u << i)))
-                {
-                    GL_EXTCALL(glEnableVertexAttribArray(i));
-                    context->numbered_array_mask |= 1u << i;
-                }
-                context_gl->default_attrib_value_set &= ~(1u << i);
-                continue;
-            }
 
             if (!once++)
                 FIXME("Vertex arrays of format %s read as (0, 0, 0, 1).\n", debug_d3dformat(format_gl->f.id));
@@ -5895,6 +5926,8 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
 
             if (element->instanced)
                 divisor = element->divisor ? element->divisor : UINT_MAX;
+            if (r11g11b10_constant) /* WINESKIN */
+                divisor = UINT_MAX;
             GL_EXTCALL(glVertexAttribDivisor(i, divisor));
         }
         else if (element->divisor)
@@ -5909,7 +5942,9 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
 
         TRACE("Loading array %u %s.\n", i, debug_bo_address(&element->data));
 
-        if (element->stride)
+        /* WINESKIN: upstream's condition:
+        if (element->stride) */
+        if (element->stride || r11g11b10_constant)
         {
             const void *offset = get_vertex_attrib_pointer(element, state);
             unsigned int format_attrs = format_gl->f.attrs;
@@ -5928,7 +5963,12 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
              * pointer. vb can point to a user pointer data blob. In that case
              * current_bo will be 0. If there is a vertex buffer but no vbo we
              * won't be load converted attributes anyway. */
-            if (vs && vs->reg_maps.shader_version.major >= 4 && (format_attrs & WINED3D_FORMAT_ATTR_INTEGER))
+            /* WINESKIN: see wined3d_stream_info.r11g11b10_map. */
+            if (r11g11b10)
+            {
+                GL_EXTCALL(glVertexAttribIPointer(i, 1, GL_UNSIGNED_INT, element->stride, offset));
+            }
+            else if (vs && vs->reg_maps.shader_version.major >= 4 && (format_attrs & WINED3D_FORMAT_ATTR_INTEGER))
             {
                 GL_EXTCALL(glVertexAttribIPointer(i, format_gl->vtx_format,
                         format_gl->vtx_type, element->stride, offset));
@@ -6051,6 +6091,16 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
                         GL_EXTCALL(glVertexAttrib4f(i, x, y, z, w));
                     }
                     break;
+                /* WINESKIN: see wined3d_stream_info.r11g11b10_map. */
+                case WINED3DFMT_R11G11B10_FLOAT:
+                    if (r11g11b10)
+                    {
+                        const GLuint v[4] = {*(const uint32_t *)ptr, 0, 0, 0};
+
+                        GL_EXTCALL(glVertexAttribI4uiv(i, v));
+                        break;
+                    }
+                    /* fall through */
                 default:
                     /* WINESKIN: any other format is decoded here. */
                     if (wined3d_context_gl_load_stride0_attrib(context_gl, i, &format_gl->f, ptr,
@@ -6203,6 +6253,7 @@ void wined3d_context_gl_prepare_generated_draw(struct wined3d_context_gl *contex
     if (gl_info->supported[WINED3D_GL_LEGACY_CONTEXT])
         gl_info->gl_ops.gl.p_glDisable(GL_ALPHA_TEST);
     gl_info->gl_ops.gl.p_glDisable(GL_BLEND);
+    gl_info->gl_ops.gl.p_glDisable(GL_COLOR_LOGIC_OP); /* WINESKIN: see blend_logic_op() */
     gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     context_invalidate_state(context, STATE_BLEND);
     gl_info->gl_ops.gl.p_glDisable(GL_CULL_FACE);

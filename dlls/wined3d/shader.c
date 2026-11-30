@@ -1045,7 +1045,7 @@ static HRESULT shader_scan_output_signature(struct wined3d_shader *shader)
         {
             reg_maps->viewport_array = 1;
         }
-        else if (e->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX)
+        else if (e->sysval_semantic == WINED3D_SV_RENDER_TARGET_ARRAY_INDEX) /* WINESKIN */
         {
             reg_maps->render_target_array = 1;
         }
@@ -1178,6 +1178,10 @@ static void shader_track_uav_store(struct uav_store_tracker *tracker, struct win
     uint32_t value[4];
     uint8_t kind[4];
 
+    /* WINESKIN: the 2D texture views of typed loads and stores and atomics
+     * (wined3d_shader_reg_maps.nvfp_texture_uav_mask). An atomic that returns
+     * its result has the view in dst[1]; imm_atomic_consume, in that range of
+     * opcodes, has one destination and a counter of a buffer view. */
     if (WINED3DSIH_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_ATOMIC_XOR)
     {
         idx = ins->dst[0].reg.idx[0].offset;
@@ -1185,7 +1189,8 @@ static void shader_track_uav_store(struct uav_store_tracker *tracker, struct win
                 && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
             reg_maps->nvfp_texture_uav_mask |= 1u << idx;
     }
-    else if (WINED3DSIH_IMM_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR)
+    else if (WINED3DSIH_IMM_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR
+            && ins->handler_idx != WINED3DSIH_IMM_ATOMIC_CONSUME)
     {
         idx = ins->dst[1].reg.idx[0].offset;
         if (!ins->dst[1].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
@@ -2937,8 +2942,17 @@ static void wined3d_shader_init_object(void *object)
 
 static void wined3d_shader_destroy_object(void *object)
 {
+    struct wined3d_shader *shader = object;
+
     TRACE("object %p.\n", object);
 
+    /* WINESKIN: the command stream made the shader's tir_gs and owns it
+     * (wined3d_shader_get_tir_gs()). */
+    if (shader->tir_gs)
+    {
+        shader_cleanup(shader->tir_gs);
+        free(shader->tir_gs);
+    }
     shader_cleanup(object);
     free(object);
 }
@@ -3096,6 +3110,7 @@ void find_vs_compile_args(const struct wined3d_state *state, const struct wined3
     else
         args->next_shader_input_count = 0;
     args->swizzle_map = swizzle_map;
+    args->r11g11b10_map = context->stream_info.r11g11b10_map; /* WINESKIN */
     if (d3d_info->emulated_flatshading)
         args->flatshading = state->extra_vs_args.flat_shading;
     else
@@ -3240,7 +3255,8 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     }
 
     init_interpolation_compile_args(args->interpolation_mode, pixel_shader, context->d3d_info);
-    args->layer_pass = false;
+    args->layer_pass = false; /* WINESKIN: see gs_compile_args.layer_pass. */
+    args->forced_samples = wined3d_state_forced_samples(state, context->d3d_info); /* WINESKIN */
 }
 
 /* WINESKIN: a shader model 4+ shader may sample more (resource, sampler)
@@ -3430,6 +3446,84 @@ bool wined3d_state_uses_coverage_test(const struct wined3d_state *state)
     if (!(view = state->fb.render_targets[0]) && !(view = state->fb.depth_stencil))
         return false;
     return wined3d_resource_get_sample_count(view->resource) <= 1;
+}
+
+/* WINESKIN: target-independent rasterization. With a forced sample count
+ * above one and a render target bound, a pixel is a candidate for the pixel
+ * shader when a primitive covers a sample of the count's standard pattern,
+ * whatever the targets' sample counts. OpenGL 4.1 rasterizes at the
+ * framebuffer's sample count, so a geometry shader grows each primitive by
+ * half a pixel diagonal and passes its snapped edges, and the pixel shader
+ * computes the coverage of the pattern and keeps only the covered pixels
+ * (shader_glsl_generate_tir_geometry_shader(), shader_glsl_generate_tir_coverage()).
+ * Returns the forced sample count, or 0 when rasterization is OpenGL's own. */
+unsigned int wined3d_state_forced_samples(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info)
+{
+    const struct wined3d_rasterizer_state *r = state->rasterizer_state;
+    const struct wined3d_shader *gs = state->app_geometry_shader;
+    unsigned int i;
+
+    if (!d3d_info->tir_gs || !r || r->desc.forced_sample_count <= 1)
+        return 0;
+    /* An application's geometry shader emits up to six vertices for each of
+     * its triangles and four for each point, within OpenGL's least limits
+     * (256 vertices, 1024 components); one with stream output keeps its own
+     * primitives. */
+    if (gs)
+    {
+        unsigned int vertices = gs->u.gs.vertices_out, components;
+
+        if (!gs->function || gs->u.gs.so_desc)
+            return 0;
+        if (gs->u.gs.output_type == WINED3D_PT_POINTLIST)
+            vertices *= 4;
+        else if (gs->u.gs.output_type == WINED3D_PT_TRIANGLELIST || gs->u.gs.output_type == WINED3D_PT_TRIANGLESTRIP)
+            vertices *= 6;
+        components = 4 * wined3d_popcount(gs->reg_maps.output_registers) + 10;
+        if (vertices > 256 || vertices * components > 1024)
+            return 0;
+    }
+    for (i = 0; i < ARRAY_SIZE(state->fb.render_targets); ++i)
+    {
+        if (state->fb.render_targets[i])
+            return r->desc.forced_sample_count;
+    }
+    return 0;
+}
+
+/* WINESKIN: the geometry shader without a function that carries a vertex or
+ * domain shader's primitives for target-independent rasterization
+ * (wined3d_state_forced_samples()): its layer_gs if it has one, otherwise a
+ * shader made the first time it is needed, on the command stream, from the
+ * shader's own bytecode. */
+struct wined3d_shader *wined3d_shader_get_tir_gs(struct wined3d_shader *shader)
+{
+    static const struct wined3d_stream_output_desc so_desc;
+    struct wined3d_shader_desc desc;
+    struct wined3d_shader *object;
+
+    if (shader->layer_gs)
+        return shader->layer_gs;
+    if (shader->tir_gs || shader->reg_maps.shader_version.major < 4 || !shader->byte_code)
+        return shader->tir_gs;
+
+    if (!(object = calloc(1, sizeof(*object))))
+        return NULL;
+    shader_init(object, shader->device, NULL, &wined3d_null_parent_ops);
+    desc.byte_code = shader->byte_code;
+    desc.byte_code_size = shader->byte_code_size;
+    if (FAILED(shader_set_function(object, &desc, WINED3D_SHADER_TYPE_GEOMETRY, &so_desc, 0)) || object->function)
+    {
+        WARN("Failed to create a geometry shader for target-independent rasterization of shader %p.\n", shader);
+        shader_cleanup(object);
+        free(object);
+        return NULL;
+    }
+    object->u.gs.so_desc = NULL;
+    wined3d_shader_init_object(object);
+
+    TRACE("Created geometry shader %p for target-independent rasterization of shader %p.\n", object, shader);
+    return shader->tir_gs = object;
 }
 
 void find_ps_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
@@ -3646,6 +3740,9 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
 
     args->coverage_test = wined3d_state_uses_coverage_test(state); /* WINESKIN */
     args->uav_store = wined3d_state_uses_uav_store(state, d3d_info); /* WINESKIN */
+    args->forced_samples = wined3d_log2i(wined3d_state_forced_samples(state, d3d_info) | 1); /* WINESKIN */
+    args->forced_sample_one = state->rasterizer_state /* WINESKIN */
+            && state->rasterizer_state->desc.forced_sample_count == 1;
     args->primitive_id = shader->reg_maps.primitive_id_input && (!state->shader[WINED3D_SHADER_TYPE_GEOMETRY]
             || !state->shader[WINED3D_SHADER_TYPE_GEOMETRY]->function); /* WINESKIN */
 }

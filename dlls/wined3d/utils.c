@@ -2659,10 +2659,12 @@ static void check_fbo_compat(struct wined3d_caps_gl_ctx *ctx, struct wined3d_for
                 }
             }
 
-            /* WINESKIN: A8 is stored as R8; generated pixel shaders map their
-             * alpha output to red. The raw GL probe above does not apply that
-             * mapping, but blending the mapped output is supported. */
-            if (format->f.id == WINED3DFMT_A8_UNORM && status == GL_FRAMEBUFFER_COMPLETE)
+            /* WINESKIN: an A8 format stored as R8 holds the alpha in its red
+             * channel, which the probe above reads as colour. Shader output,
+             * clears and blending put the alpha there
+             * (wined3d_rendertarget_view_alpha_swizzle()). */
+            if (format->f.id == WINED3DFMT_A8_UNORM && !is_identity_fixup(format->f.color_fixup)
+                    && status == GL_FRAMEBUFFER_COMPLETE)
                 format->f.caps[type] |= WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING;
 
             if (gl_info->supported[EXT_PACKED_DEPTH_STENCIL])
@@ -3742,8 +3744,8 @@ static BOOL init_format_vertex_info(const struct wined3d_adapter *adapter,
 
         /* WINESKIN: a vertex format every Direct3D 10 device has may be
          * declared without the OpenGL vertex type for it (R11G11B10_FLOAT on
-         * macOS): constant (stride 0) elements are decoded, and arrays of it
-         * read as (0, 0, 0, 1) (wined3d_context_gl_load_numbered_arrays). */
+         * macOS): its elements are read as one unsigned integer that the
+         * vertex shader unpacks (wined3d_stream_info.r11g11b10_map). */
         if (!gl_info->supported[format_vertex_info[i].extension]
                 && format_vertex_info[i].extension == ARB_VERTEX_TYPE_10F_11F_11F_REV)
         {
@@ -6547,6 +6549,8 @@ void wined3d_ffp_get_fs_settings(const struct wined3d_state *state,
         settings->flatshading = state->extra_ps_args.flat_shading;
     else
         settings->flatshading = FALSE;
+
+    settings->rt_alpha_swizzle = wined3d_rendertarget_view_alpha_swizzle(state->fb.render_targets[0]); /* WINESKIN */
 }
 
 const struct ffp_frag_desc *find_ffp_frag_shader(const struct wine_rb_tree *fragment_shaders,

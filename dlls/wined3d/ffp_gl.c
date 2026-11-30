@@ -344,6 +344,174 @@ static BOOL is_blend_enabled(struct wined3d_context *context, const struct wined
     return TRUE;
 }
 
+/* WINESKIN: the one stored channel of an alpha-swizzled target
+ * (wined3d_rendertarget_view_alpha_swizzle()) holds the Direct3D alpha, and
+ * takes Direct3D's alpha blend in OpenGL's colour slot. Every component of
+ * the shader's output to it is the shader's alpha, and the stored alpha
+ * reads as the destination's red. SRCALPHASAT's alpha factor is one and
+ * BLENDFACTOR's is the constant's alpha. A dual-source second output keeps
+ * its alpha in its alpha component. */
+static GLenum gl_blend_factor_alpha_swizzle(enum wined3d_blend factor, const struct wined3d_format *rt_format)
+{
+    switch (factor)
+    {
+        case WINED3D_BLEND_SRCCOLOR:
+        case WINED3D_BLEND_SRCALPHA:
+            return GL_SRC_COLOR;
+        case WINED3D_BLEND_INVSRCCOLOR:
+        case WINED3D_BLEND_INVSRCALPHA:
+            return GL_ONE_MINUS_SRC_COLOR;
+        case WINED3D_BLEND_DESTCOLOR:
+        case WINED3D_BLEND_DESTALPHA:
+            return GL_DST_COLOR;
+        case WINED3D_BLEND_INVDESTCOLOR:
+        case WINED3D_BLEND_INVDESTALPHA:
+            return GL_ONE_MINUS_DST_COLOR;
+        case WINED3D_BLEND_SRCALPHASAT:
+            return GL_ONE;
+        case WINED3D_BLEND_BLENDFACTOR:
+            return GL_CONSTANT_ALPHA_EXT;
+        case WINED3D_BLEND_INVBLENDFACTOR:
+            return GL_ONE_MINUS_CONSTANT_ALPHA_EXT;
+        case WINED3D_BLEND_SRC1COLOR:
+            return GL_SRC1_ALPHA;
+        case WINED3D_BLEND_INVSRC1COLOR:
+            return GL_ONE_MINUS_SRC1_ALPHA;
+        default:
+            return gl_blend_factor(factor, rt_format);
+    }
+}
+
+/* WINESKIN: see gl_blend_factor_alpha_swizzle(). */
+static void gl_blend_from_d3d_alpha_swizzle(GLenum *src_blend, GLenum *dst_blend,
+        const struct wined3d_rendertarget_blend_state_desc *rt, const struct wined3d_format *rt_format)
+{
+    if (rt->src_alpha == WINED3D_BLEND_BOTHSRCALPHA)
+    {
+        *src_blend = GL_SRC_COLOR;
+        *dst_blend = GL_ONE_MINUS_SRC_COLOR;
+    }
+    else if (rt->src_alpha == WINED3D_BLEND_BOTHINVSRCALPHA)
+    {
+        *src_blend = GL_ONE_MINUS_SRC_COLOR;
+        *dst_blend = GL_SRC_COLOR;
+    }
+    else
+    {
+        *src_blend = gl_blend_factor_alpha_swizzle(rt->src_alpha, rt_format);
+        *dst_blend = gl_blend_factor_alpha_swizzle(rt->dst_alpha, rt_format);
+    }
+}
+
+/* WINESKIN: an alpha-swizzled target's channel takes the alpha write mask. */
+static unsigned int blend_writemask(unsigned int mask, const struct wined3d_rendertarget_view *rtv)
+{
+    if (!wined3d_rendertarget_view_alpha_swizzle(rtv))
+        return mask;
+    return mask & WINED3DCOLORWRITEENABLE_ALPHA ? 0xf : 0;
+}
+
+/* WINESKIN: sets the blend of target "idx" from "rt" (see gl_blend_factor_alpha_swizzle()). */
+static void blend_target(const struct wined3d_gl_info *gl_info, unsigned int idx,
+        const struct wined3d_rendertarget_blend_state_desc *rt, const struct wined3d_rendertarget_view *rtv)
+{
+    GLenum src_blend, dst_blend, src_blend_alpha, dst_blend_alpha, op, op_alpha;
+
+    if (wined3d_rendertarget_view_alpha_swizzle(rtv))
+    {
+        gl_blend_from_d3d_alpha_swizzle(&src_blend, &dst_blend, rt, rtv->format);
+        src_blend_alpha = src_blend;
+        dst_blend_alpha = dst_blend;
+        op = op_alpha = gl_blend_op(gl_info, rt->op_alpha);
+    }
+    else
+    {
+        gl_blend_from_d3d(&src_blend, &dst_blend, rt->src, rt->dst, rtv->format);
+        gl_blend_from_d3d(&src_blend_alpha, &dst_blend_alpha, rt->src_alpha, rt->dst_alpha, rtv->format);
+        op = gl_blend_op(gl_info, rt->op);
+        op_alpha = gl_blend_op(gl_info, rt->op_alpha);
+    }
+    GL_EXTCALL(glBlendFuncSeparatei(idx, src_blend, dst_blend, src_blend_alpha, dst_blend_alpha));
+    GL_EXTCALL(glBlendEquationSeparatei(idx, op, op_alpha));
+    checkGLcall("blend target");
+}
+
+static void set_color_mask(const struct wined3d_gl_info *gl_info, UINT index, DWORD mask); /* WINESKIN */
+
+/* WINESKIN: with one blend for all targets, set for the first one, targets
+ * of which some are alpha-swizzled and some not each get a write mask
+ * ("funcs" false) or a blend ("funcs" true) of their own (see
+ * gl_blend_factor_alpha_swizzle()). */
+static void blend_alpha_swizzle_targets(struct wined3d_context *context, const struct wined3d_state *state,
+        bool funcs)
+{
+    const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
+    const struct wined3d_blend_state *b = state->blend_state;
+    bool swizzle = wined3d_rendertarget_view_alpha_swizzle(state->fb.render_targets[0]);
+    unsigned int i, count, mask = b ? b->desc.rt[0].writemask : 0xf;
+    const struct wined3d_rendertarget_view *rtv;
+
+    count = min(gl_info->limits.buffers, ARRAY_SIZE(state->fb.render_targets));
+    for (i = 1; i < count; ++i)
+    {
+        if ((rtv = state->fb.render_targets[i]) && wined3d_rendertarget_view_alpha_swizzle(rtv) != swizzle)
+            break;
+    }
+    if (i == count)
+        return;
+    if (!gl_info->supported[ARB_DRAW_BUFFERS_BLEND])
+    {
+        WARN("Alpha-swizzled targets among others need blends of their own.\n");
+        return;
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        if (!(rtv = state->fb.render_targets[i]))
+            continue;
+        if (!funcs)
+            set_color_mask(gl_info, i, blend_writemask(mask, rtv));
+        else if (is_blend_enabled(context, state, 0))
+            blend_target(gl_info, i, &b->desc.rt[0], rtv);
+    }
+}
+
+/* WINESKIN: the blend state's logic operation, applied to every target in
+ * place of blending (OpenGL turns blending off while it is enabled). */
+static void blend_logic_op(const struct wined3d_gl_info *gl_info, const struct wined3d_blend_state *b)
+{
+    static const GLenum ops[] =
+    {
+        [WINED3D_LOGIC_OP_CLEAR]         = GL_CLEAR,
+        [WINED3D_LOGIC_OP_SET]           = GL_SET,
+        [WINED3D_LOGIC_OP_COPY]          = GL_COPY,
+        [WINED3D_LOGIC_OP_COPY_INVERTED] = GL_COPY_INVERTED,
+        [WINED3D_LOGIC_OP_NOOP]          = GL_NOOP,
+        [WINED3D_LOGIC_OP_INVERT]        = GL_INVERT,
+        [WINED3D_LOGIC_OP_AND]           = GL_AND,
+        [WINED3D_LOGIC_OP_NAND]          = GL_NAND,
+        [WINED3D_LOGIC_OP_OR]            = GL_OR,
+        [WINED3D_LOGIC_OP_NOR]           = GL_NOR,
+        [WINED3D_LOGIC_OP_XOR]           = GL_XOR,
+        [WINED3D_LOGIC_OP_EQUIV]         = GL_EQUIV,
+        [WINED3D_LOGIC_OP_AND_REVERSE]   = GL_AND_REVERSE,
+        [WINED3D_LOGIC_OP_AND_INVERTED]  = GL_AND_INVERTED,
+        [WINED3D_LOGIC_OP_OR_REVERSE]    = GL_OR_REVERSE,
+        [WINED3D_LOGIC_OP_OR_INVERTED]   = GL_OR_INVERTED,
+    };
+
+    if (b && b->desc.logic_op_enable && b->desc.logic_op < ARRAY_SIZE(ops))
+    {
+        gl_info->gl_ops.gl.p_glEnable(GL_COLOR_LOGIC_OP);
+        gl_info->gl_ops.gl.p_glLogicOp(ops[b->desc.logic_op]);
+    }
+    else
+    {
+        gl_info->gl_ops.gl.p_glDisable(GL_COLOR_LOGIC_OP);
+    }
+    checkGLcall("logic op");
+}
+
 static void blend(struct wined3d_context *context, const struct wined3d_state *state, DWORD state_id)
 {
     const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
@@ -351,6 +519,8 @@ static void blend(struct wined3d_context *context, const struct wined3d_state *s
     const struct wined3d_format *rt_format;
     GLenum src_blend, dst_blend;
     unsigned int mask;
+
+    blend_logic_op(gl_info, b); /* WINESKIN */
 
     if (gl_info->supported[ARB_MULTISAMPLE])
     {
@@ -365,12 +535,14 @@ static void blend(struct wined3d_context *context, const struct wined3d_state *s
         WARN("Independent blend is not supported by this GL implementation.\n");
 
     mask = b ? b->desc.rt[0].writemask : 0xf;
+    mask = blend_writemask(mask, state->fb.render_targets[0]); /* WINESKIN */
 
     gl_info->gl_ops.gl.p_glColorMask(mask & WINED3DCOLORWRITEENABLE_RED ? GL_TRUE : GL_FALSE,
             mask & WINED3DCOLORWRITEENABLE_GREEN ? GL_TRUE : GL_FALSE,
             mask & WINED3DCOLORWRITEENABLE_BLUE ? GL_TRUE : GL_FALSE,
             mask & WINED3DCOLORWRITEENABLE_ALPHA ? GL_TRUE : GL_FALSE);
     checkGLcall("glColorMask");
+    blend_alpha_swizzle_targets(context, state, false); /* WINESKIN */
 
     if (!b || !is_blend_enabled(context, state, 0))
     {
@@ -383,6 +555,17 @@ static void blend(struct wined3d_context *context, const struct wined3d_state *s
     checkGLcall("glEnable GL_BLEND");
 
     rt_format = state->fb.render_targets[0]->format;
+
+    /* WINESKIN: see gl_blend_factor_alpha_swizzle(). */
+    if (wined3d_rendertarget_view_alpha_swizzle(state->fb.render_targets[0]))
+    {
+        gl_blend_from_d3d_alpha_swizzle(&src_blend, &dst_blend, &b->desc.rt[0], rt_format);
+        GL_EXTCALL(glBlendEquation(gl_blend_op(gl_info, b->desc.rt[0].op_alpha)));
+        gl_info->gl_ops.gl.p_glBlendFunc(src_blend, dst_blend);
+        checkGLcall("alpha-swizzled blend");
+        blend_alpha_swizzle_targets(context, state, true);
+        return;
+    }
 
     gl_blend_from_d3d(&src_blend, &dst_blend, b->desc.rt[0].src, b->desc.rt[0].dst, rt_format);
 
@@ -410,6 +593,7 @@ static void blend(struct wined3d_context *context, const struct wined3d_state *s
         gl_info->gl_ops.gl.p_glBlendFunc(src_blend, dst_blend);
         checkGLcall("glBlendFunc");
     }
+    blend_alpha_swizzle_targets(context, state, true); /* WINESKIN */
 }
 
 static void set_color_mask(const struct wined3d_gl_info *gl_info, UINT index, DWORD mask)
@@ -449,21 +633,35 @@ static void blend_db2(struct wined3d_context *context, const struct wined3d_stat
         blend(context, state, state_id);
         return;
     }
+    blend_logic_op(gl_info, b); /* WINESKIN */
 
     rt_format = state->fb.render_targets[0]->format;
-    gl_blend_from_d3d(&src_blend, &dst_blend, b->desc.rt[0].src, b->desc.rt[0].dst, rt_format);
-    gl_blend_from_d3d(&src_blend_alpha, &dst_blend_alpha, b->desc.rt[0].src_alpha, b->desc.rt[0].dst_alpha, rt_format);
+    /* WINESKIN: see gl_blend_factor_alpha_swizzle(). */
+    if (wined3d_rendertarget_view_alpha_swizzle(state->fb.render_targets[0]))
+    {
+        gl_blend_from_d3d_alpha_swizzle(&src_blend, &dst_blend, &b->desc.rt[0], rt_format);
+        GL_EXTCALL(glBlendFuncSeparate(src_blend, dst_blend, src_blend, dst_blend));
+        GL_EXTCALL(glBlendEquation(gl_blend_op(gl_info, b->desc.rt[0].op_alpha)));
+        checkGLcall("alpha-swizzled blend");
+    }
+    else
+    {
+        gl_blend_from_d3d(&src_blend, &dst_blend, b->desc.rt[0].src, b->desc.rt[0].dst, rt_format);
+        gl_blend_from_d3d(&src_blend_alpha, &dst_blend_alpha, b->desc.rt[0].src_alpha, b->desc.rt[0].dst_alpha, rt_format);
 
-    GL_EXTCALL(glBlendFuncSeparate(src_blend, dst_blend, src_blend_alpha, dst_blend_alpha));
-    checkGLcall("glBlendFuncSeparate");
+        GL_EXTCALL(glBlendFuncSeparate(src_blend, dst_blend, src_blend_alpha, dst_blend_alpha));
+        checkGLcall("glBlendFuncSeparate");
 
-    GL_EXTCALL(glBlendEquationSeparate(gl_blend_op(gl_info, b->desc.rt[0].op),
-            gl_blend_op(gl_info, b->desc.rt[0].op_alpha)));
-    checkGLcall("glBlendEquationSeparate");
+        GL_EXTCALL(glBlendEquationSeparate(gl_blend_op(gl_info, b->desc.rt[0].op),
+                gl_blend_op(gl_info, b->desc.rt[0].op_alpha)));
+        checkGLcall("glBlendEquationSeparate");
+    }
 
     for (i = 0; i < WINED3D_MAX_RENDER_TARGETS; ++i)
     {
-        set_color_mask(gl_info, i, b->desc.rt[i].writemask);
+        /* WINESKIN: upstream's mask:
+        set_color_mask(gl_info, i, b->desc.rt[i].writemask); */
+        set_color_mask(gl_info, i, blend_writemask(b->desc.rt[i].writemask, state->fb.render_targets[i]));
 
         if (!is_blend_enabled(context, state, i))
         {
@@ -510,13 +708,16 @@ static void blend_dbb(struct wined3d_context *context, const struct wined3d_stat
         blend(context, state, state_id);
         return;
     }
+    blend_logic_op(gl_info, b); /* WINESKIN */
 
     for (i = 0; i < WINED3D_MAX_RENDER_TARGETS; ++i)
     {
         GLenum src_blend, dst_blend, src_blend_alpha, dst_blend_alpha;
         const struct wined3d_format *rt_format;
 
-        set_color_mask(gl_info, i, b->desc.rt[i].writemask);
+        /* WINESKIN: upstream's mask:
+        set_color_mask(gl_info, i, b->desc.rt[i].writemask); */
+        set_color_mask(gl_info, i, blend_writemask(b->desc.rt[i].writemask, state->fb.render_targets[i]));
 
         if (!is_blend_enabled(context, state, i))
         {
@@ -527,6 +728,13 @@ static void blend_dbb(struct wined3d_context *context, const struct wined3d_stat
 
         GL_EXTCALL(glEnablei(GL_BLEND, i));
         checkGLcall("glEnablei GL_BLEND");
+
+        /* WINESKIN: see gl_blend_factor_alpha_swizzle(). */
+        if (wined3d_rendertarget_view_alpha_swizzle(state->fb.render_targets[i]))
+        {
+            blend_target(gl_info, i, &b->desc.rt[i], state->fb.render_targets[i]);
+            continue;
+        }
 
         rt_format = state->fb.render_targets[i]->format;
         gl_blend_from_d3d(&src_blend, &dst_blend, b->desc.rt[i].src, b->desc.rt[i].dst, rt_format);
@@ -840,11 +1048,21 @@ static void state_msaa_w(struct wined3d_context *context, const struct wined3d_s
         WARN("Multisample antialiasing not supported by GL.\n");
 }
 
+/* WINESKIN: a forced sample count of 1 rasterizes at the pixel centre and
+ * writes every sample of a covered pixel, which is OpenGL's multisample
+ * rasterization disabled. */
+static BOOL state_multisample(const struct wined3d_state *state)
+{
+    const struct wined3d_rasterizer_state *r = state->rasterizer_state;
+
+    return state->render_states[WINED3D_RS_MULTISAMPLEANTIALIAS] && !(r && r->desc.forced_sample_count == 1);
+}
+
 static void state_msaa(struct wined3d_context *context, const struct wined3d_state *state, DWORD state_id)
 {
     const struct wined3d_gl_info *gl_info = wined3d_context_gl(context)->gl_info;
 
-    if (state->render_states[WINED3D_RS_MULTISAMPLEANTIALIAS])
+    if (state_multisample(state)) /* WINESKIN */
     {
         gl_info->gl_ops.gl.p_glEnable(GL_MULTISAMPLE_ARB);
         checkGLcall("glEnable(GL_MULTISAMPLE_ARB)");
@@ -1221,6 +1439,9 @@ static void rasterizer(struct wined3d_context *context, const struct wined3d_sta
     depth_clip(r, gl_info);
     scissor(r, gl_info);
     line_antialias(r, gl_info);
+    /* WINESKIN: see state_multisample(). */
+    if (gl_info->supported[ARB_MULTISAMPLE])
+        state_msaa(context, state, STATE_RENDER(WINED3D_RS_MULTISAMPLEANTIALIAS));
 }
 
 static void rasterizer_cc(struct wined3d_context *context, const struct wined3d_state *state, DWORD state_id)
@@ -1239,6 +1460,9 @@ static void rasterizer_cc(struct wined3d_context *context, const struct wined3d_
     depth_clip(r, gl_info);
     scissor(r, gl_info);
     line_antialias(r, gl_info);
+    /* WINESKIN: see state_multisample(). */
+    if (gl_info->supported[ARB_MULTISAMPLE])
+        state_msaa(context, state, STATE_RENDER(WINED3D_RS_MULTISAMPLEANTIALIAS));
 }
 
 void state_srgbwrite(struct wined3d_context *context, const struct wined3d_state *state, DWORD state_id)

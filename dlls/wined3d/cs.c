@@ -1455,6 +1455,8 @@ void wined3d_device_context_emit_set_scissor_rects(struct wined3d_device_context
     wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
+static void wined3d_cs_select_geometry_shader(struct wined3d_cs *cs); /* WINESKIN */
+
 static void wined3d_cs_exec_set_rendertarget_views(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_set_rendertarget_views *op = data;
@@ -1473,7 +1475,11 @@ static void wined3d_cs_exec_set_rendertarget_views(struct wined3d_cs *cs, const 
         prev_alpha_swizzle = prev && prev->format->id == WINED3DFMT_A8_UNORM;
         curr_alpha_swizzle = view && view->format->id == WINED3DFMT_A8_UNORM;
         if (prev_alpha_swizzle != curr_alpha_swizzle)
+        {
             device_invalidate_state(device, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
+            /* WINESKIN: see wined3d_rendertarget_view_alpha_swizzle(). */
+            device_invalidate_state(device, STATE_BLEND);
+        }
 
         if (!(device->adapter->d3d_info.wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL)
                 || cs->state.extra_ps_args.srgb_write)
@@ -1486,6 +1492,7 @@ static void wined3d_cs_exec_set_rendertarget_views(struct wined3d_cs *cs, const 
     }
 
     device_invalidate_state(device, STATE_FRAMEBUFFER);
+    wined3d_cs_select_geometry_shader(cs); /* WINESKIN: see wined3d_state_forced_samples(). */
 }
 
 void wined3d_device_context_emit_set_rendertarget_views(struct wined3d_device_context *context,
@@ -1908,6 +1915,29 @@ void wined3d_device_context_emit_set_samplers(struct wined3d_device_context *con
     wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
+/* WINESKIN: without a geometry shader of the application's, the geometry
+ * shader is the layer_gs of the last shader before it, if it has one
+ * (wined3d_shader.layer_gs), or its tir_gs while the draw rasterizes at a
+ * forced sample count (wined3d_state_forced_samples()). */
+static void wined3d_cs_select_geometry_shader(struct wined3d_cs *cs)
+{
+    struct wined3d_shader *last = cs->state.shader[WINED3D_SHADER_TYPE_DOMAIN], *gs;
+
+    if (!last || !cs->state.shader[WINED3D_SHADER_TYPE_HULL])
+        last = cs->state.shader[WINED3D_SHADER_TYPE_VERTEX];
+    if (!(gs = cs->state.app_geometry_shader))
+    {
+        gs = last ? last->layer_gs : NULL;
+        if (last && wined3d_state_forced_samples(&cs->state, &cs->c.device->adapter->d3d_info))
+            gs = wined3d_shader_get_tir_gs(last);
+    }
+    if (cs->state.shader[WINED3D_SHADER_TYPE_GEOMETRY] != gs)
+    {
+        cs->state.shader[WINED3D_SHADER_TYPE_GEOMETRY] = gs;
+        device_invalidate_state(cs->c.device, STATE_SHADER(WINED3D_SHADER_TYPE_GEOMETRY));
+    }
+}
+
 static void wined3d_cs_exec_set_shader(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_set_shader *op = data;
@@ -1922,25 +1952,10 @@ static void wined3d_cs_exec_set_shader(struct wined3d_cs *cs, const void *data)
     else
         device_invalidate_state(cs->c.device, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
 
-    /* WINESKIN: without a geometry shader of the application's, the geometry
-     * shader is the layer_gs of the last shader before it, if it has one
-     * (wined3d_shader.layer_gs). */
     if (op->type == WINED3D_SHADER_TYPE_GEOMETRY)
         cs->state.app_geometry_shader = op->shader;
     if (op->type != WINED3D_SHADER_TYPE_PIXEL && op->type != WINED3D_SHADER_TYPE_COMPUTE)
-    {
-        struct wined3d_shader *last = cs->state.shader[WINED3D_SHADER_TYPE_DOMAIN], *gs;
-
-        if (!last || !cs->state.shader[WINED3D_SHADER_TYPE_HULL])
-            last = cs->state.shader[WINED3D_SHADER_TYPE_VERTEX];
-        if (!(gs = cs->state.app_geometry_shader))
-            gs = last ? last->layer_gs : NULL;
-        if (cs->state.shader[WINED3D_SHADER_TYPE_GEOMETRY] != gs)
-        {
-            cs->state.shader[WINED3D_SHADER_TYPE_GEOMETRY] = gs;
-            device_invalidate_state(cs->c.device, STATE_SHADER(WINED3D_SHADER_TYPE_GEOMETRY));
-        }
-    }
+        wined3d_cs_select_geometry_shader(cs);
 }
 
 void wined3d_device_context_emit_set_shader(struct wined3d_device_context *context,
@@ -2022,6 +2037,7 @@ static void wined3d_cs_exec_set_rasterizer_state(struct wined3d_cs *cs, const vo
 
     cs->state.rasterizer_state = op->state;
     device_invalidate_state(cs->c.device, STATE_RASTERIZER);
+    wined3d_cs_select_geometry_shader(cs); /* WINESKIN */
 }
 
 void wined3d_device_context_emit_set_rasterizer_state(struct wined3d_device_context *context,

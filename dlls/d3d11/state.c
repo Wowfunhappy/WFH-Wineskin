@@ -356,6 +356,22 @@ HRESULT d3d_blend_state_create(struct d3d_device *device, const D3D11_BLEND_DESC
     if (!desc)
         return E_INVALIDARG;
 
+    /* A logic operation applies to every target: it cannot be combined with
+     * independent blending, or with blending on its target. */
+    for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+    {
+        const D3D11_RENDER_TARGET_BLEND_DESC1 *rt = &desc->RenderTarget[i];
+
+        if (!rt->LogicOpEnable || (i && !desc->IndependentBlendEnable))
+            continue;
+        if (desc->IndependentBlendEnable || rt->BlendEnable || rt->LogicOp > D3D11_LOGIC_OP_OR_INVERTED)
+        {
+            WARN("Invalid logic op %#x for target %u, blend %#x, independent blend %#x.\n",
+                    rt->LogicOp, i, rt->BlendEnable, desc->IndependentBlendEnable);
+            return E_INVALIDARG;
+        }
+    }
+
     /* D3D11_RENDER_TARGET_BLEND_DESC1 has a hole, which is a problem because we use
      * D3D11_BLEND_DESC1 as a key in the rbtree. */
     memset(&tmp_desc, 0, sizeof(tmp_desc));
@@ -441,8 +457,9 @@ HRESULT d3d_blend_state_create(struct d3d_device *device, const D3D11_BLEND_DESC
         wined3d_desc.rt[i].writemask = desc->RenderTarget[i].RenderTargetWriteMask;
     }
 
-    if (desc->RenderTarget[0].LogicOpEnable && desc->RenderTarget[0].LogicOp != D3D11_LOGIC_OP_NOOP)
-        FIXME("Ignoring logic op %#x.\n", desc->RenderTarget[0].LogicOp);
+    wined3d_desc.logic_op_enable = desc->RenderTarget[0].LogicOpEnable;
+    wined3d_desc.logic_op = desc->RenderTarget[0].LogicOpEnable
+            ? (enum wined3d_logic_op)desc->RenderTarget[0].LogicOp : WINED3D_LOGIC_OP_COPY;
 
     /* We cannot fail after creating a wined3d_blend_state object. It
      * would lead to double free. */
@@ -1231,12 +1248,7 @@ static HRESULT d3d_rasterizer_state_init(struct d3d_rasterizer_state *state, str
             FIXME("Ignoring MultisampleEnable %#x.\n", desc->MultisampleEnable);
     }
 
-    if (desc->ForcedSampleCount)
-    {
-        static unsigned int once;
-        if (!once++)
-            FIXME("Ignoring ForcedSampleCount %#x.\n", desc->ForcedSampleCount);
-    }
+    wined3d_desc.forced_sample_count = desc->ForcedSampleCount;
 
     if (desc->ConservativeRaster)
     {
@@ -1267,6 +1279,13 @@ HRESULT d3d_rasterizer_state_create(struct d3d_device *device, const D3D11_RASTE
     struct d3d_rasterizer_state *object;
     struct wine_rb_entry *entry;
     HRESULT hr;
+
+    /* The forced sample counts are those of the standard sample patterns. */
+    if (desc->ForcedSampleCount > 16 || (desc->ForcedSampleCount & (desc->ForcedSampleCount - 1)))
+    {
+        WARN("Invalid forced sample count %u.\n", desc->ForcedSampleCount);
+        return E_INVALIDARG;
+    }
 
     wined3d_mutex_lock();
     if ((entry = wine_rb_get(&device->rasterizer_states, desc)))

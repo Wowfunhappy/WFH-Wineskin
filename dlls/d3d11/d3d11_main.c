@@ -398,14 +398,30 @@ cleanup:
     return hr;
 }
 
+/* D3D11On12 over the Direct3D 12 GL frontend: the Direct3D 11 device is the one the frontend replays its
+ * queues on, so that both share every resource; the frontend keeps Direct3D 11 work in order with the
+ * work of the queues given here. */
 HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
         const D3D_FEATURE_LEVEL *feature_levels, UINT feature_level_count,
         IUnknown * const *queues, UINT queue_count, UINT node_mask,
         ID3D11Device **d3d11_device, ID3D11DeviceContext **d3d11_immediate_context,
         D3D_FEATURE_LEVEL *obtained_feature_level)
 {
-    D3D_FEATURE_LEVEL native_level, selected_level = 0;
+    static const UINT known_flags = D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_DEBUG
+            | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS | D3D11_CREATE_DEVICE_BGRA_SUPPORT
+            | D3D11_CREATE_DEVICE_DEBUGGABLE | D3D11_CREATE_DEVICE_PREVENT_ALTERING_LAYER_SETTINGS_FROM_REGISTRY
+            | D3D11_CREATE_DEVICE_DISABLE_GPU_TIMEOUT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    static const D3D_FEATURE_LEVEL d3d12_levels[] =
+    {
+        D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_3,
+        D3D_FEATURE_LEVEL_9_2, D3D_FEATURE_LEVEL_9_1,
+    };
+    D3D12_FEATURE_DATA_FEATURE_LEVELS levels = {ARRAY_SIZE(d3d12_levels), d3d12_levels};
+    D3D_FEATURE_LEVEL selected_level = 0;
     ID3D11Device *native_device;
+    IWineD3D12GLOn12 *bridge;
+    ID3D12Device *d3d12;
     UINT i;
     HRESULT hr;
 
@@ -417,25 +433,44 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
     if (d3d11_device) *d3d11_device = NULL;
     if (d3d11_immediate_context) *d3d11_immediate_context = NULL;
     if (obtained_feature_level) *obtained_feature_level = 0;
-    if (!device || !queues || !queue_count || node_mask > 1
+    if (!device || !queues || !queue_count || node_mask > 1 || (flags & ~known_flags)
             || (feature_level_count && !feature_levels)) return E_INVALIDARG;
     for (i = 0; i < queue_count; ++i) if (!queues[i]) return E_INVALIDARG;
-    if (FAILED(hr = IUnknown_QueryInterface(device, &IID_WineD3D12GLDevice, (void **)&native_device)))
-        return hr;
-    native_level = ID3D11Device_GetFeatureLevel(native_device);
-    if (!feature_level_count) selected_level = native_level;
-    else
+    if (flags & (D3D11_CREATE_DEVICE_DEBUG | D3D11_CREATE_DEVICE_VIDEO_SUPPORT))
+        FIXME("Ignoring flags %#x.\n", flags & (D3D11_CREATE_DEVICE_DEBUG | D3D11_CREATE_DEVICE_VIDEO_SUPPORT));
+    if (FAILED(IUnknown_QueryInterface(device, &IID_ID3D12Device, (void **)&d3d12)))
+        return E_INVALIDARG;
+    if (FAILED(IUnknown_QueryInterface(device, &IID_IWineD3D12GLOn12, (void **)&bridge)))
     {
-        for (i = 0; i < feature_level_count; ++i)
-            if (feature_levels[i] <= native_level && feature_levels[i] > selected_level)
-                selected_level = feature_levels[i];
-        if (!selected_level)
-        {
-            ID3D11Device_Release(native_device);
-            return E_INVALIDARG;
-        }
+        FIXME("D3D11On12 is implemented only over the Direct3D 12 GL frontend.\n");
+        ID3D12Device_Release(d3d12);
+        return E_NOTIMPL;
     }
-    d3d11_device_set_on12_parent(native_device, device);
+
+    /* The first requested level the Direct3D 12 device has, or the device's own. */
+    hr = ID3D12Device_CheckFeatureSupport(d3d12, D3D12_FEATURE_FEATURE_LEVELS, &levels, sizeof(levels));
+    ID3D12Device_Release(d3d12);
+    if (FAILED(hr) || !levels.MaxSupportedFeatureLevel)
+    {
+        bridge->lpVtbl->Release(bridge);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (!feature_level_count) selected_level = levels.MaxSupportedFeatureLevel;
+    for (i = 0; i < feature_level_count && !selected_level; ++i)
+        if (feature_levels[i] <= levels.MaxSupportedFeatureLevel) selected_level = feature_levels[i];
+    if (!selected_level)
+    {
+        WARN("None of the requested feature levels is supported.\n");
+        bridge->lpVtbl->Release(bridge);
+        return E_INVALIDARG;
+    }
+
+    hr = bridge->lpVtbl->Attach(bridge, queues, queue_count, &native_device);
+    bridge->lpVtbl->Release(bridge);
+    if (FAILED(hr)) return hr;
+    if (selected_level != ID3D11Device_GetFeatureLevel(native_device))
+        FIXME("Feature level %#x; the device validates at %#x.\n", selected_level,
+                ID3D11Device_GetFeatureLevel(native_device));
     if (d3d11_immediate_context)
         ID3D11Device_GetImmediateContext(native_device, d3d11_immediate_context);
     if (obtained_feature_level) *obtained_feature_level = selected_level;

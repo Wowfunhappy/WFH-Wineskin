@@ -115,24 +115,24 @@ static HRESULT library_store(struct gl_pipeline_library *library,
     SIZE_T bytes;
 
     if (!name || !*name || FAILED(d3d12_gl_pipeline_validate(library->device, pipeline))) return E_INVALIDARG;
-    EnterCriticalSection(&library->device->mutex);
+    d3d12_gl_device_lock(library->device);
     if (library_find(library, name))
     {
-        LeaveCriticalSection(&library->device->mutex);
+        d3d12_gl_device_unlock(library->device);
         return E_INVALIDARG;
     }
     bytes = (wcslen(name) + 1) * sizeof(*name);
     if (!(entry = calloc(1, sizeof(*entry))) || !(entry->name = malloc(bytes)))
     {
         free(entry);
-        LeaveCriticalSection(&library->device->mutex);
+        d3d12_gl_device_unlock(library->device);
         return E_OUTOFMEMORY;
     }
     memcpy(entry->name, name, bytes);
     ID3D12PipelineState_AddRef(entry->pipeline = pipeline);
     entry->next = library->entries;
     library->entries = entry;
-    LeaveCriticalSection(&library->device->mutex);
+    d3d12_gl_device_unlock(library->device);
     return S_OK;
 }
 
@@ -141,9 +141,9 @@ static ID3D12PipelineState *library_get(struct gl_pipeline_library *library, con
     struct gl_pipeline_entry *entry;
     ID3D12PipelineState *pipeline = NULL;
 
-    EnterCriticalSection(&library->device->mutex);
+    d3d12_gl_device_lock(library->device);
     if ((entry = library_find(library, name))) ID3D12PipelineState_AddRef(pipeline = entry->pipeline);
-    LeaveCriticalSection(&library->device->mutex);
+    d3d12_gl_device_unlock(library->device);
     return pipeline;
 }
 

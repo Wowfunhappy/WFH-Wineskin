@@ -173,9 +173,10 @@ static HRESULT STDMETHODCALLTYPE cache_session_StoreValue(ID3D12ShaderCacheSessi
     struct gl_cache_session *session = cache_session_from_iface(iface);
     struct gl_cache_store *store = session->store;
     struct gl_cache_entry *entry;
-    SIZE_T cost = (SIZE_T)key_size + value_size;
+    UINT64 cost = (UINT64)key_size + value_size;
 
     if (!key || !key_size || !value || !value_size) return E_INVALIDARG;
+    if (cost > ~(SIZE_T)0 - FIELD_OFFSET(struct gl_cache_entry, data)) return E_OUTOFMEMORY;
     AcquireSRWLockExclusive(&cache_lock);
     if (session->device->application_shader_cache_disabled)
     {
@@ -201,7 +202,7 @@ static HRESULT STDMETHODCALLTYPE cache_session_StoreValue(ID3D12ShaderCacheSessi
         store->size -= (SIZE_T)entry->key_size + entry->value_size;
         free(entry);
     }
-    if (!(entry = malloc(FIELD_OFFSET(struct gl_cache_entry, data[cost]))))
+    if (!(entry = malloc(FIELD_OFFSET(struct gl_cache_entry, data) + (SIZE_T)cost)))
     {
         ReleaseSRWLockExclusive(&cache_lock);
         return E_OUTOFMEMORY;

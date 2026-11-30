@@ -4680,8 +4680,10 @@ struct wined3d_view_gl_destroy_ctx
     const struct wined3d_gl_view *gl_view;
     struct wined3d_bo_user *bo_user;
     struct wined3d_bo_gl *counter_bo;
-    GLuint extra_texture;
-    GLuint extra_buffer;
+    /* WINESKIN: an unordered access view. The command stream may make its
+     * NVIDIA fast-path shadow (view.c, nvfp_prepare_texture_shadow()) until
+     * it runs the view's destruction, which reads the shadow's names. */
+    struct wined3d_unordered_access_view_gl *uav_gl;
     void *object;
     struct wined3d_view_gl_destroy_ctx *free;
 };
@@ -4692,14 +4694,19 @@ static void wined3d_view_gl_destroy_object(void *object)
     const struct wined3d_gl_info *gl_info;
     struct wined3d_context *context;
     struct wined3d_device *device;
-    GLuint counter_id;
+    GLuint counter_id, shadow_texture = 0, shadow_bo = 0;
 
     TRACE("ctx %p.\n", ctx);
 
     device = ctx->device;
 
     counter_id = ctx->counter_bo ? ctx->counter_bo->id : 0;
-    if (ctx->gl_view->name || counter_id || ctx->extra_texture || ctx->extra_buffer)
+    if (ctx->uav_gl) /* WINESKIN */
+    {
+        shadow_texture = ctx->uav_gl->nvfp_shadow_texture;
+        shadow_bo = ctx->uav_gl->nvfp_shadow_bo;
+    }
+    if (ctx->gl_view->name || counter_id || shadow_texture || shadow_bo)
     {
         context = context_acquire(device, NULL, 0);
         gl_info = wined3d_context_gl(context)->gl_info;
@@ -4718,10 +4725,10 @@ static void wined3d_view_gl_destroy_object(void *object)
         }
         if (counter_id)
             wined3d_context_gl_destroy_bo(wined3d_context_gl(context), ctx->counter_bo);
-        if (ctx->extra_texture)
-            gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->extra_texture);
-        if (ctx->extra_buffer)
-            GL_EXTCALL(glDeleteBuffers(1, &ctx->extra_buffer));
+        if (shadow_texture) /* WINESKIN */
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &shadow_texture);
+        if (shadow_bo) /* WINESKIN */
+            GL_EXTCALL(glDeleteBuffers(1, &shadow_bo));
         checkGLcall("delete resources");
         context_release(context);
     }
@@ -4734,7 +4741,7 @@ static void wined3d_view_gl_destroy_object(void *object)
 
 static void wined3d_view_gl_destroy(struct wined3d_device *device, const struct wined3d_gl_view *gl_view,
         struct wined3d_bo_user *bo_user, struct wined3d_bo_gl *counter_bo,
-        GLuint extra_texture, GLuint extra_buffer, void *object)
+        struct wined3d_unordered_access_view_gl *uav_gl, void *object)
 {
     struct wined3d_view_gl_destroy_ctx *ctx, c;
 
@@ -4744,8 +4751,7 @@ static void wined3d_view_gl_destroy(struct wined3d_device *device, const struct 
     ctx->gl_view = gl_view;
     ctx->bo_user = bo_user;
     ctx->counter_bo = counter_bo;
-    ctx->extra_texture = extra_texture;
-    ctx->extra_buffer = extra_buffer;
+    ctx->uav_gl = uav_gl;
     ctx->object = object;
     ctx->free = ctx != &c ? ctx : NULL;
 
@@ -4762,7 +4768,7 @@ static void adapter_gl_destroy_rendertarget_view(struct wined3d_rendertarget_vie
     TRACE("view_gl %p.\n", view_gl);
 
     wined3d_rendertarget_view_cleanup(&view_gl->v);
-    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, NULL, NULL, 0, 0, view_gl);
+    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, NULL, NULL, NULL, view_gl);
 }
 
 static HRESULT adapter_gl_create_shader_resource_view(const struct wined3d_view_desc *desc,
@@ -4799,7 +4805,7 @@ static void adapter_gl_destroy_shader_resource_view(struct wined3d_shader_resour
     TRACE("view_gl %p.\n", view_gl);
 
     wined3d_shader_resource_view_cleanup(&view_gl->v);
-    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, NULL, 0, 0, view_gl);
+    wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, NULL, NULL, view_gl);
 }
 
 static HRESULT adapter_gl_create_unordered_access_view(const struct wined3d_view_desc *desc,
@@ -4837,7 +4843,7 @@ static void adapter_gl_destroy_unordered_access_view(struct wined3d_unordered_ac
 
     wined3d_unordered_access_view_cleanup(&view_gl->v);
     wined3d_view_gl_destroy(resource->device, &view_gl->gl_view, &view_gl->bo_user, &view_gl->counter_bo,
-            view_gl->nvfp_shadow_texture, view_gl->nvfp_shadow_bo, view_gl);
+            view_gl, view_gl);
 }
 
 static HRESULT adapter_gl_create_video_decoder_output_view(const struct wined3d_view_desc *desc,
@@ -5064,16 +5070,25 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
     /* WINESKIN: without ARB_cull_distance (macOS) the layer_gs drops the primitives a cull distance culls. */
     d3d_info->cull_gs = !gl_info->supported[ARB_CULL_DISTANCE]
             && shader_caps.gs_version >= 4 && !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT];
+    /* WINESKIN: see wined3d_state_forced_samples(); the pixel shader's
+     * coverage arithmetic needs GLSL 4.00. WINESKIN_NO_TIR=1 turns it off. */
+    d3d_info->tir_gs = shader_caps.gs_version >= 4 && !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT]
+            && gl_info->glsl_version >= MAKEDWORD_VERSION(4, 0) && !getenv("WINESKIN_NO_TIR");
     d3d_info->uav_store_targets = !gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE]; /* WINESKIN */
     d3d_info->viewport_array_index_any_shader = gl_info->supported[ARB_SHADER_VIEWPORT_LAYER_ARRAY]
             || d3d_info->layer_gs;
     d3d_info->stencil_export = !!gl_info->supported[ARB_SHADER_STENCIL_EXPORT];
     d3d_info->simple_instancing = !!gl_info->supported[ARB_INSTANCED_ARRAYS];
     d3d_info->min_max_filtering = !!gl_info->supported[ARB_TEXTURE_FILTER_MINMAX];
+    d3d_info->logic_op = TRUE; /* WINESKIN: glLogicOp, see blend_logic_op() */
+    d3d_info->forced_sample_count_one = !!gl_info->supported[ARB_MULTISAMPLE]; /* WINESKIN: see state_multisample() */
     d3d_info->unconditional_npot = !!gl_info->supported[ARB_TEXTURE_NON_POWER_OF_TWO];
     d3d_info->draw_base_vertex_offset = !!gl_info->supported[ARB_DRAW_ELEMENTS_BASE_VERTEX];
     d3d_info->vertex_id_base_vertex = !(gl_info->quirks & WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX); /* WINESKIN */
     d3d_info->vertex_bgra = !!gl_info->supported[ARB_VERTEX_ARRAY_BGRA];
+    /* WINESKIN: see wined3d_stream_info.r11g11b10_map; the vkd3d GLSL backend declares its own inputs. */
+    d3d_info->r11g11b10_vertex_unpack = !gl_info->supported[ARB_VERTEX_TYPE_10F_11F_11F_REV]
+            && shader_caps.vs_version >= 4 && wined3d_settings.shader_backend != WINED3D_SHADER_BACKEND_GLSL_VKD3D;
     d3d_info->texture_swizzle = !!gl_info->supported[ARB_TEXTURE_SWIZZLE];
     d3d_info->srgb_read_control = !!gl_info->supported[EXT_TEXTURE_SRGB_DECODE];
     d3d_info->srgb_write_control = !!gl_info->supported[ARB_FRAMEBUFFER_SRGB];

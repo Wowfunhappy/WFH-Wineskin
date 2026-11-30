@@ -258,13 +258,24 @@ struct wined3d_nv_fastpath_va_params
 };
 
 /* WINESKIN: registers a translated NV_gpu_program5 body (nvfp_shader.c) that
- * the assembler hook substitutes for the driver's program of the same id. The
+ * the assembler hook substitutes for the driver's program of the same id, or
+ * with body 0 removes it; ok is 0 when a body could not be registered. The
  * 64-bit field is first so the layout matches between a 32-bit PE side and the
  * unix side. */
 struct wined3d_nv_fastpath_register_params
 {
     UINT64 body;  /* in: pointer to the NUL-terminated body text */
     UINT32 id;    /* in */
+    UINT32 ok;    /* out */
+};
+
+/* WINESKIN: whether the assembler hook used the body registered for id the
+ * last time the driver assembled that program: 1 it did, -1 it did not (the
+ * driver's own program runs), 0 not assembled yet. */
+struct wined3d_nv_fastpath_state_params
+{
+    UINT32 id;    /* in */
+    INT32 state;  /* out */
 };
 
 enum unix_funcs
@@ -286,6 +297,7 @@ enum unix_funcs
     unix_nv_fastpath_init, /* WINESKIN */
     unix_nv_fastpath_buffer_va, /* WINESKIN */
     unix_nv_fastpath_register_program, /* WINESKIN */
+    unix_nv_fastpath_program_state, /* WINESKIN */
 };
 
 #endif

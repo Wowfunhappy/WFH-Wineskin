@@ -451,6 +451,28 @@ enum wined3d_blend_op
     WINED3D_BLEND_OP_MAX                    = 5,
 };
 
+/* WINESKIN: the output merger's logic operations; s is the shader's output,
+ * d the render target's contents. */
+enum wined3d_logic_op
+{
+    WINED3D_LOGIC_OP_CLEAR                  = 0,  /* 0 */
+    WINED3D_LOGIC_OP_SET                    = 1,  /* 1 */
+    WINED3D_LOGIC_OP_COPY                   = 2,  /* s */
+    WINED3D_LOGIC_OP_COPY_INVERTED          = 3,  /* ~s */
+    WINED3D_LOGIC_OP_NOOP                   = 4,  /* d */
+    WINED3D_LOGIC_OP_INVERT                 = 5,  /* ~d */
+    WINED3D_LOGIC_OP_AND                    = 6,  /* s & d */
+    WINED3D_LOGIC_OP_NAND                   = 7,  /* ~(s & d) */
+    WINED3D_LOGIC_OP_OR                     = 8,  /* s | d */
+    WINED3D_LOGIC_OP_NOR                    = 9,  /* ~(s | d) */
+    WINED3D_LOGIC_OP_XOR                    = 10, /* s ^ d */
+    WINED3D_LOGIC_OP_EQUIV                  = 11, /* ~(s ^ d) */
+    WINED3D_LOGIC_OP_AND_REVERSE            = 12, /* s & ~d */
+    WINED3D_LOGIC_OP_AND_INVERTED           = 13, /* ~s & d */
+    WINED3D_LOGIC_OP_OR_REVERSE             = 14, /* s | ~d */
+    WINED3D_LOGIC_OP_OR_INVERTED            = 15, /* ~s | d */
+};
+
 enum wined3d_vertex_blend_flags
 {
     WINED3D_VBF_DISABLE                     = 0,
@@ -1598,6 +1620,8 @@ enum wined3d_memory_segment_group
 #define WINED3D_TEXTURE_CREATE_GET_DC_LENIENT                   0x00000004
 #define WINED3D_TEXTURE_CREATE_GET_DC                           0x00000008
 #define WINED3D_TEXTURE_CREATE_RECORD_DIRTY_REGIONS             0x00000020
+/* WINESKIN: see wined3d_format_gl.srgb_view_internal. */
+#define WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS              0x00000040
 
 #define WINED3D_STANDARD_MULTISAMPLE_PATTERN                    0xffffffff
 
@@ -2037,6 +2061,13 @@ struct wined3d_caps
     bool stencil_export;
     bool simple_instancing;
     bool min_max_filtering;
+    /* WINESKIN: in the padding before max_feature_level, which keeps the
+     * structure's layout: logic operations; forced sample count 1 with
+     * multisampled render targets; forced sample counts up to 16 without
+     * render targets. */
+    bool logic_op;
+    bool forced_sample_count_one;
+    bool uav_only_forced_sample_count;
 
     enum wined3d_feature_level max_feature_level;
 };
@@ -2082,6 +2113,10 @@ struct wined3d_blend_state_desc
         enum wined3d_blend_op op_alpha;
         unsigned int writemask;
     } rt[WINED3D_MAX_RENDER_TARGETS];
+    /* WINESKIN: a logic operation applies to every render target in place of
+     * blending. */
+    BOOL logic_op_enable;
+    enum wined3d_logic_op logic_op;
 };
 
 struct wined3d_decoder_desc
@@ -2123,6 +2158,9 @@ struct wined3d_rasterizer_state_desc
     BOOL depth_clip;
     BOOL scissor;
     BOOL line_antialias;
+    /* WINESKIN: the sample count the rasterizer uses whatever the render
+     * targets have (target-independent rasterization); 0 when not forced. */
+    unsigned int forced_sample_count;
 };
 
 struct wined3d_sampler_desc

@@ -161,7 +161,7 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
         if (FAILED(hr = IDXGISwapChain3_GetFullscreenState(chain->native, &fullscreen, NULL))) return hr;
         if (fullscreen) return DXGI_ERROR_INVALID_CALL;
     }
-    EnterCriticalSection(&chain->device->mutex);
+    d3d12_gl_device_lock(chain->device);
     hr = InterlockedCompareExchange(&chain->device->removed_reason, S_OK, S_OK);
     if (FAILED(hr)) goto done;
     if (!(flags & DXGI_PRESENT_TEST))
@@ -186,7 +186,7 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
 done:
     if (dst) ID3D11Texture2D_Release(dst);
     if (src) ID3D11Texture2D_Release(src);
-    LeaveCriticalSection(&chain->device->mutex);
+    d3d12_gl_device_unlock(chain->device);
     return hr;
 }
 
@@ -381,7 +381,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers(IDXGISwapChain3 *This,
     TRACE("buffer count %u, %ux%u, format %#x, flags %#x.\n", buffer_count, width, height, format, flags);
     if (buffer_count > DXGI_MAX_SWAP_CHAIN_BUFFERS || (buffer_count == 1)) return DXGI_ERROR_INVALID_CALL;
     if (format != DXGI_FORMAT_UNKNOWN && !swapchain_format_supported(format)) return DXGI_ERROR_INVALID_CALL;
-    EnterCriticalSection(&chain->device->mutex);
+    d3d12_gl_device_lock(chain->device);
     /* The program releases every reference to the back buffers first. */
     for (i = 0; i < chain->desc.BufferCount; ++i)
     {
@@ -389,7 +389,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers(IDXGISwapChain3 *This,
         refcount = ID3D12Resource_Release(chain->buffers[i]);
         if (refcount)
         {
-            LeaveCriticalSection(&chain->device->mutex);
+            d3d12_gl_device_unlock(chain->device);
             WARN("Back buffer %u still has %u references.\n", i, refcount);
             return DXGI_ERROR_INVALID_CALL;
         }
@@ -404,7 +404,7 @@ static HRESULT STDMETHODCALLTYPE swapchain_ResizeBuffers(IDXGISwapChain3 *This,
         chain->current = 0;
     }
     if (SUCCEEDED(hr)) hr = swapchain_create_buffers(chain);
-    LeaveCriticalSection(&chain->device->mutex);
+    d3d12_gl_device_unlock(chain->device);
     return hr;
 }
 
@@ -576,9 +576,9 @@ static UINT STDMETHODCALLTYPE swapchain_GetCurrentBackBufferIndex(IDXGISwapChain
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)This;
     UINT index;
-    EnterCriticalSection(&chain->device->mutex);
+    d3d12_gl_device_lock(chain->device);
     index = chain->current;
-    LeaveCriticalSection(&chain->device->mutex);
+    d3d12_gl_device_unlock(chain->device);
     return index;
 }
 

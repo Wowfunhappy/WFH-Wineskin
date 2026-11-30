@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gl_private.h"
+#include "wine/wined3d.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
@@ -36,10 +37,10 @@ static HRESULT STDMETHODCALLTYPE gl_device_QueryInterface(ID3D12Device9 *iface,
 {
     if (!object) return E_POINTER;
     *object = NULL;
-    if (IsEqualGUID(riid, &IID_WineD3D12GLDevice))
+    if (IsEqualGUID(riid, &IID_IWineD3D12GLOn12))
     {
-        *object = impl_from_ID3D12Device(iface)->d3d11_device;
-        ID3D11Device_AddRef((ID3D11Device *)*object);
+        *object = &impl_from_ID3D12Device(iface)->IWineD3D12GLOn12_iface;
+        ID3D12Device9_AddRef(iface);
         return S_OK;
     }
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ID3D12Object)
@@ -61,15 +62,35 @@ static ULONG STDMETHODCALLTYPE gl_device_AddRef(ID3D12Device9 *iface)
     return InterlockedIncrement(&impl_from_ID3D12Device(iface)->refcount);
 }
 
+/* With D3D11On12, Direct3D 11 refers to the device without a reference (GetD3D12Device()): the last
+ * reference goes, and Direct3D 11 forgets the device, under the wined3d lock that Direct3D 11 takes its
+ * references under. */
 static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
 {
     struct d3d12_gl_device *device = impl_from_ID3D12Device(iface);
-    ULONG refcount = InterlockedDecrement(&device->refcount);
+    ULONG refcount;
+
+    /* A pending queue signal owns a fence. If that fence is the device's only other reference, let the
+     * signal worker release it before the application's final device reference is counted down. */
+    if (InterlockedCompareExchange(&device->refcount, 0, 0) == 2)
+        d3d12_gl_signal_worker_drain(device);
+    if (device->on12)
+    {
+        wined3d_mutex_lock();
+        if (!(refcount = InterlockedDecrement(&device->refcount)))
+            device->d3d11_frontend->lpVtbl->SetOn12Device(device->d3d11_frontend, NULL);
+        wined3d_mutex_unlock();
+    }
+    else refcount = InterlockedDecrement(&device->refcount);
     if (!refcount)
     {
         d3d12_gl_signal_worker_stop(device);
         d3d12_gl_run_cache_destroy(device);
         d3d12_gl_upload_mirrors_destroy(device);
+        d3d12_gl_resolve_destroy(device);
+        d3d12_gl_wrapped_destroy(device);
+        if (device->on12_state) ID3DDeviceContextState_Release(device->on12_state);
+        if (device->d3d11_frontend) device->d3d11_frontend->lpVtbl->Release(device->d3d11_frontend);
         ID3D11DeviceContext_Release(device->d3d11_context);
         ID3D11Device_Release(device->d3d11_device);
         DeleteCriticalSection(&device->mutex);
@@ -77,6 +98,184 @@ static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
     }
     return refcount;
 }
+
+void d3d12_gl_device_lock_on12(struct d3d12_gl_device *device)
+{
+    wined3d_mutex_lock();
+    EnterCriticalSection(&device->mutex);
+}
+
+void d3d12_gl_device_unlock_on12(struct d3d12_gl_device *device)
+{
+    LeaveCriticalSection(&device->mutex);
+    wined3d_mutex_unlock();
+}
+
+/* Replay of queue work with D3D11On12: the frontend's Direct3D 11 context state replaces the application's,
+ * which comes back after it. Caller holds the device lock. */
+ID3DDeviceContextState *d3d12_gl_on12_enter(struct d3d12_gl_device *device)
+{
+    ID3DDeviceContextState *application_state = NULL;
+    ID3D11DeviceContext1 *context1;
+
+    if (!device->on12_state) return NULL;
+    if (FAILED(ID3D11DeviceContext_QueryInterface(device->d3d11_context, &IID_ID3D11DeviceContext1,
+            (void **)&context1))) return NULL;
+    ID3D11DeviceContext1_SwapDeviceContextState(context1, device->on12_state, &application_state);
+    ID3D11DeviceContext1_Release(context1);
+    return application_state;
+}
+
+/* Primitive restart and depth bounds belong to no context state: they go back to what Direct3D 11 has
+ * before the application's state comes back. */
+void d3d12_gl_on12_leave(struct d3d12_gl_device *device, ID3DDeviceContextState *application_state)
+{
+    ID3D11DeviceContext1 *context1;
+
+    if (!application_state) return;
+    d3d12_gl_reset_hidden_state(device);
+    if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(device->d3d11_context, &IID_ID3D11DeviceContext1,
+            (void **)&context1)))
+    {
+        ID3D11DeviceContext1_SwapDeviceContextState(context1, application_state, NULL);
+        ID3D11DeviceContext1_Release(context1);
+    }
+    ID3DDeviceContextState_Release(application_state);
+}
+
+/* IWineD3D12GLOn12: D3D11On12 over the frontend. */
+
+static struct d3d12_gl_device *impl_from_IWineD3D12GLOn12(IWineD3D12GLOn12 *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d12_gl_device, IWineD3D12GLOn12_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE on12_QueryInterface(IWineD3D12GLOn12 *iface, REFIID iid, void **out)
+{
+    return ID3D12Device9_QueryInterface(&impl_from_IWineD3D12GLOn12(iface)->ID3D12Device_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE on12_AddRef(IWineD3D12GLOn12 *iface)
+{
+    return ID3D12Device9_AddRef(&impl_from_IWineD3D12GLOn12(iface)->ID3D12Device_iface);
+}
+
+static ULONG STDMETHODCALLTYPE on12_Release(IWineD3D12GLOn12 *iface)
+{
+    return ID3D12Device9_Release(&impl_from_IWineD3D12GLOn12(iface)->ID3D12Device_iface);
+}
+
+/* The first D3D11On12 device turns on the wined3d lock under the device lock and gives the application a
+ * Direct3D 11 context state of its own; the state the frontend used becomes the one it replays in. The
+ * device lock is taken in the order it had, then the wined3d lock: no thread holds the device lock with
+ * "on12" set before it is set here. */
+static HRESULT STDMETHODCALLTYPE on12_Attach(IWineD3D12GLOn12 *iface, IUnknown *const *queues, UINT queue_count,
+        ID3D11Device **out)
+{
+    struct d3d12_gl_device *device = impl_from_IWineD3D12GLOn12(iface);
+    ID3DDeviceContextState *application_state = NULL, *frontend_state = NULL;
+    D3D_FEATURE_LEVEL level = ID3D11Device_GetFeatureLevel(device->d3d11_device);
+    ID3D11DeviceContext1 *context1 = NULL;
+    ID3D11Device1 *device1 = NULL;
+    HRESULT hr = S_OK;
+    UINT i;
+
+    *out = NULL;
+    if (!device->d3d11_frontend) return E_NOTIMPL;
+    for (;;)
+    {
+        if (device->on12)
+        {
+            d3d12_gl_device_lock(device);
+            break;
+        }
+        EnterCriticalSection(&device->mutex);
+        if (!device->on12)
+        {
+            wined3d_mutex_lock();
+            break;
+        }
+        LeaveCriticalSection(&device->mutex);
+    }
+    for (i = 0; i < queue_count && SUCCEEDED(hr); ++i)
+        hr = d3d12_gl_queue_attach_on12(device, queues[i]);
+    if (SUCCEEDED(hr) && !device->on12_state)
+    {
+        if (SUCCEEDED(hr = ID3D11Device_QueryInterface(device->d3d11_device, &IID_ID3D11Device1, (void **)&device1))
+                && SUCCEEDED(hr = ID3D11DeviceContext_QueryInterface(device->d3d11_context,
+                &IID_ID3D11DeviceContext1, (void **)&context1))
+                && SUCCEEDED(hr = ID3D11Device1_CreateDeviceContextState(device1, 0, &level, 1, D3D11_SDK_VERSION,
+                &IID_ID3D11Device, NULL, &application_state)))
+        {
+            d3d12_gl_reset_hidden_state(device);
+            ID3D11DeviceContext1_SwapDeviceContextState(context1, application_state, &frontend_state);
+            device->on12_state = frontend_state;
+            ID3DDeviceContextState_Release(application_state);
+        }
+        if (context1) ID3D11DeviceContext1_Release(context1);
+        if (device1) ID3D11Device1_Release(device1);
+    }
+    if (SUCCEEDED(hr))
+    {
+        device->d3d11_frontend->lpVtbl->SetOn12Device(device->d3d11_frontend, (IUnknown *)&device->ID3D12Device_iface);
+        ID3D11Device_AddRef(*out = device->d3d11_device);
+        InterlockedExchange(&device->on12, TRUE);
+    }
+    if (device->on12) d3d12_gl_device_unlock(device);
+    else
+    {
+        wined3d_mutex_unlock();
+        LeaveCriticalSection(&device->mutex);
+    }
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE on12_WrapResource(IWineD3D12GLOn12 *iface, IUnknown *resource,
+        const D3D11_RESOURCE_FLAGS *flags, REFIID iid, void **out)
+{
+    return d3d12_gl_resource_wrap(impl_from_IWineD3D12GLOn12(iface), resource, flags, iid, out);
+}
+
+/* Direct3D 11 work runs at once on the context the queues replay on, so it follows the work they replayed.
+ * Work they hold back behind a Wait waits for a fence the CPU signals: it is waited for, for a while. */
+static void STDMETHODCALLTYPE on12_AcquireResources(IWineD3D12GLOn12 *iface, ID3D11Resource *const *resources,
+        UINT count)
+{
+    struct d3d12_gl_device *device = impl_from_IWineD3D12GLOn12(iface);
+    DWORD start = GetTickCount();
+    BOOL held;
+
+    for (;;)
+    {
+        d3d12_gl_device_lock(device);
+        held = d3d12_gl_queues_resume_on12(device);
+        d3d12_gl_device_unlock(device);
+        if (!held) return;
+        if (GetTickCount() - start > 5000)
+        {
+            FIXME("Direct3D 11 work runs before Direct3D 12 work held behind a Wait.\n");
+            return;
+        }
+        Sleep(1);
+    }
+}
+
+static void STDMETHODCALLTYPE on12_ReleaseResources(IWineD3D12GLOn12 *iface, ID3D11Resource *const *resources,
+        UINT count)
+{
+    d3d12_gl_wrapped_written(impl_from_IWineD3D12GLOn12(iface), resources, count);
+}
+
+static const IWineD3D12GLOn12Vtbl on12_vtbl =
+{
+    on12_QueryInterface,
+    on12_AddRef,
+    on12_Release,
+    on12_Attach,
+    on12_WrapResource,
+    on12_AcquireResources,
+    on12_ReleaseResources,
+};
 
 static HRESULT STDMETHODCALLTYPE gl_device_GetPrivateData(ID3D12Device9 *iface,
         REFGUID guid, UINT *data_size, void *data)
@@ -153,10 +352,11 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandList(ID3D12Device9 *ifac
 }
 
 /* Reports what this frontend does, whatever the Direct3D 11 device under it
- * could do: feature level 11_0, shader model 5.1, the lowest binding and heap
- * tiers, one sample per pixel, and the formats its resource and input-layout
- * code accepts. A capability structure it has nothing for is all zeroes, which
- * in each of them means "not supported". */
+ * could do: feature level 11_0, shader models up to 6.5, resource binding tier
+ * 1 and heap tier 2, the sample counts of the Direct3D 11 device, and the
+ * formats its resource and input-layout code accepts. A capability structure
+ * it has nothing for is all zeroes, which in each of them means "not
+ * supported". */
 static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *iface,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
 {
@@ -279,6 +479,14 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
                             data->Support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
                             if (!integer && (native & D3D11_FORMAT_SUPPORT_BLENDABLE))
                                 data->Support1 |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
+                            if (integer)
+                            {
+                                D3D11_FEATURE_DATA_FORMAT_SUPPORT2 native2 = {native_format};
+                                if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(device->d3d11_device,
+                                        D3D11_FEATURE_FORMAT_SUPPORT2, &native2, sizeof(native2)))
+                                        && (native2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP))
+                                    data->Support2 |= D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
+                            }
                         }
                     }
                 }
@@ -464,7 +672,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
             D3D12_FEATURE_DATA_D3D12_OPTIONS2 *data = feature_data;
             if (feature_data_size != sizeof(*data)) return E_INVALIDARG;
             memset(data, 0, sizeof(*data));
-            data->DepthBoundsTestSupported = TRUE;
+            data->DepthBoundsTestSupported = device->depth_bounds_supported;
             return S_OK;
         }
         case D3D12_FEATURE_SHADER_CACHE: zeroed_size = sizeof(D3D12_FEATURE_DATA_SHADER_CACHE); break;
@@ -830,14 +1038,18 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreatePipelineState(ID3D12Device9 *if
     return log_creation_result(__func__, d3d12_gl_pipeline_stream_create(impl_from_ID3D12Device(iface), desc, iid, pipeline));
 }
 
+/* The heap covers the committed pages from "address" that share its protection, which must allow writes:
+ * the heap's buffers are written through the memory. */
 static HRESULT STDMETHODCALLTYPE gl_device_OpenExistingHeapFromAddress(ID3D12Device9 *iface,
         const void *address, REFIID iid, void **heap)
 {
+    static const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     MEMORY_BASIC_INFORMATION info;
     SIZE_T offset;
 
+    if (heap) *heap = NULL;
     if (!address || !VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT
-            || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(info.Protect & writable))
         return E_INVALIDARG;
     offset = (const BYTE *)address - (const BYTE *)info.BaseAddress;
     if (offset >= info.RegionSize) return E_INVALIDARG;
@@ -1199,6 +1411,7 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
         return E_OUTOFMEMORY;
     }
     device->ID3D12Device_iface.lpVtbl = &gl_device_vtbl;
+    device->IWineD3D12GLOn12_iface.lpVtbl = &on12_vtbl;
     device->refcount = 1;
     InitializeCriticalSection(&device->mutex);
     hr = D3D11CreateDevice(dxgi_adapter, dxgi_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
@@ -1211,6 +1424,10 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
         free(device);
         return hr;
     }
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device->d3d11_device, &IID_IWineD3D11Frontend,
+            (void **)&device->d3d11_frontend)))
+        device->depth_bounds_supported = device->d3d11_frontend->lpVtbl->DepthBoundsSupported(device->d3d11_frontend);
+    else WARN("Direct3D 11 has no frontend entry points.\n");
     if (SUCCEEDED(hr = ID3D11Device_QueryInterface(device->d3d11_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
     {
         hr = IDXGIDevice_GetAdapter(dxgi_device, &dxgi_adapter);
