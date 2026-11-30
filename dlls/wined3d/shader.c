@@ -1187,7 +1187,7 @@ static void shader_track_uav_store(struct uav_store_tracker *tracker, struct win
         idx = ins->dst[0].reg.idx[0].offset;
         if (!ins->dst[0].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
                 && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
-            reg_maps->nvfp_texture_uav_mask |= 1u << idx;
+            reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
     }
     else if (WINED3DSIH_IMM_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR
             && ins->handler_idx != WINED3DSIH_IMM_ATOMIC_CONSUME)
@@ -1195,21 +1195,21 @@ static void shader_track_uav_store(struct uav_store_tracker *tracker, struct win
         idx = ins->dst[1].reg.idx[0].offset;
         if (!ins->dst[1].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
                 && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
-            reg_maps->nvfp_texture_uav_mask |= 1u << idx;
+            reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
     }
     else if (ins->handler_idx == WINED3DSIH_STORE_UAV_TYPED)
     {
         idx = ins->dst[0].reg.idx[0].offset;
         if (!ins->dst[0].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
                 && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
-            reg_maps->nvfp_texture_uav_mask |= 1u << idx;
+            reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
     }
     else if (ins->handler_idx == WINED3DSIH_LD_UAV_TYPED)
     {
         idx = ins->src[1].reg.idx[0].offset;
         if (!ins->src[1].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
                 && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
-            reg_maps->nvfp_texture_uav_mask |= 1u << idx;
+            reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
     }
 
     switch (ins->handler_idx)
@@ -1423,6 +1423,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                     }
                     reg_maps->uav_resource_info[reg_idx].type = semantic->resource_type;
                     reg_maps->uav_resource_info[reg_idx].data_type = semantic->resource_data_type;
+                    if (semantic->resource_type) /* WINESKIN */
+                        reg_maps->uav_mask |= (uint64_t)1 << reg_idx;
                     if (ins.flags)
                         FIXME("Ignoring typed UAV flags %#x.\n", ins.flags);
                     break;
@@ -1680,6 +1682,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             reg_maps->uav_resource_info[reg_idx].type = WINED3D_SHADER_RESOURCE_BUFFER;
             reg_maps->uav_resource_info[reg_idx].data_type = WINED3D_DATA_UINT;
             reg_maps->uav_resource_info[reg_idx].flags = WINED3D_VIEW_BUFFER_RAW;
+            reg_maps->uav_mask |= (uint64_t)1 << reg_idx; /* WINESKIN */
         }
         else if (ins.handler_idx == WINED3DSIH_DCL_UAV_STRUCTURED)
         {
@@ -1695,6 +1698,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             reg_maps->uav_resource_info[reg_idx].data_type = WINED3D_DATA_UINT;
             reg_maps->uav_resource_info[reg_idx].flags = 0;
             reg_maps->uav_resource_info[reg_idx].stride = ins.declaration.structured_resource.byte_stride / 4;
+            reg_maps->uav_mask |= (uint64_t)1 << reg_idx; /* WINESKIN */
         }
         else if (ins.handler_idx == WINED3DSIH_DCL_VERTICES_OUT)
         {
@@ -1961,7 +1965,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                     ERR("Invalid UAV index %u.\n", reg_idx);
                     break;
                 }
-                reg_maps->uav_counter_mask |= (1u << reg_idx);
+                reg_maps->uav_counter_mask |= (uint64_t)1 << reg_idx;
             }
             else if ((WINED3DSIH_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_ATOMIC_XOR)
                     || (WINED3DSIH_IMM_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR)
@@ -1990,11 +1994,11 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                         ERR("Invalid UAV index %u.\n", reg->idx[0].offset);
                         break;
                     }
-                    reg_maps->uav_read_mask |= (1u << reg->idx[0].offset);
+                    reg_maps->uav_read_mask |= (uint64_t)1 << reg->idx[0].offset;
                     /* WINESKIN */
                     if ((WINED3DSIH_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_ATOMIC_XOR)
                             || (WINED3DSIH_IMM_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR))
-                        reg_maps->uav_atomic_mask |= (1u << reg->idx[0].offset);
+                        reg_maps->uav_atomic_mask |= (uint64_t)1 << reg->idx[0].offset;
                 }
             }
             else if (ins.handler_idx == WINED3DSIH_NRM)

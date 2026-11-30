@@ -17,7 +17,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 #define GENERAL_CB_SLOTS D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
 #define GENERAL_SRV_SLOTS D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT
 #define GENERAL_SAMPLER_SLOTS D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT
-#define GENERAL_UAV_SLOTS D3D11_PS_CS_UAV_REGISTER_COUNT
+/* The most UAV slots a Direct3D 11 device has; it binds device->uav_slot_count of them. */
+#define GENERAL_UAV_SLOTS D3D11_1_UAV_SLOT_COUNT
 #define TAG(a, b, c, d) ((UINT)(a) | ((UINT)(b) << 8) | ((UINT)(c) << 16) | ((UINT)(d) << 24))
 
 static BOOL visible(D3D12_SHADER_VISIBILITY visibility, enum d3d12_gl_stage stage)
@@ -444,10 +445,11 @@ static void stage_cleanup(struct d3d12_gl_general_stage *stage)
     memset(stage, 0, sizeof(*stage));
 }
 
-/* Translates one stage's shader and records its bindings. uav_first is the first Direct3D 11 UAV slot
- * the stage may use (pixel shaders share the slots with render targets). */
+/* Translates one stage's shader and records its bindings. The stage's UAVs take the Direct3D 11 UAV slots
+ * from *uav_next up to uav_limit (pixel shaders share the slots with render targets); *uav_next gets the
+ * first slot after them. */
 static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d12_gl_general_root *root,
-        enum d3d12_gl_stage stage, const D3D12_SHADER_BYTECODE *bytecode, UINT uav_first,
+        enum d3d12_gl_stage stage, const D3D12_SHADER_BYTECODE *bytecode, UINT *uav_next, UINT uav_limit,
         struct d3d12_gl_general_stage *out, struct vkd3d_shader_code *translated)
 {
     struct vkd3d_shader_scan_descriptor_info descriptors = {VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DESCRIPTOR_INFO};
@@ -462,10 +464,10 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
 
     memset(translated, 0, sizeof(*translated));
     slot_limit[D3D12_DESCRIPTOR_RANGE_TYPE_SRV] = GENERAL_SRV_SLOTS;
-    slot_limit[D3D12_DESCRIPTOR_RANGE_TYPE_UAV] = GENERAL_UAV_SLOTS;
+    slot_limit[D3D12_DESCRIPTOR_RANGE_TYPE_UAV] = min(uav_limit, GENERAL_UAV_SLOTS);
     slot_limit[D3D12_DESCRIPTOR_RANGE_TYPE_CBV] = GENERAL_CB_SLOTS;
     slot_limit[D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER] = GENERAL_SAMPLER_SLOTS;
-    next_slot[D3D12_DESCRIPTOR_RANGE_TYPE_UAV] = uav_first;
+    next_slot[D3D12_DESCRIPTOR_RANGE_TYPE_UAV] = min(*uav_next, slot_limit[D3D12_DESCRIPTOR_RANGE_TYPE_UAV]);
 
     info.source.code = bytecode->pShaderBytecode;
     info.source.size = bytecode->BytecodeLength;
@@ -570,6 +572,7 @@ done:
     vkd3d_shader_free_scan_descriptor_info(&descriptors);
     free(bindings);
     if (FAILED(hr)) vkd3d_shader_free_shader_code(translated);
+    else *uav_next = next_slot[D3D12_DESCRIPTOR_RANGE_TYPE_UAV];
     return hr;
 }
 
@@ -627,13 +630,14 @@ HRESULT d3d12_gl_general_compute_create(struct d3d12_gl_device *device, const D3
 {
     struct d3d12_gl_general_pipeline *pipeline;
     struct vkd3d_shader_code code;
+    UINT uav_next = 0;
     HRESULT hr;
 
     *out = NULL;
     if (!desc->CS.pShaderBytecode || !desc->CS.BytecodeLength) return E_INVALIDARG;
     if (!(pipeline = calloc(1, sizeof(*pipeline)))) return E_OUTOFMEMORY;
     pipeline->compute = TRUE;
-    if (SUCCEEDED(hr = translate_stage(device, root, D3D12_GL_STAGE_CS, &desc->CS, 0,
+    if (SUCCEEDED(hr = translate_stage(device, root, D3D12_GL_STAGE_CS, &desc->CS, &uav_next, device->uav_slot_count,
             &pipeline->stages[D3D12_GL_STAGE_CS], &code)))
     {
         hr = create_stage_shader(device, D3D12_GL_STAGE_CS, &code, &pipeline->stages[D3D12_GL_STAGE_CS]);
@@ -732,7 +736,7 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     D3D11_RASTERIZER_DESC rasterizer = {0};
     D3D11_DEPTH_STENCIL_DESC depth = {0};
     struct d3d12_gl_general_pipeline *pipeline;
-    UINT i, rt_count = desc->NumRenderTargets;
+    UINT i, rt_count = desc->NumRenderTargets, uav_next;
     HRESULT hr = S_OK;
 
     *out = NULL;
@@ -772,13 +776,17 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     pipeline->strip_cut = desc->IBStripCutValue;
     pipeline->rasterized_stream = desc->StreamOutput.NumEntries ? desc->StreamOutput.RasterizedStream : 0;
 
+    /* The graphics stages' UAVs share the output merger's slots after the render targets, each stage's after
+     * those of the stages before it. Only the pixel shader's UAVs take slots: a pipeline whose vertex, hull,
+     * domain or geometry shader has UAVs is not supported. */
+    uav_next = rt_count;
     for (i = 0; i < D3D12_GL_STAGE_CS; ++i)
     {
         if (!stages[i]->BytecodeLength) continue;
         if (!stages[i]->pShaderBytecode) { hr = E_INVALIDARG; goto done; }
-        /* Pixel shader UAVs take the slots after the render targets. */
-        if (FAILED(hr = translate_stage(device, root, i, stages[i], i == D3D12_GL_STAGE_PS ? rt_count : GENERAL_UAV_SLOTS,
-                &pipeline->stages[i], &codes[i]))) goto done;
+        if (FAILED(hr = translate_stage(device, root, i, stages[i], &uav_next,
+                i == D3D12_GL_STAGE_PS ? device->uav_slot_count : uav_next, &pipeline->stages[i], &codes[i])))
+            goto done;
         if (FAILED(hr = create_stage_shader(device, i, &codes[i], &pipeline->stages[i]))) goto done;
         if (FAILED(hr = create_constant_buffers(device, &pipeline->stages[i]))) goto done;
     }
@@ -1304,7 +1312,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
     {
         if (pipeline->compute)
         {
-            uav_count = have_uavs ? GENERAL_UAV_SLOTS : 0;
+            uav_count = have_uavs ? device->uav_slot_count : 0;
             if (uav_count) ID3D11DeviceContext_CSSetUnorderedAccessViews(context, 0, uav_count,
                     (ID3D11UnorderedAccessView *const *)uavs, counts);
         }
@@ -1312,7 +1320,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         {
             uav_first = max(uav_first, rtv_count);
             ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(context, rtv_count, rtvs, dsv,
-                    uav_first, GENERAL_UAV_SLOTS - uav_first,
+                    uav_first, device->uav_slot_count - uav_first,
                     (ID3D11UnorderedAccessView *const *)&uavs[uav_first], &counts[uav_first]);
         }
         else ID3D11DeviceContext_OMSetRenderTargets(context, rtv_count, rtvs, dsv);

@@ -65,7 +65,9 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#define CS_PS_MAX_TARGETS MAX_UNORDERED_ACCESS_VIEWS
+/* The views stored into are the draw's render targets, at the indices of the
+ * views: views 0 to 7. */
+#define CS_PS_MAX_TARGETS WINED3D_MAX_RENDER_TARGETS
 /* The program of the draw that writes every view at once. */
 #define CS_PS_ALL CS_PS_MAX_TARGETS
 /* What ends a batch of OpenCL dispatches for a draw's resources, for
@@ -547,7 +549,7 @@ static void shader_cs_ps_store(const struct wined3d_shader_instruction *ins, uns
 {
     const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
 
-    if (priv->cs_ps_targets & (1u << uav_idx))
+    if (uav_idx < CS_PS_MAX_TARGETS && (priv->cs_ps_targets & (1u << uav_idx)))
         shader_addline(ins->ctx->buffer, "cs_ps_out%u = %s(%s);\ncs_ps_stored%u = true;\n", uav_idx,
                 cs_ps_vec_type(ins->ctx->reg_maps->uav_resource_info[uav_idx].data_type), value, uav_idx);
 }

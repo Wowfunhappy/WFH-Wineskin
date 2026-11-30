@@ -66,6 +66,14 @@ static D3D_FEATURE_LEVEL d3d_feature_level_from_wined3d(enum wined3d_feature_lev
     return (D3D_FEATURE_LEVEL)level;
 }
 
+/* WINESKIN: the unordered access view slots of the output merger, and those of
+ * the compute shader: 64 at feature level 11_1, 8 below it. */
+static unsigned int d3d_device_uav_slot_count(const struct d3d_device *device)
+{
+    return device->state->feature_level >= D3D_FEATURE_LEVEL_11_1
+            ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+}
+
 static struct wined3d_adapter *d3d_device_get_adapter(struct d3d_device *device)
 {
     struct wined3d *wined3d = wined3d_device_get_wined3d(device->wined3d_device);
@@ -1152,10 +1160,10 @@ static void STDMETHODCALLTYPE d3d11_device_context_OMSetRenderTargetsAndUnordere
 {
     struct d3d_depthstencil_view *dsv = unsafe_impl_from_ID3D11DepthStencilView(depth_stencil_view);
     struct wined3d_rendertarget_view *wined3d_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {0};
-    struct wined3d_unordered_access_view *wined3d_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {0};
+    struct wined3d_unordered_access_view *wined3d_uavs[D3D11_1_UAV_SLOT_COUNT] = {0};
     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
-    unsigned int wined3d_initial_counts[D3D11_PS_CS_UAV_REGISTER_COUNT];
-    unsigned int i;
+    unsigned int wined3d_initial_counts[D3D11_1_UAV_SLOT_COUNT];
+    unsigned int i, slot_count = d3d_device_uav_slot_count(context->device); /* WINESKIN */
 
     TRACE("iface %p, render_target_view_count %u, render_target_views %p, depth_stencil_view %p, "
             "uav_start_idx %u, uav_count %u, uavs %p, initial_counts %p.\n",
@@ -1184,7 +1192,7 @@ static void STDMETHODCALLTYPE d3d11_device_context_OMSetRenderTargetsAndUnordere
         uav_count = ~0u;
     else
     {
-        if (!wined3d_bound_range(uav_start_idx, uav_count, ARRAY_SIZE(wined3d_uavs)))
+        if (!wined3d_bound_range(uav_start_idx, uav_count, slot_count))
         {
             WARN("View count %u exceeds limit; ignoring call.\n", uav_count);
             return;
@@ -1204,7 +1212,7 @@ static void STDMETHODCALLTYPE d3d11_device_context_OMSetRenderTargetsAndUnordere
 
     wined3d_device_context_set_render_targets_and_unordered_access_views(context->wined3d_context,
             render_target_view_count == ~0u ? ~0u : ARRAY_SIZE(wined3d_rtvs), wined3d_rtvs,
-            dsv ? dsv->wined3d_view : NULL, uav_count == ~0u ? ~0u : ARRAY_SIZE(wined3d_uavs), wined3d_uavs,
+            dsv ? dsv->wined3d_view : NULL, uav_count == ~0u ? ~0u : slot_count, wined3d_uavs,
             wined3d_initial_counts);
 }
 
@@ -1677,13 +1685,13 @@ static void STDMETHODCALLTYPE d3d11_device_context_CSSetUnorderedAccessViews(ID3
         UINT start_slot, UINT view_count, ID3D11UnorderedAccessView *const *views, const UINT *initial_counts)
 {
     struct d3d11_device_context *context = impl_from_ID3D11DeviceContext4(iface);
-    struct wined3d_unordered_access_view *wined3d_views[D3D11_PS_CS_UAV_REGISTER_COUNT];
+    struct wined3d_unordered_access_view *wined3d_views[D3D11_1_UAV_SLOT_COUNT];
     unsigned int i;
 
     TRACE("iface %p, start_slot %u, view_count %u, views %p, initial_counts %p.\n",
             iface, start_slot, view_count, views, initial_counts);
 
-    if (view_count > ARRAY_SIZE(wined3d_views))
+    if (!wined3d_bound_range(start_slot, view_count, d3d_device_uav_slot_count(context->device))) /* WINESKIN */
     {
         WARN("View count %u exceeds limit; ignoring call.\n", view_count);
         return;

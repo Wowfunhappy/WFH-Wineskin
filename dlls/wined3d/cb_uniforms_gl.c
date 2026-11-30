@@ -70,6 +70,10 @@ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 /* Uniform vectors left to the stage's other uniforms (positions fixups,
  * level counts, the immediate constant buffer is counted besides). */
 #define CB_UNIFORM_RESERVE 64
+/* Of those, the vectors of a pixel shader's view and counter bases for the
+ * NVIDIA fast path (glsl_shader.c, nvfp_base[] and nvfp_ctr[]); a shader
+ * with more of them reserves the rest besides. */
+#define CB_UNIFORM_NVFP_BASES 16
 /* Buffer objects up to this size get a copy in system memory to load from;
  * a larger one is read back for each change. */
 #define CB_MIRROR_MAX_SIZE (4u << 20)
@@ -104,6 +108,13 @@ bool wined3d_shader_cb_is_uniform(const struct wined3d_gl_info *gl_info,
         return false;
     limit = cb_uniform_limit(gl_info, reg_maps->shader_version.type);
     reserve = CB_UNIFORM_RESERVE + (reg_maps->icb ? reg_maps->icb->vec4_count : 0);
+    if (gl_info->nv_fastpath && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
+    {
+        unsigned int bases = wined3d_bit_span64(reg_maps->uav_mask) + wined3d_bit_span64(reg_maps->uav_counter_mask);
+
+        if (bases > CB_UNIFORM_NVFP_BASES)
+            reserve += bases - CB_UNIFORM_NVFP_BASES;
+    }
     if (limit <= reserve)
         return false;
     budget = limit - reserve;

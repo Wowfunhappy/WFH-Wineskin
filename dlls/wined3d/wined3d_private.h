@@ -315,7 +315,7 @@ static inline enum complex_fixup get_complex_fixup(struct color_fixup_desc fixup
 #define MAX_CONSTANT_BUFFERS        15
 #define MAX_SAMPLER_OBJECTS         16
 #define MAX_SHADER_RESOURCE_VIEWS   128
-#define MAX_UNORDERED_ACCESS_VIEWS  8
+#define MAX_UNORDERED_ACCESS_VIEWS  64 /* WINESKIN: Direct3D 11.1's slot count */
 #define MAX_TGSM_REGISTERS          8192
 #define MAX_VERTEX_BLENDS           4
 
@@ -443,6 +443,27 @@ static inline unsigned short float_32_to_16(const float *in)
 static inline unsigned int wined3d_popcount(unsigned int x)
 {
     return __popcnt(x);
+}
+
+/* WINESKIN: wined3d_bit_scan() and wined3d_popcount() of 64-bit masks (of
+ * unordered access views), and one more than the index of the highest bit
+ * set, 0 when none is. */
+static inline unsigned int wined3d_bit_scan64(uint64_t *x)
+{
+    unsigned int bit_offset = __builtin_ctzll(*x);
+
+    *x &= *x - 1;
+    return bit_offset;
+}
+
+static inline unsigned int wined3d_popcount64(uint64_t x)
+{
+    return wined3d_popcount((uint32_t)x) + wined3d_popcount((uint32_t)(x >> 32));
+}
+
+static inline unsigned int wined3d_bit_span64(uint64_t x)
+{
+    return x ? 64 - __builtin_clzll(x) : 0;
 }
 
 static inline int wined3d_uint32_compare(uint32_t x, uint32_t y)
@@ -1175,15 +1196,16 @@ struct wined3d_shader_reg_maps
     BYTE bumpmat;                                   /* WINED3D_MAX_FFP_TEXTURES, 8 */
     BYTE luminanceparams;                           /* WINED3D_MAX_FFP_TEXTURES, 8 */
     struct wined3d_shader_resource_info uav_resource_info[MAX_UNORDERED_ACCESS_VIEWS];
-    DWORD uav_read_mask : 8;                        /* MAX_UNORDERED_ACCESS_VIEWS, 8 */
-    DWORD uav_counter_mask : 8;                     /* MAX_UNORDERED_ACCESS_VIEWS, 8 */
-    DWORD uav_atomic_mask : 8; /* WINESKIN: views that atomic operations change; see glsl_cl.h */
+    uint64_t uav_mask; /* WINESKIN: the views the shader declares (uav_resource_info[i].type != 0) */
+    uint64_t uav_read_mask;                         /* MAX_UNORDERED_ACCESS_VIEWS, 64 */
+    uint64_t uav_counter_mask;                      /* MAX_UNORDERED_ACCESS_VIEWS, 64 */
+    uint64_t uav_atomic_mask; /* WINESKIN: views that atomic operations change; see glsl_cl.h */
     /* WINESKIN: the stores of a pixel shader into a texture, for OpenGL
      * without images (wined3d_context_gl_draw_uav_store_layers): the mode
      * (enum wined3d_uav_store_mode), the view, and in WINED3D_UAV_STORE_CONST
      * mode the layers the stores name. */
     DWORD uav_store_mode : 2;
-    DWORD uav_store_idx : 3;
+    DWORD uav_store_idx : 6;
     DWORD primitive_id_input : 1; /* WINESKIN: a pixel shader reads the primitive ID. */
     /* WINESKIN: the shader has a loop or a discard, so the NVIDIA fast path's
      * splice (which performs the marked buffer stores and atomics once at the
@@ -1193,7 +1215,7 @@ struct wined3d_shader_reg_maps
     /* WINESKIN: the 2D texture views of the pixel shader's typed loads and
      * stores and atomics, which the NVIDIA fast path's translator reaches
      * through linear shadows (view.c, nvfp_prepare_texture_shadow()). */
-    uint32_t nvfp_texture_uav_mask;
+    uint64_t nvfp_texture_uav_mask;
     uint32_t uav_store_layers;
 
     DWORD clip_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */
@@ -1584,10 +1606,11 @@ struct ps_compile_args
     uint8_t sampler_alias[WINED3D_MAX_SAMPLER_ALIASES];
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
+    uint16_t pool_padding;
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
-     * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). */
-    uint8_t nvfp_shadow_mask;
-    uint8_t pool_padding;
+     * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). At an offset of 88 bytes, so that the
+     * structure has no padding: variants are compared whole (memcmp()). */
+    uint64_t nvfp_shadow_mask;
 };
 
 enum fog_src_type

@@ -1085,15 +1085,15 @@ static void reference_unordered_access_resources(struct wined3d_device_context *
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views)
 {
     unsigned int i;
+    uint64_t mask;
 
     if (!shader)
         return;
 
-    for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
+    mask = shader->reg_maps.uav_mask; /* WINESKIN: the views the shader declares */
+    while (mask)
     {
-        if (!shader->reg_maps.uav_resource_info[i].type)
-            continue;
-
+        i = wined3d_bit_scan64(&mask);
         if (!views[i])
             continue;
 

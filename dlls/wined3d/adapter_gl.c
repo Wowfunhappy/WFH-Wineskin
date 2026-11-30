@@ -3235,9 +3235,9 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         TRACE("Max combined atomic counter buffers: %d.\n", max_combined_buffers);
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS, &max_bindings);
         TRACE("Max atomic counter buffer bindings: %d.\n", max_bindings);
-        if (max_fragment_buffers < MAX_UNORDERED_ACCESS_VIEWS
-                || max_combined_buffers < MAX_UNORDERED_ACCESS_VIEWS
-                || max_bindings < MAX_UNORDERED_ACCESS_VIEWS)
+        if (max_fragment_buffers < WINED3D_GL_IMAGE_VIEW_COUNT /* WINESKIN */
+                || max_combined_buffers < WINED3D_GL_IMAGE_VIEW_COUNT
+                || max_bindings < WINED3D_GL_IMAGE_VIEW_COUNT)
         {
             WARN("Disabling ARB_shader_atomic_counters.\n");
             gl_info->supported[ARB_SHADER_ATOMIC_COUNTERS] = FALSE;

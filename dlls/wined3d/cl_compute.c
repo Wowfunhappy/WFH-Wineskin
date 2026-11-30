@@ -170,6 +170,14 @@ uint32_t wined3d_cl_get_caps(void)
     return cl_state > 0 ? cl_caps.caps : 0;
 }
 
+/* WINESKIN: the write-only image arguments a kernel can take
+ * (CL_DEVICE_MAX_WRITE_IMAGE_ARGS); 0 before wined3d_cl_available() has found
+ * OpenCL. */
+unsigned int wined3d_cl_get_max_write_images(void)
+{
+    return cl_state > 0 ? cl_caps.max_write_images : 0;
+}
+
 /* The group the names of the current context's OpenGL objects belong to: its
  * device. See struct wined3d_cl_register_params. */
 static uint64_t cl_current_group(void)
@@ -1769,7 +1777,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             }
             /* After the shadow has taken what the texture held. */
             wined3d_unordered_access_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
-            if (reg_maps->uav_atomic_mask & (1u << i)) /* WINESKIN */
+            if (reg_maps->uav_atomic_mask & ((uint64_t)1 << i)) /* WINESKIN */
                 texture->cl_words_serial = texture->content_serial;
         }
     }
@@ -2028,7 +2036,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                     else
                     {
                         /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
-                        arg->type = (reg_maps->uav_atomic_mask & (1u << slot))
+                        arg->type = (reg_maps->uav_atomic_mask & ((uint64_t)1 << slot))
                                 ? WINED3D_CL_ARG_GL_TEXTURE_WORDS : WINED3D_CL_ARG_GL_TEXTURE;
                         arg->data[0] = words_current[slot];
                         arg->gl_name = uav_images[slot].name;

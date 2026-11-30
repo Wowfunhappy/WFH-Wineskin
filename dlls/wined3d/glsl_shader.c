@@ -257,9 +257,12 @@ struct glsl_ps_program
     /* WINESKIN: see shader_glsl_declare_uav_store(). */
     GLint uav_store_layer_location;
     /* WINESKIN: the nvfp_base[] uniform holding each unordered access view's
-     * GPU address for the NVIDIA fast path (nv_fastpath.c), and whether all of
-     * it holds zero (wined3d_glsl_upload_nvfp_bases()). */
-    GLint nvfp_base_location;
+     * GPU address for the NVIDIA fast path (nv_fastpath.c) and the nvfp_ctr[]
+     * one holding each view's counter's, the number of vectors uploaded to
+     * each (one for each view, or counter, up to the pixel shader's highest),
+     * and whether all of them hold zero (wined3d_glsl_upload_nvfp_bases()). */
+    GLint nvfp_base_location, nvfp_ctr_location;
+    unsigned int nvfp_base_count, nvfp_ctr_count;
     bool nvfp_base_zero;
     /* WINESKIN: texture_pool_gl.c: the locations of ps_pool<n> and the values they hold. */
     GLint pool_location[WINED3D_MAX_POOL_SAMPLERS];
@@ -310,7 +313,7 @@ struct glsl_shader_prog_link
      * translation (1), refused it the last time (-1), or neither yet (0). */
     GLuint nvfp_ps_id;
     unsigned int nvfp_id;
-    uint32_t nvfp_texture_mask, nvfp_texture_write_mask;
+    uint64_t nvfp_texture_mask, nvfp_texture_write_mask;
     int nvfp_state;
 };
 
@@ -1298,8 +1301,7 @@ static void shader_glsl_declare_image_emulation(struct wined3d_string_buffer *bu
         return;
     }
 
-    null_image = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps->shader_version.type,
-            reg_maps->sampler_map.count, idx) == ~0u;
+    null_image = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, idx) == ~0u;
     if (null_image)
     {
         sprintf(type_name, "wined3d_null_%s%s", type_prefix, types[i].sampler);
@@ -1318,8 +1320,7 @@ static void shader_glsl_declare_image_emulation(struct wined3d_string_buffer *bu
     {
         if (reg_maps->uav_resource_info[j].type == info->type
                 && reg_maps->uav_resource_info[j].data_type == info->data_type
-                && (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps->shader_version.type,
-                reg_maps->sampler_map.count, j) == ~0u) == null_image)
+                && (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, j) == ~0u) == null_image)
             break;
     }
     if (j == idx)
@@ -1340,9 +1341,9 @@ static void shader_glsl_declare_image_emulation(struct wined3d_string_buffer *bu
     }
     shader_addline(buffer, "%s%s %s_image%u;\n", null_image ? "" : "uniform ", type_name, prefix, idx);
 
-    if (reg_maps->uav_counter_mask & (1u << idx))
+    if (reg_maps->uav_counter_mask & ((uint64_t)1 << idx))
     {
-        if (!(reg_maps->uav_counter_mask & ((1u << idx) - 1)))
+        if (!(reg_maps->uav_counter_mask & (((uint64_t)1 << idx) - 1)))
         {
             shader_addline(buffer, "uint atomicCounterIncrement(uint c) { return c; }\n");
             shader_addline(buffer, "uint atomicCounterDecrement(uint c) { return c; }\n");
@@ -1520,8 +1521,7 @@ static void shader_glsl_load_images(const struct wined3d_gl_info *gl_info, struc
         /* WINESKIN: see shader_glsl_declare_image_emulation(). */
         if (!gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE])
         {
-            unsigned int unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
-                    reg_maps->shader_version.type, reg_maps->sampler_map.count, i);
+            unsigned int unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, i);
 
             if (unit != ~0u)
                 GL_EXTCALL(glUniform1i(location, unit));
@@ -1529,13 +1529,13 @@ static void shader_glsl_load_images(const struct wined3d_gl_info *gl_info, struc
              * (shader_glsl_nvfp_translate()). */
             string_buffer_sprintf(name, "nvfp_counter%u", i);
             if ((location = GL_EXTCALL(glGetUniformLocation(program_id, name->buffer))) != -1
-                    && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps->shader_version.type,
-                    reg_maps->sampler_map.count, MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
+                    && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps,
+                    MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
                 GL_EXTCALL(glUniform1i(location, unit));
             string_buffer_sprintf(name, "nvfp_shadow%u", i);
             if ((location = GL_EXTCALL(glGetUniformLocation(program_id, name->buffer))) != -1
-                    && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps->shader_version.type,
-                    reg_maps->sampler_map.count, MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
+                    && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps,
+                    MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
                 GL_EXTCALL(glUniform1i(location, unit));
             continue;
         }
@@ -3512,14 +3512,14 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
 
         if (shader_glsl_use_layout_binding_qualifier(gl_info))
             shader_addline(buffer, "layout(binding = %u)\n", i);
-        if (reg_maps->uav_read_mask & (1u << i))
+        if (reg_maps->uav_read_mask & ((uint64_t)1 << i))
             shader_addline(buffer, "layout(%s) uniform %s%s %s_image%u;\n",
                     read_format, image_type_prefix, image_type, prefix, i);
         else
             shader_addline(buffer, "writeonly uniform %s%s %s_image%u;\n",
                     image_type_prefix, image_type, prefix, i);
 
-        if (reg_maps->uav_counter_mask & (1u << i))
+        if (reg_maps->uav_counter_mask & ((uint64_t)1 << i))
             shader_addline(buffer, "layout(binding = %u) uniform atomic_uint %s_counter%u;\n",
                     i, prefix, i);
     }
@@ -7365,7 +7365,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     struct wined3d_string_buffer body, prologue;
     struct glsl_nvfp_program *program;
     char keep_view[160];
-    uint32_t mask;
+    uint64_t mask;
     unsigned int i;
     bool ok = false;
 
@@ -7402,19 +7402,20 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
      * path, which reads the view's texels. */
     if (program->uses.texture_mask & ~args->nvfp_shadow_mask)
     {
-        TRACE_(d3d_nvfp)("pixel shader %p: texture views %#x have no shadow.\n", shader,
-                program->uses.texture_mask & ~args->nvfp_shadow_mask);
+        TRACE_(d3d_nvfp)("pixel shader %p: texture views %#llx have no shadow.\n", shader,
+                (unsigned long long)(program->uses.texture_mask & ~args->nvfp_shadow_mask));
         goto done;
     }
     /* A view's counter or texture shadow is read through a buffer texture on
-     * the unit after the views' (view.c, nvfp_prepare_texture_shadow() and
+     * a unit after the views' (view.c, wined3d_gl_limits_get_uav_texture_unit(),
+     * nvfp_prepare_texture_shadow() and
      * wined3d_context_gl_bind_unordered_access_view_textures()). */
     mask = program->uses.counter_mask | program->uses.texture_mask;
     while (mask)
     {
-        i = wined3d_bit_scan(&mask);
-        if (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, WINED3D_SHADER_TYPE_PIXEL,
-                reg_maps->sampler_map.count, MAX_UNORDERED_ACCESS_VIEWS + i) == ~0u)
+        i = wined3d_bit_scan64(&mask);
+        if (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps,
+                MAX_UNORDERED_ACCESS_VIEWS + i) == ~0u)
         {
             TRACE_(d3d_nvfp)("pixel shader %p: no texture unit for the counter or shadow of view %u.\n", shader, i);
             goto done;
@@ -7438,11 +7439,11 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     mask = program->uses.uav_mask;
     while (mask)
     {
-        i = wined3d_bit_scan(&mask);
+        i = wined3d_bit_scan64(&mask);
         shader_glsl_nvfp_view_keep(keep_view, sizeof(keep_view), reg_maps, "ps", i);
         shader_addline(keep, "nvfp_keep ^= nvfp_base[%u];\n", i);
         shader_addline(keep, "nvfp_keep.x ^= %s;\n", keep_view);
-        if (!(program->uses.texture_mask & (1u << i)))
+        if (!(program->uses.texture_mask & ((uint64_t)1 << i)))
         {
             /* A read at the view's tag coordinate names the view's texture in
              * the driver's program (nv_fastpath.c, nvfp_resolve_view_texture()). */
@@ -7453,15 +7454,14 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     mask = program->uses.counter_mask;
     while (mask)
     {
-        i = wined3d_bit_scan(&mask);
-        shader_addline(keep, "nvfp_keep ^= nvfp_base[%u];\n", MAX_UNORDERED_ACCESS_VIEWS + i);
-        shader_addline(keep, "nvfp_keep.x ^= texelFetch(nvfp_counter%u, 0).x & (nvfp_base[%u].w >> 31u);\n",
-                i, MAX_UNORDERED_ACCESS_VIEWS + i);
+        i = wined3d_bit_scan64(&mask);
+        shader_addline(keep, "nvfp_keep ^= nvfp_ctr[%u];\n", i);
+        shader_addline(keep, "nvfp_keep.x ^= texelFetch(nvfp_counter%u, 0).x & (nvfp_ctr[%u].w >> 31u);\n", i, i);
     }
     mask = program->uses.texture_mask;
     while (mask)
     {
-        i = wined3d_bit_scan(&mask);
+        i = wined3d_bit_scan64(&mask);
         shader_addline(keep, "nvfp_keep.x ^= texelFetch(nvfp_shadow%u, %d).x & (nvfp_base[%u].w >> 31u);\n",
                 i, (int)(0x7a5e8000u + i), i);
     }
@@ -7601,7 +7601,7 @@ static char *shader_glsl_nvfp_resolve(const struct wined3d_gl_info *gl_info, GLu
         else if (sscanf(p, "@NVFPUAV%u@%n", &a, &n) == 1 && n)
             snprintf(name, sizeof(name), "nvfp_base[%u]", a);
         else if (sscanf(p, "@NVFPCTR%u@%n", &a, &n) == 1 && n)
-            snprintf(name, sizeof(name), "nvfp_base[%u]", MAX_UNORDERED_ACCESS_VIEWS + a);
+            snprintf(name, sizeof(name), "nvfp_ctr[%u]", a);
         else
         {
             /* A token the hook resolves (@NVFPVAR..@, @NVFPRESIDENCY@) passes through. */
@@ -10978,7 +10978,7 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
          * (ps_compile_args.nvfp_shadow_mask), which needs the translator. */
         for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
             if (reg_maps->uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
-                    || (reg_maps->nvfp_texture_uav_mask & args->nvfp_shadow_mask & (1u << i)))
+                    || (reg_maps->nvfp_texture_uav_mask & args->nvfp_shadow_mask & ((uint64_t)1 << i)))
                 has_fastpath_uav = true;
 
         if (has_fastpath_uav)
@@ -11000,7 +11000,10 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
             }
 
             count = min(gl_info->limits.buffers, ARRAY_SIZE(priv_ctx.nvfp_loc));
-            shader_addline(buffer, "uniform uvec4 nvfp_base[%u];\n", 2 * MAX_UNORDERED_ACCESS_VIEWS);
+            /* A base for each view up to the highest the shader declares: the
+             * bases share the stage's uniform storage with the constant buffers
+             * (cb_uniforms_gl.c, wined3d_shader_cb_is_uniform()). */
+            shader_addline(buffer, "uniform uvec4 nvfp_base[%u];\n", wined3d_bit_span64(reg_maps->uav_mask));
             for (i = 0; i < count; ++i)
             {
                 if (used_mask & (1u << i))
@@ -11024,13 +11027,16 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
                 }
                 else
                 {
-                    uint32_t counters = priv->nvfp_pending->uses.counter_mask;
-                    uint32_t shadows = priv->nvfp_pending->uses.texture_mask;
+                    uint64_t counters = priv->nvfp_pending->uses.counter_mask;
+                    uint64_t shadows = priv->nvfp_pending->uses.texture_mask;
 
+                    /* The counters' bases, up to the highest the translation reads. */
+                    if (counters)
+                        shader_addline(buffer, "uniform uvec4 nvfp_ctr[%u];\n", wined3d_bit_span64(counters));
                     while (counters)
-                        shader_addline(buffer, "uniform usamplerBuffer nvfp_counter%u;\n", wined3d_bit_scan(&counters));
+                        shader_addline(buffer, "uniform usamplerBuffer nvfp_counter%u;\n", wined3d_bit_scan64(&counters));
                     while (shadows)
-                        shader_addline(buffer, "uniform usamplerBuffer nvfp_shadow%u;\n", wined3d_bit_scan(&shadows));
+                        shader_addline(buffer, "uniform usamplerBuffer nvfp_shadow%u;\n", wined3d_bit_scan64(&shadows));
                 }
             }
             if (priv_ctx.nvfp)
@@ -13982,6 +13988,8 @@ static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *
     ps->color_key_location = GL_EXTCALL(glGetUniformLocation(program_id, "color_key"));
     ps->uav_store_layer_location = GL_EXTCALL(glGetUniformLocation(program_id, "uav_store_layer")); /* WINESKIN */
     ps->nvfp_base_location = GL_EXTCALL(glGetUniformLocation(program_id, "nvfp_base")); /* WINESKIN */
+    ps->nvfp_ctr_location = GL_EXTCALL(glGetUniformLocation(program_id, "nvfp_ctr")); /* WINESKIN */
+    ps->nvfp_base_count = ps->nvfp_ctr_count = 0; /* WINESKIN: see set_glsl_shader_program() */
     ps->nvfp_base_zero = true; /* WINESKIN: a linked program's uniforms hold zero */
 
     string_buffer_release(&priv->string_buffers, name);
@@ -14621,6 +14629,11 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     //         pshader ? pshader->limits->constant_float : 0);
     shader_glsl_init_ps_uniform_locations(gl_info, priv, program_id, &entry->ps,
             pshader ? pshader->limits->constant_float : 0, pshader ? context_gl->ps_pool_mask : 0); /* WINESKIN */
+    if (pshader) /* WINESKIN: the vectors of nvfp_base[] and nvfp_ctr[] (wined3d_glsl_upload_nvfp_bases()) */
+    {
+        entry->ps.nvfp_base_count = wined3d_bit_span64(pshader->reg_maps.uav_mask);
+        entry->ps.nvfp_ctr_count = wined3d_bit_span64(pshader->reg_maps.uav_counter_mask);
+    }
     checkGLcall("find glsl program uniform locations");
 
     pre_rasterization_shader = gshader ? gshader : dshader ? dshader : vshader;
@@ -14900,7 +14913,22 @@ void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int laye
  * high word. */
 void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl)
 {
-    memset(context_gl->nvfp_base, 0, sizeof(context_gl->nvfp_base));
+    unsigned int i, k;
+
+    /* Only the bases recorded since the last clear can be other than zero. */
+    for (k = 0; k < ARRAY_SIZE(context_gl->nvfp_base_set); ++k)
+    {
+        while (context_gl->nvfp_base_set[k])
+        {
+            i = k * MAX_UNORDERED_ACCESS_VIEWS + wined3d_bit_scan64(&context_gl->nvfp_base_set[k]);
+            memset(context_gl->nvfp_base[i], 0, sizeof(context_gl->nvfp_base[i]));
+        }
+    }
+}
+
+static void wined3d_glsl_mark_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int idx)
+{
+    context_gl->nvfp_base_set[idx / MAX_UNORDERED_ACCESS_VIEWS] |= (uint64_t)1 << (idx % MAX_UNORDERED_ACCESS_VIEWS);
 }
 
 /* WINESKIN: records one view's base address and size for the NVIDIA fast
@@ -14921,10 +14949,38 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
     context_gl->nvfp_base[idx][1] = (GLuint)(va >> 32);
     context_gl->nvfp_base[idx][2] = size > 0xffffffffu ? 0xffffffffu : (GLuint)size;
     context_gl->nvfp_base[idx][3] = w & 0x7fffffffu;
+    wined3d_glsl_mark_nvfp_base(context_gl, idx);
+}
+
+/* WINESKIN: gives base "dst" the value of base "src" (view.c, a view that
+ * shares another one's linear shadow). */
+void wined3d_glsl_copy_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int dst, unsigned int src)
+{
+    if (dst >= ARRAY_SIZE(context_gl->nvfp_base) || src >= ARRAY_SIZE(context_gl->nvfp_base))
+        return;
+    memcpy(context_gl->nvfp_base[dst], context_gl->nvfp_base[src], sizeof(context_gl->nvfp_base[dst]));
+    wined3d_glsl_mark_nvfp_base(context_gl, dst);
+}
+
+static bool wined3d_glsl_nvfp_bases_zero(const struct wined3d_context_gl *context_gl,
+        unsigned int start, unsigned int count)
+{
+    unsigned int i;
+
+    for (i = start; i < start + count; ++i)
+    {
+        if (context_gl->nvfp_base[i][0] | context_gl->nvfp_base[i][1]
+                | context_gl->nvfp_base[i][2] | context_gl->nvfp_base[i][3])
+            return false;
+    }
+    return true;
 }
 
 /* WINESKIN: uploads the recorded view bases to the nvfp_base[] uniform of the
- * program selected for the draw (nv_fastpath.c, shader_glsl_nvfp_emit()).
+ * program selected for the draw (nv_fastpath.c, shader_glsl_nvfp_emit()), and
+ * the counter bases, entries MAX_UNORDERED_ACCESS_VIEWS and on, to its
+ * nvfp_ctr[] uniform (shader_glsl_nvfp_translate()); each up to the highest
+ * view, or counter, of the program's pixel shader.
  * Called after the program is chosen for every draw, also one without views,
  * whose bases are all zero: a program keeps its uniforms between draws, and
  * the views of an earlier draw may have been freed since. Zeros are not
@@ -14934,16 +14990,18 @@ void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl)
     const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct glsl_shader_prog_link *program;
-    bool zero = true;
-    unsigned int i;
+    unsigned int base_count, ctr_count;
+    bool zero;
 
     if (!gl_info->nv_fastpath || context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data)
         return;
-    if (!(program = ctx_data->glsl_program) || program->ps.nvfp_base_location == -1)
+    if (!(program = ctx_data->glsl_program)
+            || (program->ps.nvfp_base_location == -1 && program->ps.nvfp_ctr_location == -1))
         return;
-    for (i = 0; i < ARRAY_SIZE(context_gl->nvfp_base) && zero; ++i)
-        zero = !(context_gl->nvfp_base[i][0] | context_gl->nvfp_base[i][1]
-                | context_gl->nvfp_base[i][2] | context_gl->nvfp_base[i][3]);
+    base_count = program->ps.nvfp_base_location == -1 ? 0 : program->ps.nvfp_base_count;
+    ctr_count = program->ps.nvfp_ctr_location == -1 ? 0 : program->ps.nvfp_ctr_count;
+    zero = wined3d_glsl_nvfp_bases_zero(context_gl, 0, base_count)
+            && wined3d_glsl_nvfp_bases_zero(context_gl, MAX_UNORDERED_ACCESS_VIEWS, ctr_count);
     if (zero && program->ps.nvfp_base_zero)
         return;
     TRACE_(d3d_nvfp)("program %u location %d: bases %08x:%08x/%#x %08x:%08x/%#x.\n", program->id,
@@ -14954,11 +15012,22 @@ void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl)
      * program is bound; wined3d loads the unsigned-integer setters only as
      * glProgramUniform4uiv and the EXT_gpu_shader4 glUniform4uivEXT. */
     if (gl_info->gl_ops.ext.p_glProgramUniform4uiv)
-        GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.nvfp_base_location,
-                ARRAY_SIZE(context_gl->nvfp_base), &context_gl->nvfp_base[0][0]));
+    {
+        if (base_count)
+            GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.nvfp_base_location,
+                    base_count, &context_gl->nvfp_base[0][0]));
+        if (ctr_count)
+            GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.nvfp_ctr_location,
+                    ctr_count, &context_gl->nvfp_base[MAX_UNORDERED_ACCESS_VIEWS][0]));
+    }
     else if (gl_info->gl_ops.ext.p_glUniform4uivEXT)
-        GL_EXTCALL(glUniform4uivEXT(program->ps.nvfp_base_location, ARRAY_SIZE(context_gl->nvfp_base),
-                &context_gl->nvfp_base[0][0]));
+    {
+        if (base_count)
+            GL_EXTCALL(glUniform4uivEXT(program->ps.nvfp_base_location, base_count, &context_gl->nvfp_base[0][0]));
+        if (ctr_count)
+            GL_EXTCALL(glUniform4uivEXT(program->ps.nvfp_ctr_location, ctr_count,
+                    &context_gl->nvfp_base[MAX_UNORDERED_ACCESS_VIEWS][0]));
+    }
     else
     {
         WARN_(d3d_nvfp)("No unsigned-integer uniform setter is loaded.\n");
@@ -14990,7 +15059,7 @@ bool wined3d_glsl_nvfp_program_active(struct wined3d_context_gl *context_gl)
  * reaches through linear shadows (*mask) and of them those it writes
  * (*write_mask), both zero for a program without a translation in use
  * (view.c, wined3d_context_gl_prepare_nvfp_texture_uavs()). */
-void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, uint32_t *mask, uint32_t *write_mask)
+void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, uint64_t *mask, uint64_t *write_mask)
 {
     const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
     const struct glsl_shader_prog_link *program;

@@ -548,7 +548,7 @@ static void shader_cl_append_image_bounds(struct wined3d_string_buffer *buffer, 
 static bool shader_cl_uav_words(const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
 {
     return reg_maps->uav_resource_info[idx].type > WINED3D_SHADER_RESOURCE_BUFFER
-            && (reg_maps->uav_atomic_mask & (1u << idx));
+            && (reg_maps->uav_atomic_mask & ((uint64_t)1 << idx));
 }
 
 /* WINESKIN: the index of the word of the texel at the integer coordinate "c" of a view of resource
@@ -1957,6 +1957,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     uint32_t samplers = 0, compare_samplers = 0;
     struct shader_glsl_ctx_priv priv_ctx;
     unsigned int i, j, count = 0, read_images = 0, level_views = 0, levels = 1;
+    unsigned int write_images = 0, max_write_images;
     struct glsl_shader_private *shader_data;
     struct wined3d_string_buffer body;
     bool first = true;
@@ -1973,6 +1974,21 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     if (reg_maps->labels)
     {
         FIXME_(d3d_cl)("Compute shader %p: subroutines have no OpenCL translation.\n", shader);
+        return false;
+    }
+
+    /* WINESKIN: each texture unordered access view the kernel doesn't reach
+     * as words is a write-only image argument, and a device takes a limited
+     * number of those. */
+    for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
+    {
+        if (reg_maps->uav_resource_info[i].type > WINED3D_SHADER_RESOURCE_BUFFER && !shader_cl_uav_words(reg_maps, i))
+            ++write_images;
+    }
+    if ((max_write_images = wined3d_cl_get_max_write_images()) && write_images > max_write_images)
+    {
+        FIXME_(d3d_cl)("Compute shader %p: %u texture views, the device takes %u write-only images.\n",
+                shader, write_images, max_write_images);
         return false;
     }
 
@@ -2017,7 +2033,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     for (i = 0; i < ARRAY_SIZE(reg_maps->uav_resource_info); ++i)
     {
         if (reg_maps->uav_resource_info[i].type > WINED3D_SHADER_RESOURCE_BUFFER
-                && (reg_maps->uav_read_mask & (1u << i)) && !shader_cl_uav_words(reg_maps, i))
+                && (reg_maps->uav_read_mask & ((uint64_t)1 << i)) && !shader_cl_uav_words(reg_maps, i))
             ++read_images;
     }
     if (level_views)
@@ -2144,7 +2160,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         {
             CL_ARG("write_only %s cs_u%u", shader_cl_image_type(key->uav[i]), i);
             shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV, i);
-            if (reg_maps->uav_read_mask & (1u << i))
+            if (reg_maps->uav_read_mask & ((uint64_t)1 << i))
             {
                 CL_ARG("read_only %s cs_u%u_r", shader_cl_image_type(key->uav[i]), i);
                 shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV_READ, i);
@@ -2152,7 +2168,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         }
         CL_ARG("uint8 cs_u%u_info", i);
         shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV_INFO, i);
-        if (reg_maps->uav_counter_mask & (1u << i))
+        if (reg_maps->uav_counter_mask & ((uint64_t)1 << i))
         {
             CL_ARG("__global uchar *cs_u%u_counter_base", i);
             shader_cl_add_binding(kernel, WINED3D_CL_BINDING_UAV_COUNTER, i);
@@ -2232,7 +2248,7 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         shader_addline(buffer, "__global uint *cs_u%u = (__global uint *)(cs_u%u_base + cs_u%u_info.s0);\n",
                 i, i, i);
         shader_addline(buffer, "uint cs_u%u_words = cs_u%u_info.s1 / 4u;\n", i, i);
-        if (reg_maps->uav_counter_mask & (1u << i))
+        if (reg_maps->uav_counter_mask & ((uint64_t)1 << i))
             shader_addline(buffer, "volatile __global int *cs_u%u_counter ="
                     " (volatile __global int *)(cs_u%u_counter_base + cs_u%u_info.s5);\n", i, i, i);
     }

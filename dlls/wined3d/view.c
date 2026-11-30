@@ -1661,18 +1661,51 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
             context_gl); /* WINESKIN */
 }
 
-/* WINESKIN: the texture unit unordered access view "uav_idx" of a shader with
- * "sampler_count" samplers is read through, where OpenGL has no images: the
- * stage's units from the last one down, or ~0u when the samplers need it. */
-unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
-        enum wined3d_shader_type shader_type, unsigned int sampler_count, unsigned int uav_idx)
+/* WINESKIN: the views of a shader whose counter or linear shadow (NVIDIA fast
+ * path) a translated pixel shader may read through a buffer texture of its
+ * own (wined3d_gl_limits_get_uav_texture_unit()). */
+static uint64_t wined3d_shader_uav_aux_mask(const struct wined3d_shader_reg_maps *reg_maps)
 {
-    unsigned int base, count;
+    return (reg_maps->uav_counter_mask | reg_maps->nvfp_texture_uav_mask) & reg_maps->uav_mask;
+}
 
-    wined3d_gl_limits_get_texture_unit_range(gl_limits, shader_type, &base, &count);
-    if (uav_idx >= count || count - 1 - uav_idx < sampler_count)
+/* WINESKIN: the texture unit a shader reads unordered access view "idx"
+ * through, where OpenGL has no images, or for "idx" MAX_UNORDERED_ACCESS_VIEWS
+ * + i the unit of view i's counter or linear shadow (NVIDIA fast path): from
+ * the stage's last unit down, each view the shader declares in the order of
+ * the views' indices, then the counter or shadow of each view that has one
+ * (wined3d_shader_uav_aux_mask()), in the same order. Returns ~0u for a view
+ * the shader doesn't declare, or when the units left are the samplers'. */
+unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
+        const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    unsigned int base, count, rank;
+    uint64_t bit;
+
+    if (idx < MAX_UNORDERED_ACCESS_VIEWS)
+    {
+        bit = (uint64_t)1 << idx;
+        if (!(reg_maps->uav_mask & bit))
+            return ~0u;
+        rank = wined3d_popcount64(reg_maps->uav_mask & (bit - 1));
+    }
+    else if (idx < 2 * MAX_UNORDERED_ACCESS_VIEWS)
+    {
+        uint64_t aux = wined3d_shader_uav_aux_mask(reg_maps);
+
+        bit = (uint64_t)1 << (idx - MAX_UNORDERED_ACCESS_VIEWS);
+        if (!(aux & bit))
+            return ~0u;
+        rank = wined3d_popcount64(reg_maps->uav_mask) + wined3d_popcount64(aux & (bit - 1));
+    }
+    else
+    {
         return ~0u;
-    return base + count - 1 - uav_idx;
+    }
+    wined3d_gl_limits_get_texture_unit_range(gl_limits, reg_maps->shader_version.type, &base, &count);
+    if (rank >= count || count - 1 - rank < reg_maps->sampler_map.count)
+        return ~0u;
+    return base + count - 1 - rank;
 }
 
 /* WINESKIN: the class of a packed typed-view format for the NVIDIA fast
@@ -1921,8 +1954,9 @@ void wined3d_context_gl_prepare_nvfp_texture_uavs(struct wined3d_context_gl *con
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    uint32_t mask, write_mask, prepared = 0;
+    uint64_t mask, write_mask, prepared = 0, search;
     unsigned int i, j, unit;
+    bool shared;
 
     context_gl->nvfp_shadow_draw_mask = 0;
     if (!shader || !gl_info->nv_fastpath)
@@ -1932,30 +1966,34 @@ void wined3d_context_gl_prepare_nvfp_texture_uavs(struct wined3d_context_gl *con
     {
         struct wined3d_unordered_access_view_gl *view_gl;
 
-        i = wined3d_bit_scan(&mask);
+        i = wined3d_bit_scan64(&mask);
         if (!views[i] || (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
-                WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
-                MAX_UNORDERED_ACCESS_VIEWS + i)) == ~0u)
+                &shader->reg_maps, MAX_UNORDERED_ACCESS_VIEWS + i)) == ~0u)
             continue;
-        for (j = 0; j < i; ++j)
-            if ((prepared & (1u << j)) && nvfp_same_subresource(views[j], views[i]))
-                break;
-        if (j < i)
+        shared = false;
+        search = prepared;
+        j = 0;
+        while (search && !shared)
+        {
+            j = wined3d_bit_scan64(&search);
+            shared = nvfp_same_subresource(views[j], views[i]);
+        }
+        if (shared)
         {
             view_gl = wined3d_unordered_access_view_gl(views[j]);
             wined3d_context_gl_active_texture(context_gl, gl_info, unit);
             wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view_gl->nvfp_shadow_texture);
-            memcpy(context_gl->nvfp_base[i], context_gl->nvfp_base[j], sizeof(context_gl->nvfp_base[i]));
-            if (write_mask & (1u << i))
-                context_gl->nvfp_shadow_draw_mask |= 1u << j;
+            wined3d_glsl_copy_nvfp_base(context_gl, i, j);
+            if (write_mask & ((uint64_t)1 << i))
+                context_gl->nvfp_shadow_draw_mask |= (uint64_t)1 << j;
             continue;
         }
         view_gl = wined3d_unordered_access_view_gl(views[i]);
         if (!nvfp_prepare_texture_shadow(view_gl, context_gl, unit, i))
             continue;
-        prepared |= 1u << i;
-        if (write_mask & (1u << i))
-            context_gl->nvfp_shadow_draw_mask |= 1u << i;
+        prepared |= (uint64_t)1 << i;
+        if (write_mask & ((uint64_t)1 << i))
+            context_gl->nvfp_shadow_draw_mask |= (uint64_t)1 << i;
     }
 }
 
@@ -1970,16 +2008,18 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
     struct wined3d_unordered_access_view_gl *view_gl;
     struct wined3d_sampler_gl *sampler_gl;
     unsigned int i, unit;
+    uint64_t mask;
 
     sampler_gl = wined3d_sampler_gl(context_gl->c.device->default_sampler);
     if (gl_info->nv_fastpath) /* WINESKIN: see wined3d_glsl_clear_nvfp_bases() */
         wined3d_glsl_clear_nvfp_bases(context_gl);
-    for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
+    mask = shader->reg_maps.uav_mask;
+    while (mask)
     {
-        if (!shader->reg_maps.uav_resource_info[i].type || !views[i])
+        i = wined3d_bit_scan64(&mask);
+        if (!views[i])
             continue;
-        if ((unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, shader->reg_maps.shader_version.type,
-                shader->reg_maps.sampler_map.count, i)) == ~0u)
+        if ((unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, &shader->reg_maps, i)) == ~0u)
         {
             WARN("No texture unit for unordered access view %u.\n", i);
             continue;
@@ -2047,8 +2087,7 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
              * slot's counter unit, keeps resident for the draw. */
             if (view_gl->counter_bo.id && nvfp_counters_enabled()
                     && (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
-                    WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
-                    MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
+                    &shader->reg_maps, MAX_UNORDERED_ACCESS_VIEWS + i)) != ~0u)
             {
                 if (!context_gl->nvfp_counter_tex[i])
                     gl_info->gl_ops.gl.p_glGenTextures(1, &context_gl->nvfp_counter_tex[i]);
@@ -2081,7 +2120,7 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    uint32_t mask = context_gl->nvfp_shadow_draw_mask;
+    uint64_t mask = context_gl->nvfp_shadow_draw_mask;
     unsigned int i, unit;
 
     context_gl->nvfp_shadow_draw_mask = 0;
@@ -2094,10 +2133,9 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
         struct gl_texture *gl_texture;
         unsigned int sub_resource_idx;
 
-        i = wined3d_bit_scan(&mask);
+        i = wined3d_bit_scan64(&mask);
         if (!views[i] || (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
-                WINED3D_SHADER_TYPE_PIXEL, shader->reg_maps.sampler_map.count,
-                MAX_UNORDERED_ACCESS_VIEWS + i)) == ~0u)
+                &shader->reg_maps, MAX_UNORDERED_ACCESS_VIEWS + i)) == ~0u)
             continue;
         view_gl = wined3d_unordered_access_view_gl(views[i]);
         if (!view_gl->nvfp_shadow_bo || !nvfp_texture_shadow_layout(view_gl, &layout)

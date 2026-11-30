@@ -4050,7 +4050,7 @@ static void wined3d_context_gl_bind_unordered_access_views(struct wined3d_contex
         return;
     }
 
-    for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
+    for (i = 0; i < WINED3D_GL_IMAGE_VIEW_COUNT; ++i) /* WINESKIN */
     {
         if (!views[i])
         {
@@ -4285,12 +4285,12 @@ static void context_gl_load_unordered_access_resources(struct wined3d_context_gl
  * shader the draw needs (ps_compile_args.nvfp_shadow_mask). None does without
  * the translator, or when the shader's stores are drawn into the view
  * (wined3d_state_uses_uav_store). */
-static uint32_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context_gl *context_gl,
+static uint64_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
     const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
     const struct wined3d_unordered_access_view *view;
-    uint32_t mask, ret = 0;
+    uint64_t mask, ret = 0;
     unsigned int i;
 
     if (!context_gl->gl_info->nv_fastpath || !ps || !(mask = ps->reg_maps.nvfp_texture_uav_mask)
@@ -4298,10 +4298,10 @@ static uint32_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context
         return 0;
     while (mask)
     {
-        i = wined3d_bit_scan(&mask);
+        i = wined3d_bit_scan64(&mask);
         if ((view = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][i])
                 && wined3d_unordered_access_view_gl_nvfp_shadowable(view))
-            ret |= 1u << i;
+            ret |= (uint64_t)1 << i;
     }
     return ret;
 }
@@ -4309,7 +4309,7 @@ static uint32_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context
 static void wined3d_context_gl_update_nvfp_shadow_mask(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
-    uint32_t mask = wined3d_context_gl_nvfp_shadow_mask(context_gl, state);
+    uint64_t mask = wined3d_context_gl_nvfp_shadow_mask(context_gl, state);
 
     if (mask != context_gl->ps_nvfp_shadow_mask)
     {
@@ -4339,7 +4339,7 @@ static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *cont
             return false;
     for (i = 0; i < ARRAY_SIZE(ps->reg_maps.uav_resource_info); ++i)
         if (ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
-                || (context_gl->ps_nvfp_shadow_mask & (1u << i)))
+                || (context_gl->ps_nvfp_shadow_mask & ((uint64_t)1 << i)))
             has_fastpath_uav = true;
     return has_fastpath_uav;
 }

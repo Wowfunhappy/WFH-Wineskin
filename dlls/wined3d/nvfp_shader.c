@@ -574,7 +574,8 @@ static const char *nvfp_condition(struct nvfp_ctx *ctx, const struct wined3d_sha
 /* A view's base is the vec4 {address low, address high, size in bytes, w},
  * where w describes the view's layout (wined3d_glsl_set_nvfp_base()), named
  * @NVFPUAV<view>@ (and a counter's @NVFPCTR<view>@), which the PE side
- * resolves to the c[] register of nvfp_base[] once the program is linked. */
+ * resolves to the c[] register of nvfp_base[] (nvfp_ctr[]) once the program
+ * is linked. */
 static bool nvfp_buffer_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_register *reg, unsigned int *idx)
 {
     if (reg->type != WINED3DSPR_UAV || reg->idx[0].rel_addr || reg->idx[0].offset >= MAX_UNORDERED_ACCESS_VIEWS
@@ -584,7 +585,7 @@ static bool nvfp_buffer_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_re
         return false;
     }
     *idx = reg->idx[0].offset;
-    ctx->uses->uav_mask |= 1u << *idx;
+    ctx->uses->uav_mask |= (uint64_t)1 << *idx;
     return true;
 }
 
@@ -606,11 +607,11 @@ static bool nvfp_atomic_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_re
         nvfp_fail(ctx, "atomic unordered access view type");
         return false;
     }
-    ctx->uses->uav_mask |= 1u << *idx;
+    ctx->uses->uav_mask |= (uint64_t)1 << *idx;
     if (type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
     {
-        ctx->uses->texture_mask |= 1u << *idx;
-        ctx->uses->texture_write_mask |= 1u << *idx;
+        ctx->uses->texture_mask |= (uint64_t)1 << *idx;
+        ctx->uses->texture_write_mask |= (uint64_t)1 << *idx;
     }
     return true;
 }
@@ -625,10 +626,10 @@ static bool nvfp_typed_uav(struct nvfp_ctx *ctx, const struct wined3d_shader_reg
             && ctx->reg_maps->uav_resource_info[reg->idx[0].offset].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
     {
         *idx = reg->idx[0].offset;
-        ctx->uses->uav_mask |= 1u << *idx;
-        ctx->uses->texture_mask |= 1u << *idx;
+        ctx->uses->uav_mask |= (uint64_t)1 << *idx;
+        ctx->uses->texture_mask |= (uint64_t)1 << *idx;
         if (write)
-            ctx->uses->texture_write_mask |= 1u << *idx;
+            ctx->uses->texture_write_mask |= (uint64_t)1 << *idx;
         return true;
     }
     return nvfp_buffer_uav(ctx, reg, idx);
@@ -707,12 +708,12 @@ static void nvfp_word_index(struct nvfp_ctx *ctx, unsigned int uav,
  * address, so the fetches stay in the program. */
 static void nvfp_residency(struct nvfp_ctx *ctx, struct wined3d_string_buffer *out)
 {
-    uint32_t mask = ctx->uses->uav_mask;
+    uint64_t mask = ctx->uses->uav_mask;
 
     shader_addline(out, "TEMP NVK;\nMOV.U NVK.x, {0, 0, 0, 0}.x;\n");
     if (!mask)
         return;
-    shader_addline(out, "SHR.U NVK.w, @NVFPUAV%u@.w, {31, 0, 0, 0}.x;\n@NVFPRESIDENCY@\n", wined3d_bit_scan(&mask));
+    shader_addline(out, "SHR.U NVK.w, @NVFPUAV%u@.w, {31, 0, 0, 0}.x;\n@NVFPRESIDENCY@\n", wined3d_bit_scan64(&mask));
 }
 
 /* From the word index in NVT3.x (plus "extra" words), forms the 64-bit address
@@ -1073,7 +1074,7 @@ static void nvfp_counter(struct nvfp_ctx *ctx, const struct wined3d_shader_instr
 
     if (!nvfp_buffer_uav(ctx, &ins->src[0].reg, &uav))
         return;
-    ctx->uses->counter_mask |= 1u << uav;
+    ctx->uses->counter_mask |= (uint64_t)1 << uav;
     snprintf(base, sizeof(base), "@NVFPCTR%u@", uav);
     nvfp_scratch(ctx, 3);
     nvfp_line(ctx, "MOV.U NVT3.x, {0, 0, 0, 0}.x;\n");

@@ -1424,6 +1424,8 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
         free(device);
         return hr;
     }
+    device->uav_slot_count = ID3D11Device_GetFeatureLevel(device->d3d11_device) >= D3D_FEATURE_LEVEL_11_1
+            ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
     if (SUCCEEDED(ID3D11Device_QueryInterface(device->d3d11_device, &IID_IWineD3D11Frontend,
             (void **)&device->d3d11_frontend)))
         device->depth_bounds_supported = device->d3d11_frontend->lpVtbl->DepthBoundsSupported(device->d3d11_frontend);

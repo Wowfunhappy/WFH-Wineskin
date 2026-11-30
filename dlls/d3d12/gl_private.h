@@ -38,6 +38,9 @@ struct d3d12_gl_device
     UINT so_query_count;
     ID3D11Device *d3d11_device;
     ID3D11DeviceContext *d3d11_context;
+    /* The UAV slots the Direct3D 11 device binds at the output merger and the compute shader (gl_general.c):
+     * D3D11_1_UAV_SLOT_COUNT at feature level 11_1, D3D11_PS_CS_UAV_REGISTER_COUNT below it. */
+    UINT uav_slot_count;
     CRITICAL_SECTION mutex;
     HRESULT removed_reason;
     LUID adapter_luid;
@@ -409,13 +412,13 @@ void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *, const struct d3d12
 struct d3d12_gl_general_writes
 {
     UINT resource_count;
-    ID3D12Resource *resources[D3D11_PS_CS_UAV_REGISTER_COUNT];
+    ID3D12Resource *resources[D3D11_1_UAV_SLOT_COUNT];
     UINT address_count;
-    D3D12_GPU_VIRTUAL_ADDRESS addresses[D3D11_PS_CS_UAV_REGISTER_COUNT];
+    D3D12_GPU_VIRTUAL_ADDRESS addresses[D3D11_1_UAV_SLOT_COUNT];
     UINT counter_count;
-    IUnknown *counter_views[D3D11_PS_CS_UAV_REGISTER_COUNT];
-    ID3D12Resource *counters[D3D11_PS_CS_UAV_REGISTER_COUNT];
-    UINT64 counter_offsets[D3D11_PS_CS_UAV_REGISTER_COUNT];
+    IUnknown *counter_views[D3D11_1_UAV_SLOT_COUNT];
+    ID3D12Resource *counters[D3D11_1_UAV_SLOT_COUNT];
+    UINT64 counter_offsets[D3D11_1_UAV_SLOT_COUNT];
 };
 HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
         const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *,
