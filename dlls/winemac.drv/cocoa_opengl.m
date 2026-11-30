@@ -304,8 +304,13 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
         else OnMainThread(^{
             [super setView:newView];
         });
-        [newView retain];
-        [oldView release];
+        /* WINESKIN: a view that refuses the context ("invalid drawable") leaves it on its
+           old view, which keeps its reference. */
+        if ([self view] != oldView)
+        {
+            [[self view] retain];
+            [oldView release];
+        }
         /* WINESKIN: a new drawable may come without the backing size (see backingSizeEnabled). */
         backingSizeEnabled = NO;
     }
@@ -318,7 +323,8 @@ static BOOL get_display_refresh(CGDirectDisplayID display, uint64_t *last, uint6
         else OnMainThread(^{
             [super clearDrawable];
         });
-        [oldView release];
+        if ([self view] != oldView)
+            [oldView release];
 
         [self wine_updateBackingSize:NULL];
     }

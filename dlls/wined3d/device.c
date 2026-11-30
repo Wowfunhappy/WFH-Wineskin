@@ -2177,7 +2177,16 @@ void CDECL wined3d_device_context_apply_depth_bounds(struct wined3d_device_conte
     TRACE("context %p, enable %#x, bounds %g-%g.\n", context, enable, min_depth, max_depth);
 
     wined3d_device_context_lock(context);
-    wined3d_device_context_set_depth_bounds(context, enable, min_depth, max_depth);
+    /* WINESKIN: the frontend sends the bounds with every pipeline; unchanged
+     * bounds leave the depth-stencil state as it is. */
+    if (context->state->depth_bounds_enable != !!enable || context->state->depth_bounds_min != min_depth
+            || context->state->depth_bounds_max != max_depth)
+    {
+        context->state->depth_bounds_enable = !!enable;
+        context->state->depth_bounds_min = min_depth;
+        context->state->depth_bounds_max = max_depth;
+        wined3d_device_context_set_depth_bounds(context, enable, min_depth, max_depth);
+    }
     wined3d_device_context_unlock(context);
 }
 

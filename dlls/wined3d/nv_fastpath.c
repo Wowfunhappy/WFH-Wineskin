@@ -1618,7 +1618,7 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
 /* GL buffer -> GPU virtual address.                                  */
 /* ------------------------------------------------------------------ */
 
-#define NVFP_PTR_OK(x) ((uintptr_t)(x) > 0x10000 && (uintptr_t)(x) < 0x7fffffffffffULL)
+#define NVFP_PTR_OK(x) ((uint64_t)(uintptr_t)(x) > 0x10000 && (uint64_t)(uintptr_t)(x) < 0x7fffffffffffULL)
 
 /* Every IOAccelResource the driver creates is recorded here with the GPU
  * address and size its kernel-provided client-shared private data gives. The
@@ -1825,12 +1825,32 @@ static int nvfp_rebind_both(const struct nvfp_image *drv, const struct nvfp_imag
  * and the driver's and Mercury's IOAccelResource create/release imports are
  * rebound so every GPU resource's address is tracked. A failure leaves nothing
  * rebound and the fast path off. No work runs on the GPU here. */
+/* The hooks stay in the driver for the rest of the process and call into this
+ * library, so the library stays loaded with them. Wine unloads a builtin's Unix
+ * library when the DLL is freed; a program that frees wined3d and loads it again
+ * (as Chrome's GPU process does while it probes the graphics card) would
+ * otherwise leave the driver calling unmapped code. */
+static bool nvfp_pin_self(void)
+{
+    Dl_info info;
+
+    if (!dladdr((void *)nvfp_pin_self, &info) || !info.dli_fname)
+        return false;
+    return dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE) != NULL;
+}
+
 static void nvfp_install_once(void)
 {
     struct nvfp_image drv, merc;
     void *create, *release, *asm_fn;
     int have_merc;
 
+    if (sizeof(void *) != 8)
+    {
+        /* The hooks and the assembler's located prologue are x86-64 code. */
+        TRACE("Not a 64-bit process; fast path off.\n");
+        return;
+    }
     if (getenv("WINESKIN_NO_NV_FASTPATH"))
     {
         TRACE("Disabled by WINESKIN_NO_NV_FASTPATH.\n");
@@ -1856,6 +1876,11 @@ static void nvfp_install_once(void)
     if (!(asm_fn = nvfp_find_assembler(&drv)))
     {
         TRACE("Assembler not located; fast path off.\n");
+        return;
+    }
+    if (!nvfp_pin_self())
+    {
+        WARN("Could not keep the library loaded; fast path off.\n");
         return;
     }
     have_merc = nvfp_find_image("libGPUSupportMercury", &merc);
