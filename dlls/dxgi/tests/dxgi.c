@@ -5964,6 +5964,8 @@ static void test_output_desc(void)
 {
     IDXGIAdapter *adapter, *adapter2;
     IDXGIOutput *output, *output2;
+    DXGI_OUTPUT_DESC1 desc1;
+    IDXGIOutput6 *output6;
     DXGI_OUTPUT_DESC desc;
     IDXGIFactory *factory;
     unsigned int i, j;
@@ -6030,6 +6032,43 @@ static void test_output_desc(void)
                     "Got unexpected desktop coordinates %s, expected %s.\n",
                     wine_dbgstr_rect(&desc.DesktopCoordinates),
                     wine_dbgstr_rect(&monitor_info.rcMonitor));
+
+            hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput6, (void **)&output6);
+            ok(hr == S_OK || broken(hr == E_NOINTERFACE) /* Before Windows 10 1803 */,
+                    "Got unexpected hr %#lx.\n", hr);
+            if (hr == S_OK)
+            {
+                hr = IDXGIOutput6_GetDesc1(output6, NULL);
+                ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+                hr = IDXGIOutput6_GetDesc1(output6, &desc1);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                ok(!lstrcmpW(desc1.DeviceName, desc.DeviceName), "Got unexpected device name %s, expected %s.\n",
+                        wine_dbgstr_w(desc1.DeviceName), wine_dbgstr_w(desc.DeviceName));
+                ok(EqualRect(&desc1.DesktopCoordinates, &desc.DesktopCoordinates),
+                        "Got unexpected desktop coordinates %s.\n", wine_dbgstr_rect(&desc1.DesktopCoordinates));
+                ok(desc1.AttachedToDesktop == desc.AttachedToDesktop, "Got attached %d.\n", desc1.AttachedToDesktop);
+                ok(desc1.Rotation == desc.Rotation, "Got rotation %#x.\n", desc1.Rotation);
+                ok(desc1.Monitor == desc.Monitor, "Got monitor %p.\n", desc1.Monitor);
+                ok(desc1.BitsPerColor >= 6 && desc1.BitsPerColor <= 16, "Got %u bits per colour.\n", desc1.BitsPerColor);
+                ok(desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                        || desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                        "Got colour space %#x.\n", desc1.ColorSpace);
+                ok(desc1.RedPrimary[0] > desc1.GreenPrimary[0] && desc1.GreenPrimary[1] > desc1.RedPrimary[1]
+                        && desc1.GreenPrimary[1] > desc1.BluePrimary[1] && desc1.BluePrimary[1] > 0.0f
+                        && desc1.RedPrimary[0] < 1.0f && desc1.GreenPrimary[1] < 1.0f,
+                        "Got primaries {%.8e, %.8e}, {%.8e, %.8e}, {%.8e, %.8e}.\n",
+                        desc1.RedPrimary[0], desc1.RedPrimary[1], desc1.GreenPrimary[0],
+                        desc1.GreenPrimary[1], desc1.BluePrimary[0], desc1.BluePrimary[1]);
+                ok(desc1.WhitePoint[0] > 0.25f && desc1.WhitePoint[0] < 0.35f
+                        && desc1.WhitePoint[1] > 0.28f && desc1.WhitePoint[1] < 0.38f,
+                        "Got white point {%.8e, %.8e}.\n", desc1.WhitePoint[0], desc1.WhitePoint[1]);
+                ok(desc1.MinLuminance >= 0.0f && desc1.MinLuminance < desc1.MaxLuminance
+                        && desc1.MaxFullFrameLuminance > 0.0f
+                        && desc1.MaxFullFrameLuminance <= desc1.MaxLuminance,
+                        "Got luminance %.8e, %.8e, %.8e.\n", desc1.MinLuminance,
+                        desc1.MaxLuminance, desc1.MaxFullFrameLuminance);
+                IDXGIOutput6_Release(output6);
+            }
 
             IDXGIOutput_Release(output);
             refcount = get_refcount(adapter);

@@ -445,6 +445,7 @@ static void ddraw_destroy(struct ddraw *This)
 
     wined3d_mutex_lock();
     list_remove(&This->ddraw_list_entry);
+    ddraw_overlay_cleanup(This);
     wined3d_mutex_unlock();
 
     if (This->wined3d_swapchain)
@@ -5033,6 +5034,9 @@ static void CDECL device_parent_mode_changed(struct wined3d_device_parent *devic
     RECT *r;
 
     TRACE("device_parent %p.\n", device_parent);
+
+    /* The refresh rate that paces overlay presentation is queried again. */
+    ddraw->overlay_period = 0;
 
     if (!(ddraw->cooperative_level & DDSCL_EXCLUSIVE) || !ddraw->swapchain_window)
     {

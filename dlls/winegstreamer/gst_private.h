@@ -142,6 +142,8 @@ HRESULT mp3_sink_class_factory_create(IUnknown *outer, IUnknown **out);
 HRESULT mpeg4_sink_class_factory_create(IUnknown *outer, IUnknown **out);
 
 bool amt_from_wg_format(AM_MEDIA_TYPE *mt, const struct wg_format *format, bool wm);
+bool quality_is_jitter(const Quality *q, const AM_MEDIA_TYPE *mt,
+        unsigned int *late_reports, REFERENCE_TIME *last_late);
 bool amt_to_wg_format(const AM_MEDIA_TYPE *mt, struct wg_format *format);
 
 BOOL init_gstreamer(void);

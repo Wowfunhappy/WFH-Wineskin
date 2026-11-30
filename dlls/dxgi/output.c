@@ -213,8 +213,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_QueryInterface(IDXGIOutput6 *iface,
 {
     TRACE("iface %p, iid %s, object %p.\n", iface, debugstr_guid(iid), object);
 
-    /* Advanced color metadata is unavailable, so IDXGIOutput6 is not exposed. */
-    if (IsEqualGUID(iid, &IID_IDXGIOutput5)
+    if (IsEqualGUID(iid, &IID_IDXGIOutput6)
+            || IsEqualGUID(iid, &IID_IDXGIOutput5)
             || IsEqualGUID(iid, &IID_IDXGIOutput4)
             || IsEqualGUID(iid, &IID_IDXGIOutput3)
             || IsEqualGUID(iid, &IID_IDXGIOutput2)
@@ -620,7 +620,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_GetDesc1(IDXGIOutput6 *iface,
     struct wined3d_display_mode mode;
     HRESULT hr;
 
-    FIXME("iface %p, desc %p semi-stub!\n", iface, desc);
+    TRACE("iface %p, desc %p.\n", iface, desc);
 
     if (!desc)
         return E_INVALIDARG;
@@ -655,20 +655,22 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_GetDesc1(IDXGIOutput6 *iface,
     desc->Rotation = dxgi_mode_rotation_from_wined3d(rotation);
     desc->Monitor = wined3d_desc.monitor;
 
-    /* FIXME: fill this from monitor EDID */
-    desc->BitsPerColor = 0;
+    /* The monitor's EDID is not available; the description is that of a
+     * standard SDR display: sRGB / Rec. 709 primaries, a D65 white point,
+     * and luminance values typical of SDR desktop monitors. */
+    desc->BitsPerColor = mode.format_id == WINED3DFMT_R10G10B10A2_UNORM ? 10 : 8;
     desc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    desc->RedPrimary[0] = 0.f;
-    desc->RedPrimary[1] = 0.f;
-    desc->GreenPrimary[0] = 0.f;
-    desc->GreenPrimary[1] = 0.f;
-    desc->BluePrimary[0] = 0.f;
-    desc->BluePrimary[1] = 0.f;
-    desc->WhitePoint[0] = 0.f;
-    desc->WhitePoint[1] = 0.f;
-    desc->MinLuminance = 0.f;
-    desc->MaxLuminance = 0.f;
-    desc->MaxFullFrameLuminance = 0.f;
+    desc->RedPrimary[0] = 0.640f;
+    desc->RedPrimary[1] = 0.330f;
+    desc->GreenPrimary[0] = 0.300f;
+    desc->GreenPrimary[1] = 0.600f;
+    desc->BluePrimary[0] = 0.150f;
+    desc->BluePrimary[1] = 0.060f;
+    desc->WhitePoint[0] = 0.3127f;
+    desc->WhitePoint[1] = 0.3290f;
+    desc->MinLuminance = 0.5f;
+    desc->MaxLuminance = 270.0f;
+    desc->MaxFullFrameLuminance = 270.0f;
 
     return S_OK;
 }

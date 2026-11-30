@@ -287,6 +287,38 @@ static HRESULT send_sample_data(struct dsound_render *filter,
     return S_OK;
 }
 
+/* Whether the media type is a format DirectSound mixes. A PCM format block
+ * may be a PCMWAVEFORMAT, which has no cbSize field. Compressed formats such as
+ * MPEG audio are left to a decoder. */
+static BOOL dsound_render_format_is_mixable(const AM_MEDIA_TYPE *mt)
+{
+    const WAVEFORMATEX *format = (const WAVEFORMATEX *)mt->pbFormat;
+
+    if (!IsEqualGUID(&mt->formattype, &FORMAT_WaveFormatEx) || !format
+            || mt->cbFormat < sizeof(PCMWAVEFORMAT))
+        return FALSE;
+
+    switch (format->wFormatTag)
+    {
+        case WAVE_FORMAT_PCM:
+            return TRUE;
+        case WAVE_FORMAT_IEEE_FLOAT:
+            return mt->cbFormat >= sizeof(WAVEFORMATEX);
+        case WAVE_FORMAT_EXTENSIBLE:
+            return mt->cbFormat >= sizeof(WAVEFORMATEXTENSIBLE);
+        default:
+            return FALSE;
+    }
+}
+
+/* The cbSize of a format block, which a PCMWAVEFORMAT does not have. */
+static WORD dsound_render_format_extra_size(const AM_MEDIA_TYPE *mt)
+{
+    if (mt->cbFormat < sizeof(WAVEFORMATEX))
+        return 0;
+    return ((const WAVEFORMATEX *)mt->pbFormat)->cbSize;
+}
+
 static HRESULT configure_buffer(struct dsound_render *filter, IMediaSample *pSample)
 {
     HRESULT hr;
@@ -305,7 +337,7 @@ static HRESULT configure_buffer(struct dsound_render *filter, IMediaSample *pSam
             origfmt->nChannels == newfmt->nChannels &&
             origfmt->nBlockAlign == newfmt->nBlockAlign &&
             origfmt->wBitsPerSample == newfmt->wBitsPerSample &&
-            origfmt->cbSize ==  newfmt->cbSize)
+            dsound_render_format_extra_size(orig) == dsound_render_format_extra_size(amt))
         {
             if (origfmt->nSamplesPerSec != newfmt->nSamplesPerSec)
             {
@@ -467,17 +499,9 @@ static HRESULT dsound_render_sink_query_interface(struct strmbase_pin *iface, RE
 
 static HRESULT dsound_render_sink_query_accept(struct strmbase_pin *iface, const AM_MEDIA_TYPE * pmt)
 {
-    const WAVEFORMATEX *format;
-
     if (!IsEqualIID(&pmt->majortype, &MEDIATYPE_Audio))
         return S_FALSE;
-    if (!IsEqualGUID(&pmt->formattype, &FORMAT_WaveFormatEx)
-            || pmt->cbFormat < sizeof(WAVEFORMATEX) || !pmt->pbFormat)
-        return S_FALSE;
-
-    format = (const WAVEFORMATEX *)pmt->pbFormat;
-    if (format->wFormatTag != WAVE_FORMAT_PCM && format->wFormatTag != WAVE_FORMAT_IEEE_FLOAT
-            && format->wFormatTag != WAVE_FORMAT_EXTENSIBLE)
+    if (!dsound_render_format_is_mixable(pmt))
         return S_FALSE;
 
     return S_OK;
@@ -487,8 +511,16 @@ static HRESULT dsound_render_sink_connect(struct strmbase_sink *iface, IPin *pee
 {
     struct dsound_render *filter = impl_from_strmbase_pin(&iface->pin);
     const WAVEFORMATEX *format = (WAVEFORMATEX *)mt->pbFormat;
+    WAVEFORMATEX pcm_format;
     HRESULT hr = S_OK;
     DSBUFFERDESC buf_desc;
+
+    if (mt->cbFormat < sizeof(WAVEFORMATEX))
+    {
+        memcpy(&pcm_format, format, sizeof(PCMWAVEFORMAT));
+        pcm_format.cbSize = 0;
+        format = &pcm_format;
+    }
 
     filter->buf_size = format->nAvgBytesPerSec;
 

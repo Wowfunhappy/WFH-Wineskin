@@ -107,6 +107,8 @@ struct parser_source
 
     bool interpolate_timestamps;
     UINT64 prev_end_pts;
+    unsigned int qos_late_reports;
+    REFERENCE_TIME qos_last_late;
 };
 
 static inline struct parser *impl_from_strmbase_filter(struct strmbase_filter *iface)
@@ -2227,6 +2229,9 @@ static HRESULT WINAPI GST_QualityControl_Notify(IQualityControl *iface, IBaseFil
         return S_OK;
     }
 
+    if (quality_is_jitter(&q, &pin->pin.pin.mt, &pin->qos_late_reports, &pin->qos_last_late))
+        return S_OK;
+
     /* GST_QOS_TYPE_OVERFLOW is also used for buffers that arrive on time, but
      * DirectShow filters might use Famine, so check that there actually is an
      * underrun. */
@@ -2234,6 +2239,50 @@ static HRESULT WINAPI GST_QualityControl_Notify(IQualityControl *iface, IBaseFil
             1000.0 / q.Proportion, diff, timestamp);
 
     return S_OK;
+}
+
+/* A short or isolated report of lateness comes from a renderer that
+ * keeps up: amstream, for example, reports the time between a sample's start
+ * time and the completion of the application's update after every sample,
+ * mostly scheduling jitter of a few milliseconds. GStreamer video decoders treat
+ * the frames due before timestamp + 2 * lateness + frame duration as late and
+ * skip them, so passing a small positive lateness on costs the next frame, and
+ * an on-time report costs a frame whose timestamp repeats the reported one.
+ * Three consecutive reports more than one frame duration late reach the
+ * decoder, so a renderer that stays behind has it catch up. A renderer whose
+ * lateness falls by half a frame per report is catching up on its own. */
+bool quality_is_jitter(const Quality *q, const AM_MEDIA_TYPE *mt,
+        unsigned int *late_reports, REFERENCE_TIME *last_late)
+{
+    REFERENCE_TIME frame_duration = 0;
+
+    if ((IsEqualGUID(&mt->formattype, &FORMAT_VideoInfo) || IsEqualGUID(&mt->formattype, &FORMAT_MPEGVideo))
+            && mt->cbFormat >= sizeof(VIDEOINFOHEADER))
+        frame_duration = ((const VIDEOINFOHEADER *)mt->pbFormat)->AvgTimePerFrame;
+    else if ((IsEqualGUID(&mt->formattype, &FORMAT_VideoInfo2) || IsEqualGUID(&mt->formattype, &FORMAT_MPEG2Video))
+            && mt->cbFormat >= sizeof(VIDEOINFOHEADER2))
+        frame_duration = ((const VIDEOINFOHEADER2 *)mt->pbFormat)->AvgTimePerFrame;
+
+    if (frame_duration <= 0)
+        return false;
+
+    if (q->Late > frame_duration)
+    {
+        if (*late_reports && q->Late < *last_late && *last_late - q->Late >= frame_duration / 2)
+            *late_reports = 0;
+        *last_late = q->Late;
+        if (*late_reports < 3) ++*late_reports;
+        if (*late_reports >= 3) return false;
+    }
+    else
+    {
+        *late_reports = 0;
+        *last_late = q->Late;
+    }
+
+    TRACE("Ignoring lateness %s after %u consecutive reports; frame duration %s.\n",
+            debugstr_time(q->Late), *late_reports, debugstr_time(frame_duration));
+    return true;
 }
 
 static HRESULT WINAPI GST_QualityControl_SetSink(IQualityControl *iface, IQualityControl *tonotify)

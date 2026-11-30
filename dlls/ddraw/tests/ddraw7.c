@@ -13627,7 +13627,9 @@ static void test_offscreen_overlay(void)
     DDSURFACEDESC2 surface_desc;
     IDirectDraw7 *ddraw;
     HWND window;
+    unsigned int color;
     HRESULT hr;
+    DDBLTFX fx;
     HDC dc;
 
     window = create_window();
@@ -13680,10 +13682,29 @@ static void test_offscreen_overlay(void)
     hr = IDirectDraw7_CreateSurface(ddraw, &surface_desc, &offscreen, NULL);
     ok(SUCCEEDED(hr), "Failed to create surface, hr %#lx.\n",hr);
 
+    memset(&fx, 0, sizeof(fx));
+    fx.dwSize = sizeof(fx);
+    fx.dwFillColor = 0xf800;
+    hr = IDirectDrawSurface7_Blt(offscreen, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+    ok(hr == DD_OK, "Got unexpected hr %#lx.\n", hr);
+
     hr = IDirectDrawSurface7_UpdateOverlay(overlay, NULL, offscreen, NULL, DDOVER_SHOW, NULL);
     ok(SUCCEEDED(hr) || broken(hr == DDERR_OUTOFCAPS && dwm_enabled())
             || broken(hr == E_NOTIMPL && ddraw_is_vmware(ddraw)),
             "Failed to update overlay, hr %#lx.\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        /* The overlay is not part of the contents of the surface it is shown on. */
+        memset(&surface_desc, 0, sizeof(surface_desc));
+        surface_desc.dwSize = sizeof(surface_desc);
+        hr = IDirectDrawSurface7_Lock(overlay, NULL, &surface_desc, DDLOCK_WAIT, NULL);
+        ok(hr == DD_OK, "Got unexpected hr %#lx.\n", hr);
+        memset(surface_desc.lpSurface, 0x80, surface_desc.lPitch * surface_desc.dwHeight);
+        hr = IDirectDrawSurface7_Unlock(overlay, NULL);
+        ok(hr == DD_OK, "Got unexpected hr %#lx.\n", hr);
+        color = get_surface_color(offscreen, 32, 32);
+        ok(color == 0x0000f800, "Got unexpected color 0x%08x.\n", color);
+    }
 
     /* Try to overlay the primary with a non-overlay surface. */
     hr = IDirectDrawSurface7_UpdateOverlay(offscreen, NULL, primary, NULL, DDOVER_SHOW, NULL);
@@ -13707,6 +13728,7 @@ static void test_overlay_rect(void)
     IDirectDraw7 *ddraw;
     LONG pos_x, pos_y;
     HRESULT hr, hr2;
+    DDOVERLAYFX fx;
     HWND window;
     HDC dc;
 
@@ -13748,6 +13770,21 @@ static void test_overlay_rect(void)
      * used. This is not true in Windows Vista and earlier, but changed in
      * Windows 7. */
     hr = IDirectDrawSurface7_UpdateOverlay(overlay, NULL, primary, &rect, DDOVER_SHOW, NULL);
+    ok(SUCCEEDED(hr), "Failed to update overlay, hr %#lx.\n", hr);
+
+    /* Writing a visible overlay succeeds, as does showing it with a destination colour key. */
+    memset(&surface_desc, 0, sizeof(surface_desc));
+    surface_desc.dwSize = sizeof(surface_desc);
+    hr = IDirectDrawSurface7_Lock(overlay, NULL, &surface_desc, DDLOCK_WAIT, NULL);
+    ok(hr == DD_OK, "Got unexpected hr %#lx.\n", hr);
+    memset(surface_desc.lpSurface, 0x80, surface_desc.lPitch * surface_desc.dwHeight);
+    hr = IDirectDrawSurface7_Unlock(overlay, NULL);
+    ok(hr == DD_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = IDirectDrawSurface7_UpdateOverlay(overlay, NULL, primary, &rect, DDOVER_SHOW | DDOVER_KEYDESTOVERRIDE, NULL);
+    ok(hr == DDERR_INVALIDPARAMS, "Got unexpected hr %#lx.\n", hr);
+    memset(&fx, 0, sizeof(fx));
+    fx.dwSize = sizeof(fx);
+    hr = IDirectDrawSurface7_UpdateOverlay(overlay, NULL, primary, &rect, DDOVER_SHOW | DDOVER_KEYDESTOVERRIDE, &fx);
     ok(SUCCEEDED(hr), "Failed to update overlay, hr %#lx.\n", hr);
     hr = IDirectDrawSurface7_UpdateOverlay(overlay, NULL, primary, NULL, DDOVER_HIDE, NULL);
     ok(SUCCEEDED(hr), "Failed to update overlay, hr %#lx.\n", hr);

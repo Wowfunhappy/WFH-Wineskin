@@ -66,6 +66,611 @@ static BOOL ddraw_gdi_is_front(struct ddraw *ddraw)
     return surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE;
 }
 
+/* Whether ddraw output can go to the screen through the swapchain; see
+ * ddraw_surface_update_frontbuffer(). */
+static BOOL ddraw_controls_frontbuffer(struct ddraw *ddraw)
+{
+    return ddraw->swapchain_window && (!(ddraw->cooperative_level & DDSCL_EXCLUSIVE)
+            || ddraw->swapchain_window == GetForegroundWindow() || ddraw_gdi_is_front(ddraw));
+}
+
+/* Hardware overlays are scanned out by the display over the primary surface;
+ * neither the primary's nor any other surface's contents include them. They
+ * are emulated by compositing the primary and its visible overlays into
+ * ddraw->overlay_frame, which is shown in place of the primary.
+ * ddraw->overlay_damage is the part of the primary whose composition is not
+ * shown yet. Damage from overlay updates is shown at most once per display
+ * refresh, like a scanout that latches the overlay at each refresh; the
+ * pacer thread shows damage that arrives earlier when the refresh is due. */
+
+#define DDRAW_OVERLAY_DST_KEY (DDOVER_KEYDEST | DDOVER_KEYDESTOVERRIDE)
+#define DDRAW_OVERLAY_SRC_KEY (DDOVER_KEYSRC | DDOVER_KEYSRCOVERRIDE)
+
+struct ddraw_overlay_pacer
+{
+    LONG refcount;
+    HMODULE module;
+    HANDLE event;
+    /* The following fields are protected by the wined3d mutex. The ddraw
+     * object is NULL once it is destroyed, which ends the thread. */
+    struct ddraw *ddraw;
+    BOOL armed;
+    LONGLONG due;
+};
+
+static void ddraw_overlay_flush(struct ddraw *ddraw, unsigned int swap_interval);
+
+static void ddraw_overlay_pacer_release(struct ddraw_overlay_pacer *pacer)
+{
+    if (InterlockedDecrement(&pacer->refcount))
+        return;
+    CloseHandle(pacer->event);
+    free(pacer);
+}
+
+static DWORD WINAPI ddraw_overlay_pacer_thread(void *arg)
+{
+    struct ddraw_overlay_pacer *pacer = arg;
+    HMODULE module = pacer->module;
+    DWORD timeout = INFINITE;
+    LARGE_INTEGER now, frequency;
+    struct ddraw *ddraw;
+
+    QueryPerformanceFrequency(&frequency);
+    for (;;)
+    {
+        WaitForSingleObject(pacer->event, timeout);
+
+        wined3d_mutex_lock();
+        if (!(ddraw = pacer->ddraw))
+        {
+            wined3d_mutex_unlock();
+            break;
+        }
+        timeout = INFINITE;
+        if (pacer->armed)
+        {
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart >= pacer->due)
+            {
+                pacer->armed = FALSE;
+                ddraw_overlay_flush(ddraw, 0);
+            }
+            else
+            {
+                timeout = (pacer->due - now.QuadPart) * 1000 / frequency.QuadPart + 1;
+            }
+        }
+        wined3d_mutex_unlock();
+    }
+
+    ddraw_overlay_pacer_release(pacer);
+    FreeLibraryAndExitThread(module, 0);
+}
+
+static struct ddraw_overlay_pacer *ddraw_overlay_pacer_create(struct ddraw *ddraw)
+{
+    struct ddraw_overlay_pacer *pacer;
+    HANDLE thread;
+
+    if (!(pacer = calloc(1, sizeof(*pacer))))
+        return NULL;
+    if (!(pacer->event = CreateEventW(NULL, FALSE, FALSE, NULL)))
+    {
+        free(pacer);
+        return NULL;
+    }
+    /* The thread keeps ddraw.dll loaded until it has ended. */
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            (const WCHAR *)ddraw_overlay_pacer_thread, &pacer->module))
+    {
+        CloseHandle(pacer->event);
+        free(pacer);
+        return NULL;
+    }
+    pacer->refcount = 2;
+    pacer->ddraw = ddraw;
+    if (!(thread = CreateThread(NULL, 0, ddraw_overlay_pacer_thread, pacer, 0, NULL)))
+    {
+        WARN("Failed to create the overlay pacer thread, error %lu.\n", GetLastError());
+        FreeLibrary(pacer->module);
+        CloseHandle(pacer->event);
+        free(pacer);
+        return NULL;
+    }
+    CloseHandle(thread);
+
+    return pacer;
+}
+
+void ddraw_overlay_cleanup(struct ddraw *ddraw)
+{
+    struct ddraw_overlay_pacer *pacer;
+
+    if ((pacer = ddraw->overlay_pacer))
+    {
+        ddraw->overlay_pacer = NULL;
+        pacer->ddraw = NULL;
+        SetEvent(pacer->event);
+        ddraw_overlay_pacer_release(pacer);
+    }
+    if (ddraw->overlay_frame)
+    {
+        wined3d_texture_decref(ddraw->overlay_frame);
+        ddraw->overlay_frame = NULL;
+    }
+    if (ddraw->overlay_scratch)
+    {
+        wined3d_texture_decref(ddraw->overlay_scratch);
+        ddraw->overlay_scratch = NULL;
+    }
+    SetRectEmpty(&ddraw->overlay_damage);
+}
+
+/* The overlay's source rectangle scaled to its destination rectangle, cut to the
+ * part of the destination surface it covers. */
+static BOOL ddraw_overlay_get_rects(const struct ddraw_surface *overlay, RECT *src_rect, RECT *dst_rect)
+{
+    const RECT *src = &overlay->overlay_src_rect, *dst = &overlay->overlay_dst_rect;
+    const struct ddraw_surface *dst_surface = overlay->overlay_dst;
+    LONG src_w, src_h, dst_w, dst_h;
+    RECT bounds;
+
+    SetRect(&bounds, 0, 0, dst_surface->surface_desc.dwWidth, dst_surface->surface_desc.dwHeight);
+    if (IsRectEmpty(src) || !IntersectRect(dst_rect, dst, &bounds))
+        return FALSE;
+
+    src_w = src->right - src->left;
+    src_h = src->bottom - src->top;
+    dst_w = dst->right - dst->left;
+    dst_h = dst->bottom - dst->top;
+    src_rect->left = src->left + MulDiv(dst_rect->left - dst->left, src_w, dst_w);
+    src_rect->top = src->top + MulDiv(dst_rect->top - dst->top, src_h, dst_h);
+    src_rect->right = src->right - MulDiv(dst->right - dst_rect->right, src_w, dst_w);
+    src_rect->bottom = src->bottom - MulDiv(dst->bottom - dst_rect->bottom, src_h, dst_h);
+
+    return !IsRectEmpty(src_rect);
+}
+
+static BOOL ddraw_overlay_get_dst_key(const struct ddraw_surface *overlay, DDCOLORKEY *key)
+{
+    const struct ddraw_surface *dst_surface = overlay->overlay_dst;
+
+    if (overlay->overlay_flags & DDOVER_KEYDESTOVERRIDE)
+    {
+        *key = overlay->overlay_dst_key;
+        return TRUE;
+    }
+    if ((overlay->overlay_flags & DDOVER_KEYDEST) && (dst_surface->surface_desc.dwFlags & DDSD_CKDESTOVERLAY))
+    {
+        *key = dst_surface->surface_desc.ddckCKDestOverlay;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL ddraw_overlay_get_src_key(const struct ddraw_surface *overlay, DDCOLORKEY *key)
+{
+    if (overlay->overlay_flags & DDOVER_KEYSRCOVERRIDE)
+    {
+        *key = overlay->overlay_src_key;
+        return TRUE;
+    }
+    if ((overlay->overlay_flags & DDOVER_KEYSRC) && (overlay->surface_desc.dwFlags & DDSD_CKSRCOVERLAY))
+    {
+        *key = overlay->surface_desc.ddckCKSrcOverlay;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* A texture of the primary's size and format. S_FALSE means it was created. */
+static HRESULT ddraw_overlay_prepare_texture(struct ddraw_surface *primary, struct wined3d_texture **texture)
+{
+    struct wined3d_resource_desc desc, current;
+    HRESULT hr;
+
+    wined3d_resource_get_desc(wined3d_texture_get_resource(primary->wined3d_texture), &desc);
+    if (*texture)
+    {
+        wined3d_resource_get_desc(wined3d_texture_get_resource(*texture), &current);
+        if (current.format == desc.format && current.width == desc.width && current.height == desc.height)
+            return DD_OK;
+        wined3d_texture_decref(*texture);
+        *texture = NULL;
+    }
+
+    desc.multisample_type = WINED3D_MULTISAMPLE_NONE;
+    desc.multisample_quality = 0;
+    desc.usage = 0;
+    desc.bind_flags = WINED3D_BIND_SHADER_RESOURCE | WINED3D_BIND_RENDER_TARGET;
+    desc.access = WINED3D_RESOURCE_ACCESS_GPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
+    desc.depth = 1;
+    desc.size = 0;
+
+    if (FAILED(hr = wined3d_texture_create(primary->ddraw->wined3d_device, &desc, 1, 1,
+            WINED3D_TEXTURE_CREATE_GET_DC_LENIENT, NULL, NULL, &ddraw_null_wined3d_parent_ops, texture)))
+        return hr;
+    return S_FALSE;
+}
+
+/* Destination colour keying: the overlay's pixels in "scratch" replace the
+ * frame's pixels where the primary's pixel matches the key. */
+static HRESULT ddraw_overlay_merge_dst_key(struct ddraw_surface *primary, struct wined3d_texture *scratch,
+        const RECT *rect, const DDCOLORKEY *key)
+{
+    const DDPIXELFORMAT *format = &primary->surface_desc.ddpfPixelFormat;
+    struct wined3d_box box = {rect->left, rect->top, rect->right, rect->bottom, 0, 1};
+    struct wined3d_resource *primary_resource, *scratch_resource, *frame_resource;
+    struct wined3d_map_desc primary_map, scratch_map, frame_map;
+    unsigned int byte_count, width, height, x, y, i;
+    DWORD mask, low, high, pixel;
+    const BYTE *p, *s;
+    HRESULT hr;
+    BYTE *f;
+
+    byte_count = (format->dwRGBBitCount + 7) / 8;
+    if (format->dwFlags & DDPF_FOURCC || !byte_count || byte_count > 4)
+    {
+        FIXME("Destination colour keys on primaries with format flags %#lx and %lu bits are not implemented.\n",
+                format->dwFlags, format->dwRGBBitCount);
+        return E_NOTIMPL;
+    }
+    if (format_is_paletteindexed(format))
+        mask = 0xff;
+    else
+        mask = format->dwRBitMask | format->dwGBitMask | format->dwBBitMask;
+    low = key->dwColorSpaceLowValue & mask;
+    high = max(key->dwColorSpaceHighValue & mask, low);
+
+    primary_resource = wined3d_texture_get_resource(ddraw_surface_get_default_texture(primary, DDRAW_SURFACE_READ));
+    scratch_resource = wined3d_texture_get_resource(scratch);
+    frame_resource = wined3d_texture_get_resource(primary->ddraw->overlay_frame);
+
+    if (FAILED(hr = wined3d_resource_map(primary_resource, primary->sub_resource_idx,
+            &primary_map, &box, WINED3D_MAP_READ)))
+        return hr;
+    if (FAILED(hr = wined3d_resource_map(scratch_resource, 0, &scratch_map, &box, WINED3D_MAP_READ)))
+    {
+        wined3d_resource_unmap(primary_resource, primary->sub_resource_idx);
+        return hr;
+    }
+    if (FAILED(hr = wined3d_resource_map(frame_resource, 0, &frame_map, &box,
+            WINED3D_MAP_READ | WINED3D_MAP_WRITE)))
+    {
+        wined3d_resource_unmap(scratch_resource, 0);
+        wined3d_resource_unmap(primary_resource, primary->sub_resource_idx);
+        return hr;
+    }
+
+    width = rect->right - rect->left;
+    height = rect->bottom - rect->top;
+    for (y = 0; y < height; ++y)
+    {
+        p = (const BYTE *)primary_map.data + y * primary_map.row_pitch;
+        s = (const BYTE *)scratch_map.data + y * scratch_map.row_pitch;
+        f = (BYTE *)frame_map.data + y * frame_map.row_pitch;
+        for (x = 0; x < width; ++x)
+        {
+            for (i = 0, pixel = 0; i < byte_count; ++i)
+                pixel |= p[i] << (i * 8);
+            pixel &= mask;
+            if (pixel >= low && pixel <= high)
+                memcpy(f, s, byte_count);
+            p += byte_count;
+            s += byte_count;
+            f += byte_count;
+        }
+    }
+
+    wined3d_resource_unmap(frame_resource, 0);
+    wined3d_resource_unmap(scratch_resource, 0);
+    wined3d_resource_unmap(primary_resource, primary->sub_resource_idx);
+
+    return DD_OK;
+}
+
+static HRESULT ddraw_overlay_draw(struct ddraw_surface *primary, struct ddraw_surface *overlay,
+        const RECT *src_rect, const RECT *dst_rect)
+{
+    enum wined3d_texture_filter_type filter = WINED3D_TEXF_LINEAR;
+    struct wined3d_device_context *context = primary->ddraw->immediate_context;
+    struct wined3d_texture *src_texture, *dst_texture;
+    struct ddraw *ddraw = primary->ddraw;
+    struct wined3d_blt_fx fx = {0};
+    unsigned int flags = 0;
+    DDCOLORKEY key;
+    HRESULT hr;
+
+    if (ddraw_overlay_get_src_key(overlay, &key))
+    {
+        fx.src_color_key.color_space_low_value = key.dwColorSpaceLowValue;
+        fx.src_color_key.color_space_high_value = max(key.dwColorSpaceHighValue, key.dwColorSpaceLowValue);
+        flags |= WINED3D_BLT_SRC_CKEY_OVERRIDE;
+        filter = WINED3D_TEXF_POINT;
+    }
+    if (overlay->overlay_fx & (DDOVERFX_MIRRORLEFTRIGHT | DDOVERFX_MIRRORUPDOWN))
+    {
+        if (overlay->overlay_fx & DDOVERFX_MIRRORLEFTRIGHT)
+            fx.fx |= WINEDDBLTFX_MIRRORLEFTRIGHT;
+        if (overlay->overlay_fx & DDOVERFX_MIRRORUPDOWN)
+            fx.fx |= WINEDDBLTFX_MIRRORUPDOWN;
+        flags |= WINED3D_BLT_FX;
+    }
+
+    src_texture = ddraw_surface_get_any_texture(overlay, DDRAW_SURFACE_READ);
+    if (!ddraw_overlay_get_dst_key(overlay, &key))
+        return wined3d_device_context_blt(context, ddraw->overlay_frame, 0, dst_rect,
+                src_texture, overlay->sub_resource_idx, src_rect, flags, flags ? &fx : NULL, filter);
+
+    if (FAILED(hr = ddraw_overlay_prepare_texture(primary, &ddraw->overlay_scratch)))
+        return hr;
+    dst_texture = ddraw->overlay_scratch;
+    /* Where the source key hides the overlay, the primary shows through. */
+    if ((flags & WINED3D_BLT_SRC_CKEY_OVERRIDE) && FAILED(hr = wined3d_device_context_blt(context,
+            dst_texture, 0, dst_rect, ddraw_surface_get_any_texture(primary, DDRAW_SURFACE_READ),
+            primary->sub_resource_idx, dst_rect, 0, NULL, WINED3D_TEXF_POINT)))
+        return hr;
+    if (FAILED(hr = wined3d_device_context_blt(context, dst_texture, 0, dst_rect,
+            src_texture, overlay->sub_resource_idx, src_rect, flags, flags ? &fx : NULL, filter)))
+        return hr;
+
+    return ddraw_overlay_merge_dst_key(primary, dst_texture, dst_rect, &key);
+}
+
+/* Composites "rect" of the primary with the visible overlays into the frame.
+ * The rectangle grows to cover the overlays it touches, since each overlay is
+ * scaled as a whole. */
+static HRESULT ddraw_overlay_compose(struct ddraw_surface *primary, RECT *rect)
+{
+    struct ddraw *ddraw = primary->ddraw;
+    struct ddraw_surface *overlay, *base = NULL;
+    RECT src_rect, dst_rect, bounds, overlap;
+    BOOL grown, draw;
+    HRESULT hr;
+
+    if (FAILED(hr = ddraw_overlay_prepare_texture(primary, &ddraw->overlay_frame)))
+        return hr;
+    if (hr == S_FALSE)
+        ddraw->overlay_frame_valid = FALSE;
+    SetRect(&bounds, 0, 0, primary->surface_desc.dwWidth, primary->surface_desc.dwHeight);
+    if (!ddraw->overlay_frame_valid)
+        *rect = bounds;
+    else if (!IntersectRect(rect, rect, &bounds))
+        return DD_OK;
+
+    do
+    {
+        grown = FALSE;
+        LIST_FOR_EACH_ENTRY(overlay, &primary->overlays, struct ddraw_surface, overlay_entry)
+        {
+            if (!ddraw_overlay_get_rects(overlay, &src_rect, &dst_rect))
+                continue;
+            if (!IntersectRect(&overlap, rect, &dst_rect) || EqualRect(&overlap, &dst_rect))
+                continue;
+            UnionRect(rect, rect, &dst_rect);
+            grown = TRUE;
+        }
+    } while (grown);
+
+    /* An overlay without colour keys hides everything below it. */
+    LIST_FOR_EACH_ENTRY(overlay, &primary->overlays, struct ddraw_surface, overlay_entry)
+    {
+        if (overlay->overlay_flags & (DDRAW_OVERLAY_DST_KEY | DDRAW_OVERLAY_SRC_KEY))
+            continue;
+        if (ddraw_overlay_get_rects(overlay, &src_rect, &dst_rect)
+                && IntersectRect(&overlap, rect, &dst_rect) && EqualRect(&overlap, rect))
+            base = overlay;
+    }
+
+    if (!base && FAILED(hr = wined3d_device_context_blt(ddraw->immediate_context, ddraw->overlay_frame, 0, rect,
+            ddraw_surface_get_any_texture(primary, DDRAW_SURFACE_READ), primary->sub_resource_idx, rect,
+            0, NULL, WINED3D_TEXF_POINT)))
+        return hr;
+
+    draw = !base;
+    LIST_FOR_EACH_ENTRY(overlay, &primary->overlays, struct ddraw_surface, overlay_entry)
+    {
+        if (overlay == base)
+            draw = TRUE;
+        if (!draw || !ddraw_overlay_get_rects(overlay, &src_rect, &dst_rect)
+                || !IntersectRect(&overlap, rect, &dst_rect))
+            continue;
+        if (FAILED(hr = ddraw_overlay_draw(primary, overlay, &src_rect, &dst_rect)))
+            return hr;
+    }
+
+    ddraw->overlay_frame_valid = TRUE;
+    return DD_OK;
+}
+
+/* Shows "rect" of the frame. A frame shown through the swapchain's back buffer
+ * is presented whole, as the scanout of a primary with overlays is. */
+static HRESULT ddraw_overlay_show(struct ddraw_surface *primary, const RECT *rect, unsigned int swap_interval)
+{
+    struct ddraw *ddraw = primary->ddraw;
+    struct wined3d_texture *frame = ddraw->overlay_frame;
+    struct wined3d_swapchain_desc swapchain_desc;
+    struct wined3d_resource_desc back_buffer_desc;
+    struct wined3d_texture *back_buffer;
+    HDC frame_dc, screen_dc;
+    RECT frame_rect;
+    HRESULT hr;
+    BOOL ret;
+
+    if (ddraw_controls_frontbuffer(ddraw))
+    {
+        wined3d_swapchain_get_desc(ddraw->wined3d_swapchain, &swapchain_desc);
+        if (!swap_interval && swapchain_desc.windowed)
+            return wined3d_device_context_blt(ddraw->immediate_context,
+                    wined3d_swapchain_get_front_buffer(ddraw->wined3d_swapchain), 0, rect,
+                    frame, 0, rect, 0, NULL, WINED3D_TEXF_POINT);
+
+        back_buffer = wined3d_swapchain_get_back_buffer(ddraw->wined3d_swapchain, 0);
+        wined3d_resource_get_desc(wined3d_texture_get_resource(back_buffer), &back_buffer_desc);
+        SetRect(&frame_rect, 0, 0, min(primary->surface_desc.dwWidth, back_buffer_desc.width),
+                min(primary->surface_desc.dwHeight, back_buffer_desc.height));
+        if (FAILED(hr = wined3d_device_context_blt(ddraw->immediate_context, back_buffer, 0, &frame_rect,
+                frame, 0, &frame_rect, 0, NULL, WINED3D_TEXF_POINT)))
+            return hr;
+        hr = wined3d_swapchain_present(ddraw->wined3d_swapchain, &frame_rect, &frame_rect, NULL, swap_interval, 0);
+        ddraw->flags |= DDRAW_SWAPPED;
+        return hr;
+    }
+
+    if (FAILED(hr = wined3d_texture_get_dc(frame, 0, &frame_dc)))
+        return hr;
+    if (primary->palette)
+        wined3d_palette_apply_to_dc(primary->palette->wined3d_palette, frame_dc);
+    if (!(screen_dc = GetDC(NULL)))
+    {
+        wined3d_texture_release_dc(frame, 0, frame_dc);
+        return E_FAIL;
+    }
+    ret = BitBlt(screen_dc, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
+            frame_dc, rect->left, rect->top, SRCCOPY);
+    ReleaseDC(NULL, screen_dc);
+    wined3d_texture_release_dc(frame, 0, frame_dc);
+
+    return ret ? DD_OK : E_FAIL;
+}
+
+/* Shows the damaged part of the primary. Composition errors are not the
+ * result of the call that caused the damage. */
+static void ddraw_overlay_flush(struct ddraw *ddraw, unsigned int swap_interval)
+{
+    struct ddraw_surface *primary = ddraw->primary;
+    LARGE_INTEGER now;
+    RECT rect;
+    HRESULT hr;
+
+    if (IsRectEmpty(&ddraw->overlay_damage))
+        return;
+    if (!primary)
+    {
+        SetRectEmpty(&ddraw->overlay_damage);
+        return;
+    }
+
+    rect = ddraw->overlay_damage;
+    if (list_empty(&primary->overlays))
+    {
+        SetRectEmpty(&ddraw->overlay_damage);
+        if (FAILED(hr = ddraw_surface_update_frontbuffer(primary, &rect, FALSE, swap_interval)))
+            WARN("Failed to update the front buffer, hr %#lx.\n", hr);
+        if (ddraw->overlay_frame)
+        {
+            wined3d_texture_decref(ddraw->overlay_frame);
+            ddraw->overlay_frame = NULL;
+        }
+        if (ddraw->overlay_scratch)
+        {
+            wined3d_texture_decref(ddraw->overlay_scratch);
+            ddraw->overlay_scratch = NULL;
+        }
+        ddraw->overlay_frame_valid = FALSE;
+        return;
+    }
+
+    /* A surface that is locked or has a DC can't be read; its unlock or
+     * ReleaseDC() shows the damage. */
+    if ((hr = ddraw_overlay_compose(primary, &rect)) == WINEDDERR_SURFACEBUSY)
+    {
+        TRACE("A surface is busy; %s is shown later.\n", wine_dbgstr_rect(&ddraw->overlay_damage));
+        return;
+    }
+    TRACE("Showing %s of primary %p, swap interval %u.\n", wine_dbgstr_rect(&rect), primary, swap_interval);
+    SetRectEmpty(&ddraw->overlay_damage);
+    if (FAILED(hr))
+    {
+        WARN("Failed to composite the primary with its overlays, hr %#lx.\n", hr);
+        return;
+    }
+    if (FAILED(hr = ddraw_overlay_show(primary, &rect, swap_interval)))
+        WARN("Failed to show the primary with its overlays, hr %#lx.\n", hr);
+
+    QueryPerformanceCounter(&now);
+    ddraw->overlay_present_time = now.QuadPart;
+}
+
+/* Shows the damage now, or when the display's next refresh is due. */
+static void ddraw_overlay_schedule(struct ddraw *ddraw)
+{
+    struct ddraw_overlay_pacer *pacer;
+    struct wined3d_display_mode mode;
+    LARGE_INTEGER now, frequency;
+
+    if (IsRectEmpty(&ddraw->overlay_damage))
+        return;
+
+    QueryPerformanceCounter(&now);
+    if (!ddraw->overlay_period)
+    {
+        QueryPerformanceFrequency(&frequency);
+        if (FAILED(wined3d_output_get_display_mode(ddraw->wined3d_output, &mode, NULL)) || !mode.refresh_rate)
+            mode.refresh_rate = 60;
+        ddraw->overlay_period = frequency.QuadPart / mode.refresh_rate;
+    }
+
+    if (now.QuadPart - ddraw->overlay_present_time >= ddraw->overlay_period
+            || (!ddraw->overlay_pacer && !(ddraw->overlay_pacer = ddraw_overlay_pacer_create(ddraw))))
+    {
+        ddraw_overlay_flush(ddraw, 0);
+        return;
+    }
+
+    pacer = ddraw->overlay_pacer;
+    if (!pacer->armed)
+    {
+        pacer->armed = TRUE;
+        pacer->due = ddraw->overlay_present_time + ddraw->overlay_period;
+        SetEvent(pacer->event);
+    }
+}
+
+static void ddraw_overlay_add_damage(struct ddraw *ddraw, const RECT *rect)
+{
+    UnionRect(&ddraw->overlay_damage, &ddraw->overlay_damage, rect);
+}
+
+/* What the visible overlay "surface" shows changed, in "rect" of the surface
+ * if it is not NULL. */
+static void ddraw_surface_overlay_changed(struct ddraw_surface *surface, const RECT *rect)
+{
+    struct ddraw_surface *dst_surface = surface->overlay_dst;
+    RECT src_rect, dst_rect;
+
+    if (!dst_surface || !(dst_surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE))
+        return;
+    if (!ddraw_overlay_get_rects(surface, &src_rect, &dst_rect))
+        return;
+    if (rect && !IntersectRect(&src_rect, &src_rect, rect))
+        return;
+
+    ddraw_overlay_add_damage(dst_surface->ddraw, &dst_rect);
+    ddraw_overlay_schedule(dst_surface->ddraw);
+}
+
+/* Records the area of the destination covered by the overlay as damaged. */
+static void ddraw_surface_overlay_damage(struct ddraw_surface *surface)
+{
+    struct ddraw_surface *dst_surface = surface->overlay_dst;
+    RECT src_rect, dst_rect;
+
+    if (dst_surface && dst_surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE
+            && ddraw_overlay_get_rects(surface, &src_rect, &dst_rect))
+        ddraw_overlay_add_damage(dst_surface->ddraw, &dst_rect);
+}
+
+static void ddraw_surface_overlay_hide(struct ddraw_surface *surface)
+{
+    if (!surface->overlay_dst)
+        return;
+    ddraw_surface_overlay_damage(surface);
+    list_remove(&surface->overlay_entry);
+    surface->overlay_dst = NULL;
+}
+
 /* This is slow, of course. Also, in case of locks, we can't prevent other
  * applications from drawing to the screen while we've locked the frontbuffer.
  * We'd like to do this in wined3d instead, but for that to work wined3d needs
@@ -83,6 +688,24 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
 
     TRACE("surface %p, rect %s, read %#x, swap_interval %u.\n",
             surface, wine_dbgstr_rect(rect), read, swap_interval);
+
+    if (!list_empty(&surface->overlays))
+    {
+        /* What the screen shows includes the overlays, which are not part of
+         * the primary. */
+        if (read)
+            return DD_OK;
+
+        SetRect(&r, 0, 0, surface->surface_desc.dwWidth, surface->surface_desc.dwHeight);
+        if (rect)
+            IntersectRect(&r, &r, rect);
+        ddraw_overlay_add_damage(ddraw, &r);
+        if (swap_interval)
+            ddraw_overlay_flush(ddraw, swap_interval);
+        else
+            ddraw_overlay_schedule(ddraw);
+        return DD_OK;
+    }
 
     if (ddraw->flags & DDRAW_SWAPPED && !read)
     {
@@ -143,8 +766,7 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
      * frame, which means that the GDI drawing can only work correctly 50% of
      * the time. Testing the game Windows 98 shows this exact behaviour; the
      * buttons often fail to highlight correctly when you mouse over them. */
-    if (ddraw->swapchain_window && (!(ddraw->cooperative_level & DDSCL_EXCLUSIVE)
-            || ddraw->swapchain_window == GetForegroundWindow() || ddraw_gdi_is_front(ddraw)))
+    if (ddraw_controls_frontbuffer(ddraw))
     {
         /* Nothing to do, we control the frontbuffer, or at least the parts we
          * care about. */
@@ -201,45 +823,6 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
     }
 
     return DD_OK;
-}
-
-static HRESULT ddraw_surface_present_overlay(struct ddraw_surface *surface)
-{
-    struct ddraw_surface *dst = surface->overlay_dst;
-    struct wined3d_texture *back_buffer;
-    RECT primary_rect;
-    HRESULT hr;
-
-    if (!dst)
-        return DD_OK;
-
-    if (dst->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
-    {
-        SetRect(&primary_rect, 0, 0, dst->surface_desc.dwWidth, dst->surface_desc.dwHeight);
-        back_buffer = wined3d_swapchain_get_back_buffer(surface->ddraw->wined3d_swapchain, 0);
-        hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
-                back_buffer, 0, &primary_rect,
-                ddraw_surface_get_any_texture(dst, DDRAW_SURFACE_READ), dst->sub_resource_idx,
-                &primary_rect, WINED3D_BLT_SYNCHRONOUS, NULL, WINED3D_TEXF_POINT);
-        if (SUCCEEDED(hr))
-            hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
-                    back_buffer, 0, &surface->overlay_dst_rect,
-                    ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ), surface->sub_resource_idx,
-                    &surface->overlay_src_rect, WINED3D_BLT_SYNCHRONOUS, NULL, WINED3D_TEXF_LINEAR);
-        if (SUCCEEDED(hr))
-            hr = wined3d_swapchain_present(surface->ddraw->wined3d_swapchain,
-                    &primary_rect, &primary_rect, NULL, WINED3D_SWAP_INTERVAL_IMMEDIATE, 0);
-    }
-    else
-    {
-        hr = wined3d_device_context_blt(surface->ddraw->immediate_context,
-                ddraw_surface_get_any_texture(dst, DDRAW_SURFACE_WRITE), dst->sub_resource_idx,
-                &surface->overlay_dst_rect, ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ),
-                surface->sub_resource_idx, &surface->overlay_src_rect, WINED3D_BLT_SYNCHRONOUS,
-                NULL, WINED3D_TEXF_LINEAR);
-    }
-
-    return hr;
 }
 
 /*****************************************************************************
@@ -623,7 +1206,7 @@ static HRESULT ddraw_surface_set_palette(struct ddraw_surface *surface, IDirectD
 
 static void ddraw_surface_cleanup(struct ddraw_surface *surface)
 {
-    struct ddraw_surface *surf;
+    struct ddraw_surface *surf, *cursor, *overlay_dst;
     UINT i;
 
     TRACE("surface %p.\n", surface);
@@ -632,10 +1215,22 @@ static void ddraw_surface_cleanup(struct ddraw_surface *surface)
      * is destroyed. */
     ddraw_surface_set_palette(surface, NULL);
 
-    LIST_FOR_EACH_ENTRY(surf, &surface->ddraw->surface_list, struct ddraw_surface, surface_list_entry)
+    /* Overlays shown on the surface are hidden with it. */
+    LIST_FOR_EACH_ENTRY_SAFE(surf, cursor, &surface->overlays, struct ddraw_surface, overlay_entry)
     {
-        if (surf->overlay_dst == surface)
-            surf->overlay_dst = NULL;
+        list_remove(&surf->overlay_entry);
+        surf->overlay_dst = NULL;
+    }
+    if (surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
+    {
+        SetRectEmpty(&surface->ddraw->overlay_damage);
+        surface->ddraw->overlay_frame_valid = FALSE;
+    }
+    /* A visible overlay is hidden, and what it covered is shown without it. */
+    if ((overlay_dst = surface->overlay_dst))
+    {
+        ddraw_surface_overlay_hide(surface);
+        ddraw_overlay_schedule(overlay_dst->ddraw);
     }
 
     /* Loop through all complex attached surfaces and destroy them.
@@ -1350,7 +1945,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_Unlock(IDirectDrawSurface
     hr = wined3d_resource_unmap(wined3d_texture_get_resource
             (ddraw_surface_get_default_texture(surface, 0)), surface->sub_resource_idx);
     if (SUCCEEDED(hr))
-        hr = ddraw_surface_present_overlay(surface);
+        ddraw_surface_overlay_changed(surface, NULL);
     if (SUCCEEDED(hr) && surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
         hr = ddraw_surface_update_frontbuffer(surface, &surface->ddraw->primary_lock, FALSE, 0);
     wined3d_mutex_unlock();
@@ -1558,9 +2153,15 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_Flip(IDirectDrawSurface *
     }
 
     if (dst_impl->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
+    {
         hr = ddraw_surface_update_frontbuffer(dst_impl, NULL, FALSE, ddraw_swap_interval_from_flags(flags));
+    }
     else
+    {
+        /* The front buffer of a visible overlay flip chain shows new contents. */
+        ddraw_surface_overlay_changed(dst_impl, NULL);
         hr = DD_OK;
+    }
 
     wined3d_mutex_unlock();
 
@@ -1963,7 +2564,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface1_Blt(IDirectDrawSurface *i
     hr = ddraw_surface_blt_clipped(dst_impl, dst_rect, src_impl,
             src_rect, flags, fill_colour, fx ? &wined3d_fx : NULL, WINED3D_TEXF_LINEAR);
     if (SUCCEEDED(hr))
-        hr = ddraw_surface_present_overlay(dst_impl);
+        ddraw_surface_overlay_changed(dst_impl, dst_rect);
 
     wined3d_mutex_unlock();
     switch(hr)
@@ -2671,8 +3272,8 @@ static HRESULT WINAPI ddraw_surface7_ReleaseDC(IDirectDrawSurface7 *iface, HDC h
             surface->sub_resource_idx, hdc)))
     {
         surface->dc = NULL;
-        hr = ddraw_surface_present_overlay(surface);
-        if (SUCCEEDED(hr) && surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
+        ddraw_surface_overlay_changed(surface, NULL);
+        if (surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)
             hr = ddraw_surface_update_frontbuffer(surface, NULL, FALSE, 0);
     }
     wined3d_mutex_unlock();
@@ -3649,18 +4250,35 @@ static HRESULT WINAPI ddraw_surface1_GetFlipStatus(IDirectDrawSurface *iface, DW
  *  Y
  *
  * Returns:
- *  DDERR_NOTAOVERLAYSURFACE, because it's a stub
+ *  DD_OK on success
+ *  DDERR_NOTAOVERLAYSURFACE if the surface is not an overlay
+ *  DDERR_OVERLAYNOTVISIBLE if the overlay is hidden
  *****************************************************************************/
 static HRESULT WINAPI ddraw_surface7_GetOverlayPosition(IDirectDrawSurface7 *iface, LONG *x, LONG *y)
 {
     struct ddraw_surface *surface = impl_from_IDirectDrawSurface7(iface);
-    HRESULT hr;
+    HRESULT hr = DD_OK;
 
     TRACE("iface %p, x %p, y %p.\n", iface, x, y);
 
     wined3d_mutex_lock();
-    hr = wined3d_texture_get_overlay_position(surface->wined3d_texture,
-            surface->sub_resource_idx, x, y);
+    if (!(surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_OVERLAY))
+    {
+        WARN("Not an overlay surface.\n");
+        hr = DDERR_NOTAOVERLAYSURFACE;
+    }
+    else if (!surface->overlay_dst)
+    {
+        TRACE("Overlay not visible.\n");
+        *x = 0;
+        *y = 0;
+        hr = DDERR_OVERLAYNOTVISIBLE;
+    }
+    else
+    {
+        *x = surface->overlay_dst_rect.left;
+        *y = surface->overlay_dst_rect.top;
+    }
     wined3d_mutex_unlock();
 
     return hr;
@@ -4130,22 +4748,28 @@ static HRESULT WINAPI ddraw_surface1_Restore(IDirectDrawSurface *iface)
 static HRESULT WINAPI ddraw_surface7_SetOverlayPosition(IDirectDrawSurface7 *iface, LONG x, LONG y)
 {
     struct ddraw_surface *surface = impl_from_IDirectDrawSurface7(iface);
-    HRESULT hr;
 
     TRACE("iface %p, x %ld, y %ld.\n", iface, x, y);
 
     wined3d_mutex_lock();
-    hr = wined3d_texture_set_overlay_position(surface->wined3d_texture,
-            surface->sub_resource_idx, x, y);
-    if (SUCCEEDED(hr) && surface->overlay_dst)
+    if (!(surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_OVERLAY))
     {
-        OffsetRect(&surface->overlay_dst_rect,
-                x - surface->overlay_dst_rect.left, y - surface->overlay_dst_rect.top);
-        hr = ddraw_surface_present_overlay(surface);
+        WARN("Not an overlay surface.\n");
+        wined3d_mutex_unlock();
+        return DDERR_NOTAOVERLAYSURFACE;
     }
+
+    /* The part of the destination outside the destination surface is cut off
+     * when the overlay is shown, as overlay hardware does at the screen's edges. */
+    ddraw_surface_overlay_damage(surface);
+    OffsetRect(&surface->overlay_dst_rect,
+            x - surface->overlay_dst_rect.left, y - surface->overlay_dst_rect.top);
+    ddraw_surface_overlay_damage(surface);
+    if (surface->overlay_dst)
+        ddraw_overlay_schedule(surface->overlay_dst->ddraw);
     wined3d_mutex_unlock();
 
-    return hr;
+    return DD_OK;
 }
 
 static HRESULT WINAPI ddraw_surface4_SetOverlayPosition(IDirectDrawSurface4 *iface, LONG x, LONG y)
@@ -4195,60 +4819,130 @@ static HRESULT WINAPI ddraw_surface1_SetOverlayPosition(IDirectDrawSurface *ifac
  *  DstRect: Place of the overlay
  *  Flags: some DDOVER_* flags
  *
+ * Returns:
+ *  DD_OK on success
+ *  DDERR_NOTAOVERLAYSURFACE if the surface is not an overlay
+ *  DDERR_INVALIDPARAMS if there is no destination or a needed fx structure
+ *  DDERR_INVALIDRECT for an empty destination or a source outside the surface
+ *
  *****************************************************************************/
+static HRESULT ddraw_surface_validate_overlay_update(const struct ddraw_surface *surface, const RECT *src_rect,
+        const struct ddraw_surface *dst_surface, const RECT *dst_rect, DWORD flags, const DDOVERLAYFX *fx)
+{
+    if (!(surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_OVERLAY))
+    {
+        WARN("Not an overlay surface.\n");
+        return DDERR_NOTAOVERLAYSURFACE;
+    }
+    if (!dst_surface)
+    {
+        WARN("No destination surface.\n");
+        return DDERR_INVALIDPARAMS;
+    }
+    if (flags & DDOVER_HIDE)
+        return DD_OK;
+
+    if ((flags & (DDOVER_KEYDESTOVERRIDE | DDOVER_KEYSRCOVERRIDE | DDOVER_DDFX)) && !fx)
+    {
+        WARN("Flags %#lx need an overlay fx structure.\n", flags);
+        return DDERR_INVALIDPARAMS;
+    }
+    if (src_rect && (src_rect->left < 0 || src_rect->top < 0
+            || src_rect->right > (LONG)surface->surface_desc.dwWidth
+            || src_rect->bottom > (LONG)surface->surface_desc.dwHeight || IsRectEmpty(src_rect)))
+    {
+        WARN("Invalid source rectangle %s.\n", wine_dbgstr_rect(src_rect));
+        return DDERR_INVALIDRECT;
+    }
+    if (dst_rect && IsRectEmpty(dst_rect))
+    {
+        WARN("Invalid destination rectangle %s.\n", wine_dbgstr_rect(dst_rect));
+        return DDERR_INVALIDRECT;
+    }
+
+    if ((flags & DDOVER_KEYDEST) && !(dst_surface->surface_desc.dwFlags & DDSD_CKDESTOVERLAY))
+        WARN("The destination surface has no overlay colour key.\n");
+    if ((flags & DDOVER_KEYSRC) && !(surface->surface_desc.dwFlags & DDSD_CKSRCOVERLAY))
+        WARN("The overlay surface has no overlay colour key.\n");
+
+    return DD_OK;
+}
+
 static HRESULT WINAPI ddraw_surface7_UpdateOverlay(IDirectDrawSurface7 *iface, RECT *src_rect,
         IDirectDrawSurface7 *dst_surface, RECT *dst_rect, DWORD flags, DDOVERLAYFX *fx)
 {
+    static const DWORD supported_flags = DDOVER_SHOW | DDOVER_HIDE | DDOVER_DDFX
+            | DDRAW_OVERLAY_DST_KEY | DDRAW_OVERLAY_SRC_KEY;
     struct ddraw_surface *src_impl = impl_from_IDirectDrawSurface7(iface);
     struct ddraw_surface *dst_impl = unsafe_impl_from_IDirectDrawSurface7(dst_surface);
-    struct wined3d_texture *dst_wined3d_texture = NULL;
-    unsigned int dst_sub_resource_idx = 0;
+    struct ddraw_surface *old_dst;
     HRESULT hr;
 
     TRACE("iface %p, src_rect %s, dst_surface %p, dst_rect %s, flags %#lx, fx %p.\n",
             iface, wine_dbgstr_rect(src_rect), dst_surface, wine_dbgstr_rect(dst_rect), flags, fx);
 
-    if (fx)
-        FIXME("Ignoring fx %p.\n", fx);
-
     wined3d_mutex_lock();
-    if (dst_impl)
+    if (FAILED(hr = ddraw_surface_validate_overlay_update(src_impl, src_rect, dst_impl, dst_rect, flags, fx)))
     {
-        dst_wined3d_texture = dst_impl->wined3d_texture;
-        dst_sub_resource_idx = dst_impl->sub_resource_idx;
+        wined3d_mutex_unlock();
+        return hr;
     }
-    hr = wined3d_texture_update_overlay(src_impl->wined3d_texture, src_impl->sub_resource_idx,
-            src_rect, dst_wined3d_texture, dst_sub_resource_idx, dst_rect, flags);
-    if (SUCCEEDED(hr))
-    {
-        if (flags & DDOVER_HIDE)
-        {
-            src_impl->overlay_dst = NULL;
-        }
-        else
-        {
-            if (src_rect)
-                src_impl->overlay_src_rect = *src_rect;
-            else
-                SetRect(&src_impl->overlay_src_rect, 0, 0,
-                        src_impl->surface_desc.dwWidth, src_impl->surface_desc.dwHeight);
-            if (dst_rect)
-                src_impl->overlay_dst_rect = *dst_rect;
-            else
-                SetRect(&src_impl->overlay_dst_rect, 0, 0,
-                        dst_impl->surface_desc.dwWidth, dst_impl->surface_desc.dwHeight);
 
-            if (src_impl->overlay_dst && src_impl->overlay_dst != dst_impl)
-                src_impl->overlay_dst = NULL;
-            if (flags & DDOVER_SHOW)
-                src_impl->overlay_dst = dst_impl;
-            if (src_impl->overlay_dst)
-                hr = ddraw_surface_present_overlay(src_impl);
+    if (flags & ~supported_flags)
+        FIXME("Ignoring flags %#lx.\n", flags & ~supported_flags);
+    if (flags & DDOVER_DDFX && fx->dwDDFX & ~(DDOVERFX_ARITHSTRETCHY | DDOVERFX_MIRRORLEFTRIGHT | DDOVERFX_MIRRORUPDOWN))
+        FIXME("Ignoring overlay effects %#lx.\n", fx->dwDDFX);
+
+    /* What the overlay covered is shown again without it. */
+    ddraw_surface_overlay_damage(src_impl);
+    old_dst = src_impl->overlay_dst;
+
+    if (src_rect)
+        src_impl->overlay_src_rect = *src_rect;
+    else
+        SetRect(&src_impl->overlay_src_rect, 0, 0,
+                src_impl->surface_desc.dwWidth, src_impl->surface_desc.dwHeight);
+    if (dst_rect)
+        src_impl->overlay_dst_rect = *dst_rect;
+    else
+        SetRect(&src_impl->overlay_dst_rect, 0, 0,
+                dst_impl->surface_desc.dwWidth, dst_impl->surface_desc.dwHeight);
+    src_impl->overlay_flags = flags & (DDRAW_OVERLAY_DST_KEY | DDRAW_OVERLAY_SRC_KEY);
+    if (flags & DDOVER_KEYDESTOVERRIDE)
+        src_impl->overlay_dst_key = fx->dckDestColorkey;
+    if (flags & DDOVER_KEYSRCOVERRIDE)
+        src_impl->overlay_src_key = fx->dckSrcColorkey;
+    src_impl->overlay_fx = flags & DDOVER_DDFX ? fx->dwDDFX : 0;
+
+    if (src_impl->overlay_dst && (src_impl->overlay_dst != dst_impl || flags & DDOVER_HIDE))
+    {
+        list_remove(&src_impl->overlay_entry);
+        src_impl->overlay_dst = NULL;
+    }
+
+    if (flags & DDOVER_SHOW)
+    {
+        if (!src_impl->overlay_dst)
+        {
+            src_impl->overlay_dst = dst_impl;
+            list_add_tail(&dst_impl->overlays, &src_impl->overlay_entry);
         }
     }
+    else if (flags & DDOVER_HIDE)
+    {
+        /* Tests show that the rectangles are erased on hide. */
+        SetRectEmpty(&src_impl->overlay_src_rect);
+        SetRectEmpty(&src_impl->overlay_dst_rect);
+    }
+
+    ddraw_surface_overlay_damage(src_impl);
+    if (old_dst)
+        ddraw_overlay_schedule(old_dst->ddraw);
+    if (src_impl->overlay_dst && (!old_dst || src_impl->overlay_dst->ddraw != old_dst->ddraw))
+        ddraw_overlay_schedule(src_impl->overlay_dst->ddraw);
     wined3d_mutex_unlock();
 
-    return hr_ddraw_from_wined3d(hr);
+    return DD_OK;
 }
 
 static HRESULT WINAPI ddraw_surface4_UpdateOverlay(IDirectDrawSurface4 *iface, RECT *src_rect,
@@ -4311,7 +5005,7 @@ static HRESULT WINAPI ddraw_surface1_UpdateOverlay(IDirectDrawSurface *iface, RE
  * Params:
  *  Flags: ?
  *
- * Returns: DDERR_UNSUPPORTED, because we don't support overlays
+ * Returns: DDERR_UNSUPPORTED
  *
  *****************************************************************************/
 static HRESULT WINAPI ddraw_surface7_UpdateOverlayDisplay(IDirectDrawSurface7 *iface, DWORD Flags)
@@ -4367,7 +5061,9 @@ static HRESULT WINAPI ddraw_surface1_UpdateOverlayDisplay(IDirectDrawSurface *if
  *  DDSRef: Defines the relative position in the overlay chain
  *
  * Returns:
- *  DDERR_NOTOVERLAYSURFACE, because we don't support overlays
+ *  DD_OK for overlay surfaces; the Z order is not changed. Overlays shown on
+ *  the same surface are stacked in the order they were shown.
+ *  DDERR_NOTAOVERLAYSURFACE otherwise.
  *
  *****************************************************************************/
 static HRESULT WINAPI ddraw_surface7_UpdateOverlayZOrder(IDirectDrawSurface7 *iface,
@@ -4695,7 +5391,7 @@ static HRESULT WINAPI DECLSPEC_HOTPATCH ddraw_surface7_BltFast(IDirectDrawSurfac
                 ddraw_surface_get_any_texture(src_impl,DDRAW_SURFACE_READ), src_impl->sub_resource_idx, src_rect,
                 flags, NULL, WINED3D_TEXF_POINT);
     if (SUCCEEDED(hr))
-        hr = ddraw_surface_present_overlay(dst_impl);
+        ddraw_surface_overlay_changed(dst_impl, &dst_rect);
     if (SUCCEEDED(hr) && (dst_impl->surface_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE))
         hr = ddraw_surface_update_frontbuffer(dst_impl, &dst_rect, FALSE, 0);
     wined3d_mutex_unlock();
@@ -5317,6 +6013,7 @@ static HRESULT WINAPI ddraw_surface1_GetPalette(IDirectDrawSurface *iface, IDire
 
 static HRESULT ddraw_surface_set_color_key(struct ddraw_surface *surface, DWORD flags, DDCOLORKEY *color_key)
 {
+    struct ddraw_surface *overlay;
     DDCOLORKEY fixed_color_key;
     HRESULT hr = WINED3D_OK;
 
@@ -5391,6 +6088,17 @@ static HRESULT ddraw_surface_set_color_key(struct ddraw_surface *surface, DWORD 
     if (!surface->is_implicit)
         hr = ddraw_surface_set_wined3d_textures_colour_key(surface, flags,
                 color_key ? (struct wined3d_color_key *)&fixed_color_key : NULL);
+
+    /* Overlays keyed with the changed key are shown with the new one. */
+    if (flags == DDCKEY_SRCOVERLAY)
+    {
+        ddraw_surface_overlay_changed(surface, NULL);
+    }
+    else if (flags == DDCKEY_DESTOVERLAY)
+    {
+        LIST_FOR_EACH_ENTRY(overlay, &surface->overlays, struct ddraw_surface, overlay_entry)
+            ddraw_surface_overlay_changed(overlay, NULL);
+    }
 
     wined3d_mutex_unlock();
 
@@ -6351,6 +7059,7 @@ static void ddraw_surface_init(struct ddraw_surface *surface, struct ddraw *ddra
     }
 
     surface->first_attached = surface;
+    list_init(&surface->overlays);
 
     wined3d_texture_incref(surface->wined3d_texture = wined3d_texture);
     surface->sub_resource_idx = sub_resource_idx;

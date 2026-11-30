@@ -44,6 +44,8 @@ struct transform
     IQualityControl sink_IQualityControl_iface;
     IQualityControl source_IQualityControl_iface;
     IQualityControl *qc_sink;
+    unsigned int qos_late_reports;
+    REFERENCE_TIME qos_last_late;
 
     wg_transform_t transform;
     struct wg_sample_queue *sample_queue;
@@ -670,10 +672,7 @@ static HRESULT handle_source_qc_notify(struct transform *filter, IBaseFilter *se
         return S_OK;
     }
 
-    /* A proportion of 1000 asks the upstream filter to keep every sample. Amstream reports the
-     * scheduler's small positive lateness with that proportion after every displayed frame; forwarding
-     * it as a GStreamer QoS event makes video decoders discard B-frames despite the keep-all request. */
-    if (q.Type == Famine && q.Proportion == 1000)
+    if (quality_is_jitter(&q, &filter->sink.pin.mt, &filter->qos_late_reports, &filter->qos_last_late))
         return S_OK;
 
     /* GST_QOS_TYPE_OVERFLOW is also used for buffers that arrive on time, but

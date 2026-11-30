@@ -1343,6 +1343,18 @@ static void test_connect_pin(void)
     hr = IPin_ConnectionMediaType(pin, &mt);
     ok(hr == VFW_E_NOT_CONNECTED, "Got hr %#lx.\n", hr);
 
+    /* A PCMWAVEFORMAT block, which lacks the cbSize field of WAVEFORMATEX. */
+    req_mt.cbFormat = sizeof(PCMWAVEFORMAT);
+    hr = IFilterGraph2_ConnectDirect(graph, &source.source.pin.IPin_iface, pin, &req_mt);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    hr = IPin_ConnectionMediaType(pin, &mt);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(compare_media_types(&mt, &req_mt), "Media types didn't match.\n");
+    CoTaskMemFree(mt.pbFormat);
+    hr = IFilterGraph2_Disconnect(graph, pin);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    IFilterGraph2_Disconnect(graph, &source.source.pin.IPin_iface);
+
     ref = IMemAllocator_Release(allocator);
     ok(!ref, "Got outstanding refcount %ld.\n", ref);
     IMemInputPin_Release(input);
@@ -1451,6 +1463,22 @@ static void test_media_types(void)
 
     static const DWORD sample_rates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000};
 
+    MPEG1WAVEFORMAT mpeg_format =
+    {
+        .wfx.wFormatTag = WAVE_FORMAT_MPEG,
+        .wfx.nChannels = 2,
+        .wfx.nSamplesPerSec = 44100,
+        .wfx.nAvgBytesPerSec = 28000,
+        .wfx.nBlockAlign = 731,
+        .wfx.cbSize = sizeof(MPEG1WAVEFORMAT) - sizeof(WAVEFORMATEX),
+        .fwHeadLayer = ACM_MPEG_LAYER2,
+        .dwHeadBitrate = 224000,
+        .fwHeadMode = ACM_MPEG_STEREO,
+        .fwHeadModeExt = 1,
+        .wHeadEmphasis = 1,
+        .fwHeadFlags = ACM_MPEG_ID_MPEG1 | ACM_MPEG_PROTECTIONBIT,
+    };
+
     static const struct
     {
         WORD tag;
@@ -1524,9 +1552,35 @@ static void test_media_types(void)
         }
     }
 
-    wfx.wFormatTag = WAVE_FORMAT_MPEG;
+    /* A PCMWAVEFORMAT block lacks the cbSize field of WAVEFORMATEX. */
+    req_mt.cbFormat = sizeof(PCMWAVEFORMAT);
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.cbSize = 0;
+    for (channels = 1; channels <= 2; ++channels)
+    {
+        wfx.nChannels = channels;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = wfx.nChannels * wfx.wBitsPerSample / 8;
+        for (j = 0; j < ARRAY_SIZE(sample_rates); ++j)
+        {
+            wfx.nSamplesPerSec = sample_rates[j];
+            wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+            expect_hr = does_dsound_support_format(&wfx);
+
+            hr = IPin_QueryAccept(pin, &req_mt);
+            ok(hr == expect_hr, "Expected hr %#lx, got %#lx, for PCMWAVEFORMAT, %d channels, %ld Hz.\n",
+                    expect_hr, hr, channels, sample_rates[j]);
+        }
+    }
+
+    /* Compressed MPEG audio is not mixed by DirectSound; a decoder handles it. */
+    expect_hr = does_dsound_support_format(&mpeg_format.wfx);
     req_mt.subtype = MEDIASUBTYPE_MPEG1AudioPayload;
+    req_mt.cbFormat = sizeof(mpeg_format);
+    req_mt.pbFormat = (BYTE *)&mpeg_format;
     hr = IPin_QueryAccept(pin, &req_mt);
+    ok(hr == expect_hr, "Expected hr %#lx, got %#lx, for MPEG audio.\n", expect_hr, hr);
     ok(hr == S_FALSE, "Got hr %#lx for MPEG audio.\n", hr);
 
     IPin_Release(pin);

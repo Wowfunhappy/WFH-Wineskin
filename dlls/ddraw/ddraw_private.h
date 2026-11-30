@@ -135,6 +135,17 @@ struct ddraw
 
     unsigned int frames;
     DWORD prev_frame_time;
+
+    /* Hardware-overlay emulation (surface.c): the primary composited with
+     * its visible overlays, the part of it not shown yet, and the pacing of
+     * what is shown. */
+    struct wined3d_texture *overlay_frame;
+    struct wined3d_texture *overlay_scratch;
+    BOOL overlay_frame_valid;
+    RECT overlay_damage;
+    LONGLONG overlay_present_time;
+    LONGLONG overlay_period;
+    struct ddraw_overlay_pacer *overlay_pacer;
 };
 
 #define DDRAW_WINDOW_CLASS_NAME "DirectDrawDeviceWnd"
@@ -144,6 +155,7 @@ void ddraw_d3dcaps1_from_7(D3DDEVICEDESC *caps1, D3DDEVICEDESC7 *caps7);
 HRESULT ddraw_get_d3dcaps(const struct ddraw *ddraw, D3DDEVICEDESC7 *caps);
 void ddraw_d3dcaps_for_device_type(D3DDEVICEDESC7 *caps, const GUID *device_guid); /* WINESKIN */
 void ddraw_update_lost_surfaces(struct ddraw *ddraw);
+void ddraw_overlay_cleanup(struct ddraw *ddraw);
 
 static inline void ddraw_set_swapchain_window(struct ddraw *ddraw, HWND window)
 {
@@ -187,10 +199,18 @@ struct ddraw_surface
     struct wined3d_rendertarget_view *wined3d_rtv;
     struct wined3d_private_store private_store;
     struct d3d_device *device1;
-    /* The scanout destination of a visible hardware-overlay surface. */
+    /* An overlay surface: the surface it is shown on (NULL while hidden),
+     * its entry in that surface's overlay list, and how it is shown. */
     struct ddraw_surface *overlay_dst;
+    struct list overlay_entry;
     RECT overlay_src_rect;
     RECT overlay_dst_rect;
+    DWORD overlay_flags;
+    DWORD overlay_fx;
+    DDCOLORKEY overlay_dst_key;
+    DDCOLORKEY overlay_src_key;
+    /* The overlays shown on this surface, back to front. */
+    struct list overlays;
 
     /* This implementation handles attaching surfaces to other surfaces */
     struct ddraw_surface *next_attached;
