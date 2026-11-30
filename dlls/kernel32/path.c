@@ -475,7 +475,7 @@ WCHAR * CDECL wine_get_dos_file_name( LPCSTR str )
     NTSTATUS status;
     HANDLE handle = 0;
     WCHAR *buffer = NULL, *nt_str = NULL;
-    ULONG i, res, len = strlen(str) + 1;
+    ULONG i, res, size, rest, len = strlen(str) + 1;
 
     if (str[0] != '/')  /* relative path name */
     {
@@ -508,9 +508,21 @@ WCHAR * CDECL wine_get_dos_file_name( LPCSTR str )
                                  FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT );
         }
         if (!set_ntstatus( status )) goto failed;
-        if (!(buffer = RtlAllocateHeap( GetProcessHeap(), 0, (len + 8) * sizeof(WCHAR) ))) goto failed;
-        res = GetFinalPathNameByHandleW( handle, buffer, len + 8, VOLUME_NAME_DOS );
-        if (!res || res > len + 8) goto failed;
+        /* WINESKIN: the DOS name of a redirected folder can be longer than its
+         * Unix name (ntdll find_folder_redirect()); the buffer grows to the
+         * DOS name and holds the part of the path that does not exist yet. */
+        rest = wcslen( nt_name.Buffer + nt_name.Length / sizeof(WCHAR) );
+        size = len + 8;
+        for (;;)
+        {
+            if (!(buffer = RtlAllocateHeap( GetProcessHeap(), 0, (size + rest) * sizeof(WCHAR) ))) goto failed;
+            res = GetFinalPathNameByHandleW( handle, buffer, size, VOLUME_NAME_DOS );
+            if (!res) goto failed;
+            if (res < size) break;
+            RtlFreeHeap( GetProcessHeap(), 0, buffer );
+            buffer = NULL;
+            size = res;
+        }
         if (buffer[res - 1] == '\\' && nt_name.Buffer[nt_name.Length / sizeof(WCHAR)] == '\\') res--;
         wcscpy( buffer + res, nt_name.Buffer + nt_name.Length / sizeof(WCHAR) );
         NtClose( handle );

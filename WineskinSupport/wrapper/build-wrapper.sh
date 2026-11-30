@@ -38,6 +38,9 @@ rm -rf "$APP/Contents/SharedSupport/Logs"
 #   the builder's Documents, Music and so on go. users\Wineskin stays as an empty directory.
 # - The registry's list of the fonts on the builder's Mac goes (Wine lists a Mac's fonts at each
 #   start), and the wrapper's place on the builder's disk becomes /Applications.
+# - The drive letters of the volumes mounted on the builder's Mac (and their device links) go; C: and Z:
+#   stay. A wrapper's own letters come from the volumes mounted where it runs.
+find "$APP/Contents/SharedSupport/prefix/dosdevices" -mindepth 1 ! -name 'c:' ! -name 'z:' -exec rm -f {} +
 USERS="$APP/Contents/SharedSupport/prefix/drive_c/users"
 rm -rf "$USERS/Default"
 mv "$USERS/Wineskin" "$USERS/Default"

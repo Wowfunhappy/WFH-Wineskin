@@ -48,7 +48,9 @@
 #ifdef __APPLE__
 # include <CoreFoundation/CoreFoundation.h>
 # include <sys/param.h>
+# include <sys/mount.h>
 #endif
+#include <limits.h>
 #include <unistd.h>
 
 #include "unixlib.h"
@@ -210,6 +212,188 @@ static NTSTATUS dequeue_device_op( void *args )
     return STATUS_SUCCESS;
 }
 
+/* WINESKIN: C: and Z: are built in: C: is the prefix's drive_c and Z: the Unix root where dosdevices
+ * has no link for them that leads to a directory (as in ntdll, "the built-in drives" in
+ * dlls/ntdll/unix/file.c). They are never the letter of a volume that appears. */
+static BOOL is_builtin_drive( int drive )
+{
+    return drive == 'c' - 'a' || drive == 'z' - 'a';
+}
+
+static void set_device_link( const char *path, const char *device )
+{
+    char target[PATH_MAX];
+    int len = readlink( path, target, sizeof(target) - 1 );
+
+    if (len >= 0)
+    {
+        target[len] = 0;
+        if (!strcmp( target, device )) return;
+    }
+    unlink( path );
+    symlink( device, path );
+}
+
+/* WINESKIN: a volume keeps its drive letter, so that letters don't pile up for one volume (a disk image
+ * mounted again after a restart has another device). A letter with a device link ("d::") is a dynamic
+ * one. The letter of a volume that appears is the dynamic letter whose device link is the volume's
+ * device or whose mount point link ("d:") names the volume's mount point; of several, the one whose
+ * mount point link is the oldest. Its device link is then the volume's device. -1 when there is none. */
+static int find_volume_letter( const char *device, const struct stat *dev_st, const char *mount_point )
+{
+    char *path, *p, target[PATH_MAX];
+    int drive, best = -1;
+    time_t best_time = 0;
+
+    if (!(path = get_dosdevices_path( "a::" ))) return -1;
+    p = path + strlen(path) - 3;
+    for (drive = 0; drive < 26; drive++)
+    {
+        struct stat st;
+        time_t time;
+        BOOL match;
+        int len;
+
+        if (is_builtin_drive( drive )) continue;
+        p[0] = 'a' + drive;
+        p[2] = ':';
+        if (lstat( path, &st )) continue;
+        match = !stat( path, &st ) && is_valid_device( &st ) && st.st_rdev == dev_st->st_rdev;
+        p[2] = 0;
+        if (lstat( path, &st ))
+        {
+            if (!match) continue;
+            time = LONG_MAX;  /* after any letter that has a mount point link */
+        }
+        else
+        {
+            time = st.st_mtime;
+            if (!match && mount_point && (len = readlink( path, target, sizeof(target) - 1 )) > 0)
+            {
+                target[len] = 0;
+                match = !strcmp( target, mount_point );
+            }
+        }
+        if (!match) continue;
+        if (best == -1 || time < best_time)
+        {
+            best = drive;
+            best_time = time;
+        }
+    }
+    if (best != -1)
+    {
+        p[0] = 'a' + best;
+        p[2] = ':';
+        set_device_link( path, device );
+    }
+    free( path );
+    return best;
+}
+
+/* WINESKIN: at the start, a volume that is mounted has one drive letter (see find_volume_letter()): of
+ * the dynamic letters whose mount point link names the mount point of a volume mounted now, the one
+ * whose mount point link is the oldest stays, its device link the volume's device, and the others go.
+ * A device link without a mount point link goes when its device is gone. A mount point that nothing
+ * is mounted on leaves its letters as they are. */
+static NTSTATUS clean_dosdevices( void *args )
+{
+    const struct clean_dosdevices_params *params = args;
+    static char targets[26][PATH_MAX];
+    char *path, *p;
+    time_t times[26];
+    unsigned int dynamic = 0, done = 0;
+    int drive, other;
+
+    *params->removed = 0;
+    if (!(path = get_dosdevices_path( "a::" ))) return STATUS_NO_MEMORY;
+    p = path + strlen(path) - 3;
+    for (drive = 0; drive < 26; drive++)
+    {
+        struct stat st;
+        int len;
+
+        if (is_builtin_drive( drive )) continue;
+        p[0] = 'a' + drive;
+        p[2] = ':';
+        if (lstat( path, &st )) continue;
+        p[2] = 0;
+        if (lstat( path, &st ) || (len = readlink( path, targets[drive], PATH_MAX - 1 )) <= 0)
+        {
+            p[2] = ':';
+            if (stat( path, &st ))
+            {
+                TRACE( "removing %s, its device is gone\n", debugstr_a(path) );
+                unlink( path );
+            }
+            continue;
+        }
+        targets[drive][len] = 0;
+        times[drive] = st.st_mtime;
+        dynamic |= 1 << drive;
+    }
+
+    for (drive = 0; drive < 26; drive++)
+    {
+        const char *mount_point = targets[drive];
+        struct stat mount_st, parent_st, dev_st;
+        char *parent, *slash;
+        int keep = drive;
+        BOOL mounted;
+
+        if (!(dynamic & (1 << drive)) || (done & (1 << drive))) continue;
+        for (other = drive; other < 26; other++)
+        {
+            if (!(dynamic & (1 << other)) || strcmp( targets[other], mount_point )) continue;
+            done |= 1 << other;
+            if (times[other] < times[keep]) keep = other;
+        }
+        if (mount_point[0] != '/' || stat( mount_point, &mount_st ) || !S_ISDIR( mount_st.st_mode )) continue;
+        if (!(parent = strdup( mount_point ))) continue;
+        slash = strrchr( parent, '/' );
+        if (slash == parent) slash[1] = 0;
+        else *slash = 0;
+        mounted = !stat( parent, &parent_st ) && parent_st.st_dev != mount_st.st_dev;
+        free( parent );
+        if (!mounted) continue;
+
+        for (other = drive; other < 26; other++)
+        {
+            if (other == keep || !(dynamic & (1 << other)) || strcmp( targets[other], mount_point )) continue;
+            TRACE( "removing %c:, %c: is %s\n", 'a' + other, 'a' + keep, debugstr_a(mount_point) );
+            p[0] = 'a' + other;
+            p[2] = 0;
+            unlink( path );
+            p[2] = ':';
+            unlink( path );
+            *params->removed |= 1 << other;
+        }
+
+        p[0] = 'a' + keep;
+        p[2] = ':';
+        if (stat( path, &dev_st ) || !is_valid_device( &dev_st ) || dev_st.st_rdev != mount_st.st_dev)
+        {
+#ifdef __APPLE__
+            struct statfs fs;
+            char device[sizeof(fs.f_mntfromname) + 1];
+
+            if (!statfs( mount_point, &fs ) && !strncmp( fs.f_mntfromname, "/dev/disk", 9 ))
+            {
+                /* the raw device, as Disk Arbitration's volumes have it (diskarb.c) */
+                snprintf( device, sizeof(device), "/dev/r%s", fs.f_mntfromname + 5 );
+                if (!stat( device, &dev_st ) && is_valid_device( &dev_st ) && dev_st.st_rdev == mount_st.st_dev)
+                {
+                    TRACE( "%c: is %s on %s\n", 'a' + keep, debugstr_a(mount_point), debugstr_a(device) );
+                    set_device_link( path, device );
+                }
+            }
+#endif
+        }
+    }
+    free( path );
+    return STATUS_SUCCESS;
+}
+
 /* find or create a DOS drive for the corresponding Unix device */
 static NTSTATUS add_drive( void *args )
 {
@@ -221,10 +405,18 @@ static NTSTATUS add_drive( void *args )
 
     if (stat( params->device, &dev_st ) == -1 || !is_valid_device( &dev_st )) return STATUS_NO_SUCH_DEVICE;
 
+    /* WINESKIN: the letter the volume has */
+    if ((drive = find_volume_letter( params->device, &dev_st, params->mount_point )) != -1)
+    {
+        *params->letter = drive;
+        return STATUS_SUCCESS;
+    }
+
     if (!(path = get_dosdevices_path( "a::" ))) return STATUS_NO_MEMORY;
     p = path + strlen(path) - 3;
 
     memset( in_use, 0, sizeof(in_use) );
+    in_use['c' - 'a'] = in_use['z' - 'a'] = 1; /* WINESKIN: built in */
 
     switch (params->type)
     {
@@ -298,6 +490,21 @@ static NTSTATUS get_dosdev_symlink( void *args )
     if (!(path = get_dosdevices_path( params->dev ))) return STATUS_NO_MEMORY;
 
     ret = readlink( path, params->dest, params->size );
+    /* WINESKIN: the built-in drives (see is_builtin_drive()): without a link that leads to a directory,
+     * C: is "../drive_c" (as dosdevices names it) and Z: "/"; a directory there is the drive itself */
+    if (params->dev[0] && params->dev[1] == ':' && !params->dev[2] && is_builtin_drive( params->dev[0] - 'a' ))
+    {
+        const char *root = params->dev[0] == 'c' ? "../drive_c" : "/";
+        struct stat st;
+
+        if (!stat( path, &st ) && S_ISDIR( st.st_mode )) root = ret == -1 ? params->dev : NULL;
+        if (root)
+        {
+            ret = strlen( root );
+            if (ret < params->size) memcpy( params->dest, root, ret );
+            else ret = params->size;
+        }
+    }
     free( path );
     if (ret == -1) return STATUS_NO_SUCH_DEVICE;
     if (ret == params->size) return STATUS_BUFFER_TOO_SMALL;
@@ -555,6 +762,35 @@ static NTSTATUS detect_parallel_ports( void *args )
     return STATUS_SUCCESS;
 }
 
+/* WINESKIN: whether a shell folder is a folder of WINESKIN_FOLDERS itself ("folders that are other
+ * Unix folders" in dlls/ntdll/unix/file.c), the Mac's own folder: its Unix path is not in the
+ * directory of its parent. Such a folder is never replaced by a link. */
+static BOOL is_redirected_folder( const WCHAR *folder, const char *unix_folder )
+{
+    const WCHAR *p, *last = NULL;
+    WCHAR *parent;
+    char *unix_parent = NULL, *dir, *slash;
+    struct stat st, parent_st;
+    BOOL ret = FALSE;
+
+    for (p = folder; *p; p++) if (*p == '\\' && p[1]) last = p;
+    if (!last) return FALSE;
+    if (!(parent = malloc( (last - folder + 2) * sizeof(WCHAR) ))) return FALSE;
+    memcpy( parent, folder, (last - folder + 1) * sizeof(WCHAR) );
+    parent[last - folder + 1] = 0;
+    if (!ntdll_get_unix_file_name( parent, &unix_parent, FILE_OPEN ) && (dir = strdup( unix_folder )))
+    {
+        while ((slash = strrchr( dir, '/' )) && slash > dir && !slash[1]) *slash = 0;
+        if ((slash = strrchr( dir, '/' ))) slash[slash == dir] = 0;
+        ret = !stat( dir, &st ) && !stat( unix_parent, &parent_st ) &&
+              (st.st_dev != parent_st.st_dev || st.st_ino != parent_st.st_ino);
+        free( dir );
+    }
+    free( unix_parent );
+    free( parent );
+    return ret;
+}
+
 static NTSTATUS set_shell_folder( void *args )
 {
     const struct set_shell_folder_params *params = args;
@@ -581,6 +817,11 @@ static NTSTATUS set_shell_folder( void *args )
     status = ntdll_get_unix_file_name( params->folder, &folder, FILE_OPEN_IF );
     if (status == STATUS_NO_SUCH_FILE) status = STATUS_SUCCESS;
     if (status) goto done;
+    if (is_redirected_folder( params->folder, folder )) /* WINESKIN */
+    {
+        status = STATUS_ACCESS_DENIED;
+        goto done;
+    }
 
     if (params->create_backup) asprintf( &backup, "%s.backup", folder );
 
@@ -626,7 +867,16 @@ static NTSTATUS get_shell_folder( void *args )
 
     if (!status)
     {
-        int ret = readlink( folder, params->buffer, params->size - 1 );
+        int ret;
+
+        /* WINESKIN: a folder of WINESKIN_FOLDERS is where its Unix folder is, as a link would be */
+        if (is_redirected_folder( params->folder, folder ))
+        {
+            ret = strlen( folder );
+            if (ret > params->size - 1) ret = -1;
+            else memcpy( params->buffer, folder, ret );
+        }
+        else ret = readlink( folder, params->buffer, params->size - 1 );
         free( folder );
         if (ret < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
         params->buffer[ret] = 0;
@@ -660,6 +910,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     write_credential,
     delete_credential,
     enumerate_credentials,
+    clean_dosdevices, /* WINESKIN */
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );

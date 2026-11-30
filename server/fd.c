@@ -93,6 +93,10 @@
 #undef XATTR_ADDITIONAL_OPTIONS
 #include <sys/extattr.h>
 #endif
+#ifdef __APPLE__
+#include <copyfile.h> /* WINESKIN: move_across_volumes() */
+#include <removefile.h>
+#endif
 
 #include "ntstatus.h"
 #include "object.h"
@@ -2721,6 +2725,102 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
         ((fd->options & FILE_DELETE_ON_CLOSE) ? FILE_DISPOSITION_DELETE : 0);
 }
 
+#ifdef __APPLE__
+/* WINESKIN: whether two NT names are on one DOS drive ("\??\C:\...") */
+static int is_same_dos_drive( const WCHAR *name1, data_size_t len1, const WCHAR *name2, data_size_t len2 )
+{
+    static const WCHAR prefixW[] = {'\\','?','?','\\'};
+
+    if (len1 < 6 * sizeof(WCHAR) || len2 < 6 * sizeof(WCHAR)) return 0;
+    if (memcmp( name1, prefixW, sizeof(prefixW) ) || memcmp( name2, prefixW, sizeof(prefixW) )) return 0;
+    if (name1[5] != ':' || name2[5] != ':') return 0;
+    return (name1[4] | 0x20) == (name2[4] | 0x20) && (name1[4] | 0x20) >= 'a' && (name1[4] | 0x20) <= 'z';
+}
+
+/* whether a file of a moving directory is open */
+static int is_open_below( struct fd *moving, const char *dir )
+{
+    size_t len = strlen( dir );
+    struct device *device;
+    struct inode *inode;
+    struct fd *fd;
+    unsigned int i, j;
+
+    for (i = 0; i < DEVICE_HASH_SIZE; i++)
+    {
+        if (!device_hash[i].next) continue;
+        LIST_FOR_EACH_ENTRY( device, &device_hash[i], struct device, entry )
+            for (j = 0; j < INODE_HASH_SIZE; j++)
+                LIST_FOR_EACH_ENTRY( inode, &device->inode_hash[j], struct inode, entry )
+                    LIST_FOR_EACH_ENTRY( fd, &inode->open, struct fd, inode_entry )
+                        if (fd != moving && fd->unix_name && !strncmp( fd->unix_name, dir, len ) &&
+                            fd->unix_name[len] == '/')
+                            return 1;
+    }
+    return 0;
+}
+
+/* WINESKIN: a rename that rename() can't do because the new name is on another Unix volume, while
+ * both names are on one DOS drive, as on Windows they would be on one volume. A drive's folder can be
+ * another Unix folder ("folders that are other Unix folders" in dlls/ntdll/unix/file.c), or a drive
+ * span several volumes (Z:). The file, or the directory with all it holds, is copied to a temporary
+ * name beside the new one and renamed to it, then the old one is removed; the fd is the new file from
+ * then on. That is done only when nothing can change the old file afterwards: this fd can't write,
+ * and nothing else has the file, or for a directory anything in it, open. Returns 0 when the move
+ * can't be done that way (the error then stays STATUS_NOT_SAME_DEVICE). */
+static int move_across_volumes( struct fd *fd, const char *name )
+{
+    static unsigned int counter;
+    struct inode *inode;
+    struct stat st;
+    char *tmp, *slash;
+    int new_fd, flags, ret = 0;
+
+    if (fd->access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) return 0;
+    if (!list_empty( &fd->locks ) || list_head( &fd->inode->open ) != &fd->inode_entry ||
+        list_next( &fd->inode->open, &fd->inode_entry )) return 0;
+    if (fstat( fd->unix_fd, &st ) == -1) return 0;
+    if (S_ISDIR( st.st_mode ) && is_open_below( fd, fd->unix_name )) return 0;
+
+    if (!(tmp = malloc( strlen( name ) + 32 ))) return 0;
+    strcpy( tmp, name );
+    if ((slash = strrchr( tmp, '/' ))) slash++;
+    else slash = tmp;
+    sprintf( slash, ".wine-move-%x-%x", (int)getpid(), ++counter );
+
+    if (copyfile( fd->unix_name, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW_SRC ) ||
+        rename( tmp, name ))
+    {
+        fprintf( stderr, "wineserver: could not move %s to %s: %s\n", fd->unix_name, name, strerror( errno ));
+        removefile( tmp, NULL, REMOVEFILE_RECURSIVE );
+        goto done;
+    }
+    if (removefile( fd->unix_name, NULL, S_ISDIR( st.st_mode ) ? REMOVEFILE_RECURSIVE : 0 ))
+        fprintf( stderr, "wineserver: %s moved to %s, but could not be removed: %s\n",
+                 fd->unix_name, name, strerror( errno ));
+
+    /* the fd is the new file */
+    flags = fcntl( fd->unix_fd, F_GETFL );
+    if (flags != -1 && (new_fd = open( name, flags & (O_ACCMODE | O_NONBLOCK | O_APPEND) )) != -1)
+    {
+        if (dup2( new_fd, fd->unix_fd ) != -1 && !fstat( fd->unix_fd, &st ) &&
+            (inode = get_inode( st.st_dev, st.st_ino, fd->unix_fd )))
+        {
+            list_remove( &fd->inode_entry );
+            release_object( fd->inode );
+            fd->inode = inode;
+            list_add_head( &inode->open, &fd->inode_entry );
+        }
+        close( new_fd );
+    }
+    ret = 1;
+
+done:
+    free( tmp );
+    return ret;
+}
+#endif
+
 /* set new name for the fd */
 static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, data_size_t len,
                          struct unicode_str nt_name, int create_link, unsigned int flags )
@@ -2835,9 +2935,28 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
 
     if (rename( fd->unix_name, name ))
     {
+#ifdef __APPLE__
+        /* WINESKIN: see move_across_volumes() */
+        if (errno == EXDEV)
+        {
+            struct unicode_str new_nt_name = nt_name;
+            WCHAR *full_nt_name = root ? dup_nt_name( root, nt_name, &new_nt_name.len ) : NULL;
+            int moved;
+
+            if (full_nt_name) new_nt_name.str = full_nt_name;
+            moved = is_same_dos_drive( fd->nt_name, fd->nt_namelen, new_nt_name.str, new_nt_name.len ) &&
+                    move_across_volumes( fd, name );
+            free( full_nt_name );
+            if (moved) goto renamed;
+            errno = EXDEV;
+        }
+#endif
         file_set_error();
         goto failed;
     }
+#ifdef __APPLE__
+renamed:
+#endif
 
     if (is_file_executable( fd->unix_name ) != is_file_executable( name ) && !fstat( fd->unix_fd, &st ))
     {

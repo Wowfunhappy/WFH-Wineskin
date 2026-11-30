@@ -7011,6 +7011,192 @@ static void test_posix_semantics(void)
     }
 }
 
+/* WINESKIN: folders that are other Unix folders (WINESKIN_FOLDERS; "folders that are other Unix
+ * folders" in dlls/ntdll/unix/file.c). The test runs where WINESKIN_FOLDERS names
+ * C:\wineskin-folder-test (whose Unix folder has nothing in it, and whose place on C: is an empty
+ * directory) and C:\wineskin-folder-new (whose Unix folder is missing, in a directory that exists). */
+static BOOL get_wineskin_folder( const WCHAR *folders, const WCHAR *path, WCHAR *unix_dir, DWORD size )
+{
+    const WCHAR *line = folders, *end, *bar;
+    size_t len = wcslen( path );
+
+    while (*line)
+    {
+        if (!(end = wcschr( line, '\n' ))) end = line + wcslen( line );
+        bar = wcschr( line, '|' );
+        if (bar && bar < end && bar - line == len && !wcsnicmp( line, path, len ) && end - bar - 1 < size)
+        {
+            memcpy( unix_dir, bar + 1, (end - bar - 1) * sizeof(WCHAR) );
+            unix_dir[end - bar - 1] = 0;
+            return TRUE;
+        }
+        line = *end ? end + 1 : end;
+    }
+    return FALSE;
+}
+
+static void test_wineskin_folders(void)
+{
+    static const WCHAR folderW[] = L"C:\\wineskin-folder-test";
+    WCHAR *(CDECL *pwine_get_dos_file_name)( const char * );
+    WCHAR *folders, unix_dir[MAX_PATH], unix_new[MAX_PATH], path[MAX_PATH], path2[MAX_PATH], *dos;
+    char unix_file[MAX_PATH * 3];
+    WIN32_FIND_DATAW data;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    IO_STATUS_BLOCK io;
+    HANDLE file, root, find, change;
+    NTSTATUS status;
+    DWORD len, written;
+    BOOL ret, found;
+
+    if (!(len = GetEnvironmentVariableW( L"WINESKIN_FOLDERS", NULL, 0 )))
+    {
+        skip( "WINESKIN_FOLDERS not set\n" );
+        return;
+    }
+    folders = malloc( len * sizeof(WCHAR) );
+    GetEnvironmentVariableW( L"WINESKIN_FOLDERS", folders, len );
+    if (!get_wineskin_folder( folders, folderW, unix_dir, ARRAY_SIZE(unix_dir) ) ||
+        !get_wineskin_folder( folders, L"C:\\wineskin-folder-new", unix_new, ARRAY_SIZE(unix_new) ))
+    {
+        skip( "WINESKIN_FOLDERS names no test folders\n" );
+        free( folders );
+        return;
+    }
+    free( folders );
+    pwine_get_dos_file_name = (void *)GetProcAddress( GetModuleHandleA( "kernel32.dll" ), "wine_get_dos_file_name" );
+
+    /* a file in the folder is in its Unix folder */
+    file = CreateFileW( L"C:\\wineskin-folder-test\\file.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                        CREATE_ALWAYS, 0, 0 );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError() );
+    ret = WriteFile( file, "hello", 5, &written, NULL );
+    ok( ret && written == 5, "WriteFile failed: %lu\n", GetLastError() );
+    len = pGetFinalPathNameByHandleW( file, path, ARRAY_SIZE(path), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
+    ok( len && !wcsicmp( path, L"\\\\?\\C:\\wineskin-folder-test\\file.txt" ), "got %s\n", wine_dbgstr_w(path) );
+    CloseHandle( file );
+
+    swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%s/file.txt", unix_dir );
+    ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "%s missing\n", wine_dbgstr_w(path) );
+    ok( GetFileAttributesW( L"C:\\WINESKIN-FOLDER-TEST\\FILE.TXT" ) != INVALID_FILE_ATTRIBUTES,
+        "case: %lu\n", GetLastError() );
+
+    /* the Unix path is the Windows path again */
+    if (pwine_get_dos_file_name)
+    {
+        WideCharToMultiByte( CP_UTF8, 0, unix_dir, -1, unix_file, sizeof(unix_file) - 10, NULL, NULL );
+        strcat( unix_file, "/file.txt" );
+        dos = pwine_get_dos_file_name( unix_file );
+        ok( dos && !wcsicmp( dos, L"C:\\wineskin-folder-test\\file.txt" ), "got %s\n", wine_dbgstr_w(dos) );
+        HeapFree( GetProcessHeap(), 0, dos );
+    }
+
+    /* listings: inside the folder, and the folder in its parent */
+    find = FindFirstFileW( L"C:\\wineskin-folder-test\\*", &data );
+    ok( find != INVALID_HANDLE_VALUE, "FindFirstFile failed: %lu\n", GetLastError() );
+    found = FALSE;
+    if (find != INVALID_HANDLE_VALUE)
+    {
+        do if (!wcsicmp( data.cFileName, L"file.txt" )) found = TRUE; while (FindNextFileW( find, &data ));
+        FindClose( find );
+    }
+    ok( found, "file.txt not listed\n" );
+    find = FindFirstFileW( folderW, &data );
+    ok( find != INVALID_HANDLE_VALUE, "FindFirstFile failed: %lu\n", GetLastError() );
+    if (find != INVALID_HANDLE_VALUE)
+    {
+        ok( data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, "attributes %#lx\n", data.dwFileAttributes );
+        FindClose( find );
+    }
+
+    /* short names */
+    len = GetShortPathNameW( L"C:\\wineskin-folder-test\\file.txt", path, ARRAY_SIZE(path) );
+    ok( len, "GetShortPathName failed: %lu\n", GetLastError() );
+    ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "%s: %lu\n", wine_dbgstr_w(path), GetLastError() );
+
+    /* a name relative to a directory that holds the folder */
+    root = CreateFileW( L"C:\\", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0 );
+    ok( root != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError() );
+    RtlInitUnicodeString( &name, L"wineskin-folder-test\\file.txt" );
+    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, root, NULL );
+    status = pNtCreateFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL, 0, FILE_SHARE_READ,
+                            FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 );
+    ok( !status, "NtCreateFile failed: %#lx\n", status );
+    if (!status)
+    {
+        char buffer[8] = { 0 };
+
+        ret = ReadFile( file, buffer, sizeof(buffer), &written, NULL );
+        ok( ret && written == 5 && !memcmp( buffer, "hello", 5 ), "read %lu %s\n", written, buffer );
+        CloseHandle( file );
+    }
+    CloseHandle( root );
+
+    /* moves into the folder and out of it, for a file and a directory */
+    file = CreateFileW( L"C:\\wineskin-folder-src.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError() );
+    WriteFile( file, "moved", 5, &written, NULL );
+    CloseHandle( file );
+    ret = MoveFileExW( L"C:\\wineskin-folder-src.txt", L"C:\\wineskin-folder-test\\moved.txt", 0 );
+    ok( ret, "MoveFileEx failed: %lu\n", GetLastError() );
+    swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%s/moved.txt", unix_dir );
+    ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "%s missing\n", wine_dbgstr_w(path) );
+    ret = MoveFileExW( L"C:\\wineskin-folder-test\\moved.txt", L"C:\\wineskin-folder-src.txt", 0 );
+    ok( ret, "MoveFileEx failed: %lu\n", GetLastError() );
+    ok( DeleteFileW( L"C:\\wineskin-folder-src.txt" ), "DeleteFile failed: %lu\n", GetLastError() );
+
+    ret = CreateDirectoryW( L"C:\\wineskin-folder-dir", NULL );
+    ok( ret, "CreateDirectory failed: %lu\n", GetLastError() );
+    file = CreateFileW( L"C:\\wineskin-folder-dir\\inner.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError() );
+    CloseHandle( file );
+    ret = MoveFileExW( L"C:\\wineskin-folder-dir", L"C:\\wineskin-folder-test\\dir", 0 );
+    ok( ret, "MoveFileEx failed: %lu\n", GetLastError() );
+    ok( GetFileAttributesW( L"C:\\wineskin-folder-test\\dir\\inner.txt" ) != INVALID_FILE_ATTRIBUTES,
+        "inner.txt missing: %lu\n", GetLastError() );
+    ok( GetFileAttributesW( L"C:\\wineskin-folder-dir" ) == INVALID_FILE_ATTRIBUTES, "source left\n" );
+    ret = MoveFileExW( L"C:\\wineskin-folder-test\\dir", L"C:\\wineskin-folder-dir", 0 );
+    ok( ret, "MoveFileEx failed: %lu\n", GetLastError() );
+    ok( DeleteFileW( L"C:\\wineskin-folder-dir\\inner.txt" ), "DeleteFile failed: %lu\n", GetLastError() );
+    ok( RemoveDirectoryW( L"C:\\wineskin-folder-dir" ), "RemoveDirectory failed: %lu\n", GetLastError() );
+
+    /* the folder itself stays */
+    SetLastError( 0xdeadbeef );
+    ret = RemoveDirectoryW( folderW );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "RemoveDirectory: %d %lu\n", ret, GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = MoveFileExW( folderW, L"C:\\wineskin-folder-renamed", 0 );
+    ok( !ret && GetLastError() == ERROR_ACCESS_DENIED, "MoveFileEx: %d %lu\n", ret, GetLastError() );
+    ok( GetFileAttributesW( L"C:\\wineskin-folder-renamed" ) == INVALID_FILE_ATTRIBUTES, "renamed\n" );
+
+    /* change notifications */
+    change = FindFirstChangeNotificationW( folderW, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME );
+    ok( change != INVALID_HANDLE_VALUE, "FindFirstChangeNotification failed: %lu\n", GetLastError() );
+    if (change != INVALID_HANDLE_VALUE)
+    {
+        file = CreateFileW( L"C:\\wineskin-folder-test\\notify.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
+        CloseHandle( file );
+        ok( WaitForSingleObject( change, 5000 ) == WAIT_OBJECT_0, "no notification\n" );
+        FindCloseChangeNotification( change );
+        DeleteFileW( L"C:\\wineskin-folder-test\\notify.txt" );
+    }
+    ok( DeleteFileW( L"C:\\wineskin-folder-test\\file.txt" ), "DeleteFile failed: %lu\n", GetLastError() );
+
+    /* a folder whose Unix folder is missing, and is made */
+    SetLastError( 0xdeadbeef );
+    ok( GetFileAttributesW( L"C:\\wineskin-folder-new" ) == INVALID_FILE_ATTRIBUTES &&
+        GetLastError() == ERROR_FILE_NOT_FOUND, "attributes: %lu\n", GetLastError() );
+    ret = CreateDirectoryW( L"C:\\wineskin-folder-new", NULL );
+    ok( ret, "CreateDirectory failed: %lu\n", GetLastError() );
+    swprintf( path2, ARRAY_SIZE(path2), L"\\\\?\\unix%s", unix_new );
+    ok( GetFileAttributesW( path2 ) & FILE_ATTRIBUTE_DIRECTORY, "%s: %lu\n", wine_dbgstr_w(path2), GetLastError() );
+    SetLastError( 0xdeadbeef );
+    ret = CreateDirectoryW( L"C:\\wineskin-folder-new", NULL );
+    ok( !ret && GetLastError() == ERROR_ALREADY_EXISTS, "CreateDirectory: %d %lu\n", ret, GetLastError() );
+}
+
 START_TEST(file)
 {
     char temp_path[MAX_PATH];
@@ -7091,4 +7277,5 @@ START_TEST(file)
     test_eof();
     test_symbolic_link();
     test_posix_semantics();
+    test_wineskin_folders();
 }

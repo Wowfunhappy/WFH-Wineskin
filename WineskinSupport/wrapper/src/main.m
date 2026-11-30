@@ -81,11 +81,12 @@ static BOOL Msync(NSDictionary *config)
 /* The Windows user of a wrapper is "Wineskin", whoever runs it on whichever Mac, and that user's
    folder (C:\users\Wineskin) is the wrapper's own folder in ~/Library/Application Support, named by
    kDataFolderKey: what a program saves for its user outlasts the wrapper, and the wrapper holds
-   nothing of the person who runs it. There is no link: Wine looks the folder up where
-   WINESKIN_PROFILE says ("the folder of a wrapper's Windows user" in dlls/ntdll/unix/file.c). In
-   that folder, Documents is the Mac's Documents unless kDocumentsInSupportKey is on, and Downloads,
-   Music, Pictures and Videos are the Mac's (links, made once). With kAppDataInSupportKey off,
-   AppData is kept in the wrapper instead (WINESKIN_APPDATA). See ApplyProfile().
+   nothing of the person who runs it. In that folder, Documents is the Mac's Documents unless
+   kDocumentsInSupportKey is on, and Downloads, Music, Pictures and Videos are the Mac's. With
+   kAppDataInSupportKey off, AppData is kept in the wrapper instead. There are no links: Wine looks
+   each of those folders up where WINESKIN_FOLDERS says ("folders that are other Unix folders" in
+   dlls/ntdll/unix/file.c; FolderRedirects()), and the folder's place keeps an empty directory. See
+   ApplyProfile().
 
    A prefix made before the user was "Wineskin" has a user folder under the name of whoever made
    it. MigrateUser() moves it over once, and kProfileAliasKey keeps the old name, which Wine goes on
@@ -104,6 +105,7 @@ static NSString *const kIdentifierPathKey = @"IdentifierPath";
 
 @class Wrapper;
 static NSString *DataFolderPath(Wrapper *w);
+static NSString *FolderRedirects(Wrapper *w, BOOL ready);
 /* Set by --create-prefix: the user folder stays in the prefix as Wine makes it, for the build to make
    users\Default of. */
 static BOOL keepUserFolderInPrefix;
@@ -228,6 +230,20 @@ static void AskToOpenAgain(void)
     exit(0);
 }
 
+/* Tells the user why the wrapper's program did not start; a launch never fails without a word. */
+static void ShowLaunchFailure(NSString *message, NSString *information)
+{
+    NSAlert *alert = [[NSAlert alloc] init];
+
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp activateIgnoringOtherApps:YES];
+    alert.messageText = message;
+    alert.informativeText = [information stringByAppendingString:
+        @"\n\nHold Option while opening this app to change its settings."];
+    [alert runModal];
+}
+
 #pragma mark - Wrapper paths and configuration
 
 @interface Wrapper : NSObject
@@ -243,7 +259,6 @@ static void AskToOpenAgain(void)
 - (NSString *)wineserverBinary;
 - (NSDictionary *)environment;
 - (BOOL)prefixExists;
-- (BOOL)ensureRequiredDriveLinks;
 - (BOOL)usesWineskinUser;
 - (BOOL)hasOtherUserFolder;
 - (void)save;
@@ -397,33 +412,6 @@ static NSString *UnpackedLibraries(NSString *lib)
            [fm fileExistsAtPath:[self.prefixPath stringByAppendingPathComponent:@"drive_c/windows/system32/kernel32.dll"]];
 }
 
-/* The launcher and the registry use Z: for absolute Unix paths, and C: is the prefix's Windows
-   directory. A copied wrapper must keep those links byte-for-byte: some file-copy implementations
-   can produce a symlink with trailing bytes in its destination. Restore either required link before
-   starting Wine instead of leaving a valid-looking but unusable drive mapping in the prefix. */
-- (BOOL)ensureRequiredDriveLinks
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *dosdevices = [self.prefixPath stringByAppendingPathComponent:@"dosdevices"];
-    NSDictionary *required = @{ @"c:": @"../drive_c", @"z:": @"/" };
-
-    if (![fm createDirectoryAtPath:dosdevices withIntermediateDirectories:YES attributes:nil error:NULL])
-        return NO;
-    for (NSString *name in required)
-    {
-        NSString *path = [dosdevices stringByAppendingPathComponent:name];
-        NSString *target = [fm destinationOfSymbolicLinkAtPath:path error:NULL];
-
-        if ([target isEqual:required[name]])
-            continue;
-        if (![fm removeItemAtPath:path error:NULL] && [fm fileExistsAtPath:path])
-            return NO;
-        if (![fm createSymbolicLinkAtPath:path withDestinationPath:required[name] error:NULL])
-            return NO;
-    }
-    return YES;
-}
-
 - (void)save
 {
     [[NSFileManager defaultManager] createDirectoryAtPath:[self.configPath stringByDeletingLastPathComponent]
@@ -480,19 +468,11 @@ static NSString *UnpackedLibraries(NSString *lib)
     NSMutableDictionary *env = [[[NSProcessInfo processInfo] environment] mutableCopy];
     NSString *lib = [self.enginePath stringByAppendingPathComponent:@"lib"];
     env[@"WINEPREFIX"] = self.prefixPath;
-    /* Wine names the Windows user after USER, and looks its folder up in WINESKIN_PROFILE. */
-    if ([self usesWineskinUser])
-    {
-        env[@"USER"] = kWindowsUser;
-        if (!keepUserFolderInPrefix)
-        {
-            env[@"WINESKIN_PROFILE"] = DataFolderPath(self);
-            if (!AppDataInSupport(self.config))
-                env[@"WINESKIN_APPDATA"] = [[self driveCPath] stringByAppendingPathComponent:@"users/Wineskin/AppData"];
-            if ([self.config[kProfileAliasKey] length])
-                env[@"WINESKIN_PROFILE_ALIAS"] = self.config[kProfileAliasKey];
-        }
-    }
+    /* Wine names the Windows user after USER, and looks its folders up where WINESKIN_FOLDERS says. */
+    if ([self usesWineskinUser]) env[@"USER"] = kWindowsUser;
+    [env removeObjectForKey:@"WINESKIN_FOLDERS"];
+    NSString *folders = FolderRedirects(self, NO);
+    if (folders.length) env[@"WINESKIN_FOLDERS"] = folders;
     env[@"CFProcessPath"] = [[NSBundle mainBundle] executablePath];
     /* Every Wine process takes this bundle as its own. The process this one becomes (ExecProgram) is
        the bundle's application; winemac starts the others as agents, which become applications when
@@ -557,7 +537,6 @@ static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *dir
     task.launchPath = [w wineBinary];
     task.arguments = args;
     task.environment = environment;
-    if ([w prefixExists] && !keepUserFolderInPrefix) ApplyDataFolders(w);
     NSString *support = [w.prefixPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:support withIntermediateDirectories:YES attributes:nil error:NULL];
     task.currentDirectoryPath = directory ?: support;
@@ -570,8 +549,10 @@ static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *dir
     return task;
 }
 
+/* The user folders are put in place first: the environment tells Wine where they are. */
 static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSString *logName)
 {
+    if ([w prefixExists] && !keepUserFolderInPrefix) ApplyDataFolders(w);
     return StartWineWithEnvironment(w, args, directory, logName, [w environment]);
 }
 
@@ -726,50 +707,6 @@ static NSString *DataFolderPath(Wrapper *w)
     return [dirs.firstObject stringByAppendingPathComponent:name];
 }
 
-/* Makes a user folder in the prefix a link to another folder. Items of a folder that was a directory
-   move into the other folder; one that was a link to elsewhere (Documents to the Mac's) is only
-   replaced. */
-static void LinkFolder(NSString *folder, NSString *target)
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDictionary *attrs = [fm attributesOfItemAtPath:folder error:NULL];
-
-    [fm createDirectoryAtPath:target withIntermediateDirectories:YES attributes:nil error:NULL];
-    if ([attrs[NSFileType] isEqual:NSFileTypeSymbolicLink])
-    {
-        if ([[fm destinationOfSymbolicLinkAtPath:folder error:NULL] isEqual:target]) return;
-        [fm removeItemAtPath:folder error:NULL];
-    }
-    else if (attrs)
-    {
-        for (NSString *item in [fm contentsOfDirectoryAtPath:folder error:NULL])
-        {
-            NSString *to = [target stringByAppendingPathComponent:item];
-            if (![fm fileExistsAtPath:to])
-                [fm moveItemAtPath:[folder stringByAppendingPathComponent:item] toPath:to error:NULL];
-        }
-        if (![fm removeItemAtPath:folder error:NULL]) return;
-    }
-    [fm createSymbolicLinkAtPath:folder withDestinationPath:target error:NULL];
-}
-
-/* Undoes LinkFolder for a folder that belongs in the prefix: it is a directory again, with the items
-   moved back. */
-static void UnlinkFolder(NSString *folder, NSString *target)
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDictionary *attrs = [fm attributesOfItemAtPath:folder error:NULL];
-
-    if (![attrs[NSFileType] isEqual:NSFileTypeSymbolicLink] ||
-        ![[fm destinationOfSymbolicLinkAtPath:folder error:NULL] isEqual:target])
-        return;
-    [fm removeItemAtPath:folder error:NULL];
-    [fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:NULL];
-    for (NSString *item in [fm contentsOfDirectoryAtPath:target error:NULL])
-        [fm moveItemAtPath:[target stringByAppendingPathComponent:item]
-                    toPath:[folder stringByAppendingPathComponent:item] error:NULL];
-}
-
 static BOOL IsLink(NSString *path)
 {
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
@@ -799,6 +736,252 @@ static void MergeFolder(NSString *from, NSString *to)
         else if ([srcAttrs[NSFileType] isEqual:NSFileTypeSymbolicLink])
             [fm removeItemAtPath:src error:NULL];
     }
+}
+
+/* Finder's own items, which any folder it shows can get: a folder with nothing else is empty. */
+static BOOL IsFinderItem(NSString *name)
+{
+    return [name isEqual:@".DS_Store"] || [name isEqual:@".localized"];
+}
+
+static BOOL IsEmptyFolder(NSString *path)
+{
+    NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:path error:NULL];
+
+    if (!items) return NO;
+    for (NSString *item in items) if (!IsFinderItem(item)) return NO;
+    return YES;
+}
+
+/* Whether a folder holds nothing but Finder's files (IsFinderItem()) and folders that hold nothing else.
+   A link is never followed: it counts as something held. */
+static BOOL IsEmptyTree(NSString *path)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *items = [fm contentsOfDirectoryAtPath:path error:NULL];
+
+    if (!items) return NO;
+    for (NSString *item in items)
+    {
+        NSString *sub = [path stringByAppendingPathComponent:item];
+        NSString *type = [fm attributesOfItemAtPath:sub error:NULL][NSFileType];
+
+        if (IsFinderItem(item) && [type isEqual:NSFileTypeRegular]) continue;
+        if (![type isEqual:NSFileTypeDirectory] || !IsEmptyTree(sub)) return NO;
+    }
+    return YES;
+}
+
+/* Removes a folder IsEmptyTree() accepts: its Finder files, then its folders, then itself. rmdir()
+   leaves any folder that holds something. */
+static void RemoveEmptyTree(NSString *path)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (NSString *item in [fm contentsOfDirectoryAtPath:path error:NULL])
+    {
+        NSString *sub = [path stringByAppendingPathComponent:item];
+        NSString *type = [fm attributesOfItemAtPath:sub error:NULL][NSFileType];
+
+        if (IsFinderItem(item) && [type isEqual:NSFileTypeRegular]) [fm removeItemAtPath:sub error:NULL];
+        else if ([type isEqual:NSFileTypeDirectory]) RemoveEmptyTree(sub);
+    }
+    rmdir(path.fileSystemRepresentation);
+}
+
+/* A name in a folder for an item whose own name is taken there: "name (Windows).ext", then
+   "name (Windows 2).ext" and so on; a folder's name keeps no extension apart. */
+static NSString *FreeName(NSString *folder, NSString *name, BOOL isFolder)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *base = isFolder ? name : [name stringByDeletingPathExtension];
+    NSString *extension = isFolder ? @"" : [name pathExtension];
+
+    if (!base.length) base = name, extension = @"";
+    for (int i = 1; ; i++)
+    {
+        NSString *free = [base stringByAppendingString:i == 1 ? @" (Windows)" : [NSString stringWithFormat:@" (Windows %d)", i]];
+        if (extension.length) free = [free stringByAppendingPathExtension:extension];
+        if (![fm attributesOfItemAtPath:[folder stringByAppendingPathComponent:free] error:NULL]) return free;
+    }
+}
+
+/* Moves what one folder holds into another, keeping all of it: an item whose name the other folder
+   has nothing of moves as it is, a folder that both have is merged the same way, and any other item
+   moves under a free name (FreeName()). A folder that holds nothing (IsEmptyTree()), such as the
+   empty Screenshots folder Wine makes in Pictures, goes instead of moving. Finder's items stay. Returns
+   YES when nothing else is left. */
+static BOOL MoveItemsInto(NSString *from, NSString *to)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL emptied = YES;
+
+    for (NSString *item in [fm contentsOfDirectoryAtPath:from error:NULL])
+    {
+        NSString *src = [from stringByAppendingPathComponent:item], *dst = [to stringByAppendingPathComponent:item];
+        NSDictionary *srcAttrs = [fm attributesOfItemAtPath:src error:NULL];
+        NSDictionary *dstAttrs = [fm attributesOfItemAtPath:dst error:NULL];
+        BOOL isFolder = [srcAttrs[NSFileType] isEqual:NSFileTypeDirectory];
+
+        if (IsFinderItem(item)) continue;
+        if (isFolder && IsEmptyTree(src))
+        {
+            RemoveEmptyTree(src);
+            if ([fm attributesOfItemAtPath:src error:NULL]) emptied = NO;
+            continue;
+        }
+        if (isFolder && [dstAttrs[NSFileType] isEqual:NSFileTypeDirectory])
+        {
+            if (MoveItemsInto(src, dst))
+            {
+                for (NSString *finder in [fm contentsOfDirectoryAtPath:src error:NULL])
+                    [fm removeItemAtPath:[src stringByAppendingPathComponent:finder] error:NULL];
+                rmdir(src.fileSystemRepresentation);
+            }
+            if ([fm attributesOfItemAtPath:src error:NULL]) emptied = NO;
+            continue;
+        }
+        if (dstAttrs) dst = [to stringByAppendingPathComponent:FreeName(to, item, isFolder)];
+        if (![fm moveItemAtPath:src toPath:dst error:NULL])
+        {
+            NSLog(@"Could not move %@ to %@", src, dst);
+            emptied = NO;
+        }
+    }
+    return emptied;
+}
+
+/* Readies the place of a folder whose Windows path is to be the Mac folder "target" (FolderRedirects()):
+   the place is to be an empty directory, which a listing of its parent shows. A link there goes
+   (removing a link never touches what it names) when it names the target or nothing, or with anyLink
+   whatever it names; a directory there gives what it holds to the target (MoveItemsInto()). With
+   ready off nothing changes: only whether the place is so, or is missing, is told. NO when the folder
+   is to stay the place itself: the target is no directory, the place holds what could not move, or is
+   a file or a link of the person's own. */
+static BOOL ReadyFolderRedirect(NSString *place, NSString *target, BOOL anyLink, BOOL ready)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:place error:NULL];
+    struct stat place_st, target_st;
+    BOOL isDir;
+
+    if (!target || ![fm fileExistsAtPath:target isDirectory:&isDir] || !isDir) return NO;
+    if ([attrs[NSFileType] isEqual:NSFileTypeSymbolicLink])
+    {
+        BOOL dangling = stat(place.fileSystemRepresentation, &place_st) != 0;
+        BOOL same = !dangling && !stat(target.fileSystemRepresentation, &target_st) &&
+                    place_st.st_dev == target_st.st_dev && place_st.st_ino == target_st.st_ino;
+
+        if (!anyLink && !dangling && !same) return NO;
+        if (!ready) return YES;
+        if (unlink(place.fileSystemRepresentation)) return NO;
+        attrs = nil;
+    }
+    else if (attrs && ![attrs[NSFileType] isEqual:NSFileTypeDirectory]) return NO;
+    else if (attrs && !stat(place.fileSystemRepresentation, &place_st) && !stat(target.fileSystemRepresentation, &target_st) &&
+             place_st.st_dev == target_st.st_dev && place_st.st_ino == target_st.st_ino)
+        return NO;  /* the place is the target itself */
+    else if (attrs && !IsEmptyFolder(place))
+    {
+        if (!ready || !MoveItemsInto(place, target)) return NO;
+    }
+    if (!attrs && ready) [fm createDirectoryAtPath:place withIntermediateDirectories:NO attributes:nil error:NULL];
+    return YES;
+}
+
+/* Makes the place of a folder a directory of its own: a link there goes. */
+static void KeepFolder(NSString *place)
+{
+    if (IsLink(place)) unlink(place.fileSystemRepresentation);
+    [[NSFileManager defaultManager] createDirectoryAtPath:place withIntermediateDirectories:NO attributes:nil error:NULL];
+}
+
+static NSString *MacFolder(NSSearchPathDirectory directory)
+{
+    return NSSearchPathForDirectoriesInDomains(directory, NSUserDomainMask, YES).firstObject;
+}
+
+/* The folders of a Windows user's folder "home" that are other folders (by their names in it), as
+   FolderRedirects() gives them: AppData in Application Support or in the wrapper, as kAppDataInSupportKey
+   says; Documents the Mac's or in Application Support, as kDocumentsInSupportKey says; Downloads,
+   Music, Pictures and Videos the Mac's. The Wineskin user's folder (profile) is the wrapper's folder in
+   Application Support itself; another user's is in the prefix. */
+static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profile, BOOL ready)
+{
+    NSMutableDictionary *redirects = [NSMutableDictionary dictionary];
+    NSString *data = DataFolderPath(w), *appData = nil, *documents = nil;
+    NSDictionary *macFolders = @{ @"Downloads" : @(NSDownloadsDirectory), @"Music" : @(NSMusicDirectory),
+                                  @"Pictures" : @(NSPicturesDirectory), @"Videos" : @(NSMoviesDirectory) };
+    BOOL documentsInSupport = [w.config[kDocumentsInSupportKey] boolValue];
+
+    if (profile && !AppDataInSupport(w.config))
+        appData = [[w driveCPath] stringByAppendingPathComponent:@"users/Wineskin/AppData"];
+    else if (!profile && AppDataInSupport(w.config))
+        appData = [data stringByAppendingPathComponent:@"AppData"];
+    if (appData && ready)
+        [[NSFileManager defaultManager] createDirectoryAtPath:appData withIntermediateDirectories:YES attributes:nil error:NULL];
+    if (ReadyFolderRedirect([home stringByAppendingPathComponent:@"AppData"], appData, NO, ready))
+        redirects[@"AppData"] = appData;
+
+    if (!documentsInSupport) documents = MacFolder(NSDocumentDirectory);
+    else if (!profile) documents = [data stringByAppendingPathComponent:@"Documents"];
+    if (documents && ready && documentsInSupport)
+        [[NSFileManager defaultManager] createDirectoryAtPath:documents withIntermediateDirectories:YES attributes:nil error:NULL];
+    if (ReadyFolderRedirect([home stringByAppendingPathComponent:@"Documents"], documents, YES, ready))
+        redirects[@"Documents"] = documents;
+    else if (ready && profile && documentsInSupport)
+        KeepFolder([home stringByAppendingPathComponent:@"Documents"]);
+
+    for (NSString *name in macFolders)
+    {
+        NSString *target = MacFolder([macFolders[name] unsignedIntegerValue]);
+        if (ReadyFolderRedirect([home stringByAppendingPathComponent:name], target, NO, ready))
+            redirects[name] = target;
+    }
+    return redirects;
+}
+
+/* The folders of the Windows file system that are other folders of the Mac, as Wine takes them from
+   WINESKIN_FOLDERS ("folders that are other Unix folders" in dlls/ntdll/unix/file.c): a line for each,
+   its Windows path, "|" and the Mac folder. For the Wineskin user they are the user's folder
+   (C:\users\Wineskin, also under kProfileAliasKey's name) and its folders of UserFolderRedirects(); for
+   the users of a prefix that MigrateUser() could not bring over yet, their folders of
+   UserFolderRedirects(). With ready on, the places of the folders are readied first
+   (ReadyFolderRedirect()). */
+static NSString *FolderRedirects(Wrapper *w, BOOL ready)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *users = [[w driveCPath] stringByAppendingPathComponent:@"users"];
+    NSMutableArray *lines = [NSMutableArray array];
+
+    if (keepUserFolderInPrefix) return @"";
+    if ([w usesWineskinUser])
+    {
+        NSString *data = DataFolderPath(w), *alias = w.config[kProfileAliasKey];
+        NSMutableArray *names = [NSMutableArray arrayWithObject:kWindowsUser];
+        NSDictionary *folders = UserFolderRedirects(w, data, YES, ready);
+
+        if (alias.length && ![alias isEqual:kWindowsUser]) [names addObject:alias];
+        for (NSString *name in names)
+            [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@|%@", name, data]];
+        for (NSString *name in names)
+            for (NSString *folder in folders)
+                [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@\\%@|%@", name, folder, folders[folder]]];
+    }
+    else
+    {
+        for (NSString *user in [fm contentsOfDirectoryAtPath:users error:NULL])
+        {
+            NSString *home = [users stringByAppendingPathComponent:user];
+            NSDictionary *folders;
+
+            if ([user isEqual:@"Public"] || [user isEqual:@"Default"] || [user hasPrefix:@"."] || IsLink(home)) continue;
+            folders = UserFolderRedirects(w, home, NO, ready);
+            for (NSString *folder in folders)
+                [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@\\%@|%@", user, folder, folders[folder]]];
+        }
+    }
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 /* Whether a Wine server is running for the prefix: its socket answers. */
@@ -882,9 +1065,11 @@ static void MigrateUser(Wrapper *w)
 
 /* Prepares the "Wineskin" user's folder, the wrapper's folder in Application Support, for the person
    running the wrapper now. The prefix keeps an empty users\Wineskin directory (a listing of C:\users
-   shows it); what Wine put into it while it had no WINESKIN_PROFILE goes to Application Support. A
-   new folder gets what users\Default holds (the folders Windows programs expect, as the build left
-   them). */
+   shows it); what Wine put into it while its folders were not elsewhere goes to Application Support
+   (MoveItemsInto()). A new folder gets what users\Default holds (the folders Windows programs expect,
+   as the build left them). Then the folders that are other folders are readied
+   (FolderRedirects()), and Desktop is a directory of its own rather than Wine's link to the Mac's
+   Desktop, so the shortcuts installers put there stay out of Finder. */
 static void ApplyProfile(Wrapper *w)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -892,29 +1077,28 @@ static void ApplyProfile(Wrapper *w)
     NSString *profile = [users stringByAppendingPathComponent:kWindowsUser];
     NSString *skeleton = [users stringByAppendingPathComponent:@"Default"];
     NSString *data = DataFolderPath(w);
-    NSString *inWrapper = [profile stringByAppendingPathComponent:@"AppData"];
-    NSString *appData = [data stringByAppendingPathComponent:@"AppData"];
     BOOL appDataInSupport = AppDataInSupport(w.config);
 
     [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
-    if (IsLink(profile)) [fm removeItemAtPath:profile error:NULL];
-    [fm createDirectoryAtPath:profile withIntermediateDirectories:YES attributes:nil error:NULL];
+    KeepFolder(profile);
     for (NSString *item in [fm contentsOfDirectoryAtPath:profile error:NULL])
     {
         NSString *src = [profile stringByAppendingPathComponent:item], *dst = [data stringByAppendingPathComponent:item];
-        BOOL isDir = NO;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:dst error:NULL];
 
         /* AppData is kept here with the option off */
-        if ([item isEqual:@"AppData"] && !appDataInSupport) continue;
-        if (![fm attributesOfItemAtPath:dst error:NULL])
-            [fm moveItemAtPath:src toPath:dst error:NULL];
-        else if ([fm fileExistsAtPath:src isDirectory:&isDir] && isDir && !IsLink(src))
+        if (IsFinderItem(item) || ([item isEqual:@"AppData"] && !appDataInSupport)) continue;
+        if (!attrs) [fm moveItemAtPath:src toPath:dst error:NULL];
+        /* a link that Wine made there names a Mac folder; it goes, and the folder stays as it is */
+        else if (IsLink(src)) [fm removeItemAtPath:src error:NULL];
+        else if ([attrs[NSFileType] isEqual:NSFileTypeDirectory] && MoveItemsInto(src, dst))
         {
-            MergeFolder(src, dst);
+            for (NSString *finder in [fm contentsOfDirectoryAtPath:src error:NULL])
+                [fm removeItemAtPath:[src stringByAppendingPathComponent:finder] error:NULL];
             rmdir(src.fileSystemRepresentation);
         }
-        else if (IsLink(src))
-            [fm removeItemAtPath:src error:NULL];
+        else if (![attrs[NSFileType] isEqual:NSFileTypeDirectory])
+            [fm moveItemAtPath:src toPath:[data stringByAppendingPathComponent:FreeName(data, item, NO)] error:NULL];
     }
     for (NSString *item in [fm contentsOfDirectoryAtPath:skeleton error:NULL])
     {
@@ -922,72 +1106,16 @@ static void ApplyProfile(Wrapper *w)
         if (![fm attributesOfItemAtPath:to error:NULL])
             [fm copyItemAtPath:[skeleton stringByAppendingPathComponent:item] toPath:to error:NULL];
     }
-
-    /* AppData: in Application Support, or with the option off in the wrapper (WINESKIN_APPDATA), with
-       an empty directory in Application Support for a listing of the user's folder to show */
-    if (IsLink(appData)) [fm removeItemAtPath:appData error:NULL];
-    [fm createDirectoryAtPath:appData withIntermediateDirectories:NO attributes:nil error:NULL];
-    if (appDataInSupport)
-    {
-        if ([fm attributesOfItemAtPath:inWrapper error:NULL])
-        {
-            MergeFolder(inWrapper, appData);
-            rmdir(inWrapper.fileSystemRepresentation);
-        }
-    }
-    else
-    {
-        [fm createDirectoryAtPath:inWrapper withIntermediateDirectories:YES attributes:nil error:NULL];
-        MergeFolder(appData, inWrapper);
-    }
-
-    /* Documents: the Mac's, or with the option on a directory there */
-    NSString *docs = [data stringByAppendingPathComponent:@"Documents"];
-    NSString *mac = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    if ([w.config[kDocumentsInSupportKey] boolValue])
-    {
-        if (IsLink(docs)) [fm removeItemAtPath:docs error:NULL];
-        [fm createDirectoryAtPath:docs withIntermediateDirectories:NO attributes:nil error:NULL];
-    }
-    else if (!IsLink(docs) || ![[fm destinationOfSymbolicLinkAtPath:docs error:NULL] isEqual:mac])
-    {
-        /* what the program saved in a directory there stays, under another name */
-        if (!IsLink(docs) && [fm contentsOfDirectoryAtPath:docs error:NULL].count)
-        {
-            NSString *kept = [data stringByAppendingPathComponent:@"Documents (Application Support)"];
-            for (int i = 2; [fm attributesOfItemAtPath:kept error:NULL]; i++)
-                kept = [data stringByAppendingPathComponent:
-                        [NSString stringWithFormat:@"Documents (Application Support %d)", i]];
-            [fm moveItemAtPath:docs toPath:kept error:NULL];
-        }
-        else
-            [fm removeItemAtPath:docs error:NULL];
-        [fm createSymbolicLinkAtPath:docs withDestinationPath:mac error:NULL];
-    }
-
-    /* the Mac's other folders, where there is nothing yet */
-    NSDictionary *macFolders = @{ @"Downloads" : @(NSDownloadsDirectory), @"Music" : @(NSMusicDirectory),
-                                  @"Pictures" : @(NSPicturesDirectory), @"Videos" : @(NSMoviesDirectory) };
-    for (NSString *name in macFolders)
-    {
-        NSString *folder = [data stringByAppendingPathComponent:name];
-        NSString *target = NSSearchPathForDirectoriesInDomains([macFolders[name] unsignedIntegerValue],
-                                                               NSUserDomainMask, YES).firstObject;
-        if (target && ![fm attributesOfItemAtPath:folder error:NULL])
-            [fm createSymbolicLinkAtPath:folder withDestinationPath:target error:NULL];
-    }
-
-    /* Desktop is a directory there rather than Wine's link to the Mac's Desktop, so the shortcuts
-       installers put there stay out of Finder */
-    NSString *desktop = [data stringByAppendingPathComponent:@"Desktop"];
-    if (IsLink(desktop)) [fm removeItemAtPath:desktop error:NULL];
-    [fm createDirectoryAtPath:desktop withIntermediateDirectories:NO attributes:nil error:NULL];
+    if (appDataInSupport) KeepFolder([data stringByAppendingPathComponent:@"AppData"]);
+    FolderRedirects(w, YES);
+    KeepFolder([data stringByAppendingPathComponent:@"Desktop"]);
 }
 
 /* Puts the user folders where the options say: ApplyProfile() for the Wineskin user, after
    MigrateUser() for a prefix with a user folder of another name. Such a prefix that could not be
-   brought over now (a program of the wrapper is running) gets each user's AppData and Documents
-   folders placed as before. */
+   brought over now (a program of the wrapper is running) gets each user's folders readied where they
+   are (FolderRedirects()); an AppData folder that is a link to Application Support from before is a
+   directory again with the option off, and its items come back. */
 static void ApplyDataFolders(Wrapper *w)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -999,36 +1127,23 @@ static void ApplyDataFolders(Wrapper *w)
         ApplyProfile(w);
         return;
     }
-    BOOL appData = AppDataInSupport(w.config), documents = [w.config[kDocumentsInSupportKey] boolValue];
-    NSString *data = (appData || documents) ? DataFolderPath(w) : nil;
-
-    for (NSString *user in [fm contentsOfDirectoryAtPath:users error:NULL])
+    if (!AppDataInSupport(w.config) && w.config[kDataFolderKey])
     {
-        NSString *home = [users stringByAppendingPathComponent:user];
-        NSString *docs = [home stringByAppendingPathComponent:@"Documents"];
-        NSDictionary *attrs;
+        NSString *appData = [DataFolderPath(w) stringByAppendingPathComponent:@"AppData"];
+        struct stat st, target_st;
 
-        if ([user isEqual:@"Public"] || [user hasPrefix:@"."]) continue;
-
-        if (appData)
-            LinkFolder([home stringByAppendingPathComponent:@"AppData"], [data stringByAppendingPathComponent:@"AppData"]);
-        else if (w.config[kDataFolderKey])
-            UnlinkFolder([home stringByAppendingPathComponent:@"AppData"],
-                         [DataFolderPath(w) stringByAppendingPathComponent:@"AppData"]);
-
-        if (documents)
-            LinkFolder(docs, [data stringByAppendingPathComponent:@"Documents"]);
-        else if ((attrs = [fm attributesOfItemAtPath:docs error:NULL]) &&
-                 [attrs[NSFileType] isEqual:NSFileTypeSymbolicLink] && w.config[kDataFolderKey] &&
-                 [[fm destinationOfSymbolicLinkAtPath:docs error:NULL]
-                     isEqual:[DataFolderPath(w) stringByAppendingPathComponent:@"Documents"]])
+        for (NSString *user in [fm contentsOfDirectoryAtPath:users error:NULL])
         {
-            /* back to the Mac's Documents; what the program saved stays in Application Support */
-            NSString *mac = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            [fm removeItemAtPath:docs error:NULL];
-            [fm createSymbolicLinkAtPath:docs withDestinationPath:mac error:NULL];
+            NSString *place = [[users stringByAppendingPathComponent:user] stringByAppendingPathComponent:@"AppData"];
+
+            if (!IsLink(place) || stat(place.fileSystemRepresentation, &st) ||
+                stat(appData.fileSystemRepresentation, &target_st) ||
+                st.st_dev != target_st.st_dev || st.st_ino != target_st.st_ino) continue;
+            KeepFolder(place);
+            MoveItemsInto(appData, place);
         }
     }
+    FolderRedirects(w, YES);
 }
 
 /* The first icon group of a Windows program, as the contents of a .ico file; nil when the file is not
@@ -1413,7 +1528,6 @@ static void StartSessionWatcher(void)
 static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 {
     NSString *program = [w programUnixPath];
-    NSMutableDictionary *env = [[w environment] mutableCopy];
     NSString *log = LogFilePath(w, @"Last Run");
 
     KeepDesktopInPrefix(w);
@@ -1421,6 +1535,8 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     ApplyDisplayScale(w);
     MatchFontSmoothing(w);
     MatchBundleIcon(w);
+    /* after the user folders are in place: the environment tells Wine where they are */
+    NSMutableDictionary *env = [[w environment] mutableCopy];
     NSMutableArray *args = [LoaderCommandForProgram(w, program, env) mutableCopy];
     [args addObject:program];
     NSString *argString = w.config[kArgumentsKey];
@@ -1446,8 +1562,11 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup([args[i] fileSystemRepresentation]);
     StartSessionWatcher();
     execv(argv[0], argv);
+    int error = errno;
     perror("execv");
-    _exit(1);
+    ShowLaunchFailure([NSString stringWithFormat:@"%@ could not be started.", [w name]],
+                      [NSString stringWithFormat:@"%s (%@)", strerror(error), args[0]]);
+    exit(1);
 }
 
 #pragma mark - Configuration window
@@ -2193,11 +2312,7 @@ int main(int argc, const char *argv[])
             Wrapper *w = [[Wrapper alloc] init];
             NSMutableArray *args = [NSMutableArray array];
             for (int i = 2; i < argc; i++) [args addObject:@(argv[i])];
-            if ([w prefixExists])
-            {
-                if (![w ensureRequiredDriveLinks]) return 1;
-                ApplyDataFolders(w);
-            }
+            if ([w prefixExists]) ApplyDataFolders(w);
             NSTask *task = [[NSTask alloc] init];
             task.launchPath = [w wineBinary];
             task.arguments = args;
@@ -2217,7 +2332,6 @@ int main(int argc, const char *argv[])
             [task waitUntilExit];
             WaitForWineserver(w);
             if (![w prefixExists]) return 1;
-            if (![w ensureRequiredDriveLinks]) return 1;
             KeepDesktopInPrefix(w);
             w.config[kRetinaModeKey] = @(MainDisplayIsRetina());
             [w save];
@@ -2229,8 +2343,6 @@ int main(int argc, const char *argv[])
         for (int i = 1; i < argc; i++)
             if (!strcmp(argv[i], kConfigureArgument.UTF8String)) optionHeld = YES;
         Wrapper *wrapper = [[Wrapper alloc] init];
-        if ([wrapper prefixExists] && ![wrapper ensureRequiredDriveLinks])
-            return 1;
         BOOL configChanged;
         IdentityChange change = UpdateIdentity(wrapper.config, &configChanged);
         if (configChanged) [wrapper save];

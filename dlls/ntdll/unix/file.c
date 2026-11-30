@@ -2017,14 +2017,248 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
                                              ULONG sharing, ULONG options );
 
 
-/* retrieve device/inode number for all the drives */
-static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
+/* WINESKIN: the built-in drives.
+ *
+ * C: is the prefix's drive_c and Z: is the Unix root, with or without links for them in dosdevices:
+ * where dosdevices/c: or z: is missing or doesn't lead to a directory (a link that a copy mangled, say),
+ * the drive is its built-in folder, and a link that leads to a directory is the drive (C: or Z: mapped
+ * elsewhere on purpose). Which of the two a drive is gets looked at again at most once a second, so
+ * looking a name up costs no system call more. mountmgr knows the two drives in the same way
+ * (get_dosdev_symlink() in dlls/mountmgr.sys/unixlib.c). */
+#define DRIVE_C ('c' - 'a')
+#define DRIVE_Z ('z' - 'a')
+
+static BOOL drive_link_is_dir( int drive )
+{
+    struct stat st;
+    char *path;
+    BOOL ret;
+
+    if (asprintf( &path, "%s/dosdevices/%c:", config_dir, 'a' + drive ) == -1) return TRUE;
+    ret = !stat( path, &st ) && S_ISDIR( st.st_mode );
+    free( path );
+    return ret;
+}
+
+/* the drives that are their built-in folders, as a mask of drive numbers */
+static unsigned int get_builtin_drives(void)
+{
+    static unsigned int mask;
+    static time_t checked;
+    time_t now = time( NULL );
+
+    if (__atomic_load_n( &checked, __ATOMIC_ACQUIRE ) != now)
+    {
+        unsigned int new_mask = 0;
+
+        if (!drive_link_is_dir( DRIVE_C )) new_mask |= 1 << DRIVE_C;
+        if (!drive_link_is_dir( DRIVE_Z )) new_mask |= 1 << DRIVE_Z;
+        __atomic_store_n( &mask, new_mask, __ATOMIC_RELAXED );
+        __atomic_store_n( &checked, now, __ATOMIC_RELEASE );
+    }
+    return __atomic_load_n( &mask, __ATOMIC_RELAXED );
+}
+
+/* the Unix path of the root of a drive, with the built-in drives; NULL for no memory */
+static char *get_drive_root_path( int drive )
+{
+    char *path = NULL;
+
+    if (get_builtin_drives() & (1 << drive))
+    {
+        if (drive == DRIVE_Z) return strdup( "/" );
+        if (asprintf( &path, "%s/drive_c", config_dir ) == -1) return NULL;
+        return path;
+    }
+    if (asprintf( &path, "%s/dosdevices/%c:", config_dir, 'a' + drive ) == -1) return NULL;
+    return path;
+}
+
+
+/* WINESKIN: folders that are other Unix folders.
+ *
+ * A folder of the Windows file system can be another Unix folder than the one at its place on its
+ * drive. The wrapper's launcher (WineskinSupport/wrapper/src/main.m) keeps the folder of a wrapper's
+ * Windows user (C:\users\Wineskin) in ~/Library/Application Support, and that user's Documents,
+ * Downloads, Music, Pictures and Videos are the Mac user's own folders, all without links.
+ * WINESKIN_FOLDERS lists such folders, one a line: the Windows path, "|", and the Unix folder
+ * ("C:\users\Wineskin\Documents|/Users/name/Documents").
+ *
+ * A path in such a folder is looked up in its Unix folder. The folder's components match a path's as
+ * names in a directory do, whatever their case or by their short names; of the folders that hold a
+ * path, the longest counts (find_folder_redirect()). Where the folder is on its drive, the parent keeps
+ * a real directory, empty, which a listing of the parent shows. The folder itself is a directory too:
+ * it can be made where its Unix folder is missing, but neither renamed nor deleted, as the Unix folder
+ * stays where WINESKIN_FOLDERS names it (is_folder_redirect_root()). A Unix path in the Unix folder is
+ * the Windows path again
+ * (find_drive_nt_root()), and a name relative to a directory that holds such a folder is looked up from
+ * that directory's Windows path (get_folder_redirect_root()). */
+#define MAX_FOLDER_REDIRECTS 64
+
+struct folder_component
+{
+    const WCHAR *name;
+    unsigned int len;
+    WCHAR        short_name[12];
+    unsigned int short_len;  /* 0 when the name is a legal 8.3 name */
+};
+
+struct folder_redirect
+{
+    int                      drive;
+    unsigned int             count;     /* components below the root of the drive */
+    struct folder_component *components;
+    WCHAR                   *path;      /* the components, with backslashes between them */
+    unsigned int             path_len;
+    char                    *unix_dir;  /* without a trailing slash; "" is the root */
+};
+
+static struct folder_redirect folder_redirects[MAX_FOLDER_REDIRECTS];
+static unsigned int folder_redirect_count;
+static pthread_once_t folder_redirects_once = PTHREAD_ONCE_INIT;
+
+static void add_folder_redirect( const char *windows, size_t windows_len, const char *unix_dir, size_t unix_len )
+{
+    struct folder_redirect *redirect = &folder_redirects[folder_redirect_count];
+    WCHAR *path, *p, *end;
+    unsigned int count = 0, i;
+    int len;
+
+    if (folder_redirect_count == MAX_FOLDER_REDIRECTS || !unix_len || unix_dir[0] != '/') return;
+    while (unix_len > 1 && unix_dir[unix_len - 1] == '/') unix_len--;
+    if (unix_len == 1) unix_len = 0;
+    if (!(path = malloc( (windows_len + 1) * sizeof(WCHAR) ))) return;
+    len = ntdll_umbstowcs( windows, windows_len, path, windows_len );
+    while (len > 3 && path[len - 1] == '\\') len--;
+    if (len < 4 || path[1] != ':' || path[2] != '\\') goto failed;
+    if (path[0] >= 'a' && path[0] <= 'z') redirect->drive = path[0] - 'a';
+    else if (path[0] >= 'A' && path[0] <= 'Z') redirect->drive = path[0] - 'A';
+    else goto failed;
+
+    /* the path below the root of the drive, as components */
+    memmove( path, path + 3, (len - 3) * sizeof(WCHAR) );
+    len -= 3;
+    path[len] = 0;
+    for (p = path; p < path + len; p++) if (*p == '\\') count++;
+    if (!(redirect->components = calloc( count + 1, sizeof(*redirect->components) ))) goto failed;
+    for (p = path, i = 0; i <= count; i++, p = end + 1)
+    {
+        struct folder_component *component = &redirect->components[i];
+
+        for (end = p; end < path + len && *end != '\\'; end++) /* nothing */;
+        component->name = p;
+        component->len = end - p;
+        if (!component->len || component->len > MAX_DIR_ENTRY_LEN) goto failed;
+        if (p[0] == '.' && (component->len == 1 || (component->len == 2 && p[1] == '.'))) goto failed;
+        if (!is_legal_8dot3_name( p, component->len ))
+            component->short_len = hash_short_file_name( p, component->len, component->short_name );
+    }
+    if (!(redirect->unix_dir = malloc( unix_len + 1 ))) goto failed;
+    memcpy( redirect->unix_dir, unix_dir, unix_len );
+    redirect->unix_dir[unix_len] = 0;
+    redirect->count = count + 1;
+    redirect->path = path;
+    redirect->path_len = len;
+    TRACE( "%c:\\%s -> %s\n", 'A' + redirect->drive, debugstr_w(path), debugstr_a(redirect->unix_dir) );
+    folder_redirect_count++;
+    return;
+
+failed:
+    WARN( "invalid folder %s\n", debugstr_an( windows, windows_len ));
+    free( redirect->components );
+    free( path );
+    memset( redirect, 0, sizeof(*redirect) );
+}
+
+static void init_folder_redirects(void)
+{
+    const char *env = getenv( "WINESKIN_FOLDERS" ), *line, *end, *bar;
+
+    if (!env) return;
+    for (line = env; *line; line = *end ? end + 1 : end)
+    {
+        if (!(end = strchr( line, '\n' ))) end = line + strlen( line );
+        if ((bar = memchr( line, '|', end - line )))
+            add_folder_redirect( line, bar - line, bar + 1, end - bar - 1 );
+    }
+}
+
+static unsigned int get_folder_redirect_count(void)
+{
+    pthread_once( &folder_redirects_once, init_folder_redirects );
+    return folder_redirect_count;
+}
+
+/* The folder that holds a path below the root of a drive ("users\Wineskin\Documents\file"), the
+ * longest of those that do, and in *skip how much of the path that folder is, with the separator after
+ * it; NULL when none holds the path. */
+static const struct folder_redirect *find_folder_redirect( int drive, const WCHAR *name, unsigned int len,
+                                                           unsigned int *skip )
+{
+    const struct folder_redirect *best = NULL;
+    unsigned int i, j, count = get_folder_redirect_count();
+
+    for (i = 0; i < count; i++)
+    {
+        const struct folder_redirect *redirect = &folder_redirects[i];
+        const WCHAR *p = name, *end = name + len;
+
+        if (redirect->drive != drive || (best && redirect->count <= best->count)) continue;
+        for (j = 0; j < redirect->count; j++)
+        {
+            const struct folder_component *component = &redirect->components[j];
+            const WCHAR *next = p;
+            unsigned int n;
+
+            while (next < end && *next != '\\') next++;
+            n = next - p;
+            if (!(n == component->len && !wcsnicmp( p, component->name, n )) &&
+                !(component->short_len && n == component->short_len && !wcsnicmp( p, component->short_name, n )))
+                break;
+            p = next;
+            if (j + 1 < redirect->count)
+            {
+                if (p == end) break;
+                p++;
+            }
+        }
+        if (j < redirect->count) continue;
+        best = redirect;
+        *skip = p - name + (p < end);
+    }
+    return best;
+}
+
+/* the status of a name that is a folder of find_folder_redirect() itself */
+static NTSTATUS lookup_folder_redirect( const char *unix_dir, UINT disposition )
+{
+    struct stat st;
+    char *parent;
+    BOOL parent_exists;
+
+    if (!stat( unix_dir[0] ? unix_dir : "/", &st ))
+        return disposition == FILE_CREATE ? STATUS_OBJECT_NAME_COLLISION : STATUS_SUCCESS;
+    if (errno != ENOENT) return STATUS_OBJECT_PATH_NOT_FOUND;
+    if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!(parent = strdup( unix_dir ))) return STATUS_NO_MEMORY;
+    *strrchr( parent, '/' ) = 0;
+    parent_exists = !stat( parent[0] ? parent : "/", &st ) && S_ISDIR( st.st_mode );
+    free( parent );
+    return parent_exists ? STATUS_NO_SUCH_FILE : STATUS_OBJECT_PATH_NOT_FOUND;
+}
+
+
+/* retrieve device/inode number for all the drives, and WINESKIN: for the folders of
+ * find_folder_redirect() (NULL: not needed) */
+static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES],
+                                     struct file_identity folders[MAX_FOLDER_REDIRECTS] )
 {
     static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
     static struct file_identity cache[MAX_DOS_DRIVES];
+    static struct file_identity folder_cache[MAX_FOLDER_REDIRECTS];
     static time_t last_update;
     static unsigned int nb_drives;
-    unsigned int ret;
+    unsigned int ret, folder_count = get_folder_redirect_count();
     time_t now = time(NULL);
 
     mutex_lock( &cache_mutex );
@@ -2036,12 +2270,21 @@ static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
 
         if (asprintf( &buffer, "%s/dosdevices/a:", config_dir ) != -1)
         {
+            unsigned int builtin = get_builtin_drives();
+
             p = buffer + strlen(buffer) - 2;
 
             for (i = nb_drives = 0; i < MAX_DOS_DRIVES; i++)
             {
+                char *root = NULL;
+                int res;
+
                 *p = 'a' + i;
-                if (!stat( buffer, &st ))
+                /* WINESKIN: a built-in drive is its built-in folder */
+                if ((builtin & (1 << i)) && (root = get_drive_root_path( i ))) res = stat( root, &st );
+                else res = stat( buffer, &st );
+                free( root );
+                if (!res)
                 {
                     cache[i].dev = st.st_dev;
                     cache[i].ino = st.st_ino;
@@ -2055,9 +2298,25 @@ static unsigned int get_drives_info( struct file_identity info[MAX_DOS_DRIVES] )
             }
             free( buffer );
         }
+        for (i = 0; i < folder_count; i++)
+        {
+            const char *dir = folder_redirects[i].unix_dir;
+
+            if (!stat( dir[0] ? dir : "/", &st ) && S_ISDIR( st.st_mode ))
+            {
+                folder_cache[i].dev = st.st_dev;
+                folder_cache[i].ino = st.st_ino;
+            }
+            else
+            {
+                folder_cache[i].dev = 0;
+                folder_cache[i].ino = 0;
+            }
+        }
         last_update = now;
     }
     memcpy( info, cache, sizeof(cache) );
+    if (folders) memcpy( folders, folder_cache, folder_count * sizeof(*folders) );
     ret = nb_drives;
     mutex_unlock( &cache_mutex );
     return ret;
@@ -2075,7 +2334,7 @@ static int find_dos_device( const char *path )
     struct file_identity info[MAX_DOS_DRIVES];
     dev_t dev_id;
 
-    if (!get_drives_info( info )) return -1;
+    if (!get_drives_info( info, NULL )) return -1;
 
     if (stat( path, &st ) < 0) return -1;
     dev_id = st.st_dev;
@@ -2910,11 +3169,15 @@ static BOOL replace_path( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *str, ULONG pr
  */
 static void init_redirects(void)
 {
-    static const char system_dir[] = "/dosdevices/c:/windows/system32";
-    char *dir;
+    static const char system_dir[] = "/windows/system32";
+    char *dir, *root;
     struct stat st;
 
-    if (asprintf( &dir, "%s%s", config_dir, system_dir ) == -1) return;
+    /* WINESKIN: C: can be built in; see get_builtin_drives() */
+    if (!(root = get_drive_root_path( DRIVE_C ))) return;
+    if (asprintf( &dir, "%s%s", root, system_dir ) == -1) dir = NULL;
+    free( root );
+    if (!dir) return;
     if (!stat( dir, &st ))
     {
         sysdir.dev = st.st_dev;
@@ -3454,64 +3717,6 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 /******************************************************************************
  *           nt_to_unix_file_name_no_root
  */
-/* WINESKIN: the folder of a wrapper's Windows user.
- *
- * A wrapper's Windows user is "Wineskin", whoever runs it, and what programs keep in that user's
- * folder belongs to the person at the Mac, not in the wrapper. The wrapper's launcher names that
- * person's folder for the wrapper in WINESKIN_PROFILE (a folder in ~/Library/Application Support;
- * WineskinSupport/wrapper/src/main.m), and a path below C:\users\Wineskin is looked up there. The
- * prefix has an empty users\Wineskin directory, which a listing of C:\users shows.
- * WINESKIN_PROFILE_ALIAS can name a second user folder that is looked up there too: the name the
- * user had in a prefix made before the user was "Wineskin", for the paths programs stored then.
- *
- * Returns how many characters of "name" (a path below C:\) are the user's folder, with the separator
- * after it, and the directory they stand for; 0 if the path is not in the user's folder. */
-static unsigned int get_profile_redirect( const WCHAR *name, unsigned int len, const char **dir )
-{
-    static const WCHAR usersW[] = {'u','s','e','r','s','\\'};
-    static WCHAR names[2][MAX_DIR_ENTRY_LEN + 1];
-    static unsigned int name_lens[2];
-    static const char *profile;
-    static int init_done;
-    unsigned int i, j;
-
-    if (!init_done)
-    {
-        const char *env = getenv( "WINESKIN_PROFILE" ), *alias = getenv( "WINESKIN_PROFILE_ALIAS" );
-
-        if (env && env[0] == '/')
-        {
-            static const WCHAR wineskinW[] = {'W','i','n','e','s','k','i','n',0};
-
-            memcpy( names[0], wineskinW, sizeof(wineskinW) );
-            name_lens[0] = ARRAY_SIZE(wineskinW) - 1;
-            if (alias && alias[0] && strlen( alias ) <= MAX_DIR_ENTRY_LEN)
-            {
-                int ret = ntdll_umbstowcs( alias, strlen( alias ), names[1], MAX_DIR_ENTRY_LEN );
-                if (ret > 0) name_lens[1] = ret;
-            }
-            profile = strdup( env );
-        }
-        init_done = 1;
-    }
-    if (!profile || len < ARRAY_SIZE(usersW)) return 0;
-    for (i = 0; i < ARRAY_SIZE(usersW); i++)
-        if (name[i] != usersW[i] && name[i] != usersW[i] - 'a' + 'A') return 0;
-    name += ARRAY_SIZE(usersW);
-    len -= ARRAY_SIZE(usersW);
-    for (i = 0; i < 2; i++)
-    {
-        if (!name_lens[i] || len < name_lens[i]) continue;
-        if (len > name_lens[i] && name[name_lens[i]] != '\\') continue;
-        for (j = 0; j < name_lens[i]; j++)
-            if (ntdll_towupper( name[j] ) != ntdll_towupper( names[i][j] )) break;
-        if (j < name_lens[i]) continue;
-        *dir = profile;
-        return ARRAY_SIZE(usersW) + name_lens[i] + (len > name_lens[i]);
-    }
-    return 0;
-}
-
 static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                               char **unix_name_ret, UINT disposition,
                                               BOOL open_reparse, unsigned int reparse_count )
@@ -3527,6 +3732,7 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     int pos, ret, name_len, unix_len, prefix_len;
     WCHAR prefix[MAX_DIR_ENTRY_LEN + 1];
     BOOLEAN is_unix = FALSE;
+    int drive = -1; /* WINESKIN */
 
     name     = attr->ObjectName->Buffer;
     name_len = attr->ObjectName->Length / sizeof(WCHAR);
@@ -3603,33 +3809,48 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
             pos = 0;  /* fall back to unix root */
         }
     }
+    else if (prefix[0] >= 'a' && prefix[0] <= 'z') drive = prefix[0] - 'a'; /* WINESKIN */
+
+    /* WINESKIN: a built-in drive is its built-in folder; see get_builtin_drives() */
+    if (drive != -1 && (get_builtin_drives() & (1 << drive)))
+    {
+        if (drive == DRIVE_C) sprintf( unix_name, "%s/drive_c", config_dir );
+        else unix_name[0] = 0;
+        pos = strlen( unix_name );
+    }
 
     prefix_len++;  /* skip initial backslash */
     if (name_len > prefix_len && name[prefix_len] == '\\') prefix_len++;  /* allow a second backslash */
     nt_pos += prefix_len;
 
-    /* WINESKIN: the user's folder is elsewhere; see get_profile_redirect() */
-    if (prefix_len >= 3 && prefix[0] == 'c' && prefix[1] == ':' && !prefix[2])
+    /* WINESKIN: a folder that is another Unix folder; see find_folder_redirect() */
+    if (drive != -1)
     {
-        const char *dir;
-        unsigned int skip = get_profile_redirect( attr->ObjectName->Buffer + nt_pos,
-                                                  attr->ObjectName->Length / sizeof(WCHAR) - nt_pos, &dir );
-        if (skip)
+        unsigned int skip, total = attr->ObjectName->Length / sizeof(WCHAR);
+        const struct folder_redirect *redirect;
+
+        if ((redirect = find_folder_redirect( drive, attr->ObjectName->Buffer + nt_pos, total - nt_pos, &skip )))
         {
-            int len = strlen( dir ) + name_len * 3 + MAX_DIR_ENTRY_LEN + 3;
+            int len = strlen( redirect->unix_dir ) + name_len * 3 + MAX_DIR_ENTRY_LEN + 3;
             char *redirected = malloc( len );
 
-            if (!redirected)
-            {
-                free( unix_name );
-                return STATUS_NO_MEMORY;
-            }
             free( unix_name );
-            unix_name = redirected;
+            if (!(unix_name = redirected)) return STATUS_NO_MEMORY;
             unix_len = len;
-            strcpy( unix_name, dir );
+            strcpy( unix_name, redirect->unix_dir );
             pos = strlen( unix_name );
             nt_pos += skip;
+            if (nt_pos == total)  /* the folder itself */
+            {
+                status = lookup_folder_redirect( unix_name, disposition );
+                if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
+                {
+                    if (!pos) strcpy( unix_name, "/" );
+                    *unix_name_ret = unix_name;
+                }
+                else free( unix_name );
+                return status;
+            }
         }
     }
 
@@ -4060,11 +4281,13 @@ static NTSTATUS find_drive_nt_root( char *unix_name, unsigned int len,
     NTSTATUS status = STATUS_SUCCESS;
     struct stat st;
     struct file_identity info[MAX_DOS_DRIVES];
+    struct file_identity folders[MAX_FOLDER_REDIRECTS]; /* WINESKIN */
+    unsigned int folder_count = get_folder_redirect_count(); /* WINESKIN */
 
     *nt_name = NULL;
 
     /* get device and inode of all drives */
-    if (!get_drives_info( info )) return STATUS_OBJECT_PATH_NOT_FOUND;
+    if (!get_drives_info( info, folders )) return STATUS_OBJECT_PATH_NOT_FOUND;
 
     /* strip off trailing slashes */
     while (len > 1 && unix_name[len - 1] == '/') len--;
@@ -4096,6 +4319,26 @@ static NTSTATUS find_drive_nt_root( char *unix_name, unsigned int len,
             memcpy( buffer, dos_prefixW, sizeof(dos_prefixW) );
             buffer[4] += i;
             lenW = ARRAY_SIZE(dos_prefixW);
+            lenW += ntdll_umbstowcs( unix_name + pos, len, buffer + lenW, len );
+            buffer[lenW] = 0;
+            *nt_name = collapse_path( buffer );
+            return status;
+        }
+
+        /* WINESKIN: or a folder that is this Unix folder; see find_folder_redirect() */
+        for (i = 0; i < folder_count; i++)
+        {
+            const struct folder_redirect *redirect = &folder_redirects[i];
+
+            if (!is_same_file( &folders[i], &st )) continue;
+            len -= pos;
+            buffer = malloc( (ARRAY_SIZE(dos_prefixW) + redirect->path_len + len + 1) * sizeof(WCHAR) );
+            if (!buffer) return STATUS_NO_MEMORY;
+            memcpy( buffer, dos_prefixW, sizeof(dos_prefixW) );
+            buffer[4] += redirect->drive;
+            lenW = ARRAY_SIZE(dos_prefixW);
+            memcpy( buffer + lenW, redirect->path, redirect->path_len * sizeof(WCHAR) );
+            lenW += redirect->path_len;
             lenW += ntdll_umbstowcs( unix_name + pos, len, buffer + lenW, len );
             buffer[lenW] = 0;
             *nt_name = collapse_path( buffer );
@@ -4613,6 +4856,122 @@ done:
 }
 
 
+/* WINESKIN: the directories that hold a folder of find_folder_redirect() (the root of its drive and
+ * each folder on the way), looked up at most once a second */
+#define MAX_FOLDER_ANCESTORS 256
+
+static unsigned int get_folder_redirect_ancestors( struct file_identity ids[MAX_FOLDER_ANCESTORS] )
+{
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static struct file_identity cache[MAX_FOLDER_ANCESTORS];
+    static unsigned int cache_count;
+    static time_t last_update;
+    unsigned int i, j, k, ret, count = get_folder_redirect_count();
+    time_t now = time( NULL );
+
+    mutex_lock( &mutex );
+    if (now != last_update)
+    {
+        cache_count = 0;
+        for (i = 0; i < count; i++)
+        {
+            const struct folder_redirect *redirect = &folder_redirects[i];
+            WCHAR *path;
+            unsigned int len = 0;
+
+            if (!(path = malloc( (ARRAY_SIZE(dos_prefixW) + redirect->path_len + 1) * sizeof(WCHAR) ))) continue;
+            memcpy( path, dos_prefixW, sizeof(dos_prefixW) );
+            path[4] += redirect->drive;
+            for (j = 0; j < redirect->count; j++)
+            {
+                OBJECT_ATTRIBUTES attr;
+                UNICODE_STRING name, nt_name = { 0 };
+                char *unix_name;
+                struct stat st;
+
+                if (j) len += redirect->components[j - 1].len + (j > 1);
+                memcpy( path + ARRAY_SIZE(dos_prefixW), redirect->path, len * sizeof(WCHAR) );
+                name.Buffer = path;
+                name.Length = name.MaximumLength = (ARRAY_SIZE(dos_prefixW) + len) * sizeof(WCHAR);
+                InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+                if (!nt_to_unix_file_name_no_root( &attr, &nt_name, &unix_name, FILE_OPEN, FALSE, 0 ))
+                {
+                    if (!stat( unix_name, &st ) && S_ISDIR( st.st_mode ))
+                    {
+                        for (k = 0; k < cache_count; k++) if (is_same_file( &cache[k], &st )) break;
+                        if (k == cache_count && cache_count < MAX_FOLDER_ANCESTORS)
+                        {
+                            cache[cache_count].dev = st.st_dev;
+                            cache[cache_count].ino = st.st_ino;
+                            cache_count++;
+                        }
+                    }
+                    free( unix_name );
+                }
+                free( nt_name.Buffer );
+            }
+            free( path );
+        }
+        last_update = now;
+    }
+    memcpy( ids, cache, cache_count * sizeof(*ids) );
+    ret = cache_count;
+    mutex_unlock( &mutex );
+    return ret;
+}
+
+/* WINESKIN: a name relative to a directory that holds a folder of find_folder_redirect() becomes the
+ * full name below the directory's Windows path, so that it reaches the folder, as the WOW64
+ * redirection (get_redirect()) makes names full. */
+static void get_folder_redirect_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name )
+{
+    struct file_identity ancestors[MAX_FOLDER_ANCESTORS];
+    unsigned int i, count;
+    int fd, needs_close, ret;
+    struct stat st;
+    WCHAR *name;
+
+    if (!attr->RootDirectory || !get_folder_redirect_count()) return;
+    if (server_get_unix_fd( attr->RootDirectory, 0, &fd, &needs_close, NULL, NULL )) return;
+    ret = fstat( fd, &st );
+    if (needs_close) close( fd );
+    if (ret || !S_ISDIR( st.st_mode )) return;
+    count = get_folder_redirect_ancestors( ancestors );
+    for (i = 0; i < count; i++) if (is_same_file( &ancestors[i], &st )) break;
+    if (i == count) return;
+    if (!(name = get_rooted_nt_name( attr->RootDirectory, attr->ObjectName ))) return;
+    TRACE( "%s below %p is %s\n", debugstr_us(attr->ObjectName), attr->RootDirectory, debugstr_w(name) );
+    if (attr->ObjectName == nt_name) free( nt_name->Buffer );
+    init_unicode_string( nt_name, name );
+    attr->ObjectName = nt_name;
+    attr->RootDirectory = 0;
+}
+
+/* WINESKIN: whether a Unix file is the Unix folder of a folder of find_folder_redirect(), which is
+ * never renamed or deleted */
+static BOOL is_folder_redirect_root( const struct stat *st )
+{
+    struct file_identity drives[MAX_DOS_DRIVES], folders[MAX_FOLDER_REDIRECTS];
+    unsigned int i, count = get_folder_redirect_count();
+
+    if (!count || !S_ISDIR( st->st_mode )) return FALSE;
+    get_drives_info( drives, folders );
+    for (i = 0; i < count; i++) if (is_same_file( &folders[i], st )) return TRUE;
+    return FALSE;
+}
+
+static BOOL is_folder_redirect_root_handle( HANDLE handle )
+{
+    int fd, needs_close, ret;
+    struct stat st;
+
+    if (!get_folder_redirect_count()) return FALSE;
+    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return FALSE;
+    ret = fstat( fd, &st );
+    if (needs_close) close( fd );
+    return !ret && is_folder_redirect_root( &st );
+}
+
 /***********************************************************************
  *           get_nt_and_unix_names
  *
@@ -4662,6 +5021,7 @@ static NTSTATUS get_nt_and_prefix_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_S
 #ifndef _WIN64
         get_redirect( attr, nt_name );
 #endif
+        get_folder_redirect_root( attr, nt_name ); /* WINESKIN */
         status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
     }
 
@@ -5052,7 +5412,13 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
     if (status == STATUS_SUCCESS)
     {
+        struct stat st; /* WINESKIN */
+
         name_hidden = is_hidden_file( unix_name );
+        /* WINESKIN: see is_folder_redirect_root() */
+        if ((options & FILE_DELETE_ON_CLOSE) && !created && get_folder_redirect_count() && unix_name[0] == '/' &&
+            !stat( unix_name, &st ) && is_folder_redirect_root( &st ))
+            status = STATUS_ACCESS_DENIED;
         /* WINESKIN: a file that stands for an engine file (see "engine files" above) is opened as
          * the engine's file for reading, and becomes the prefix's own copy for anything else
          * that touches its contents or attributes. A handle that only deletes or renames is the
@@ -5827,6 +6193,12 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         {
             FILE_DISPOSITION_INFORMATION *info = ptr;
 
+            /* WINESKIN: see is_folder_redirect_root() */
+            if (info->DoDeleteFile && is_folder_redirect_root_handle( handle ))
+            {
+                status = STATUS_ACCESS_DENIED;
+                break;
+            }
             SERVER_START_REQ( set_fd_disp_info )
             {
                 req->handle   = wine_server_obj_handle( handle );
@@ -5845,6 +6217,13 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
 
             if (info->Flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK)
                 FIXME( "FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK not supported\n" );
+
+            /* WINESKIN: see is_folder_redirect_root() */
+            if ((info->Flags & FILE_DISPOSITION_DELETE) && is_folder_redirect_root_handle( handle ))
+            {
+                status = STATUS_ACCESS_DENIED;
+                break;
+            }
 
             SERVER_START_REQ( set_fd_disp_info )
             {
@@ -5874,6 +6253,13 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
 
             if (flags & ~(FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE))
                 FIXME( "unsupported flags: %#x\n", flags );
+
+            /* WINESKIN: see is_folder_redirect_root() */
+            if (is_folder_redirect_root_handle( handle ))
+            {
+                status = STATUS_ACCESS_DENIED;
+                break;
+            }
 
             name_str.Buffer = info->FileName;
             name_str.Length = info->FileNameLength;

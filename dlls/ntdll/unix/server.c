@@ -1356,6 +1356,7 @@ static int setup_config_dir(void)
     else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
 
     if (fd_cwd == -1) fd_cwd = open( "dosdevices/c:", O_RDONLY );
+    if (fd_cwd == -1) fd_cwd = open( "drive_c", O_RDONLY ); /* WINESKIN: C: is built in (file.c) */
     fcntl( fd_cwd, F_SETFD, FD_CLOEXEC );
     return fd_cwd;
 }

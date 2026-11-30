@@ -1083,8 +1083,21 @@ static void create_drive_devices(void)
     HKEY drives_key;
     enum device_type drive_type;
     WCHAR driveW[] = L"a:";
+    unsigned int removed = 0; /* WINESKIN */
+    struct clean_dosdevices_params clean_params = { &removed }; /* WINESKIN */
 
     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Drives", &drives_key )) drives_key = 0;
+
+    /* WINESKIN: a mounted volume has one letter; see clean_dosdevices() in unixlib.c */
+    if (!MOUNTMGR_CALL( clean_dosdevices, &clean_params ) && drives_key)
+    {
+        for (i = 0; i < MAX_DOS_DRIVES; i++)
+        {
+            if (!(removed & (1 << i))) continue;
+            driveW[0] = 'a' + i;
+            RegDeleteValueW( drives_key, driveW );
+        }
+    }
 
     for (i = 0; i < MAX_DOS_DRIVES; i++)
     {
@@ -1289,7 +1302,7 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
 
     if (letter == -1)  /* auto-assign a letter */
     {
-        struct add_drive_params params = { unix_device, type, &letter };
+        struct add_drive_params params = { unix_device, mount_point, type, &letter };
         if ((status = MOUNTMGR_CALL( add_drive, &params ))) goto done;
 
         LIST_FOR_EACH_ENTRY_SAFE( drive, next, &drives_list, struct dos_drive, entry )
@@ -1387,7 +1400,10 @@ NTSTATUS remove_dos_device( int letter, const char *udi )
         else if (drive->drive != letter) continue;
 
         dosdev[0] = 'a' + drive->drive;
-        MOUNTMGR_CALL( set_dosdev_symlink, &params );
+        /* WINESKIN: a volume that goes away keeps its mount point link, which then names a mount point
+         * nothing is mounted on, so that it gets its letter back when it appears again on any device
+         * (find_volume_letter()). */
+        if (!udi) MOUNTMGR_CALL( set_dosdev_symlink, &params );
 
         /* clear the registry key too */
         if (!RegOpenKeyW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\Drives", &hkey ))

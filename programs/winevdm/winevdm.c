@@ -107,15 +107,23 @@ typedef struct {
  */
 static void start_dosbox( const char *appname, const char *args )
 {
-    const WCHAR *config_dir = _wgetenv( L"WINECONFIGDIR" );
     WCHAR path[MAX_PATH], config[MAX_PATH];
     HANDLE file;
-    char *p, *prefix, *buffer, app[MAX_PATH];
+    char *p, *buffer, app[MAX_PATH], *roots[26];
     int i;
     NTSTATUS ret = STATUS_OBJECT_NAME_NOT_FOUND;
     DWORD written, drives = GetLogicalDrives();
+    size_t roots_len = 0;
 
-    if (!config_dir || !(prefix = wine_get_unix_file_name( config_dir ))) return;
+    /* WINESKIN: each drive's root as Wine finds it, also for a drive without a link in dosdevices */
+    for (i = 0; i <= 25; i++)
+    {
+        WCHAR root[] = L"A:\\";
+
+        root[0] += i;
+        roots[i] = (drives & (1 << i)) ? wine_get_unix_file_name( root ) : NULL;
+        if (roots[i]) roots_len += strlen( roots[i] ) + sizeof("mount c \n");
+    }
     if (!GetTempPathW( MAX_PATH, path )) return;
     if (!GetTempFileNameW( path, L"cfg", 0, config )) return;
     if (!GetCurrentDirectoryW( MAX_PATH, path )) return;
@@ -126,7 +134,7 @@ static void start_dosbox( const char *appname, const char *args )
 
     buffer = HeapAlloc( GetProcessHeap(), 0, sizeof("[autoexec]") +
                         sizeof("mount -z c") + sizeof("config -securemode") +
-                        26 * (strlen(prefix) + sizeof("mount c /dosdevices/c:")) +
+                        roots_len +
                         4 * lstrlenW( path ) +
                         6 + strlen( app ) + strlen( args ) + 20 );
     p = buffer;
@@ -139,8 +147,9 @@ static void start_dosbox( const char *appname, const char *args )
         }
     for (i = 0; i <= 25; i++)
     {
-        if (!(drives & (1 << i))) continue;
-        p += sprintf( p, "mount %c %s/dosdevices/%c:\n", 'a' + i, prefix, 'a' + i );
+        if (!roots[i]) continue;
+        p += sprintf( p, "mount %c %s\n", 'a' + i, roots[i] );
+        HeapFree( GetProcessHeap(), 0, roots[i] );
     }
     p += sprintf( p, "%c:\ncd ", path[0] );
     p += WideCharToMultiByte( CP_UNIXCP, 0, path + 2, -1, p, 4 * lstrlenW(path), NULL, NULL ) - 1;

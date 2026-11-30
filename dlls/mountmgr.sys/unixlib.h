@@ -61,8 +61,15 @@ struct dequeue_device_op_params
 struct add_drive_params
 {
     const char *device;
+    const char *mount_point;  /* WINESKIN: see find_volume_letter() in unixlib.c */
     enum device_type type;
     int *letter;
+};
+
+/* WINESKIN: see clean_dosdevices() in unixlib.c */
+struct clean_dosdevices_params
+{
+    unsigned int *removed;  /* the drive letters that went, as a mask */
 };
 
 struct size_info
@@ -201,6 +208,7 @@ enum mountmgr_funcs
     unix_write_credential,
     unix_delete_credential,
     unix_enumerate_credentials,
+    unix_clean_dosdevices, /* WINESKIN */
     unix_funcs_count
 };
 
