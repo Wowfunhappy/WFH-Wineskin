@@ -377,7 +377,8 @@ static BOOL typed_uav_store_format(DXGI_FORMAT format)
 }
 
 /* Reports what this frontend does, whatever the Direct3D 11 device under it
- * could do: feature level 11_0, shader models up to 6.5, resource binding tier
+ * could do: the feature level of the Direct3D 11 device (11_0 or 11_1), shader
+ * models up to 6.5, resource binding tier
  * 1 and heap tier 2, the sample counts of the Direct3D 11 device, and the
  * formats its resource and input-layout code accepts. A capability structure
  * it has nothing for is all zeroes, which in each of them means "not
@@ -443,7 +444,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
                 return E_INVALIDARG;
             data->MaxSupportedFeatureLevel = 0;
             for (i = 0; i < data->NumFeatureLevels; ++i)
-                if (data->pFeatureLevelsRequested[i] <= D3D_FEATURE_LEVEL_11_0
+                if (data->pFeatureLevelsRequested[i] <= ID3D11Device_GetFeatureLevel(device->d3d11_device)
                         && data->pFeatureLevelsRequested[i] > data->MaxSupportedFeatureLevel)
                     data->MaxSupportedFeatureLevel = data->pFeatureLevelsRequested[i];
             return S_OK;
@@ -1435,7 +1436,7 @@ static const ID3D12Device9Vtbl gl_device_vtbl =
 
 HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFIID iid, void **out)
 {
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     struct d3d12_gl_device *device;
     IDXGIAdapter *dxgi_adapter = NULL;
     IDXGIDevice *dxgi_device = NULL;
@@ -1446,7 +1447,7 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
     /* A level Direct3D 12 doesn't have is invalid; one it has but the device doesn't reach, unsupported. */
     if (level != D3D_FEATURE_LEVEL_11_0 && level != D3D_FEATURE_LEVEL_11_1 && level != D3D_FEATURE_LEVEL_12_0
             && level != D3D_FEATURE_LEVEL_12_1 && level != D3D_FEATURE_LEVEL_12_2) return E_INVALIDARG;
-    if (level != D3D_FEATURE_LEVEL_11_0) return DXGI_ERROR_UNSUPPORTED;
+    if (level > D3D_FEATURE_LEVEL_11_1) return DXGI_ERROR_UNSUPPORTED;
     if (adapter && FAILED(hr = IUnknown_QueryInterface(adapter, &IID_IDXGIAdapter, (void **)&dxgi_adapter)))
         return hr;
     if (!(device = calloc(1, sizeof(*device))))
@@ -1462,6 +1463,12 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
             NULL, 0, levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION, &device->d3d11_device,
             NULL, &device->d3d11_context);
     if (dxgi_adapter) IDXGIAdapter_Release(dxgi_adapter);
+    if (SUCCEEDED(hr) && ID3D11Device_GetFeatureLevel(device->d3d11_device) < level)
+    {
+        ID3D11DeviceContext_Release(device->d3d11_context);
+        ID3D11Device_Release(device->d3d11_device);
+        hr = DXGI_ERROR_UNSUPPORTED;
+    }
     if (FAILED(hr))
     {
         DeleteCriticalSection(&device->mutex);

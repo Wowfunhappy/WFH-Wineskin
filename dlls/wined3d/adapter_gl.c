@@ -1327,8 +1327,9 @@ static enum wined3d_feature_level feature_level_from_caps(const struct wined3d_g
 
         /* WINESKIN: macOS has no BPTC texture compression (BC6H and BC7 are
          * decoded on upload, bptc_decompress.c) and no ARB_base_instance
-         * (base_instance_gl.c stands in), which keeps feature level 11_1 out
-         * of reach and leaves 11_0 to the programs that need it. */
+         * (base_instance_gl.c stands in); shader model 5 is feature level
+         * 11_0 here, and wined3d_adapter_gl_init_d3d_info() raises it to 11_1
+         * where the 11_1 features are there. */
         if (shader_model >= 5)
             return WINED3D_FEATURE_LEVEL_11;
 
@@ -5129,6 +5130,18 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
     d3d_info->subpixel_viewport = gl_info->limits.viewport_subpixel_bits >= 8;
     d3d_info->fences = wined3d_fence_supported(gl_info);
     d3d_info->feature_level = feature_level_from_caps(gl_info, &shader_caps, &d3d_info->ffp_fragment_caps);
+    /* WINESKIN: feature level 11_1 adds to 11_0 output-merger logic
+     * operations, target-independent rasterization (tir_gs), UAV-only
+     * rendering at a forced sample count, UAVs at every graphics stage and 64
+     * UAV slots (which follow the device's level, MAX_UNORDERED_ACCESS_VIEWS).
+     * The 16 bpp formats and constant buffer offsets are there at 11_0 too.
+     * WINESKIN_NO_FL11_1=1 keeps 11_0. */
+    if (d3d_info->feature_level == WINED3D_FEATURE_LEVEL_11 && d3d_info->logic_op && d3d_info->tir_gs
+            && d3d_info->uav_only_forced_samples
+            && d3d_info->uav_shader_stages == ((1u << WINED3D_SHADER_TYPE_VERTEX) | (1u << WINED3D_SHADER_TYPE_GEOMETRY)
+                    | (1u << WINED3D_SHADER_TYPE_HULL) | (1u << WINED3D_SHADER_TYPE_DOMAIN))
+            && !getenv("WINESKIN_NO_FL11_1"))
+        d3d_info->feature_level = WINED3D_FEATURE_LEVEL_11_1;
     d3d_info->filling_convention_offset = gl_info->filling_convention_offset;
     d3d_info->persistent_map = !!gl_info->supported[ARB_BUFFER_STORAGE];
     d3d_info->ffp_hlsl = wined3d_settings.ffp_hlsl;
