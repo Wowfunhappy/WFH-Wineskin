@@ -1072,7 +1072,11 @@ HRESULT CDECL wined3d_adapter_get_video_memory_info(const struct wined3d_adapter
     query_memory_info.PhysicalAdapterIndex = node_idx;
     query_memory_info.MemorySegmentGroup = (D3DKMT_MEMORY_SEGMENT_GROUP)group;
     status = D3DKMTQueryVideoMemoryInfo(&query_memory_info);
-    if (status == STATUS_SUCCESS)
+    /* WINESKIN: D3DKMT takes its figures from a Vulkan device and reports a
+     * budget of 0 where there is none (macOS 10.9); wined3d's own figures
+     * below stand in for them. A budget of 0 puts residency managers (Unreal
+     * Engine's among them) over budget at every submission. */
+    if (status == STATUS_SUCCESS && query_memory_info.Budget)
     {
         info->budget = query_memory_info.Budget;
         info->current_usage = query_memory_info.CurrentUsage;
@@ -1081,7 +1085,7 @@ HRESULT CDECL wined3d_adapter_get_video_memory_info(const struct wined3d_adapter
         return WINED3D_OK;
     }
 
-    /* D3DKMTQueryVideoMemoryInfo() failed, fallback to fake memory info */
+    /* D3DKMTQueryVideoMemoryInfo() failed or has no figures, fallback to fake memory info */
     if (!once++)
         FIXME("Returning fake video memory info.\n");
 
