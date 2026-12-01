@@ -5095,6 +5095,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CheckFormatSupport(ID3D11Device5 *
     if (*format_support & (D3D11_FORMAT_SUPPORT_TEXTURE1D
             | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D))
     {
+        /* WINESKIN: a texture of the format can be a staging texture, which the CPU maps. */
+        *format_support |= D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
         *format_support |= D3D11_FORMAT_SUPPORT_SHADER_LOAD;
         *format_support |= D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
         *format_support |= D3D11_FORMAT_SUPPORT_TEXTURECUBE;
