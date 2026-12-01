@@ -1527,6 +1527,7 @@ static void wined3d_cs_exec_set_depth_stencil_view(struct wined3d_cs *cs, const 
     }
 
     cs->state.fb.depth_stencil = op->view;
+    wined3d_cs_select_geometry_shader(cs); /* WINESKIN: see wined3d_state_forced_samples(). */
 
     if (!prev != !op->view)
     {
@@ -1861,6 +1862,8 @@ static void wined3d_cs_exec_set_unordered_access_views(struct wined3d_cs *cs, co
     }
 
     device_invalidate_state(cs->c.device, STATE_UNORDERED_ACCESS_VIEW_BINDING(op->pipeline));
+    if (op->pipeline == WINED3D_PIPELINE_GRAPHICS) /* WINESKIN: see wined3d_state_forced_samples(). */
+        wined3d_cs_select_geometry_shader(cs);
 }
 
 void wined3d_device_context_emit_set_unordered_access_views(struct wined3d_device_context *context,

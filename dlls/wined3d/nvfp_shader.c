@@ -424,10 +424,13 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             snprintf(out, size, reg->type == WINED3DSPR_PRIMID ? "primitive.id" : "primitive.invocation");
             break;
 
+        /* The input coverage, @NVFPCOVERAGE@: the caller gives the
+         * program's sample mask, or at a forced sample count the coverage
+         * of its pattern (glsl_shader.c, shader_glsl_nvfp_translate()). */
         case WINED3DSPR_COVERAGE:
             if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
                 nvfp_fail(ctx, "coverage outside the pixel stage");
-            snprintf(out, size, "fragment.samplemask");
+            snprintf(out, size, "@NVFPCOVERAGE@");
             break;
 
         case WINED3DSPR_OUTPUT:
@@ -1039,7 +1042,10 @@ static void nvfp_residency(struct nvfp_ctx *ctx, struct wined3d_string_buffer *o
  * it lies inside the view (and, with "cond", an all-ones/zero mask, whether
  * cond holds); the caller performs the access only under "IF NE.x". A view
  * whose address did not resolve has size zero, so no index lies inside it.
- * The address may lie below 4 GB: the driver places some buffers there. */
+ * The address may lie below 4 GB: the driver places some buffers there. In a
+ * pixel shader the line @NVFPLIVE@ follows the bounds test, where the caller
+ * puts what further limits the access to pixels a forced sample count covers
+ * (glsl_shader.c, shader_glsl_nvfp_translate()). */
 static void nvfp_address_cond(struct nvfp_ctx *ctx, const char *base, unsigned int extra, const char *cond)
 {
     nvfp_scratch(ctx, 2);
@@ -1050,6 +1056,8 @@ static void nvfp_address_cond(struct nvfp_ctx *ctx, const char *base, unsigned i
     nvfp_line(ctx, "ADD.U NVT2.z, NVT2.z, NVK.x;\n");
     nvfp_line(ctx, "SHR.U NVT2.y, %s.z, {2, 0, 0, 0}.x;\n", base);
     nvfp_line(ctx, "SLT.U NVT2.y, NVT2.z, NVT2.y;\n");
+    if (ctx->type == WINED3D_SHADER_TYPE_PIXEL)
+        nvfp_line(ctx, "@NVFPLIVE@\n");
     nvfp_line(ctx, "SHL.U NVT2.w, NVT2.z, {2, 0, 0, 0}.x;\n");
     nvfp_line(ctx, "ADD.U NVT2.w, NVT2.w, %s.x;\n", base);
     nvfp_line(ctx, "SLT.U NVT2.x, NVT2.w, %s.x;\n", base);

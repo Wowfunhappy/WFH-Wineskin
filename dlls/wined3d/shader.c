@@ -3474,7 +3474,11 @@ bool wined3d_state_uses_coverage_test(const struct wined3d_state *state)
  * half a pixel diagonal and passes its snapped edges, and the pixel shader
  * computes the coverage of the pattern and keeps only the covered pixels
  * (shader_glsl_generate_tir_geometry_shader(), shader_glsl_generate_tir_coverage()).
- * Returns the forced sample count, or 0 when rasterization is OpenGL's own. */
+ * A draw with neither render target nor depth buffer but unordered access
+ * views rasterizes at the count the same way where d3d_info allows it
+ * (wined3d_d3d_info.uav_only_forced_samples): the NVIDIA fast path draws it
+ * into a throwaway target. Returns the forced sample count, or 0 when
+ * rasterization is OpenGL's own. */
 unsigned int wined3d_state_forced_samples(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info)
 {
     const struct wined3d_rasterizer_state *r = state->rasterizer_state;
@@ -3505,6 +3509,14 @@ unsigned int wined3d_state_forced_samples(const struct wined3d_state *state, con
     {
         if (state->fb.render_targets[i])
             return r->desc.forced_sample_count;
+    }
+    if (d3d_info->uav_only_forced_samples && !state->fb.depth_stencil)
+    {
+        for (i = 0; i < ARRAY_SIZE(state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]); ++i)
+        {
+            if (state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][i])
+                return r->desc.forced_sample_count;
+        }
     }
     return 0;
 }

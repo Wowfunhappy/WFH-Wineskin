@@ -584,6 +584,9 @@ static BOOL wined3d_occlusion_query_ops_poll(struct wined3d_query *query, uint32
     if (available)
     {
         oq->samples = get_query_result64(oq->id, gl_info);
+        /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(). */
+        if (oq->nvfp_counted)
+            oq->samples += wined3d_context_gl_read_nvfp_query(context_gl, oq);
         TRACE("Returning 0x%s samples.\n", wine_dbgstr_longlong(oq->samples));
     }
 
@@ -713,6 +716,10 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
             checkGLcall("glBeginQuery()");
             context_gl->active_occlusion_query = oq;
         }
+        /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(). */
+        if (oq->nvfp_counted)
+            wined3d_context_gl_clear_nvfp_query(context_gl, oq);
+        oq->nvfp_counted = false;
 
         context_release(&context_gl->c);
         oq->started = TRUE;

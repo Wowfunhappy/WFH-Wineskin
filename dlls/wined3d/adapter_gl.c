@@ -5101,6 +5101,12 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
             || (gl_info->nv_fastpath && wined3d_glsl_nvfp_translate_enabled()))
         d3d_info->uav_shader_stages = (1u << WINED3D_SHADER_TYPE_VERTEX) | (1u << WINED3D_SHADER_TYPE_GEOMETRY)
                 | (1u << WINED3D_SHADER_TYPE_HULL) | (1u << WINED3D_SHADER_TYPE_DOMAIN);
+    /* WINESKIN: UAV-only rendering at a forced sample count draws into the
+     * NVIDIA fast path's throwaway target (wined3d_context_gl_ensure_nvfp_dummy_rt())
+     * with target-independent rasterization, and the translator limits the
+     * pixel shader's accesses to the covered pixels (wined3d_state_forced_samples()). */
+    d3d_info->uav_only_forced_samples = d3d_info->tir_gs && gl_info->nv_fastpath
+            && wined3d_glsl_nvfp_translate_enabled();
     d3d_info->unconditional_npot = !!gl_info->supported[ARB_TEXTURE_NON_POWER_OF_TWO];
     d3d_info->draw_base_vertex_offset = !!gl_info->supported[ARB_DRAW_ELEMENTS_BASE_VERTEX];
     d3d_info->vertex_id_base_vertex = !(gl_info->quirks & WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX); /* WINESKIN */

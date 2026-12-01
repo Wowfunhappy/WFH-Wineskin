@@ -524,6 +524,15 @@ struct wined3d_event_query
     BOOL signalled;
 };
 
+/* WINESKIN: a 32-bit word an occlusion query's draws at a forced sample count
+ * add to through the NVIDIA fast path, its buffer texture and its GPU address
+ * (view.c, wined3d_context_gl_prepare_nvfp_query()). */
+struct wined3d_nvfp_query_counter
+{
+    GLuint bo, tex;
+    UINT64 va;
+};
+
 struct wined3d_occlusion_query
 {
     struct wined3d_query query;
@@ -534,6 +543,10 @@ struct wined3d_occlusion_query
     uint64_t samples;
     BOOL started;
     BOOL overlapped; /* WINESKIN: see wined3d_context_gl.active_occlusion_query */
+    /* WINESKIN: the query's counter (wined3d_context_gl_prepare_nvfp_query()),
+     * and whether a draw since the query began added to it. */
+    struct wined3d_nvfp_query_counter nvfp_counter;
+    bool nvfp_has_counter, nvfp_counted;
 };
 
 struct wined3d_timestamp_query
@@ -872,6 +885,15 @@ struct wined3d_context_gl
      * words into, so the driver makes the object's GPU resource (view.c,
      * nvfp_make_resident()). */
     GLuint nvfp_scratch_bo;
+    /* WINESKIN: the draw counts its covered samples for the active occlusion
+     * query through the NVIDIA fast path (ps_compile_args.nvfp_query); the
+     * counters of freed queries kept for the next ones; a buffer of zeros the
+     * counters are cleared from and one they are read back through. */
+    bool nvfp_query;
+    struct wined3d_nvfp_query_counter *nvfp_query_free;
+    SIZE_T nvfp_query_free_size;
+    unsigned int nvfp_query_free_count;
+    GLuint nvfp_query_zero_bo, nvfp_query_read_bo;
     /* WINESKIN: the draw's geometry shader has a function (ps_compile_args.primitive_id). */
     bool ps_gs_function;
     /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
@@ -1784,6 +1806,12 @@ void wined3d_gl_frame_dump_clear(const struct wined3d_fb_state *fb, unsigned int
  * ARB_shader_image_load_store (shader_glsl_declare_image_emulation). */
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx);
+/* WINESKIN: the slot of wined3d_gl_limits_get_uav_texture_unit() of an occlusion query's counter. */
+#define WINED3D_NVFP_QUERY_SLOT (2 * MAX_UNORDERED_ACCESS_VIEWS)
+bool wined3d_context_gl_prepare_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq);
+void wined3d_context_gl_clear_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq);
+uint32_t wined3d_context_gl_read_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq);
+void wined3d_context_gl_bind_nvfp_query(struct wined3d_context_gl *context_gl, const struct wined3d_shader *ps);
 void wined3d_glsl_set_uav_store_layer(struct wined3d_context_gl *context_gl, int layer, int first_primitive);
 void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int layer); /* WINESKIN */
 /* WINESKIN: see nv_fastpath.c. */
@@ -1791,7 +1819,7 @@ void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
         unsigned int idx, UINT64 va, UINT64 size, unsigned int w);
 void wined3d_glsl_copy_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int dst, unsigned int src);
-void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl);
+void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
 bool wined3d_glsl_nvfp_program_active(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, enum wined3d_shader_type type,
         uint64_t *mask, uint64_t *write_mask);

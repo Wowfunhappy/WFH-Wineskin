@@ -963,6 +963,15 @@ void wined3d_context_gl_free_occlusion_query(struct wined3d_occlusion_query *que
     list_remove(&query->entry);
     query->context_gl = NULL;
 
+    /* WINESKIN: the query's counter goes to the context's next query
+     * (wined3d_context_gl_prepare_nvfp_query()). */
+    if (query->nvfp_has_counter && wined3d_array_reserve((void **)&context_gl->nvfp_query_free,
+            &context_gl->nvfp_query_free_size, context_gl->nvfp_query_free_count + 1,
+            sizeof(*context_gl->nvfp_query_free)))
+        context_gl->nvfp_query_free[context_gl->nvfp_query_free_count++] = query->nvfp_counter;
+    query->nvfp_has_counter = false;
+    query->nvfp_counted = false;
+
     if (!wined3d_array_reserve((void **)&context_gl->free_occlusion_queries,
             &context_gl->free_occlusion_query_size, context_gl->free_occlusion_query_count + 1,
             sizeof(*context_gl->free_occlusion_queries)))
@@ -1433,6 +1442,14 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
                 context_gl->nvfp_counter_tex); /* WINESKIN: names 0 are ignored */
         if (context_gl->nvfp_scratch_bo) /* WINESKIN */
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_scratch_bo));
+        /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(); names 0 are ignored. */
+        for (i = 0; i < context_gl->nvfp_query_free_count; ++i)
+        {
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_free[i].bo));
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->nvfp_query_free[i].tex);
+        }
+        GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_zero_bo));
+        GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_read_bo));
         if (context_gl->upload_pbo) /* WINESKIN */
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbo));
         wined3d_context_gl_so_emu_cleanup(context_gl); /* WINESKIN */
@@ -1485,6 +1502,7 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
     free(context_gl->free_timestamp_queries);
     free(context_gl->free_fences);
     free(context_gl->free_occlusion_queries);
+    free(context_gl->nvfp_query_free); /* WINESKIN */
 
     wined3d_context_gl_destroy_pipeline_emu_parts(context_gl); /* WINESKIN */
 
@@ -1537,6 +1555,14 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
         if (context_gl->valid)
             GL_EXTCALL(glDeleteQueries(1, &occlusion_query->id));
         occlusion_query->context_gl = NULL;
+        /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(). */
+        if (occlusion_query->nvfp_has_counter && context_gl->valid)
+        {
+            GL_EXTCALL(glDeleteBuffers(1, &occlusion_query->nvfp_counter.bo));
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &occlusion_query->nvfp_counter.tex);
+        }
+        occlusion_query->nvfp_has_counter = false;
+        occlusion_query->nvfp_counted = false;
     }
 
     LIST_FOR_EACH_ENTRY_SAFE(entry, entry2, &context_gl->fbo_destroy_list, struct fbo_entry, entry)
@@ -4696,6 +4722,28 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
             context->shader_update_mask |= (1u << WINED3D_SHADER_TYPE_PIXEL) | (1u << WINED3D_SHADER_TYPE_GEOMETRY);
         }
     }
+    /* WINESKIN: a draw at a forced sample count while an occlusion query is
+     * active counts the query's samples through the NVIDIA fast path
+     * (wined3d_context_gl_prepare_nvfp_query()); without it the query counts
+     * pixels. */
+    {
+        struct wined3d_occlusion_query *oq = context_gl->active_occlusion_query;
+        bool count = false;
+
+        if (oq && !oq->overlapped && context_gl->forced_samples > 1 && state->shader[WINED3D_SHADER_TYPE_PIXEL]
+                && context_gl->gl_info->nv_fastpath && wined3d_glsl_nvfp_translate_enabled())
+        {
+            if ((count = wined3d_context_gl_prepare_nvfp_query(context_gl, oq)))
+                oq->nvfp_counted = true;
+            else
+                WARN_(d3d_perf)("Occlusion query %p counts pixels at a forced sample count.\n", oq);
+        }
+        if (count != context_gl->nvfp_query)
+        {
+            context_gl->nvfp_query = count;
+            context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+        }
+    }
 
     /* WINESKIN: which samplers read texture copies, and with it the pixel shader variant, follows the
      * shader, the bindings and the copies (texture_pool_gl.c). */
@@ -4769,7 +4817,7 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
                     state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
         else
             wined3d_glsl_clear_nvfp_bases(context_gl);
-        wined3d_glsl_upload_nvfp_bases(context_gl);
+        wined3d_glsl_upload_nvfp_bases(context_gl, state);
     }
     context->shader_update_mask &= 1u << WINED3D_SHADER_TYPE_COMPUTE;
     context->constant_update_mask = 0;

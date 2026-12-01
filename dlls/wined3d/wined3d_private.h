@@ -233,6 +233,7 @@ struct wined3d_d3d_info
     uint32_t min_max_filtering : 1;
     uint32_t logic_op : 1; /* WINESKIN: output-merger logic operations */
     uint32_t tir_gs : 1; /* WINESKIN: target-independent rasterization, see wined3d_state_forced_samples(). */
+    uint32_t uav_only_forced_samples : 1; /* WINESKIN: see wined3d_state_forced_samples(). */
     uint32_t forced_sample_count_one : 1; /* WINESKIN: see state_multisample(). */
     /* WINESKIN: the graphics stages other than the pixel stage whose shaders' stores and atomics on unordered
      * access views take effect, as a mask of shader types (wined3d_device_get_uav_shader_stages()). */
@@ -1602,7 +1603,10 @@ struct ps_compile_args
     /* WINESKIN: the rasterizer state forces a sample count of 1: SV_Coverage
      * is that of the pixel centre's one sample. */
     DWORD forced_sample_one : 1;
-    DWORD padding : 6;
+    /* WINESKIN: the shader adds its covered samples to the active occlusion query's counter
+     * (wined3d_context_gl.nvfp_query). */
+    DWORD nvfp_query : 1;
+    DWORD padding : 5;
     /* WINESKIN: for a shader with more samplers than the stage has texture
      * units, 1 + the sampler map entry each entry shares a unit with (itself
      * when it has its own); zeroes otherwise. */

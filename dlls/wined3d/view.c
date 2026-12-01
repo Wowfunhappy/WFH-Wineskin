@@ -1683,8 +1683,9 @@ static uint64_t wined3d_shader_uav_aux_mask(const struct wined3d_shader_reg_maps
  * + i the unit of view i's counter or linear shadow (NVIDIA fast path): from
  * the stage's last unit down, each view the shader declares in the order of
  * the views' indices, then the counter or shadow of each view that has one
- * (wined3d_shader_uav_aux_mask()), in the same order. Returns ~0u for a view
- * the shader doesn't declare, or when the units left are the samplers'. */
+ * (wined3d_shader_uav_aux_mask()), in the same order, then for a pixel shader
+ * an occlusion query's counter (WINED3D_NVFP_QUERY_SLOT). Returns ~0u for a
+ * view the shader doesn't declare, or when the units left are the samplers'. */
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
 {
@@ -1706,6 +1707,10 @@ unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limi
         if (!(aux & bit))
             return ~0u;
         rank = wined3d_popcount64(reg_maps->uav_mask) + wined3d_popcount64(aux & (bit - 1));
+    }
+    else if (idx == WINED3D_NVFP_QUERY_SLOT && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
+    {
+        rank = wined3d_popcount64(reg_maps->uav_mask) + wined3d_popcount64(wined3d_shader_uav_aux_mask(reg_maps));
     }
     else
     {
@@ -2062,6 +2067,137 @@ static bool nvfp_make_resident(struct wined3d_context_gl *context_gl, struct win
     bo_gl->nvfp_resident = true;
     checkGLcall("make NVIDIA fast-path buffer resident");
     return true;
+}
+
+/* WINESKIN: occlusion queries at a forced sample count. The query counts the
+ * samples of the forced pattern its pixels cover (D3D11.3 functional spec
+ * 20.4.6), where OpenGL's query counts the pixels: each pixel the draw keeps
+ * adds the number of its covered samples less one to a counter of the query
+ * through the NVIDIA fast path (glsl_shader.c, ps_compile_args.nvfp_query),
+ * and the query's result is OpenGL's count plus the counter
+ * (wined3d_occlusion_query_ops_poll()). The counter is a word of a small
+ * buffer, which the pixel shader reads as a buffer texture so that it is
+ * resident for the draw; a freed query's counter goes to the next query of the
+ * context. Returns whether the query has a counter, with an address above
+ * 4 GB (the splice skips an operation with a zero high address word,
+ * nv_fastpath.c). Context activation is done by the caller. */
+bool wined3d_context_gl_prepare_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq)
+{
+    static const uint32_t zero[4];
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_nvfp_query_counter *counter = &oq->nvfp_counter;
+    UINT64 size = 0;
+
+    if (oq->nvfp_has_counter)
+        return true;
+    if (context_gl->nvfp_query_free_count)
+    {
+        *counter = context_gl->nvfp_query_free[--context_gl->nvfp_query_free_count];
+        oq->nvfp_has_counter = true;
+        wined3d_context_gl_clear_nvfp_query(context_gl, oq);
+        return true;
+    }
+    if (!context_gl->nvfp_scratch_bo)
+    {
+        GL_EXTCALL(glGenBuffers(1, &context_gl->nvfp_scratch_bo));
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, context_gl->nvfp_scratch_bo);
+        GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, 16, NULL, GL_DYNAMIC_COPY));
+    }
+    memset(counter, 0, sizeof(*counter));
+    GL_EXTCALL(glGenBuffers(1, &counter->bo));
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, counter->bo);
+    GL_EXTCALL(glBufferData(GL_COPY_READ_BUFFER, sizeof(zero), zero, GL_DYNAMIC_COPY));
+    /* A copy from the buffer, waited for, makes its GPU resource (nvfp_make_resident()). */
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, context_gl->nvfp_scratch_bo);
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 4));
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
+    gl_info->gl_ops.gl.p_glFinish();
+    if (!wined3d_nv_fastpath_buffer_va(&counter->va, &size) || !(counter->va >> 32) || size < 4)
+    {
+        TRACE_(d3d_nvfp)("query %p: counter bo %u has address %#llx size %#llx.\n", oq, counter->bo,
+                (unsigned long long)counter->va, (unsigned long long)size);
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
+        GL_EXTCALL(glDeleteBuffers(1, &counter->bo));
+        memset(counter, 0, sizeof(*counter));
+        checkGLcall("NVIDIA fast-path query counter");
+        return false;
+    }
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
+    gl_info->gl_ops.gl.p_glGenTextures(1, &counter->tex);
+    oq->nvfp_has_counter = true;
+    TRACE_(d3d_nvfp)("query %p: counter bo %u -> va %#llx.\n", oq, counter->bo, (unsigned long long)counter->va);
+    checkGLcall("NVIDIA fast-path query counter");
+    return true;
+}
+
+/* WINESKIN: sets a query's counter to zero, by a copy that keeps its storage
+ * and so its address. Context activation is done by the caller. */
+void wined3d_context_gl_clear_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq)
+{
+    static const uint32_t zero[4];
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (!oq->nvfp_has_counter)
+        return;
+    if (!context_gl->nvfp_query_zero_bo)
+    {
+        GL_EXTCALL(glGenBuffers(1, &context_gl->nvfp_query_zero_bo));
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, context_gl->nvfp_query_zero_bo);
+        GL_EXTCALL(glBufferData(GL_COPY_READ_BUFFER, sizeof(zero), zero, GL_STATIC_DRAW));
+    }
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, context_gl->nvfp_query_zero_bo);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, oq->nvfp_counter.bo);
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 4));
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
+    checkGLcall("clear NVIDIA fast-path query counter");
+}
+
+/* WINESKIN: a query's counter, once the query's draws are complete (OpenGL's
+ * query result is available): copied to a buffer the driver reads back, as
+ * the driver doesn't see the draws write it. Context activation is done by
+ * the caller. */
+uint32_t wined3d_context_gl_read_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    uint32_t value = 0;
+
+    if (!oq->nvfp_has_counter)
+        return 0;
+    if (!context_gl->nvfp_query_read_bo)
+    {
+        GL_EXTCALL(glGenBuffers(1, &context_gl->nvfp_query_read_bo));
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, context_gl->nvfp_query_read_bo);
+        GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, 16, NULL, GL_STREAM_READ));
+    }
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, oq->nvfp_counter.bo);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, context_gl->nvfp_query_read_bo);
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 4));
+    GL_EXTCALL(glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof(value), &value));
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
+    checkGLcall("read NVIDIA fast-path query counter");
+    TRACE_(d3d_nvfp)("query %p: counter %u.\n", oq, value);
+    return value;
+}
+
+/* WINESKIN: binds the active occlusion query's counter for a draw that counts
+ * through it (wined3d_context_gl.nvfp_query) to the pixel shader's unit for
+ * it (WINED3D_NVFP_QUERY_SLOT). Context activation is done by the caller. */
+void wined3d_context_gl_bind_nvfp_query(struct wined3d_context_gl *context_gl, const struct wined3d_shader *ps)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_occlusion_query *oq = context_gl->active_occlusion_query;
+    unsigned int unit;
+
+    if (!context_gl->nvfp_query || !oq || !oq->nvfp_has_counter || !ps
+            || (unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, &ps->reg_maps,
+            WINED3D_NVFP_QUERY_SLOT)) == ~0u)
+        return;
+    wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, oq->nvfp_counter.tex);
+    GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, oq->nvfp_counter.bo));
+    checkGLcall("bind NVIDIA fast-path query counter");
 }
 
 /* WINESKIN: binds the unordered access views a shader reads to their texture

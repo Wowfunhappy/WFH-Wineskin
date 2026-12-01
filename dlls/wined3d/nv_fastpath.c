@@ -610,9 +610,28 @@ static int nvfp_output_loc(const char *p, int *adv)
     return n;
 }
 
+/* The text after the interpolation modifiers that start an attribute's
+ * declaration ("FLAT ATTRIB ...", "CENTROID NOPERSPECTIVE ATTRIB ..."). */
+static const char *nvfp_skip_modifiers(const char *q)
+{
+    static const char *const modifiers[] = {"FLAT ", "CENTROID ", "NOPERSPECTIVE ", "SAMPLE "};
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(modifiers); ++i)
+    {
+        if (!strncmp(q, modifiers[i], strlen(modifiers[i])))
+        {
+            q += strlen(modifiers[i]);
+            i = ~0u;
+        }
+    }
+    return q;
+}
+
 /* Whether a line of the driver's text belongs to its declaration block: the
- * header, OPTION and comment lines, the declarations, and the continuation lines
- * of a declaration whose braces are still open (*depth). */
+ * header, OPTION and comment lines, the declarations (an attribute's with its
+ * interpolation modifiers), and the continuation lines of a declaration whose
+ * braces are still open (*depth). */
 static int nvfp_is_declaration(const char *line, int *depth)
 {
     static const char *const keywords[] =
@@ -632,6 +651,7 @@ static int nvfp_is_declaration(const char *line, int *depth)
             ++q;
         if (*q == '\n' || !*q)
             return 1;
+        q = nvfp_skip_modifiers(q);
         for (i = 0; i < sizeof(keywords) / sizeof(keywords[0]); ++i)
             if (!strncmp(q, keywords[i], strlen(keywords[i])))
                 decl = 1;
@@ -676,6 +696,9 @@ static int nvfp_find_ops(const char *text, struct nvfp_op *ops)
                 continue;
             kind = v & NVFP_KIND_MASK;
             loc = (v >> NVFP_LOC_SHIFT) & NVFP_LOC_MASK;
+            /* A whole-program marker is no operation of the splice's. */
+            if (kind == NVFP_FULLBODY)
+                continue;
             if (kind >= NVFP_KIND_COUNT || loc >= 8)
                 return -1;
             for (i = 0; i < count; ++i)
@@ -944,6 +967,10 @@ static void nvfp_parse_bindings(const char *header, struct nvfp_bindings *b)
  * shader_glsl_nvfp_translate_ds()). */
 #define NVFP_VAR_TAG(k) (0x7a5e0001u | ((unsigned int)(k) << 8))
 #define NVFP_PATCH_TAG(k) (0x7a5e2001u | ((unsigned int)(k) << 8))
+/* A fragment program's inputs at a forced sample count, @NVFPTIR<k>@, which
+ * the carrier tags with NVFP_TIR_TAG(k) (glsl_shader.c,
+ * shader_glsl_nvfp_tir_coverage()). */
+#define NVFP_TIR_TAG(k) (0x7a5ec001u | ((unsigned int)(k) << 8))
 
 static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *out, size_t out_size,
         const char *prefix)
@@ -1266,6 +1293,8 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
         return nvfp_resolve_varying(header, NVFP_VAR_TAG(location), out, out_size, input_prefix);
     if (sscanf(buf, "NVFPPATCH%u%n", &location, &n) == 1 && (size_t)n == toklen)
         return nvfp_resolve_varying(header, NVFP_PATCH_TAG(location), out, out_size, "primitive");
+    if (sscanf(buf, "NVFPTIR%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 3)
+        return nvfp_resolve_varying(header, NVFP_TIR_TAG(location), out, out_size, "fragment");
     if (sscanf(buf, "NVFPGSIN%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
         return nvfp_resolve_gs_input(header, i, NVFP_VAR_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPOCP%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
@@ -1446,14 +1475,17 @@ static char *nvfp_substitute_body(const char *driver_text, const char *body)
         return NULL;
 
     /* Keep the binding declarations and comments; drop TEMP lines, the body
-     * and END. */
+     * and END. An attribute's declaration keeps its interpolation modifiers
+     * (FLAT ATTRIB, ...), which the body's reads of the attribute take. */
     while (*p)
     {
-        const char *nl = strchr(p, '\n');
+        const char *nl = strchr(p, '\n'), *q = nvfp_skip_modifiers(p);
         size_t linelen = nl ? (size_t)(nl - p + 1) : strlen(p);
-        int keep = p[0] == '#' || p[0] == '!'
+        int keep;
+
+        keep = p[0] == '#' || p[0] == '!'
                 || !strncmp(p, "OPTION", 6) || !strncmp(p, "PARAM", 5)
-                || !strncmp(p, "ATTRIB", 6) || !strncmp(p, "OUTPUT", 6)
+                || !strncmp(q, "ATTRIB", 6) || !strncmp(p, "OUTPUT", 6)
                 || !strncmp(p, "TEXTURE", 7);
 
         if (keep)
@@ -1784,8 +1816,18 @@ static int nvfp_find_fullbody(const char *text, uint32_t *id)
 
         if (nvfp_is_declaration(line, &depth))
             continue;
-        if (sscanf(line, "MOV.U R%u.yzw, {0, %li, %li, 0}.xxyz;%n", &temp, &marker_id, &marker, &n) == 3
-                && n > 0 && nvfp_line_ends(line + n) && ((uint32_t)marker & NVFP_MAGIC_MASK) == NVFP_MAGIC
+        /* Cg writes the temporary's yzw from a swizzled immediate, or from a
+         * whole one ("MOV.U R0.yzw, {0, 0, <id>, <marker>};"). */
+        if (sscanf(line, "MOV.U R%u.yzw, {0, %li, %li, 0}.xxyz;%n", &temp, &marker_id, &marker, &n) != 3 || n <= 0)
+        {
+            long x, y;
+
+            n = 0;
+            if (sscanf(line, "MOV.U R%u.yzw, {%li, %li, %li, %li};%n", &temp, &x, &y, &marker_id, &marker, &n) != 5
+                    || y)
+                n = 0;
+        }
+        if (n > 0 && nvfp_line_ends(line + n) && ((uint32_t)marker & NVFP_MAGIC_MASK) == NVFP_MAGIC
                 && ((uint32_t)marker & NVFP_KIND_MASK) == NVFP_FULLBODY)
         {
             for (i = 0; i < temp_count; ++i)
@@ -2158,6 +2200,10 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
             if (r)
                 return r;
             WARN("Assembler rejected spliced program; using the driver's.\n");
+        }
+        else if (nvfp_program_count)
+        {
+            nvfp_dump(text, "(no marker)", "nomarker", "fp");
         }
     }
     return nvfp_orig_assemble(a, b, c, profile, text, len, s0, s1);
