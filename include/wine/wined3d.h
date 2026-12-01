@@ -2493,6 +2493,7 @@ HRESULT __cdecl wined3d_device_get_clip_status(const struct wined3d_device *devi
 void __cdecl wined3d_device_get_creation_parameters(const struct wined3d_device *device,
         struct wined3d_device_creation_parameters *creation_parameters);
 HRESULT __cdecl wined3d_device_get_device_caps(const struct wined3d_device *device, struct wined3d_caps *caps);
+unsigned int __cdecl wined3d_device_get_uav_shader_stages(const struct wined3d_device *device); /* WINESKIN */
 HRESULT __cdecl wined3d_device_get_display_mode(const struct wined3d_device *device, UINT swapchain_idx,
         struct wined3d_display_mode *mode, enum wined3d_display_rotation *rotation);
 void __cdecl wined3d_device_get_gamma_ramp(const struct wined3d_device *device,

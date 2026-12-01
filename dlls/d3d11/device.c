@@ -4351,6 +4351,36 @@ static BOOL STDMETHODCALLTYPE d3d11_frontend_DepthBoundsSupported(IWineD3D11Fron
     return hr == WINED3D_OK;
 }
 
+/* WINESKIN: see wined3d_device_get_uav_shader_stages(). */
+static UINT STDMETHODCALLTYPE d3d11_frontend_UavShaderStages(IWineD3D11Frontend *iface)
+{
+    static const struct
+    {
+        enum wined3d_shader_type type;
+        D3D12_SHADER_VISIBILITY visibility;
+    }
+    stages[] =
+    {
+        {WINED3D_SHADER_TYPE_VERTEX,   D3D12_SHADER_VISIBILITY_VERTEX},
+        {WINED3D_SHADER_TYPE_HULL,     D3D12_SHADER_VISIBILITY_HULL},
+        {WINED3D_SHADER_TYPE_DOMAIN,   D3D12_SHADER_VISIBILITY_DOMAIN},
+        {WINED3D_SHADER_TYPE_GEOMETRY, D3D12_SHADER_VISIBILITY_GEOMETRY},
+    };
+    struct d3d_device *device = impl_from_IWineD3D11Frontend(iface);
+    unsigned int mask, i;
+    UINT ret = 0;
+
+    wined3d_mutex_lock();
+    mask = wined3d_device_get_uav_shader_stages(device->wined3d_device);
+    wined3d_mutex_unlock();
+    for (i = 0; i < ARRAY_SIZE(stages); ++i)
+    {
+        if (mask & (1u << stages[i].type))
+            ret |= 1u << stages[i].visibility;
+    }
+    return ret;
+}
+
 static void STDMETHODCALLTYPE d3d11_frontend_SetOn12Device(IWineD3D11Frontend *iface, IUnknown *d3d12_device)
 {
     struct d3d_device *device = impl_from_IWineD3D11Frontend(iface);
@@ -4370,6 +4400,7 @@ static const IWineD3D11FrontendVtbl d3d11_frontend_vtbl =
     d3d11_frontend_CreateTexture,
     d3d11_frontend_DepthBoundsSupported,
     d3d11_frontend_SetOn12Device,
+    d3d11_frontend_UavShaderStages,
 };
 
 /* ID3D11Device methods */

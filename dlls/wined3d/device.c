@@ -1488,6 +1488,8 @@ pooled: /* WINESKIN */
     bo->b.cl_mirror_serial = 0; /* WINESKIN */
     bo->b.cl_mirror = NULL; /* WINESKIN */
     bo->gl_stale = false; /* WINESKIN */
+    bo->nvfp_fence_id = 0; /* WINESKIN */
+    bo->nvfp_resident = false; /* WINESKIN */
     wined3d_bo_gl_mirror_create(bo); /* WINESKIN: cb_uniforms_gl.c */
     /* WINESKIN: a value no copy of another buffer object's contents was made at
      * (struct wined3d_bo), also for the buffer object that takes a busy one's
@@ -3874,6 +3876,16 @@ HRESULT CDECL wined3d_device_get_device_caps(const struct wined3d_device *device
     TRACE("device %p, caps %p.\n", device, caps);
 
     return wined3d_get_device_caps(device->adapter, device->create_parms.device_type, caps);
+}
+
+/* WINESKIN: the graphics stages other than the pixel stage whose shaders' stores and atomics on unordered
+ * access views take effect, as a mask of shader types (1u << WINED3D_SHADER_TYPE_VERTEX, ...). A shader of
+ * another stage reads the views but stores nothing. */
+unsigned int CDECL wined3d_device_get_uav_shader_stages(const struct wined3d_device *device)
+{
+    TRACE("device %p.\n", device);
+
+    return device->adapter->d3d_info.uav_shader_stages;
 }
 
 HRESULT CDECL wined3d_device_get_display_mode(const struct wined3d_device *device, UINT swapchain_idx,

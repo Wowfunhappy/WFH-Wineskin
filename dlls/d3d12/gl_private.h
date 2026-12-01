@@ -41,6 +41,9 @@ struct d3d12_gl_device
     /* The UAV slots the Direct3D 11 device binds at the output merger and the compute shader (gl_general.c):
      * D3D11_1_UAV_SLOT_COUNT at feature level 11_1, D3D11_PS_CS_UAV_REGISTER_COUNT below it. */
     UINT uav_slot_count;
+    /* The stages other than the pixel stage whose UAV stores take effect, as a mask of
+     * 1u << D3D12_SHADER_VISIBILITY_* (IWineD3D11Frontend UavShaderStages()). */
+    UINT uav_shader_stages;
     CRITICAL_SECTION mutex;
     HRESULT removed_reason;
     LUID adapter_luid;

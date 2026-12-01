@@ -17,7 +17,11 @@
  * lose NaN payloads and denormals, which integer constants are as floats. A
  * constant buffer the shader indexes dynamically stays a block: Direct3D reads
  * past its declared size as far as the bound buffer goes. So do those that
- * don't fit.
+ * don't fit. A geometry, hull or domain shader with unordered access views
+ * declares its constant buffers the same way where the NVIDIA fast path's
+ * translator (nvfp_shader.c) may carry its stores and atomics, as the
+ * translation reads constant buffers only as uniform arrays; the stages' other
+ * shaders keep their blocks.
  *
  * Before each draw, a program loads (glProgramUniform4uiv()) the contents of
  * each such constant buffer that changed since it last loaded it: another
@@ -70,7 +74,7 @@ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 /* Uniform vectors left to the stage's other uniforms (positions fixups,
  * level counts, the immediate constant buffer is counted besides). */
 #define CB_UNIFORM_RESERVE 64
-/* Of those, the vectors of a pixel shader's view and counter bases for the
+/* Of those, the vectors of a graphics shader's view and counter bases for the
  * NVIDIA fast path (glsl_shader.c, nvfp_base[] and nvfp_ctr[]); a shader
  * with more of them reserves the rest besides. */
 #define CB_UNIFORM_NVFP_BASES 16
@@ -91,6 +95,12 @@ static unsigned int cb_uniform_limit(const struct wined3d_gl_info *gl_info, enum
         return min(gl_info->limits.glsl_vs_float_constants, CB_UNIFORM_STAGE_MAX);
     if (type == WINED3D_SHADER_TYPE_PIXEL)
         return min(gl_info->limits.glsl_ps_float_constants, CB_UNIFORM_STAGE_MAX);
+    if (type == WINED3D_SHADER_TYPE_GEOMETRY)
+        return min(gl_info->limits.glsl_gs_float_constants, CB_UNIFORM_STAGE_MAX);
+    if (type == WINED3D_SHADER_TYPE_HULL)
+        return min(gl_info->limits.glsl_hs_float_constants, CB_UNIFORM_STAGE_MAX);
+    if (type == WINED3D_SHADER_TYPE_DOMAIN)
+        return min(gl_info->limits.glsl_ds_float_constants, CB_UNIFORM_STAGE_MAX);
     return 0;
 }
 
@@ -106,9 +116,14 @@ bool wined3d_shader_cb_is_uniform(const struct wined3d_gl_info *gl_info,
             || idx >= WINED3D_MAX_CBS || !reg_maps->cb_sizes[idx]
             || (reg_maps->cb_dynamic_map & (1u << idx)) || !gl_info->gl_ops.ext.p_glProgramUniform4uiv)
         return false;
+    if ((reg_maps->shader_version.type == WINED3D_SHADER_TYPE_GEOMETRY
+            || reg_maps->shader_version.type == WINED3D_SHADER_TYPE_HULL
+            || reg_maps->shader_version.type == WINED3D_SHADER_TYPE_DOMAIN)
+            && (!reg_maps->uav_mask || !gl_info->nv_fastpath || !wined3d_glsl_nvfp_translate_enabled()))
+        return false;
     limit = cb_uniform_limit(gl_info, reg_maps->shader_version.type);
     reserve = CB_UNIFORM_RESERVE + (reg_maps->icb ? reg_maps->icb->vec4_count : 0);
-    if (gl_info->nv_fastpath && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
+    if (gl_info->nv_fastpath && reg_maps->shader_version.type != WINED3D_SHADER_TYPE_COMPUTE)
     {
         unsigned int bases = wined3d_bit_span64(reg_maps->uav_mask) + wined3d_bit_span64(reg_maps->uav_counter_mask);
 
@@ -135,19 +150,27 @@ bool wined3d_shader_cb_is_uniform(const struct wined3d_gl_info *gl_info,
     return false;
 }
 
-/* Find the uniform arrays of a linked program's vertex and pixel shaders. */
+/* Find the uniform arrays of a linked program's shaders, "shaders" by shader
+ * type (WINED3D_SHADER_TYPE_GRAPHICS_COUNT of them). */
 void wined3d_cb_uniforms_init(struct wined3d_cb_uniforms *u, const struct wined3d_gl_info *gl_info,
-        GLuint program, const struct wined3d_shader *vs, const struct wined3d_shader *ps)
+        GLuint program, const struct wined3d_shader * const *shaders)
 {
-    const struct wined3d_shader *shaders[2] = {vs, ps};
-    struct wined3d_cb_uniform list[2 * WINED3D_MAX_CBS];
+    static const char *const prefixes[WINED3D_SHADER_TYPE_GRAPHICS_COUNT] =
+    {
+        [WINED3D_SHADER_TYPE_PIXEL] = "ps",
+        [WINED3D_SHADER_TYPE_VERTEX] = "vs",
+        [WINED3D_SHADER_TYPE_GEOMETRY] = "gs",
+        [WINED3D_SHADER_TYPE_HULL] = "hs",
+        [WINED3D_SHADER_TYPE_DOMAIN] = "ds",
+    };
+    struct wined3d_cb_uniform list[WINED3D_SHADER_TYPE_GRAPHICS_COUNT * WINED3D_MAX_CBS];
     unsigned int s, i, count = 0;
     char name[16];
     GLint location;
 
     u->count = 0;
     u->uniforms = NULL;
-    for (s = 0; s < ARRAY_SIZE(shaders); ++s)
+    for (s = 0; s < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++s)
     {
         const struct wined3d_shader_reg_maps *reg_maps;
 
@@ -158,12 +181,12 @@ void wined3d_cb_uniforms_init(struct wined3d_cb_uniforms *u, const struct wined3
         {
             if (!wined3d_shader_cb_is_uniform(gl_info, reg_maps, i))
                 continue;
-            snprintf(name, sizeof(name), "%s_cb%u", s ? "ps" : "vs", i);
+            snprintf(name, sizeof(name), "%s_cb%u", prefixes[s], i);
             if ((location = GL_EXTCALL(glGetUniformLocation(program, name))) == -1)
                 continue;
             memset(&list[count], 0, sizeof(list[count]));
             list[count].location = location;
-            list[count].shader_type = s ? WINED3D_SHADER_TYPE_PIXEL : WINED3D_SHADER_TYPE_VERTEX;
+            list[count].shader_type = s;
             list[count].idx = i;
             list[count].count = reg_maps->cb_sizes[i];
             ++count;
@@ -379,7 +402,10 @@ void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wi
     wined3d_context_gl_bind_bo(context_gl, bo_gl->binding, bo_gl->id);
     if (bo_gl->size > WINED3D_MAX_CONSTANT_BUFFER_SIZE * sizeof(struct wined3d_vec4)
             && !bo_gl->memory && !bo_gl->b.buffer_offset && !bo_gl->b.map_ptr)
+    {
         GL_EXTCALL(glBufferData(bo_gl->binding, bo_gl->size, bo_gl->b.cl_mirror, bo_gl->usage));
+        bo_gl->nvfp_resident = false; /* WINESKIN: new storage, see wined3d_bo_gl.nvfp_resident */
+    }
     else
         GL_EXTCALL(glBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset, bo_gl->size, bo_gl->b.cl_mirror));
     checkGLcall("stale constant buffer load");

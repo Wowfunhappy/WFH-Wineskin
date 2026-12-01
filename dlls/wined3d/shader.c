@@ -1171,17 +1171,15 @@ static void shader_track_switch_breaks(struct switch_break_tracker *tracker,
     }
 }
 
-static void shader_track_uav_store(struct uav_store_tracker *tracker, struct wined3d_shader_reg_maps *reg_maps,
+/* WINESKIN: the 2D texture views of typed loads and stores and atomics
+ * (wined3d_shader_reg_maps.nvfp_texture_uav_mask). An atomic that returns
+ * its result has the view in dst[1]; imm_atomic_consume, in that range of
+ * opcodes, has one destination and a counter of a buffer view. */
+static void shader_track_nvfp_texture_uav(struct wined3d_shader_reg_maps *reg_maps,
         const struct wined3d_shader_instruction *ins)
 {
-    unsigned int i, c, idx;
-    uint32_t value[4];
-    uint8_t kind[4];
+    unsigned int idx;
 
-    /* WINESKIN: the 2D texture views of typed loads and stores and atomics
-     * (wined3d_shader_reg_maps.nvfp_texture_uav_mask). An atomic that returns
-     * its result has the view in dst[1]; imm_atomic_consume, in that range of
-     * opcodes, has one destination and a counter of a buffer view. */
     if (WINED3DSIH_ATOMIC_AND <= ins->handler_idx && ins->handler_idx <= WINED3DSIH_ATOMIC_XOR)
     {
         idx = ins->dst[0].reg.idx[0].offset;
@@ -1211,6 +1209,16 @@ static void shader_track_uav_store(struct uav_store_tracker *tracker, struct win
                 && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
             reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
     }
+}
+
+static void shader_track_uav_store(struct uav_store_tracker *tracker, struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_shader_instruction *ins)
+{
+    unsigned int i, c, idx;
+    uint32_t value[4];
+    uint8_t kind[4];
+
+    shader_track_nvfp_texture_uav(reg_maps, ins);
 
     switch (ins->handler_idx)
     {
@@ -1357,6 +1365,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
 
         if (shader_version.type == WINED3D_SHADER_TYPE_PIXEL && shader_version.major >= 5) /* WINESKIN */
             shader_track_uav_store(&uav_stores, reg_maps, &ins);
+        else if (shader_version.major >= 5) /* WINESKIN */
+            shader_track_nvfp_texture_uav(reg_maps, &ins);
         if (shader_version.major >= 4) /* WINESKIN */
             shader_track_switch_breaks(&switch_breaks, reg_maps, &ins);
 
@@ -3115,6 +3125,7 @@ void find_vs_compile_args(const struct wined3d_state *state, const struct wined3
         args->next_shader_input_count = 0;
     args->swizzle_map = swizzle_map;
     args->r11g11b10_map = context->stream_info.r11g11b10_map; /* WINESKIN */
+    args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.vs_nvfp_shadow_mask */
     if (d3d_info->emulated_flatshading)
         args->flatshading = state->extra_vs_args.flat_shading;
     else
@@ -3228,6 +3239,7 @@ void find_ds_compile_args(const struct wined3d_state *state, const struct wined3
             args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL ? pixel_shader : NULL, context->d3d_info);
 
     args->padding = 0;
+    args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.ds_nvfp_shadow_mask */
 }
 
 void find_gs_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
@@ -3261,6 +3273,8 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     init_interpolation_compile_args(args->interpolation_mode, pixel_shader, context->d3d_info);
     args->layer_pass = false; /* WINESKIN: see gs_compile_args.layer_pass. */
     args->forced_samples = wined3d_state_forced_samples(state, context->d3d_info); /* WINESKIN */
+    args->nvfp_padding = 0; /* WINESKIN */
+    args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.gs_nvfp_shadow_mask */
 }
 
 /* WINESKIN: a shader model 4+ shader may sample more (resource, sampler)

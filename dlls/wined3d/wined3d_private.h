@@ -234,6 +234,9 @@ struct wined3d_d3d_info
     uint32_t logic_op : 1; /* WINESKIN: output-merger logic operations */
     uint32_t tir_gs : 1; /* WINESKIN: target-independent rasterization, see wined3d_state_forced_samples(). */
     uint32_t forced_sample_count_one : 1; /* WINESKIN: see state_multisample(). */
+    /* WINESKIN: the graphics stages other than the pixel stage whose shaders' stores and atomics on unordered
+     * access views take effect, as a mask of shader types (wined3d_device_get_uav_shader_stages()). */
+    uint32_t uav_shader_stages : 5;
     uint32_t stencil_export : 1;
     /* If zero, only conditional NPOT textures are supported, via
      * WINED3D_GL_NORMALIZED_TEXRECT. */
@@ -1632,6 +1635,9 @@ struct vs_compile_args
     BYTE flatshading : 1;
     BYTE next_shader_type : 3;
     BYTE padding : 2;
+    /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
+     * translation needs (wined3d_context_gl.vs_nvfp_shadow_mask). */
+    uint64_t nvfp_shadow_mask;
 };
 
 struct ds_compile_args
@@ -1642,6 +1648,9 @@ struct ds_compile_args
     unsigned int next_shader_type : 3;
     unsigned int padding : 13;
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
+    /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
+     * translation needs (wined3d_context_gl.ds_nvfp_shadow_mask). */
+    uint64_t nvfp_shadow_mask;
 };
 
 struct gs_compile_args
@@ -1651,6 +1660,11 @@ struct gs_compile_args
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
     uint32_t layer_pass; /* WINESKIN: replay a nonzero-mip layered draw one layer at a time. */
     uint32_t forced_samples; /* WINESKIN: see wined3d_state_forced_samples(). */
+    /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
+     * translation needs (wined3d_context_gl.gs_nvfp_shadow_mask); after a zero word, so that the
+     * structure, which variants are compared by, has no padding. */
+    uint32_t nvfp_padding;
+    uint64_t nvfp_shadow_mask;
 };
 
 struct wined3d_shader_backend_ops

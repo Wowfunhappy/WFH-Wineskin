@@ -1431,6 +1431,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
             gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->nvfp_dummy_rt);
         gl_info->gl_ops.gl.p_glDeleteTextures(ARRAY_SIZE(context_gl->nvfp_counter_tex),
                 context_gl->nvfp_counter_tex); /* WINESKIN: names 0 are ignored */
+        if (context_gl->nvfp_scratch_bo) /* WINESKIN */
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_scratch_bo));
         if (context_gl->upload_pbo) /* WINESKIN */
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbo));
         wined3d_context_gl_so_emu_cleanup(context_gl); /* WINESKIN */
@@ -3085,6 +3087,20 @@ void wined3d_context_gl_flush_bo_address(struct wined3d_context_gl *context_gl,
     flush_bo_ranges(context_gl, data, 1, &range);
 }
 
+/* WINESKIN: waits for the last draw that may have stored to "bo" through the
+ * NVIDIA fast path (wined3d_bo_gl.nvfp_fence_id) to complete. */
+static void wined3d_context_gl_wait_nvfp_bo(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo)
+{
+    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
+
+    if (!bo->nvfp_fence_id || bo->nvfp_fence_id <= device_gl->completed_fence_id
+            || !context_gl->c.d3d_info->fences)
+        return;
+    if (bo->nvfp_fence_id == device_gl->current_fence_id)
+        wined3d_context_gl_submit_command_fence(context_gl);
+    wined3d_context_gl_wait_command_fence(context_gl, bo->nvfp_fence_id);
+}
+
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_bo_address *dst, const struct wined3d_bo_address *src,
         unsigned int range_count, const struct wined3d_range *ranges, uint32_t map_flags)
@@ -3106,6 +3122,8 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         wined3d_context_gl_end_transform_feedback(context_gl);
     if (src_bo) /* WINESKIN: cb_uniforms_gl.c */
         wined3d_bo_gl_update_stale(context_gl, src_bo);
+    if (src_bo) /* WINESKIN: see wined3d_bo_gl.nvfp_fence_id */
+        wined3d_context_gl_wait_nvfp_bo(context_gl, src_bo);
     if (dst_bo) /* WINESKIN: see struct wined3d_bo */
     {
         ++dst_bo->b.content_serial;
@@ -4278,17 +4296,19 @@ static void context_gl_load_unordered_access_resources(struct wined3d_context_gl
     }
 }
 
-/* WINESKIN: the texture views among the pixel shader's operations on them the
- * NVIDIA fast path's translator can carry (wined3d_shader_reg_maps.nvfp_texture_uav_mask)
+/* WINESKIN: the texture views among the operations of the shader of stage
+ * "type" (a graphics stage) on them the NVIDIA fast path's
+ * translator can carry (wined3d_shader_reg_maps.nvfp_texture_uav_mask)
  * whose bound view gets a linear shadow (view.c,
  * wined3d_unordered_access_view_gl_nvfp_shadowable()): which variant of the
- * shader the draw needs (ps_compile_args.nvfp_shadow_mask). None does without
- * the translator, or when the shader's stores are drawn into the view
+ * shader the draw needs (ps_compile_args.nvfp_shadow_mask and the like,
+ * wined3d_context_gl.ps_nvfp_shadow_mask). None does without the translator, or
+ * when the pixel shader's stores are drawn into the view
  * (wined3d_state_uses_uav_store). */
 static uint64_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context_gl *context_gl,
-        const struct wined3d_state *state)
+        const struct wined3d_state *state, enum wined3d_shader_type type)
 {
-    const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_shader *ps = state->shader[type];
     const struct wined3d_unordered_access_view *view;
     uint64_t mask, ret = 0;
     unsigned int i;
@@ -4306,41 +4326,76 @@ static uint64_t wined3d_context_gl_nvfp_shadow_mask(const struct wined3d_context
     return ret;
 }
 
+/* WINESKIN: the stage's field of wined3d_context_gl.ps_nvfp_shadow_mask and the like. */
+static uint64_t *wined3d_context_gl_stage_nvfp_shadow_mask(struct wined3d_context_gl *context_gl,
+        enum wined3d_shader_type type)
+{
+    switch (type)
+    {
+        case WINED3D_SHADER_TYPE_PIXEL:    return &context_gl->ps_nvfp_shadow_mask;
+        case WINED3D_SHADER_TYPE_VERTEX:   return &context_gl->vs_nvfp_shadow_mask;
+        case WINED3D_SHADER_TYPE_HULL:     return &context_gl->hs_nvfp_shadow_mask;
+        case WINED3D_SHADER_TYPE_DOMAIN:   return &context_gl->ds_nvfp_shadow_mask;
+        case WINED3D_SHADER_TYPE_GEOMETRY: return &context_gl->gs_nvfp_shadow_mask;
+        default:                           return NULL;
+    }
+}
+
 static void wined3d_context_gl_update_nvfp_shadow_mask(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
-    uint64_t mask = wined3d_context_gl_nvfp_shadow_mask(context_gl, state);
+    unsigned int type;
+    uint64_t mask;
 
-    if (mask != context_gl->ps_nvfp_shadow_mask)
+    for (type = 0; type < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++type)
     {
-        context_gl->ps_nvfp_shadow_mask = mask;
-        context_gl->c.shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+        uint64_t *stage_mask = wined3d_context_gl_stage_nvfp_shadow_mask(context_gl, type);
+
+        mask = wined3d_context_gl_nvfp_shadow_mask(context_gl, state, type);
+        if (mask != *stage_mask)
+        {
+            *stage_mask = mask;
+            context_gl->c.shader_update_mask |= 1u << type;
+        }
     }
 }
 
 /* WINESKIN: whether this draw's pixel shader writes an unordered access view
  * through the NVIDIA fast path (nv_fastpath.c), a buffer view or a texture
- * view with a shadow (context_gl->ps_nvfp_shadow_mask), and has no render
- * target or depth buffer of its own: it needs a throwaway colour attachment
- * so the fragment stage runs (wined3d_context_gl_ensure_nvfp_dummy_rt). */
-static bool wined3d_ps_needs_nvfp_dummy_rt(const struct wined3d_context_gl *context_gl,
+ * view with a shadow (context_gl->ps_nvfp_shadow_mask), or another stage's
+ * shader may (with the translator, its buffer views and its texture views
+ * with a shadow), and the draw has no render target or
+ * depth buffer of its own: it needs a throwaway colour attachment so the
+ * draw runs (wined3d_context_gl_ensure_nvfp_dummy_rt). */
+static bool wined3d_ps_needs_nvfp_dummy_rt(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
     const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
     bool has_fastpath_uav = false;
-    unsigned int i;
+    unsigned int i, type;
 
-    if (!context_gl->gl_info->nv_fastpath || !ps)
+    if (!context_gl->gl_info->nv_fastpath)
         return false;
     if (state->fb.depth_stencil)
         return false;
     for (i = 0; i < ARRAY_SIZE(state->fb.render_targets); ++i)
         if (state->fb.render_targets[i])
             return false;
-    for (i = 0; i < ARRAY_SIZE(ps->reg_maps.uav_resource_info); ++i)
+    for (i = 0; ps && i < ARRAY_SIZE(ps->reg_maps.uav_resource_info); ++i)
         if (ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
                 || (context_gl->ps_nvfp_shadow_mask & ((uint64_t)1 << i)))
             has_fastpath_uav = true;
+    for (type = 0; type < WINED3D_SHADER_TYPE_GRAPHICS_COUNT && wined3d_glsl_nvfp_translate_enabled(); ++type)
+    {
+        const struct wined3d_shader *shader = state->shader[type];
+
+        if (type == WINED3D_SHADER_TYPE_PIXEL || !shader)
+            continue;
+        for (i = 0; i < ARRAY_SIZE(shader->reg_maps.uav_resource_info); ++i)
+            if (shader->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
+                    || (*wined3d_context_gl_stage_nvfp_shadow_mask(context_gl, type) & ((uint64_t)1 << i)))
+                has_fastpath_uav = true;
+    }
     return has_fastpath_uav;
 }
 
@@ -4514,8 +4569,17 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
      * updating a resource location. */
     wined3d_context_gl_update_tex_unit_map(context_gl, state);
     context_gl_load_shader_resources(context_gl, state, ~(1u << WINED3D_SHADER_TYPE_COMPUTE));
-    context_gl_load_unordered_access_resources(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
-            state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
+    /* WINESKIN: the views are the draw's when a stage other than the pixel
+     * stage reads them too (wined3d_context_gl_bind_graphics_uav_textures). */
+    {
+        const struct wined3d_shader *uav_shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+
+        for (i = 0; !uav_shader && i < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++i)
+            if (state->shader[i] && state->shader[i]->reg_maps.uav_mask)
+                uav_shader = state->shader[i];
+        context_gl_load_unordered_access_resources(context_gl, uav_shader,
+                state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
+    }
     context_gl_load_stream_output_buffers(context_gl, state);
     /* TODO: Right now the dependency on the vertex shader is necessary
      * since wined3d_stream_info_from_declaration() depends on the reg_maps of
@@ -4672,9 +4736,14 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         context->update_unordered_access_view_bindings = 1;
     if (context->update_unordered_access_view_bindings)
     {
-        wined3d_context_gl_bind_unordered_access_views(context_gl,
-                state->shader[WINED3D_SHADER_TYPE_PIXEL],
-                state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
+        /* WINESKIN: without images every graphics stage reads the views as
+         * textures on units of its own. */
+        if (!gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE])
+            wined3d_context_gl_bind_graphics_uav_textures(context_gl, state);
+        else
+            wined3d_context_gl_bind_unordered_access_views(context_gl,
+                    state->shader[WINED3D_SHADER_TYPE_PIXEL],
+                    state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
         context->update_unordered_access_view_bindings = 0;
         context->update_compute_unordered_access_view_bindings = 1;
     }
@@ -4696,7 +4765,7 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     {
         context_gl->nvfp_shadow_draw_mask = 0;
         if (context->uses_uavs)
-            wined3d_context_gl_prepare_nvfp_texture_uavs(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
+            wined3d_context_gl_prepare_nvfp_texture_uavs(context_gl, state,
                     state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
         else
             wined3d_glsl_clear_nvfp_bases(context_gl);
@@ -5687,7 +5756,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     /* WINESKIN: the texture views' shadows the draw wrote go back to their
      * textures (nv_fastpath.c, view.c). */
     if (context_gl->nvfp_shadow_draw_mask)
-        wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL],
+        wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state,
                 state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
     if (emu_part) /* WINESKIN */
         wined3d_pipeline_emu_draw_end(context_gl, emu_part);

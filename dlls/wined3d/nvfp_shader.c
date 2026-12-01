@@ -1,6 +1,8 @@
 /*
  * WINESKIN: a translator from wined3d's shader instruction stream to NVIDIA
- * NV_gpu_program5 fragment-program text ("!!NVfp5.0 ..."), for macOS 10.9,
+ * NV_gpu_program5 program text (fragment programs, "!!NVfp5.0 ...", and the
+ * bodies of the other graphics stages' programs, "!!NVvp5.0 ...",
+ * "!!NVtcp5.0 ...", "!!NVtep5.0 ...", "!!NVgp5.0 ..."), for macOS 10.9,
  * where OpenGL 4.1 has no image load/store but the NVIDIA GL driver's internal
  * assembler accepts LOAD/STORE/ATOM on global GPU addresses (nv_fastpath.c).
  *
@@ -21,8 +23,10 @@
  * scalar in the .x of their result, so each lands in NVT8.x and is moved to
  * the component it is for.
  *
- * An output register is result_color<n>, the name the driver's compiler
- * declares for the same output. The other bindings are tokens: an input
+ * A pixel shader's output register is result_color<n>, the name the driver's
+ * compiler declares for the same output; another stage's is a temporary its
+ * caller's epilogue copies to the stage's outputs (wined3d_nvfp_generate_body()).
+ * The other bindings are tokens: an input
  * register is @NVFPIN<register>@, a constant buffer's vec4
  * @NVFPCB<slot>_<vec4 offset>@ and a view's base @NVFPUAV<view>@ (a counter's
  * @NVFPCTR<view>@), a view's buffer texture @NVFPVIEWTEX<view>@, and
@@ -31,6 +35,15 @@
  * driver's program names them, and the assembler hook (nv_fastpath.c,
  * nvfp_resolve_body()) checks each against that program's declarations. The
  * caller gets the list of what the body reads (struct wined3d_nvfp_uses).
+ *
+ * A hull shader's program runs once for each output control point, as
+ * wined3d's GLSL does: the control-point phase in every invocation, then the
+ * fork and join phases (each instance of a phase in turn, the phase's
+ * instructions repeated with its instance id), in the first invocation only,
+ * so that their memory accesses happen once for each patch as Direct3D runs
+ * them (nvfp_generate_hull()). The phases read the input and output control
+ * points and the patch constants from temporary arrays, which a computed index
+ * reaches.
  *
  * A shader that uses an instruction, register or modifier the translator does
  * not cover leaves generation unfinished: the caller then keeps the sentinel
@@ -58,12 +71,24 @@
 WINE_DEFAULT_DEBUG_CHANNEL(d3d_nvfp);
 
 #define NVFP_SCRATCH_MAX 9
+#define NVFP_REL_MAX 4
+#define NVFP_IDXTEMP_MAX 1024
+
+/* The part of a hull shader being translated. */
+enum nvfp_hs_phase
+{
+    NVFP_HS_NONE,
+    NVFP_HS_CONTROL_POINT,
+    NVFP_HS_PATCH,
+};
 
 struct nvfp_ctx
 {
     struct wined3d_string_buffer *buffer;    /* the instruction body being built */
     const struct wined3d_shader *shader;
     const struct wined3d_shader_reg_maps *reg_maps;
+    enum wined3d_shader_type type;           /* the stage the body is for */
+    uint32_t output_mask;                    /* NVO registers written (stages other than the pixel stage) */
     struct wined3d_nvfp_uses *uses;          /* what the body reads */
     unsigned int temp_count;                 /* R registers in use */
     unsigned int scratch_count;              /* NVT registers in use */
@@ -72,6 +97,13 @@ struct nvfp_ctx
     bool ended;                              /* the final ret was seen */
     bool failed;                             /* an unhandled construct was hit */
     bool float_imm;                          /* immediates are operands of a float opcode */
+    unsigned int rel_count;                  /* NVX address registers the current instruction uses */
+    unsigned int rel_max;                    /* NVX address registers in use */
+    enum nvfp_hs_phase hs_phase;             /* a hull shader's phase being translated */
+    unsigned int hs_input_count;             /* a hull shader's input control points */
+    unsigned int hs_output_count;            /* its output control points */
+    unsigned int hs_patch_count;             /* its patch constant registers, NVQ[] */
+    uint32_t idxtemp_mask;                   /* indexable temporaries x<n>, NVIX<n>[], in use */
 };
 
 static void nvfp_fail(struct nvfp_ctx *ctx, const char *what)
@@ -145,6 +177,75 @@ static void nvfp_use_cb(struct nvfp_ctx *ctx, unsigned int slot, unsigned int of
     ++uses->cb_count;
 }
 
+static void nvfp_src_scalar(struct nvfp_ctx *ctx, char *out, size_t size,
+        const struct wined3d_shader_src_param *src, unsigned int c);
+
+/* An index into one of the arrays of "count" registers (a hull shader's
+ * control points and patch constants, indexable temporaries): the offset, or
+ * for a computed index the address register NVX<n>, set to the address plus
+ * the offset and clamped to the array, so that an index outside it reads or
+ * writes its last element. */
+static void nvfp_array_index(struct nvfp_ctx *ctx, char *out, size_t size,
+        const struct wined3d_shader_register_index *idx, unsigned int count)
+{
+    char addr[96];
+    unsigned int n;
+
+    if (!idx->rel_addr)
+    {
+        if (idx->offset >= count)
+            nvfp_fail(ctx, "register index outside its array");
+        snprintf(out, size, "%u", idx->offset < count ? idx->offset : 0);
+        return;
+    }
+    if (ctx->rel_count >= NVFP_REL_MAX)
+    {
+        nvfp_fail(ctx, "too many computed register indices");
+        snprintf(out, size, "0");
+        return;
+    }
+    n = ctx->rel_count++;
+    if (ctx->rel_count > ctx->rel_max)
+        ctx->rel_max = ctx->rel_count;
+    nvfp_src_scalar(ctx, addr, sizeof(addr), idx->rel_addr, 0);
+    nvfp_line(ctx, "ADD.S NVX%u.x, %s, {%u, 0, 0, 0}.x;\n", n, addr, idx->offset);
+    nvfp_line(ctx, "MIN.U NVX%u.x, NVX%u.x, {%u, 0, 0, 0}.x;\n", n, n, count - 1);
+    snprintf(out, size, "NVX%u.x", n);
+}
+
+/* Register idx[1] of control point idx[0] of a hull shader, an element of
+ * "array"<register> (NVCP for the input control points, NVOCP for the output
+ * control points) of "count" control points; "mask" gets the register. */
+static void nvfp_hs_control_point(struct nvfp_ctx *ctx, char *out, size_t size,
+        const struct wined3d_shader_register *reg, const char *array, unsigned int count, uint32_t *mask)
+{
+    char index[16];
+
+    if (reg->idx[1].rel_addr || reg->idx[1].offset >= 32 || !count)
+    {
+        nvfp_fail(ctx, "hull shader control point register");
+        snprintf(out, size, "R0");
+        return;
+    }
+    nvfp_array_index(ctx, index, sizeof(index), &reg->idx[0], count);
+    *mask |= 1u << reg->idx[1].offset;
+    snprintf(out, size, "%s%u[%s]", array, reg->idx[1].offset, index);
+}
+
+/* The size of indexable temporary x<idx>, or 0 for one the shader doesn't
+ * declare. A hull shader's phases share one declaration of each. */
+static unsigned int nvfp_idxtemp_size(const struct nvfp_ctx *ctx, unsigned int idx)
+{
+    const struct wined3d_shader_indexable_temp *t;
+
+    LIST_FOR_EACH_ENTRY(t, &ctx->reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
+    {
+        if (t->register_idx == idx)
+            return t->register_size;
+    }
+    return 0;
+}
+
 /* The register a source or destination names, with no swizzle or mask. */
 static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
         const struct wined3d_shader_register *reg)
@@ -156,6 +257,38 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             if (reg->idx[0].offset + 1 > ctx->temp_count)
                 ctx->temp_count = reg->idx[0].offset + 1;
             break;
+
+        /* Indexable temporary x<n>[i], an element of the temporary array
+         * NVIX<n>[] (declared by wined3d_nvfp_generate_body()). macOS 10.9's
+         * NVIDIA driver builds the fragment and tessellation control programs
+         * of GLSL that indexes such an array in a loop without the assembler
+         * the hook replaces (nv_fastpath.c), so a translation of a pixel or
+         * hull shader with one never runs, and a hull shader's carrier, which
+         * fetches from the views' buffer textures, makes its draws never
+         * complete. Those shaders keep the storeless path. */
+        case WINED3DSPR_IDXTEMP:
+        {
+            unsigned int count = 0;
+            char index[16];
+
+            if (ctx->type == WINED3D_SHADER_TYPE_PIXEL || ctx->type == WINED3D_SHADER_TYPE_HULL)
+            {
+                nvfp_fail(ctx, "indexable temporary in a pixel or hull shader");
+                snprintf(out, size, "R0");
+                break;
+            }
+            if (reg->idx[0].rel_addr || reg->idx[0].offset >= 32
+                    || !(count = nvfp_idxtemp_size(ctx, reg->idx[0].offset)) || count > NVFP_IDXTEMP_MAX)
+            {
+                nvfp_fail(ctx, "indexable temporary");
+                snprintf(out, size, "R0");
+                break;
+            }
+            nvfp_array_index(ctx, index, sizeof(index), &reg->idx[1], count);
+            ctx->idxtemp_mask |= 1u << reg->idx[0].offset;
+            snprintf(out, size, "NVIX%u[%s]", reg->idx[0].offset, index);
+            break;
+        }
 
         case WINED3DSPR_CONSTBUFFER:
             if (reg->idx[0].rel_addr || reg->idx[1].rel_addr)
@@ -169,7 +302,31 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             break;
 
         case WINED3DSPR_INPUT:
-            if (reg->idx[0].rel_addr || reg->idx[0].offset >= 32)
+        case WINED3DSPR_INCONTROLPOINT:
+            /* A hull shader's input control point, NVCP<register>[control
+             * point], filled at the program's start (nvfp_generate_hull()). */
+            if (ctx->type == WINED3D_SHADER_TYPE_HULL)
+            {
+                nvfp_hs_control_point(ctx, out, size, reg, "NVCP", ctx->hs_input_count, &ctx->uses->input_mask);
+                break;
+            }
+            /* A geometry shader's input is register idx[1] of vertex idx[0],
+             * @NVFPGSIN<vertex>_<register>@, which the hook resolves; a domain
+             * shader's control point input the same. */
+            if (ctx->type == WINED3D_SHADER_TYPE_GEOMETRY || ctx->type == WINED3D_SHADER_TYPE_DOMAIN)
+            {
+                if (reg->idx[0].rel_addr || reg->idx[1].rel_addr || reg->idx[0].offset >= 32
+                        || reg->idx[1].offset >= 32)
+                {
+                    nvfp_fail(ctx, "relative input address");
+                    snprintf(out, size, "R0");
+                    break;
+                }
+                ctx->uses->input_mask |= 1u << reg->idx[1].offset;
+                snprintf(out, size, "@NVFPGSIN%u_%u@", reg->idx[0].offset, reg->idx[1].offset);
+                break;
+            }
+            if (reg->idx[0].rel_addr || reg->idx[0].offset >= 32 || reg->type != WINED3DSPR_INPUT)
             {
                 nvfp_fail(ctx, "relative input address");
                 snprintf(out, size, "R0");
@@ -179,7 +336,97 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             snprintf(out, size, "@NVFPIN%u@", reg->idx[0].offset);
             break;
 
+        /* A hull shader's output control point, NVOCP<register>[control
+         * point], which its patch phases read (nvfp_generate_hull()). */
+        case WINED3DSPR_OUTCONTROLPOINT:
+            if (ctx->type != WINED3D_SHADER_TYPE_HULL || ctx->hs_phase != NVFP_HS_PATCH)
+            {
+                nvfp_fail(ctx, "output control point outside a hull shader's patch phases");
+                snprintf(out, size, "R0");
+                break;
+            }
+            nvfp_hs_control_point(ctx, out, size, reg, "NVOCP", ctx->hs_output_count, &ctx->uses->output_cp_mask);
+            break;
+
+        /* A domain shader's patch constant register r is the temporary NVPC<r>
+         * its caller's prologue fills, and its domain location the program's
+         * tessellation coordinate. A hull shader's join phase reads the patch
+         * constants its fork phases wrote, NVQ[r]. */
+        case WINED3DSPR_PATCHCONST:
+            if (ctx->type == WINED3D_SHADER_TYPE_HULL && ctx->hs_phase == NVFP_HS_PATCH)
+            {
+                char index[16];
+
+                nvfp_array_index(ctx, index, sizeof(index), &reg->idx[0], ctx->hs_patch_count);
+                snprintf(out, size, "NVQ[%s]", index);
+                break;
+            }
+            if (ctx->type != WINED3D_SHADER_TYPE_DOMAIN || reg->idx[0].rel_addr || reg->idx[0].offset >= 32)
+            {
+                nvfp_fail(ctx, "patch constant outside the domain stage");
+                snprintf(out, size, "R0");
+                break;
+            }
+            ctx->uses->patch_constant_mask |= 1u << reg->idx[0].offset;
+            snprintf(out, size, "NVPC%u", reg->idx[0].offset);
+            break;
+        case WINED3DSPR_TESSCOORD:
+            if (ctx->type != WINED3D_SHADER_TYPE_DOMAIN)
+            {
+                nvfp_fail(ctx, "domain location outside the domain stage");
+                snprintf(out, size, "R0");
+                break;
+            }
+            ctx->uses->domain_location = true;
+            snprintf(out, size, "vertex.tesscoord");
+            break;
+
+        /* A hull shader's output control point id is the program's
+         * invocation, and a phase's instance id the temporary NVF, which each
+         * instance of the phase sets (nvfp_generate_hull()); scalars. */
+        case WINED3DSPR_OUTPOINTID:
+            if (ctx->type != WINED3D_SHADER_TYPE_HULL || ctx->hs_phase != NVFP_HS_CONTROL_POINT)
+            {
+                nvfp_fail(ctx, "output control point id outside a hull shader's control point phase");
+                snprintf(out, size, "R0");
+                break;
+            }
+            ctx->uses->invocation_id = true;
+            snprintf(out, size, "primitive.invocation");
+            break;
+        case WINED3DSPR_FORKINSTID:
+        case WINED3DSPR_JOININSTID:
+            if (ctx->type != WINED3D_SHADER_TYPE_HULL || ctx->hs_phase != NVFP_HS_PATCH)
+            {
+                nvfp_fail(ctx, "phase instance id outside a hull shader's patch phases");
+                snprintf(out, size, "R0");
+                break;
+            }
+            snprintf(out, size, "NVF");
+            break;
+
+        /* A geometry shader's primitive and instance ids are scalars, as is a
+         * hull or domain shader's primitive id. */
+        case WINED3DSPR_PRIMID:
+        case WINED3DSPR_GSINSTID:
+            if (ctx->type != WINED3D_SHADER_TYPE_GEOMETRY
+                    && !((ctx->type == WINED3D_SHADER_TYPE_DOMAIN || ctx->type == WINED3D_SHADER_TYPE_HULL)
+                    && reg->type == WINED3DSPR_PRIMID))
+            {
+                nvfp_fail(ctx, "primitive or instance id outside the geometry, hull and domain stages");
+                snprintf(out, size, "R0");
+                break;
+            }
+            if (reg->type == WINED3DSPR_PRIMID)
+                ctx->uses->primitive_id = true;
+            else
+                ctx->uses->invocation_id = true;
+            snprintf(out, size, reg->type == WINED3DSPR_PRIMID ? "primitive.id" : "primitive.invocation");
+            break;
+
         case WINED3DSPR_COVERAGE:
+            if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+                nvfp_fail(ctx, "coverage outside the pixel stage");
             snprintf(out, size, "fragment.samplemask");
             break;
 
@@ -189,14 +436,39 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             /* A render-target output is result.color[n], aliased result_color<n>
              * in the declarations the driver generated and the hook keeps, n
              * being the target the output signature gives the register (the
-             * location of wined3d's color_out<n>). */
+             * location of wined3d's color_out<n>). Another stage's output
+             * register r is the temporary NVO<r>, which the epilogue the
+             * caller substitutes for @NVFPEPILOGUE@ (at the shader's ret)
+             * writes to the stage's outputs. A hull shader's patch phases
+             * write the patch constants, NVQ[r]. */
             const struct wined3d_shader_signature *signature = &ctx->shader->output_signature;
             unsigned int i, target = ~0u;
+
+            if (ctx->type == WINED3D_SHADER_TYPE_HULL && ctx->hs_phase == NVFP_HS_PATCH)
+            {
+                char index[16];
+
+                nvfp_array_index(ctx, index, sizeof(index), &reg->idx[0], ctx->hs_patch_count);
+                snprintf(out, size, "NVQ[%s]", index);
+                break;
+            }
 
             if (reg->idx[0].rel_addr)
             {
                 nvfp_fail(ctx, "relative output address");
                 snprintf(out, size, "R0");
+                break;
+            }
+            if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+            {
+                if (reg->idx[0].offset >= 32)
+                {
+                    nvfp_fail(ctx, "output register beyond 31");
+                    snprintf(out, size, "R0");
+                    break;
+                }
+                ctx->output_mask |= 1u << reg->idx[0].offset;
+                snprintf(out, size, "NVO%u", reg->idx[0].offset);
                 break;
             }
             if (!signature->element_count)
@@ -259,6 +531,13 @@ static bool nvfp_same_register(const struct wined3d_shader_register *a, const st
     return a->type == b->type && a->idx[0].offset == b->idx[0].offset && a->idx[1].offset == b->idx[1].offset;
 }
 
+/* Whether a register is a scalar binding (or the scalar temporary NVF). */
+static bool nvfp_scalar_register(enum wined3d_shader_register_type type)
+{
+    return type == WINED3DSPR_PRIMID || type == WINED3DSPR_GSINSTID || type == WINED3DSPR_OUTPOINTID
+            || type == WINED3DSPR_FORKINSTID || type == WINED3DSPR_JOININSTID;
+}
+
 /* Wraps a register with a source modifier. The modifier applies in the type of
  * the instruction that reads it: float negate/abs for .F, two's complement for
  * .S/.U. */
@@ -286,7 +565,10 @@ static void nvfp_src(struct nvfp_ctx *ctx, char *out, size_t size, const struct 
     unsigned int i;
 
     nvfp_register(ctx, reg, sizeof(reg), &src->reg);
-    if (src->reg.type != WINED3DSPR_IMMCONST && src->swizzle != WINED3DSP_NOSWIZZLE)
+    /* A scalar binding is read through its .x in every component. */
+    if (nvfp_scalar_register(src->reg.type))
+        strcpy(swizzle, ".x");
+    else if (src->reg.type != WINED3DSPR_IMMCONST && src->swizzle != WINED3DSP_NOSWIZZLE)
     {
         swizzle[0] = '.';
         for (i = 0; i < 4; ++i)
@@ -305,7 +587,9 @@ static void nvfp_src_scalar(struct nvfp_ctx *ctx, char *out, size_t size,
 
     nvfp_register(ctx, reg, sizeof(reg), &src->reg);
     swizzle[0] = '.';
-    swizzle[1] = nvfp_comp[src->reg.type == WINED3DSPR_IMMCONST ? c : nvfp_swizzle_component(src->swizzle, c)];
+    swizzle[1] = nvfp_comp[src->reg.type == WINED3DSPR_IMMCONST ? c
+            : nvfp_scalar_register(src->reg.type) ? 0
+            : nvfp_swizzle_component(src->swizzle, c)];
     swizzle[2] = 0;
     nvfp_modified(ctx, out, size, reg, swizzle, src->modifiers);
 }
@@ -385,6 +669,32 @@ static void nvfp_vector(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case 2: nvfp_line(ctx, "%s %s, %s, %s;\n", opcode, dst, s[0], s[1]); break;
         case 3: nvfp_line(ctx, "%s %s, %s, %s, %s;\n", opcode, dst, s[0], s[1], s[2]); break;
     }
+}
+
+/* ineg: the source in two's complement negation, the negate modifier of an
+ * integer instruction, combined with the source's own modifier. */
+static void nvfp_negate(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    static const enum wined3d_shader_src_modifier negated[] =
+    {
+        [WINED3DSPSM_NONE] = WINED3DSPSM_NEG,
+        [WINED3DSPSM_NEG] = WINED3DSPSM_NONE,
+        [WINED3DSPSM_ABS] = WINED3DSPSM_ABSNEG,
+        [WINED3DSPSM_ABSNEG] = WINED3DSPSM_ABS,
+    };
+    struct wined3d_shader_instruction neg = *ins;
+    struct wined3d_shader_src_param src;
+
+    if (ins->src_count < 1 || (ins->src[0].modifiers != WINED3DSPSM_NONE && ins->src[0].modifiers != WINED3DSPSM_NEG
+            && ins->src[0].modifiers != WINED3DSPSM_ABS && ins->src[0].modifiers != WINED3DSPSM_ABSNEG))
+    {
+        nvfp_fail(ctx, "ineg operand");
+        return;
+    }
+    src = ins->src[0];
+    src.modifiers = negated[src.modifiers];
+    neg.src = &src;
+    nvfp_vector(ctx, &neg, "MOV", "S", 0, 1);
 }
 
 /* A scalar opcode (RCP, RSQ, EX2, LG2, SIN, COS) applied per destination
@@ -490,23 +800,24 @@ static void nvfp_compare(struct nvfp_ctx *ctx, const struct wined3d_shader_instr
     nvfp_line(ctx, "TRUNC.S %s, -%s;\n", dst, reg);
 }
 
-/* A shift: the shader bytecode uses the low five bits of the count; the NV
- * shifts do not mask it, so the count is masked first (at translation time for
- * an immediate). */
+/* A shift: the shader bytecode uses the low five bits of each component's
+ * count; the NV shifts take a scalar count and do not mask it, so each
+ * destination component is shifted on its own, by its count masked first (at
+ * translation time for an immediate), into a scratch register that goes to
+ * the destination after every operand is read. */
 static void nvfp_shift(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins,
         const char *op, const char *type)
 {
-    char opcode[32], dst[128], value[128], count[128];
+    char opcode[32], dst[128], value[128], count[128], raw[128];
     const struct wined3d_shader_src_param *n = &ins->src[1];
+    unsigned int c, v[4], t = nvfp_scratch(ctx, 0), u = nvfp_scratch(ctx, 1);
 
     if (ins->dst[0].reg.type == WINED3DSPR_NULL)
         return;
     nvfp_opcode(ctx, opcode, sizeof(opcode), op, type, &ins->dst[0]);
-    nvfp_dst(ctx, dst, sizeof(dst), &ins->dst[0]);
-    nvfp_src(ctx, value, sizeof(value), &ins->src[0]);
     if (n->reg.type == WINED3DSPR_IMMCONST)
     {
-        unsigned int v[4], i, k = n->reg.immconst_type == WINED3D_IMMCONST_SCALAR ? 1 : 4;
+        unsigned int i, k = n->reg.immconst_type == WINED3D_IMMCONST_SCALAR ? 1 : 4;
 
         if (n->modifiers != WINED3DSPSM_NONE)
         {
@@ -515,18 +826,25 @@ static void nvfp_shift(struct nvfp_ctx *ctx, const struct wined3d_shader_instruc
         }
         for (i = 0; i < 4; ++i)
             v[i] = n->reg.u.immconst_data[i < k ? i : 0] & 0x1f;
-        snprintf(count, sizeof(count), "{%u, %u, %u, %u}", v[0], v[1], v[2], v[3]);
     }
     else
     {
-        char raw[128];
-        unsigned int t = nvfp_scratch(ctx, 1);
-
         nvfp_src(ctx, raw, sizeof(raw), n);
-        nvfp_line(ctx, "AND.U NVT%u, %s, {31, 31, 31, 31};\n", t, raw);
-        snprintf(count, sizeof(count), "NVT%u", t);
+        nvfp_line(ctx, "AND.U NVT%u, %s, {31, 31, 31, 31};\n", u, raw);
     }
-    nvfp_line(ctx, "%s %s, %s, %s;\n", opcode, dst, value, count);
+    for (c = 0; c < 4; ++c)
+    {
+        if (!(ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+            continue;
+        if (n->reg.type == WINED3DSPR_IMMCONST)
+            snprintf(count, sizeof(count), "{%u, 0, 0, 0}.x", v[c]);
+        else
+            snprintf(count, sizeof(count), "NVT%u.%c", u, nvfp_comp[c]);
+        nvfp_src_scalar(ctx, value, sizeof(value), &ins->src[0], c);
+        nvfp_line(ctx, "%s NVT%u.%c, %s, %s;\n", opcode, t, nvfp_comp[c], value, count);
+    }
+    nvfp_dst(ctx, dst, sizeof(dst), &ins->dst[0]);
+    nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
 }
 
 /* movc: per component, src1 where src0 is non-zero, else src2. The condition
@@ -1096,6 +1414,7 @@ static void nvfp_counter(struct nvfp_ctx *ctx, const struct wined3d_shader_instr
 
 static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
 {
+    ctx->rel_count = 0;
     if (ctx->ended && ins->handler_idx != WINED3DSIH_NOP)
     {
         /* An instruction after the program's ret: an early return, which the
@@ -1114,6 +1433,16 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_DCL_INPUT_PS:
         case WINED3DSIH_DCL_INPUT_PS_SIV:
         case WINED3DSIH_DCL_INPUT_PS_SGV:
+        case WINED3DSIH_DCL_INPUT_SGV:
+        case WINED3DSIH_DCL_INPUT_SIV:
+        case WINED3DSIH_DCL_OUTPUT_SIV:
+        case WINED3DSIH_DCL_INPUT_PRIMITIVE:
+        case WINED3DSIH_DCL_OUTPUT_TOPOLOGY:
+        case WINED3DSIH_DCL_VERTICES_OUT:
+        case WINED3DSIH_DCL_GS_INSTANCES:
+        case WINED3DSIH_DCL_STREAM:
+        case WINED3DSIH_DCL_TESSELLATOR_DOMAIN:
+        case WINED3DSIH_DCL_INPUT_CONTROL_POINT_COUNT:
         case WINED3DSIH_DCL_OUTPUT:
         case WINED3DSIH_DCL_RESOURCE_RAW:
         case WINED3DSIH_DCL_RESOURCE_STRUCTURED:
@@ -1122,6 +1451,18 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_DCL_UAV_RAW:
         case WINED3DSIH_DCL_UAV_STRUCTURED:
         case WINED3DSIH_DCL_UAV_TYPED:
+        case WINED3DSIH_DCL_INDEXABLE_TEMP:
+        case WINED3DSIH_DCL_HS_FORK_PHASE_INSTANCE_COUNT:
+        case WINED3DSIH_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
+        case WINED3DSIH_DCL_HS_MAX_TESSFACTOR:
+        case WINED3DSIH_DCL_INDEX_RANGE:
+        case WINED3DSIH_DCL_OUTPUT_CONTROL_POINT_COUNT:
+        case WINED3DSIH_DCL_TESSELLATOR_OUTPUT_PRIMITIVE:
+        case WINED3DSIH_DCL_TESSELLATOR_PARTITIONING:
+        case WINED3DSIH_HS_CONTROL_POINT_PHASE:
+        case WINED3DSIH_HS_DECLS:
+        case WINED3DSIH_HS_FORK_PHASE:
+        case WINED3DSIH_HS_JOIN_PHASE:
         case WINED3DSIH_NOP:
             break;
 
@@ -1134,7 +1475,7 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_MOVC: nvfp_movc(ctx, ins); break;
 
         case WINED3DSIH_IADD: nvfp_vector(ctx, ins, "ADD", "U", 0, 2); break;
-        case WINED3DSIH_INEG: nvfp_vector(ctx, ins, "MOV", "U", 0, 1); break;
+        case WINED3DSIH_INEG: nvfp_negate(ctx, ins); break;
         case WINED3DSIH_AND:  nvfp_vector(ctx, ins, "AND", "U", 0, 2); break;
         case WINED3DSIH_OR:   nvfp_vector(ctx, ins, "OR", "U", 0, 2); break;
         case WINED3DSIH_XOR:  nvfp_vector(ctx, ins, "XOR", "U", 0, 2); break;
@@ -1203,10 +1544,18 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_ROUND_Z:  nvfp_vector(ctx, ins, "TRUNC", "F", 0, 1); break;
         case WINED3DSIH_DSX:
         case WINED3DSIH_DSX_COARSE:
-        case WINED3DSIH_DSX_FINE: nvfp_vector(ctx, ins, "DDX", "F", 0, 1); break;
+        case WINED3DSIH_DSX_FINE:
+            if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+                nvfp_fail(ctx, "derivative outside the pixel stage");
+            nvfp_vector(ctx, ins, "DDX", "F", 0, 1);
+            break;
         case WINED3DSIH_DSY:
         case WINED3DSIH_DSY_COARSE:
-        case WINED3DSIH_DSY_FINE: nvfp_vector(ctx, ins, "DDY", "F", 0, 1); break;
+        case WINED3DSIH_DSY_FINE:
+            if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+                nvfp_fail(ctx, "derivative outside the pixel stage");
+            nvfp_vector(ctx, ins, "DDY", "F", 0, 1);
+            break;
 
         case WINED3DSIH_RCP: nvfp_scalar(ctx, ins, "RCP", 0); break;
         case WINED3DSIH_RSQ: nvfp_scalar(ctx, ins, "RSQ", 0); break;
@@ -1260,13 +1609,44 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
          * this wined3d's frontend names it texkill). */
         case WINED3DSIH_TEXKILL:
         {
-            const char *cond = nvfp_condition(ctx, ins);
+            const char *cond;
+
+            if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+            {
+                nvfp_fail(ctx, "discard outside the pixel stage");
+                break;
+            }
+            cond = nvfp_condition(ctx, ins);
             nvfp_line(ctx, "KIL %s;\n", cond);
             break;
         }
 
+        /* The pixel stage's outputs are written where the instructions write
+         * them; a vertex or domain shader's go from the NVO registers to the
+         * stage's outputs in the caller's epilogue, and a geometry shader's at each
+         * vertex it emits (@NVFPEMIT@, which the caller replaces with the
+         * writes and the EMIT). A hull shader phase's ret ends the phase
+         * (nvfp_generate_hull()). */
         case WINED3DSIH_RET:
+            if (ctx->type == WINED3D_SHADER_TYPE_VERTEX || ctx->type == WINED3D_SHADER_TYPE_DOMAIN)
+                nvfp_line(ctx, "@NVFPEPILOGUE@\n");
             ctx->ended = true;
+            break;
+        case WINED3DSIH_EMIT:
+        case WINED3DSIH_EMIT_STREAM:
+        case WINED3DSIH_CUT:
+        case WINED3DSIH_CUT_STREAM:
+            if (ctx->type != WINED3D_SHADER_TYPE_GEOMETRY
+                    || ((ins->handler_idx == WINED3DSIH_EMIT_STREAM || ins->handler_idx == WINED3DSIH_CUT_STREAM)
+                    && (ins->src_count < 1 || ins->src[0].reg.idx[0].offset)))
+            {
+                nvfp_fail(ctx, "emit or cut outside stream 0 of a geometry shader");
+                break;
+            }
+            if (ins->handler_idx == WINED3DSIH_EMIT || ins->handler_idx == WINED3DSIH_EMIT_STREAM)
+                nvfp_line(ctx, "@NVFPEMIT@\n");
+            else
+                nvfp_line(ctx, "ENDPRIM;\n");
             break;
 
         /* Buffer unordered-access-view memory. */
@@ -1310,15 +1690,207 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
 }
 
 /* ------------------------------------------------------------------ */
+/* Hull shaders.                                                      */
+/* ------------------------------------------------------------------ */
+
+/* The instructions of a hull shader phase, from its phase opcode to its last
+ * ret, which the range leaves out (shader_record_shader_phase()). */
+static void nvfp_hs_phase(struct nvfp_ctx *ctx, const struct wined3d_shader_frontend *fe, void *fe_data,
+        struct wined3d_shader_instruction *ins, const struct wined3d_shader_phase *phase)
+{
+    struct wined3d_shader_version version;
+    const DWORD *ptr;
+
+    fe->shader_read_header(fe_data, &ptr, &version);
+    ptr = phase->start;
+    ctx->ended = false;
+    while (!ctx->failed && !fe->shader_is_end(fe_data, &ptr) && ptr != phase->end)
+    {
+        fe->shader_read_instruction(fe_data, &ptr, ins);
+        if (ins->handler_idx == WINED3DSIH_TABLE_SIZE)
+            nvfp_fail(ctx, "invalid opcode");
+        else if (ins->predicate)
+            nvfp_fail(ctx, "predicate");
+        else
+            nvfp_handle(ctx, ins);
+    }
+}
+
+/* The instances of a fork or join phase, one after another, each with its
+ * instance id in NVF.x. */
+static void nvfp_hs_phase_instances(struct nvfp_ctx *ctx, const struct wined3d_shader_frontend *fe, void *fe_data,
+        struct wined3d_shader_instruction *ins, const struct wined3d_shader_phase *phase)
+{
+    unsigned int i;
+
+    for (i = 0; i < max(phase->instance_count, 1); ++i)
+    {
+        if (phase->instance_count)
+            nvfp_line(ctx, "MOV.S NVF.x, {%u, 0, 0, 0}.x;\n", i);
+        nvfp_hs_phase(ctx, fe, fe_data, ins, phase);
+    }
+}
+
+/* A hull shader's body (see the top of this file). Every invocation runs the
+ * control-point phase, or without one the default that passes each input
+ * control point's registers of the output signature on
+ * (shader_glsl_generate_default_control_point_phase()); its outputs, in the
+ * NVO temporaries, go to the program's per-vertex outputs at
+ * @NVFPEPILOGUE@, which the caller replaces. The first invocation then runs
+ * the fork and join phases, after every invocation's outputs are written, and
+ * writes the patch constants they leave in NVQ[] as
+ * shader_glsl_generate_patch_constant_setup() does: the tessellation factors
+ * to the program's tessellation levels, the other constants to
+ * @NVFPPOUT<user patch constant>@ (nv_fastpath.c). The input control points
+ * are NVCP<register>[] (filled by wined3d_nvfp_generate_body()), the output
+ * control points the patch phases read NVOCP<register>[], filled from
+ * @NVFPOCP<control point>_<register>@ (nv_fastpath.c). */
+static void nvfp_generate_hull(struct nvfp_ctx *ctx, const struct wined3d_shader_frontend *fe, void *fe_data,
+        struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_signature *patch_signature = &ctx->shader->patch_constant_signature;
+    const struct wined3d_shader_signature *output_signature = &ctx->shader->output_signature;
+    const struct wined3d_hull_shader *hs = &ctx->shader->u.hs;
+    struct wined3d_string_buffer *body = ctx->buffer, patch;
+    unsigned int i, c, r, user_constant;
+    struct wined3d_shader_version version;
+    const DWORD *ptr;
+    uint32_t mask;
+    char wmask[6];
+
+    fe->shader_read_header(fe_data, &ptr, &version);
+    while (!fe->shader_is_end(fe_data, &ptr))
+    {
+        fe->shader_read_instruction(fe_data, &ptr, ins);
+        if (ins->handler_idx == WINED3DSIH_TABLE_SIZE)
+        {
+            nvfp_fail(ctx, "invalid opcode");
+            return;
+        }
+        if (ins->handler_idx == WINED3DSIH_DCL_INPUT_CONTROL_POINT_COUNT)
+            ctx->hs_input_count = ins->declaration.count;
+    }
+    ctx->hs_output_count = hs->output_vertex_count;
+    for (i = 0; i < patch_signature->element_count; ++i)
+        ctx->hs_patch_count = max(ctx->hs_patch_count, patch_signature->elements[i].register_idx + 1);
+    if (!ctx->hs_input_count || ctx->hs_input_count > 32 || !ctx->hs_output_count || ctx->hs_output_count > 32
+            || ctx->hs_patch_count > 32)
+    {
+        nvfp_fail(ctx, "control point or patch constant count");
+        return;
+    }
+    if (!ctx->hs_patch_count)
+        ctx->hs_patch_count = 1;
+
+    ctx->hs_phase = NVFP_HS_CONTROL_POINT;
+    if (hs->phases.control_point)
+    {
+        nvfp_hs_phase(ctx, fe, fe_data, ins, hs->phases.control_point);
+    }
+    else
+    {
+        ctx->rel_max = max(ctx->rel_max, 1);
+        ctx->uses->invocation_id = true;
+        nvfp_line(ctx, "MIN.U NVX0.x, primitive.invocation.x, {%u, 0, 0, 0}.x;\n", ctx->hs_input_count - 1);
+        for (i = 0; i < output_signature->element_count; ++i)
+        {
+            const struct wined3d_shader_signature_element *e = &output_signature->elements[i];
+
+            if (e->register_idx >= 32 || e->stream_idx || !(e->mask & WINED3DSP_WRITEMASK_ALL))
+                continue;
+            r = e->register_idx;
+            ctx->uses->input_mask |= 1u << r;
+            ctx->output_mask |= 1u << r;
+            nvfp_write_mask(wmask, e->mask & WINED3DSP_WRITEMASK_ALL);
+            nvfp_line(ctx, "MOV.U NVO%u%s, NVCP%u[NVX0.x];\n", r, wmask, r);
+        }
+    }
+    nvfp_line(ctx, "@NVFPEPILOGUE@\n");
+    if (ctx->failed)
+        return;
+
+    /* The patch phases, built apart: what they read decides what comes
+     * before them. */
+    if (!string_buffer_init(&patch))
+    {
+        nvfp_fail(ctx, "out of memory");
+        return;
+    }
+    ctx->buffer = &patch;
+    ctx->hs_phase = NVFP_HS_PATCH;
+    for (i = 0; i < hs->phases.fork_count && !ctx->failed; ++i)
+        nvfp_hs_phase_instances(ctx, fe, fe_data, ins, &hs->phases.fork[i]);
+    for (i = 0; i < hs->phases.join_count && !ctx->failed; ++i)
+        nvfp_hs_phase_instances(ctx, fe, fe_data, ins, &hs->phases.join[i]);
+    for (i = 0, user_constant = 0; i < patch_signature->element_count && !ctx->failed; ++i)
+    {
+        const struct wined3d_shader_signature_element *e = &patch_signature->elements[i];
+        unsigned int component = 0;
+
+        while (component < 3 && !(e->mask & (WINED3DSP_WRITEMASK_0 << component)))
+            ++component;
+        if (!e->sysval_semantic)
+        {
+            nvfp_write_mask(wmask, e->mask & WINED3DSP_WRITEMASK_ALL);
+            nvfp_line(ctx, "MOV.U @NVFPPOUT%u@%s, NVQ[%u];\n", user_constant++, wmask, e->register_idx);
+            continue;
+        }
+        switch (e->sysval_semantic)
+        {
+            case WINED3D_SV_TESS_FACTOR_QUADEDGE:
+            case WINED3D_SV_TESS_FACTOR_TRIEDGE:
+            case WINED3D_SV_TESS_FACTOR_LINEDET:
+            case WINED3D_SV_TESS_FACTOR_LINEDEN:
+                nvfp_line(ctx, "MOV.F result.patch.tessouter[%u].x, NVQ[%u].%c;\n",
+                        e->semantic_idx, e->register_idx, nvfp_comp[component]);
+                break;
+            case WINED3D_SV_TESS_FACTOR_QUADINT:
+            case WINED3D_SV_TESS_FACTOR_TRIINT:
+                nvfp_line(ctx, "MOV.F result.patch.tessinner[%u].x, NVQ[%u].%c;\n",
+                        e->semantic_idx, e->register_idx, nvfp_comp[component]);
+                break;
+            default:
+                nvfp_fail(ctx, "patch constant system value");
+                break;
+        }
+    }
+    ctx->buffer = body;
+
+    ctx->uses_cc = true;
+    nvfp_line(ctx, "SEQ.S NVH.x, primitive.invocation.x, {0, 0, 0, 0}.x;\n"
+            "MOV.U.CC RC.x, NVH.x;\nIF NE.x;\n");
+    for (i = 0; i < ctx->hs_patch_count; ++i)
+        nvfp_line(ctx, "MOV.U NVQ[%u], {0, 0, 0, 0};\n", i);
+    mask = ctx->uses->output_cp_mask;
+    while (mask)
+    {
+        r = wined3d_bit_scan(&mask);
+        for (c = 0; c < ctx->hs_output_count; ++c)
+            nvfp_line(ctx, "MOV.U NVOCP%u[%u], @NVFPOCP%u_%u@;\n", r, c, c, r);
+    }
+    nvfp_line(ctx, "%s", patch.buffer);
+    nvfp_line(ctx, "ENDIF;\n");
+    string_buffer_free(&patch);
+}
+
+/* ------------------------------------------------------------------ */
 /* Entry point.                                                       */
 /* ------------------------------------------------------------------ */
 
-/* Builds an NV_gpu_program5 fragment-program body (declarations of its own
+/* Builds an NV_gpu_program5 program body (declarations of its own
  * temporaries followed by the instructions, without the driver's binding
- * declarations or END) from a pixel shader's instruction stream into "buffer",
- * which the caller supplies empty. Returns false when the shader uses something
- * the translator does not cover; the caller then keeps the splice or the storeless path. */
-bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
+ * declarations or END) from a graphics shader's instruction stream into
+ * "buffer", which the caller supplies empty. Another stage's body than the
+ * pixel stage's keeps its outputs in the temporaries NVO<register>, all zero
+ * at the start; a vertex or domain shader's has the token @NVFPEPILOGUE@ at
+ * its ret, a hull shader's at the end of its control-point phase
+ * (nvfp_generate_hull()), and a geometry shader's @NVFPEMIT@ at each vertex
+ * it emits, where the caller puts the instructions that write them to the
+ * program's outputs. A domain shader's body reads its patch constants from
+ * NVPC<register>, which the caller fills. Returns false when the shader uses
+ * something the translator does not cover; the caller then keeps the splice
+ * or the storeless path. */
+bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader,
         struct wined3d_string_buffer *buffer, struct wined3d_nvfp_uses *uses)
 {
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
@@ -1331,8 +1903,13 @@ bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
     struct nvfp_ctx ctx;
     const DWORD *ptr;
     unsigned int i;
+    uint32_t mask;
 
-    if (reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL || !fe || !fe_data)
+    if ((reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL
+            && reg_maps->shader_version.type != WINED3D_SHADER_TYPE_VERTEX
+            && reg_maps->shader_version.type != WINED3D_SHADER_TYPE_HULL
+            && reg_maps->shader_version.type != WINED3D_SHADER_TYPE_GEOMETRY
+            && reg_maps->shader_version.type != WINED3D_SHADER_TYPE_DOMAIN) || !fe || !fe_data)
         return false;
     if (!string_buffer_init(&body))
         return false;
@@ -1341,6 +1918,7 @@ bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
     ctx.buffer = &body;
     ctx.shader = shader;
     ctx.reg_maps = reg_maps;
+    ctx.type = reg_maps->shader_version.type;
     ctx.uses = uses;
     memset(uses, 0, sizeof(*uses));
 
@@ -1349,26 +1927,37 @@ bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
     fake_ctx.reg_maps = reg_maps;
     ins.ctx = &fake_ctx;
 
-    fe->shader_read_header(fe_data, &ptr, &version);
-    while (!ctx.failed && !fe->shader_is_end(fe_data, &ptr))
+    if (ctx.type == WINED3D_SHADER_TYPE_HULL)
     {
-        fe->shader_read_instruction(fe_data, &ptr, &ins);
-        if (ins.handler_idx == WINED3DSIH_TABLE_SIZE)
+        nvfp_generate_hull(&ctx, fe, fe_data, &ins);
+    }
+    else
+    {
+        fe->shader_read_header(fe_data, &ptr, &version);
+        while (!ctx.failed && !fe->shader_is_end(fe_data, &ptr))
         {
-            nvfp_fail(&ctx, "invalid opcode");
-            break;
+            fe->shader_read_instruction(fe_data, &ptr, &ins);
+            if (ins.handler_idx == WINED3DSIH_TABLE_SIZE)
+            {
+                nvfp_fail(&ctx, "invalid opcode");
+                break;
+            }
+            if (ins.predicate)
+            {
+                nvfp_fail(&ctx, "predicate");
+                break;
+            }
+            nvfp_handle(&ctx, &ins);
         }
-        if (ins.predicate)
-        {
-            nvfp_fail(&ctx, "predicate");
-            break;
-        }
-        nvfp_handle(&ctx, &ins);
+        if (!ctx.failed && ctx.type != WINED3D_SHADER_TYPE_PIXEL && !ctx.ended)
+            nvfp_fail(&ctx, "no ret");
     }
 
     if (!ctx.failed)
     {
-        if (shader->u.ps.force_early_depth_stencil)
+        uint32_t outputs = reg_maps->output_registers | ctx.output_mask;
+
+        if (ctx.type == WINED3D_SHADER_TYPE_PIXEL && shader->u.ps.force_early_depth_stencil)
             shader_addline(buffer, "OPTION NV_early_fragment_tests;\n");
         if (ctx.temp_count)
         {
@@ -1383,6 +1972,47 @@ bool wined3d_nvfp_generate_ps_body(const struct wined3d_shader *shader,
             shader_addline(buffer, "LONG TEMP NVA;\n");
         if (ctx.uses_cc)
             shader_addline(buffer, "TEMP RC, HC;\n");
+        if (ctx.type != WINED3D_SHADER_TYPE_PIXEL)
+        {
+            uses->output_mask = outputs;
+            while (outputs)
+            {
+                i = wined3d_bit_scan(&outputs);
+                shader_addline(buffer, "TEMP NVO%u;\nMOV.U NVO%u, {0, 0, 0, 0};\n", i, i);
+            }
+        }
+        for (i = 0; i < ctx.rel_max; ++i)
+            shader_addline(buffer, "TEMP NVX%u;\n", i);
+        for (mask = ctx.idxtemp_mask; mask;)
+        {
+            i = wined3d_bit_scan(&mask);
+            shader_addline(buffer, "TEMP NVIX%u[%u];\n", i, nvfp_idxtemp_size(&ctx, i));
+        }
+        /* A hull shader's arrays (nvfp_generate_hull()): the input control
+         * points' registers it reads, filled from @NVFPGSIN<control
+         * point>_<register>@ (nv_fastpath.c, nvfp_resolve_gs_input()), the
+         * output control points' it reads and the patch constants. */
+        if (ctx.type == WINED3D_SHADER_TYPE_HULL)
+        {
+            unsigned int c, r;
+
+            mask = uses->input_mask;
+            shader_addline(buffer, "TEMP NVH;\nTEMP NVF;\nMOV.U NVF, {0, 0, 0, 0};\nTEMP NVQ[%u];\n",
+                    ctx.hs_patch_count);
+            while (mask)
+            {
+                r = wined3d_bit_scan(&mask);
+                shader_addline(buffer, "TEMP NVCP%u[%u];\n", r, ctx.hs_input_count);
+                for (c = 0; c < ctx.hs_input_count; ++c)
+                    shader_addline(buffer, "MOV.U NVCP%u[%u], @NVFPGSIN%u_%u@;\n", r, c, c, r);
+            }
+            mask = uses->output_cp_mask;
+            while (mask)
+            {
+                r = wined3d_bit_scan(&mask);
+                shader_addline(buffer, "TEMP NVOCP%u[%u];\n", r, ctx.hs_output_count);
+            }
+        }
         nvfp_residency(&ctx, buffer);
         shader_addline(buffer, "%s", body.buffer);
     }

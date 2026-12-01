@@ -43,6 +43,9 @@ typedef struct IWineD3D11FrontendVtbl
     /* The Direct3D 12 device ID3D11On12Device::GetD3D12Device() gives, not referenced; NULL once it is
      * destroyed. */
     void (STDMETHODCALLTYPE *SetOn12Device)(IWineD3D11Frontend *iface, IUnknown *device);
+    /* The graphics stages other than the pixel stage whose shaders' stores and atomics on unordered access
+     * views take effect, as a mask of 1u << D3D12_SHADER_VISIBILITY_VERTEX, ... */
+    UINT (STDMETHODCALLTYPE *UavShaderStages)(IWineD3D11Frontend *iface);
 } IWineD3D11FrontendVtbl;
 struct IWineD3D11Frontend
 {

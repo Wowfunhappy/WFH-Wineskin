@@ -2954,6 +2954,9 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
     gl_info->limits.texture_buffer_offset_alignment = 1;
     gl_info->limits.glsl_vs_float_constants = 0;
     gl_info->limits.glsl_ps_float_constants = 0;
+    gl_info->limits.glsl_gs_float_constants = 0; /* WINESKIN */
+    gl_info->limits.glsl_hs_float_constants = 0; /* WINESKIN */
+    gl_info->limits.glsl_ds_float_constants = 0; /* WINESKIN */
     gl_info->limits.arb_vs_float_constants = 0;
     gl_info->limits.arb_vs_native_constants = 0;
     gl_info->limits.arb_vs_instructions = 0;
@@ -3158,6 +3161,9 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS, &gl_max);
         gl_info->limits.samplers[WINED3D_SHADER_TYPE_HULL] = gl_max;
         TRACE("Max hull samplers: %u.\n", gl_info->limits.samplers[WINED3D_SHADER_TYPE_HULL]);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS, &gl_max); /* WINESKIN */
+        gl_info->limits.glsl_hs_float_constants = gl_max / 4;
+        TRACE("Max hull float constants: %u.\n", gl_info->limits.glsl_hs_float_constants);
 
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS, &gl_max);
         gl_info->limits.uniform_blocks[WINED3D_SHADER_TYPE_DOMAIN] = min(gl_max, WINED3D_MAX_CBS);
@@ -3166,6 +3172,9 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS, &gl_max);
         gl_info->limits.samplers[WINED3D_SHADER_TYPE_DOMAIN] = gl_max;
         TRACE("Max domain samplers: %u.\n", gl_info->limits.samplers[WINED3D_SHADER_TYPE_DOMAIN]);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS, &gl_max); /* WINESKIN */
+        gl_info->limits.glsl_ds_float_constants = gl_max / 4;
+        TRACE("Max domain float constants: %u.\n", gl_info->limits.glsl_ds_float_constants);
     }
     if (gl_info->supported[WINED3D_GL_VERSION_3_2] && gl_info->supported[ARB_UNIFORM_BUFFER_OBJECT])
     {
@@ -3176,6 +3185,9 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS, &gl_max);
         gl_info->limits.samplers[WINED3D_SHADER_TYPE_GEOMETRY] = gl_max;
         TRACE("Max geometry samplers: %u.\n", gl_info->limits.samplers[WINED3D_SHADER_TYPE_GEOMETRY]);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_GEOMETRY_UNIFORM_COMPONENTS, &gl_max); /* WINESKIN */
+        gl_info->limits.glsl_gs_float_constants = gl_max / 4;
+        TRACE("Max geometry float constants: %u.\n", gl_info->limits.glsl_gs_float_constants);
     }
     if (gl_info->supported[ARB_FRAGMENT_SHADER])
     {
@@ -5082,6 +5094,13 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
     d3d_info->min_max_filtering = !!gl_info->supported[ARB_TEXTURE_FILTER_MINMAX];
     d3d_info->logic_op = TRUE; /* WINESKIN: glLogicOp, see blend_logic_op() */
     d3d_info->forced_sample_count_one = !!gl_info->supported[ARB_MULTISAMPLE]; /* WINESKIN: see state_multisample() */
+    /* WINESKIN: images store from every stage; without them, the NVIDIA fast
+     * path's translator (nv_fastpath.c, nvfp_shader.c) carries a vertex, hull,
+     * domain or geometry shader's stores. */
+    if (gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE]
+            || (gl_info->nv_fastpath && wined3d_glsl_nvfp_translate_enabled()))
+        d3d_info->uav_shader_stages = (1u << WINED3D_SHADER_TYPE_VERTEX) | (1u << WINED3D_SHADER_TYPE_GEOMETRY)
+                | (1u << WINED3D_SHADER_TYPE_HULL) | (1u << WINED3D_SHADER_TYPE_DOMAIN);
     d3d_info->unconditional_npot = !!gl_info->supported[ARB_TEXTURE_NON_POWER_OF_TWO];
     d3d_info->draw_base_vertex_offset = !!gl_info->supported[ARB_DRAW_ELEMENTS_BASE_VERTEX];
     d3d_info->vertex_id_base_vertex = !(gl_info->quirks & WINED3D_QUIRK_VERTEX_ID_NO_BASE_VERTEX); /* WINESKIN */

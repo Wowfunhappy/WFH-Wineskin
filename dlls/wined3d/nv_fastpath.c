@@ -20,6 +20,10 @@
  * that address. The operation is thus self-describing: the splice needs no
  * shared table.
  *
+ * A translated body (nvfp_shader.c) replaces a whole fragment program, or a
+ * whole vertex, geometry or tessellation evaluation program, whose carrier
+ * GLSL wined3d marked (nvfp_find_fullbody(), nvfp_substitute_stage()).
+ *
  * The target GPU address is the unordered access view's buffer base (a uniform
  * wined3d sets per draw, nv_fastpath_buffer_va()) plus a byte offset the shader
  * computes. The shader gives the operation a zero high address word, which
@@ -133,6 +137,13 @@ enum nvfp_kind
  * whole program with a translated body (nvfp_shader.c), not to splice stores
  * into the driver's. The marked output's .z carries the registered body's id. */
 #define NVFP_FULLBODY 0xfu
+
+/* The profile argument the driver passes its assembler for each stage. */
+#define NV_PROFILE_FRAGMENT 0x8804u
+#define NV_PROFILE_VERTEX 0x8620u
+#define NV_PROFILE_TESS_CONTROL 0x891eu
+#define NV_PROFILE_TESS_EVALUATION 0x891fu
+#define NV_PROFILE_GEOMETRY 0x8c26u
 
 static const char *const nvfp_atom_op[NVFP_KIND_COUNT] =
 {
@@ -925,16 +936,23 @@ static void nvfp_parse_bindings(const char *header, struct nvfp_bindings *b)
  * that instruction, e.g. "MUL.U R1, fragment.texcoord[2], {2053112577, 0, 0,
  * 0}.x;". The linker places varyings (fragment.texcoord[n]) by what both
  * stages use, so the program is the only record of where one went. The line
- * must name exactly one fragment input. */
+ * must name exactly one input of the program's stage, whose names start with
+ * "prefix" ("fragment"; "vertex" for a vertex program's attributes, which
+ * the carrier tags by input register, shader_glsl_nvfp_translate_vs();
+ * "primitive" for a tessellation evaluation program's patch constants, which
+ * the carrier tags with NVFP_PATCH_TAG(user patch constant),
+ * shader_glsl_nvfp_translate_ds()). */
 #define NVFP_VAR_TAG(k) (0x7a5e0001u | ((unsigned int)(k) << 8))
+#define NVFP_PATCH_TAG(k) (0x7a5e2001u | ((unsigned int)(k) << 8))
 
-static int nvfp_resolve_varying(const char *text, unsigned int index, char *out, size_t out_size)
+static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *out, size_t out_size,
+        const char *prefix)
 {
-    char tag[16];
+    size_t tag_len, prefix_len = strlen(prefix);
     const char *p = text;
-    size_t tag_len;
+    char tag[16];
 
-    snprintf(tag, sizeof(tag), "%u", NVFP_VAR_TAG(index));
+    snprintf(tag, sizeof(tag), "%u", tag_value);
     tag_len = strlen(tag);
     while ((p = strstr(p, tag)))
     {
@@ -951,14 +969,15 @@ static int nvfp_resolve_varying(const char *text, unsigned int index, char *out,
         }
         while (bol > text && bol[-1] != '\n')
             --bol;
-        for (q = bol; q < eol && (q = strstr(q, "fragment")) && q < eol; )
+        for (q = bol; q < eol && (q = strstr(q, prefix)) && q < eol; )
         {
             size_t len = 0;
             const char *e = q;
 
-            if (q[8] != '.' && q[8] != '_')
+            if ((q[prefix_len] != '.' && q[prefix_len] != '_') || (q > bol && (isalnum((unsigned char)q[-1])
+                    || q[-1] == '_' || q[-1] == '.')))
             {
-                q += 8;
+                q += prefix_len;
                 continue;
             }
             /* The name up to its closing bracket, without the swizzle. */
@@ -1025,6 +1044,137 @@ static int nvfp_resolve_view_texture(const char *text, unsigned int view, char *
     return 0;
 }
 
+/* A geometry program's input, register r of vertex v, which the translated
+ * body reads as @NVFPGSIN<v>_<r>@: the carrier GLSL multiplies register r of
+ * the first vertex by NVFP_VAR_TAG(r) (glsl_shader.c,
+ * shader_glsl_nvfp_translate_gs()), and the driver's program names the input
+ * in that instruction, as "vertex[0].texcoord[2]", or through an array of the
+ * vertices' attributes, "vertex_texcoord[0][2]"; vertex v's is the same name
+ * with v for the first index. The line must name exactly one such input. A
+ * tessellation program's input control points are named the same way, and a
+ * tessellation control program's output control points, which the translated
+ * body reads as @NVFPOCP<v>_<r>@, by their tag NVFP_OCP_TAG(r)
+ * (shader_glsl_nvfp_translate_hs()), as "vertex.out[0].attrib[1]". "tag_value"
+ * is the tag of the register. */
+#define NVFP_OCP_TAG(k) (0x7a5ea001u | ((unsigned int)(k) << 8))
+
+static int nvfp_resolve_gs_input(const char *text, unsigned int vertex, unsigned int tag_value, char *out,
+        size_t out_size)
+{
+    const char *p = text;
+    size_t tag_len;
+    char tag[16];
+
+    snprintf(tag, sizeof(tag), "%u", tag_value);
+    tag_len = strlen(tag);
+    while ((p = strstr(p, tag)))
+    {
+        const char *bol = p, *eol = strchr(p, '\n'), *q, *found = NULL, *found_end = NULL;
+        int names = 0;
+
+        if (!eol)
+            eol = p + strlen(p);
+        if ((p[-1] != '{' && p[-1] != ' ') || (p[tag_len] != ',' && p[tag_len] != '}'))
+        {
+            p += tag_len;
+            continue;
+        }
+        while (bol > text && bol[-1] != '\n')
+            --bol;
+        for (q = bol; (q = strstr(q, "vertex")) && q < eol; q += 6)
+        {
+            const char *e = q + 6, *last = NULL;
+
+            if (q > bol && (isalnum((unsigned char)q[-1]) || q[-1] == '_' || q[-1] == '.'))
+                continue;
+            /* The name up to the closing bracket of its last index. */
+            while (e < eol && *e != ',' && *e != ';' && *e != ' ')
+            {
+                if (*e == ']')
+                    last = e;
+                ++e;
+            }
+            if (!last)
+                continue;
+            if (names && (found_end - found != last + 1 - q || strncmp(found, q, last + 1 - q)))
+                return 0;
+            found = q;
+            found_end = last + 1;
+            names = 1;
+        }
+        if (!names)
+            return 0;
+        /* The first index, of the vertex, must be 0: "vertex[0]..." or "vertex_<name>[0]...". */
+        for (q = found + 6; q < found_end && *q != '['; ++q)
+            ;
+        if (q + 3 > found_end || strncmp(q, "[0]", 3)
+                || (size_t)snprintf(out, out_size, "%.*s[%u]%.*s", (int)(q - found), found, vertex,
+                (int)(found_end - (q + 3)), q + 3) >= out_size)
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* A vertex program's varying, which the translated body writes as
+ * @NVFPOUT<varying>@, is tagged by the carrier GLSL (glsl_shader.c,
+ * shader_glsl_nvfp_translate_vs()) in a branch no draw takes: it writes the
+ * varying as a value multiplied by NVFP_OUT_TAG(varying), e.g.
+ * "MUL.U result.texcoord[1], R0, {2053128449, 0, 0, 0}.x;", so the program
+ * names the varying's output as that instruction's destination. A
+ * tessellation control program's user patch constant, which the translated
+ * body writes as @NVFPPOUT<constant>@, is tagged the same way with
+ * NVFP_POUT_TAG(constant) (shader_glsl_nvfp_translate_hs()). "tag_value" is
+ * the output's tag. Returns 1 with the name in "out", -1 if no instruction
+ * carries the tag (the varying is not an output of the program: the next
+ * stage doesn't read it), 0 if one does but doesn't write a result array
+ * element or two give different names. */
+#define NVFP_OUT_TAG(k) (0x7a5e4001u | ((unsigned int)(k) << 8))
+#define NVFP_POUT_TAG(k) (0x7a5e6001u | ((unsigned int)(k) << 8))
+
+static int nvfp_resolve_output(const char *text, unsigned int tag_value, char *out, size_t out_size)
+{
+    const char *p = text;
+    size_t tag_len;
+    char tag[16];
+    int found = -1;
+
+    snprintf(tag, sizeof(tag), "%u", tag_value);
+    tag_len = strlen(tag);
+    while ((p = strstr(p, tag)))
+    {
+        const char *bol = p, *q, *e;
+
+        if ((p[-1] != '{' && p[-1] != ' ') || (p[tag_len] != ',' && p[tag_len] != '}'))
+        {
+            p += tag_len;
+            continue;
+        }
+        p += tag_len;
+        while (bol > text && bol[-1] != '\n')
+            --bol;
+        /* The destination: the operand after the opcode. */
+        for (q = bol; *q == ' ' || *q == '\t'; ++q)
+            ;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\n')
+            ++q;
+        while (*q == ' ' || *q == '\t')
+            ++q;
+        if (strncmp(q, "result.", 7))
+            return 0;
+        for (e = q; *e && *e != ']' && *e != ',' && *e != ' ' && *e != '\n'; ++e)
+            ;
+        if (*e != ']' || (size_t)(e + 1 - q) >= out_size)
+            return 0;
+        if (found == 1 && (strncmp(out, q, e + 1 - q) || out[e + 1 - q]))
+            return 0;
+        memcpy(out, q, e + 1 - q);
+        out[e + 1 - q] = 0;
+        found = 1;
+    }
+    return found;
+}
+
 /* The body's "@NVFPRESIDENCY@" line becomes a fetch from each buffer texture
  * the driver's program reads (the carrier reads every view's texture), each
  * masked by NVK.w, which the body sets to zero at run time, into NVK.x. A
@@ -1070,23 +1220,33 @@ static char *nvfp_residency_fetches(const char *text)
 /* Writes the replacement for one "@NVFP...@" token (without the @@) into out.
  * Returns 0 for a token that cannot be resolved. */
 static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header,
-        const struct nvfp_bindings *b, char *out, size_t out_size)
+        const struct nvfp_bindings *b, char *out, size_t out_size, const char *input_prefix)
 {
     char buf[64], needle[96];
     unsigned int location, i;
-    int n = 0;
+    int n = 0, any_type = 0;
 
     if (toklen >= sizeof(buf))
         return 0;
     memcpy(buf, tok, toklen);
     buf[toklen] = 0;
 
-    if (sscanf(buf, "NVFPC%u%n", &location, &n) == 1 && (size_t)n == toklen)
+    /* @NVFPC<k>@ is an unsigned vector uniform at location k, @NVFPCA<k>@ a
+     * uniform of any type there (glsl_shader.c, shader_glsl_nvfp_resolve()). */
+    if ((sscanf(buf, "NVFPC%u%n", &location, &n) == 1 && (size_t)n == toklen)
+            || (any_type = (sscanf(buf, "NVFPCA%u%n", &location, &n) == 1 && (size_t)n == toklen)))
     {
         if (strstr(header, "\n#var "))
         {
-            snprintf(needle, sizeof(needle), "\n#var uint4 uniform%u : C%u : c[%u] ", location, location, location);
-            if (!strstr(header, needle))
+            const char *at, *bol;
+
+            snprintf(needle, sizeof(needle), any_type ? " uniform%u : C%u : c[%u] "
+                    : "\n#var uint4 uniform%u : C%u : c[%u] ", location, location, location);
+            if (!(at = strstr(header, needle)))
+                return 0;
+            for (bol = at; bol > header && bol[-1] != '\n'; --bol)
+                ;
+            if (any_type && strncmp(bol, "#var ", 5))
                 return 0;
         }
         else
@@ -1103,7 +1263,13 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
         return 1;
     }
     if (sscanf(buf, "NVFPVAR%u%n", &location, &n) == 1 && (size_t)n == toklen)
-        return nvfp_resolve_varying(header, location, out, out_size);
+        return nvfp_resolve_varying(header, NVFP_VAR_TAG(location), out, out_size, input_prefix);
+    if (sscanf(buf, "NVFPPATCH%u%n", &location, &n) == 1 && (size_t)n == toklen)
+        return nvfp_resolve_varying(header, NVFP_PATCH_TAG(location), out, out_size, "primitive");
+    if (sscanf(buf, "NVFPGSIN%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
+        return nvfp_resolve_gs_input(header, i, NVFP_VAR_TAG(location), out, out_size);
+    if (sscanf(buf, "NVFPOCP%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
+        return nvfp_resolve_gs_input(header, i, NVFP_OCP_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPVIEWTEX%u%n", &location, &n) == 1 && (size_t)n == toklen)
         return nvfp_resolve_view_texture(header, location, out, out_size);
     if (sscanf(buf, "NVFPTEXLOC%u", &location) == 1)
@@ -1145,10 +1311,21 @@ static int nvfp_append(char **out, size_t *len, size_t *cap, const char *src, si
     return 1;
 }
 
-/* Replaces every "@NVFP...@" token in body. Returns a newly malloc'd string, or
- * NULL if a token cannot be resolved (the program is then not substituted). */
-static char *nvfp_resolve_body(const char *header, const char *body)
+/* Replaces every "@NVFP...@" token in body. A line that writes a vertex
+ * program's varying or a tessellation control program's patch constant the
+ * program doesn't output (@NVFPOUT<k>@, @NVFPPOUT<k>@, nvfp_resolve_output())
+ * is left out; two of them may not name one output.
+ * Returns a newly malloc'd string, or NULL if a token cannot be resolved (the
+ * program is then not substituted). */
+static char *nvfp_resolve_body(const char *header, const char *body, unsigned int profile)
 {
+    const char *input_prefix = profile == NV_PROFILE_VERTEX ? "vertex" : "fragment";
+    struct
+    {
+        unsigned int index;
+        char name[48];
+    } outputs[64];
+    unsigned int output_count = 0;
     struct nvfp_bindings b;
     size_t cap = strlen(body) + 256, len = 0;
     const char *p = body;
@@ -1162,6 +1339,7 @@ static char *nvfp_resolve_body(const char *header, const char *body)
     while (*p)
     {
         const char *at = strchr(p, '@'), *end;
+        unsigned int index;
         char reg[64];
 
         if (!at)
@@ -1182,7 +1360,40 @@ static char *nvfp_resolve_body(const char *header, const char *body)
             p = end + 1;
             continue;
         }
-        if (!end || !nvfp_resolve_token(at + 1, end - at - 1, header, &b, reg, sizeof(reg)))
+        if (end && (sscanf(at + 1, "NVFPOUT%u@", &index) == 1 || sscanf(at + 1, "NVFPPOUT%u@", &index) == 1))
+        {
+            bool patch = at[5] == 'P';
+            unsigned int i;
+            int found = nvfp_resolve_output(header, patch ? NVFP_POUT_TAG(index) : NVFP_OUT_TAG(index),
+                    reg, sizeof(reg));
+
+            /* The outputs' indices: a patch constant's after the varyings'. */
+            if (patch)
+                index += 32;
+            if (found < 0)
+            {
+                /* Drop the line: back to its start, on past its end. */
+                while (len && out[len - 1] != '\n')
+                    out[--len] = 0;
+                if (!(p = strchr(end + 1, '\n')))
+                    return out;
+                ++p;
+                continue;
+            }
+            for (i = 0; found > 0 && i < output_count; ++i)
+            {
+                if (outputs[i].index != index && !strcmp(outputs[i].name, reg))
+                    found = 0;
+            }
+            if (!found || output_count == ARRAY_SIZE(outputs) || strlen(reg) >= sizeof(outputs[0].name))
+            {
+                free(out);
+                return NULL;
+            }
+            outputs[output_count].index = index;
+            strcpy(outputs[output_count++].name, reg);
+        }
+        else if (!end || !nvfp_resolve_token(at + 1, end - at - 1, header, &b, reg, sizeof(reg), input_prefix))
         {
             free(out);
             return NULL;
@@ -1428,8 +1639,6 @@ typedef void *(*nvfp_assemble_fn)(void *, void *, void *, unsigned int,
         const char *, unsigned int, uint64_t, uint64_t);
 static nvfp_assemble_fn nvfp_orig_assemble;
 
-#define NV_PROFILE_FRAGMENT 0x8804u
-
 /* Parses one instruction line that writes a result_color<loc> output.
  * Returns the written mask (bit c for component c) and sets *loc, or 0 for a
  * line that writes no output. For "MOV<.type> result_color<loc>[.mask],
@@ -1646,8 +1855,10 @@ static int nvfp_find_fullbody(const char *text, uint32_t *id)
 }
 
 /* WINESKIN_NV_DUMP=<directory>: writes each spliced program, with the driver's
- * text it was made from and whether the assembler accepted it, for inspection. */
-static void nvfp_dump(const char *original, const char *spliced, int accepted)
+ * text it was made from, for inspection, in a file named for the stage and
+ * "status": "ok" or "rejected" (by the assembler), or "nomarker" for a stage
+ * program with no marker, which is assembled as the driver made it. */
+static void nvfp_dump(const char *original, const char *spliced, const char *status, const char *stage)
 {
     static unsigned int counter;
     const char *dir = getenv("WINESKIN_NV_DUMP");
@@ -1656,17 +1867,233 @@ static void nvfp_dump(const char *original, const char *spliced, int accepted)
 
     if (!dir)
         return;
-    snprintf(path, sizeof(path), "%s/fp%03u_%s.txt", dir, __sync_fetch_and_add(&counter, 1),
-            accepted ? "ok" : "rejected");
+    snprintf(path, sizeof(path), "%s/%s%03u_%s.txt", dir, stage, __sync_fetch_and_add(&counter, 1), status);
     if (!(f = fopen(path, "w")))
         return;
     fprintf(f, "#### driver text\n%s\n#### spliced\n%s\n", original, spliced);
     fclose(f);
 }
 
+/* The marker a vertex, tessellation or geometry program's carrier carries
+ * (glsl_shader.c, shader_glsl_nvfp_translate_vs()): an immediate operand
+ * that reads {marker, id, ...}, marker being NVFP_MAGIC | NVFP_FULLBODY, as
+ * written or through the swizzle that follows it. Every such immediate in the
+ * program must give the same id. */
+static int nvfp_find_stage_marker(const char *text, uint32_t *id)
+{
+    static const char comps[] = "xyzw";
+    const char *p = text;
+    int found = 0;
+
+    while ((p = strchr(p, '{')))
+    {
+        unsigned long imm[4], v[2];
+        unsigned int count = 0, swizzle[4] = {0, 1, 2, 3}, swizzle_count = 0, i;
+        const char *q = p + 1, *c;
+
+        while (count < 4)
+        {
+            char *end;
+            unsigned long value = strtoul(q, &end, 0);
+
+            if (end == q)
+                break;
+            imm[count++] = value;
+            q = end;
+            while (*q == ' ')
+                ++q;
+            if (*q == ',')
+                ++q;
+            while (*q == ' ')
+                ++q;
+        }
+        p = q;
+        if (*q != '}' || count < 2)
+            continue;
+        if (*++q == '.')
+        {
+            for (++q; swizzle_count < 4 && *q && (c = strchr(comps, *q)); ++q)
+                swizzle[swizzle_count++] = c - comps;
+            if (swizzle_count == 1)
+                swizzle[1] = swizzle[0];
+        }
+        for (i = 0; i < 2; ++i)
+        {
+            if (swizzle[i] >= count)
+                break;
+            v[i] = imm[swizzle[i]];
+        }
+        if (i < 2 || v[0] != (NVFP_MAGIC | NVFP_FULLBODY) || v[1] == v[0])
+            continue;
+        if (found && *id != (uint32_t)v[1])
+            return 0;
+        *id = (uint32_t)v[1];
+        found = 1;
+    }
+    return found;
+}
+
+/* Whether a line of a vertex, tessellation or geometry program is one of the
+ * declarations or directives the substitution keeps (*depth counts the open
+ * braces of a declaration spread over lines): the header, comments, OPTION,
+ * the program's own directives (PRIMITIVE_IN, VERTICES_OUT, TESS_MODE, ...)
+ * and the binding declarations, with any modifiers (FLAT ATTRIB, ...); not
+ * temporaries or instructions. */
+static int nvfp_stage_keeps(const char *line, int *depth)
+{
+    static const char *const keywords[] =
+    {
+        "OPTION", "PARAM", "ATTRIB", "OUTPUT", "TEXTURE", "PRIMITIVE_IN", "PRIMITIVE_OUT", "VERTICES_OUT",
+        "INVOCATIONS", "TESS_MODE", "TESS_SPACING", "TESS_VERTEX_ORDER", "TESS_POINT_MODE",
+    };
+    static const char *const modifiers[] =
+    {
+        "FLAT ", "CENTROID ", "NOPERSPECTIVE ", "SAMPLE ", "PATCH ", "INT ", "UINT ",
+    };
+    const char *q = line, *c;
+    unsigned int i;
+    int keep = *depth > 0;
+
+    if (!keep)
+    {
+        if (line[0] == '#' || line[0] == '!')
+            return 1;
+        for (i = 0; i < ARRAY_SIZE(modifiers); ++i)
+        {
+            if (!strncmp(q, modifiers[i], strlen(modifiers[i])))
+            {
+                q += strlen(modifiers[i]);
+                i = ~0u;
+            }
+        }
+        for (i = 0; i < ARRAY_SIZE(keywords); ++i)
+        {
+            size_t n = strlen(keywords[i]);
+
+            if (!strncmp(q, keywords[i], n) && (q[n] == ' ' || q[n] == ';'))
+                keep = 1;
+        }
+    }
+    if (keep)
+    {
+        for (c = line; *c && *c != '\n'; ++c)
+        {
+            if (*c == '{') ++*depth;
+            else if (*c == '}' && *depth > 0) --*depth;
+        }
+    }
+    return keep;
+}
+
+/* The program to assemble in place of a vertex, tessellation or geometry
+ * program: the driver's declarations and directives, then the translated,
+ * resolved body (which declares its own temporaries), then END. The body
+ * follows the directives, where the assembler takes declarations in these
+ * programs. Returns a newly malloc'd string, or NULL. */
+static char *nvfp_substitute_stage_body(const char *driver_text, const char *body)
+{
+    size_t cap = strlen(driver_text) + strlen(body) + 64, len = 0;
+    const char *p = driver_text;
+    int depth = 0;
+    char *out;
+
+    if (!(out = malloc(cap)))
+        return NULL;
+    while (*p)
+    {
+        const char *nl = strchr(p, '\n');
+        size_t linelen = nl ? (size_t)(nl - p + 1) : strlen(p);
+
+        if (nvfp_stage_keeps(p, &depth))
+        {
+            memcpy(out + len, p, linelen);
+            len += linelen;
+            if (!nl)
+                out[len++] = '\n';
+        }
+        p += linelen;
+    }
+    len += snprintf(out + len, cap - len, "%s\nEND\n", body);
+    if (len >= cap - 1)
+    {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* Substitutes the registered translation of a vertex, tessellation or
+ * geometry program carrying a marker (nvfp_find_stage_marker()), as the
+ * fragment stage's whole-program substitution does. The driver passes these
+ * programs with a byte after their "len" characters that its assembler
+ * doesn't take, so the text is cut at "len", and the substituted text goes to
+ * the assembler with its own length. Returns the assembler's result, or NULL
+ * when the driver's own program is to be assembled. */
+static void *nvfp_substitute_stage(void *a, void *b, void *c, unsigned int profile,
+        const char *text, unsigned int len, uint64_t s0, uint64_t s1)
+{
+    static const char *const names[] = {"vp", "tcp", "tep", "gp"};
+    const char *name = profile == NV_PROFILE_VERTEX ? names[0] : profile == NV_PROFILE_TESS_CONTROL ? names[1]
+            : profile == NV_PROFILE_TESS_EVALUATION ? names[2] : names[3];
+    char *copy, *body, *resolved, *full;
+    void *r = NULL;
+    int state = -1;
+    uint32_t id;
+
+    if (!(copy = malloc((size_t)len + 1)))
+        return NULL;
+    memcpy(copy, text, len);
+    copy[len] = 0;
+    if (!nvfp_find_stage_marker(copy, &id))
+    {
+        nvfp_dump(copy, "(no marker)", "nomarker", name);
+        free(copy);
+        return NULL;
+    }
+    if (!(body = nvfp_program_lookup(id)))
+    {
+        TRACE("%s translation %u: no body registered.\n", name, id);
+        free(copy);
+        return NULL;
+    }
+    resolved = nvfp_resolve_body(copy, body, profile);
+    free(body);
+    if (!resolved)
+        TRACE("%s translation %u: a token the driver's program doesn't declare.\n", name, id);
+    if (resolved && (full = nvfp_substitute_stage_body(copy, resolved)))
+    {
+        r = nvfp_orig_assemble(a, b, c, profile, full, (unsigned int)strlen(full), s0, s1);
+        TRACE("%s translation %u %s (%u bytes).\n", name, id, r ? "accepted" : "rejected",
+                (unsigned int)strlen(full));
+        nvfp_dump(copy, full, r ? "ok" : "rejected", name);
+        free(full);
+        if (r)
+            state = 1;
+        else
+            WARN("Assembler rejected translated program; using the driver's.\n");
+    }
+    free(resolved);
+    nvfp_program_state(id, &state);
+    free(copy);
+    return r;
+}
+
 static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
         const char *text, unsigned int len, uint64_t s0, uint64_t s1)
 {
+    /* A vertex, tessellation or geometry program (nvfp_substitute_stage());
+     * only a program with a registered body is scanned for its marker. */
+    if (text && len >= 10 && nvfp_program_count && ((profile == NV_PROFILE_VERTEX && !strncmp(text, "!!NVvp5.0", 9))
+            || (profile == NV_PROFILE_GEOMETRY && !strncmp(text, "!!NVgp5.0", 9))
+            || (profile == NV_PROFILE_TESS_CONTROL && !strncmp(text, "!!NVtcp5.0", 10))
+            || (profile == NV_PROFILE_TESS_EVALUATION && !strncmp(text, "!!NVtep5.0", 10))))
+    {
+        void *r = nvfp_substitute_stage(a, b, c, profile, text, len, s0, s1);
+
+        if (r)
+            return r;
+    }
+
     if (profile == NV_PROFILE_FRAGMENT && text && !strncmp(text, "!!NVfp5.0", 9))
     {
         uint32_t id;
@@ -1682,7 +2109,7 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
 
             if (body)
             {
-                char *resolved = nvfp_resolve_body(text, body);
+                char *resolved = nvfp_resolve_body(text, body, profile);
                 int state = -1;
 
                 free(body);
@@ -1700,7 +2127,7 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
 
                         TRACE("translation %u %s (%u bytes).\n", id, r ? "accepted" : "rejected",
                                 (unsigned int)strlen(full));
-                        nvfp_dump(text, full, r != NULL);
+                        nvfp_dump(text, full, r ? "ok" : "rejected", "fp");
                         free(full);
                         if (r)
                         {
@@ -1726,7 +2153,7 @@ static void *nvfp_hook_assemble(void *a, void *b, void *c, unsigned int profile,
             void *r = nvfp_orig_assemble(a, b, c, profile, spliced, (unsigned int)strlen(spliced), s0, s1);
 
             TRACE("spliced program %s (%u bytes).\n", r ? "accepted" : "rejected", (unsigned int)strlen(spliced));
-            nvfp_dump(text, spliced, r != NULL);
+            nvfp_dump(text, spliced, r ? "ok" : "rejected", "fp");
             free(spliced);
             if (r)
                 return r;

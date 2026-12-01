@@ -777,15 +777,23 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     pipeline->rasterized_stream = desc->StreamOutput.NumEntries ? desc->StreamOutput.RasterizedStream : 0;
 
     /* The graphics stages' UAVs share the output merger's slots after the render targets, each stage's after
-     * those of the stages before it. Only the pixel shader's UAVs take slots: a pipeline whose vertex, hull,
-     * domain or geometry shader has UAVs is not supported. */
+     * those of the stages before it. The pixel shader's UAVs take slots, and a vertex, hull, domain or
+     * geometry shader's where Direct3D 11 stores through them in that stage (device->uav_shader_stages); a
+     * pipeline whose shader of another stage has UAVs is not supported. */
     uav_next = rt_count;
     for (i = 0; i < D3D12_GL_STAGE_CS; ++i)
     {
+        static const D3D12_SHADER_VISIBILITY visibility[D3D12_GL_STAGE_CS] =
+        {
+            D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN,
+            D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        BOOL uavs = i == D3D12_GL_STAGE_PS || (device->uav_shader_stages & (1u << visibility[i]));
+
         if (!stages[i]->BytecodeLength) continue;
         if (!stages[i]->pShaderBytecode) { hr = E_INVALIDARG; goto done; }
         if (FAILED(hr = translate_stage(device, root, i, stages[i], &uav_next,
-                i == D3D12_GL_STAGE_PS ? device->uav_slot_count : uav_next, &pipeline->stages[i], &codes[i])))
+                uavs ? device->uav_slot_count : uav_next, &pipeline->stages[i], &codes[i])))
             goto done;
         if (FAILED(hr = create_stage_shader(device, i, &codes[i], &pipeline->stages[i]))) goto done;
         if (FAILED(hr = create_constant_buffers(device, &pipeline->stages[i]))) goto done;
