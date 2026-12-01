@@ -1159,6 +1159,8 @@ void CDECL wined3d_device_context_dispatch_indirect(struct wined3d_device_contex
     wined3d_device_context_unlock(context);
 }
 
+static void wined3d_cs_select_geometry_shader(struct wined3d_cs *cs); /* WINESKIN */
+
 static void wined3d_cs_exec_draw(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_d3d_info *d3d_info = &cs->c.device->adapter->d3d_info;
@@ -1213,6 +1215,7 @@ static void wined3d_cs_exec_draw(struct wined3d_cs *cs, const void *data)
         state->primitive_type = op->primitive_type;
         for (i = 0; i < device->context_count; ++i)
             device->contexts[i]->update_primitive_type = 1;
+        wined3d_cs_select_geometry_shader(cs); /* WINESKIN: see wined3d_state_clamps_depth_bias(). */
     }
     if (state->patch_vertex_count != op->patch_vertex_count)
     {
@@ -1455,8 +1458,6 @@ void wined3d_device_context_emit_set_scissor_rects(struct wined3d_device_context
     wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
-static void wined3d_cs_select_geometry_shader(struct wined3d_cs *cs); /* WINESKIN */
-
 static void wined3d_cs_exec_set_rendertarget_views(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_set_rendertarget_views *op = data;
@@ -1538,7 +1539,11 @@ static void wined3d_cs_exec_set_depth_stencil_view(struct wined3d_cs *cs, const 
     }
     else if (prev)
     {
-        if (prev->format->depth_bias_scale != op->view->format->depth_bias_scale)
+        /* WINESKIN: the geometry shader's depth bias follows the depth
+         * format's kind and size too (wined3d_state_clamps_depth_bias()). */
+        if (prev->format->depth_bias_scale != op->view->format->depth_bias_scale
+                || prev->format->depth_size != op->view->format->depth_size
+                || ((prev->format->attrs ^ op->view->format->attrs) & WINED3D_FORMAT_ATTR_FLOAT))
             device_invalidate_state(device, STATE_RASTERIZER);
         if (prev->format->stencil_size != op->view->format->stencil_size)
             device_invalidate_state(device, STATE_STENCIL_REF);
@@ -1921,9 +1926,11 @@ void wined3d_device_context_emit_set_samplers(struct wined3d_device_context *con
 /* WINESKIN: without a geometry shader of the application's, the geometry
  * shader is the layer_gs of the last shader before it, if it has one
  * (wined3d_shader.layer_gs), or its tir_gs while the draw rasterizes at a
- * forced sample count (wined3d_state_forced_samples()). */
+ * forced sample count (wined3d_state_forced_samples()) or clamps its depth
+ * bias (wined3d_state_clamps_depth_bias()). */
 static void wined3d_cs_select_geometry_shader(struct wined3d_cs *cs)
 {
+    const struct wined3d_d3d_info *d3d_info = &cs->c.device->adapter->d3d_info;
     struct wined3d_shader *last = cs->state.shader[WINED3D_SHADER_TYPE_DOMAIN], *gs;
 
     if (!last || !cs->state.shader[WINED3D_SHADER_TYPE_HULL])
@@ -1931,7 +1938,8 @@ static void wined3d_cs_select_geometry_shader(struct wined3d_cs *cs)
     if (!(gs = cs->state.app_geometry_shader))
     {
         gs = last ? last->layer_gs : NULL;
-        if (last && wined3d_state_forced_samples(&cs->state, &cs->c.device->adapter->d3d_info))
+        if (last && (wined3d_state_forced_samples(&cs->state, d3d_info)
+                || wined3d_state_clamps_depth_bias(&cs->state, d3d_info)))
             gs = wined3d_shader_get_tir_gs(last);
     }
     if (cs->state.shader[WINED3D_SHADER_TYPE_GEOMETRY] != gs)
@@ -1957,7 +1965,8 @@ static void wined3d_cs_exec_set_shader(struct wined3d_cs *cs, const void *data)
 
     if (op->type == WINED3D_SHADER_TYPE_GEOMETRY)
         cs->state.app_geometry_shader = op->shader;
-    if (op->type != WINED3D_SHADER_TYPE_PIXEL && op->type != WINED3D_SHADER_TYPE_COMPUTE)
+    /* WINESKIN: the geometry shader follows the pixel shader too (wined3d_state_clamps_depth_bias()). */
+    if (op->type != WINED3D_SHADER_TYPE_COMPUTE)
         wined3d_cs_select_geometry_shader(cs);
 }
 

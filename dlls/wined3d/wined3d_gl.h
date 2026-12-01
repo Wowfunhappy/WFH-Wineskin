@@ -896,6 +896,8 @@ struct wined3d_context_gl
     GLuint nvfp_query_zero_bo, nvfp_query_read_bo;
     /* WINESKIN: the draw's geometry shader has a function (ps_compile_args.primitive_id). */
     bool ps_gs_function;
+    /* WINESKIN: the draw's geometry shader clamps the depth bias (wined3d_state_depth_bias_gs()). */
+    bool depth_bias_gs;
     /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
     bool glsl_program_failed;
     /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */

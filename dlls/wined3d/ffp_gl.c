@@ -1130,6 +1130,16 @@ static void depthbias(struct wined3d_context *context, const struct wined3d_stat
 
     const_bias.f = r ? r->desc.depth_bias : 0.0f;
 
+    /* WINESKIN: the geometry shader computes the clamped bias, and the pixel
+     * shader applies it (wined3d_state_clamps_depth_bias()); its constants
+     * follow the rasterizer state and the depth buffer. */
+    if (wined3d_context_gl(context)->depth_bias_gs)
+    {
+        gl_info->gl_ops.gl.p_glDisable(GL_POLYGON_OFFSET_FILL);
+        context->constant_update_mask |= WINED3D_SHADER_CONST_POS_FIXUP;
+        return;
+    }
+
     if (scale_bias || const_bias.f)
     {
         const struct wined3d_rendertarget_view *depth = state->fb.depth_stencil;

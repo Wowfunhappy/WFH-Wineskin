@@ -156,6 +156,7 @@ struct shader_glsl_priv
     struct wine_rb_tree ffp_fragment_shaders;
     BOOL legacy_lighting;
     GLuint empty_ps_id; /* WINESKIN: see shader_glsl_get_empty_fragment_shader() */
+    GLuint empty_depth_bias_ps_id; /* WINESKIN: see shader_glsl_get_empty_fragment_shader() */
     /* WINESKIN: see struct glsl_shared_shader */
     struct wine_rb_tree shared_by_hash;
     struct wine_rb_tree shared_by_id;
@@ -233,6 +234,8 @@ struct glsl_gs_program
     GLint pos_fixup_location;
     GLint layer_pass_location; /* WINESKIN: see gs_compile_args.layer_pass. */
     GLint tir_viewport_location; /* WINESKIN: see shader_glsl_generate_tir_geometry_shader(). */
+    /* WINESKIN: see shader_glsl_generate_depth_bias_function(). */
+    GLint depth_bias_location, depth_bias_vp_location;
 };
 
 struct glsl_ps_program
@@ -2316,6 +2319,41 @@ static void ffp_vertex_update_clip_plane_constants(const struct wined3d_gl_info 
     }
 }
 
+/* WINESKIN: the constants of shader_glsl_generate_depth_bias_function(). */
+static void shader_glsl_load_depth_bias(const struct wined3d_gl_info *gl_info, const struct wined3d_state *state,
+        const struct glsl_shader_prog_link *prog)
+{
+    const struct wined3d_rendertarget_view *dsv = state->fb.depth_stencil;
+    const struct wined3d_rasterizer_state *r = state->rasterizer_state;
+    float bias[2][4] = {{0.0f}}, viewports[WINED3D_MAX_VIEWPORTS][4];
+    float min_z, max_z;
+    unsigned int i;
+
+    if (r)
+    {
+        bias[0][0] = r->desc.depth_bias;
+        bias[0][1] = r->desc.scale_bias;
+        bias[0][2] = r->desc.depth_bias_clamp;
+        bias[1][1] = r->desc.depth_clip ? 1.0f : 0.0f;
+    }
+    if (dsv && (dsv->format->attrs & WINED3D_FORMAT_ATTR_FLOAT))
+        bias[1][0] = 1.0f;
+    else if (dsv && dsv->format->depth_size)
+        bias[0][3] = (float)(1.0 / ((double)((uint64_t)1 << dsv->format->depth_size) - 1.0));
+    GL_EXTCALL(glUniform4fv(prog->gs.depth_bias_location, 2, &bias[0][0]));
+
+    for (i = 0; i < max(state->viewport_count, 1); ++i)
+    {
+        wined3d_viewport_get_z_range(&state->viewports[i], state->feature_level, &min_z, &max_z);
+        viewports[i][0] = 0.5f * state->viewports[i].width;
+        viewports[i][1] = 0.5f * state->viewports[i].height;
+        viewports[i][2] = min_z;
+        viewports[i][3] = max_z;
+    }
+    GL_EXTCALL(glUniform4fv(prog->gs.depth_bias_vp_location, i, &viewports[0][0]));
+    checkGLcall("depth bias");
+}
+
 static void shader_glsl_load_constants(struct shader_glsl_priv *priv,
         struct wined3d_context *context, const struct wined3d_state *state)
 {
@@ -2393,8 +2431,12 @@ static void shader_glsl_load_constants(struct shader_glsl_priv *priv,
 
     if (update_mask & WINED3D_SHADER_CONST_POS_FIXUP)
     {
-        unsigned int fixup_count = state->shader[WINED3D_SHADER_TYPE_GEOMETRY] ?
-                max(state->viewport_count, 1) : 1;
+        /* WINESKIN: a geometry shader that writes no viewport index has a
+         * single position fixup, of the first viewport, which a count above
+         * one fails to load. */
+        unsigned int fixup_count = state->shader[WINED3D_SHADER_TYPE_GEOMETRY]
+                && state->shader[WINED3D_SHADER_TYPE_GEOMETRY]->reg_maps.viewport_array
+                ? max(state->viewport_count, 1) : 1;
         shader_get_position_fixup(context, state, fixup_count, position_fixup);
         if (state->shader[WINED3D_SHADER_TYPE_GEOMETRY])
             GL_EXTCALL(glUniform4fv(prog->gs.pos_fixup_location, fixup_count, position_fixup));
@@ -2419,6 +2461,9 @@ static void shader_glsl_load_constants(struct shader_glsl_priv *priv,
             GL_EXTCALL(glUniform4fv(prog->gs.tir_viewport_location, i, &viewports[0][0]));
             checkGLcall("tir viewports");
         }
+        /* WINESKIN: see shader_glsl_generate_depth_bias_function(). */
+        if (prog->gs.id && prog->gs.depth_bias_location != -1)
+            shader_glsl_load_depth_bias(gl_info, state, prog);
     }
 
     if (update_mask & WINED3D_SHADER_CONST_BASE_VERTEX_ID)
@@ -5377,6 +5422,8 @@ static void shader_glsl_cut(const struct wined3d_shader_instruction *ins)
     if (!stream && priv->cur_gs_args && priv->cur_gs_args->forced_samples > 1
             && !is_rasterization_disabled(ins->ctx->shader))
         shader_addline(ins->ctx->buffer, "tir_count = 0;\n");
+    else if (!stream && priv->cur_gs_args && priv->cur_gs_args->depth_bias)
+        shader_addline(ins->ctx->buffer, "db_count = 0;\n");
     else if (!stream)
         shader_addline(ins->ctx->buffer, "EndPrimitive();\n");
     else /* WINESKIN */
@@ -6762,6 +6809,15 @@ static void shader_glsl_emit(const struct wined3d_shader_instruction *ins)
         return;
     }
 
+    /* WINESKIN: the triangles of a draw whose geometry shader clamps the
+     * depth bias go to shader_glsl_generate_depth_bias_triangles(). */
+    if (priv->cur_gs_args && priv->cur_gs_args->depth_bias)
+    {
+        shader_addline(ins->ctx->buffer, "db_v0 = db_v1;\ndb_v1 = db_v2;\ndb_v2 = gs_out;\n"
+                "if (++db_count >= 3)\n    db_triangle(((db_count - 3) & 1) != 0);\n");
+        return;
+    }
+
     shader_addline(ins->ctx->buffer, "setup_gs_output(gs_out);\n");
     if (!priv->gl_info->supported[ARB_CLIP_CONTROL])
         shader_glsl_fixup_position(ins->ctx->buffer, reg_maps->viewport_array);
@@ -7689,7 +7745,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     if (reg_maps->shader_version.major < 4 || args->vp_mode != WINED3D_VP_MODE_SHADER
             || !shader_glsl_use_interface_blocks(gl_info) || args->srgb_correction || args->rt_alpha_swizzle
             || args->alpha_test_func + 1 != WINED3D_CMP_ALWAYS || args->coverage_test
-            || reg_maps->sample_mask || reg_maps->stencil_ref)
+            || reg_maps->sample_mask || reg_maps->stencil_ref || args->depth_bias)
         return NULL;
     if (!(program = calloc(1, sizeof(*program))))
         return NULL;
@@ -8057,7 +8113,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_gs(const struct wine
 
     if (reg_maps->shader_version.major < 4 || !shader_glsl_use_interface_blocks(gl_info) || !shader->function
             || shader->u.gs.so_desc || is_rasterization_disabled(shader) || args->forced_samples > 1
-            || args->layer_pass || reg_maps->viewport_array)
+            || args->layer_pass || reg_maps->viewport_array || args->depth_bias)
         return NULL;
     input_count = min(min(vec4_varyings(4, gl_info), args->output_count), 32);
 
@@ -11872,6 +11928,15 @@ static void shader_glsl_free_object_pools(struct shader_glsl_priv *priv, const s
     }
 }
 
+/* WINESKIN: the fragment's depth with the geometry shader's depth bias
+ * (shader_glsl_generate_depth_bias_function()), clamped to the viewport's depth
+ * range. */
+static void shader_glsl_generate_depth_bias_write(struct wined3d_string_buffer *buffer)
+{
+    shader_addline(buffer, "gl_FragDepth = clamp(gl_FragCoord.z + wined3d_depth_bias_ps.x, "
+            "wined3d_depth_bias_ps.y, wined3d_depth_bias_ps.z);\n");
+}
+
 static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_gl *context_gl,
         struct shader_glsl_priv *priv, const struct wined3d_shader *shader, const struct ps_compile_args *args)
 {
@@ -11971,6 +12036,8 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
     if (args->forced_samples) /* WINESKIN */
         shader_glsl_generate_tir_coverage(buffer, args->forced_samples,
                 min(vec4_varyings(version->major, gl_info), shader->limits->packed_input));
+    if (args->depth_bias) /* WINESKIN: see shader_glsl_generate_depth_bias_write(). */
+        shader_addline(buffer, "flat in vec3 wined3d_depth_bias_ps;\n");
 
     map = reg_maps->bumpmat;
     while (map)
@@ -12214,6 +12281,13 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         else
             shader_addline(buffer, "vpos = gl_FragCoord;\n");
         shader_addline(buffer, "vpos.w = 1 / vpos.w;\n");
+    }
+    /* WINESKIN: the position input has the bias too. */
+    if (args->depth_bias)
+    {
+        shader_glsl_generate_depth_bias_write(buffer);
+        if (reg_maps->vpos)
+            shader_addline(buffer, "vpos.z += wined3d_depth_bias_ps.x;\n");
     }
 
     if (reg_maps->shader_version.major < 3 || args->vp_mode != WINED3D_VP_MODE_SHADER)
@@ -12926,6 +13000,159 @@ static GLuint shader_glsl_generate_domain_shader(const struct wined3d_context_gl
     return shader_id;
 }
 
+/* WINESKIN: the depth bias of a draw whose geometry shader clamps it
+ * (wined3d_state_clamps_depth_bias()). wined3d_depth_bias_of(c0, c1, c2, vp,
+ * triangle) returns the bias of the triangle of Direct3D clip-space positions
+ * c0 to c2 in viewport vp, and the viewport's depth range, which the pixel
+ * shader clamps the biased depth to as Direct3D's output merger does
+ * (shader_glsl_generate_depth_bias_write()); a line or point has no bias. The
+ * bias is Direct3D's, in window space: DepthBias times the depth buffer's unit,
+ * which for a floating point format is 2 to the power of the exponent of the
+ * triangle's largest absolute depth minus 23, plus SlopeScaledDepthBias times
+ * the larger of the depth's slopes in x and y, from the plane through the
+ * triangle in clip space, then clamped. A vertex at or behind the eye, and
+ * with depth clip a vertex beyond the depth range, counts as the depth range's
+ * largest absolute depth. wined3d_depth_bias[0] holds the rasterizer state's
+ * DepthBias, SlopeScaledDepthBias and DepthBiasClamp, and the unit of a UNORM
+ * depth buffer (zero without a depth buffer); wined3d_depth_bias[1].x is one
+ * for a floating point depth buffer, .y one with depth clip.
+ * wined3d_depth_bias_vp holds each viewport's half width and height and its
+ * depth range (shader_glsl_load_depth_bias()). */
+static void shader_glsl_generate_depth_bias_function(struct wined3d_string_buffer *buffer)
+{
+    shader_addline(buffer, "uniform vec4 wined3d_depth_bias[2];\n");
+    shader_addline(buffer, "uniform vec4 wined3d_depth_bias_vp[%u];\n", WINED3D_MAX_VIEWPORTS);
+    shader_addline(buffer, "flat out vec3 wined3d_depth_bias_ps;\n");
+    shader_addline(buffer, "vec3 wined3d_depth_bias_value;\n");
+    shader_addline(buffer,
+            "vec3 wined3d_depth_bias_of(vec4 c0, vec4 c1, vec4 c2, int vp_idx, bool triangle)\n"
+            "{\n"
+            "    vec4 vp = wined3d_depth_bias_vp[clamp(vp_idx, 0, %u)];\n"
+            "    vec3 x = vec3(c0.x, c1.x, c2.x), y = vec3(c0.y, c1.y, c2.y);\n"
+            "    vec3 z = vec3(c0.z, c1.z, c2.z), w = vec3(c0.w, c1.w, c2.w);\n"
+            "    float range = vp.w - vp.z, lo = min(vp.z, vp.w), hi = max(vp.z, vp.w);\n"
+            "    float bound = max(abs(lo), abs(hi)), r = wined3d_depth_bias[0].w, zmax = 0.0, bias, det;\n"
+            "    int i;\n"
+            "    if (!triangle)\n"
+            "        return vec3(0.0, lo, hi);\n"
+            "    if (wined3d_depth_bias[1].x != 0.0)\n"
+            "    {\n"
+            "        for (i = 0; i < 3; ++i)\n"
+            "            zmax = max(zmax, w[i] > 0.0 ? abs(vp.z + range * z[i] / w[i]) : bound);\n"
+            "        if (wined3d_depth_bias[1].y != 0.0)\n"
+            "            zmax = min(zmax, bound);\n"
+            "        i = (floatBitsToInt(zmax) >> 23) & 0xff;\n"
+            "        r = i > 23 ? intBitsToFloat((i - 23) << 23) : 0.0;\n"
+            "    }\n"
+            "    bias = wined3d_depth_bias[0].x * r;\n"
+            "    det = dot(x, cross(y, w));\n"
+            "    if (wined3d_depth_bias[0].y != 0.0 && det != 0.0)\n"
+            "        bias += wined3d_depth_bias[0].y * max(abs(dot(z, cross(y, w)) / vp.x),\n"
+            "                abs(dot(z, cross(w, x)) / vp.y)) * abs(range / det);\n"
+            "    if (wined3d_depth_bias[0].z > 0.0)\n"
+            "        bias = min(bias, wined3d_depth_bias[0].z);\n"
+            "    else\n"
+            "        bias = max(bias, wined3d_depth_bias[0].z);\n"
+            "    return vec3(bias, lo, hi);\n"
+            "}\n", WINED3D_MAX_VIEWPORTS - 1);
+}
+
+/* WINESKIN: the depth bias of the primitive a geometry shader without a
+ * function passes, of input vertices "vertices" (shader_glsl_generate_depth_bias_function()). */
+static void shader_glsl_generate_depth_bias_value(struct wined3d_string_buffer *buffer,
+        const struct wined3d_shader *shader, const unsigned int *vertices, unsigned int count)
+{
+    unsigned int i, pos_reg = ~0u, vp_reg = ~0u;
+
+    for (i = 0; i < shader->output_signature.element_count; ++i)
+    {
+        const struct wined3d_shader_signature_element *e = &shader->output_signature.elements[i];
+
+        if (e->stream_idx || e->register_idx >= shader->limits->packed_input || e->semantic_idx)
+            continue;
+        if (e->sysval_semantic == WINED3D_SV_POSITION)
+            pos_reg = e->register_idx;
+        else if (e->sysval_semantic == WINED3D_SV_VIEWPORT_ARRAY_INDEX)
+            vp_reg = e->register_idx;
+    }
+    shader_addline(buffer, "wined3d_depth_bias_value = wined3d_depth_bias_of(");
+    if (count == 3 && pos_reg != ~0u)
+        shader_addline(buffer, "shader_in[%u].reg[%u], shader_in[%u].reg[%u], shader_in[%u].reg[%u], ",
+                vertices[0], pos_reg, vertices[1], pos_reg, vertices[2], pos_reg);
+    else
+        shader_addline(buffer, "vec4(0.0), vec4(0.0), vec4(0.0), ");
+    if (vp_reg != ~0u)
+        shader_addline(buffer, "floatBitsToInt(shader_in[%u].reg[%u].x), ", vertices[0], vp_reg);
+    else
+        shader_addline(buffer, "0, ");
+    shader_addline(buffer, "%s);\n", count == 3 && pos_reg != ~0u ? "true" : "false");
+}
+
+/* WINESKIN: the functions an application's geometry shader emits its
+ * triangles with while it clamps the depth bias
+ * (wined3d_state_clamps_depth_bias()). The vertices of the strip are in db_v0
+ * to db_v2, and each triangle is emitted as a strip of its own, with the
+ * triangle's bias (shader_glsl_generate_depth_bias_function()), its first
+ * vertex first, which keeps its provoking vertex, and its orientation; the
+ * odd triangles of a strip have the opposite order. */
+static void shader_glsl_generate_depth_bias_triangles(struct wined3d_string_buffer *buffer,
+        const struct wined3d_gl_info *gl_info, const struct wined3d_shader *shader, const struct gs_compile_args *args)
+{
+    unsigned int i, reg_count = shader->limits->packed_output, pos_reg = ~0u, vp_reg = ~0u;
+
+    for (i = 0; i < shader->output_signature.element_count; ++i)
+    {
+        const struct wined3d_shader_signature_element *e = &shader->output_signature.elements[i];
+
+        if (e->stream_idx || e->register_idx >= reg_count || e->semantic_idx)
+            continue;
+        if (e->sysval_semantic == WINED3D_SV_POSITION)
+            pos_reg = e->register_idx;
+        else if (e->sysval_semantic == WINED3D_SV_VIEWPORT_ARRAY_INDEX)
+            vp_reg = e->register_idx;
+    }
+
+    shader_glsl_generate_depth_bias_function(buffer);
+    shader_addline(buffer, "vec4 db_v0[%u], db_v1[%u], db_v2[%u];\nint db_count;\n", reg_count, reg_count, reg_count);
+    shader_addline(buffer, "void db_emit(vec4 v[%u])\n{\n", reg_count);
+    shader_addline(buffer, "setup_gs_output(v);\n");
+    if (!gl_info->supported[ARB_CLIP_CONTROL])
+        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
+    shader_addline(buffer, "wined3d_depth_bias_ps = wined3d_depth_bias_value;\n");
+    /* A layer pass (gs_compile_args.layer_pass) emits the vertices that go to
+     * the layer it attaches, as shader_glsl_emit() does. */
+    if (args->layer_pass && shader->reg_maps.render_target_array)
+        shader_addline(buffer, "if (wined3d_layer_value == wined3d_layer_pass)\n    EmitVertex();\n}\n");
+    else
+        shader_addline(buffer, "EmitVertex();\n}\n");
+
+    shader_addline(buffer, "void db_triangle(bool odd)\n{\n");
+    shader_addline(buffer, "wined3d_depth_bias_value = wined3d_depth_bias_of(");
+    if (pos_reg != ~0u)
+        shader_addline(buffer, "db_v0[%u], db_v1[%u], db_v2[%u], ", pos_reg, pos_reg, pos_reg);
+    else
+        shader_addline(buffer, "vec4(0.0), vec4(0.0), vec4(0.0), ");
+    if (vp_reg != ~0u)
+        shader_addline(buffer, "floatBitsToInt(db_v0[%u].x), ", vp_reg);
+    else
+        shader_addline(buffer, "0, ");
+    shader_addline(buffer, "%s);\n", pos_reg != ~0u ? "true" : "false");
+    shader_addline(buffer,
+            "db_emit(db_v0);\n"
+            "if (odd)\n"
+            "{\n"
+            "    db_emit(db_v2);\n"
+            "    db_emit(db_v1);\n"
+            "}\n"
+            "else\n"
+            "{\n"
+            "    db_emit(db_v1);\n"
+            "    db_emit(db_v2);\n"
+            "}\n"
+            "EndPrimitive();\n"
+            "}\n");
+}
+
 /* WINESKIN: target-independent rasterization (wined3d_state_forced_samples()):
  * the functions a geometry shader rasterizing at a forced sample count emits
  * its primitives with, for the output registers of "shader" (a geometry
@@ -12975,6 +13202,18 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
     shader_addline(buffer, "ivec4 tir_e0, tir_e1;\nvec4 tir_v0[%u], tir_v1[%u], tir_v2[%u];\n",
             reg_count, reg_count, reg_count);
     shader_glsl_generate_tir_edge(buffer);
+    /* WINESKIN: see shader_glsl_generate_depth_bias_function(); tir_depth_bias()
+     * sets the bias of the primitive tir_emit() emits. */
+    if (args->depth_bias)
+    {
+        shader_glsl_generate_depth_bias_function(buffer);
+        shader_addline(buffer, "void tir_depth_bias(vec4 c0, vec4 c1, vec4 c2, bool triangle)\n{\n");
+        if (vp_reg != ~0u)
+            shader_addline(buffer, "    wined3d_depth_bias_value = wined3d_depth_bias_of(c0, c1, c2, "
+                    "floatBitsToInt(tir_v0[%u].x), triangle);\n}\n", vp_reg);
+        else
+            shader_addline(buffer, "    wined3d_depth_bias_value = wined3d_depth_bias_of(c0, c1, c2, 0, triangle);\n}\n");
+    }
 
     /* One output vertex: q in window space, b the perspective-correct
      * weights of tir_v0 to tir_v2, l the screen-space ones. A point's corner
@@ -13014,6 +13253,8 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
         shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
     shader_addline(buffer, "    gl_PrimitiveID = gl_PrimitiveIDIn;\n");
     shader_addline(buffer, "    wined3d_tir_pos = q;\n    wined3d_tir_e0 = tir_e0;\n    wined3d_tir_e1 = tir_e1;\n");
+    if (args->depth_bias) /* WINESKIN */
+        shader_addline(buffer, "    wined3d_depth_bias_ps = wined3d_depth_bias_value;\n");
     shader_addline(buffer, "    EmitVertex();\n}\n");
 
     if (vp_reg != ~0u)
@@ -13039,7 +13280,10 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
             "    vec2 p = tir_window(c, vp);\n"
             "    int i;\n"
             "    if (!(c.w > 0.0))\n"
-            "        return;\n"
+            "        return;\n", pos_reg);
+    if (args->depth_bias) /* WINESKIN */
+        shader_addline(buffer, "    tir_depth_bias(c, c, c, false);\n");
+    shader_addline(buffer,
             "    tir_e0 = ivec4(tir_snap(p - 0.5), 0, 0);\n"
             "    tir_e1 = ivec4(0, 0, 1, 0);\n"
             "    for (i = 0; i < 4; ++i)\n"
@@ -13049,12 +13293,15 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
             "        tir_emit(q, vec3(n, 0.0), vec3(0.0), true);\n"
             "    }\n"
             "    EndPrimitive();\n"
-            "}\n", pos_reg);
+            "}\n");
 
     shader_addline(buffer,
             "void tir_line()\n"
             "{\n"
-            "    vec4 vp = tir_vp();\n"
+            "    vec4 vp = tir_vp();\n");
+    if (args->depth_bias) /* WINESKIN */
+        shader_addline(buffer, "    tir_depth_bias(tir_v0[%u], tir_v1[%u], tir_v1[%u], false);\n", pos_reg, pos_reg, pos_reg);
+    shader_addline(buffer,
             "    tir_e0 = ivec4(0);\n"
             "    tir_e1 = ivec4(0, 0, 2, 0);\n"
             "    tir_emit(tir_window(tir_v0[%u], vp), vec3(1.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), false);\n"
@@ -13077,6 +13324,8 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
             "    c[0] = odd ? tir_v1[%u] : tir_v0[%u];\n"
             "    c[1] = odd ? tir_v0[%u] : tir_v1[%u];\n"
             "    c[2] = tir_v2[%u];\n", pos_reg, pos_reg, pos_reg, pos_reg, pos_reg);
+    if (args->depth_bias) /* WINESKIN */
+        shader_addline(buffer, "    tir_depth_bias(c[0], c[1], c[2], true);\n");
     shader_addline(buffer,
             "    for (i = 0; i < 3; ++i)\n"
             "    {\n"
@@ -13328,6 +13577,8 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
     }
 
     shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info, TRUE, args->interpolation_mode);
+    if (args->depth_bias) /* WINESKIN */
+        shader_glsl_generate_depth_bias_function(buffer);
 
     shader_addline(buffer, "void main()\n{\n");
     /* WINESKIN: without ARB_cull_distance a primitive whose vertices all have a negative value in one cull
@@ -13357,6 +13608,9 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
         }
     }
     shader_addline(buffer, "vec4 gs_out[%u];\n", shader->limits->packed_output);
+    /* WINESKIN: see shader_glsl_generate_depth_bias_function(). */
+    if (args->depth_bias)
+        shader_glsl_generate_depth_bias_value(buffer, shader, vertices, count);
     for (i = 0; i < count; ++i)
     {
         map = shader->reg_maps.output_registers;
@@ -13371,6 +13625,9 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
          * go to the layer it attaches: the layer of their first vertex. */
         if (!i && args->layer_pass && shader->reg_maps.render_target_array)
             shader_addline(buffer, "if (wined3d_layer_value != wined3d_layer_pass)\n    return;\n");
+        if (args->depth_bias) /* WINESKIN */
+            shader_addline(buffer, "wined3d_depth_bias_ps = wined3d_depth_bias_value;\n"
+                    "gl_PrimitiveID = gl_PrimitiveIDIn;\n");
         if (!gl_info->supported[ARB_CLIP_CONTROL])
             shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
         shader_addline(buffer, "EmitVertex();\n");
@@ -13476,6 +13733,12 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
             max_vertices *= 4;
         }
     }
+    /* WINESKIN: see shader_glsl_generate_depth_bias_triangles(); each
+     * triangle becomes a strip of its own. */
+    else if (args->depth_bias && shader->function)
+    {
+        max_vertices *= 3;
+    }
     shader_addline(buffer, "layout(%s, max_vertices = %u) out;\n",
             glsl_primitive_type_from_d3d(primitive_type), max_vertices);
     shader_addline(buffer, "in shader_in_out { vec4 reg[%u]; } shader_in[];\n", shader->limits->packed_input);
@@ -13502,6 +13765,11 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
             if (!shader_glsl_generate_tir_gs_functions(priv, gl_info, shader, args, shader->limits->packed_output))
                 return 0;
             shader_addline(buffer, "int tir_count;\n");
+        }
+        /* WINESKIN: see shader_glsl_generate_depth_bias_triangles(). */
+        else if (args->depth_bias && shader->function)
+        {
+            shader_glsl_generate_depth_bias_triangles(buffer, gl_info, shader, args);
         }
     }
     shader_glsl_generate_so_stream_outputs(buffer, shader); /* WINESKIN */
@@ -13540,6 +13808,8 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
     }
     if (args->forced_samples > 1 && shader->function && !is_rasterization_disabled(shader)) /* WINESKIN */
         shader_addline(buffer, "tir_count = 0;\n");
+    else if (args->depth_bias && shader->function) /* WINESKIN */
+        shader_addline(buffer, "db_count = 0;\n");
     if (shader->function)
     {
         if (FAILED(shader_generate_code(shader, buffer, reg_maps, &priv_ctx, NULL, NULL)))
@@ -15293,6 +15563,8 @@ static void shader_glsl_init_gs_uniform_locations(const struct wined3d_gl_info *
     gs->pos_fixup_location = GL_EXTCALL(glGetUniformLocation(program_id, "pos_fixup"));
     gs->layer_pass_location = GL_EXTCALL(glGetUniformLocation(program_id, "wined3d_layer_pass")); /* WINESKIN */
     gs->tir_viewport_location = GL_EXTCALL(glGetUniformLocation(program_id, "tir_viewport")); /* WINESKIN */
+    gs->depth_bias_location = GL_EXTCALL(glGetUniformLocation(program_id, "wined3d_depth_bias")); /* WINESKIN */
+    gs->depth_bias_vp_location = GL_EXTCALL(glGetUniformLocation(program_id, "wined3d_depth_bias_vp")); /* WINESKIN */
 }
 
 static void shader_glsl_init_ps_uniform_locations(const struct wined3d_gl_info *gl_info,
@@ -15548,22 +15820,34 @@ static void shader_glsl_load_level_counts(const struct wined3d_context_gl *conte
  * without a pixel shader (Direct3D 10's depth-only draws). macOS's core
  * profile fails every draw of a program that has no fragment shader with
  * GL_INVALID_OPERATION ("Program does not contain fragment shader"), which
- * leaves depth prepasses and shadow maps empty. */
+ * leaves depth prepasses and shadow maps empty. With "depth_bias", one that
+ * writes only the biased depth (shader_glsl_generate_depth_bias_write()). */
 static GLuint shader_glsl_get_empty_fragment_shader(struct shader_glsl_priv *priv,
-        const struct wined3d_gl_info *gl_info)
+        const struct wined3d_gl_info *gl_info, bool depth_bias)
 {
+    GLuint *id = depth_bias ? &priv->empty_depth_bias_ps_id : &priv->empty_ps_id;
     struct wined3d_string_buffer *buffer;
 
-    if (priv->empty_ps_id)
-        return priv->empty_ps_id;
+    if (*id)
+        return *id;
 
     buffer = string_buffer_get(&priv->string_buffers);
     shader_glsl_add_version_declaration(buffer, gl_info);
-    shader_addline(buffer, "void main()\n{\n}\n");
-    priv->empty_ps_id = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
-    shader_glsl_compile(gl_info, priv->empty_ps_id, buffer->buffer);
+    if (depth_bias)
+    {
+        shader_addline(buffer, "flat in vec3 wined3d_depth_bias_ps;\n");
+        shader_addline(buffer, "void main()\n{\n");
+        shader_glsl_generate_depth_bias_write(buffer);
+        shader_addline(buffer, "}\n");
+    }
+    else
+    {
+        shader_addline(buffer, "void main()\n{\n}\n");
+    }
+    *id = GL_EXTCALL(glCreateShader(GL_FRAGMENT_SHADER));
+    shader_glsl_compile(gl_info, *id, buffer->buffer);
     string_buffer_release(&priv->string_buffers, buffer);
-    return priv->empty_ps_id;
+    return *id;
 }
 
 /* Context activation is done by the caller. */
@@ -15884,7 +16168,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     /* WINESKIN: see shader_glsl_get_empty_fragment_shader(). */
     else if (!gl_info->supported[WINED3D_GL_LEGACY_CONTEXT] && (vs_id || gs_id || ds_id))
     {
-        GL_EXTCALL(glAttachShader(program_id, shader_glsl_get_empty_fragment_shader(priv, gl_info)));
+        GL_EXTCALL(glAttachShader(program_id,
+                shader_glsl_get_empty_fragment_shader(priv, gl_info, context_gl->depth_bias_gs)));
         checkGLcall("glAttachShader");
     }
 
@@ -15936,7 +16221,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         const struct wined3d_rendertarget_view *view = state->fb.render_targets[0]
                 ? state->fb.render_targets[0] : state->fb.depth_stencil;
 
-        wined3d_shader_precompile_program(vs_id, gs_id, ps_id ? ps_id : priv->empty_ps_id, reorder_shader_id,
+        wined3d_shader_precompile_program(vs_id, gs_id, ps_id ? ps_id
+                : context_gl->depth_bias_gs ? priv->empty_depth_bias_ps_id : priv->empty_ps_id, reorder_shader_id,
                 view ? view->resource->multisample_type : 0, state->primitive_type);
     }
     /* WINESKIN */
@@ -16077,7 +16363,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
 
     if (gshader)
     {
-        if (entry->gs.pos_fixup_location != -1 || entry->gs.tir_viewport_location != -1) /* WINESKIN */
+        if (entry->gs.pos_fixup_location != -1 || entry->gs.tir_viewport_location != -1 /* WINESKIN */
+                || entry->gs.depth_bias_location != -1)
             entry->constant_update_mask |= WINED3D_SHADER_CONST_POS_FIXUP;
 
         shader_glsl_load_program_resources(context_gl, priv, program_id, gshader);

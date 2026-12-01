@@ -234,6 +234,7 @@ struct wined3d_d3d_info
     uint32_t logic_op : 1; /* WINESKIN: output-merger logic operations */
     uint32_t tir_gs : 1; /* WINESKIN: target-independent rasterization, see wined3d_state_forced_samples(). */
     uint32_t uav_only_forced_samples : 1; /* WINESKIN: see wined3d_state_forced_samples(). */
+    uint32_t depth_bias_gs : 1; /* WINESKIN: see wined3d_state_clamps_depth_bias(). */
     uint32_t forced_sample_count_one : 1; /* WINESKIN: see state_multisample(). */
     /* WINESKIN: the graphics stages other than the pixel stage whose shaders' stores and atomics on unordered
      * access views take effect, as a mask of shader types (wined3d_device_get_uav_shader_stages()). */
@@ -1606,7 +1607,10 @@ struct ps_compile_args
     /* WINESKIN: the shader adds its covered samples to the active occlusion query's counter
      * (wined3d_context_gl.nvfp_query). */
     DWORD nvfp_query : 1;
-    DWORD padding : 5;
+    /* WINESKIN: the shader adds the geometry shader's depth bias to the
+     * fragment's depth (wined3d_state_depth_bias_gs()). */
+    DWORD depth_bias : 1;
+    DWORD padding : 4;
     /* WINESKIN: for a shader with more samplers than the stage has texture
      * units, 1 + the sampler map entry each entry shares a unit with (itself
      * when it has its own); zeroes otherwise. */
@@ -1664,10 +1668,10 @@ struct gs_compile_args
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
     uint32_t layer_pass; /* WINESKIN: replay a nonzero-mip layered draw one layer at a time. */
     uint32_t forced_samples; /* WINESKIN: see wined3d_state_forced_samples(). */
+    uint32_t depth_bias; /* WINESKIN: see wined3d_state_depth_bias_gs(). */
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
-     * translation needs (wined3d_context_gl.gs_nvfp_shadow_mask); after a zero word, so that the
+     * translation needs (wined3d_context_gl.gs_nvfp_shadow_mask); at an offset of 32 bytes, so that the
      * structure, which variants are compared by, has no padding. */
-    uint32_t nvfp_padding;
     uint64_t nvfp_shadow_mask;
 };
 
@@ -4630,8 +4634,8 @@ struct wined3d_shader
      * application binds no geometry shader (wined3d_cs_exec_set_shader). */
     struct wined3d_shader *layer_gs;
     /* WINESKIN: the geometry shader without a function that a vertex or domain
-     * shader without a layer_gs gets for target-independent rasterization
-     * (wined3d_shader_get_tir_gs()). */
+     * shader without a layer_gs gets for target-independent rasterization and
+     * for a clamped depth bias (wined3d_shader_get_tir_gs()). */
     struct wined3d_shader *tir_gs;
 
     union
@@ -4659,6 +4663,8 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
 bool wined3d_state_uses_coverage_test(const struct wined3d_state *state);
 unsigned int wined3d_state_forced_samples(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 struct wined3d_shader *wined3d_shader_get_tir_gs(struct wined3d_shader *shader);
+bool wined3d_state_clamps_depth_bias(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
+bool wined3d_state_depth_bias_gs(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 /* WINESKIN */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,

@@ -1313,9 +1313,9 @@ static enum wined3d_feature_level feature_level_from_caps(const struct wined3d_g
     shader_model = min(shader_model, max(shader_caps->hs_version, 4));
     shader_model = min(shader_model, max(shader_caps->ds_version, 4));
 
-    /* WINESKIN: macOS has no polygon offset clamp; depth bias clamping is
-     * ignored there (depth_bias in ffp_gl.c) rather than capping the feature
-     * level at 9_3. */
+    /* WINESKIN: macOS has no polygon offset clamp; a geometry shader clamps
+     * the depth bias there (wined3d_state_clamps_depth_bias()) rather than the
+     * feature level being capped at 9_3. */
     if (gl_info->supported[WINED3D_GL_VERSION_3_2]
             // && gl_info->supported[ARB_POLYGON_OFFSET_CLAMP] (WINESKIN)
             && gl_info->supported[ARB_SAMPLER_OBJECTS])
@@ -5086,6 +5086,11 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
      * coverage arithmetic needs GLSL 4.00. WINESKIN_NO_TIR=1 turns it off. */
     d3d_info->tir_gs = shader_caps.gs_version >= 4 && !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT]
             && gl_info->glsl_version >= MAKEDWORD_VERSION(4, 0) && !getenv("WINESKIN_NO_TIR");
+    /* WINESKIN: see wined3d_state_clamps_depth_bias(). WINESKIN_NO_DEPTH_BIAS_GS=1 turns it off (the polygon
+     * offset applies the bias unclamped). */
+    d3d_info->depth_bias_gs = shader_caps.gs_version >= 4 && !gl_info->supported[WINED3D_GL_LEGACY_CONTEXT]
+            && !gl_info->supported[ARB_POLYGON_OFFSET_CLAMP] && gl_info->glsl_version >= MAKEDWORD_VERSION(3, 30)
+            && !getenv("WINESKIN_NO_DEPTH_BIAS_GS");
     d3d_info->uav_store_targets = !gl_info->supported[ARB_SHADER_IMAGE_LOAD_STORE]; /* WINESKIN */
     d3d_info->viewport_array_index_any_shader = gl_info->supported[ARB_SHADER_VIEWPORT_LAYER_ARRAY]
             || d3d_info->layer_gs;

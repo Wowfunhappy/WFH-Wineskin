@@ -3273,7 +3273,7 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     init_interpolation_compile_args(args->interpolation_mode, pixel_shader, context->d3d_info);
     args->layer_pass = false; /* WINESKIN: see gs_compile_args.layer_pass. */
     args->forced_samples = wined3d_state_forced_samples(state, context->d3d_info); /* WINESKIN */
-    args->nvfp_padding = 0; /* WINESKIN */
+    args->depth_bias = wined3d_state_depth_bias_gs(state, context->d3d_info); /* WINESKIN */
     args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.gs_nvfp_shadow_mask */
 }
 
@@ -3523,7 +3523,8 @@ unsigned int wined3d_state_forced_samples(const struct wined3d_state *state, con
 
 /* WINESKIN: the geometry shader without a function that carries a vertex or
  * domain shader's primitives for target-independent rasterization
- * (wined3d_state_forced_samples()): its layer_gs if it has one, otherwise a
+ * (wined3d_state_forced_samples()) and for a clamped depth bias
+ * (wined3d_state_clamps_depth_bias()): its layer_gs if it has one, otherwise a
  * shader made the first time it is needed, on the command stream, from the
  * shader's own bytecode. */
 struct wined3d_shader *wined3d_shader_get_tir_gs(struct wined3d_shader *shader)
@@ -3554,6 +3555,88 @@ struct wined3d_shader *wined3d_shader_get_tir_gs(struct wined3d_shader *shader)
 
     TRACE("Created geometry shader %p for target-independent rasterization of shader %p.\n", object, shader);
     return shader->tir_gs = object;
+}
+
+/* WINESKIN: Direct3D 10 and later clamp each primitive's depth bias to the
+ * rasterizer state's DepthBiasClamp; OpenGL 4.1 has no polygon offset clamp.
+ * While the clamp can change the bias of a draw of triangles, a geometry
+ * shader computes the bias of each triangle in window space as Direct3D does,
+ * clamps it and passes it flat to the pixel shader, and the pixel shader adds
+ * it to the fragment's depth; the polygon offset is off for those draws
+ * (shader_glsl_generate_depth_bias_function(), depthbias() in ffp_gl.c).
+ * Without a geometry shader of the application's, that geometry shader is the
+ * one without a function of the last shader before it
+ * (wined3d_shader_get_tir_gs()); an application's geometry shader that emits
+ * triangles, without stream output, emits each of them as a triangle of its
+ * own, within OpenGL's least limits (256 vertices, 1024 components), and one
+ * beyond them keeps the polygon offset, unclamped. The clamp can change the
+ * bias when it has the sign of the depth bias or of the slope-scaled depth
+ * bias; otherwise the polygon offset, which computes the same bias, applies
+ * it. Lines and points have no depth bias in Direct3D, and the polygon offset
+ * leaves them as they are. A draw without a depth buffer, whose depth nothing
+ * keeps, and one whose pixel shader has unordered access views keep the
+ * polygon offset too: the NVIDIA fast path's translation of such a shader
+ * replaces its whole program, which then writes no depth. */
+bool wined3d_state_clamps_depth_bias(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info)
+{
+    const struct wined3d_shader *hs = state->shader[WINED3D_SHADER_TYPE_HULL], *gs = state->app_geometry_shader;
+    const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_rasterizer_state *r = state->rasterizer_state;
+    unsigned int vertices, components;
+
+    if (!d3d_info->depth_bias_gs || !r || (d3d_info->wined3d_creation_flags & WINED3D_LEGACY_DEPTH_BIAS))
+        return false;
+    if (r->desc.depth_bias_clamp > 0.0f)
+    {
+        if (!(r->desc.depth_bias > 0.0f) && !(r->desc.scale_bias > 0.0f))
+            return false;
+    }
+    else if (r->desc.depth_bias_clamp < 0.0f)
+    {
+        if (!(r->desc.depth_bias < 0.0f) && !(r->desc.scale_bias < 0.0f))
+            return false;
+    }
+    else
+    {
+        return false;
+    }
+    if (!state->fb.depth_stencil || (ps && ps->reg_maps.uav_mask))
+        return false;
+
+    if (gs)
+    {
+        if (!gs->function || gs->u.gs.so_desc || (gs->u.gs.output_type != WINED3D_PT_TRIANGLESTRIP
+                && gs->u.gs.output_type != WINED3D_PT_TRIANGLELIST))
+            return false;
+        vertices = gs->u.gs.vertices_out * 3;
+        components = 4 * wined3d_popcount(gs->reg_maps.output_registers) + 10;
+        return vertices <= 256 && vertices * components <= 1024;
+    }
+    if (hs)
+        return hs->u.hs.tessellator_output_primitive == WINED3D_TESSELLATOR_OUTPUT_TRIANGLE_CW
+                || hs->u.hs.tessellator_output_primitive == WINED3D_TESSELLATOR_OUTPUT_TRIANGLE_CCW;
+    switch (state->primitive_type)
+    {
+        case WINED3D_PT_POINTLIST:
+        case WINED3D_PT_LINELIST:
+        case WINED3D_PT_LINESTRIP:
+        case WINED3D_PT_LINELIST_ADJ:
+        case WINED3D_PT_LINESTRIP_ADJ:
+            return false;
+        default:
+            return true;
+    }
+}
+
+/* WINESKIN: whether the draw's geometry shader clamps the depth bias
+ * (wined3d_state_clamps_depth_bias()): the application's, or the one without
+ * a function that the command stream binds without it. */
+bool wined3d_state_depth_bias_gs(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info)
+{
+    const struct wined3d_shader *gs = state->shader[WINED3D_SHADER_TYPE_GEOMETRY];
+
+    return gs && !gs->u.gs.so_desc && (gs->function || !state->app_geometry_shader)
+            && wined3d_state_clamps_depth_bias(state, d3d_info);
 }
 
 void find_ps_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
@@ -3775,6 +3858,8 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
             && state->rasterizer_state->desc.forced_sample_count == 1;
     args->primitive_id = shader->reg_maps.primitive_id_input && (!state->shader[WINED3D_SHADER_TYPE_GEOMETRY]
             || !state->shader[WINED3D_SHADER_TYPE_GEOMETRY]->function); /* WINESKIN */
+    /* WINESKIN: a depth the shader writes replaces the biased one. */
+    args->depth_bias = !shader->u.ps.depth_output && wined3d_state_depth_bias_gs(state, d3d_info);
 }
 
 static HRESULT pixel_shader_init(struct wined3d_shader *shader, struct wined3d_device *device,

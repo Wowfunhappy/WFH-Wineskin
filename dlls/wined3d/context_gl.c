@@ -4685,6 +4685,15 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         context_gl->ps_gs_function = !context_gl->ps_gs_function;
         context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
     }
+    /* WINESKIN: the geometry and pixel shader variants and the polygon offset
+     * follow whether the geometry shader clamps the depth bias
+     * (wined3d_state_depth_bias_gs()). */
+    if (wined3d_state_depth_bias_gs(state, context->d3d_info) != context_gl->depth_bias_gs)
+    {
+        context_gl->depth_bias_gs = !context_gl->depth_bias_gs;
+        context->shader_update_mask |= (1u << WINED3D_SHADER_TYPE_PIXEL) | (1u << WINED3D_SHADER_TYPE_GEOMETRY);
+        context_invalidate_state(context, STATE_RASTERIZER);
+    }
 
     for (i = 0, base = 0; i < ARRAY_SIZE(context->dirty_graphics_states); ++i)
     {
