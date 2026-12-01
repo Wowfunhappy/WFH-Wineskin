@@ -967,9 +967,9 @@ static void nvfp_parse_bindings(const char *header, struct nvfp_bindings *b)
  * shader_glsl_nvfp_translate_ds()). */
 #define NVFP_VAR_TAG(k) (0x7a5e0001u | ((unsigned int)(k) << 8))
 #define NVFP_PATCH_TAG(k) (0x7a5e2001u | ((unsigned int)(k) << 8))
-/* A fragment program's inputs at a forced sample count, @NVFPTIR<k>@, which
- * the carrier tags with NVFP_TIR_TAG(k) (glsl_shader.c,
- * shader_glsl_nvfp_tir_coverage()). */
+/* A fragment program's inputs at a forced sample count, @NVFPTIR<0-2>@, and
+ * its depth bias, @NVFPTIR3@, which the carrier tags with NVFP_TIR_TAG(k)
+ * (glsl_shader.c, shader_glsl_nvfp_tir_coverage(), shader_glsl_nvfp_translate()). */
 #define NVFP_TIR_TAG(k) (0x7a5ec001u | ((unsigned int)(k) << 8))
 
 static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *out, size_t out_size,
@@ -1293,7 +1293,7 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
         return nvfp_resolve_varying(header, NVFP_VAR_TAG(location), out, out_size, input_prefix);
     if (sscanf(buf, "NVFPPATCH%u%n", &location, &n) == 1 && (size_t)n == toklen)
         return nvfp_resolve_varying(header, NVFP_PATCH_TAG(location), out, out_size, "primitive");
-    if (sscanf(buf, "NVFPTIR%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 3)
+    if (sscanf(buf, "NVFPTIR%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 4)
         return nvfp_resolve_varying(header, NVFP_TIR_TAG(location), out, out_size, "fragment");
     if (sscanf(buf, "NVFPGSIN%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
         return nvfp_resolve_gs_input(header, i, NVFP_VAR_TAG(location), out, out_size);

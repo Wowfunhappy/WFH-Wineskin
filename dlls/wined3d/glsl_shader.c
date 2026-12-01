@@ -7400,6 +7400,9 @@ static bool shader_glsl_nvfp_inputs(const struct wined3d_gl_info *gl_info, const
                 shader_addline(prologue, "MOV.F NVI%u%s, fragment.position;\n", r, mask);
                 if (e->mask & WINED3DSP_WRITEMASK_3)
                     shader_addline(prologue, "RCP.F NVI%u.w, fragment.position.w;\n", r);
+                /* WINESKIN: the position has the depth bias too (shader_glsl_nvfp_translate()). */
+                if (args->depth_bias && (e->mask & WINED3DSP_WRITEMASK_2))
+                    shader_addline(prologue, "ADD.F NVI%u.z, NVI%u.z, NVDB.x;\n", r, r);
                 shader_addline(keep, "nvfp_keep ^= floatBitsToUint(gl_FragCoord);\n");
             }
             else if (args->pointsprite && shader_match_semantic(e->semantic_name, WINED3D_DECL_USAGE_TEXCOORD))
@@ -7745,7 +7748,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     if (reg_maps->shader_version.major < 4 || args->vp_mode != WINED3D_VP_MODE_SHADER
             || !shader_glsl_use_interface_blocks(gl_info) || args->srgb_correction || args->rt_alpha_swizzle
             || args->alpha_test_func + 1 != WINED3D_CMP_ALWAYS || args->coverage_test
-            || reg_maps->sample_mask || reg_maps->stencil_ref || args->depth_bias)
+            || reg_maps->sample_mask || reg_maps->stencil_ref)
         return NULL;
     if (!(program = calloc(1, sizeof(*program))))
         return NULL;
@@ -7806,6 +7809,18 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     shader_glsl_nvfp_keep_resources(keep, reg_maps, program);
     if (args->forced_samples)
         shader_glsl_nvfp_tir_coverage(&prologue, keep, args->forced_samples);
+    /* The geometry shader's depth bias (ps_compile_args.depth_bias): the
+     * depth shader_glsl_generate_depth_bias_write() writes, from the bias and
+     * depth range in NVDB.xyz, which the carrier tags with
+     * NVFP_GLSL_TIR_TAG(3) (nv_fastpath.c, @NVFPTIR3@). */
+    if (args->depth_bias)
+    {
+        shader_addline(keep, "nvfp_keep.xyz ^= floatBitsToUint(wined3d_depth_bias_ps) * 0x%08xu;\n",
+                NVFP_GLSL_TIR_TAG(3));
+        shader_addline(&prologue, "TEMP NVDB;\nMOV.U NVDB, {0, 0, 0, 0};\nMOV.U NVDB.xyz, @NVFPTIR3@;\n"
+                "ADD.F NVDB.w, fragment.position.z, NVDB.x;\nMAX.F NVDB.w, NVDB.w, NVDB.y;\n"
+                "MIN.F result.depth.z, NVDB.w, NVDB.z;\n");
+    }
     if (!shader_glsl_nvfp_inputs(gl_info, shader, args, program->uses.input_mask, &prologue, keep))
     {
         TRACE_(d3d_nvfp)("pixel shader %p: an input the translation doesn't form.\n", shader);

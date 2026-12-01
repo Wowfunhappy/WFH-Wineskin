@@ -3573,14 +3573,15 @@ struct wined3d_shader *wined3d_shader_get_tir_gs(struct wined3d_shader *shader)
  * bias when it has the sign of the depth bias or of the slope-scaled depth
  * bias; otherwise the polygon offset, which computes the same bias, applies
  * it. Lines and points have no depth bias in Direct3D, and the polygon offset
- * leaves them as they are. A draw without a depth buffer, whose depth nothing
- * keeps, and one whose pixel shader has unordered access views keep the
- * polygon offset too: the NVIDIA fast path's translation of such a shader
- * replaces its whole program, which then writes no depth. */
+ * leaves them as they are. A pixel shader that the NVIDIA fast path
+ * translates applies the bias in its translation (shader_glsl_nvfp_translate()).
+ * A draw without a depth buffer keeps the polygon offset: no depth it writes
+ * is kept, and the bias reaches only the pixel shader's position input. An
+ * application's geometry shader with unordered access views keeps it too: the
+ * fast path's translation of such a shader emits its primitives as they are. */
 bool wined3d_state_clamps_depth_bias(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info)
 {
     const struct wined3d_shader *hs = state->shader[WINED3D_SHADER_TYPE_HULL], *gs = state->app_geometry_shader;
-    const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
     const struct wined3d_rasterizer_state *r = state->rasterizer_state;
     unsigned int vertices, components;
 
@@ -3600,12 +3601,13 @@ bool wined3d_state_clamps_depth_bias(const struct wined3d_state *state, const st
     {
         return false;
     }
-    if (!state->fb.depth_stencil || (ps && ps->reg_maps.uav_mask))
+    if (!state->fb.depth_stencil)
         return false;
 
     if (gs)
     {
-        if (!gs->function || gs->u.gs.so_desc || (gs->u.gs.output_type != WINED3D_PT_TRIANGLESTRIP
+        if (!gs->function || gs->u.gs.so_desc || gs->reg_maps.uav_mask
+                || (gs->u.gs.output_type != WINED3D_PT_TRIANGLESTRIP
                 && gs->u.gs.output_type != WINED3D_PT_TRIANGLELIST))
             return false;
         vertices = gs->u.gs.vertices_out * 3;

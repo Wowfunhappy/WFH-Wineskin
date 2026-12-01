@@ -1965,8 +1965,7 @@ static void wined3d_cs_exec_set_shader(struct wined3d_cs *cs, const void *data)
 
     if (op->type == WINED3D_SHADER_TYPE_GEOMETRY)
         cs->state.app_geometry_shader = op->shader;
-    /* WINESKIN: the geometry shader follows the pixel shader too (wined3d_state_clamps_depth_bias()). */
-    if (op->type != WINED3D_SHADER_TYPE_COMPUTE)
+    if (op->type != WINED3D_SHADER_TYPE_PIXEL && op->type != WINED3D_SHADER_TYPE_COMPUTE)
         wined3d_cs_select_geometry_shader(cs);
 }
 
