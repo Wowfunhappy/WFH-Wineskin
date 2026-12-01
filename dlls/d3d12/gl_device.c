@@ -351,6 +351,31 @@ static HRESULT STDMETHODCALLTYPE gl_device_CreateCommandList(ID3D12Device9 *ifac
             command_allocator, initial_pipeline_state, riid, command_list));
 }
 
+/* The formats every feature level 11_0 device stores to through typed UAVs. */
+static BOOL typed_uav_store_format(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+        case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_SINT:
+        case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SNORM:
+        case DXGI_FORMAT_R16_SINT:
+        case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_SINT:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
 /* Reports what this frontend does, whatever the Direct3D 11 device under it
  * could do: feature level 11_0, shader models up to 6.5, resource binding tier
  * 1 and heap tier 2, the sample counts of the Direct3D 11 device, and the
@@ -463,17 +488,36 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
                 if (native & D3D11_FORMAT_SUPPORT_TEXTURE2D)
                 {
                     data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+                    if (native & D3D11_FORMAT_SUPPORT_TEXTURE1D) data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D;
+                    /* Multisample render targets, loads and resolves (ResolveSubresource, gl_resource.c). */
+                    if (native & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+                        data->Support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
+                    if (native & D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD) data->Support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+                    if (!depth && !integer && (native & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE))
+                        data->Support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
                     if (depth)
                     {
                         if (native & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL) data->Support1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL;
+                        if (native & D3D11_FORMAT_SUPPORT_TEXTURECUBE) data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURECUBE;
+                        if (native & D3D11_FORMAT_SUPPORT_MIP) data->Support1 |= D3D12_FORMAT_SUPPORT1_MIP;
                     }
                     else
                     {
+                        if (native & D3D11_FORMAT_SUPPORT_TEXTURE3D) data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE3D;
                         if (native & D3D11_FORMAT_SUPPORT_SHADER_LOAD) data->Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
                         if (native & D3D11_FORMAT_SUPPORT_MIP) data->Support1 |= D3D12_FORMAT_SUPPORT1_MIP;
                         if (native & D3D11_FORMAT_SUPPORT_TEXTURECUBE) data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURECUBE;
                         if (!integer && (native & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE))
                             data->Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+                        if (!integer && (native & D3D11_FORMAT_SUPPORT_SHADER_GATHER))
+                            data->Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
+                        /* Texture UAVs of 1D, 2D, 2D array and 3D views (gl_resource.c). */
+                        if (typed_uav_store_format(data->Format)
+                                && (native & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
+                        {
+                            data->Support1 |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+                            data->Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+                        }
                         if (!compressed && (native & D3D11_FORMAT_SUPPORT_RENDER_TARGET))
                         {
                             data->Support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
