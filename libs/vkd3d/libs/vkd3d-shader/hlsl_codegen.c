@@ -663,6 +663,7 @@ static void prepend_input_copy_recurse(struct hlsl_ctx *ctx, struct list *semant
 
     if (type->class == HLSL_CLASS_ARRAY || type->class == HLSL_CLASS_STRUCT)
     {
+        const uint32_t first_semantic_index = semantic->index;
         struct hlsl_struct_field *field;
 
         for (i = 0; i < hlsl_type_element_count(type); ++i)
@@ -684,7 +685,12 @@ static void prepend_input_copy_recurse(struct hlsl_ctx *ctx, struct list *semant
                 force_align = true;
 
                 if (hlsl_type_is_primitive_array(type))
+                {
                     prim_index = i;
+                    /* WINESKIN: every vertex has the same semantics, also when
+                     * the array itself has one ("triangle float4 v[3] : SV_Position"). */
+                    semantic->index = first_semantic_index;
+                }
 
                 prepend_input_copy_recurse(ctx, semantic_vars, block, prim_index,
                         &child, element_modifiers, semantic, force_align, loc);
