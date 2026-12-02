@@ -1507,6 +1507,16 @@ HRESULT CDECL wined3d_swapchain_get_max_frame_latency(struct wined3d_swapchain *
     return WINED3D_OK;
 }
 
+/* WINESKIN: for a frame the application waited for and that is not presented (its window is minimized): the next wait
+ * for the frame latency object succeeds, as after a present. */
+void CDECL wined3d_swapchain_release_frame_latency(struct wined3d_swapchain *swapchain)
+{
+    TRACE("swapchain %p.\n", swapchain);
+
+    if (swapchain->state.desc.flags & WINED3D_SWAPCHAIN_FRAME_LATENCY_WAITABLE_OBJECT)
+        ReleaseSemaphore(swapchain->frame_latency_semaphore, 1, NULL);
+}
+
 HANDLE CDECL wined3d_swapchain_get_frame_latency_waitable_object(struct wined3d_swapchain *swapchain)
 {
     HANDLE handle;

@@ -335,7 +335,13 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
     }
 
     if (IsIconic(d3d11_swapchain_get_hwnd(swapchain)))
+    {
+        /* WINESKIN: an application waits for the frame latency object before each frame, and for its
+         * next one after this too. */
+        if (!(flags & DXGI_PRESENT_TEST))
+            wined3d_swapchain_release_frame_latency(swapchain->wined3d_swapchain);
         return DXGI_STATUS_OCCLUDED;
+    }
 
     if (flags & ~(DXGI_PRESENT_TEST | DXGI_PRESENT_ALLOW_TEARING))
         FIXME("Unimplemented flags %#x.\n", flags);
