@@ -124,13 +124,25 @@ enum wined3d_cl_arg_type
      * whose first UINT32 is a byte offset in that buffer, to which the copy's
      * position is added. */
     WINED3D_CL_ARG_HOST_DATA,
-    /* WINESKIN: like WINED3D_CL_ARG_GL_TEXTURE, but the kernel gets a buffer of the image's texels as
-     * 32-bit words (an image of a 4-byte format): OpenCL 1.2 has no image atomics, and a kernel's
-     * atomics on a texture view are atomics on that buffer (glsl_cl.h). The image is copied into the
-     * buffer before the kernel runs unless data[0] is 1 (nothing changed the image since the last
-     * kernel that had its words), and back once the kernels of the batch that use the words have
-     * run, or before a kernel uses the image itself. */
+    /* WINESKIN: like WINED3D_CL_ARG_GL_TEXTURE, but the kernel gets a buffer of the image's texels.
+     * OpenCL 1.2 has no image atomics, and no image a kernel reads its own writes from: a kernel's
+     * atomics on a texture view are atomics on that buffer, and so are the loads and stores of a view
+     * it loads from after storing to it (glsl_cl.h). data: struct wined3d_cl_texture_words. The
+     * argument after it is the view's information, whose s6 gets the texels' format
+     * (WINED3D_CL_FORMAT_*). The image is copied into the buffer before the kernel runs unless the
+     * buffer holds its contents, and back once the kernels of the batch that use the buffer have run,
+     * or before a kernel uses the image itself. */
     WINED3D_CL_ARG_GL_TEXTURE_WORDS,
+};
+
+/* WINESKIN: the texture's content serial before the dispatch (the buffer holds the image's contents when
+ * that is what the last dispatch that had the buffer left) and after it, and whether the kernel needs
+ * 4-byte texels, for atomics. */
+struct wined3d_cl_texture_words
+{
+    UINT32 serial_before;
+    UINT32 serial_after;
+    UINT32 atomic;
 };
 
 enum wined3d_cl_image_dim
@@ -152,6 +164,19 @@ enum wined3d_cl_channel
     WINED3D_CL_CHANNEL_UINT,
     WINED3D_CL_CHANNEL_DEPTH,
 };
+
+/* The element format of a typed buffer view, or of the texels of a WINED3D_CL_ARG_GL_TEXTURE_WORDS
+ * buffer, as kernels decode it: the component count less one, with these. */
+#define WINED3D_CL_FORMAT_8      (0u << 2)
+#define WINED3D_CL_FORMAT_16     (1u << 2)
+#define WINED3D_CL_FORMAT_32     (2u << 2)
+#define WINED3D_CL_FORMAT_PACKED (3u << 2) /* component count 1: 10-10-10-2, 2: 11-11-10 float */
+#define WINED3D_CL_FORMAT_UNORM  (0u << 4)
+#define WINED3D_CL_FORMAT_SNORM  (1u << 4)
+#define WINED3D_CL_FORMAT_UINT   (2u << 4)
+#define WINED3D_CL_FORMAT_SINT   (3u << 4)
+#define WINED3D_CL_FORMAT_FLOAT  (4u << 4)
+#define WINED3D_CL_FORMAT_BGRA   (1u << 7)
 
 struct wined3d_cl_sampler_desc
 {

@@ -17812,7 +17812,9 @@ static struct vsir_operand *sm5_indexed_descriptor(struct vkd3d_shader_instructi
 /* Shader model 5.0 names descriptors only by constant registers. An instruction that indexes a descriptor
  * array with a register runs once for each element instead, under a test of the index:
  *     mov t.x, index; ieq c.x, t.x, l(0); if_nz c.x; <instruction on element 0>; endif; ieq c.x, t.x, l(1); ...
- * The index is copied first, as the instruction may overwrite the register it came from. */
+ * The index is copied first, as the instruction may overwrite the register it came from. The index register
+ * counts from the constant part of the operand's register index, which can be below the range's first
+ * register: DXIL has the whole index in the register. */
 static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *program,
         const struct sm5_descriptor_remap *remaps, size_t remap_count,
         struct vkd3d_shader_message_context *message_context)
@@ -17831,8 +17833,7 @@ static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *prog
             continue;
         for (i = 0, remap = NULL; i < remap_count; ++i)
         {
-            if (remaps[i].type == reg->type && reg->idx[1].offset >= remaps[i].base
-                    && reg->idx[1].offset < remaps[i].base + remaps[i].count)
+            if (remaps[i].type == reg->type && remaps[i].range_id == reg->idx[0].offset)
             {
                 remap = &remaps[i];
                 break;
@@ -17841,8 +17842,8 @@ static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *prog
         if (!remap)
         {
             vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
-                    "Indexed descriptor register %u of type %#x is outside every declared range.",
-                    reg->idx[1].offset, reg->type);
+                    "Indexed descriptor of type %#x is in range %u, which is not declared.",
+                    reg->type, reg->idx[0].offset);
             return VKD3D_ERROR_INVALID_SHADER;
         }
         if (index_temp == ~0u)

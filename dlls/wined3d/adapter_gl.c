@@ -3189,6 +3189,12 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_GEOMETRY_UNIFORM_COMPONENTS, &gl_max); /* WINESKIN */
         gl_info->limits.glsl_gs_float_constants = gl_max / 4;
         TRACE("Max geometry float constants: %u.\n", gl_info->limits.glsl_gs_float_constants);
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_GEOMETRY_OUTPUT_VERTICES, &gl_max); /* WINESKIN */
+        gl_info->limits.gs_output_vertices = gl_max;
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS, &gl_max); /* WINESKIN */
+        gl_info->limits.gs_total_output_components = gl_max;
+        TRACE("Max geometry output vertices: %u, components: %u.\n",
+                gl_info->limits.gs_output_vertices, gl_info->limits.gs_total_output_components);
     }
     if (gl_info->supported[ARB_FRAGMENT_SHADER])
     {

@@ -403,9 +403,14 @@ static void gl_blend_from_d3d_alpha_swizzle(GLenum *src_blend, GLenum *dst_blend
     }
 }
 
-/* WINESKIN: an alpha-swizzled target's channel takes the alpha write mask. */
-static unsigned int blend_writemask(unsigned int mask, const struct wined3d_rendertarget_view *rtv)
+/* WINESKIN: an alpha-swizzled target's channel takes the alpha write mask, and
+ * a draw whose draw buffer only makes its pixel shader run
+ * (wined3d_context_gl.ps_nvfp_masked_rt) writes none. */
+static unsigned int blend_writemask(const struct wined3d_context *context, unsigned int mask,
+        const struct wined3d_rendertarget_view *rtv)
 {
+    if (wined3d_context_gl_const(context)->ps_nvfp_masked_rt)
+        return 0;
     if (!wined3d_rendertarget_view_alpha_swizzle(rtv))
         return mask;
     return mask & WINED3DCOLORWRITEENABLE_ALPHA ? 0xf : 0;
@@ -470,7 +475,7 @@ static void blend_alpha_swizzle_targets(struct wined3d_context *context, const s
         if (!(rtv = state->fb.render_targets[i]))
             continue;
         if (!funcs)
-            set_color_mask(gl_info, i, blend_writemask(mask, rtv));
+            set_color_mask(gl_info, i, blend_writemask(context, mask, rtv));
         else if (is_blend_enabled(context, state, 0))
             blend_target(gl_info, i, &b->desc.rt[0], rtv);
     }
@@ -535,7 +540,7 @@ static void blend(struct wined3d_context *context, const struct wined3d_state *s
         WARN("Independent blend is not supported by this GL implementation.\n");
 
     mask = b ? b->desc.rt[0].writemask : 0xf;
-    mask = blend_writemask(mask, state->fb.render_targets[0]); /* WINESKIN */
+    mask = blend_writemask(context, mask, state->fb.render_targets[0]); /* WINESKIN */
 
     gl_info->gl_ops.gl.p_glColorMask(mask & WINED3DCOLORWRITEENABLE_RED ? GL_TRUE : GL_FALSE,
             mask & WINED3DCOLORWRITEENABLE_GREEN ? GL_TRUE : GL_FALSE,
@@ -661,7 +666,7 @@ static void blend_db2(struct wined3d_context *context, const struct wined3d_stat
     {
         /* WINESKIN: upstream's mask:
         set_color_mask(gl_info, i, b->desc.rt[i].writemask); */
-        set_color_mask(gl_info, i, blend_writemask(b->desc.rt[i].writemask, state->fb.render_targets[i]));
+        set_color_mask(gl_info, i, blend_writemask(context, b->desc.rt[i].writemask, state->fb.render_targets[i]));
 
         if (!is_blend_enabled(context, state, i))
         {
@@ -717,7 +722,7 @@ static void blend_dbb(struct wined3d_context *context, const struct wined3d_stat
 
         /* WINESKIN: upstream's mask:
         set_color_mask(gl_info, i, b->desc.rt[i].writemask); */
-        set_color_mask(gl_info, i, blend_writemask(b->desc.rt[i].writemask, state->fb.render_targets[i]));
+        set_color_mask(gl_info, i, blend_writemask(context, b->desc.rt[i].writemask, state->fb.render_targets[i]));
 
         if (!is_blend_enabled(context, state, i))
         {

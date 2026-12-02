@@ -1317,6 +1317,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
     struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
     const struct wined3d_shader_frontend *fe = shader->frontend;
     unsigned int cur_loop_depth = 0, max_loop_depth = 0;
+    /* WINESKIN: the typed views stored to so far, and those loaded from in the current outermost loop. */
+    uint64_t uav_stored = 0, uav_loop_loaded = 0;
     struct wined3d_shader_version shader_version;
     struct wined3d_shader_phase *phase = NULL;
     const DWORD *ptr, *prev_ins, *current_ins;
@@ -2009,6 +2011,23 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                     if ((WINED3DSIH_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_ATOMIC_XOR)
                             || (WINED3DSIH_IMM_ATOMIC_AND <= ins.handler_idx && ins.handler_idx <= WINED3DSIH_IMM_ATOMIC_XOR))
                         reg_maps->uav_atomic_mask |= (uint64_t)1 << reg->idx[0].offset;
+                    else if (ins.handler_idx == WINED3DSIH_LD_UAV_TYPED
+                            && reg_maps->uav_resource_info[reg->idx[0].offset].type > WINED3D_SHADER_RESOURCE_BUFFER)
+                    {
+                        reg_maps->uav_load_after_store_mask |= uav_stored & ((uint64_t)1 << reg->idx[0].offset);
+                        if (cur_loop_depth)
+                            uav_loop_loaded |= (uint64_t)1 << reg->idx[0].offset;
+                    }
+                }
+            }
+            /* WINESKIN */
+            else if (ins.handler_idx == WINED3DSIH_STORE_UAV_TYPED)
+            {
+                if (ins.dst[0].reg.type == WINED3DSPR_UAV && ins.dst[0].reg.idx[0].offset < MAX_UNORDERED_ACCESS_VIEWS)
+                {
+                    uav_stored |= (uint64_t)1 << ins.dst[0].reg.idx[0].offset;
+                    reg_maps->uav_load_after_store_mask |= uav_loop_loaded
+                            & ((uint64_t)1 << ins.dst[0].reg.idx[0].offset);
                 }
             }
             else if (ins.handler_idx == WINED3DSIH_NRM)
@@ -2046,7 +2065,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             else if (ins.handler_idx == WINED3DSIH_ENDLOOP
                     || ins.handler_idx == WINED3DSIH_ENDREP)
             {
-                --cur_loop_depth;
+                if (!--cur_loop_depth) /* WINESKIN */
+                    uav_loop_loaded = 0;
             }
             else if (ins.handler_idx == WINED3DSIH_GATHER4
                     || ins.handler_idx == WINED3DSIH_GATHER4_C

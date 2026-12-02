@@ -62,10 +62,13 @@ struct cl_mem_entry
     UINT64 group;
     UINT32 type, name, target, level, host_name;
     cl_mem mem;
-    /* WINESKIN: the image's texels as words (WINED3D_CL_ARG_GL_TEXTURE_WORDS), and the region of the
-     * image they are */
+    /* WINESKIN: the buffer of the image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS), the region of the
+     * image they are, their format (WINED3D_CL_FORMAT_*) and size, and the texture's content serial
+     * the buffer is current at while words_current is set. */
     cl_mem words;
-    size_t words_region[3];
+    size_t words_region[3], words_element;
+    UINT32 words_format, words_serial;
+    BOOL words_current;
 };
 
 static void release_mem_entry(struct cl_mem_entry *entry)
@@ -108,6 +111,7 @@ struct cl_batch_dispatch
  * that use the words have run, or before a kernel of the batch uses the image itself (batch_flush()). */
 struct cl_words_copy
 {
+    struct cl_mem_entry *entry;
     cl_mem image, words;
     size_t region[3];
     BOOL load;
@@ -1358,28 +1362,66 @@ static cl_mem get_gl_mem(struct cl_device_context *ctx, UINT64 group, const stru
     return entry ? entry->mem : NULL;
 }
 
-/* WINESKIN: the buffer of an image's texels as words (WINED3D_CL_ARG_GL_TEXTURE_WORDS), made the
- * first time it is needed. Only an image of a 4-byte format has one. */
-static cl_int get_words(struct cl_device_context *ctx, struct cl_mem_entry *entry)
+/* WINESKIN: an image format as kernels decode it (WINED3D_CL_FORMAT_*) and the size of its texels, or
+ * FALSE for a format they don't. */
+static BOOL get_words_format(const cl_image_format *format, UINT32 *code, size_t *size)
 {
-    size_t element = 0, width = 0, height = 0, depth = 0, layers = 0;
+    unsigned int count, bytes;
+
+    switch (format->image_channel_order)
+    {
+        case CL_R: *code = 0; count = 1; break;
+        case CL_RG: *code = 1; count = 2; break;
+        case CL_RGBA: *code = 3; count = 4; break;
+        case CL_BGRA: *code = 3 | WINED3D_CL_FORMAT_BGRA; count = 4; break;
+        default: return FALSE;
+    }
+    switch (format->image_channel_data_type)
+    {
+        case CL_UNORM_INT8: *code |= WINED3D_CL_FORMAT_8 | WINED3D_CL_FORMAT_UNORM; bytes = 1; break;
+        case CL_SNORM_INT8: *code |= WINED3D_CL_FORMAT_8 | WINED3D_CL_FORMAT_SNORM; bytes = 1; break;
+        case CL_UNSIGNED_INT8: *code |= WINED3D_CL_FORMAT_8 | WINED3D_CL_FORMAT_UINT; bytes = 1; break;
+        case CL_SIGNED_INT8: *code |= WINED3D_CL_FORMAT_8 | WINED3D_CL_FORMAT_SINT; bytes = 1; break;
+        case CL_UNORM_INT16: *code |= WINED3D_CL_FORMAT_16 | WINED3D_CL_FORMAT_UNORM; bytes = 2; break;
+        case CL_SNORM_INT16: *code |= WINED3D_CL_FORMAT_16 | WINED3D_CL_FORMAT_SNORM; bytes = 2; break;
+        case CL_UNSIGNED_INT16: *code |= WINED3D_CL_FORMAT_16 | WINED3D_CL_FORMAT_UINT; bytes = 2; break;
+        case CL_SIGNED_INT16: *code |= WINED3D_CL_FORMAT_16 | WINED3D_CL_FORMAT_SINT; bytes = 2; break;
+        case CL_HALF_FLOAT: *code |= WINED3D_CL_FORMAT_16 | WINED3D_CL_FORMAT_FLOAT; bytes = 2; break;
+        case CL_UNSIGNED_INT32: *code |= WINED3D_CL_FORMAT_32 | WINED3D_CL_FORMAT_UINT; bytes = 4; break;
+        case CL_SIGNED_INT32: *code |= WINED3D_CL_FORMAT_32 | WINED3D_CL_FORMAT_SINT; bytes = 4; break;
+        case CL_FLOAT: *code |= WINED3D_CL_FORMAT_32 | WINED3D_CL_FORMAT_FLOAT; bytes = 4; break;
+        default: return FALSE;
+    }
+    *size = count * bytes;
+    return TRUE;
+}
+
+/* WINESKIN: the buffer of an image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS), made the first time it
+ * is needed. */
+static cl_int get_words(struct cl_device_context *ctx, struct cl_mem_entry *entry, BOOL atomic)
+{
+    size_t element = 0, width = 0, height = 0, depth = 0, layers = 0, size;
     cl_mem_object_type type = 0;
+    cl_image_format format;
     cl_int err;
 
     if (entry->words)
-        return CL_SUCCESS;
-    if ((err = clGetImageInfo(entry->mem, CL_IMAGE_ELEMENT_SIZE, sizeof(element), &element, NULL))
+        return atomic && entry->words_element != 4 ? CL_IMAGE_FORMAT_NOT_SUPPORTED : CL_SUCCESS;
+    if ((err = clGetImageInfo(entry->mem, CL_IMAGE_FORMAT, sizeof(format), &format, NULL))
+            || (err = clGetImageInfo(entry->mem, CL_IMAGE_ELEMENT_SIZE, sizeof(element), &element, NULL))
             || (err = clGetImageInfo(entry->mem, CL_IMAGE_WIDTH, sizeof(width), &width, NULL))
             || (err = clGetImageInfo(entry->mem, CL_IMAGE_HEIGHT, sizeof(height), &height, NULL))
             || (err = clGetImageInfo(entry->mem, CL_IMAGE_DEPTH, sizeof(depth), &depth, NULL))
             || (err = clGetImageInfo(entry->mem, CL_IMAGE_ARRAY_SIZE, sizeof(layers), &layers, NULL))
             || (err = clGetMemObjectInfo(entry->mem, CL_MEM_TYPE, sizeof(type), &type, NULL)))
         return err;
-    if (element != 4)
+    if (!get_words_format(&format, &entry->words_format, &size) || size != element || (atomic && element != 4))
     {
-        FIXME("An image of %zu-byte texels has no words.\n", element);
+        FIXME("No texel buffer for an image of %zu-byte texels, order %#x, type %#x%s.\n", element,
+                format.image_channel_order, format.image_channel_data_type, atomic ? ", for atomics" : "");
         return CL_IMAGE_FORMAT_NOT_SUPPORTED;
     }
+    entry->words_element = element;
     entry->words_region[0] = width;
     entry->words_region[1] = 1;
     entry->words_region[2] = 1;
@@ -1392,7 +1434,8 @@ static cl_int get_words(struct cl_device_context *ctx, struct cl_mem_entry *entr
         default: break;
     }
     entry->words = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE,
-            4 * entry->words_region[0] * entry->words_region[1] * entry->words_region[2], NULL, &err);
+            element * entry->words_region[0] * entry->words_region[1] * entry->words_region[2], NULL, &err);
+    entry->words_current = FALSE;
     TRACE("Words of image %p: %zux%zux%zu, buffer %p, error %d.\n", entry->mem, entry->words_region[0],
             entry->words_region[1], entry->words_region[2], entry->words, err);
     return err;
@@ -1710,6 +1753,8 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
             b->batch_object_count, b->batch_objects, 0, NULL, cl_prof_add(CL_PROF_ACQUIRE))))
     {
         ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, b->batch_count);
+        for (i = 0; i < b->batch_copy_count; ++i) /* WINESKIN */
+            b->batch_copies[i].entry->words_current = FALSE;
         b->batch_count = 0;
         b->batch_copy_count = 0; /* WINESKIN */
         b->batch_arg_count = 0;
@@ -1971,6 +2016,13 @@ static NTSTATUS cl_dispatch(void *args)
                     offset += host_offset;
                     memcpy(value->data, &offset, sizeof(offset));
                 }
+                /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
+                if (i && cl_args[i - 1].type == WINED3D_CL_ARG_GL_TEXTURE_WORDS && arg->size == 8 * sizeof(UINT32))
+                {
+                    const struct cl_mem_entry *entry = get_gl_entry(ctx, params->group, &cl_args[i - 1]);
+
+                    memcpy(value->data + 6 * sizeof(UINT32), &entry->words_format, sizeof(entry->words_format));
+                }
                 break;
 
             case WINED3D_CL_ARG_HOST_DATA:
@@ -2005,10 +2057,11 @@ static NTSTATUS cl_dispatch(void *args)
             case WINED3D_CL_ARG_GL_TEXTURE_WORDS:
             {
                 struct cl_mem_entry *entry = get_gl_entry(ctx, params->group, arg);
-                BOOL created = !entry->words;
+                struct wined3d_cl_texture_words words;
                 struct cl_words_copy *copy;
 
-                if ((err = get_words(ctx, entry)))
+                memcpy(&words, arg->data, sizeof(words));
+                if ((err = get_words(ctx, entry, words.atomic)))
                     break;
                 for (j = 0; j < b->batch_object_count; ++j)
                 {
@@ -2018,10 +2071,13 @@ static NTSTATUS cl_dispatch(void *args)
                 if (j == b->batch_object_count)
                     b->batch_objects[b->batch_object_count++] = entry->mem;
                 copy = &b->batch_copies[b->batch_copy_count++];
+                copy->entry = entry;
                 copy->image = entry->mem;
                 copy->words = entry->words;
                 memcpy(copy->region, entry->words_region, sizeof(copy->region));
-                copy->load = created || !arg->data[0];
+                copy->load = !entry->words_current || entry->words_serial != words.serial_before;
+                entry->words_serial = words.serial_after;
+                entry->words_current = TRUE;
                 memcpy(value->data, &entry->words, sizeof(cl_mem));
                 break;
             }
@@ -2073,6 +2129,11 @@ static NTSTATUS cl_dispatch(void *args)
     }
     else
     {
+        for (i = 0; i < params->arg_count; ++i) /* WINESKIN */
+        {
+            if (cl_args[i].type == WINED3D_CL_ARG_GL_TEXTURE_WORDS)
+                get_gl_entry(ctx, params->group, &cl_args[i])->words_current = FALSE;
+        }
         b->batch_object_count = old_object_count;
         b->batch_copy_count = old_copy_count; /* WINESKIN */
         b->batch_host_start = old_host_start;

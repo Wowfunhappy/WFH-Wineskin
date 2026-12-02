@@ -1204,7 +1204,10 @@ struct wined3d_shader_reg_maps
     uint64_t uav_mask; /* WINESKIN: the views the shader declares (uav_resource_info[i].type != 0) */
     uint64_t uav_read_mask;                         /* MAX_UNORDERED_ACCESS_VIEWS, 64 */
     uint64_t uav_counter_mask;                      /* MAX_UNORDERED_ACCESS_VIEWS, 64 */
-    uint64_t uav_atomic_mask; /* WINESKIN: views that atomic operations change; see glsl_cl.h */
+    /* WINESKIN: views that atomic operations change, and typed views of textures a load from which can
+     * follow a store to them: it is later in the program, or in the same loop. See glsl_cl.h. */
+    uint64_t uav_atomic_mask;
+    uint64_t uav_load_after_store_mask;
     /* WINESKIN: the stores of a pixel shader into a texture, for OpenGL
      * without images (wined3d_context_gl_draw_uav_store_layers): the mode
      * (enum wined3d_uav_store_mode), the view, and in WINED3D_UAV_STORE_CONST
@@ -3661,9 +3664,6 @@ struct wined3d_texture
      * (cl_compute.c, view_copy_gl.c) are current while it is the value they
      * were made at. Accessed from the command stream worker thread. */
     uint32_t content_serial;
-    /* WINESKIN: content_serial as it was after the last dispatch that reached the texture through
-     * OpenCL words (WINED3D_CL_ARG_GL_TEXTURE_WORDS): the words are its contents while it is still. */
-    uint32_t cl_words_serial;
     /* WINESKIN: the texture's copy in an array texture (texture_pool_gl.c): the array, the layer, whether
      * the copy holds the texture's contents, whether the texture can't have one, and how many times the
      * texture was uploaded whole since it got one. Accessed from the command stream worker thread. */

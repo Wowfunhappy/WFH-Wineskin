@@ -1327,7 +1327,9 @@ static void nvfp_load_typed(struct nvfp_ctx *ctx, const struct wined3d_shader_in
     nvfp_scratch(ctx, 6);
     switch (ctx->reg_maps->uav_resource_info[uav].data_type)
     {
-        case WINED3D_DATA_FLOAT: type = "F"; break;
+        case WINED3D_DATA_FLOAT:
+        case WINED3D_DATA_UNORM:
+        case WINED3D_DATA_SNORM: type = "F"; break;
         case WINED3D_DATA_INT:   type = "S"; break;
         default:                 type = "U"; break;
     }

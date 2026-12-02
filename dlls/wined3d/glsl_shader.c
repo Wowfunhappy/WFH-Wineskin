@@ -351,6 +351,7 @@ struct shader_glsl_ctx_priv
     const struct vs_compile_args    *cur_vs_args;
     const struct ds_compile_args    *cur_ds_args;
     const struct gs_compile_args    *cur_gs_args; /* WINESKIN */
+    bool gs_culls; /* WINESKIN: the shader has shader_glsl_generate_cull_functions()'s functions */
     const struct ps_compile_args    *cur_ps_args;
     struct wined3d_string_buffer_list *string_buffers;
     /* WINESKIN: an OpenCL kernel is being generated (glsl_cl.h); set when
@@ -3784,6 +3785,34 @@ static bool shader_glsl_imm_has_nan_bits(const struct wined3d_shader_register *r
     return false;
 }
 
+/* WINESKIN: 10.9's GLSL compiler passes float constants to the assembler as decimals of eight significant
+ * digits, and some floats need nine: 0x42f9fffe (124.999985) becomes 124.99998, which is 0x42f9fffd. A float
+ * immediate that eight digits don't give back gets wined3d_nan_guard added, as one with NaN bits does. A
+ * constant written with up to eight digits never needs it. */
+static bool shader_glsl_imm_float_changes(const struct wined3d_shader_register *reg,
+        const struct wined3d_shader_version *version, const struct shader_glsl_ctx_priv *priv)
+{
+    unsigned int i, count = reg->immconst_type == WINED3D_IMMCONST_SCALAR ? 1 : 4;
+    float value, read;
+    char str[32];
+
+    if (shader_glsl_imm_has_nan_bits(reg, version, priv))
+        return true;
+    if (version->major < 4 || priv->cl_key)
+        return false;
+    for (i = 0; i < count; ++i)
+    {
+        if ((reg->u.immconst_data[i] & 0x7f800000) == 0x7f800000 || !(reg->u.immconst_data[i] & 0x7f800000))
+            continue;
+        memcpy(&value, &reg->u.immconst_data[i], sizeof(value));
+        snprintf(str, sizeof(str), "%.8g", value);
+        read = strtof(str, NULL);
+        if (memcmp(&read, &value, sizeof(read)))
+            return true;
+    }
+    return false;
+}
+
 static void shader_glsl_get_register_name(const struct wined3d_shader_register *reg,
         enum wined3d_data_type data_type, struct wined3d_string_buffer *register_name,
         BOOL *is_swizzled, const struct wined3d_shader_context *ctx)
@@ -4076,8 +4105,8 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                         case WINED3D_DATA_UNORM:
                         case WINED3D_DATA_SNORM:
                         case WINED3D_DATA_FLOAT:
-                            /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
+                            /* WINESKIN: see shader_glsl_imm_float_changes() */
+                            if (shader_glsl_imm_float_changes(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name, "intBitsToFloat(%#x + wined3d_nan_guard)",
                                         reg->u.immconst_data[0]);
@@ -4119,8 +4148,8 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                         case WINED3D_DATA_UNORM:
                         case WINED3D_DATA_SNORM:
                         case WINED3D_DATA_FLOAT:
-                            /* WINESKIN: see shader_glsl_imm_has_nan_bits() */
-                            if (shader_glsl_imm_has_nan_bits(reg, version, priv))
+                            /* WINESKIN: see shader_glsl_imm_float_changes() */
+                            if (shader_glsl_imm_float_changes(reg, version, priv))
                             {
                                 string_buffer_sprintf(register_name,
                                         "intBitsToFloat(ivec4(%#x, %#x, %#x, %#x) + wined3d_nan_guard)",
@@ -5413,6 +5442,63 @@ static void shader_glsl_cross(const struct wined3d_shader_instruction *ins)
     shader_addline(ins->ctx->buffer, "cross(%s, %s)%s);\n", src0_param.param_str, src1_param.param_str, dst_mask);
 }
 
+/* WINESKIN: whether an application's geometry shader drops the primitives it
+ * emits that are culled: without ARB_cull_distance (macOS) OpenGL doesn't.
+ * Stream output gets the culled primitives too, so a shader with stream
+ * output draws them. */
+static bool shader_glsl_gs_has_cull(const struct wined3d_gl_info *gl_info, const struct wined3d_shader *shader)
+{
+    return !gl_info->supported[ARB_CULL_DISTANCE] && shader->reg_maps.cull_distance_mask && !shader->u.gs.so_desc;
+}
+
+/* WINESKIN: the most vertices a geometry shader emits that culls the
+ * triangles of strips of "count" vertices in all
+ * (shader_glsl_generate_cull_functions()): a strip that is left and started
+ * again takes up to twice its vertices, within OpenGL's limits. */
+static unsigned int shader_glsl_cull_max_vertices(const struct wined3d_gl_info *gl_info,
+        const struct wined3d_shader *shader, unsigned int count)
+{
+    unsigned int i, limit, components = 4 + wined3d_popcount(shader->reg_maps.clip_distance_mask);
+
+    for (i = 0; i < shader->output_signature.element_count; ++i)
+    {
+        if (!shader->output_signature.elements[i].stream_idx)
+            components += wined3d_popcount(shader->output_signature.elements[i].mask & WINED3DSP_WRITEMASK_ALL);
+    }
+    limit = min(gl_info->limits.gs_output_vertices, gl_info->limits.gs_total_output_components / components);
+    if (2 * count <= limit)
+        return 2 * count;
+    FIXME("Emitting %u of up to %u vertices for strips with culled triangles.\n", max(count, limit), 2 * count);
+    return max(count, limit);
+}
+
+/* WINESKIN: the condition that the primitive whose vertices' output registers
+ * are in the arrays v0, v1 and v2 is culled: one of its cull distances is
+ * negative at every vertex. */
+static void shader_glsl_append_culled(struct wined3d_string_buffer *buffer, const struct wined3d_shader *shader,
+        unsigned int reg_count, const char *v0, const char *v1, const char *v2)
+{
+    const struct wined3d_shader_signature *signature = &shader->output_signature;
+    unsigned int i, c;
+
+    shader_addline(buffer, "(false");
+    for (i = 0; i < signature->element_count; ++i)
+    {
+        const struct wined3d_shader_signature_element *e = &signature->elements[i];
+
+        if (e->stream_idx || e->sysval_semantic != WINED3D_SV_CULL_DISTANCE || e->register_idx >= reg_count)
+            continue;
+        for (c = 0; c < 4; ++c)
+        {
+            if (e->mask & (WINED3DSP_WRITEMASK_0 << c))
+                shader_addline(buffer, "\n        || (%s[%u].%c < 0.0 && %s[%u].%c < 0.0 && %s[%u].%c < 0.0)",
+                        v0, e->register_idx, "xyzw"[c], v1, e->register_idx, "xyzw"[c],
+                        v2, e->register_idx, "xyzw"[c]);
+        }
+    }
+    shader_addline(buffer, ")");
+}
+
 static void shader_glsl_cut(const struct wined3d_shader_instruction *ins)
 {
     unsigned int stream = ins->handler_idx == WINED3DSIH_CUT ? 0 : ins->src[0].reg.idx[0].offset;
@@ -5424,6 +5510,8 @@ static void shader_glsl_cut(const struct wined3d_shader_instruction *ins)
         shader_addline(ins->ctx->buffer, "tir_count = 0;\n");
     else if (!stream && priv->cur_gs_args && priv->cur_gs_args->depth_bias)
         shader_addline(ins->ctx->buffer, "db_count = 0;\n");
+    else if (!stream && priv->gs_culls)
+        shader_addline(ins->ctx->buffer, "cull_cut();\n");
     else if (!stream)
         shader_addline(ins->ctx->buffer, "EndPrimitive();\n");
     else /* WINESKIN */
@@ -6818,6 +6906,13 @@ static void shader_glsl_emit(const struct wined3d_shader_instruction *ins)
         return;
     }
 
+    /* WINESKIN: see shader_glsl_generate_cull_functions(). */
+    if (priv->gs_culls)
+    {
+        shader_addline(ins->ctx->buffer, "cull_vertex();\n");
+        return;
+    }
+
     shader_addline(ins->ctx->buffer, "setup_gs_output(gs_out);\n");
     if (!priv->gl_info->supported[ARB_CLIP_CONTROL])
         shader_glsl_fixup_position(ins->ctx->buffer, reg_maps->viewport_array);
@@ -7230,6 +7325,8 @@ static void shader_glsl_nvfp_view_keep(char *out, size_t size, const struct wine
     switch (reg_maps->uav_resource_info[uav_idx].data_type)
     {
         case WINED3D_DATA_FLOAT:
+        case WINED3D_DATA_UNORM:
+        case WINED3D_DATA_SNORM:
             snprintf(out, size, "(floatBitsToUint(imageLoad(%s_image%u, %s).x) & (%snvfp_base[%u].w >> 31u))",
                     prefix, uav_idx, coord, nvfp_prefix, uav_idx);
             break;
@@ -9603,11 +9700,15 @@ static void shader_glsl_resinfo(const struct wined3d_shader_instruction *ins)
 /* WINESKIN: the sample count of the resource of a sampler: without textureSamples() (OpenGL 4.5), the
  * uniform of shader_glsl_load_level_counts(), which holds it for a multisample resource. */
 static void shader_glsl_append_sample_count(struct wined3d_string_buffer *buffer,
-        const struct wined3d_gl_info *gl_info, const struct wined3d_shader_reg_maps *reg_maps, unsigned int bind_idx)
+        const struct wined3d_gl_info *gl_info, const struct wined3d_shader_reg_maps *reg_maps,
+        unsigned int resource_idx, unsigned int bind_idx)
 {
     const char *prefix = shader_glsl_get_prefix(reg_maps->shader_version.type);
 
-    if (gl_info->supported[ARB_SHADER_TEXTURE_IMAGE_SAMPLES])
+    /* WINESKIN: a resource declared with one sample is a texture without multisampling. */
+    if (!is_multisampled(reg_maps->resource_info[resource_idx].type))
+        shader_addline(buffer, "1");
+    else if (gl_info->supported[ARB_SHADER_TEXTURE_IMAGE_SAMPLES])
         shader_addline(buffer, "textureSamples(%s_sampler%u)", prefix, bind_idx);
     else if (!gl_info->supported[ARB_TEXTURE_QUERY_LEVELS])
         shader_addline(buffer, "%s_levels[%u]", prefix, bind_idx);
@@ -9670,7 +9771,7 @@ static void shader_glsl_sample_info(const struct wined3d_shader_instruction *ins
         }
         bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, WINED3D_SAMPLER_DEFAULT);
 
-        shader_glsl_append_sample_count(buffer, gl_info, reg_maps, bind_idx);
+        shader_glsl_append_sample_count(buffer, gl_info, reg_maps, resource_idx, bind_idx);
     }
 
     shader_addline(buffer, ", 0, 0, 0)%s);\n", dst_swizzle);
@@ -9704,7 +9805,7 @@ static void shader_glsl_sample_pos(const struct wined3d_shader_instruction *ins)
     }
     else
     {
-        shader_glsl_append_sample_count(buffer, gl_info, reg_maps,
+        shader_glsl_append_sample_count(buffer, gl_info, reg_maps, src->reg.idx[0].offset,
                 shader_glsl_find_sampler(&reg_maps->sampler_map, src->reg.idx[0].offset, WINED3D_SAMPLER_DEFAULT));
     }
     shader_addline(buffer, "), int(%s))], 0.0, 0.0)%s);\n", index_param.param_str, dst_swizzle);
@@ -9817,6 +9918,11 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
     shader_glsl_get_sample_function(ins->ctx, resource_idx, sampler_idx, flags, &sample_function);
     shader_glsl_add_src_param(ins, &ins->src[0], sample_function.coord_mask, &coord_param);
     shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_3, &lod_param);
+    /* WINESKIN: ld2dms has no level of detail. A resource declared with one
+     * sample is a texture without multisampling, and is read at its only
+     * level. */
+    if (ins->handler_idx == WINED3DSIH_LD2DMS)
+        strcpy(lod_param.param_str, "0");
     sampler_bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, sampler_idx);
 
     if (just_add_offset)
@@ -10050,6 +10156,10 @@ static void shader_glsl_gather4(const struct wined3d_shader_instruction *ins)
     resource_idx = ins->src[resource_param_idx].reg.idx[0].offset;
     sampler_idx = ins->src[resource_param_idx + 1].reg.idx[0].offset;
     component_idx = shader_glsl_swizzle_get_component(ins->src[resource_param_idx + 1].swizzle, 0);
+    /* WINESKIN: GLSL's comparing textureGather() has no component: it compares the first one, as NVIDIA
+     * GPUs do on Windows whichever component gather4_c names. */
+    if (ins->handler_idx == WINED3DSIH_GATHER4_C || ins->handler_idx == WINED3DSIH_GATHER4_PO_C)
+        component_idx = 0;
     sampler_bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, sampler_idx);
 
     if (!(resource_info = shader_glsl_get_resource_info(ins, &ins->src[resource_param_idx].reg)))
@@ -11217,9 +11327,10 @@ static void shader_glsl_setup_sm3_rasterizer_input(struct shader_glsl_priv *priv
         }
         else if (output->sysval_semantic == WINED3D_SV_CULL_DISTANCE)
         {
-            /* WINESKIN: without ARB_cull_distance (macOS), primitives are
-             * drawn rather than culled; culling never changes what a
-             * primitive that is drawn looks like. */
+            /* WINESKIN: without ARB_cull_distance (macOS) a geometry shader
+             * drops culled primitives: the application's
+             * (shader_glsl_gs_has_cull()), or one without a function
+             * (d3d_info.cull_gs). */
             if (gl_info->supported[ARB_CULL_DISTANCE])
                 shader_glsl_generate_clip_or_cull_distances(buffer, output, reg_maps_out->cull_distance_mask);
         }
@@ -13142,6 +13253,12 @@ static void shader_glsl_generate_depth_bias_triangles(struct wined3d_string_buff
         shader_addline(buffer, "EmitVertex();\n}\n");
 
     shader_addline(buffer, "void db_triangle(bool odd)\n{\n");
+    if (shader_glsl_gs_has_cull(gl_info, shader))
+    {
+        shader_addline(buffer, "if ");
+        shader_glsl_append_culled(buffer, shader, reg_count, "db_v0", "db_v1", "db_v2");
+        shader_addline(buffer, "\n    return;\n");
+    }
     shader_addline(buffer, "wined3d_depth_bias_value = wined3d_depth_bias_of(");
     if (pos_reg != ~0u)
         shader_addline(buffer, "db_v0[%u], db_v1[%u], db_v2[%u], ", pos_reg, pos_reg, pos_reg);
@@ -13166,6 +13283,68 @@ static void shader_glsl_generate_depth_bias_triangles(struct wined3d_string_buff
             "}\n"
             "EndPrimitive();\n"
             "}\n");
+}
+
+/* WINESKIN: the functions an application's geometry shader that culls
+ * (shader_glsl_gs_has_cull()) emits its primitives with, where those of a
+ * forced sample count or a clamped depth bias don't drop them. The vertices of
+ * the strip are in cull_v0 to cull_v2; a culled primitive ends the strip OpenGL
+ * gets, and the next one that is drawn starts another. The odd triangles of a
+ * strip have the opposite orientation: a strip that starts with one gets its
+ * first vertex twice, which keeps its orientation and provoking vertex and
+ * those of the triangles after it. */
+static void shader_glsl_generate_cull_functions(struct wined3d_string_buffer *buffer,
+        const struct wined3d_gl_info *gl_info, const struct wined3d_shader *shader, const struct gs_compile_args *args)
+{
+    unsigned int reg_count = shader->limits->packed_output, vertices;
+
+    switch (shader->u.gs.output_type)
+    {
+        case WINED3D_PT_POINTLIST:
+            vertices = 1;
+            break;
+        case WINED3D_PT_LINELIST:
+        case WINED3D_PT_LINESTRIP:
+            vertices = 2;
+            break;
+        default:
+            vertices = 3;
+            break;
+    }
+
+    shader_addline(buffer, "vec4 cull_v0[%u], cull_v1[%u], cull_v2[%u];\nint cull_count;\nbool cull_open;\n",
+            reg_count, reg_count, reg_count);
+    shader_addline(buffer, "void cull_emit(vec4 v[%u])\n{\n", reg_count);
+    shader_addline(buffer, "setup_gs_output(v);\n");
+    if (!gl_info->supported[ARB_CLIP_CONTROL])
+        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
+    /* A layer pass (gs_compile_args.layer_pass) emits the vertices that go to
+     * the layer it attaches, as shader_glsl_emit() does. */
+    if (args->layer_pass && shader->reg_maps.render_target_array)
+        shader_addline(buffer, "if (wined3d_layer_value == wined3d_layer_pass)\n    EmitVertex();\n}\n");
+    else
+        shader_addline(buffer, "EmitVertex();\n}\n");
+
+    shader_addline(buffer, "void cull_cut()\n{\n"
+            "if (cull_open)\n    EndPrimitive();\n"
+            "cull_open = false;\ncull_count = 0;\n}\n");
+
+    shader_addline(buffer, "void cull_vertex()\n{\n");
+    shader_addline(buffer, "cull_v0 = cull_v1;\ncull_v1 = cull_v2;\ncull_v2 = gs_out;\n");
+    shader_addline(buffer, "if (++cull_count < %u)\n    return;\n", vertices);
+    shader_addline(buffer, "if ");
+    shader_glsl_append_culled(buffer, shader, reg_count,
+            vertices == 3 ? "cull_v0" : "cull_v2", vertices > 1 ? "cull_v1" : "cull_v2", "cull_v2");
+    shader_addline(buffer, "\n{\n"
+            "    if (cull_open)\n        EndPrimitive();\n"
+            "    cull_open = false;\n    return;\n}\n");
+    if (vertices == 3)
+        shader_addline(buffer, "if (!cull_open)\n{\n"
+                "    if ((cull_count & 1) == 0)\n        cull_emit(cull_v0);\n"
+                "    cull_emit(cull_v0);\n    cull_emit(cull_v1);\n}\n");
+    else if (vertices == 2)
+        shader_addline(buffer, "if (!cull_open)\n    cull_emit(cull_v1);\n");
+    shader_addline(buffer, "cull_emit(cull_v2);\ncull_open = true;\n}\n");
 }
 
 /* WINESKIN: target-independent rasterization (wined3d_state_forced_samples()):
@@ -13272,6 +13451,14 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
         shader_addline(buffer, "    wined3d_depth_bias_ps = wined3d_depth_bias_value;\n");
     shader_addline(buffer, "    EmitVertex();\n}\n");
 
+    /* WINESKIN: see shader_glsl_gs_has_cull(); a point or line has its last vertex in the others' place. */
+    shader_addline(buffer, "bool tir_culled()\n{\nreturn ");
+    if (shader_glsl_gs_has_cull(gl_info, shader))
+        shader_glsl_append_culled(buffer, shader, reg_count, "tir_v0", "tir_v1", "tir_v2");
+    else
+        shader_addline(buffer, "false");
+    shader_addline(buffer, ";\n}\n");
+
     if (vp_reg != ~0u)
         shader_addline(buffer, "vec4 tir_vp()\n{\n    return tir_viewport[clamp(floatBitsToInt(tir_v0[%u].x), 0, %u)];\n}\n",
                 vp_reg, WINED3D_MAX_VIEWPORTS - 1);
@@ -13294,7 +13481,7 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
             "    vec4 vp = tir_vp(), c = tir_v0[%u];\n"
             "    vec2 p = tir_window(c, vp);\n"
             "    int i;\n"
-            "    if (!(c.w > 0.0))\n"
+            "    if (!(c.w > 0.0) || tir_culled())\n"
             "        return;\n", pos_reg);
     if (args->depth_bias) /* WINESKIN */
         shader_addline(buffer, "    tir_depth_bias(c, c, c, false);\n");
@@ -13313,7 +13500,9 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
     shader_addline(buffer,
             "void tir_line()\n"
             "{\n"
-            "    vec4 vp = tir_vp();\n");
+            "    vec4 vp = tir_vp();\n"
+            "    if (tir_culled())\n"
+            "        return;\n");
     if (args->depth_bias) /* WINESKIN */
         shader_addline(buffer, "    tir_depth_bias(tir_v0[%u], tir_v1[%u], tir_v1[%u], false);\n", pos_reg, pos_reg, pos_reg);
     shader_addline(buffer,
@@ -13336,6 +13525,8 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
             "    vec3 l, b;\n"
             "    int i, count = 0;\n"
             "    bool grow;\n"
+            "    if (tir_culled())\n"
+            "        return;\n"
             "    c[0] = odd ? tir_v1[%u] : tir_v0[%u];\n"
             "    c[1] = odd ? tir_v0[%u] : tir_v1[%u];\n"
             "    c[2] = tir_v2[%u];\n", pos_reg, pos_reg, pos_reg, pos_reg, pos_reg);
@@ -13754,6 +13945,13 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
     {
         max_vertices *= 3;
     }
+    /* WINESKIN: see shader_glsl_generate_cull_functions(). */
+    else if (shader->function && shader_glsl_gs_has_cull(gl_info, shader))
+    {
+        priv_ctx.gs_culls = true;
+        if (primitive_type == WINED3D_PT_TRIANGLESTRIP)
+            max_vertices = shader_glsl_cull_max_vertices(gl_info, shader, max_vertices);
+    }
     shader_addline(buffer, "layout(%s, max_vertices = %u) out;\n",
             glsl_primitive_type_from_d3d(primitive_type), max_vertices);
     shader_addline(buffer, "in shader_in_out { vec4 reg[%u]; } shader_in[];\n", shader->limits->packed_input);
@@ -13786,6 +13984,8 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
         {
             shader_glsl_generate_depth_bias_triangles(buffer, gl_info, shader, args);
         }
+        if (priv_ctx.gs_culls) /* WINESKIN */
+            shader_glsl_generate_cull_functions(buffer, gl_info, shader, args);
     }
     shader_glsl_generate_so_stream_outputs(buffer, shader); /* WINESKIN */
 
@@ -13825,6 +14025,8 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
         shader_addline(buffer, "tir_count = 0;\n");
     else if (args->depth_bias && shader->function) /* WINESKIN */
         shader_addline(buffer, "db_count = 0;\n");
+    if (priv_ctx.gs_culls) /* WINESKIN */
+        shader_addline(buffer, "cull_count = 0;\ncull_open = false;\n");
     if (shader->function)
     {
         if (FAILED(shader_generate_code(shader, buffer, reg_maps, &priv_ctx, NULL, NULL)))

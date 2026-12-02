@@ -3571,6 +3571,13 @@ static uint32_t find_draw_buffers_mask(const struct wined3d_context_gl *context_
             rt_mask &= ~(1u << i);
     }
 
+    /* WINESKIN: see wined3d_ps_needs_nvfp_masked_rt(). */
+    for (i = 0; !rt_mask && context_gl->ps_nvfp_masked_rt && i < gl_info->limits.buffers; ++i)
+    {
+        if (rts[i] && rts[i]->format->id != WINED3DFMT_NULL)
+            rt_mask = 1u << i;
+    }
+
     return rt_mask;
 }
 
@@ -4425,6 +4432,45 @@ static bool wined3d_ps_needs_nvfp_dummy_rt(struct wined3d_context_gl *context_gl
     return has_fastpath_uav;
 }
 
+/* WINESKIN: whether this draw's pixel shader writes an unordered access view
+ * through the NVIDIA fast path (nv_fastpath.c), and none of the render targets
+ * that are bound. With no draw buffer the driver runs no fragment program, and
+ * the stores are lost; with one whose colour mask is off it does. The first
+ * target bound is then the draw buffer (find_draw_buffers_mask()), and no
+ * colour is written (blend_writemask() in ffp_gl.c). */
+static bool wined3d_ps_needs_nvfp_masked_rt(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    const struct wined3d_shader *ps = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_rendertarget_view *rtv;
+    bool has_fastpath_uav = false, has_rt = false;
+    uint64_t uav_mask;
+    unsigned int i;
+
+    if (!context_gl->gl_info->nv_fastpath || !ps || !ps->reg_maps.uav_mask
+            || (state->blend_state && state->blend_state->dual_source)
+            || wined3d_state_uses_uav_store(state, context_gl->c.d3d_info))
+        return false;
+    for (i = 0; i < ARRAY_SIZE(state->fb.render_targets) && i < context_gl->gl_info->limits.buffers; ++i)
+    {
+        if (!(rtv = state->fb.render_targets[i]) || rtv->format->id == WINED3DFMT_NULL)
+            continue;
+        if (ps->reg_maps.rt_mask & (1u << i))
+            return false;
+        has_rt = true;
+    }
+    if (!has_rt)
+        return false;
+    uav_mask = ps->reg_maps.uav_mask;
+    while (uav_mask && !has_fastpath_uav)
+    {
+        i = wined3d_bit_scan64(&uav_mask);
+        has_fastpath_uav = ps->reg_maps.uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
+                || (context_gl->ps_nvfp_shadow_mask & ((uint64_t)1 << i));
+    }
+    return has_fastpath_uav;
+}
+
 /* WINESKIN: macOS draws only into the first layer of a layered colour
  * attachment at a nonzero mip, whatever layer the geometry stage selects. A
  * draw that selects layers there, with one 2D array view and no other
@@ -4575,6 +4621,12 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     {
         context_gl->ps_nvfp_dummy_rt = false;
         context_invalidate_state(context, STATE_FRAMEBUFFER);
+    }
+    if (wined3d_ps_needs_nvfp_masked_rt(context_gl, state) != context_gl->ps_nvfp_masked_rt)
+    {
+        context_gl->ps_nvfp_masked_rt = !context_gl->ps_nvfp_masked_rt;
+        context_invalidate_state(context, STATE_FRAMEBUFFER);
+        context_invalidate_state(context, STATE_BLEND);
     }
 
     /* WINESKIN: upstream's condition:

@@ -1500,26 +1500,34 @@ void d3d12_gl_allocation_info(UINT visible_mask, UINT count, const D3D12_RESOURC
     info->SizeInBytes = (total + max_alignment - 1) & ~(max_alignment - 1);
 }
 
-/* Multisampled depth is kept in the typeless format of its family, which shaders can also read: resolves of
- * its samples other than averages are draws that read them (d3d12_gl_resolve_region()). */
+/* Whether shaders read a texture of a depth format. Views of the family's depth and stencil read formats
+ * (R32_FLOAT of D32_FLOAT) are views of the typed format too in Direct3D 12, and resolves of multisampled
+ * depth other than averages are draws that read it (d3d12_gl_resolve_region()). */
+static BOOL depth_read_by_shaders(const D3D12_RESOURCE_DESC *desc)
+{
+    return depth_format(desc->Format) && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && (desc->SampleDesc.Count > 1 || !(desc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+}
+
+/* Depth that shaders read is kept in the typeless format of its family, as Direct3D 11 has it. */
 static DXGI_FORMAT texture_storage_format(const D3D12_RESOURCE_DESC *desc)
 {
-    if (desc->SampleDesc.Count > 1 && depth_format(desc->Format)) return get_format(desc->Format)->typeless;
-    return desc->Format;
+    return depth_read_by_shaders(desc) ? get_format(desc->Format)->typeless : desc->Format;
 }
 
 static UINT texture_bind_flags(struct d3d12_gl_device *device, const D3D12_RESOURCE_DESC *desc)
 {
     UINT flags = 0, support = 0;
-    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    /* A depth format is stored as depth whether or not the texture has depth-stencil views. */
+    if (resource_depth_storage(desc))
     {
         flags |= D3D11_BIND_DEPTH_STENCIL;
         if ((typeless_depth_format(desc->Format) && !(desc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-                || desc->SampleDesc.Count > 1)
+                || depth_read_by_shaders(desc))
             flags |= D3D11_BIND_SHADER_RESOURCE;
         return flags;
     }
-    if (!depth_format(desc->Format)) flags |= D3D11_BIND_SHADER_RESOURCE;
+    flags |= D3D11_BIND_SHADER_RESOURCE;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) flags |= D3D11_BIND_RENDER_TARGET;
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     {

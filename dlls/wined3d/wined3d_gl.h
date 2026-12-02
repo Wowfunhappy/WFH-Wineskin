@@ -305,6 +305,8 @@ struct wined3d_gl_limits
     unsigned int glsl_ps_float_constants;
     /* WINESKIN: the geometry, hull and domain stages' uniform vectors (cb_uniforms_gl.c). */
     unsigned int glsl_gs_float_constants, glsl_hs_float_constants, glsl_ds_float_constants;
+    /* WINESKIN: what a geometry shader emits at most. */
+    unsigned int gs_output_vertices, gs_total_output_components;
 
     unsigned int arb_vs_float_constants;
     unsigned int arb_vs_native_constants;
@@ -852,6 +854,9 @@ struct wined3d_context_gl
     GLuint nvfp_dummy_rt;
     unsigned int nvfp_dummy_rt_width, nvfp_dummy_rt_height;
     bool ps_nvfp_dummy_rt;
+    /* WINESKIN: the current draw writes no colour, and has a draw buffer so that its pixel shader runs
+     * (wined3d_ps_needs_nvfp_masked_rt()). */
+    bool ps_nvfp_masked_rt;
     /* WINESKIN: each stage's shader's texture views whose bound view gets a
      * linear shadow (ps_compile_args.nvfp_shadow_mask,
      * vs_compile_args.nvfp_shadow_mask, ds_compile_args.nvfp_shadow_mask,
@@ -1690,6 +1695,14 @@ struct wined3d_cl_binding
     uint8_t level; /* WINED3D_CL_BINDING_SRV_LEVEL: the view's level */
 };
 
+/* WINESKIN: whether a compute shader's kernel reaches unordered access view "idx", of a texture, through a
+ * buffer of its texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS; see glsl_cl.h). */
+static inline bool wined3d_cl_uav_texel_buffer(const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    return reg_maps->uav_resource_info[idx].type > WINED3D_SHADER_RESOURCE_BUFFER
+            && ((reg_maps->uav_atomic_mask | reg_maps->uav_load_after_store_mask) & ((uint64_t)1 << idx));
+}
+
 struct wined3d_cl_kernel
 {
     struct wined3d_cl_kernel_key key;
@@ -1700,18 +1713,6 @@ struct wined3d_cl_kernel
     unsigned int binding_count;
     struct wined3d_cl_binding *bindings;
 };
-
-/* The element format of a typed buffer view, as kernels decode it. */
-#define WINED3D_CL_FORMAT_8      (0u << 2)
-#define WINED3D_CL_FORMAT_16     (1u << 2)
-#define WINED3D_CL_FORMAT_32     (2u << 2)
-#define WINED3D_CL_FORMAT_PACKED (3u << 2) /* component count 1: 10-10-10-2, 2: 11-11-10 float */
-#define WINED3D_CL_FORMAT_UNORM  (0u << 4)
-#define WINED3D_CL_FORMAT_SNORM  (1u << 4)
-#define WINED3D_CL_FORMAT_UINT   (2u << 4)
-#define WINED3D_CL_FORMAT_SINT   (3u << 4)
-#define WINED3D_CL_FORMAT_FLOAT  (4u << 4)
-#define WINED3D_CL_FORMAT_BGRA   (1u << 7)
 
 /* WINESKIN: texture_pool_gl.c */
 bool wined3d_texture_gl_pool_begin_upload(struct wined3d_texture_gl *texture_gl, struct wined3d_context_gl *context_gl,

@@ -1590,7 +1590,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
     struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_COMPUTE];
     struct wined3d_unordered_access_view * const *uavs = state->unordered_access_view[WINED3D_PIPELINE_COMPUTE];
     struct cl_texture_view srv_images[MAX_SHADER_RESOURCE_VIEWS], uav_images[MAX_UNORDERED_ACCESS_VIEWS];
-    BOOL words_current[MAX_UNORDERED_ACCESS_VIEWS]; /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
+    struct wined3d_cl_texture_words words[MAX_UNORDERED_ACCESS_VIEWS]; /* WINESKIN */
     const struct wined3d_shader_thread_group_size *group_size;
     const struct wined3d_shader_reg_maps *reg_maps;
     struct wined3d_cl_dispatch_params params;
@@ -1690,7 +1690,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
     }
     memset(srv_images, 0, sizeof(srv_images));
     memset(uav_images, 0, sizeof(uav_images));
-    memset(words_current, 0, sizeof(words_current)); /* WINESKIN */
+    memset(words, 0, sizeof(words)); /* WINESKIN */
     for (i = 0; i < WINED3D_MAX_CBS; ++i)
     {
         if (reg_maps->cb_sizes[i] && (buffer = state->cb[WINED3D_SHADER_TYPE_COMPUTE][i].buffer))
@@ -1765,8 +1765,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
         {
             struct wined3d_texture *texture = texture_from_resource(view->resource);
 
-            /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
-            words_current[i] = texture->content_serial == texture->cl_words_serial;
+            words[i].serial_before = texture->content_serial; /* WINESKIN */
             cl_flush_for_texture(context_gl, texture_from_resource(view->resource));
             wined3d_texture_load(texture_from_resource(view->resource), &context_gl->c, FALSE);
             if (cl_get_texture_view(context_gl, view->resource, &view->desc, true, &uav_images[i]))
@@ -1777,8 +1776,9 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             }
             /* After the shadow has taken what the texture held. */
             wined3d_unordered_access_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
-            if (reg_maps->uav_atomic_mask & ((uint64_t)1 << i)) /* WINESKIN */
-                texture->cl_words_serial = texture->content_serial;
+            /* WINESKIN */
+            words[i].serial_after = texture->content_serial;
+            words[i].atomic = !!(reg_maps->uav_atomic_mask & ((uint64_t)1 << i));
         }
     }
     /* Unbound texture slots take a null image of the kind the shader declares. */
@@ -2035,10 +2035,13 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                     }
                     else
                     {
+                        arg->type = WINED3D_CL_ARG_GL_TEXTURE;
                         /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
-                        arg->type = (reg_maps->uav_atomic_mask & ((uint64_t)1 << slot))
-                                ? WINED3D_CL_ARG_GL_TEXTURE_WORDS : WINED3D_CL_ARG_GL_TEXTURE;
-                        arg->data[0] = words_current[slot];
+                        if (wined3d_cl_uav_texel_buffer(reg_maps, slot))
+                        {
+                            arg->type = WINED3D_CL_ARG_GL_TEXTURE_WORDS;
+                            memcpy(arg->data, &words[slot], sizeof(words[slot]));
+                        }
                         arg->gl_name = uav_images[slot].name;
                         arg->gl_target = uav_images[slot].target;
                         arg->level = uav_images[slot].level;
@@ -2047,6 +2050,10 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                 else if (info)
                 {
                     cl_arg_value(arg, data, sizeof(data));
+                }
+                else if (wined3d_cl_uav_texel_buffer(reg_maps, slot)) /* WINESKIN */
+                {
+                    arg->type = WINED3D_CL_ARG_NULL_BUFFER;
                 }
                 else
                 {
