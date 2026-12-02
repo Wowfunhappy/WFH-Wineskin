@@ -61,7 +61,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 #define POOL_MAX_DIMENSION 256
 #define POOL_MAX_LAYERS 2048
 #define POOL_MAX_UPLOADS 8
-/* What an array may take, counting four bytes a texel. */
+/* What an array may take at most, counting four bytes a texel. */
 #define POOL_ARRAY_BYTES (64u << 20)
 
 /* An array texture: "layers" layers of width x height texels, of which the
@@ -170,7 +170,7 @@ static bool pool_assign(struct wined3d_texture_gl *texture_gl, struct wined3d_co
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_texture *texture = &texture_gl->t;
-    unsigned int width, height, layers, i;
+    unsigned int width, height, layers, capacity = 0, i;
     struct wined3d_texture_pool_array *array;
     GLint internal;
 
@@ -184,9 +184,16 @@ static bool pool_assign(struct wined3d_texture_gl *texture_gl, struct wined3d_co
             continue;
         if (array->used_count < array->layers)
             goto found;
+        capacity += array->layers;
     }
 
     layers = min(max(16, POOL_ARRAY_BYTES / (width * height * 4)), POOL_MAX_LAYERS);
+    /* Memory is more limited in a 32-bit process: an array takes its whole size of the address space the driver and
+     * the game's textures share, however few of its layers are used. So there a format and size class starts with 16
+     * layers, and each further array has three times the layers of those before it. A 64-bit process has the room for
+     * arrays as large as they may be, and the fewer arrays a frame binds, the faster it is. */
+    if (sizeof(void *) == 4)
+        layers = min(layers, max(16, capacity * 3));
     {
         static GLint max_layers;
 
