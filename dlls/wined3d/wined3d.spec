@@ -402,6 +402,7 @@
 @ cdecl vkd3d_shader_free_dxbc(ptr)
 @ cdecl vkd3d_shader_free_messages(ptr)
 @ cdecl vkd3d_shader_free_root_signature(ptr)
+@ cdecl vkd3d_shader_free_scan_combined_resource_sampler_info(ptr)
 @ cdecl vkd3d_shader_free_scan_descriptor_info(ptr)
 @ cdecl vkd3d_shader_free_scan_signature_info(ptr)
 @ cdecl vkd3d_shader_free_shader_code(ptr)

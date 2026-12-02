@@ -8,6 +8,7 @@ SOURCES = \
 	gl_cache.c \
 	gl_device.c \
 	gl_general.c \
+	gl_index.c \
 	gl_library.c \
 	gl_object.c \
 	gl_pipeline.c \

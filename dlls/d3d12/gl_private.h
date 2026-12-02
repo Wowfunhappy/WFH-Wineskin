@@ -16,6 +16,7 @@ struct gl_queue;
 struct gl_readback;
 struct gl_buffer_storage;
 struct gl_buffer_cache_entry;
+struct gl_index_cache;
 struct gl_run_cache;
 struct gl_signal_worker;
 struct gl_upload_mirrors;
@@ -81,6 +82,7 @@ struct d3d12_gl_device
     BOOL buffer_cache_initialized;
     UINT64 next_storage_id;
     struct gl_run_cache *run_cache;
+    struct gl_index_cache *index_cache; /* gl_index.c */
     struct gl_signal_worker *signal_worker;
     struct gl_upload_mirrors *upload_mirrors;
     /* What the executing command list has bound natively, so that binding the
@@ -180,6 +182,11 @@ struct d3d12_gl_perf
     UINT signals, signals_completed, pending_max, fence_waits;
     /* general path */
     UINT general_cb_skips;
+    /* descriptor array indices on the general path */
+    UINT index_draws, index_pieces, index_split_draws, index_hits, index_misses, index_stale, index_uncacheable, index_waits;
+    UINT index_elements_draws, index_rebinds, index_regrouped, index_instance_loops;
+    UINT index_worst_pieces, index_worst_primitives;
+    LONGLONG index_build_ticks;
     UINT general_binds, general_cb_updates, general_descriptor_reads, general_views_created;
     UINT64 general_cb_bytes;
     LONGLONG general_bind_ticks;
@@ -212,11 +219,24 @@ HRESULT d3d12_gl_buffer_materialize(struct d3d12_gl_device *, const struct d3d12
 HRESULT d3d12_gl_buffer_reference_read(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *,
         UINT64, UINT64, void *);
 HRESULT d3d12_gl_buffer_read(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64, UINT64, void *);
+/* Reads bytes that the CPU has, and returns S_FALSE for bytes that only the GPU has (a read waits for it). */
+HRESULT d3d12_gl_buffer_read_known(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64, UINT64, void *);
 void d3d12_gl_buffer_reference_release(struct d3d12_gl_buffer_reference *);
 BOOL d3d12_gl_buffer_reference_identity(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *,
         UINT64 *, UINT64 *);
 BOOL d3d12_gl_buffer_reference_unchanged(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *,
         UINT64, UINT64, UINT64, UINT64 *);
+/* A vertex or index buffer that a list binds. */
+struct gl_vertex_binding
+{
+    D3D12_VERTEX_BUFFER_VIEW view;
+    struct d3d12_gl_buffer_reference reference;
+};
+struct gl_index_binding
+{
+    D3D12_INDEX_BUFFER_VIEW view;
+    struct d3d12_gl_buffer_reference reference;
+};
 void d3d12_gl_run_cache_destroy(struct d3d12_gl_device *);
 void d3d12_gl_signal_worker_drain(struct d3d12_gl_device *);
 void d3d12_gl_signal_worker_stop(struct d3d12_gl_device *);
@@ -369,9 +389,20 @@ struct d3d12_gl_general_root
         struct gl_sampler *state;
     } *static_samplers;
 };
+/* Elements "first" to "first + count - 1" of a descriptor array and where the first one's descriptor comes from;
+ * those after it follow in the same table. */
+struct d3d12_gl_general_segment
+{
+    UINT first, count;
+    enum d3d12_gl_source source;
+    UINT parameter, offset;
+};
 /* One Direct3D 11 slot of a stage and where its descriptor comes from. "parameter" is the root parameter
  * (or static sampler) index, "offset" the descriptor's index in a table, "size" a constant buffer's size and
- * "stride" a structured buffer's stride (0 for raw). */
+ * "stride" a structured buffer's stride (0 for raw).
+ * With "segments" the slot holds an element of a descriptor array instead, the one the value of node "node" of the
+ * pipeline's index plan selects: register "base" is element 0 of "count". A descriptor of another dimension than
+ * "resource_type" (enum vkd3d_shader_resource_type) counts as null, as elements outside the array and the segments do. */
 struct d3d12_gl_general_binding
 {
     D3D12_DESCRIPTOR_RANGE_TYPE type;
@@ -379,6 +410,10 @@ struct d3d12_gl_general_binding
     enum d3d12_gl_source source;
     UINT parameter, offset, size, stride;
     BOOL counter;
+    struct d3d12_gl_general_segment *segments;
+    UINT segment_count, node, base, count, resource_type;
+    /* The element to bind, ~0u for none. The device lock guards it. */
+    UINT element;
 };
 struct d3d12_gl_general_stage
 {
@@ -394,6 +429,14 @@ struct d3d12_gl_general_stage
      * bytes, zero from constant_used on. NULL while the contents are not known (filled on the GPU). */
     BYTE *constant_shadow[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT constant_used[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    /* The GPU bytes a constant buffer was last copied from ("bytes" is 0 for none), so that copying the same bytes again
+     * is skipped. */
+    struct { UINT64 id, serial, offset; UINT bytes; } constant_gpu[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    /* The constant buffer that a vertex shader adds to SV_InstanceID and a pixel shader to SV_PrimitiveID (struct
+     * vkd3d_shader_system_value_offset_info), in slot "offset_slot"; NULL when the shader reads neither. */
+    ID3D11Buffer *offset_buffer;
+    struct wined3d_buffer *wined3d_offset_buffer;
+    UINT offset_slot, offset_values[4];
     /* How many slots of each kind the last binding set. */
     UINT srv_bound, sampler_bound, cb_bound;
 };
@@ -411,6 +454,18 @@ struct d3d12_gl_general_pipeline
     DXGI_FORMAT dsv_format;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
+    /* The descriptor array indices that the CPU evaluates, or NULL. */
+    struct d3d12_gl_index_plan *index;
+    /* The order of a draw's primitives changes nothing it writes: it only writes depth, which is the nearest (or farthest)
+     * of them whatever their order. "unblended": the pipeline has no blending or logic operation. */
+    BOOL order_free, unblended;
+    /* The vertex shader reads SV_VertexID. */
+    BOOL vertex_id;
+    /* The pipeline with a register for each array element, made when a draw's index is in constant buffer memory that
+     * only the GPU knows (d3d12_gl_general_elements()); "source" is the description it is made from. */
+    struct gl_general_source *source;
+    struct d3d12_gl_general_pipeline *elements;
+    BOOL elements_tried;
 };
 struct d3d12_gl_general_argument
 {
@@ -444,13 +499,76 @@ struct d3d12_gl_general_writes
     ID3D12Resource *counters[D3D11_1_UAV_SLOT_COUNT];
     UINT64 counter_offsets[D3D11_1_UAV_SLOT_COUNT];
 };
+/* A binding with segments binds its "element". */
 HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
         const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *,
         struct gl_view *const *rtvs, UINT, struct gl_view *dsv, struct d3d12_gl_general_writes *);
+/* The element of its array that a binding with segments has under the index plan's values, ~0u for none. */
+UINT d3d12_gl_general_element(const struct d3d12_gl_general_pipeline *, const struct d3d12_gl_general_binding *);
+/* Binds element "element" to the slot of a texture, buffer or sampler binding with segments. */
+void d3d12_gl_general_bind_element(struct d3d12_gl_device *, const struct d3d12_gl_general_root *,
+        const struct d3d12_gl_general_arguments *, enum d3d12_gl_stage, const struct d3d12_gl_general_binding *,
+        UINT element);
+/* What the stages add to SV_InstanceID and SV_PrimitiveID. */
+void d3d12_gl_general_set_offsets(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *, UINT instance,
+        UINT primitive);
+HRESULT d3d12_gl_general_find_source(const struct d3d12_gl_general_root *, enum d3d12_gl_stage,
+        D3D12_DESCRIPTOR_RANGE_TYPE, UINT space, UINT reg, struct d3d12_gl_general_binding *);
+/* NULL when there is none that works. */
+struct d3d12_gl_general_pipeline *d3d12_gl_general_elements(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *);
 void d3d12_gl_general_writes_finish(struct d3d12_gl_device *, struct d3d12_gl_general_writes *);
 struct d3d12_gl_general_pipeline *d3d12_gl_pipeline_general(ID3D12PipelineState *);
 struct d3d12_gl_general_root *d3d12_gl_root_general(ID3D12RootSignature *);
+/* Descriptor arrays indexed by what the CPU can evaluate (gl_index.c). */
+struct vkd3d_shader_descriptor_index_info;
+struct vkd3d_shader_scan_signature_info;
+struct vkd3d_shader_signature;
+struct d3d12_gl_index_stage
+{
+    const struct vkd3d_shader_descriptor_index_info *info;
+    const struct vkd3d_shader_scan_signature_info *signatures;
+};
+/* Makes the plan from the stages' scans (NULL "info" for none) and gives the bindings with segments, whose nodes are the
+ * scans', the plan's. */
+HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *, const D3D12_INPUT_LAYOUT_DESC *,
+        const struct d3d12_gl_index_stage stages[D3D12_GL_STAGE_COUNT], struct d3d12_gl_general_pipeline *);
+void d3d12_gl_index_plan_destroy(struct d3d12_gl_index_plan *);
+/* The components of the input registers that d3d12_gl_index_plan_create() can give values. */
+void d3d12_gl_index_input_masks(const struct vkd3d_shader_signature *, const D3D12_INPUT_LAYOUT_DESC *, UINT8 masks[32]);
+UINT d3d12_gl_index_value(const struct d3d12_gl_index_plan *, UINT node);
+BOOL d3d12_gl_index_varies(const struct d3d12_gl_index_plan *);
+BOOL d3d12_gl_index_reads_constants(const struct d3d12_gl_index_plan *);
+struct gl_index_runs;
+struct d3d12_gl_index_draw
+{
+    BOOL indexed;
+    UINT count, instances, start, start_instance;
+    INT base_vertex;
+    D3D12_PRIMITIVE_TOPOLOGY topology;
+    const struct gl_vertex_binding *vertex_buffers; /* 32 */
+    const struct gl_index_binding *index_buffer;
+    /* An occlusion or statistics query counts what the draw does. */
+    BOOL counted;
+    /* Filled by d3d12_gl_index_prepare(). */
+    struct gl_index_runs *vertex_runs, *instance_runs;
+    BOOL vertex_runs_cached;
+};
+/* Evaluates what a draw's (or with "draw" NULL a dispatch's) indices depend on. S_FALSE: something is in memory that only
+ * the GPU knows, and "wait" is not set. */
+HRESULT d3d12_gl_index_prepare(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
+        const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *, struct d3d12_gl_index_draw *,
+        BOOL wait);
+/* Draws a prepared draw of a pipeline whose indices vary, in as many parts as they need, and binds its resources. */
+HRESULT d3d12_gl_index_draw(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
+        const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *, struct d3d12_gl_index_draw *,
+        struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv);
+void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *);
+void d3d12_gl_index_cache_destroy(struct d3d12_gl_device *);
+BOOL d3d12_gl_vertex_format_size(DXGI_FORMAT, UINT *size, UINT *alignment);
+
 BOOL d3d12_gl_pipeline_tailored(ID3D12PipelineState *);
+/* WINESKIN_D3D12_TAILORED=0 sends every command list to the general path. */
+BOOL d3d12_gl_tailored_enabled(void);
 BOOL d3d12_gl_root_tailored(ID3D12RootSignature *);
 
 /* What the frontend creates and binds through wined3d directly (gl_wined3d.c). */

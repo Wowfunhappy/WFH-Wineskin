@@ -80,6 +80,14 @@ static struct gl_pipeline *pipeline_from_iface(ID3D12PipelineState *iface)
     if (!iface || iface->lpVtbl != &pipeline_vtbl) return NULL;
     return CONTAINING_RECORD(iface, struct gl_pipeline, ID3D12PipelineState_iface);
 }
+BOOL d3d12_gl_tailored_enabled(void)
+{
+    static LONG state; /* 1 enabled, 2 disabled */
+    char value[8];
+
+    if (!state) state = GetEnvironmentVariableA("WINESKIN_D3D12_TAILORED", value, sizeof(value)) == 1 && *value == '0' ? 2 : 1;
+    return state == 1;
+}
 struct d3d12_gl_general_pipeline *d3d12_gl_pipeline_general(ID3D12PipelineState *iface)
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(iface);
@@ -306,7 +314,7 @@ HRESULT d3d12_gl_root_create(struct d3d12_gl_device *device, UINT node, const vo
     else
     {
         root->general = general;
-        root->tailored = !(desc->Flags & ~supported_flags) && supported_root_layout(desc);
+        root->tailored = d3d12_gl_tailored_enabled() && !(desc->Flags & ~supported_flags) && supported_root_layout(desc);
         root->ID3D12RootSignature_iface.lpVtbl = &root_vtbl;
         root->refcount = 1;
         root->device = device;
@@ -1000,7 +1008,7 @@ static void trace_graphics_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *de
     }
 }
 
-static BOOL vertex_format_size(DXGI_FORMAT format, UINT *size, UINT *alignment)
+BOOL d3d12_gl_vertex_format_size(DXGI_FORMAT format, UINT *size, UINT *alignment)
 {
     *alignment = 4;
     switch (format)
@@ -1038,7 +1046,7 @@ static BOOL vertex_format_size(DXGI_FORMAT format, UINT *size, UINT *alignment)
 BOOL d3d12_gl_vertex_format_supported(DXGI_FORMAT format)
 {
     UINT size, alignment;
-    return vertex_format_size(format, &size, &alignment);
+    return d3d12_gl_vertex_format_size(format, &size, &alignment);
 }
 
 static HRESULT map_input_layout(const D3D12_INPUT_LAYOUT_DESC *desc, const D3D12_SHADER_BYTECODE *vs,
@@ -1073,7 +1081,7 @@ static HRESULT map_input_layout(const D3D12_INPUT_LAYOUT_DESC *desc, const D3D12
                 && e->InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA))
         { hr = E_INVALIDARG; goto done; }
         instance = e->InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
-        if ((!instance && e->InstanceDataStepRate) || !vertex_format_size(e->Format, &size, &alignment))
+        if ((!instance && e->InstanceDataStepRate) || !d3d12_gl_vertex_format_size(e->Format, &size, &alignment))
         { hr = E_NOTIMPL; goto done; }
         offset = e->AlignedByteOffset;
         if (offset == D3D12_APPEND_ALIGNED_ELEMENT) offset = (next_offset[slot] + alignment - 1) & ~(alignment - 1);

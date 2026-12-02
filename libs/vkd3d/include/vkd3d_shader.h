@@ -141,6 +141,8 @@ enum vkd3d_shader_structure_type
     VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DENORMAL_MODE_INFO,
     /** The structure is a vkd3d_shader_descriptor_index_info structure. WINESKIN. */
     VKD3D_SHADER_STRUCTURE_TYPE_DESCRIPTOR_INDEX_INFO,
+    /** The structure is a vkd3d_shader_system_value_offset_info structure. WINESKIN. */
+    VKD3D_SHADER_STRUCTURE_TYPE_SYSTEM_VALUE_OFFSET_INFO,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_STRUCTURE_TYPE),
 };
@@ -2636,6 +2638,30 @@ struct vkd3d_shader_descriptor_index_info
      */
     struct vkd3d_shader_index_output *outputs;
     unsigned int output_count;
+};
+
+/**
+ * WINESKIN: A chained structure for a caller that draws a draw call in parts,
+ * with the target VKD3D_SHADER_TARGET_DXBC_TPF.
+ *
+ * Each part counts its instances and primitives from 0. With this structure a
+ * vertex shader adds the first component of a constant buffer's first vector
+ * to SV_InstanceID, and a pixel shader the second component to
+ * SV_PrimitiveID. A shader that doesn't read its system value doesn't declare
+ * the constant buffer.
+ *
+ * This structure extends vkd3d_shader_compile_info, for vkd3d_shader_compile()
+ * of dxbc-tpf and dxbc-dxil shaders.
+ */
+struct vkd3d_shader_system_value_offset_info
+{
+    /** Must be set to VKD3D_SHADER_STRUCTURE_TYPE_SYSTEM_VALUE_OFFSET_INFO. */
+    enum vkd3d_shader_structure_type type;
+    /** Optional pointer to a structure containing further parameters. */
+    const void *next;
+
+    /** The constant buffer register of the target, which no binding or slot uses. */
+    unsigned int constant_buffer;
 };
 
 /**

@@ -2460,10 +2460,13 @@ static void wined3d_cs_exec_reset_state(struct wined3d_cs *cs, const void *data)
     const struct wined3d_device *device = cs->c.device;
     const struct wined3d_cs_reset_state *op = data;
     const struct wined3d_state_entry *state_table;
-    unsigned int state;
+    unsigned int state, i;
 
     state_cleanup(&cs->state);
     wined3d_state_reset(&cs->state, &device->adapter->d3d_info);
+    /* WINESKIN: the base vertex ID is zero again, and the current program's uniform has that of the last draw. */
+    for (i = 0; i < device->context_count; ++i)
+        device->contexts[i]->constant_update_mask |= WINED3D_SHADER_CONST_BASE_VERTEX_ID;
     if (op->invalidate)
     {
         state_table = device->state_table;

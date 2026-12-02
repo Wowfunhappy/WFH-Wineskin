@@ -5840,6 +5840,25 @@ HRESULT d3d12_gl_buffer_reference_read(struct d3d12_gl_device *device,
     return hr;
 }
 
+HRESULT d3d12_gl_buffer_read_known(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
+        UINT64 offset, UINT64 size, void *out)
+{
+    BOOL known;
+
+    if (!reference || !reference->owner || offset > reference->size || size > reference->size - offset
+            || (UINT64)(SIZE_T)size != size || (size && !out)) return E_INVALIDARG;
+    if (!size) return S_OK;
+    if (reference->cpu_data)
+    {
+        memcpy(out, reference->cpu_data + (SIZE_T)offset, (SIZE_T)size);
+        return S_OK;
+    }
+    d3d12_gl_device_lock(device);
+    known = buffer_cache_read(reference->storage, reference->offset + offset, size, out);
+    d3d12_gl_device_unlock(device);
+    return known ? S_OK : S_FALSE;
+}
+
 HRESULT d3d12_gl_buffer_read(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
         UINT64 offset, UINT64 size, void *out)
 {

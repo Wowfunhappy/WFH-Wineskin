@@ -6,6 +6,11 @@
  * pipeline records where the slot's value comes from: a descriptor-table entry, a root descriptor, root
  * constants or a static sampler. Before each draw or dispatch, d3d12_gl_general_bind_resources() reads
  * those sources from the bound root arguments and binds them.
+ *
+ * Accesses to a descriptor array whose index the CPU can evaluate have a slot for each index instead of one for each
+ * element (gl_index.c, struct vkd3d_shader_descriptor_index_info). Indices of literals and constant buffer words always do.
+ * Those that depend on vertex or instance data have them when the array's elements don't fit: with slots a draw is split
+ * where the index changes, with elements the shader tests the index.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +24,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 #define GENERAL_SAMPLER_SLOTS D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT
 /* The most UAV slots a Direct3D 11 device has; it binds device->uav_slot_count of them. */
 #define GENERAL_UAV_SLOTS D3D11_1_UAV_SLOT_COUNT
+/* The textures and buffers a stage of an OpenGL program reads. */
+#define GENERAL_TEXTURE_UNITS 16
 #define TAG(a, b, c, d) ((UINT)(a) | ((UINT)(b) << 8) | ((UINT)(c) << 16) | ((UINT)(d) << 24))
 
 static BOOL visible(D3D12_SHADER_VISIBILITY visibility, enum d3d12_gl_stage stage)
@@ -262,7 +269,7 @@ static D3D12_DESCRIPTOR_RANGE_TYPE descriptor_class(enum vkd3d_shader_descriptor
 }
 
 /* Finds where the descriptor in register "reg" of "space" comes from for the stage. */
-static HRESULT find_source(const struct d3d12_gl_general_root *root, enum d3d12_gl_stage stage,
+HRESULT d3d12_gl_general_find_source(const struct d3d12_gl_general_root *root, enum d3d12_gl_stage stage,
         D3D12_DESCRIPTOR_RANGE_TYPE type, UINT space, UINT reg, struct d3d12_gl_general_binding *binding)
 {
     UINT i, j;
@@ -443,8 +450,167 @@ static void stage_cleanup(struct d3d12_gl_general_stage *stage)
         if (stage->constant_buffers[i]) ID3D11Buffer_Release(stage->constant_buffers[i]);
         free(stage->constant_shadow[i]);
     }
+    if (stage->offset_buffer) ID3D11Buffer_Release(stage->offset_buffer);
+    for (i = 0; i < stage->binding_count; ++i) free(stage->bindings[i].segments);
     free(stage->bindings);
     memset(stage, 0, sizeof(*stage));
+}
+
+/* Which descriptor array indices have slots. */
+enum index_mode
+{
+    INDEX_INPUTS,    /* those of literals, constant buffers, vertex and instance data */
+    INDEX_CONSTANTS, /* those of literals and constant buffers */
+    INDEX_ELEMENTS,  /* none */
+};
+
+/* The scan of one stage, for the pipeline's index plan, and what the stages after it and the choice of a mode need. */
+struct stage_index
+{
+    enum index_mode mode;
+    const D3D12_INPUT_LAYOUT_DESC *layout; /* the vertex shader's */
+    const struct vkd3d_shader_descriptor_index_info *vs; /* the pixel shader's inputs */
+    struct vkd3d_shader_descriptor_index_info info;
+    struct vkd3d_shader_scan_signature_info signatures;
+    /* An array has a register for each of its elements; not all of them have one; the registers such arrays have. */
+    BOOL elements, truncated;
+    UINT element_count;
+    /* Another mode may do better than more elements than a stage has texture units. */
+    BOOL refuse;
+};
+
+static void stage_index_cleanup(struct stage_index *index)
+{
+    vkd3d_shader_free_descriptor_index_info(&index->info);
+    vkd3d_shader_free_scan_signature_info(&index->signatures);
+    memset(&index->signatures, 0, sizeof(index->signatures));
+}
+
+/* Where the elements of a descriptor array come from: each root signature range has a run of them. */
+static HRESULT array_segments(const struct d3d12_gl_general_root *root, enum d3d12_gl_stage stage,
+        const struct vkd3d_shader_descriptor_info *d, struct d3d12_gl_general_binding *binding)
+{
+    D3D12_DESCRIPTOR_RANGE_TYPE type = binding->type;
+    UINT64 end = d->count == ~0u ? 0x100000000ull : (UINT64)d->register_index + d->count, reg, next;
+    struct d3d12_gl_general_binding source;
+    struct d3d12_gl_general_segment *segment;
+    UINT i, j, capacity = 0;
+
+    binding->base = d->register_index;
+    binding->count = d->count;
+    binding->resource_type = d->resource_type;
+    for (i = 0; i < root->parameter_count; ++i) capacity += max(1, root->parameters[i].range_count);
+    capacity += root->static_sampler_count;
+    if (!(binding->segments = calloc(max(1, capacity), sizeof(*binding->segments)))) return E_OUTOFMEMORY;
+    for (reg = d->register_index; reg < end; reg = next)
+    {
+        memset(&source, 0, sizeof(source));
+        if (FAILED(d3d12_gl_general_find_source(root, stage, type, d->register_space, reg, &source)))
+        {
+            /* The next register that something has. */
+            next = end;
+            for (i = 0; i < root->parameter_count; ++i)
+            {
+                const struct d3d12_gl_general_parameter *p = &root->parameters[i];
+
+                if (p->type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+                {
+                    if (p->space == d->register_space && p->reg > reg) next = min(next, p->reg);
+                    continue;
+                }
+                for (j = 0; j < p->range_count; ++j)
+                    if (p->ranges[j].space == d->register_space && p->ranges[j].base > reg)
+                        next = min(next, p->ranges[j].base);
+            }
+            for (i = 0; i < root->static_sampler_count; ++i)
+                if (root->static_samplers[i].space == d->register_space && root->static_samplers[i].reg > reg)
+                    next = min(next, root->static_samplers[i].reg);
+            continue;
+        }
+        next = reg + 1;
+        if (source.source == D3D12_GL_SOURCE_TABLE)
+        {
+            const struct d3d12_gl_general_parameter *p = &root->parameters[source.parameter];
+
+            for (j = 0; j < p->range_count; ++j)
+            {
+                const struct d3d12_gl_general_range *range = &p->ranges[j];
+
+                if (range->type != type || range->space != d->register_space || reg < range->base
+                        || (range->count != UINT_MAX && reg - range->base >= range->count)) continue;
+                next = range->count == UINT_MAX ? end : min(end, (UINT64)range->base + range->count);
+                break;
+            }
+        }
+        if (binding->segment_count == capacity) return E_INVALIDARG;
+        segment = &binding->segments[binding->segment_count++];
+        segment->first = reg - d->register_index;
+        segment->count = min(next - reg, 0xffffffffu);
+        segment->source = source.source;
+        segment->parameter = source.parameter;
+        segment->offset = source.offset;
+    }
+    if (binding->segment_count) return S_OK;
+    WARN("Stage %u uses an array of type %u at register %u, space %u, which the root signature does not provide.\n",
+            stage, type, d->register_index, d->register_space);
+    return E_INVALIDARG;
+}
+
+/* Scans a shader. The vertex shader's inputs that d3d12_gl_index_plan_create() can't give values, and the pixel shader's that the
+ * vertex shader's report doesn't have, are no part of any index. */
+static HRESULT scan_stage(enum d3d12_gl_stage stage, struct vkd3d_shader_compile_info *info, struct stage_index *index,
+        struct vkd3d_shader_scan_descriptor_info *descriptors)
+{
+    UINT i, pass, missing;
+    UINT8 masks[32];
+    char *messages;
+    int ret;
+
+    memset(&index->info, 0, sizeof(index->info));
+    index->info.type = VKD3D_SHADER_STRUCTURE_TYPE_DESCRIPTOR_INDEX_INFO;
+    index->info.next = descriptors;
+    memset(&index->signatures, 0, sizeof(index->signatures));
+    index->signatures.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;
+    index->signatures.next = &index->info;
+    if (index->mode == INDEX_INPUTS && (stage == D3D12_GL_STAGE_VS || stage == D3D12_GL_STAGE_PS))
+    {
+        index->info.flags = VKD3D_SHADER_DESCRIPTOR_INDEX_INPUTS | VKD3D_SHADER_DESCRIPTOR_INDEX_INPUT_MASKS;
+        if (stage == D3D12_GL_STAGE_VS)
+        {
+            index->info.flags |= VKD3D_SHADER_DESCRIPTOR_INDEX_OUTPUTS;
+            memset(index->info.input_masks, 0xf, sizeof(index->info.input_masks));
+        }
+        for (i = 0; stage == D3D12_GL_STAGE_PS && index->vs && i < index->vs->output_count; ++i)
+            if (index->vs->outputs[i].io.register_index < ARRAY_SIZE(index->info.input_masks))
+                index->info.input_masks[index->vs->outputs[i].io.register_index] |= 1u << index->vs->outputs[i].io.component;
+    }
+    info->next = index->mode == INDEX_ELEMENTS ? (void *)descriptors : (void *)&index->signatures;
+    for (pass = 0; pass < 2; ++pass)
+    {
+        messages = NULL;
+        ret = vkd3d_shader_scan(info, &messages);
+        if (ret < 0) WARN("Stage %u: scan failed, ret %d: %s\n", stage, ret, debugstr_a(messages));
+        vkd3d_shader_free_messages(messages);
+        if (ret < 0) return E_INVALIDARG;
+        if (pass || stage != D3D12_GL_STAGE_VS || index->mode != INDEX_INPUTS) return S_OK;
+        d3d12_gl_index_input_masks(&index->signatures.input, index->layout, masks);
+        for (i = 0, missing = 0; i < index->info.node_count; ++i)
+        {
+            const struct vkd3d_shader_index_node *node = &index->info.nodes[i];
+            if (node->op == VKD3D_SHADER_INDEX_OP_INPUT && (node->u.io.register_index >= ARRAY_SIZE(masks)
+                    || !(masks[node->u.io.register_index] & (1u << node->u.io.component)))) ++missing;
+        }
+        if (!missing) return S_OK;
+        TRACE("Stage %u: the index reports use %u inputs without known data.\n", stage, missing);
+        memcpy(index->info.input_masks, masks, sizeof(masks));
+        stage_index_cleanup(index);
+        index->signatures.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;
+        index->signatures.next = &index->info;
+        vkd3d_shader_free_scan_descriptor_info(descriptors);
+        descriptors->descriptors = NULL;
+        descriptors->descriptor_count = 0;
+    }
+    return S_OK;
 }
 
 /* Translates one stage's shader and records its bindings. The stage's UAVs take the Direct3D 11 UAV slots
@@ -452,8 +618,9 @@ static void stage_cleanup(struct d3d12_gl_general_stage *stage)
  * first slot after them. */
 static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d12_gl_general_root *root,
         enum d3d12_gl_stage stage, const D3D12_SHADER_BYTECODE *bytecode, UINT *uav_next, UINT uav_limit,
-        struct d3d12_gl_general_stage *out, struct vkd3d_shader_code *translated)
+        struct d3d12_gl_general_stage *out, struct vkd3d_shader_code *translated, struct stage_index *index)
 {
+    struct vkd3d_shader_system_value_offset_info offset_info = {VKD3D_SHADER_STRUCTURE_TYPE_SYSTEM_VALUE_OFFSET_INFO};
     struct vkd3d_shader_scan_descriptor_info descriptors = {VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DESCRIPTOR_INFO};
     struct vkd3d_shader_interface_info interface_info = {VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO};
     struct vkd3d_shader_compile_info info = {VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO};
@@ -477,22 +644,15 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
             ? VKD3D_SHADER_SOURCE_DXBC_DXIL : VKD3D_SHADER_SOURCE_DXBC_TPF;
     info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
     info.log_level = VKD3D_SHADER_LOG_WARNING;
-    info.next = &descriptors;
-    if ((ret = vkd3d_shader_scan(&info, &messages)) < 0)
-    {
-        WARN("Stage %u: scan failed, ret %d: %s\n", stage, ret, debugstr_a(messages));
-        vkd3d_shader_free_messages(messages);
-        return E_INVALIDARG;
-    }
-    vkd3d_shader_free_messages(messages);
-    messages = NULL;
+    if (FAILED(hr = scan_stage(stage, &info, index, &descriptors))) return hr;
 
     if (descriptors.descriptor_count && !(bindings = calloc(descriptors.descriptor_count, sizeof(*bindings))))
     { hr = E_OUTOFMEMORY; goto done; }
-    for (i = 0, count = 0; i < descriptors.descriptor_count; ++i)
+    for (i = 0, count = index->info.slot_count; i < descriptors.descriptor_count; ++i)
     {
         UINT n = descriptors.descriptors[i].count;
-        count += n == ~0u ? GENERAL_SRV_SLOTS : n;
+        if (descriptors.descriptors[i].flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_INDEX_SLOTS) continue;
+        count += n == ~0u ? GENERAL_SRV_SLOTS : min(n, GENERAL_SRV_SLOTS);
     }
     if (count && !(out->bindings = calloc(count, sizeof(*out->bindings)))) { hr = E_OUTOFMEMORY; goto done; }
 
@@ -502,6 +662,7 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
         D3D12_DESCRIPTOR_RANGE_TYPE type = descriptor_class(d->type);
         UINT n = d->count, first_slot = next_slot[type];
 
+        if (d->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_INDEX_SLOTS) continue;
         if (n == ~0u)
         {
             /* An unbounded array reaches the registers the root signature provides from its first one on,
@@ -511,8 +672,11 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
             for (n = 0; n < limit; ++n)
             {
                 memset(&probe, 0, sizeof(probe));
-                if (FAILED(find_source(root, stage, type, d->register_space, d->register_index + n, &probe))) break;
+                if (FAILED(d3d12_gl_general_find_source(root, stage, type, d->register_space, d->register_index + n, &probe)))
+                    break;
             }
+            if (n == limit && SUCCEEDED(d3d12_gl_general_find_source(root, stage, type, d->register_space,
+                    d->register_index + n, &probe))) index->truncated = TRUE;
             if (!n) n = 1;
             TRACE("Stage %u: unbounded %u array at register %u, space %u, has %u descriptors.\n",
                     stage, type, d->register_index, d->register_space, n);
@@ -523,6 +687,12 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
             hr = E_NOTIMPL;
             goto done;
         }
+        if (d->count != 1)
+        {
+            index->elements = TRUE;
+            if (type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) index->element_count += n;
+            if (index->refuse && (index->truncated || index->element_count > GENERAL_TEXTURE_UNITS)) { hr = E_NOTIMPL; goto done; }
+        }
         for (j = 0; j < n; ++j)
         {
             struct d3d12_gl_general_binding *binding = &out->bindings[out->binding_count];
@@ -530,7 +700,7 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
             binding->type = type;
             binding->slot = first_slot + j;
             binding->counter = !!(d->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_UAV_COUNTER);
-            if (FAILED(hr = find_source(root, stage, type, d->register_space, d->register_index + j, binding)))
+            if (FAILED(hr = d3d12_gl_general_find_source(root, stage, type, d->register_space, d->register_index + j, binding)))
             {
                 /* Elements of an array past the root signature's range are never read. */
                 if (j && d->count != 1) { hr = S_OK; binding->source = D3D12_GL_SOURCE_NONE; }
@@ -548,13 +718,57 @@ static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d1
         ++binding_count;
     }
 
+    /* The slots of known indices. One with a literal index is the binding of that descriptor. */
+    for (i = 0; i < index->info.slot_count; ++i)
+    {
+        struct vkd3d_shader_descriptor_index_slot *slot = &index->info.slots[i];
+        const struct vkd3d_shader_index_node *node = &index->info.nodes[slot->node];
+        struct d3d12_gl_general_binding *binding = &out->bindings[out->binding_count];
+        D3D12_DESCRIPTOR_RANGE_TYPE type = descriptor_class(slot->descriptor.type);
+
+        if (next_slot[type] >= slot_limit[type])
+        {
+            WARN("Stage %u: the slots of descriptor array indices of type %u exceed the %u Direct3D 11 slots.\n",
+                    stage, type, slot_limit[type]);
+            hr = E_NOTIMPL;
+            goto done;
+        }
+        memset(binding, 0, sizeof(*binding));
+        binding->type = type;
+        binding->slot = slot->slot = next_slot[type]++;
+        binding->counter = !!(slot->descriptor.flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_UAV_COUNTER);
+        ++out->binding_count;
+        if (node->op == VKD3D_SHADER_INDEX_OP_LITERAL)
+        {
+            if (FAILED(hr = d3d12_gl_general_find_source(root, stage, type, slot->descriptor.register_space,
+                    node->u.literal, binding))) goto done;
+            continue;
+        }
+        binding->node = slot->node;
+        if (FAILED(hr = array_segments(root, stage, &slot->descriptor, binding))) goto done;
+    }
+    out->offset_slot = next_slot[D3D12_DESCRIPTOR_RANGE_TYPE_CBV];
+
     interface_info.bindings = bindings;
     interface_info.binding_count = binding_count;
     info.next = &interface_info;
-    if ((ret = vkd3d_shader_compile(&info, translated, &messages)) < 0)
+    if (index->mode != INDEX_ELEMENTS)
+    {
+        /* The compilation takes the descriptor index information alone; see struct vkd3d_shader_descriptor_index_info. */
+        interface_info.next = &index->info;
+        index->info.next = NULL;
+    }
+    if (index->mode == INDEX_INPUTS && out->offset_slot < GENERAL_CB_SLOTS)
+    {
+        offset_info.constant_buffer = out->offset_slot;
+        index->info.next = &offset_info;
+    }
+    ret = vkd3d_shader_compile(&info, translated, &messages);
+    index->info.next = NULL;
+    if (ret < 0)
     {
         WARN("Stage %u: translation failed, ret %d: %s\n", stage, ret, debugstr_a(messages));
-        hr = ret == VKD3D_ERROR_NOT_IMPLEMENTED ? E_NOTIMPL : E_INVALIDARG;
+        hr = ret == VKD3D_ERROR_NOT_IMPLEMENTED ? E_NOTIMPL : ret == VKD3D_ERROR_OUT_OF_MEMORY ? E_OUTOFMEMORY : E_INVALIDARG;
         goto done;
     }
     if (messages && *messages) TRACE("Stage %u: %s\n", stage, debugstr_a(messages));
@@ -578,12 +792,121 @@ done:
     return hr;
 }
 
+/* Whether a translated program reads no more textures and buffers than a stage of an OpenGL program can. A texture read
+ * with two samplers counts twice. */
+static BOOL fits_texture_units(const struct vkd3d_shader_code *code)
+{
+    struct vkd3d_shader_scan_combined_resource_sampler_info pairs = {VKD3D_SHADER_STRUCTURE_TYPE_SCAN_COMBINED_RESOURCE_SAMPLER_INFO};
+    struct vkd3d_shader_compile_info info = {VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO};
+    BOOL fits;
+
+    info.source = *code;
+    info.source_type = VKD3D_SHADER_SOURCE_DXBC_TPF;
+    info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
+    info.next = &pairs;
+    if (vkd3d_shader_scan(&info, NULL) < 0) return FALSE;
+    fits = pairs.combined_sampler_count <= GENERAL_TEXTURE_UNITS;
+    vkd3d_shader_free_scan_combined_resource_sampler_info(&pairs);
+    return fits;
+}
+
 /* Pipelines. */
+
+/* What a pipeline is made from, for making it with a register for each array element. The root signature belongs to the
+ * pipeline object, which outlives the general form. */
+struct gl_general_source
+{
+    const struct d3d12_gl_general_root *root;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC compute;
+    BOOL is_compute;
+};
+
+static void bytecode_free(D3D12_SHADER_BYTECODE *code)
+{
+    free((void *)code->pShaderBytecode);
+}
+
+static void general_source_destroy(struct gl_general_source *source)
+{
+    UINT i;
+
+    if (!source) return;
+    bytecode_free(&source->graphics.VS);
+    bytecode_free(&source->graphics.HS);
+    bytecode_free(&source->graphics.DS);
+    bytecode_free(&source->graphics.GS);
+    bytecode_free(&source->graphics.PS);
+    bytecode_free(&source->compute.CS);
+    for (i = 0; source->graphics.InputLayout.pInputElementDescs && i < source->graphics.InputLayout.NumElements; ++i)
+        free((void *)source->graphics.InputLayout.pInputElementDescs[i].SemanticName);
+    free((void *)source->graphics.InputLayout.pInputElementDescs);
+    free(source);
+}
+
+static BOOL bytecode_copy(D3D12_SHADER_BYTECODE *dst, const D3D12_SHADER_BYTECODE *src)
+{
+    void *data;
+
+    if (!src->BytecodeLength) return TRUE;
+    if (!(data = malloc(src->BytecodeLength))) return FALSE;
+    memcpy(data, src->pShaderBytecode, src->BytecodeLength);
+    dst->pShaderBytecode = data;
+    dst->BytecodeLength = src->BytecodeLength;
+    return TRUE;
+}
+
+/* Without stream output, which the copy leaves out. */
+static struct gl_general_source *general_source_create(const struct d3d12_gl_general_root *root,
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC *graphics, const D3D12_COMPUTE_PIPELINE_STATE_DESC *compute)
+{
+    struct gl_general_source *source;
+    D3D12_INPUT_ELEMENT_DESC *elements = NULL;
+    UINT i;
+
+    if ((graphics && graphics->StreamOutput.NumEntries) || !(source = calloc(1, sizeof(*source)))) return NULL;
+    source->root = root;
+    if (compute)
+    {
+        source->is_compute = TRUE;
+        if (bytecode_copy(&source->compute.CS, &compute->CS)) return source;
+        general_source_destroy(source);
+        return NULL;
+    }
+    source->graphics = *graphics;
+    memset(&source->graphics.VS, 0, sizeof(source->graphics.VS));
+    memset(&source->graphics.HS, 0, sizeof(source->graphics.HS));
+    memset(&source->graphics.DS, 0, sizeof(source->graphics.DS));
+    memset(&source->graphics.GS, 0, sizeof(source->graphics.GS));
+    memset(&source->graphics.PS, 0, sizeof(source->graphics.PS));
+    memset(&source->graphics.StreamOutput, 0, sizeof(source->graphics.StreamOutput));
+    memset(&source->graphics.CachedPSO, 0, sizeof(source->graphics.CachedPSO));
+    source->graphics.pRootSignature = NULL;
+    source->graphics.InputLayout.pInputElementDescs = NULL;
+    if (graphics->InputLayout.NumElements
+            && !(elements = calloc(graphics->InputLayout.NumElements, sizeof(*elements)))) goto fail;
+    source->graphics.InputLayout.pInputElementDescs = elements;
+    for (i = 0; i < graphics->InputLayout.NumElements; ++i)
+    {
+        elements[i] = graphics->InputLayout.pInputElementDescs[i];
+        elements[i].SemanticName = strdup(elements[i].SemanticName);
+        if (!elements[i].SemanticName) goto fail;
+    }
+    if (bytecode_copy(&source->graphics.VS, &graphics->VS) && bytecode_copy(&source->graphics.HS, &graphics->HS)
+            && bytecode_copy(&source->graphics.DS, &graphics->DS) && bytecode_copy(&source->graphics.GS, &graphics->GS)
+            && bytecode_copy(&source->graphics.PS, &graphics->PS)) return source;
+fail:
+    general_source_destroy(source);
+    return NULL;
+}
 
 void d3d12_gl_general_pipeline_destroy(struct d3d12_gl_general_pipeline *pipeline)
 {
     UINT i;
     if (!pipeline) return;
+    d3d12_gl_general_pipeline_destroy(pipeline->elements);
+    general_source_destroy(pipeline->source);
+    d3d12_gl_index_plan_destroy(pipeline->index);
     for (i = 0; i < D3D12_GL_STAGE_COUNT; ++i) stage_cleanup(&pipeline->stages[i]);
     if (pipeline->stream_output) ID3D11GeometryShader_Release(pipeline->stream_output);
     d3d12_gl_input_layout_release(pipeline->input_layout);
@@ -626,14 +949,36 @@ static HRESULT create_constant_buffers(struct d3d12_gl_device *device, struct d3
         stage->wined3d_constant_buffers[binding->slot] = d3d12_gl_wined3d_buffer(device,
                 stage->constant_buffers[binding->slot]);
     }
+    /* The shader adds offsets to a system value if it declares the constant buffer after the others. */
+    if (stage->offset_slot < GENERAL_CB_SLOTS && stage->cb_size[stage->offset_slot])
+    {
+        D3D11_SUBRESOURCE_DATA data = {stage->offset_values};
+
+        desc.ByteWidth = sizeof(stage->offset_values);
+        if (FAILED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, &stage->offset_buffer))) return hr;
+        stage->wined3d_offset_buffer = d3d12_gl_wined3d_buffer(device, stage->offset_buffer);
+    }
     return S_OK;
 }
 
-HRESULT d3d12_gl_general_compute_create(struct d3d12_gl_device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
-        const struct d3d12_gl_general_root *root, struct d3d12_gl_general_pipeline **out)
+static void pipeline_stages_cleanup(struct d3d12_gl_general_pipeline *pipeline, struct vkd3d_shader_code *codes, UINT count)
 {
+    UINT i;
+
+    for (i = 0; i < D3D12_GL_STAGE_COUNT; ++i) stage_cleanup(&pipeline->stages[i]);
+    for (i = 0; i < count; ++i) vkd3d_shader_free_shader_code(&codes[i]);
+    memset(codes, 0, count * sizeof(*codes));
+    d3d12_gl_index_plan_destroy(pipeline->index);
+    pipeline->index = NULL;
+}
+
+static HRESULT compute_create(struct d3d12_gl_device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_root *root, enum index_mode mode, struct d3d12_gl_general_pipeline **out)
+{
+    struct d3d12_gl_index_stage infos[D3D12_GL_STAGE_COUNT] = {{0}};
     struct d3d12_gl_general_pipeline *pipeline;
-    struct vkd3d_shader_code code;
+    struct vkd3d_shader_code code = {0};
+    struct stage_index index;
     UINT uav_next = 0;
     HRESULT hr;
 
@@ -641,15 +986,32 @@ HRESULT d3d12_gl_general_compute_create(struct d3d12_gl_device *device, const D3
     if (!desc->CS.pShaderBytecode || !desc->CS.BytecodeLength) return E_INVALIDARG;
     if (!(pipeline = calloc(1, sizeof(*pipeline)))) return E_OUTOFMEMORY;
     pipeline->compute = TRUE;
+    memset(&index, 0, sizeof(index));
+    index.mode = mode;
     if (SUCCEEDED(hr = translate_stage(device, root, D3D12_GL_STAGE_CS, &desc->CS, &uav_next, device->uav_slot_count,
-            &pipeline->stages[D3D12_GL_STAGE_CS], &code)))
+            &pipeline->stages[D3D12_GL_STAGE_CS], &code, &index)))
     {
-        hr = create_stage_shader(device, D3D12_GL_STAGE_CS, &code, &pipeline->stages[D3D12_GL_STAGE_CS]);
-        vkd3d_shader_free_shader_code(&code);
+        infos[D3D12_GL_STAGE_CS].info = &index.info;
+        infos[D3D12_GL_STAGE_CS].signatures = &index.signatures;
+        hr = d3d12_gl_index_plan_create(root, NULL, infos, pipeline);
     }
+    stage_index_cleanup(&index);
+    if (SUCCEEDED(hr)) hr = create_stage_shader(device, D3D12_GL_STAGE_CS, &code, &pipeline->stages[D3D12_GL_STAGE_CS]);
     if (SUCCEEDED(hr)) hr = create_constant_buffers(device, &pipeline->stages[D3D12_GL_STAGE_CS]);
+    vkd3d_shader_free_shader_code(&code);
     if (FAILED(hr)) d3d12_gl_general_pipeline_destroy(pipeline);
     else *out = pipeline;
+    return hr;
+}
+
+HRESULT d3d12_gl_general_compute_create(struct d3d12_gl_device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_root *root, struct d3d12_gl_general_pipeline **out)
+{
+    HRESULT hr = compute_create(device, desc, root, INDEX_CONSTANTS, out);
+
+    if (hr == E_NOTIMPL) hr = compute_create(device, desc, root, INDEX_ELEMENTS, out);
+    if (SUCCEEDED(hr) && d3d12_gl_index_reads_constants((*out)->index))
+        (*out)->source = general_source_create(root, NULL, desc);
     return hr;
 }
 
@@ -661,14 +1023,120 @@ static BOOL stencil_face_valid(const D3D12_DEPTH_STENCILOP_DESC *face)
             && face->StencilFunc >= D3D12_COMPARISON_FUNC_NEVER && face->StencilFunc <= D3D12_COMPARISON_FUNC_ALWAYS;
 }
 
-HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
-        const struct d3d12_gl_general_root *root, struct d3d12_gl_general_pipeline **out)
+/* Translates a graphics pipeline's shaders with the slots of "mode". "fits": no array has more elements than its stage can
+ * read. With "refuse" such arrays end the translation before the work of it. */
+static HRESULT graphics_translate(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_root *root, enum index_mode mode, BOOL refuse,
+        struct d3d12_gl_general_pipeline *pipeline, struct vkd3d_shader_code codes[D3D12_GL_STAGE_CS], BOOL *fits)
 {
     const D3D12_SHADER_BYTECODE *stages[D3D12_GL_STAGE_CS] = {&desc->VS, &desc->HS, &desc->DS, &desc->GS, &desc->PS};
+    struct d3d12_gl_index_stage infos[D3D12_GL_STAGE_COUNT] = {{0}};
+    struct stage_index indices[D3D12_GL_STAGE_CS];
+    HRESULT hr = S_OK;
+    UINT i, uav_next;
+
+    *fits = TRUE;
+    memset(indices, 0, sizeof(indices));
+    /* The graphics stages' UAVs share the output merger's slots after the render targets, each stage's after
+     * those of the stages before it. The pixel shader's UAVs take slots, and a vertex, hull, domain or
+     * geometry shader's where Direct3D 11 stores through them in that stage (device->uav_shader_stages); a
+     * pipeline whose shader of another stage has UAVs is not supported. */
+    uav_next = desc->NumRenderTargets;
+    for (i = 0; i < D3D12_GL_STAGE_CS && SUCCEEDED(hr); ++i)
+    {
+        static const D3D12_SHADER_VISIBILITY visibility[D3D12_GL_STAGE_CS] =
+        {
+            D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN,
+            D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        BOOL uavs = i == D3D12_GL_STAGE_PS || (device->uav_shader_stages & (1u << visibility[i]));
+
+        if (!stages[i]->BytecodeLength) continue;
+        if (!stages[i]->pShaderBytecode) { hr = E_INVALIDARG; break; }
+        indices[i].mode = mode;
+        indices[i].refuse = refuse;
+        indices[i].layout = &desc->InputLayout;
+        if (i == D3D12_GL_STAGE_PS) indices[i].vs = &indices[D3D12_GL_STAGE_VS].info;
+        if (FAILED(hr = translate_stage(device, root, i, stages[i], &uav_next, uavs ? device->uav_slot_count : uav_next,
+                &pipeline->stages[i], &codes[i], &indices[i]))) break;
+        if (indices[i].elements && (indices[i].truncated || !fits_texture_units(&codes[i]))) *fits = FALSE;
+        infos[i].info = &indices[i].info;
+        infos[i].signatures = &indices[i].signatures;
+    }
+    if (SUCCEEDED(hr)) hr = d3d12_gl_index_plan_create(root, &desc->InputLayout, infos, pipeline);
+    for (i = 0; i < D3D12_GL_STAGE_CS; ++i) stage_index_cleanup(&indices[i]);
+    if (FAILED(hr)) pipeline_stages_cleanup(pipeline, codes, D3D12_GL_STAGE_CS);
+    return hr;
+}
+
+/* The translation of a graphics pipeline that its arrays need: indices that vary inside a draw have slots, and split draws, only
+ * when the elements of their arrays don't fit. */
+static HRESULT graphics_translate_best(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_root *root, struct d3d12_gl_general_pipeline *pipeline,
+        struct vkd3d_shader_code codes[D3D12_GL_STAGE_CS])
+{
+    /* Splitting needs the vertex shader's outputs to be the pixel shader's inputs, and changes what stream output counts. */
+    BOOL splits = !desc->HS.BytecodeLength && !desc->DS.BytecodeLength && !desc->GS.BytecodeLength
+            && !desc->StreamOutput.NumEntries, fits;
+    HRESULT hr;
+
+    hr = graphics_translate(device, desc, root, INDEX_CONSTANTS, splits, pipeline, codes, &fits);
+    if (hr == E_INVALIDARG || (SUCCEEDED(hr) && (fits || !splits))) return hr;
+    if (splits)
+    {
+        if (SUCCEEDED(hr)) pipeline_stages_cleanup(pipeline, codes, D3D12_GL_STAGE_CS);
+        hr = graphics_translate(device, desc, root, INDEX_INPUTS, FALSE, pipeline, codes, &fits);
+        if (SUCCEEDED(hr) && d3d12_gl_index_varies(pipeline->index)) return hr;
+        /* Nothing more has a slot than without the inputs. */
+        if (SUCCEEDED(hr)) pipeline_stages_cleanup(pipeline, codes, D3D12_GL_STAGE_CS);
+        hr = graphics_translate(device, desc, root, INDEX_CONSTANTS, FALSE, pipeline, codes, &fits);
+    }
+    if (FAILED(hr) && hr != E_INVALIDARG)
+        hr = graphics_translate(device, desc, root, INDEX_ELEMENTS, FALSE, pipeline, codes, &fits);
+    return hr;
+}
+
+/* Whether the order of a draw's primitives has no effect: they write no colour and no unordered access view, and the depth they
+ * leave is the nearest or farthest of them. */
+static BOOL graphics_order_free(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_pipeline *pipeline)
+{
+    UINT i, stage;
+
+    for (i = 0; i < desc->NumRenderTargets; ++i)
+        if (desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? i : 0].RenderTargetWriteMask) return FALSE;
+    for (stage = 0; stage < D3D12_GL_STAGE_CS; ++stage)
+        for (i = 0; i < pipeline->stages[stage].binding_count; ++i)
+            if (pipeline->stages[stage].bindings[i].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) return FALSE;
+    return desc->DepthStencilState.DepthEnable && !desc->DepthStencilState.StencilEnable
+            && desc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+            && (desc->DepthStencilState.DepthFunc == D3D12_COMPARISON_FUNC_LESS
+            || desc->DepthStencilState.DepthFunc == D3D12_COMPARISON_FUNC_LESS_EQUAL
+            || desc->DepthStencilState.DepthFunc == D3D12_COMPARISON_FUNC_GREATER
+            || desc->DepthStencilState.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+}
+
+static BOOL reads_vertex_id(const struct vkd3d_shader_code *code)
+{
+    struct vkd3d_shader_signature signature;
+    BOOL ret = FALSE;
+    UINT i;
+
+    if (vkd3d_shader_parse_input_signature(code, &signature, NULL) < 0) return TRUE;
+    for (i = 0; i < signature.element_count; ++i)
+        if (signature.elements[i].sysval_semantic == VKD3D_SHADER_SV_VERTEX_ID) ret = TRUE;
+    vkd3d_shader_free_shader_signature(&signature);
+    return ret;
+}
+
+static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_root *root, BOOL elements, struct d3d12_gl_general_pipeline **out)
+{
     D3D11_SO_DECLARATION_ENTRY so_entries[D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT];
     struct vkd3d_shader_code codes[D3D12_GL_STAGE_CS] = {{0}}, *so_code;
     struct d3d12_gl_general_pipeline *pipeline;
-    UINT i, rt_count = desc->NumRenderTargets, uav_next;
+    UINT i, rt_count = desc->NumRenderTargets;
+    BOOL fits = TRUE;
     HRESULT hr = S_OK;
 
     *out = NULL;
@@ -708,28 +1176,24 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
     pipeline->strip_cut = desc->IBStripCutValue;
     pipeline->rasterized_stream = desc->StreamOutput.NumEntries ? desc->StreamOutput.RasterizedStream : 0;
 
-    /* The graphics stages' UAVs share the output merger's slots after the render targets, each stage's after
-     * those of the stages before it. The pixel shader's UAVs take slots, and a vertex, hull, domain or
-     * geometry shader's where Direct3D 11 stores through them in that stage (device->uav_shader_stages); a
-     * pipeline whose shader of another stage has UAVs is not supported. */
-    uav_next = rt_count;
+    if (elements) hr = graphics_translate(device, desc, root, INDEX_ELEMENTS, FALSE, pipeline, codes, &fits);
+    else hr = graphics_translate_best(device, desc, root, pipeline, codes);
+    if (SUCCEEDED(hr) && !fits) hr = E_NOTIMPL;
+    if (FAILED(hr)) goto done;
     for (i = 0; i < D3D12_GL_STAGE_CS; ++i)
     {
-        static const D3D12_SHADER_VISIBILITY visibility[D3D12_GL_STAGE_CS] =
-        {
-            D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN,
-            D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL,
-        };
-        BOOL uavs = i == D3D12_GL_STAGE_PS || (device->uav_shader_stages & (1u << visibility[i]));
-
-        if (!stages[i]->BytecodeLength) continue;
-        if (!stages[i]->pShaderBytecode) { hr = E_INVALIDARG; goto done; }
-        if (FAILED(hr = translate_stage(device, root, i, stages[i], &uav_next,
-                uavs ? device->uav_slot_count : uav_next, &pipeline->stages[i], &codes[i])))
-            goto done;
+        if (!codes[i].size) continue;
         if (FAILED(hr = create_stage_shader(device, i, &codes[i], &pipeline->stages[i]))) goto done;
         if (FAILED(hr = create_constant_buffers(device, &pipeline->stages[i]))) goto done;
     }
+    pipeline->order_free = graphics_order_free(desc, pipeline);
+    pipeline->unblended = TRUE;
+    for (i = 0; i < rt_count; ++i)
+    {
+        const D3D12_RENDER_TARGET_BLEND_DESC *rt = &desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? i : 0];
+        if (rt->BlendEnable || rt->LogicOpEnable) pipeline->unblended = FALSE;
+    }
+    pipeline->vertex_id = reads_vertex_id(&codes[D3D12_GL_STAGE_VS]);
 
     if (desc->StreamOutput.NumEntries)
     {
@@ -774,6 +1238,32 @@ done:
     if (FAILED(hr)) d3d12_gl_general_pipeline_destroy(pipeline);
     else *out = pipeline;
     return hr;
+}
+
+HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+        const struct d3d12_gl_general_root *root, struct d3d12_gl_general_pipeline **out)
+{
+    HRESULT hr = graphics_create(device, desc, root, FALSE, out);
+
+    if (SUCCEEDED(hr) && d3d12_gl_index_reads_constants((*out)->index))
+        (*out)->source = general_source_create(root, desc, NULL);
+    return hr;
+}
+
+struct d3d12_gl_general_pipeline *d3d12_gl_general_elements(struct d3d12_gl_device *device,
+        struct d3d12_gl_general_pipeline *pipeline)
+{
+    HRESULT hr;
+
+    if (pipeline->elements_tried) return pipeline->elements;
+    pipeline->elements_tried = TRUE;
+    if (!pipeline->source) return NULL;
+    hr = pipeline->source->is_compute
+            ? compute_create(device, &pipeline->source->compute, pipeline->source->root, INDEX_ELEMENTS, &pipeline->elements)
+            : graphics_create(device, &pipeline->source->graphics, pipeline->source->root, TRUE, &pipeline->elements);
+    TRACE("Pipeline %p with a register for each array element: %p, hr %#lx.\n", pipeline, pipeline->elements, hr);
+    if (FAILED(hr)) pipeline->elements = NULL;
+    return pipeline->elements;
 }
 
 /* Binding. */
@@ -821,6 +1311,7 @@ static HRESULT write_constant_buffer(struct d3d12_gl_device *device, struct d3d1
         s->constant_shadow[slot] = shadow;
         used = 0;
     }
+    s->constant_gpu[slot].bytes = 0;
     if (bytes) memcpy(shadow, data, bytes);
     if (used > bytes) memset(shadow + bytes, 0, used - bytes);
     s->constant_used[slot] = bytes;
@@ -855,6 +1346,17 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, struct d3d
         hr = write_constant_buffer(device, s, slot, reference.cpu_data, bytes);
     else if (reference.buffer)
     {
+        UINT64 id = 0, serial = 0;
+        BOOL known = d3d12_gl_buffer_reference_identity(device, &reference, &id, &serial);
+
+        if (known && s->constant_gpu[slot].bytes >= bytes && s->constant_gpu[slot].id == id
+                && s->constant_gpu[slot].offset == reference.offset && d3d12_gl_buffer_reference_unchanged(device, &reference,
+                s->constant_gpu[slot].serial, 0, bytes, &s->constant_gpu[slot].serial))
+        {
+            ++d3d12_gl_perf.general_cb_skips;
+            d3d12_gl_buffer_reference_release(&reference);
+            return S_OK;
+        }
         /* Only the view's bytes are copied: what a shader reads past a view's size is undefined. */
         box.left = (UINT)reference.offset;
         box.right = box.left + bytes;
@@ -862,6 +1364,10 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, struct d3d
         s->constant_shadow[slot] = NULL;
         ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)cb, 0, 0, 0, 0,
                 (ID3D11Resource *)reference.buffer, 0, &box);
+        s->constant_gpu[slot].id = id;
+        s->constant_gpu[slot].serial = serial;
+        s->constant_gpu[slot].offset = reference.offset;
+        s->constant_gpu[slot].bytes = known ? bytes : 0;
     }
     else hr = E_INVALIDARG;
     d3d12_gl_buffer_reference_release(&reference);
@@ -990,6 +1496,115 @@ void d3d12_gl_general_writes_finish(struct d3d12_gl_device *device, struct d3d12
     memset(writes, 0, sizeof(*writes));
 }
 
+UINT d3d12_gl_general_element(const struct d3d12_gl_general_pipeline *pipeline, const struct d3d12_gl_general_binding *binding)
+{
+    UINT element = d3d12_gl_index_value(pipeline->index, binding->node) - binding->base;
+    return binding->count == ~0u || element < binding->count ? element : ~0u;
+}
+
+/* Where the descriptor of an array element comes from, NULL for nowhere. */
+static const struct d3d12_gl_general_segment *element_segment(const struct d3d12_gl_general_binding *binding, UINT element)
+{
+    UINT i;
+
+    if (element == ~0u) return NULL;
+    for (i = 0; i < binding->segment_count; ++i)
+        if (element - binding->segments[i].first < binding->segments[i].count) return &binding->segments[i];
+    return NULL;
+}
+
+/* Whether a descriptor has the dimension the shader reads its array with. */
+static BOOL view_fits(const struct d3d12_gl_general_binding *binding, const struct gl_view *view)
+{
+    static const D3D11_SRV_DIMENSION srv[] =
+    {
+        [VKD3D_SHADER_RESOURCE_TEXTURE_1D] = D3D11_SRV_DIMENSION_TEXTURE1D,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_2D] = D3D11_SRV_DIMENSION_TEXTURE2D,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_2DMS] = D3D11_SRV_DIMENSION_TEXTURE2DMS,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_3D] = D3D11_SRV_DIMENSION_TEXTURE3D,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_CUBE] = D3D11_SRV_DIMENSION_TEXTURECUBE,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_1DARRAY] = D3D11_SRV_DIMENSION_TEXTURE1DARRAY,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_2DARRAY] = D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY] = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY] = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY,
+    };
+    static const D3D11_UAV_DIMENSION uav[] =
+    {
+        [VKD3D_SHADER_RESOURCE_BUFFER] = D3D11_UAV_DIMENSION_BUFFER,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_1D] = D3D11_UAV_DIMENSION_TEXTURE1D,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_2D] = D3D11_UAV_DIMENSION_TEXTURE2D,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_3D] = D3D11_UAV_DIMENSION_TEXTURE3D,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_1DARRAY] = D3D11_UAV_DIMENSION_TEXTURE1DARRAY,
+        [VKD3D_SHADER_RESOURCE_TEXTURE_2DARRAY] = D3D11_UAV_DIMENSION_TEXTURE2DARRAY,
+    };
+    UINT type = binding->resource_type;
+
+    if (binding->type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+    {
+        if (type == VKD3D_SHADER_RESOURCE_BUFFER)
+            return view->desc.srv.ViewDimension == D3D11_SRV_DIMENSION_BUFFER
+                    || view->desc.srv.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX;
+        return type < ARRAY_SIZE(srv) && srv[type] && view->desc.srv.ViewDimension == srv[type];
+    }
+    if (binding->type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+        return type < ARRAY_SIZE(uav) && uav[type] && view->desc.uav.ViewDimension == uav[type];
+    return TRUE;
+}
+
+void d3d12_gl_general_bind_element(struct d3d12_gl_device *device, const struct d3d12_gl_general_root *root,
+        const struct d3d12_gl_general_arguments *arguments, enum d3d12_gl_stage stage,
+        const struct d3d12_gl_general_binding *binding, UINT element)
+{
+    BOOL sampler = binding->type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    const struct d3d12_gl_general_segment *segment = element_segment(binding, element);
+    struct d3d12_gl_descriptor_value value = {0};
+    struct gl_sampler *static_sampler;
+    struct gl_view *view;
+
+    if (segment && segment->source == D3D12_GL_SOURCE_STATIC_SAMPLER)
+    {
+        static_sampler = root->static_samplers[segment->parameter].state;
+        d3d12_gl_set_samplers(device, stage, binding->slot, 1, &static_sampler);
+        return;
+    }
+    if (segment && segment->source == D3D12_GL_SOURCE_TABLE && arguments->parameters[segment->parameter].table.ptr)
+    {
+        D3D12_DESCRIPTOR_HEAP_TYPE type = sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        D3D12_GPU_DESCRIPTOR_HANDLE handle = arguments->parameters[segment->parameter].table;
+
+        handle.ptr += (UINT64)(segment->offset + (element - segment->first)) * d3d12_gl_descriptor_size(type);
+        ++d3d12_gl_perf.general_descriptor_reads;
+        if (FAILED(d3d12_gl_descriptor_read(device, handle, type, &value))) memset(&value, 0, sizeof(value));
+    }
+    if (value.object && (value.type != binding->type || (!sampler && !view_fits(binding, (struct gl_view *)value.object))))
+        d3d12_gl_descriptor_value_cleanup(&value);
+    if (sampler) d3d12_gl_set_samplers(device, stage, binding->slot, 1, (struct gl_sampler **)&value.object);
+    else
+    {
+        view = (struct gl_view *)value.object;
+        d3d12_gl_set_shader_resources(device, stage, binding->slot, 1, &view);
+    }
+    d3d12_gl_descriptor_value_cleanup(&value);
+}
+
+void d3d12_gl_general_set_offsets(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline, UINT instance,
+        UINT primitive)
+{
+    UINT stage;
+
+    for (stage = D3D12_GL_STAGE_VS; stage <= D3D12_GL_STAGE_PS; stage += D3D12_GL_STAGE_PS)
+    {
+        struct d3d12_gl_general_stage *s = &pipeline->stages[stage];
+
+        if (!s->offset_buffer || (s->offset_values[0] == instance && s->offset_values[1] == primitive)) continue;
+        s->offset_values[0] = instance;
+        s->offset_values[1] = primitive;
+        ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)s->offset_buffer, 0, NULL,
+                s->offset_values, 0, 0);
+    }
+}
+
 HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline,
         const struct d3d12_gl_general_root *root, const struct d3d12_gl_general_arguments *arguments,
         struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv,
@@ -1030,11 +1645,38 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         for (i = 0; i < s->binding_count && SUCCEEDED(hr); ++i)
         {
             const struct d3d12_gl_general_binding *b = &s->bindings[i];
-            const struct d3d12_gl_general_argument *argument = &arguments->parameters[b->parameter];
+            UINT parameter = b->parameter, offset = b->offset;
+            enum d3d12_gl_source source = b->source;
+            const struct d3d12_gl_general_argument *argument;
             struct d3d12_gl_descriptor_value value = {0};
             IUnknown *object = NULL;
 
-            switch (b->source)
+            if (b->segments)
+            {
+                const struct d3d12_gl_general_segment *segment = element_segment(b, b->element);
+
+                source = D3D12_GL_SOURCE_NONE;
+                if (segment)
+                {
+                    source = segment->source;
+                    parameter = segment->parameter;
+                    offset = segment->offset + (b->element - segment->first);
+                }
+            }
+            /* A slot without a descriptor is null, or a constant buffer of zeros, whatever it held. */
+            if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) srv_count = max(srv_count, b->slot + 1);
+            else if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) sampler_count = max(sampler_count, b->slot + 1);
+            else if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+            {
+                cb_count = max(cb_count, b->slot + 1);
+                if (source == D3D12_GL_SOURCE_NONE)
+                {
+                    hr = update_constant_buffer(device, s, b->slot, 0, 0);
+                    cbs[b->slot] = s->wined3d_constant_buffers[b->slot];
+                }
+            }
+            argument = &arguments->parameters[parameter];
+            switch (source)
             {
                 case D3D12_GL_SOURCE_NONE:
                     continue;
@@ -1043,18 +1685,23 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     D3D12_GPU_DESCRIPTOR_HANDLE handle = argument->table;
                     D3D12_DESCRIPTOR_HEAP_TYPE heap_type = heap_types[b->type];
                     if (!handle.ptr) continue;
-                    handle.ptr += (UINT64)b->offset * d3d12_gl_descriptor_size(heap_type);
+                    handle.ptr += (UINT64)offset * d3d12_gl_descriptor_size(heap_type);
                     ++d3d12_gl_perf.general_descriptor_reads;
                     if (FAILED(d3d12_gl_descriptor_read(device, handle, heap_type, &value)))
                     {
                         WARN("Stage %u slot %u: descriptor %#I64x is not in a heap.\n", stage, b->slot, handle.ptr);
                         continue;
                     }
-                    if (value.null || value.type != b->type)
+                    if (value.null || value.type != b->type
+                            || (b->segments && value.object && b->type != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
+                            && !view_fits(b, (struct gl_view *)value.object)))
                     {
                         d3d12_gl_descriptor_value_cleanup(&value);
                         if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+                        {
                             hr = update_constant_buffer(device, s, b->slot, 0, 0);
+                            cbs[b->slot] = s->wined3d_constant_buffers[b->slot];
+                        }
                         continue;
                     }
                     if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
@@ -1086,19 +1733,19 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     break;
                 case D3D12_GL_SOURCE_ROOT_CONSTANTS:
                     hr = update_root_constants(device, s, b->slot,
-                            argument->constants, root->parameters[b->parameter].constant_count);
+                            argument->constants, root->parameters[parameter].constant_count);
                     break;
                 case D3D12_GL_SOURCE_ROOT_SRV:
                 case D3D12_GL_SOURCE_ROOT_UAV:
-                    hr = root_buffer_view(device, argument->address, b->source == D3D12_GL_SOURCE_ROOT_UAV,
+                    hr = root_buffer_view(device, argument->address, source == D3D12_GL_SOURCE_ROOT_UAV,
                             b->stride, &view);
                     if (view) object = &view->IUnknown_iface;
-                    if (b->source == D3D12_GL_SOURCE_ROOT_UAV && argument->address
+                    if (source == D3D12_GL_SOURCE_ROOT_UAV && argument->address
                             && writes->address_count < ARRAY_SIZE(writes->addresses))
                         writes->addresses[writes->address_count++] = argument->address;
                     break;
                 case D3D12_GL_SOURCE_STATIC_SAMPLER:
-                    object = (IUnknown *)root->static_samplers[b->parameter].state;
+                    object = (IUnknown *)root->static_samplers[parameter].state;
                     IUnknown_AddRef(object);
                     break;
             }
@@ -1106,15 +1753,12 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
             {
                 case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
                     cbs[b->slot] = s->wined3d_constant_buffers[b->slot];
-                    cb_count = max(cb_count, b->slot + 1);
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
                     srvs[b->slot] = (struct gl_view *)object;
-                    srv_count = max(srv_count, b->slot + 1);
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
                     samplers[b->slot] = (struct gl_sampler *)object;
-                    sampler_count = max(sampler_count, b->slot + 1);
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
                     d3d12_gl_view_release(uavs[b->slot]);
@@ -1129,6 +1773,11 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
             release_views(srvs, ARRAY_SIZE(srvs));
             release_samplers(samplers, ARRAY_SIZE(samplers));
             break;
+        }
+        if (s->offset_buffer)
+        {
+            cbs[s->offset_slot] = s->wined3d_offset_buffer;
+            cb_count = max(cb_count, s->offset_slot + 1);
         }
         /* Every slot the shader can read is set, so nothing from an earlier pipeline stays bound. */
         srv_count = max(srv_count, s->srv_bound);

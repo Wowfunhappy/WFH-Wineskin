@@ -86,6 +86,7 @@ static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
     {
         d3d12_gl_signal_worker_stop(device);
         d3d12_gl_run_cache_destroy(device);
+        d3d12_gl_index_cache_destroy(device);
         d3d12_gl_view_cache_destroy(device);
         d3d12_gl_upload_mirrors_destroy(device);
         d3d12_gl_resolve_destroy(device);

@@ -17914,6 +17914,144 @@ static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *prog
     return VKD3D_OK;
 }
 
+static bool sm5_replace_input(struct vsir_operand *reg, unsigned int input, unsigned int temp)
+{
+    bool found = false;
+    unsigned int i;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            found |= sm5_replace_input(&reg->idx[i].rel_addr->reg, input, temp);
+    }
+    if (reg->type != VSIR_REGISTER_INPUT || reg->idx_count != 1 || reg->idx[0].rel_addr || reg->idx[0].offset != input)
+        return found;
+    if (temp != ~0u)
+    {
+        reg->type = VSIR_REGISTER_TEMP;
+        reg->idx[0].offset = temp;
+    }
+    return true;
+}
+
+/* See struct vkd3d_shader_system_value_offset_info. The register that holds the system value is copied to a temp at
+ * the start of the program, with the constant added to its component, and the program reads the temp instead. */
+static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *program,
+        const struct vkd3d_shader_compile_info *compile_info)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    const struct vkd3d_shader_system_value_offset_info *info;
+    bool vertex = program->shader_version.type == VKD3D_SHADER_TYPE_VERTEX, used = false;
+    enum vkd3d_shader_sysval_semantic sysval = vertex ? VKD3D_SHADER_SV_INSTANCE_ID : VKD3D_SHADER_SV_PRIMITIVE_ID;
+    const struct vsir_signature_element *e = NULL;
+    unsigned int i, j, input, component, count = 0, id = 0, temp;
+    struct vkd3d_shader_location location = {0};
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_register_range *range;
+    struct vsir_operand *reg;
+
+    if (!(info = vkd3d_find_struct(compile_info->next, SYSTEM_VALUE_OFFSET_INFO))
+            || (!vertex && program->shader_version.type != VKD3D_SHADER_TYPE_PIXEL))
+        return VKD3D_OK;
+    for (i = 0; i < program->input_signature.element_count; ++i)
+    {
+        if (program->input_signature.elements[i].sysval_semantic == sysval
+                && program->input_signature.elements[i].register_index != UINT_MAX)
+            e = &program->input_signature.elements[i];
+    }
+    if (!e)
+        return VKD3D_OK;
+    input = e->register_index;
+    component = vsir_write_mask_get_component_idx(e->mask);
+    for (i = 0; i < program->input_signature.element_count; ++i)
+    {
+        if (program->input_signature.elements[i].register_index == input)
+            ++count;
+    }
+
+    temp = program->temp_count;
+    for (j = 0; j < 2; ++j)
+    {
+        for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+        {
+            if ((range = sm5_remap_declaration(ins, &reg)))
+                id = max(id, reg->idx[0].offset + 1);
+            /* Interpolated components of the register. */
+            if (vsir_instruction_is_dcl(ins) || ins->opcode == VSIR_OP_EVAL_CENTROID
+                    || ins->opcode == VSIR_OP_EVAL_SAMPLE_INDEX || ins->opcode == VSIR_OP_EVAL_SNAPPED)
+                continue;
+            for (i = 0; i < ins->src_count; ++i)
+                used |= sm5_replace_input(&ins->src[i].reg, input, j ? temp : ~0u);
+            for (i = 0; i < ins->dst_count; ++i)
+                used |= sm5_replace_input(&ins->dst[i].reg, input, j ? temp : ~0u);
+        }
+        if (!used)
+            return VKD3D_OK;
+    }
+    ++program->temp_count;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (ins->opcode != VSIR_OP_NOP && !vsir_instruction_is_dcl(ins))
+            break;
+    }
+    if (ins)
+        location = ins->location;
+    if (!(ins = vsir_program_iterator_insert_before_and_move(&it, 2 + count)))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+
+    vsir_instruction_init(ins, &location, VSIR_OP_DCL_CONSTANT_BUFFER);
+    vsir_src_operand_init(&ins->declaration.cb.src, VSIR_REGISTER_CONSTBUFFER, VSIR_DATA_F32, 3);
+    ins->declaration.cb.src.swizzle = VKD3D_SHADER_NO_SWIZZLE;
+    ins->declaration.cb.src.reg.dimension = VSIR_DIMENSION_VEC4;
+    ins->declaration.cb.src.reg.idx[0].offset = id;
+    ins->declaration.cb.src.reg.idx[1].offset = info->constant_buffer;
+    ins->declaration.cb.src.reg.idx[2].offset = info->constant_buffer;
+    ins->declaration.cb.range.first = ins->declaration.cb.range.last = info->constant_buffer;
+    ins->declaration.cb.size = VKD3D_VEC4_SIZE * sizeof(float);
+
+    /* Each element of the register. */
+    for (i = 0; i < program->input_signature.element_count; ++i)
+    {
+        unsigned int mask = program->input_signature.elements[i].mask, first;
+
+        if (program->input_signature.elements[i].register_index != input)
+            continue;
+        ins = vsir_program_iterator_next(&it);
+        if (!vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_MOV, 1, 1))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        vsir_dst_operand_init_temp_u32(&ins->dst[0], temp);
+        ins->dst[0].reg.data_type = VSIR_DATA_F32;
+        ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        ins->dst[0].write_mask = mask;
+        vsir_src_operand_init(&ins->src[0], VSIR_REGISTER_INPUT, VSIR_DATA_F32, 1);
+        ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        ins->src[0].reg.idx[0].offset = input;
+        first = vsir_write_mask_get_component_idx(mask);
+        for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
+            vsir_swizzle_set_component(&ins->src[0].swizzle, j, mask & (1u << j) ? j : first);
+    }
+
+    ins = vsir_program_iterator_next(&it);
+    if (!vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_IADD, 1, 2))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    vsir_dst_operand_init_temp_u32(&ins->dst[0], temp);
+    ins->dst[0].reg.data_type = VSIR_DATA_I32;
+    ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+    ins->dst[0].write_mask = 1u << component;
+    vsir_src_operand_init(&ins->src[0], VSIR_REGISTER_INPUT, VSIR_DATA_I32, 1);
+    ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+    ins->src[0].reg.idx[0].offset = input;
+    ins->src[0].swizzle = vkd3d_shader_create_swizzle(component, component, component, component);
+    vsir_src_operand_init(&ins->src[1], VSIR_REGISTER_CONSTBUFFER, VSIR_DATA_I32, 3);
+    ins->src[1].reg.dimension = VSIR_DIMENSION_VEC4;
+    ins->src[1].reg.idx[0].offset = id;
+    ins->src[1].reg.idx[1].offset = info->constant_buffer;
+    ins->src[1].reg.idx[2].offset = 0;
+    ins->src[1].swizzle = vertex ? VKD3D_SHADER_SWIZZLE(X, X, X, X) : VKD3D_SHADER_SWIZZLE(Y, Y, Y, Y);
+    return VKD3D_OK;
+}
+
 enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *program,
         const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context)
 {
@@ -18041,7 +18179,8 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
             sm5_remap_operand(&ins->src[i].reg, remaps, remap_count);
     }
 
-    ret = sm5_lower_descriptor_indexing(program, remaps, remap_count, message_context);
+    if ((ret = sm5_add_system_value_offset(program, compile_info)) >= 0)
+        ret = sm5_lower_descriptor_indexing(program, remaps, remap_count, message_context);
     vkd3d_free(remaps);
     return ret;
 }

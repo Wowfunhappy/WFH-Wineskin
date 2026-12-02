@@ -106,6 +106,11 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
                 TRACE_(d3d12_perf)("  general command type %u: %u commands, %.1f ms.\n", k,
                         p->general_command_counts[k], perf_ms(p->general_command_ticks[k]));
     }
+    TRACE_(d3d12_perf)("  array indices: %u draws in %u pieces (%u split, %u by instance, %u regrouped), %u slots set again, worst %u pieces of"
+            " %u primitives; runs: %u cached, %u built (%u stale), %u not cacheable, %.1f ms; %u waits, %u draws and dispatches by elements.\n",
+            p->index_draws, p->index_pieces, p->index_split_draws, p->index_instance_loops, p->index_regrouped, p->index_rebinds,
+            p->index_worst_pieces, p->index_worst_primitives, p->index_hits, p->index_misses, p->index_stale,
+            p->index_uncacheable, perf_ms(p->index_build_ticks), p->index_waits, p->index_elements_draws);
     TRACE_(d3d12_perf)("  fences: %u signals, %u completed, latency avg %.2f max %.2f ms, pending max %u, blocking waits %u.\n",
             p->signals, p->signals_completed, perf_ms(p->signal_latency_ticks) / max(p->signals_completed, 1),
             perf_ms(p->signal_latency_max), p->pending_max, p->fence_waits);
@@ -237,16 +242,6 @@ enum gl_command_type
     GL_COMMAND_QUERY_BEGIN, GL_COMMAND_QUERY_END, GL_COMMAND_QUERY_RESOLVE,
     GL_COMMAND_PREDICATION, GL_COMMAND_INDIRECT, GL_COMMAND_BUNDLE, GL_COMMAND_CLEAR_STATE,
     GL_COMMAND_SO_TARGETS,
-};
-struct gl_vertex_binding
-{
-    D3D12_VERTEX_BUFFER_VIEW view;
-    struct d3d12_gl_buffer_reference reference;
-};
-struct gl_index_binding
-{
-    D3D12_INDEX_BUFFER_VIEW view;
-    struct d3d12_gl_buffer_reference reference;
 };
 struct gl_command
 {
@@ -2014,7 +2009,9 @@ struct general_exec
     struct d3d12_gl_device *device;
     ID3D11DeviceContext *context;
     struct d3d12_gl_general_arguments arguments[2];
-    struct d3d12_gl_general_pipeline *general;
+    /* The bound pipeline's general form, and the form whose shaders and states are set: that one, or the one with a register
+     * for each array element (general_select()). */
+    struct d3d12_gl_general_pipeline *general, *set;
     ID3D12PipelineState *pipeline;
     ID3D12RootSignature *roots[2];
     struct gl_view *rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT], *dsv;
@@ -2037,6 +2034,8 @@ struct general_exec
     D3D12_STREAM_OUTPUT_BUFFER_VIEW so_targets[D3D12_SO_BUFFER_SLOT_COUNT];
     /* Set predication skips draws, dispatches, clears and copies. */
     BOOL predicated;
+    /* Queries of the list that count what draws do. */
+    UINT counting_queries;
     /* OpenGL 4.1 draws nothing into a framebuffer without attachments, so a stream-output draw without
      * render targets or depth buffer draws into this 1x1 target. */
     struct gl_view *dummy_rtv;
@@ -2237,16 +2236,54 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
     return hr;
 }
 
+static void general_set_pipeline(struct general_exec *e, struct d3d12_gl_general_pipeline *pipeline)
+{
+    if (e->set == pipeline) return;
+    e->set = pipeline;
+    d3d12_gl_general_bind_pipeline(e->device, pipeline, e->blend_factor, e->stencil_ref);
+}
+
+/* Evaluates the descriptor array indices of a draw, or of a dispatch with "draw" NULL, and sets the form of the pipeline to use for
+ * it. An index can be in memory that only the GPU knows: if so, the form with a register for each element needs no index, and
+ * without one that works the GPU is waited for. */
+static HRESULT general_select(struct general_exec *e, BOOL compute, struct d3d12_gl_index_draw *draw,
+        struct d3d12_gl_general_pipeline **selected)
+{
+    const struct d3d12_gl_general_root *root = d3d12_gl_root_general(e->roots[compute]);
+    struct d3d12_gl_general_pipeline *pipeline = e->general, *elements;
+    HRESULT hr = S_OK;
+
+    if (pipeline->index && (hr = d3d12_gl_index_prepare(e->device, pipeline, root, &e->arguments[compute], draw, FALSE)) == S_FALSE)
+    {
+        if (draw) d3d12_gl_index_draw_cleanup(draw);
+        if ((elements = d3d12_gl_general_elements(e->device, pipeline)))
+        {
+            ++d3d12_gl_perf.index_elements_draws;
+            pipeline = elements;
+            hr = S_OK;
+        }
+        else hr = d3d12_gl_index_prepare(e->device, pipeline, root, &e->arguments[compute], draw, TRUE);
+    }
+    *selected = pipeline;
+    if (hr == S_OK) general_set_pipeline(e, pipeline);
+    return hr;
+}
+
 /* A draw with the given arguments, or with those at "indirect_offset" in "indirect" when that buffer is given. */
 static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UINT instances, UINT start,
         INT base_vertex, UINT start_instance, ID3D11Buffer *indirect, UINT indirect_offset)
 {
+    struct d3d12_gl_index_draw draw = {indexed, count, instances, start, start_instance, base_vertex, e->topology,
+            e->vertex_buffers, &e->index_buffer};
+    struct d3d12_gl_general_pipeline *pipeline;
     struct d3d12_gl_general_writes writes;
     struct gl_view *const *rtvs;
     UINT rtv_count;
     struct so_draw so;
     HRESULT hr;
 
+    /* The depth bounds test reads the depth the draw itself writes. */
+    draw.counted = e->counting_queries || (e->pipeline && d3d12_gl_pipeline_depth_bounds_enabled(e->pipeline));
     ++d3d12_gl_perf.draws;
     if (e->predicated) return S_OK;
     if (!e->general || e->general->compute || !e->roots[0])
@@ -2277,7 +2314,21 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
             rtv_count = 1;
         }
     }
-    if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, e->general, d3d12_gl_root_general(e->roots[0]),
+    if (FAILED(hr = general_select(e, FALSE, indirect ? NULL : &draw, &pipeline)))
+    {
+        WARN("Evaluating the draw's descriptor array indices failed, hr %#lx.\n", hr);
+        d3d12_gl_index_draw_cleanup(&draw);
+        return hr;
+    }
+    if (d3d12_gl_index_varies(pipeline->index) && !indirect)
+    {
+        hr = d3d12_gl_index_draw(e->device, pipeline, d3d12_gl_root_general(e->roots[0]), &e->arguments[0], &draw, rtvs,
+                rtv_count, e->dsv);
+        d3d12_gl_index_draw_cleanup(&draw);
+        if (FAILED(hr)) WARN("Drawing by descriptor array indices failed, hr %#lx.\n", hr);
+        return hr;
+    }
+    if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, pipeline, d3d12_gl_root_general(e->roots[0]),
             &e->arguments[0], rtvs, rtv_count, e->dsv, &writes)))
     {
         WARN("Binding the draw's resources failed, hr %#lx.\n", hr);
@@ -2304,6 +2355,7 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
 static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z, ID3D11Buffer *indirect,
         UINT indirect_offset)
 {
+    struct d3d12_gl_general_pipeline *pipeline;
     struct d3d12_gl_general_writes writes;
     HRESULT hr;
 
@@ -2313,7 +2365,8 @@ static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z, 
         WARN("Dispatch without a compute pipeline and root signature.\n");
         return S_OK;
     }
-    if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, e->general, d3d12_gl_root_general(e->roots[1]),
+    if (FAILED(hr = general_select(e, TRUE, NULL, &pipeline))
+            || FAILED(hr = d3d12_gl_general_bind_resources(e->device, pipeline, d3d12_gl_root_general(e->roots[1]),
             &e->arguments[1], NULL, 0, NULL, &writes)))
     {
         WARN("Binding the dispatch's resources failed, hr %#lx.\n", hr);
@@ -2355,7 +2408,8 @@ static BOOL general_pipeline_draws_indirect(const struct d3d12_gl_general_pipeli
 {
     UINT stage, i;
 
-    if (!pipeline || pipeline->compute || pipeline->stream_output) return FALSE;
+    /* Splitting a draw takes its arguments on the CPU too. */
+    if (!pipeline || pipeline->compute || pipeline->stream_output || d3d12_gl_index_varies(pipeline->index)) return FALSE;
     for (stage = D3D12_GL_STAGE_VS; stage <= D3D12_GL_STAGE_PS; ++stage)
     {
         const struct d3d12_gl_general_stage *s = &pipeline->stages[stage];
@@ -2575,6 +2629,7 @@ static HRESULT general_indirect(struct general_exec *e, const struct gl_command 
 }
 
 static HRESULT general_run(struct general_exec *e, const struct gl_command *commands);
+static void general_release_buffers(struct general_exec *e);
 
 /* Runs a list on the general path: every pipeline in it has a general form, and descriptors and root
  * arguments are bound before each draw or dispatch from the root signature's layout. */
@@ -2605,6 +2660,7 @@ static HRESULT list_execute_general(struct gl_list *list)
     d3d12_gl_clear_state(device);
     device->vertex_resources_bound = device->pixel_resources_known = FALSE;
     hr = general_run(e, list->commands);
+    general_release_buffers(e);
     for (i = 0; i < e->copies.count; ++i) ID3D11Buffer_Release(e->copies.entries[i].buffer);
     d3d12_gl_view_release(e->dummy_rtv);
     if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
@@ -2612,6 +2668,24 @@ static HRESULT list_execute_general(struct gl_list *list)
     free(e);
     if (FAILED(hr)) return hr;
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+}
+
+/* "dst" keeps its own reference on the buffer's owner. */
+static void general_reference_set(struct d3d12_gl_buffer_reference *dst, const struct d3d12_gl_buffer_reference *src)
+{
+    if (src->owner) IUnknown_AddRef(src->owner);
+    if (dst->owner) IUnknown_Release(dst->owner);
+    *dst = *src;
+}
+
+static void general_release_buffers(struct general_exec *e)
+{
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(e->vertex_buffers); ++i) d3d12_gl_buffer_reference_release(&e->vertex_buffers[i].reference);
+    d3d12_gl_buffer_reference_release(&e->index_buffer.reference);
+    memset(e->vertex_buffers, 0, sizeof(e->vertex_buffers));
+    memset(&e->index_buffer, 0, sizeof(e->index_buffer));
 }
 
 /* Vertex and index buffers on the general path: bound straight from the buffer that holds them. */
@@ -2634,7 +2708,14 @@ static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_co
         d3d12_gl_set_vertex_buffers(e->device, command->u.vertex_buffers.start,
                 command->u.vertex_buffers.count, buffers, strides, offsets);
     for (i = 0; i < command->u.vertex_buffers.count; ++i)
+    {
+        struct gl_vertex_binding *bound;
         if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
+        if (FAILED(hr) || command->u.vertex_buffers.start + i >= ARRAY_SIZE(e->vertex_buffers)) continue;
+        bound = &e->vertex_buffers[command->u.vertex_buffers.start + i];
+        general_reference_set(&bound->reference, &command->u.vertex_buffers.bindings[i].reference);
+        bound->view = command->u.vertex_buffers.bindings[i].view;
+    }
     return hr;
 }
 
@@ -2654,6 +2735,8 @@ static HRESULT general_index_buffer(struct general_exec *e, const struct gl_comm
     e->index_d3d11_offset = offset;
     e->index_d3d11_size = buffer ? command->u.index_buffer.view.SizeInBytes : 0;
     e->index_d3d11_format = command->u.index_buffer.view.Format;
+    general_reference_set(&e->index_buffer.reference, &command->u.index_buffer.reference);
+    e->index_buffer.view = command->u.index_buffer.view;
     return S_OK;
 }
 
@@ -2738,7 +2821,8 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                     break;
                 }
                 ++d3d12_gl_perf.pipeline_binds;
-                d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                e->set = NULL;
+                general_set_pipeline(e, e->general);
                 d3d12_gl_set_depth_bounds(device,
                         d3d12_gl_pipeline_depth_bounds_enabled(e->pipeline), e->depth_min, e->depth_max);
                 break;
@@ -2846,9 +2930,11 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 hr = general_indirect(e, command);
                 break;
             case GL_COMMAND_QUERY_BEGIN:
+                ++e->counting_queries;
                 hr = d3d12_gl_query_begin(device, command->u.query.heap, command->u.query.type, command->u.query.index);
                 break;
             case GL_COMMAND_QUERY_END:
+                if (command->u.query.type != D3D12_QUERY_TYPE_TIMESTAMP && e->counting_queries) --e->counting_queries;
                 hr = d3d12_gl_query_end(device, command->u.query.heap, command->u.query.type, command->u.query.index);
                 break;
             case GL_COMMAND_QUERY_RESOLVE:
@@ -2865,8 +2951,7 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 memset(e->arguments, 0, sizeof(e->arguments));
                 memset(e->roots, 0, sizeof(e->roots));
                 memset(e->rtvs, 0, sizeof(e->rtvs));
-                memset(e->vertex_buffers, 0, sizeof(e->vertex_buffers));
-                memset(&e->index_buffer, 0, sizeof(e->index_buffer));
+                general_release_buffers(e);
                 if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
                 e->index_d3d11 = NULL;
                 memset(e->so_targets, 0, sizeof(e->so_targets));
@@ -2879,9 +2964,10 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 e->blend_factor[0] = e->blend_factor[1] = e->blend_factor[2] = e->blend_factor[3] = 1.0f;
                 e->general = command->u.pipeline ? d3d12_gl_pipeline_general(command->u.pipeline) : NULL;
                 e->pipeline = command->u.pipeline;
+                e->set = NULL;
                 if (e->general)
                 {
-                    d3d12_gl_general_bind_pipeline(device, e->general, e->blend_factor, e->stencil_ref);
+                    general_set_pipeline(e, e->general);
                     d3d12_gl_set_depth_bounds(device,
                             d3d12_gl_pipeline_depth_bounds_enabled(e->pipeline), e->depth_min, e->depth_max);
                 }
@@ -2924,7 +3010,7 @@ static HRESULT list_execute(struct gl_list *list)
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     HRESULT hr = S_OK;
     LONGLONG scan_start = d3d12_gl_perf_ticks();
-    if (list->general) return list_execute_general(list);
+    if (list->general || !d3d12_gl_tailored_enabled()) return list_execute_general(list);
     CMD_TRACE("executing list %p.\n", list);
     list_scan_upload_extents(list, &copies);
     d3d12_gl_perf.scan_ticks += d3d12_gl_perf_ticks() - scan_start;
