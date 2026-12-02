@@ -1,5 +1,5 @@
-/* Views the D3D12 frontend reuses: programs write the same descriptor over and over, and every Direct3D 11 view costs an
- * object, its wined3d view and command stream operations. */
+/* Views the D3D12 frontend reuses: programs write the same descriptor over and over, and every view costs an object, its
+ * wined3d view and command stream operations. */
 #include "gl_private.h"
 #include "wine/list.h"
 
@@ -22,7 +22,7 @@ struct gl_cached_view
     struct list used; /* Least recently used at the tail. */
     UINT hash;
     struct gl_view_key key;
-    IUnknown *view;
+    struct gl_view *view;
 };
 
 struct gl_view_cache
@@ -60,13 +60,13 @@ static void view_cache_remove(struct gl_view_cache *cache, struct gl_cached_view
     *cursor = entry->next;
     list_remove(&entry->used);
     --cache->count;
-    IUnknown_Release(entry->view);
+    d3d12_gl_view_release(entry->view);
     free(entry);
 }
 
 /* The cached view of a key, referenced for the caller, or NULL. Caller holds the device mutex. */
-IUnknown *d3d12_gl_view_cache_get(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, ID3D11Resource *target,
-        const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod)
+struct gl_view *d3d12_gl_view_cache_get(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind,
+        ID3D11Resource *target, const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod)
 {
     struct gl_view_cache *cache = device->view_cache;
     struct gl_cached_view *entry;
@@ -81,7 +81,7 @@ IUnknown *d3d12_gl_view_cache_get(struct d3d12_gl_device *device, enum d3d12_gl_
         if (entry->hash != hash || memcmp(&entry->key, &key, sizeof(key))) continue;
         list_remove(&entry->used);
         list_add_head(&cache->used, &entry->used);
-        IUnknown_AddRef(entry->view);
+        d3d12_gl_view_addref(entry->view);
         ++d3d12_gl_perf.view_reuses;
         return entry->view;
     }
@@ -90,7 +90,7 @@ IUnknown *d3d12_gl_view_cache_get(struct d3d12_gl_device *device, enum d3d12_gl_
 
 /* Keeps a view, the least recently used one going when there are too many. Caller holds the device mutex. */
 void d3d12_gl_view_cache_put(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, ID3D11Resource *target,
-        const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod, IUnknown *view)
+        const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod, struct gl_view *view)
 {
     struct gl_view_cache *cache = device->view_cache;
     struct gl_cached_view *entry;
@@ -107,7 +107,7 @@ void d3d12_gl_view_cache_put(struct d3d12_gl_device *device, enum d3d12_gl_view_
     entry->next = cache->buckets[entry->hash % VIEW_CACHE_BUCKETS];
     cache->buckets[entry->hash % VIEW_CACHE_BUCKETS] = entry;
     list_add_head(&cache->used, &entry->used);
-    IUnknown_AddRef(entry->view = view);
+    d3d12_gl_view_addref(entry->view = view);
     if (++cache->count > VIEW_CACHE_ENTRIES)
         view_cache_remove(cache, LIST_ENTRY(list_tail(&cache->used), struct gl_cached_view, used));
 }

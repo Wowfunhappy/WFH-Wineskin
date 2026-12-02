@@ -1047,15 +1047,16 @@ static HRESULT update_root_constants(struct d3d12_gl_device *device, struct d3d1
     return write_constant_buffer(device, s, slot, values, min(count * 4, s->constant_size[slot]));
 }
 
-/* A view of a root SRV or UAV: a buffer from the given address to its end, raw or structured as the shader
- * declares it. */
+/* A view of a root SRV or UAV: a buffer from the given address to its end. Structured buffers are viewed as
+ * d3d12_gl_create_srv() and d3d12_gl_create_uav() view them: as words, or as texels of four words where the GL
+ * layer reads structures that way. */
 static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_ADDRESS address, BOOL uav,
-        UINT stride, IUnknown **out)
+        UINT stride, struct gl_view **out)
 {
     struct d3d12_gl_buffer_reference reference = {0};
     D3D11_BUFFER_DESC buffer_desc;
-    UINT element = stride ? stride : 4, offset;
     ID3D11Buffer *buffer = NULL;
+    UINT offset, size;
     HRESULT hr;
 
     *out = NULL;
@@ -1064,29 +1065,31 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
     if (FAILED(hr = d3d12_gl_buffer_reference_acquire(device, address, &reference))) return hr;
     /* CPU-visible memory is read through its GPU copy. */
     if (FAILED(hr = d3d12_gl_buffer_gpu_copy(device, &reference, &buffer, &offset))) goto done;
-    reference.buffer = buffer;
-    reference.offset = offset;
-    if (reference.offset % element) { hr = E_NOTIMPL; goto done; }
-    ID3D11Buffer_GetDesc(reference.buffer, &buffer_desc);
+    if (offset % 4) { hr = E_NOTIMPL; goto done; }
+    ID3D11Buffer_GetDesc(buffer, &buffer_desc);
+    size = buffer_desc.ByteWidth - offset;
     if (uav)
     {
-        D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS,
-                D3D11_UAV_DIMENSION_BUFFER};
-        desc.Buffer.FirstElement = (UINT)(reference.offset / element);
-        desc.Buffer.NumElements = (UINT)((buffer_desc.ByteWidth - reference.offset) / element);
-        desc.Buffer.Flags = stride ? 0 : D3D11_BUFFER_UAV_FLAG_RAW;
-        hr = ID3D11Device_CreateUnorderedAccessView(device->d3d11_device, (ID3D11Resource *)reference.buffer,
-                &desc, (ID3D11UnorderedAccessView **)out);
+        D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {DXGI_FORMAT_R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER};
+        desc.Buffer.FirstElement = offset / 4;
+        desc.Buffer.NumElements = size / 4;
+        desc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_UAV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f, out);
+    }
+    else if (stride && !(stride % 16) && !(offset % 16))
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc = {DXGI_FORMAT_R32G32B32A32_UINT, D3D11_SRV_DIMENSION_BUFFER};
+        desc.Buffer.FirstElement = offset / 16;
+        desc.Buffer.NumElements = size / 16;
+        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_SRV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f, out);
     }
     else
     {
-        D3D11_SHADER_RESOURCE_VIEW_DESC desc = {stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS,
-                D3D11_SRV_DIMENSION_BUFFEREX};
-        desc.BufferEx.FirstElement = (UINT)(reference.offset / element);
-        desc.BufferEx.NumElements = (UINT)((buffer_desc.ByteWidth - reference.offset) / element);
-        desc.BufferEx.Flags = stride ? 0 : D3D11_BUFFEREX_SRV_FLAG_RAW;
-        hr = ID3D11Device_CreateShaderResourceView(device->d3d11_device, (ID3D11Resource *)reference.buffer,
-                &desc, (ID3D11ShaderResourceView **)out);
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc = {DXGI_FORMAT_R32_TYPELESS, D3D11_SRV_DIMENSION_BUFFEREX};
+        desc.BufferEx.FirstElement = offset / 4;
+        desc.BufferEx.NumElements = size / 4;
+        desc.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_SRV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f, out);
     }
 done:
     if (buffer) ID3D11Buffer_Release(buffer);
@@ -1094,13 +1097,19 @@ done:
     return hr;
 }
 
-static void release_array(IUnknown **objects, UINT count)
+static void release_views(struct gl_view *const *views, UINT count)
 {
     UINT i;
-    for (i = 0; i < count; ++i) if (objects[i]) IUnknown_Release(objects[i]);
+    for (i = 0; i < count; ++i) d3d12_gl_view_release(views[i]);
 }
 
-/* A UAV counter's value, read from its D3D12 counter resource for the Direct3D 11 hidden counter. */
+static void release_samplers(struct gl_sampler *const *samplers, UINT count)
+{
+    UINT i;
+    for (i = 0; i < count; ++i) d3d12_gl_sampler_release(samplers[i]);
+}
+
+/* A UAV counter's value, read from its D3D12 counter resource for the view's hidden counter. */
 static UINT counter_read(struct d3d12_gl_device *device, ID3D12Resource *counter, UINT64 offset)
 {
     struct d3d12_gl_buffer_reference reference = {0};
@@ -1133,15 +1142,14 @@ void d3d12_gl_general_writes_finish(struct d3d12_gl_device *device, struct d3d12
         {
             if (SUCCEEDED(d3d12_gl_buffer_gpu_copy(device, &reference, &buffer, &offset)))
             {
-                ID3D11DeviceContext_CopyStructureCount(device->d3d11_context, buffer, offset,
-                        (ID3D11UnorderedAccessView *)writes->counter_views[i]);
+                d3d12_gl_copy_uav_counter(device, buffer, offset, writes->counter_views[i]);
                 ID3D11Buffer_Release(buffer);
             }
             else WARN("Counter resource %p has no Direct3D 11 buffer.\n", writes->counters[i]);
             d3d12_gl_buffer_reference_release(&reference);
             d3d12_gl_resource_gpu_written(device, writes->counters[i]);
         }
-        IUnknown_Release(writes->counter_views[i]);
+        d3d12_gl_view_release(writes->counter_views[i]);
     }
     for (i = 0; i < writes->resource_count; ++i)
         d3d12_gl_resource_gpu_written(device, writes->resources[i]);
@@ -1157,7 +1165,7 @@ void d3d12_gl_general_writes_finish(struct d3d12_gl_device *device, struct d3d12
 
 HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline,
         const struct d3d12_gl_general_root *root, const struct d3d12_gl_general_arguments *arguments,
-        ID3D11RenderTargetView *const *rtvs, UINT rtv_count, ID3D11DepthStencilView *dsv,
+        struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv,
         struct d3d12_gl_general_writes *writes)
 {
     static const D3D12_DESCRIPTOR_HEAP_TYPE heap_types[] =
@@ -1166,12 +1174,13 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     };
     ID3D11DeviceContext *context = device->d3d11_context;
-    IUnknown *srvs[GENERAL_SRV_SLOTS], *samplers[GENERAL_SAMPLER_SLOTS], *uavs[GENERAL_UAV_SLOTS];
+    struct gl_view *srvs[GENERAL_SRV_SLOTS], *uavs[GENERAL_UAV_SLOTS], *view;
+    struct gl_sampler *samplers[GENERAL_SAMPLER_SLOTS];
     ID3D11Buffer *cbs[GENERAL_CB_SLOTS];
     UINT counts[GENERAL_UAV_SLOTS];
     UINT first = pipeline->compute ? D3D12_GL_STAGE_CS : D3D12_GL_STAGE_VS;
     UINT last = pipeline->compute ? D3D12_GL_STAGE_CS : D3D12_GL_STAGE_PS;
-    UINT stage, i, srv_count, sampler_count, cb_count, uav_count, uav_first = GENERAL_UAV_SLOTS;
+    UINT stage, i, srv_count, sampler_count, cb_count, uav_first = GENERAL_UAV_SLOTS;
     BOOL have_uavs = FALSE;
     LONGLONG start = d3d12_gl_perf_ticks();
     HRESULT hr = S_OK;
@@ -1179,10 +1188,9 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
     ++d3d12_gl_perf.general_binds;
     memset(uavs, 0, sizeof(uavs));
     memset(writes, 0, sizeof(*writes));
-    /* The output-merger bindings come first: Direct3D 11 refuses a shader resource that is bound as a render
+    /* The output-merger bindings come first: wined3d refuses a shader resource that is bound as a render
      * target, so a draw's views are checked against its own targets, and a dispatch has none. */
-    ID3D11DeviceContext_OMSetRenderTargets(context, pipeline->compute ? 0 : rtv_count, pipeline->compute ? NULL : rtvs,
-            pipeline->compute ? NULL : dsv);
+    d3d12_gl_set_render_targets(device, pipeline->compute ? 0 : rtv_count, rtvs, pipeline->compute ? NULL : dsv);
     for (i = 0; i < ARRAY_SIZE(counts); ++i) counts[i] = ~0u;
     for (stage = first; stage <= last; ++stage)
     {
@@ -1235,14 +1243,12 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                                 && d3d12_gl_buffer_alive(device, value.counter))
                         {
                             counts[b->slot] = counter_read(device, value.counter, value.counter_offset);
-                            if (counts[b->slot] == ~0u && FAILED(ID3D11UnorderedAccessView_SetPrivateData(
-                                    (ID3D11UnorderedAccessView *)object, &GUID_WineD3D12GLUAVCounter,
-                                    sizeof(counts[b->slot]), &counts[b->slot])))
-                                WARN("Failed to set UAV counter value %#x.\n", counts[b->slot]);
+                            /* Binding with ~0 keeps the counter. */
+                            view = (struct gl_view *)object;
+                            if (counts[b->slot] == ~0u) d3d12_gl_set_uav_counter(device, view, ~0u);
                             writes->counters[writes->counter_count] = value.counter;
                             writes->counter_offsets[writes->counter_count] = value.counter_offset;
-                            writes->counter_views[writes->counter_count++] = object;
-                            IUnknown_AddRef(object);
+                            d3d12_gl_view_addref(writes->counter_views[writes->counter_count++] = view);
                         }
                     }
                     d3d12_gl_descriptor_value_cleanup(&value);
@@ -1259,7 +1265,8 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                 case D3D12_GL_SOURCE_ROOT_SRV:
                 case D3D12_GL_SOURCE_ROOT_UAV:
                     hr = root_buffer_view(device, argument->address, b->source == D3D12_GL_SOURCE_ROOT_UAV,
-                            b->stride, &object);
+                            b->stride, &view);
+                    if (view) object = &view->IUnknown_iface;
                     if (b->source == D3D12_GL_SOURCE_ROOT_UAV && argument->address
                             && writes->address_count < ARRAY_SIZE(writes->addresses))
                         writes->addresses[writes->address_count++] = argument->address;
@@ -1276,16 +1283,16 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     cb_count = max(cb_count, b->slot + 1);
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
-                    srvs[b->slot] = object;
+                    srvs[b->slot] = (struct gl_view *)object;
                     srv_count = max(srv_count, b->slot + 1);
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
-                    samplers[b->slot] = object;
+                    samplers[b->slot] = (struct gl_sampler *)object;
                     sampler_count = max(sampler_count, b->slot + 1);
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
-                    if (uavs[b->slot]) IUnknown_Release(uavs[b->slot]);
-                    uavs[b->slot] = object;
+                    d3d12_gl_view_release(uavs[b->slot]);
+                    uavs[b->slot] = (struct gl_view *)object;
                     uav_first = min(uav_first, b->slot);
                     have_uavs = TRUE;
                     break;
@@ -1293,8 +1300,8 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         }
         if (FAILED(hr))
         {
-            release_array(srvs, ARRAY_SIZE(srvs));
-            release_array(samplers, ARRAY_SIZE(samplers));
+            release_views(srvs, ARRAY_SIZE(srvs));
+            release_samplers(samplers, ARRAY_SIZE(samplers));
             break;
         }
         /* Every slot the shader can read is set, so nothing from an earlier pipeline stays bound. */
@@ -1308,10 +1315,6 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         {
 #define BIND(prefix) \
             if (cb_count) ID3D11DeviceContext_##prefix##SetConstantBuffers(context, 0, cb_count, cbs); \
-            if (srv_count) ID3D11DeviceContext_##prefix##SetShaderResources(context, 0, srv_count, \
-                    (ID3D11ShaderResourceView *const *)srvs); \
-            if (sampler_count) d3d12_gl_set_samplers(device, D3D12_GL_STAGE_##prefix, 0, sampler_count, \
-                    (struct gl_sampler *const *)samplers); \
             break;
             case D3D12_GL_STAGE_VS: BIND(VS)
             case D3D12_GL_STAGE_HS: BIND(HS)
@@ -1321,31 +1324,30 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
             case D3D12_GL_STAGE_CS: BIND(CS)
 #undef BIND
         }
-        release_array(srvs, ARRAY_SIZE(srvs));
-        release_array(samplers, ARRAY_SIZE(samplers));
+        if (srv_count) d3d12_gl_set_shader_resources(device, stage, 0, srv_count, srvs);
+        if (sampler_count) d3d12_gl_set_samplers(device, stage, 0, sampler_count, samplers);
+        release_views(srvs, ARRAY_SIZE(srvs));
+        release_samplers(samplers, ARRAY_SIZE(samplers));
     }
 
     if (SUCCEEDED(hr))
     {
         if (pipeline->compute)
         {
-            uav_count = have_uavs ? device->uav_slot_count : 0;
-            if (uav_count) ID3D11DeviceContext_CSSetUnorderedAccessViews(context, 0, uav_count,
-                    (ID3D11UnorderedAccessView *const *)uavs, counts);
+            if (have_uavs) d3d12_gl_set_compute_uavs(device, 0, device->uav_slot_count, uavs, counts);
         }
         else if (have_uavs)
         {
             uav_first = max(uav_first, rtv_count);
-            ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(context, rtv_count, rtvs, dsv,
-                    uav_first, device->uav_slot_count - uav_first,
-                    (ID3D11UnorderedAccessView *const *)&uavs[uav_first], &counts[uav_first]);
+            d3d12_gl_set_render_targets_and_uavs(device, rtv_count, rtvs, dsv, uav_first,
+                    device->uav_slot_count - uav_first, &uavs[uav_first], &counts[uav_first]);
         }
-        else ID3D11DeviceContext_OMSetRenderTargets(context, rtv_count, rtvs, dsv);
+        else d3d12_gl_set_render_targets(device, rtv_count, rtvs, dsv);
     }
-    release_array(uavs, ARRAY_SIZE(uavs));
+    release_views(uavs, ARRAY_SIZE(uavs));
     if (FAILED(hr))
     {
-        release_array(writes->counter_views, writes->counter_count);
+        release_views(writes->counter_views, writes->counter_count);
         memset(writes, 0, sizeof(*writes));
     }
     d3d12_gl_perf.general_bind_ticks += d3d12_gl_perf_ticks() - start;

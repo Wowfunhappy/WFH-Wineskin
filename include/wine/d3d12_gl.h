@@ -13,8 +13,6 @@
 
 static const GUID GUID_WineD3D12GLViewCasting =
         {0xe07b9e8c, 0xaf45, 0x4e2f, {0xb5, 0x36, 0x15, 0x93, 0x6f, 0x75, 0x73, 0x92}};
-static const GUID GUID_WineD3D12GLUAVCounter =
-        {0x2dd49c65, 0x4348, 0x4dca, {0x8b, 0x4a, 0x21, 0x16, 0x5e, 0xb7, 0xc0, 0x93}};
 static const GUID GUID_WineD3D12GLDepthBounds =
         {0x2f7b446a, 0xe4f5, 0x4ad8, {0xa1, 0x31, 0x82, 0xc7, 0x37, 0x5e, 0x94, 0x01}};
 
@@ -28,8 +26,10 @@ struct wine_d3d12_gl_depth_bounds
 static const GUID IID_IWineD3D11Frontend =
         {0x6fa00ff0, 0x50db, 0x40fc, {0xa0, 0x0c, 0x85, 0xe1, 0x40, 0x4b, 0x9a, 0x28}};
 
+struct wined3d_buffer;
 struct wined3d_device;
 struct wined3d_device_context;
+struct wined3d_resource;
 
 typedef struct IWineD3D11Frontend IWineD3D11Frontend;
 typedef struct IWineD3D11FrontendVtbl
@@ -52,6 +52,11 @@ typedef struct IWineD3D11FrontendVtbl
     /* The wined3d device, and its immediate context, under the Direct3D 11 device; neither is referenced. */
     void (STDMETHODCALLTYPE *GetWineD3DDevice)(IWineD3D11Frontend *iface, struct wined3d_device **device,
             struct wined3d_device_context **context);
+    /* The wined3d resource of a Direct3D 11 resource of the device, and the wined3d buffer of a buffer, not
+     * referenced. Either one keeps the Direct3D 11 object in memory. */
+    struct wined3d_resource *(STDMETHODCALLTYPE *GetWineD3DResource)(IWineD3D11Frontend *iface,
+            ID3D11Resource *resource);
+    struct wined3d_buffer *(STDMETHODCALLTYPE *GetWineD3DBuffer)(IWineD3D11Frontend *iface, ID3D11Buffer *buffer);
 } IWineD3D11FrontendVtbl;
 struct IWineD3D11Frontend
 {

@@ -1467,16 +1467,16 @@ HRESULT d3d12_gl_validate_draw(struct d3d12_gl_device *device, ID3D12PipelineSta
     return S_OK;
 }
 HRESULT d3d12_gl_validate_depth_attachment(struct d3d12_gl_device *device, ID3D12PipelineState *iface,
-        ID3D11DepthStencilView *view)
+        const struct gl_view *view)
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(iface);
-    D3D11_DEPTH_STENCIL_VIEW_DESC desc;
+    DXGI_FORMAT format;
     if (!pipeline || pipeline->device != device || pipeline->cs) return E_INVALIDARG;
     /* Depth and stencil tests pass when no depth-stencil view is bound. */
     if (!view) return S_OK;
-    ID3D11DepthStencilView_GetDesc(view, &desc);
-    if (desc.Format != pipeline->dsv_format && pipeline->dsv_format != DXGI_FORMAT_UNKNOWN)
-        WARN("Depth view format %#x differs from pipeline DSV format %#x.\n", desc.Format, pipeline->dsv_format);
+    format = view->desc.dsv.Format;
+    if (format != pipeline->dsv_format && pipeline->dsv_format != DXGI_FORMAT_UNKNOWN)
+        WARN("Depth view format %#x differs from pipeline DSV format %#x.\n", format, pipeline->dsv_format);
     return S_OK;
 }
 
@@ -1563,7 +1563,7 @@ static HRESULT tailored_compute_create(struct d3d12_gl_device *device, const D3D
 }
 
 HRESULT d3d12_gl_validate_dispatch(struct d3d12_gl_device *device, ID3D12PipelineState *pipeline_iface,
-        ID3D12RootSignature *root_iface, ID3D11UnorderedAccessView *uav)
+        ID3D12RootSignature *root_iface, const struct gl_view *uav)
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(pipeline_iface);
     struct gl_root *root = root_from_iface(root_iface);
@@ -1572,12 +1572,12 @@ HRESULT d3d12_gl_validate_dispatch(struct d3d12_gl_device *device, ID3D12Pipelin
     return S_OK;
 }
 
-HRESULT d3d12_gl_compute_bind(struct d3d12_gl_device *device, ID3D12PipelineState *iface, ID3D11UnorderedAccessView *uav)
+HRESULT d3d12_gl_compute_bind(struct d3d12_gl_device *device, ID3D12PipelineState *iface, struct gl_view *uav)
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(iface);
     if (!pipeline || pipeline->device != device || !pipeline->cs || !uav) return E_INVALIDARG;
     ID3D11DeviceContext_CSSetShader(device->d3d11_context, pipeline->cs, NULL, 0);
-    ID3D11DeviceContext_CSSetUnorderedAccessViews(device->d3d11_context, 0, 1, &uav, NULL);
+    d3d12_gl_set_compute_uavs(device, 0, 1, &uav, NULL);
     return S_OK;
 }
 
@@ -1781,9 +1781,8 @@ HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *device, 
     struct gl_root *root = root_from_iface(root_iface);
     const struct d3d12_gl_vertex_shader_binding *binding;
     struct d3d12_gl_shader_binding source;
-    ID3D11ShaderResourceView *views[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
+    struct gl_view *views[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
     struct gl_sampler *samplers[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
-    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
     D3D12_GPU_DESCRIPTOR_HANDLE handle;
     UINT slot, guard, value, parameter, offset;
     UINT64 delta;
@@ -1824,11 +1823,8 @@ HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *device, 
         handle.ptr = handles[parameter].ptr + delta;
         if (FAILED(hr = d3d12_gl_srv_acquire(device, heap, handle, &views[slot]))) goto done;
         ++d3d12_gl_perf.vertex_srv_binds;
-        if (views[slot])
-        {
-            ID3D11ShaderResourceView_GetDesc(views[slot], &view_desc);
-            if (view_desc.ViewDimension != source.srv_dimension) { hr = E_INVALIDARG; goto done; }
-        }
+        if (views[slot] && views[slot]->desc.srv.ViewDimension != source.srv_dimension)
+        { hr = E_INVALIDARG; goto done; }
         if (source.samplerless) continue;
         if (FAILED(hr = find_texture_table_register_stage(root, TRUE, source.sampler_register_space,
                 source.sampler_base_register + value, 0, &parameter, &offset))) goto done;
@@ -1841,14 +1837,14 @@ HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *device, 
     /* With nothing to bind and nothing bound there is nothing to change. */
     if (pipeline->vertex_specialization.binding_count || device->vertex_resources_bound)
     {
-        ID3D11DeviceContext_VSSetShaderResources(device->d3d11_context, 0, D3D12_GL_MAX_SHADER_BINDINGS, views);
+        d3d12_gl_set_shader_resources(device, D3D12_GL_STAGE_VS, 0, D3D12_GL_MAX_SHADER_BINDINGS, views);
         d3d12_gl_set_samplers(device, D3D12_GL_STAGE_VS, 0, D3D12_GL_MAX_SHADER_BINDINGS, samplers);
         device->vertex_resources_bound = !!pipeline->vertex_specialization.binding_count;
     }
 done:
     for (slot = 0; slot < D3D12_GL_MAX_SHADER_BINDINGS; ++slot)
     {
-        if (views[slot]) ID3D11ShaderResourceView_Release(views[slot]);
+        d3d12_gl_view_release(views[slot]);
         d3d12_gl_sampler_release(samplers[slot]);
     }
     return hr;

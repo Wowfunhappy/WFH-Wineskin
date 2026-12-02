@@ -171,18 +171,441 @@ const D3D11_SAMPLER_DESC *d3d12_gl_sampler_desc(const struct gl_sampler *sampler
     return &sampler->desc;
 }
 
-void d3d12_gl_set_samplers(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, UINT start, UINT count,
-        struct gl_sampler *const *samplers)
+static enum wined3d_shader_type wined3d_stage_type(enum d3d12_gl_stage stage)
 {
     static const enum wined3d_shader_type types[] =
     {
         WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_HULL, WINED3D_SHADER_TYPE_DOMAIN,
         WINED3D_SHADER_TYPE_GEOMETRY, WINED3D_SHADER_TYPE_PIXEL, WINED3D_SHADER_TYPE_COMPUTE,
     };
+
+    return types[stage];
+}
+
+void d3d12_gl_set_samplers(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, UINT start, UINT count,
+        struct gl_sampler *const *samplers)
+{
     struct wined3d_sampler *wined3d_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
     UINT i;
 
     if (count > ARRAY_SIZE(wined3d_samplers)) return;
     for (i = 0; i < count; ++i) wined3d_samplers[i] = samplers[i] ? samplers[i]->wined3d_sampler : NULL;
-    wined3d_device_context_set_samplers(device->wined3d_context, types[stage], start, count, wined3d_samplers);
+    wined3d_device_context_set_samplers(device->wined3d_context, wined3d_stage_type(stage), start, count,
+            wined3d_samplers);
+}
+
+/* Views. The wined3d view is the one reference a view has on its resource. */
+
+static void STDMETHODCALLTYPE gl_view_wined3d_object_destroyed(void *parent)
+{
+    free(parent);
+}
+
+static const struct wined3d_parent_ops gl_view_wined3d_parent_ops = {gl_view_wined3d_object_destroyed};
+
+static inline struct gl_view *view_from_IUnknown(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct gl_view, IUnknown_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE gl_view_QueryInterface(IUnknown *iface, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown))
+    {
+        IUnknown_AddRef(iface);
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE gl_view_AddRef(IUnknown *iface)
+{
+    return InterlockedIncrement(&view_from_IUnknown(iface)->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE gl_view_Release(IUnknown *iface)
+{
+    struct gl_view *view = view_from_IUnknown(iface);
+    ULONG ref = InterlockedDecrement(&view->refcount);
+
+    if (ref) return ref;
+    /* These take the wined3d lock when the last reference goes. */
+    switch (view->kind)
+    {
+        case D3D12_GL_VIEW_SRV:
+            wined3d_shader_resource_view_decref(view->wined3d.srv);
+            break;
+        case D3D12_GL_VIEW_UAV:
+            wined3d_unordered_access_view_decref(view->wined3d.uav);
+            break;
+        case D3D12_GL_VIEW_RTV:
+        case D3D12_GL_VIEW_DSV:
+            wined3d_rendertarget_view_decref(view->wined3d.rtv);
+            break;
+    }
+    return 0;
+}
+
+static const IUnknownVtbl gl_view_vtbl =
+{
+    gl_view_QueryInterface,
+    gl_view_AddRef,
+    gl_view_Release,
+};
+
+static void view_desc_texture(struct wined3d_view_desc *out, UINT level, UINT level_count, UINT layer,
+        UINT layer_count)
+{
+    out->u.texture.level_idx = level;
+    out->u.texture.level_count = level_count;
+    out->u.texture.layer_idx = layer;
+    out->u.texture.layer_count = layer_count;
+}
+
+static void view_desc_texture_array(struct wined3d_view_desc *out, UINT level, UINT level_count, UINT layer,
+        UINT layer_count)
+{
+    out->flags |= WINED3D_VIEW_TEXTURE_ARRAY;
+    view_desc_texture(out, level, level_count, layer, layer_count);
+}
+
+/* These give the type of the resources a view of the description is of, WINED3D_RTYPE_NONE for an invalid one. */
+
+static enum wined3d_resource_type view_desc_rtv(const D3D11_RENDER_TARGET_VIEW_DESC *desc,
+        struct wined3d_view_desc *out)
+{
+    out->format_id = d3d12_gl_wined3d_format(desc->Format);
+    switch (desc->ViewDimension)
+    {
+        case D3D11_RTV_DIMENSION_BUFFER:
+            out->u.buffer.start_idx = desc->Buffer.FirstElement;
+            out->u.buffer.count = desc->Buffer.NumElements;
+            return WINED3D_RTYPE_BUFFER;
+        case D3D11_RTV_DIMENSION_TEXTURE1D:
+            view_desc_texture(out, desc->Texture1D.MipSlice, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_RTV_DIMENSION_TEXTURE1DARRAY:
+            view_desc_texture_array(out, desc->Texture1DArray.MipSlice, 1, desc->Texture1DArray.FirstArraySlice,
+                    desc->Texture1DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_RTV_DIMENSION_TEXTURE2D:
+            view_desc_texture(out, desc->Texture2D.MipSlice, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
+            view_desc_texture_array(out, desc->Texture2DArray.MipSlice, 1, desc->Texture2DArray.FirstArraySlice,
+                    desc->Texture2DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_RTV_DIMENSION_TEXTURE2DMS:
+            view_desc_texture(out, 0, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
+            view_desc_texture_array(out, 0, 1, desc->Texture2DMSArray.FirstArraySlice, desc->Texture2DMSArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_RTV_DIMENSION_TEXTURE3D:
+            view_desc_texture(out, desc->Texture3D.MipSlice, 1, desc->Texture3D.FirstWSlice, desc->Texture3D.WSize);
+            return WINED3D_RTYPE_TEXTURE_3D;
+        default:
+            return WINED3D_RTYPE_NONE;
+    }
+}
+
+static enum wined3d_resource_type view_desc_dsv(const D3D11_DEPTH_STENCIL_VIEW_DESC *desc,
+        struct wined3d_view_desc *out)
+{
+    out->format_id = d3d12_gl_wined3d_format(desc->Format);
+    if (desc->Flags & D3D11_DSV_READ_ONLY_DEPTH) out->flags |= WINED3D_VIEW_READ_ONLY_DEPTH;
+    if (desc->Flags & D3D11_DSV_READ_ONLY_STENCIL) out->flags |= WINED3D_VIEW_READ_ONLY_STENCIL;
+    switch (desc->ViewDimension)
+    {
+        case D3D11_DSV_DIMENSION_TEXTURE1D:
+            view_desc_texture(out, desc->Texture1D.MipSlice, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_DSV_DIMENSION_TEXTURE1DARRAY:
+            view_desc_texture_array(out, desc->Texture1DArray.MipSlice, 1, desc->Texture1DArray.FirstArraySlice,
+                    desc->Texture1DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_DSV_DIMENSION_TEXTURE2D:
+            view_desc_texture(out, desc->Texture2D.MipSlice, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
+            view_desc_texture_array(out, desc->Texture2DArray.MipSlice, 1, desc->Texture2DArray.FirstArraySlice,
+                    desc->Texture2DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_DSV_DIMENSION_TEXTURE2DMS:
+            view_desc_texture(out, 0, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
+            view_desc_texture_array(out, 0, 1, desc->Texture2DMSArray.FirstArraySlice, desc->Texture2DMSArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        default:
+            return WINED3D_RTYPE_NONE;
+    }
+}
+
+static enum wined3d_resource_type view_desc_srv(const D3D11_SHADER_RESOURCE_VIEW_DESC *desc,
+        struct wined3d_view_desc *out)
+{
+    out->format_id = d3d12_gl_wined3d_format(desc->Format);
+    switch (desc->ViewDimension)
+    {
+        case D3D11_SRV_DIMENSION_BUFFER:
+            out->u.buffer.start_idx = desc->Buffer.FirstElement;
+            out->u.buffer.count = desc->Buffer.NumElements;
+            return WINED3D_RTYPE_BUFFER;
+        case D3D11_SRV_DIMENSION_BUFFEREX:
+            if (desc->BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW) out->flags |= WINED3D_VIEW_BUFFER_RAW;
+            out->u.buffer.start_idx = desc->BufferEx.FirstElement;
+            out->u.buffer.count = desc->BufferEx.NumElements;
+            return WINED3D_RTYPE_BUFFER;
+        case D3D11_SRV_DIMENSION_TEXTURE1D:
+            view_desc_texture(out, desc->Texture1D.MostDetailedMip, desc->Texture1D.MipLevels, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_SRV_DIMENSION_TEXTURE1DARRAY:
+            view_desc_texture_array(out, desc->Texture1DArray.MostDetailedMip, desc->Texture1DArray.MipLevels,
+                    desc->Texture1DArray.FirstArraySlice, desc->Texture1DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_SRV_DIMENSION_TEXTURE2D:
+            view_desc_texture(out, desc->Texture2D.MostDetailedMip, desc->Texture2D.MipLevels, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_SRV_DIMENSION_TEXTURE2DARRAY:
+            view_desc_texture_array(out, desc->Texture2DArray.MostDetailedMip, desc->Texture2DArray.MipLevels,
+                    desc->Texture2DArray.FirstArraySlice, desc->Texture2DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_SRV_DIMENSION_TEXTURE2DMS:
+            view_desc_texture(out, 0, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY:
+            view_desc_texture_array(out, 0, 1, desc->Texture2DMSArray.FirstArraySlice, desc->Texture2DMSArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_SRV_DIMENSION_TEXTURE3D:
+            view_desc_texture(out, desc->Texture3D.MostDetailedMip, desc->Texture3D.MipLevels, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_3D;
+        case D3D11_SRV_DIMENSION_TEXTURECUBE:
+            out->flags |= WINED3D_VIEW_TEXTURE_CUBE;
+            view_desc_texture(out, desc->TextureCube.MostDetailedMip, desc->TextureCube.MipLevels, 0, 6);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
+            out->flags |= WINED3D_VIEW_TEXTURE_CUBE;
+            view_desc_texture_array(out, desc->TextureCubeArray.MostDetailedMip, desc->TextureCubeArray.MipLevels,
+                    desc->TextureCubeArray.First2DArrayFace, 6 * desc->TextureCubeArray.NumCubes);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        default:
+            return WINED3D_RTYPE_NONE;
+    }
+}
+
+static enum wined3d_resource_type view_desc_uav(const D3D11_UNORDERED_ACCESS_VIEW_DESC *desc,
+        struct wined3d_view_desc *out)
+{
+    out->format_id = d3d12_gl_wined3d_format(desc->Format);
+    switch (desc->ViewDimension)
+    {
+        case D3D11_UAV_DIMENSION_BUFFER:
+            if (desc->Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) out->flags |= WINED3D_VIEW_BUFFER_RAW;
+            if (desc->Buffer.Flags & D3D11_BUFFER_UAV_FLAG_COUNTER) out->flags |= WINED3D_VIEW_BUFFER_COUNTER;
+            out->u.buffer.start_idx = desc->Buffer.FirstElement;
+            out->u.buffer.count = desc->Buffer.NumElements;
+            return WINED3D_RTYPE_BUFFER;
+        case D3D11_UAV_DIMENSION_TEXTURE1D:
+            view_desc_texture(out, desc->Texture1D.MipSlice, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
+            view_desc_texture_array(out, desc->Texture1DArray.MipSlice, 1, desc->Texture1DArray.FirstArraySlice,
+                    desc->Texture1DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_1D;
+        case D3D11_UAV_DIMENSION_TEXTURE2D:
+            view_desc_texture(out, desc->Texture2D.MipSlice, 1, 0, 1);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
+            view_desc_texture_array(out, desc->Texture2DArray.MipSlice, 1, desc->Texture2DArray.FirstArraySlice,
+                    desc->Texture2DArray.ArraySize);
+            return WINED3D_RTYPE_TEXTURE_2D;
+        case D3D11_UAV_DIMENSION_TEXTURE3D:
+            view_desc_texture(out, desc->Texture3D.MipSlice, 1, desc->Texture3D.FirstWSlice, desc->Texture3D.WSize);
+            return WINED3D_RTYPE_TEXTURE_3D;
+        default:
+            return WINED3D_RTYPE_NONE;
+    }
+}
+
+HRESULT d3d12_gl_view_create(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, ID3D11Resource *resource,
+        const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod, struct gl_view **out)
+{
+    enum wined3d_resource_type type = WINED3D_RTYPE_NONE;
+    struct wined3d_resource_desc resource_desc;
+    struct wined3d_resource *wined3d_resource;
+    struct wined3d_view_desc view_desc;
+    struct gl_view *view;
+    HRESULT hr = S_OK;
+
+    *out = NULL;
+    if (!(view = calloc(1, sizeof(*view)))) return E_OUTOFMEMORY;
+    view->IUnknown_iface.lpVtbl = &gl_view_vtbl;
+    view->refcount = 1;
+    view->kind = kind;
+    view->resource = resource;
+    memcpy(&view->desc, desc, min(size, sizeof(view->desc)));
+    memset(&view_desc, 0, sizeof(view_desc));
+    switch (kind)
+    {
+        case D3D12_GL_VIEW_SRV: type = view_desc_srv(&view->desc.srv, &view_desc); break;
+        case D3D12_GL_VIEW_UAV: type = view_desc_uav(&view->desc.uav, &view_desc); break;
+        case D3D12_GL_VIEW_RTV: type = view_desc_rtv(&view->desc.rtv, &view_desc); break;
+        case D3D12_GL_VIEW_DSV: type = view_desc_dsv(&view->desc.dsv, &view_desc); break;
+    }
+    wined3d_resource = device->d3d11_frontend->lpVtbl->GetWineD3DResource(device->d3d11_frontend, resource);
+    wined3d_resource_get_desc(wined3d_resource, &resource_desc);
+    if (type == WINED3D_RTYPE_NONE || type != resource_desc.resource_type)
+    {
+        WARN("A view of kind %u and resource type %u is not of resource type %u.\n", kind, type,
+                resource_desc.resource_type);
+        free(view);
+        return E_INVALIDARG;
+    }
+    /* A typed texture has views of its format's sRGB counterpart too. */
+    if (type != WINED3D_RTYPE_BUFFER && (kind == D3D12_GL_VIEW_SRV || kind == D3D12_GL_VIEW_RTV))
+        view_desc.flags |= WINED3D_VIEW_ALLOW_SRGB_TOGGLE;
+    /* The creation queues a command stream operation, which the wined3d lock guards. */
+    wined3d_mutex_lock();
+    switch (kind)
+    {
+        case D3D12_GL_VIEW_SRV:
+            hr = wined3d_shader_resource_view_create(&view_desc, wined3d_resource, view, &gl_view_wined3d_parent_ops,
+                    &view->wined3d.srv);
+            if (SUCCEEDED(hr) && mapping) wined3d_shader_resource_view_set_component_mapping(view->wined3d.srv, mapping);
+            if (SUCCEEDED(hr) && min_lod > 0.0f) wined3d_shader_resource_view_set_min_lod(view->wined3d.srv, min_lod);
+            break;
+        case D3D12_GL_VIEW_UAV:
+            hr = wined3d_unordered_access_view_create(&view_desc, wined3d_resource, view, &gl_view_wined3d_parent_ops,
+                    &view->wined3d.uav);
+            break;
+        case D3D12_GL_VIEW_RTV:
+        case D3D12_GL_VIEW_DSV:
+            hr = wined3d_rendertarget_view_create(&view_desc, wined3d_resource, view, &gl_view_wined3d_parent_ops,
+                    &view->wined3d.rtv);
+            break;
+    }
+    wined3d_mutex_unlock();
+    if (FAILED(hr))
+    {
+        WARN("Failed to create a view of kind %u, hr %#lx.\n", kind, hr);
+        free(view);
+        return hr;
+    }
+    *out = view;
+    return S_OK;
+}
+
+void d3d12_gl_set_shader_resources(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, UINT start, UINT count,
+        struct gl_view *const *views)
+{
+    struct wined3d_shader_resource_view *wined3d_views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    UINT i;
+
+    if (count > ARRAY_SIZE(wined3d_views)) return;
+    for (i = 0; i < count; ++i) wined3d_views[i] = views[i] ? views[i]->wined3d.srv : NULL;
+    wined3d_device_context_set_shader_resource_views(device->wined3d_context, wined3d_stage_type(stage), start, count,
+            wined3d_views);
+}
+
+void d3d12_gl_set_compute_uavs(struct d3d12_gl_device *device, UINT start, UINT count, struct gl_view *const *uavs,
+        const UINT *counters)
+{
+    struct wined3d_unordered_access_view *wined3d_uavs[D3D11_1_UAV_SLOT_COUNT];
+    UINT i;
+
+    if (count > ARRAY_SIZE(wined3d_uavs)) return;
+    for (i = 0; i < count; ++i) wined3d_uavs[i] = uavs[i] ? uavs[i]->wined3d.uav : NULL;
+    wined3d_device_context_set_unordered_access_views(device->wined3d_context, WINED3D_PIPELINE_COMPUTE, start, count,
+            wined3d_uavs, counters);
+}
+
+static void render_targets_wined3d(UINT count, struct gl_view *const *views,
+        struct wined3d_rendertarget_view *rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT])
+{
+    UINT i;
+
+    for (i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+        rtvs[i] = i < count && views[i] ? views[i]->wined3d.rtv : NULL;
+}
+
+void d3d12_gl_set_render_targets(struct d3d12_gl_device *device, UINT rtv_count, struct gl_view *const *rtvs,
+        struct gl_view *dsv)
+{
+    struct wined3d_rendertarget_view *wined3d_rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+
+    render_targets_wined3d(rtv_count, rtvs, wined3d_rtvs);
+    wined3d_device_context_set_render_targets_and_unordered_access_views(device->wined3d_context,
+            ARRAY_SIZE(wined3d_rtvs), wined3d_rtvs, dsv ? dsv->wined3d.rtv : NULL, ~0u, NULL, NULL);
+}
+
+void d3d12_gl_set_render_targets_and_uavs(struct d3d12_gl_device *device, UINT rtv_count, struct gl_view *const *rtvs,
+        struct gl_view *dsv, UINT uav_start, UINT uav_count, struct gl_view *const *uavs, const UINT *counters)
+{
+    struct wined3d_rendertarget_view *wined3d_rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    struct wined3d_unordered_access_view *wined3d_uavs[D3D11_1_UAV_SLOT_COUNT] = {NULL};
+    UINT wined3d_counters[D3D11_1_UAV_SLOT_COUNT], i;
+
+    if (uav_start > device->uav_slot_count || uav_count > device->uav_slot_count - uav_start) return;
+    render_targets_wined3d(rtv_count, rtvs, wined3d_rtvs);
+    memset(wined3d_counters, 0xff, sizeof(wined3d_counters));
+    for (i = 0; i < uav_count; ++i)
+    {
+        if (uavs[i]) wined3d_uavs[uav_start + i] = uavs[i]->wined3d.uav;
+        wined3d_counters[uav_start + i] = counters[i];
+    }
+    wined3d_device_context_set_render_targets_and_unordered_access_views(device->wined3d_context,
+            ARRAY_SIZE(wined3d_rtvs), wined3d_rtvs, dsv ? dsv->wined3d.rtv : NULL, device->uav_slot_count, wined3d_uavs,
+            wined3d_counters);
+}
+
+static void clear_view(struct d3d12_gl_device *device, struct gl_view *view, const RECT *rects, UINT rect_count,
+        UINT flags, const struct wined3d_color *color, FLOAT depth, UINT stencil)
+{
+    HRESULT hr;
+    UINT i;
+
+    if (!view) return;
+    for (i = 0; i < max(rect_count, 1); ++i)
+        if (FAILED(hr = wined3d_device_context_clear_rendertarget_view(device->wined3d_context, view->wined3d.rtv,
+                rect_count ? &rects[i] : NULL, flags, color, depth, stencil)))
+            WARN("Failed to clear view %p, hr %#lx.\n", view, hr);
+}
+
+void d3d12_gl_clear_render_target(struct d3d12_gl_device *device, struct gl_view *view, const FLOAT color[4],
+        const RECT *rects, UINT rect_count)
+{
+    const struct wined3d_color wined3d_color = {color[0], color[1], color[2], color[3]};
+
+    clear_view(device, view, rects, rect_count, WINED3DCLEAR_TARGET, &wined3d_color, 0.0f, 0);
+}
+
+void d3d12_gl_clear_depth_stencil(struct d3d12_gl_device *device, struct gl_view *view, D3D12_CLEAR_FLAGS flags,
+        FLOAT depth, UINT8 stencil, const RECT *rects, UINT rect_count)
+{
+    clear_view(device, view, rects, rect_count, ((flags & D3D12_CLEAR_FLAG_DEPTH) ? WINED3DCLEAR_ZBUFFER : 0)
+            | ((flags & D3D12_CLEAR_FLAG_STENCIL) ? WINED3DCLEAR_STENCIL : 0), NULL, depth, stencil);
+}
+
+void d3d12_gl_clear_uav(struct d3d12_gl_device *device, struct gl_view *view, BOOL uint, const UINT values[4])
+{
+    if (uint)
+        wined3d_device_context_clear_uav_uint(device->wined3d_context, view->wined3d.uav,
+                (const struct wined3d_uvec4 *)values);
+    else
+        wined3d_device_context_clear_uav_float(device->wined3d_context, view->wined3d.uav,
+                (const struct wined3d_vec4 *)values);
+}
+
+void d3d12_gl_set_uav_counter(struct d3d12_gl_device *device, struct gl_view *view, UINT value)
+{
+    wined3d_device_context_set_uav_counter(device->wined3d_context, view->wined3d.uav, value);
+}
+
+void d3d12_gl_copy_uav_counter(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset, struct gl_view *view)
+{
+    wined3d_device_context_copy_uav_counter(device->wined3d_context,
+            device->d3d11_frontend->lpVtbl->GetWineD3DBuffer(device->d3d11_frontend, buffer), offset, view->wined3d.uav);
 }

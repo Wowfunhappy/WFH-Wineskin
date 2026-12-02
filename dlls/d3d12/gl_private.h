@@ -23,7 +23,11 @@ struct gl_cpu_memory;
 struct gl_wrapped;
 struct gl_resolve;
 struct gl_sampler;
+struct gl_view;
 struct gl_view_cache;
+struct wined3d_rendertarget_view;
+struct wined3d_shader_resource_view;
+struct wined3d_unordered_access_view;
 
 /* A stream-output statistics query between its Begin and End: the draws of its stream add to "data". */
 struct d3d12_gl_so_query
@@ -219,8 +223,9 @@ BOOL d3d12_gl_pipeline_order_dependent(struct d3d12_gl_device *, ID3D12PipelineS
 void d3d12_gl_pipeline_hashes(ID3D12PipelineState *, UINT64 *, UINT64 *);
 BOOL d3d12_gl_vertex_format_supported(DXGI_FORMAT);
 BOOL d3d12_gl_texture_format_info(DXGI_FORMAT, BOOL *, BOOL *, BOOL *);
+UINT d3d12_gl_wined3d_format(DXGI_FORMAT);
 HRESULT d3d12_gl_uav_acquire_with_reference(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS,
-        ID3D11UnorderedAccessView **, struct d3d12_gl_buffer_reference *);
+        struct gl_view **, struct d3d12_gl_buffer_reference *);
 void d3d12_gl_buffer_reference_invalidate(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64, UINT64);
 
 #define D3D12_GL_MAX_ROOT_PARAMETERS 64
@@ -433,13 +438,13 @@ struct d3d12_gl_general_writes
     UINT address_count;
     D3D12_GPU_VIRTUAL_ADDRESS addresses[D3D11_1_UAV_SLOT_COUNT];
     UINT counter_count;
-    IUnknown *counter_views[D3D11_1_UAV_SLOT_COUNT];
+    struct gl_view *counter_views[D3D11_1_UAV_SLOT_COUNT];
     ID3D12Resource *counters[D3D11_1_UAV_SLOT_COUNT];
     UINT64 counter_offsets[D3D11_1_UAV_SLOT_COUNT];
 };
 HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
         const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *,
-        ID3D11RenderTargetView *const *, UINT, ID3D11DepthStencilView *, struct d3d12_gl_general_writes *);
+        struct gl_view *const *rtvs, UINT, struct gl_view *dsv, struct d3d12_gl_general_writes *);
 void d3d12_gl_general_writes_finish(struct d3d12_gl_device *, struct d3d12_gl_general_writes *);
 struct d3d12_gl_general_pipeline *d3d12_gl_pipeline_general(ID3D12PipelineState *);
 struct d3d12_gl_general_root *d3d12_gl_root_general(ID3D12RootSignature *);
@@ -453,13 +458,61 @@ const D3D11_SAMPLER_DESC *d3d12_gl_sampler_desc(const struct gl_sampler *);
 void d3d12_gl_set_samplers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT, struct gl_sampler *const *);
 static inline void d3d12_gl_sampler_release(struct gl_sampler *sampler) { if (sampler) IUnknown_Release((IUnknown *)sampler); }
 
+/* A view: a wined3d view and the Direct3D 11 description it is made from. Descriptors, command lists and the view
+ * cache hold references to it. It stays in memory, and "resource" with it, as long as wined3d refers to the
+ * wined3d view; "resource" itself is not referenced. */
+enum d3d12_gl_view_kind { D3D12_GL_VIEW_SRV, D3D12_GL_VIEW_UAV, D3D12_GL_VIEW_RTV, D3D12_GL_VIEW_DSV };
+struct gl_view
+{
+    IUnknown IUnknown_iface; /* First: a descriptor's object is cast to the view. */
+    LONG refcount;
+    enum d3d12_gl_view_kind kind;
+    ID3D11Resource *resource;
+    union
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav;
+        D3D11_RENDER_TARGET_VIEW_DESC rtv;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsv;
+    } desc;
+    union
+    {
+        struct wined3d_shader_resource_view *srv;
+        struct wined3d_unordered_access_view *uav;
+        struct wined3d_rendertarget_view *rtv; /* Render target and depth-stencil views. */
+    } wined3d;
+};
+/* "desc" is the Direct3D 11 description of the kind. A shader resource view may have a component mapping (four
+ * bytes) and a minimum level of detail. */
+HRESULT d3d12_gl_view_create(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *desc,
+        SIZE_T size, const BYTE *mapping, FLOAT min_lod, struct gl_view **);
+static inline void d3d12_gl_view_addref(struct gl_view *view) { if (view) IUnknown_AddRef(&view->IUnknown_iface); }
+static inline void d3d12_gl_view_release(struct gl_view *view) { if (view) IUnknown_Release(&view->IUnknown_iface); }
+/* Null views unbind their slots, and clears of null views do nothing. Render targets past "rtv_count" are unbound;
+ * without rectangles a clear is of the whole view. */
+void d3d12_gl_set_render_targets(struct d3d12_gl_device *, UINT rtv_count, struct gl_view *const *rtvs,
+        struct gl_view *dsv);
+void d3d12_gl_set_shader_resources(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT, struct gl_view *const *);
+/* "counters" holds a value for the hidden counter of each view, ~0 to keep the one it has; NULL keeps all. */
+void d3d12_gl_set_compute_uavs(struct d3d12_gl_device *, UINT, UINT, struct gl_view *const *, const UINT *counters);
+void d3d12_gl_set_render_targets_and_uavs(struct d3d12_gl_device *, UINT rtv_count, struct gl_view *const *rtvs,
+        struct gl_view *dsv, UINT uav_start, UINT uav_count, struct gl_view *const *uavs, const UINT *counters);
+void d3d12_gl_clear_render_target(struct d3d12_gl_device *, struct gl_view *, const FLOAT color[4], const RECT *rects,
+        UINT rect_count);
+void d3d12_gl_clear_depth_stencil(struct d3d12_gl_device *, struct gl_view *, D3D12_CLEAR_FLAGS, FLOAT depth,
+        UINT8 stencil, const RECT *rects, UINT rect_count);
+/* "values" are four integers, or the bits of four floats. */
+void d3d12_gl_clear_uav(struct d3d12_gl_device *, struct gl_view *, BOOL uint, const UINT values[4]);
+/* The hidden counter of an unordered access view: any value, and its copy into a buffer. */
+void d3d12_gl_set_uav_counter(struct d3d12_gl_device *, struct gl_view *, UINT value);
+void d3d12_gl_copy_uav_counter(struct d3d12_gl_device *, ID3D11Buffer *, UINT offset, struct gl_view *);
+
 /* Reused views (gl_view_cache.c). A view has a component mapping and a minimum level of detail of its own; "desc" is its
  * Direct3D 11 description, every byte of which counts. */
-enum d3d12_gl_view_kind { D3D12_GL_VIEW_SRV, D3D12_GL_VIEW_UAV, D3D12_GL_VIEW_RTV, D3D12_GL_VIEW_DSV };
-IUnknown *d3d12_gl_view_cache_get(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
+struct gl_view *d3d12_gl_view_cache_get(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
         SIZE_T, const BYTE *, FLOAT);
 void d3d12_gl_view_cache_put(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
-        SIZE_T, const BYTE *, FLOAT, IUnknown *);
+        SIZE_T, const BYTE *, FLOAT, struct gl_view *);
 void d3d12_gl_view_cache_purge(struct d3d12_gl_device *, ID3D11Resource *);
 void d3d12_gl_view_cache_destroy(struct d3d12_gl_device *);
 
@@ -502,11 +555,11 @@ HRESULT d3d12_gl_heap_create(struct d3d12_gl_device *, const D3D12_DESCRIPTOR_HE
 UINT d3d12_gl_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE);
 HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_RENDER_TARGET_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
-HRESULT d3d12_gl_rtv_acquire(struct d3d12_gl_device *, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D11RenderTargetView **);
-HRESULT d3d12_gl_dsv_acquire(struct d3d12_gl_device *, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D11DepthStencilView **);
+HRESULT d3d12_gl_rtv_acquire(struct d3d12_gl_device *, D3D12_CPU_DESCRIPTOR_HANDLE, struct gl_view **);
+HRESULT d3d12_gl_dsv_acquire(struct d3d12_gl_device *, D3D12_CPU_DESCRIPTOR_HANDLE, struct gl_view **);
 HRESULT d3d12_gl_create_dsv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_DEPTH_STENCIL_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
-HRESULT d3d12_gl_validate_depth_attachment(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D11DepthStencilView *);
+HRESULT d3d12_gl_validate_depth_attachment(struct d3d12_gl_device *, ID3D12PipelineState *, const struct gl_view *);
 HRESULT d3d12_gl_pipeline_bind_depth(struct d3d12_gl_device *, ID3D12PipelineState *, UINT);
 HRESULT d3d12_gl_validate_copy_texture(struct d3d12_gl_device *, const D3D12_TEXTURE_COPY_LOCATION *,
         UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION *, const D3D12_BOX *);
@@ -532,9 +585,9 @@ HRESULT d3d12_gl_pipeline_library_create(struct d3d12_gl_device *, const void *,
 HRESULT d3d12_gl_compute_pipeline_create(struct d3d12_gl_device *, const D3D12_COMPUTE_PIPELINE_STATE_DESC *, REFIID, void **);
 HRESULT d3d12_gl_compute_root_validate(struct d3d12_gl_device *, ID3D12RootSignature *, UINT);
 HRESULT d3d12_gl_validate_dispatch(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
-        ID3D11UnorderedAccessView *);
-HRESULT d3d12_gl_compute_bind(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D11UnorderedAccessView *);
-HRESULT d3d12_gl_uav_acquire(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS, ID3D11UnorderedAccessView **);
+        const struct gl_view *);
+HRESULT d3d12_gl_compute_bind(struct d3d12_gl_device *, ID3D12PipelineState *, struct gl_view *);
+HRESULT d3d12_gl_uav_acquire(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS, struct gl_view **);
 HRESULT d3d12_gl_validate_copy_buffer(struct d3d12_gl_device *, ID3D12Resource *, UINT64,
         ID3D12Resource *, UINT64, UINT64);
 HRESULT d3d12_gl_copy_buffer(struct d3d12_gl_device *, ID3D12Resource *, UINT64,
@@ -551,8 +604,8 @@ HRESULT d3d12_gl_resolve_subresource(struct d3d12_gl_device *, ID3D12Resource *,
 HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *, ID3D12Resource *, UINT, UINT, UINT, ID3D12Resource *, UINT,
         const D3D12_RECT *, DXGI_FORMAT, D3D12_RESOLVE_MODE, BOOL);
 void d3d12_gl_resolve_destroy(struct d3d12_gl_device *);
-HRESULT d3d12_gl_dsv_read_only(struct d3d12_gl_device *, ID3D11DepthStencilView *, D3D12_RENDER_PASS_FLAGS,
-        ID3D11DepthStencilView **);
+HRESULT d3d12_gl_dsv_read_only(struct d3d12_gl_device *, const struct gl_view *, D3D12_RENDER_PASS_FLAGS,
+        struct gl_view **);
 /* D3D11On12 (gl_device.c, gl_queue.c, gl_resource.c). */
 ID3DDeviceContextState *d3d12_gl_on12_enter(struct d3d12_gl_device *);
 void d3d12_gl_on12_leave(struct d3d12_gl_device *, ID3DDeviceContextState *);
@@ -573,7 +626,7 @@ HRESULT d3d12_gl_descriptor_heap_validate(struct d3d12_gl_device *, ID3D12Descri
 HRESULT d3d12_gl_descriptor_handle_validate(struct d3d12_gl_device *, ID3D12DescriptorHeap *,
         D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_GPU_DESCRIPTOR_HANDLE);
 HRESULT d3d12_gl_srv_acquire(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE,
-        ID3D11ShaderResourceView **);
+        struct gl_view **);
 HRESULT d3d12_gl_sampler_acquire(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE,
         struct gl_sampler **);
 HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_SHADER_RESOURCE_VIEW_DESC *,
@@ -585,8 +638,7 @@ HRESULT d3d12_gl_create_sampler(struct d3d12_gl_device *, const D3D12_SAMPLER_DE
 HRESULT d3d12_gl_copy_descriptors(struct d3d12_gl_device *, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, const UINT *,
         UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, const UINT *, D3D12_DESCRIPTOR_HEAP_TYPE);
 /* What a descriptor in a shader-visible heap holds. "object" is a referenced
- * ID3D11ShaderResourceView, ID3D11UnorderedAccessView or struct gl_sampler,
- * NULL for a constant buffer view or a null descriptor. "counter" is a UAV's
+ * struct gl_view or struct gl_sampler, NULL for a constant buffer view or a null descriptor. "counter" is a UAV's
  * counter resource (not referenced) or NULL. */
 struct d3d12_gl_descriptor_value
 {

@@ -233,7 +233,7 @@ enum gl_command_type
     /* Commands only the general executor runs. */
     GL_COMMAND_ROOT_TABLE, GL_COMMAND_ROOT_CONSTANTS, GL_COMMAND_ROOT_ADDRESS,
     GL_COMMAND_VIEWPORTS, GL_COMMAND_SCISSORS, GL_COMMAND_BLEND_FACTOR,
-    GL_COMMAND_CLEAR_UAV, GL_COMMAND_CLEAR_RTV_RECTS,
+    GL_COMMAND_CLEAR_UAV,
     GL_COMMAND_QUERY_BEGIN, GL_COMMAND_QUERY_END, GL_COMMAND_QUERY_RESOLVE,
     GL_COMMAND_PREDICATION, GL_COMMAND_INDIRECT, GL_COMMAND_BUNDLE, GL_COMMAND_CLEAR_STATE,
     GL_COMMAND_SO_TARGETS,
@@ -254,7 +254,7 @@ struct gl_command
     enum gl_command_type type;
     union
     {
-        struct { ID3D11RenderTargetView *view; FLOAT color[4]; } clear;
+        struct { struct gl_view *view; FLOAT color[4]; UINT rect_count; RECT *rects; } clear;
         struct
         {
             D3D12_TEXTURE_COPY_LOCATION dst, src;
@@ -265,8 +265,16 @@ struct gl_command
         D3D12_RESOURCE_TRANSITION_BARRIER transition;
         ID3D12PipelineState *pipeline;
         ID3D12RootSignature *root;
-        struct { UINT count; ID3D11RenderTargetView *rtv[8]; ID3D11DepthStencilView *dsv; } render_targets;
-        struct { ID3D11DepthStencilView *view; UINT flags; FLOAT depth; UINT8 stencil; } clear_depth;
+        struct { UINT count; struct gl_view *rtv[8], *dsv; } render_targets;
+        struct
+        {
+            struct gl_view *view;
+            D3D12_CLEAR_FLAGS flags;
+            FLOAT depth;
+            UINT8 stencil;
+            UINT rect_count;
+            RECT *rects;
+        } clear_depth;
         UINT stencil_ref;
         struct { FLOAT min, max; } depth_bounds;
         D3D11_VIEWPORT viewport;
@@ -281,7 +289,7 @@ struct gl_command
         struct { UINT parameter; struct d3d12_gl_buffer_reference reference; D3D12_GPU_VIRTUAL_ADDRESS address; } cbv;
         struct
         {
-            ID3D11UnorderedAccessView *view;
+            struct gl_view *view;
             struct d3d12_gl_buffer_reference reference;
             D3D12_GPU_VIRTUAL_ADDRESS address;
         } compute_uav;
@@ -311,7 +319,7 @@ struct gl_command
         struct { UINT count; D3D11_VIEWPORT *viewports; } viewports;
         struct { UINT count; RECT *rects; } scissors;
         FLOAT blend_factor[4];
-        struct { IUnknown *view; BOOL uint; UINT values[4]; UINT rect_count; RECT *rects; } clear_view;
+        struct { struct gl_view *view; BOOL uint; UINT values[4]; UINT rect_count; RECT *rects; } clear_uav;
         struct
         {
             ID3D12QueryHeap *heap;
@@ -361,11 +369,11 @@ struct gl_list
     /* Non-owning pointers into commands; commands retain the objects. */
     ID3D12PipelineState *record_pipeline;
     ID3D12RootSignature *record_root, *record_compute_root;
-    ID3D11UnorderedAccessView *record_uav;
+    struct gl_view *record_uav;
     D3D12_PRIMITIVE_TOPOLOGY record_topology;
     BOOL record_viewport, record_scissor, record_target;
     struct gl_graphics_bindings record_bindings, record_compute_bindings;
-    ID3D11DepthStencilView *record_dsv;
+    struct gl_view *record_dsv;
     UINT record_stencil_ref;
     struct d3d12_gl_root_argument record_arguments[D3D12_GL_MAX_ROOT_PARAMETERS];
     struct gl_vertex_binding record_vertex_buffers[32];
@@ -420,25 +428,19 @@ static const struct gl_list_vtbl
     void (STDMETHODCALLTYPE *DispatchMesh)(ID3D12GraphicsCommandList6 *, UINT, UINT, UINT);
 } list_vtbl;
 
-/* Names the texture behind a native view for command traces. */
-static const char *debug_view(void *view)
+/* Names the texture behind a view for command traces. */
+static const char *debug_view(const struct gl_view *view)
 {
     D3D11_TEXTURE2D_DESC desc;
-    ID3D11Resource *resource;
     ID3D11Texture2D *texture;
     const char *ret;
     if (!view) return "(null)";
-    ID3D11View_GetResource((ID3D11View *)view, &resource);
-    if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture)))
-        ret = wine_dbg_sprintf("%p [resource %p]", view, resource);
-    else
-    {
-        ID3D11Texture2D_GetDesc(texture, &desc);
-        ret = wine_dbg_sprintf("%p [texture %p %ux%u format %u mips %u layers %u]", view, resource,
-                desc.Width, desc.Height, desc.Format, desc.MipLevels, desc.ArraySize);
-        ID3D11Texture2D_Release(texture);
-    }
-    ID3D11Resource_Release(resource);
+    if (FAILED(ID3D11Resource_QueryInterface(view->resource, &IID_ID3D11Texture2D, (void **)&texture)))
+        return wine_dbg_sprintf("%p [resource %p]", view, view->resource);
+    ID3D11Texture2D_GetDesc(texture, &desc);
+    ret = wine_dbg_sprintf("%p [texture %p %ux%u format %u mips %u layers %u]", view, view->resource,
+            desc.Width, desc.Height, desc.Format, desc.MipLevels, desc.ArraySize);
+    ID3D11Texture2D_Release(texture);
     return ret;
 }
 
@@ -497,7 +499,7 @@ void d3d12_gl_target_dump_present(void)
     target_dump_frame = target_dump_step = 0;
 }
 
-static void target_dump(struct d3d12_gl_device *device, ID3D11RenderTargetView *view, const char *what)
+static void target_dump(struct d3d12_gl_device *device, const struct gl_view *view, const char *what)
 {
     char directory[MAX_PATH], path[MAX_PATH];
     D3D11_MAPPED_SUBRESOURCE mapped;
@@ -512,9 +514,8 @@ static void target_dump(struct d3d12_gl_device *device, ID3D11RenderTargetView *
     UINT x, y, step;
     if (!view || !target_dump_directory(directory, sizeof(directory)) || !target_dump_frame) return;
     if ((step = InterlockedIncrement(&target_dump_step)) > 2000) return;
-    ID3D11RenderTargetView_GetResource(view, &resource);
-    if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture)))
-    { ID3D11Resource_Release(resource); return; }
+    resource = view->resource;
+    if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture))) return;
     ID3D11Texture2D_GetDesc(texture, &desc);
     desc.MipLevels = desc.ArraySize = 1;
     desc.Usage = D3D11_USAGE_STAGING;
@@ -561,7 +562,6 @@ static void target_dump(struct d3d12_gl_device *device, ID3D11RenderTargetView *
         ID3D11Texture2D_Release(staging);
     }
     ID3D11Texture2D_Release(texture);
-    ID3D11Resource_Release(resource);
 }
 
 static HRESULT device_removed_reason(struct d3d12_gl_device *device)
@@ -669,7 +669,8 @@ static void list_clear_commands(struct gl_list *list)
         switch (command->type)
         {
             case GL_COMMAND_CLEAR_RTV:
-                if (command->u.clear.view) ID3D11RenderTargetView_Release(command->u.clear.view);
+                d3d12_gl_view_release(command->u.clear.view);
+                free(command->u.clear.rects);
                 break;
             case GL_COMMAND_COPY_TEXTURE:
                 d3d12_gl_resource_drop(command->u.copy.dst.pResource);
@@ -687,11 +688,12 @@ static void list_clear_commands(struct gl_list *list)
                 break;
             case GL_COMMAND_RENDER_TARGET:
                 for (i = 0; i < command->u.render_targets.count; ++i)
-                    if (command->u.render_targets.rtv[i]) ID3D11RenderTargetView_Release(command->u.render_targets.rtv[i]);
-                if (command->u.render_targets.dsv) ID3D11DepthStencilView_Release(command->u.render_targets.dsv);
+                    d3d12_gl_view_release(command->u.render_targets.rtv[i]);
+                d3d12_gl_view_release(command->u.render_targets.dsv);
                 break;
             case GL_COMMAND_CLEAR_DSV:
-                ID3D11DepthStencilView_Release(command->u.clear_depth.view);
+                d3d12_gl_view_release(command->u.clear_depth.view);
+                free(command->u.clear_depth.rects);
                 break;
             case GL_COMMAND_DESCRIPTOR_HEAPS:
                 if (command->u.heaps[0]) ID3D12DescriptorHeap_Release(command->u.heaps[0]);
@@ -716,7 +718,7 @@ static void list_clear_commands(struct gl_list *list)
                 d3d12_gl_buffer_reference_release(&command->u.index_buffer.reference);
                 break;
             case GL_COMMAND_COMPUTE_UAV:
-                ID3D11UnorderedAccessView_Release(command->u.compute_uav.view);
+                d3d12_gl_view_release(command->u.compute_uav.view);
                 d3d12_gl_buffer_reference_release(&command->u.compute_uav.reference);
                 break;
             case GL_COMMAND_COPY_BUFFER:
@@ -745,9 +747,8 @@ static void list_clear_commands(struct gl_list *list)
                 free(command->u.scissors.rects);
                 break;
             case GL_COMMAND_CLEAR_UAV:
-            case GL_COMMAND_CLEAR_RTV_RECTS:
-                if (command->u.clear_view.view) IUnknown_Release(command->u.clear_view.view);
-                free(command->u.clear_view.rects);
+                d3d12_gl_view_release(command->u.clear_uav.view);
+                free(command->u.clear_uav.rects);
                 break;
             case GL_COMMAND_QUERY_BEGIN:
             case GL_COMMAND_QUERY_END:
@@ -932,10 +933,9 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
         ID3D12RootSignature *root, const struct gl_graphics_bindings *bindings,
         const struct d3d12_gl_root_argument *arguments, const UINT *flat)
 {
-    ID3D11ShaderResourceView *srvs[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
+    struct gl_view *srvs[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
     struct gl_sampler *samplers[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
     struct d3d12_gl_shader_specialization specialization;
-    D3D11_SHADER_RESOURCE_VIEW_DESC desc;
     D3D_SRV_DIMENSION dimension;
     D3D12_GPU_DESCRIPTOR_HANDLE handles[2];
     UINT slot, count = 0, index;
@@ -962,11 +962,7 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
         ++d3d12_gl_perf.srv_binds;
         CMD_TRACE("pixel slot %u: descriptor index %u, view %s, hr %#lx.\n", slot, index, debug_view(srvs[slot]), hr);
         if (FAILED(hr)) goto done;
-        if (srvs[slot])
-        {
-            ID3D11ShaderResourceView_GetDesc(srvs[slot], &desc);
-            if (desc.ViewDimension != dimension) { hr = E_INVALIDARG; goto done; }
-        }
+        if (srvs[slot] && srvs[slot]->desc.srv.ViewDimension != dimension) { hr = E_INVALIDARG; goto done; }
         if (!specialization.enabled || !specialization.bindings[slot].samplerless)
         {
             if (FAILED(hr = graphics_table_handle(device, pipeline, root, bindings, slot, 1, index, &handles[1]))) goto done;
@@ -987,7 +983,7 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
         ++d3d12_gl_perf.texture_bind_skips;
     else
     {
-        ID3D11DeviceContext_PSSetShaderResources(device->d3d11_context, 0, D3D12_GL_MAX_SHADER_BINDINGS, srvs);
+        d3d12_gl_set_shader_resources(device, D3D12_GL_STAGE_PS, 0, D3D12_GL_MAX_SHADER_BINDINGS, srvs);
         d3d12_gl_set_samplers(device, D3D12_GL_STAGE_PS, 0, D3D12_GL_MAX_SHADER_BINDINGS, samplers);
         memcpy(device->pixel_views, srvs, sizeof(device->pixel_views));
         memcpy(device->pixel_samplers, samplers, sizeof(device->pixel_samplers));
@@ -998,7 +994,7 @@ done:
     for (slot = 0; slot < D3D12_GL_MAX_SHADER_BINDINGS; ++slot)
     {
         d3d12_gl_sampler_release(samplers[slot]);
-        if (srvs[slot]) ID3D11ShaderResourceView_Release(srvs[slot]);
+        d3d12_gl_view_release(srvs[slot]);
     }
     return hr;
 }
@@ -2016,14 +2012,12 @@ struct general_exec
 {
     struct d3d12_gl_device *device;
     ID3D11DeviceContext *context;
-    ID3D11DeviceContext1 *context1;
     struct d3d12_gl_general_arguments arguments[2];
     struct d3d12_gl_general_pipeline *general;
     ID3D12PipelineState *pipeline;
     ID3D12RootSignature *roots[2];
-    ID3D11RenderTargetView *rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    struct gl_view *rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT], *dsv;
     UINT rtv_count;
-    ID3D11DepthStencilView *dsv;
     struct gl_upload_copies copies;
     struct gl_vertex_binding vertex_buffers[32];
     struct gl_index_binding index_buffer;
@@ -2044,7 +2038,7 @@ struct general_exec
     BOOL predicated;
     /* OpenGL 4.1 draws nothing into a framebuffer without attachments, so a stream-output draw without
      * render targets or depth buffer draws into this 1x1 target. */
-    ID3D11RenderTargetView *dummy_rtv;
+    struct gl_view *dummy_rtv;
 };
 
 /* The colour a render target clear writes for an unordered access clear: integer formats take the
@@ -2071,19 +2065,15 @@ static FLOAT uav_clear_component(DXGI_FORMAT format, BOOL uint, const UINT *valu
 
 /* Clears rectangles of a texture's unordered access view through a render target view of the same
  * subresources. */
-static HRESULT general_clear_uav_rects(struct general_exec *e, ID3D11UnorderedAccessView *uav, BOOL uint,
-        const UINT *values, const D3D11_RECT *rects, UINT rect_count)
+static void general_clear_uav_rects(struct general_exec *e, struct gl_view *uav, BOOL uint, const UINT *values,
+        const RECT *rects, UINT rect_count)
 {
-    D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = uav->desc.uav;
     D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
-    ID3D11RenderTargetView *rtv = NULL;
-    ID3D11Resource *resource;
-    ID3D11Device *device;
+    struct gl_view *rtv;
     FLOAT color[4];
-    HRESULT hr;
     UINT i;
 
-    ID3D11UnorderedAccessView_GetDesc(uav, &uav_desc);
     memset(&rtv_desc, 0, sizeof(rtv_desc));
     rtv_desc.Format = uav_desc.Format;
     switch (uav_desc.ViewDimension)
@@ -2117,26 +2107,17 @@ static HRESULT general_clear_uav_rects(struct general_exec *e, ID3D11UnorderedAc
         default:
             break;
     }
-    if (rtv_desc.ViewDimension && e->context1)
+    if (rtv_desc.ViewDimension && SUCCEEDED(d3d12_gl_view_create(e->device, D3D12_GL_VIEW_RTV, uav->resource, &rtv_desc,
+            sizeof(rtv_desc), NULL, 0.0f, &rtv)))
     {
-        ID3D11UnorderedAccessView_GetResource(uav, &resource);
-        ID3D11UnorderedAccessView_GetDevice(uav, &device);
-        hr = ID3D11Device_CreateRenderTargetView(device, resource, &rtv_desc, &rtv);
-        ID3D11Device_Release(device);
-        ID3D11Resource_Release(resource);
-        if (SUCCEEDED(hr))
-        {
-            for (i = 0; i < 4; ++i) color[i] = uav_clear_component(uav_desc.Format, uint, values, i);
-            ID3D11DeviceContext1_ClearView(e->context1, (ID3D11View *)rtv, color, rects, rect_count);
-            ID3D11RenderTargetView_Release(rtv);
-            return S_OK;
-        }
+        for (i = 0; i < 4; ++i) color[i] = uav_clear_component(uav_desc.Format, uint, values, i);
+        d3d12_gl_clear_render_target(e->device, rtv, color, rects, rect_count);
+        d3d12_gl_view_release(rtv);
+        return;
     }
     FIXME("Clearing rectangles of unordered access view %p (dimension %u, format %#x) clears all of it.\n",
             uav, uav_desc.ViewDimension, uav_desc.Format);
-    if (uint) ID3D11DeviceContext_ClearUnorderedAccessViewUint(e->context, uav, values);
-    else ID3D11DeviceContext_ClearUnorderedAccessViewFloat(e->context, uav, (const FLOAT *)values);
-    return S_OK;
+    d3d12_gl_clear_uav(e->device, uav, uint, values);
 }
 
 static HRESULT general_read_address(struct general_exec *e, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 size, void *out)
@@ -2260,7 +2241,7 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         INT base_vertex, UINT start_instance, ID3D11Buffer *indirect, UINT indirect_offset)
 {
     struct d3d12_gl_general_writes writes;
-    ID3D11RenderTargetView *const *rtvs;
+    struct gl_view *const *rtvs;
     UINT rtv_count;
     struct so_draw so;
     HRESULT hr;
@@ -2280,11 +2261,12 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         {
             D3D11_TEXTURE2D_DESC desc = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
                     D3D11_BIND_RENDER_TARGET};
+            D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
             ID3D11Texture2D *texture;
             if (SUCCEEDED(ID3D11Device_CreateTexture2D(e->device->d3d11_device, &desc, NULL, &texture)))
             {
-                ID3D11Device_CreateRenderTargetView(e->device->d3d11_device, (ID3D11Resource *)texture, NULL,
-                        &e->dummy_rtv);
+                d3d12_gl_view_create(e->device, D3D12_GL_VIEW_RTV, (ID3D11Resource *)texture, &rtv_desc,
+                        sizeof(rtv_desc), NULL, 0.0f, &e->dummy_rtv);
                 ID3D11Texture2D_Release(texture);
             }
         }
@@ -2619,13 +2601,11 @@ static HRESULT list_execute_general(struct gl_list *list)
     e->blend_factor[0] = e->blend_factor[1] = e->blend_factor[2] = e->blend_factor[3] = 1.0f;
     e->depth_max = 1.0f;
     ++d3d12_gl_perf.lists;
-    ID3D11DeviceContext_QueryInterface(e->context, &IID_ID3D11DeviceContext1, (void **)&e->context1);
     d3d12_gl_clear_state(device);
     device->vertex_resources_bound = device->pixel_resources_known = FALSE;
     hr = general_run(e, list->commands);
     for (i = 0; i < e->copies.count; ++i) ID3D11Buffer_Release(e->copies.entries[i].buffer);
-    if (e->context1) ID3D11DeviceContext1_Release(e->context1);
-    if (e->dummy_rtv) ID3D11RenderTargetView_Release(e->dummy_rtv);
+    d3d12_gl_view_release(e->dummy_rtv);
     if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
     if (e->index_scratch) ID3D11Buffer_Release(e->index_scratch);
     free(e);
@@ -2690,37 +2670,21 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
         switch (command->type)
         {
             case GL_COMMAND_CLEAR_RTV:
-                if (command->u.clear.view && !e->predicated)
-                    ID3D11DeviceContext_ClearRenderTargetView(e->context, command->u.clear.view, command->u.clear.color);
+                if (!e->predicated) d3d12_gl_clear_render_target(device, command->u.clear.view, command->u.clear.color,
+                        command->u.clear.rects, command->u.clear.rect_count);
                 break;
-            case GL_COMMAND_CLEAR_RTV_RECTS:
             case GL_COMMAND_CLEAR_UAV:
-            {
-                const D3D11_RECT *rects = command->u.clear_view.rects;
                 if (e->predicated) break;
-                if (command->type == GL_COMMAND_CLEAR_RTV_RECTS)
-                {
-                    if (e->context1) ID3D11DeviceContext1_ClearView(e->context1,
-                            (ID3D11View *)command->u.clear_view.view, (const FLOAT *)command->u.clear_view.values,
-                            rects, command->u.clear_view.rect_count);
-                    else hr = E_NOTIMPL;
-                }
-                else if (command->u.clear_view.rect_count)
-                    hr = general_clear_uav_rects(e, (ID3D11UnorderedAccessView *)command->u.clear_view.view,
-                            command->u.clear_view.uint, command->u.clear_view.values, rects,
-                            command->u.clear_view.rect_count);
-                else if (command->u.clear_view.uint)
-                    ID3D11DeviceContext_ClearUnorderedAccessViewUint(e->context,
-                            (ID3D11UnorderedAccessView *)command->u.clear_view.view, command->u.clear_view.values);
-                else
-                    ID3D11DeviceContext_ClearUnorderedAccessViewFloat(e->context,
-                            (ID3D11UnorderedAccessView *)command->u.clear_view.view,
-                            (const FLOAT *)command->u.clear_view.values);
+                if (command->u.clear_uav.rect_count)
+                    general_clear_uav_rects(e, command->u.clear_uav.view, command->u.clear_uav.uint,
+                            command->u.clear_uav.values, command->u.clear_uav.rects, command->u.clear_uav.rect_count);
+                else d3d12_gl_clear_uav(device, command->u.clear_uav.view, command->u.clear_uav.uint,
+                        command->u.clear_uav.values);
                 break;
-            }
             case GL_COMMAND_CLEAR_DSV:
-                if (!e->predicated) ID3D11DeviceContext_ClearDepthStencilView(e->context, command->u.clear_depth.view,
-                        command->u.clear_depth.flags, command->u.clear_depth.depth, command->u.clear_depth.stencil);
+                if (!e->predicated) d3d12_gl_clear_depth_stencil(device, command->u.clear_depth.view,
+                        command->u.clear_depth.flags, command->u.clear_depth.depth, command->u.clear_depth.stencil,
+                        command->u.clear_depth.rects, command->u.clear_depth.rect_count);
                 break;
             case GL_COMMAND_COPY_TEXTURE:
                 if (e->predicated) break;
@@ -2820,7 +2784,7 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 e->rtv_count = command->u.render_targets.count;
                 memcpy(e->rtvs, command->u.render_targets.rtv, e->rtv_count * sizeof(*e->rtvs));
                 e->dsv = command->u.render_targets.dsv;
-                ID3D11DeviceContext_OMSetRenderTargets(e->context, e->rtv_count, e->rtvs, e->dsv);
+                d3d12_gl_set_render_targets(device, e->rtv_count, e->rtvs, e->dsv);
                 break;
             case GL_COMMAND_STENCIL_REF:
                 e->stencil_ref = command->u.stencil_ref;
@@ -2946,11 +2910,9 @@ static HRESULT list_execute(struct gl_list *list)
     struct gl_command *command;
     ID3D12PipelineState *pipeline = NULL;
     ID3D12RootSignature *root = NULL, *compute_root = NULL;
-    ID3D11UnorderedAccessView *uav = NULL;
+    struct gl_view *uav = NULL, *dsv = NULL, *rtv = NULL;
     const struct d3d12_gl_buffer_reference *uav_reference = NULL;
     struct gl_graphics_bindings bindings = {{0}}, compute_bindings = {{0}};
-    ID3D11DepthStencilView *dsv = NULL;
-    ID3D11RenderTargetView *rtv = NULL;
     struct gl_upload_copies copies = {{{0}}};
     UINT64 vs_hash, ps_hash;
     UINT stencil_ref = 0, i;
@@ -2977,8 +2939,8 @@ static HRESULT list_execute(struct gl_list *list)
             case GL_COMMAND_CLEAR_RTV:
                 CMD_TRACE("clear RTV %s to (%g, %g, %g, %g).\n", debug_view(command->u.clear.view), command->u.clear.color[0],
                         command->u.clear.color[1], command->u.clear.color[2], command->u.clear.color[3]);
-                if (command->u.clear.view) ID3D11DeviceContext_ClearRenderTargetView(list->device->d3d11_context,
-                        command->u.clear.view, command->u.clear.color);
+                d3d12_gl_clear_render_target(list->device, command->u.clear.view, command->u.clear.color,
+                        command->u.clear.rects, command->u.clear.rect_count);
                 target_dump(list->device, command->u.clear.view, "clear");
                 break;
             case GL_COMMAND_COPY_TEXTURE:
@@ -3090,15 +3052,15 @@ static HRESULT list_execute(struct gl_list *list)
                 rtv = command->u.render_targets.count ? command->u.render_targets.rtv[0] : NULL;
                 CMD_TRACE("%u render targets, first %s, depth %s.\n", command->u.render_targets.count,
                         debug_view(rtv), debug_view(dsv));
-                ID3D11DeviceContext_OMSetRenderTargets(list->device->d3d11_context,
-                        command->u.render_targets.count, command->u.render_targets.rtv, dsv);
+                d3d12_gl_set_render_targets(list->device, command->u.render_targets.count, command->u.render_targets.rtv,
+                        dsv);
                 break;
             case GL_COMMAND_CLEAR_DSV:
                 CMD_TRACE("clear DSV %p flags %#x to %g/%u.\n", command->u.clear_depth.view,
                         command->u.clear_depth.flags, command->u.clear_depth.depth, command->u.clear_depth.stencil);
-                ID3D11DeviceContext_ClearDepthStencilView(list->device->d3d11_context,
-                        command->u.clear_depth.view, command->u.clear_depth.flags,
-                        command->u.clear_depth.depth, command->u.clear_depth.stencil);
+                d3d12_gl_clear_depth_stencil(list->device, command->u.clear_depth.view, command->u.clear_depth.flags,
+                        command->u.clear_depth.depth, command->u.clear_depth.stencil, command->u.clear_depth.rects,
+                        command->u.clear_depth.rect_count);
                 break;
             case GL_COMMAND_STENCIL_REF:
                 stencil_ref = command->u.stencil_ref;
@@ -4662,7 +4624,7 @@ static void STDMETHODCALLTYPE list_SetComputeRootUnorderedAccessView(ID3D12Graph
             &command->u.compute_uav.view, &command->u.compute_uav.reference);
     if (FAILED(hr))
     {
-        if (command->u.compute_uav.view) ID3D11UnorderedAccessView_Release(command->u.compute_uav.view);
+        d3d12_gl_view_release(command->u.compute_uav.view);
         d3d12_gl_buffer_reference_release(&command->u.compute_uav.reference);
         free(command);
         list_set_error(object, hr, __func__, __LINE__);
@@ -4811,7 +4773,7 @@ static void STDMETHODCALLTYPE list_OMSetRenderTargets(ID3D12GraphicsCommandList 
     if (FAILED(hr))
     {
         for (i = 0; i < command->u.render_targets.count; ++i)
-            if (command->u.render_targets.rtv[i]) ID3D11RenderTargetView_Release(command->u.render_targets.rtv[i]);
+            d3d12_gl_view_release(command->u.render_targets.rtv[i]);
         free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
@@ -4819,6 +4781,16 @@ static void STDMETHODCALLTYPE list_OMSetRenderTargets(ID3D12GraphicsCommandList 
     object->record_target = !!render_target_descriptor_count;
     object->record_dsv = command->u.render_targets.dsv;
     list_append_command(object, command);
+}
+
+/* The rectangles of a clear, for its command. */
+static HRESULT list_copy_rects(struct gl_list *list, UINT count, const D3D12_RECT *rects, RECT **out)
+{
+    if (!count) return S_OK;
+    if (!(*out = calloc(count, sizeof(**out)))) return E_OUTOFMEMORY;
+    memcpy(*out, rects, count * sizeof(**out));
+    list_mark_general(list, "clear rectangles");
+    return S_OK;
 }
 
 static void STDMETHODCALLTYPE list_ClearDepthStencilView(ID3D12GraphicsCommandList *This,
@@ -4831,7 +4803,7 @@ static void STDMETHODCALLTYPE list_ClearDepthStencilView(ID3D12GraphicsCommandLi
 {
     struct gl_list *object = (struct gl_list *)This;
     struct gl_command *command;
-    D3D11_DEPTH_STENCIL_VIEW_DESC desc;
+    DXGI_FORMAT format;
     HRESULT hr;
     if (rect_count && !rects) { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
     if (!flags || (flags & ~(D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL)))
@@ -4841,45 +4813,27 @@ static void STDMETHODCALLTYPE list_ClearDepthStencilView(ID3D12GraphicsCommandLi
     if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
     /* Clears of a valid null DSV discard writes, without touching any bound view. */
     if (!command->u.clear_depth.view) { free(command); return; }
-    ID3D11DepthStencilView_GetDesc(command->u.clear_depth.view, &desc);
+    format = command->u.clear_depth.view->desc.dsv.Format;
     /* A view without stencil clears its depth and ignores the stencil part. */
-    if (desc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT && desc.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+    if (format != DXGI_FORMAT_D24_UNORM_S8_UINT && format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
         flags &= ~D3D12_CLEAR_FLAG_STENCIL;
     if (!flags)
     {
-        ID3D11DepthStencilView_Release(command->u.clear_depth.view);
+        d3d12_gl_view_release(command->u.clear_depth.view);
         free(command);
         return;
     }
-    command->u.clear_depth.flags = ((flags & D3D12_CLEAR_FLAG_DEPTH) ? D3D11_CLEAR_DEPTH : 0)
-            | ((flags & D3D12_CLEAR_FLAG_STENCIL) ? D3D11_CLEAR_STENCIL : 0);
+    command->u.clear_depth.flags = flags;
     command->u.clear_depth.depth = depth;
     command->u.clear_depth.stencil = stencil;
-    if (rect_count)
+    if (FAILED(hr = list_copy_rects(object, rect_count, rects, &command->u.clear_depth.rects)))
     {
-        /* Rectangles go through the general executor's view clear: depth, stencil and the flags in the
-         * colour. */
-        struct gl_command *rects_command;
-        if (!(rects_command = list_new_command(object, GL_COMMAND_CLEAR_RTV_RECTS))
-                || !(rects_command->u.clear_view.rects = calloc(rect_count, sizeof(RECT))))
-        {
-            free(rects_command);
-            ID3D11DepthStencilView_Release(command->u.clear_depth.view);
-            free(command);
-            list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__);
-            return;
-        }
-        rects_command->u.clear_view.view = (IUnknown *)command->u.clear_depth.view;
-        ((FLOAT *)rects_command->u.clear_view.values)[0] = depth;
-        ((FLOAT *)rects_command->u.clear_view.values)[1] = stencil;
-        ((FLOAT *)rects_command->u.clear_view.values)[2] = (FLOAT)command->u.clear_depth.flags;
-        memcpy(rects_command->u.clear_view.rects, rects, rect_count * sizeof(RECT));
-        rects_command->u.clear_view.rect_count = rect_count;
+        d3d12_gl_view_release(command->u.clear_depth.view);
         free(command);
-        list_mark_general(object, "clear rectangles");
-        list_append_command(object, rects_command);
+        list_set_error(object, hr, __func__, __LINE__);
         return;
     }
+    command->u.clear_depth.rect_count = rect_count;
     list_append_command(object, command);
 }
 
@@ -4893,32 +4847,17 @@ static void STDMETHODCALLTYPE list_ClearRenderTargetView(ID3D12GraphicsCommandLi
     struct gl_command *command;
     HRESULT hr;
     if (!color || (rect_count && !rects)) { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
-    if (rect_count)
+    if (!(command = list_new_command(object, GL_COMMAND_CLEAR_RTV))) return;
+    hr = d3d12_gl_rtv_acquire(object->device, rtv, &command->u.clear.view);
+    if (SUCCEEDED(hr)) hr = list_copy_rects(object, rect_count, rects, &command->u.clear.rects);
+    if (FAILED(hr))
     {
-        if (!(command = list_new_command(object, GL_COMMAND_CLEAR_RTV_RECTS))) return;
-        d3d12_gl_device_lock(object->device);
-        hr = d3d12_gl_rtv_acquire(object->device, rtv, (ID3D11RenderTargetView **)&command->u.clear_view.view);
-        d3d12_gl_device_unlock(object->device);
-        if (SUCCEEDED(hr) && !(command->u.clear_view.rects = calloc(rect_count, sizeof(RECT)))) hr = E_OUTOFMEMORY;
-        if (FAILED(hr))
-        {
-            if (command->u.clear_view.view) IUnknown_Release(command->u.clear_view.view);
-            free(command);
-            list_set_error(object, hr, __func__, __LINE__);
-            return;
-        }
-        memcpy(command->u.clear_view.values, color, sizeof(command->u.clear_view.values));
-        memcpy(command->u.clear_view.rects, rects, rect_count * sizeof(RECT));
-        command->u.clear_view.rect_count = rect_count;
-        list_mark_general(object, "clear rectangles");
-        list_append_command(object, command);
+        d3d12_gl_view_release(command->u.clear.view);
+        free(command);
+        list_set_error(object, hr, __func__, __LINE__);
         return;
     }
-    if (!(command = list_new_command(object, GL_COMMAND_CLEAR_RTV))) return;
-    d3d12_gl_device_lock(object->device);
-    hr = d3d12_gl_rtv_acquire(object->device, rtv, &command->u.clear.view);
-    d3d12_gl_device_unlock(object->device);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    command->u.clear.rect_count = rect_count;
     memcpy(command->u.clear.color, color, sizeof(command->u.clear.color));
     list_append_command(object, command);
 }
@@ -4960,23 +4899,19 @@ static void list_clear_uav(struct gl_list *object, D3D12_GPU_DESCRIPTOR_HANDLE g
         return;
     }
     if (!(command = list_new_command(object, GL_COMMAND_CLEAR_UAV))) { d3d12_gl_descriptor_value_cleanup(&value); return; }
-    command->u.clear_view.view = value.object;
-    IUnknown_AddRef(value.object);
+    command->u.clear_uav.view = (struct gl_view *)value.object;
+    d3d12_gl_view_addref(command->u.clear_uav.view);
     d3d12_gl_descriptor_value_cleanup(&value);
-    command->u.clear_view.uint = uint;
-    memcpy(command->u.clear_view.values, values, sizeof(command->u.clear_view.values));
-    if (rect_count)
+    command->u.clear_uav.uint = uint;
+    memcpy(command->u.clear_uav.values, values, sizeof(command->u.clear_uav.values));
+    if (FAILED(hr = list_copy_rects(object, rect_count, rects, &command->u.clear_uav.rects)))
     {
-        if (!(command->u.clear_view.rects = calloc(rect_count, sizeof(RECT))))
-        {
-            IUnknown_Release(command->u.clear_view.view);
-            free(command);
-            list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__);
-            return;
-        }
-        memcpy(command->u.clear_view.rects, rects, rect_count * sizeof(RECT));
-        command->u.clear_view.rect_count = rect_count;
+        d3d12_gl_view_release(command->u.clear_uav.view);
+        free(command);
+        list_set_error(object, hr, __func__, __LINE__);
+        return;
     }
+    command->u.clear_uav.rect_count = rect_count;
     list_mark_general(object, "UAV clear");
     list_append_command(object, command);
 }
@@ -5355,7 +5290,7 @@ static void STDMETHODCALLTYPE list_BeginRenderPass(ID3D12GraphicsCommandList6 *i
             && list->tail != &list->commands && SUCCEEDED(list->error))
     {
         struct gl_command *command = CONTAINING_RECORD(list->tail, struct gl_command, next);
-        ID3D11DepthStencilView *read_only;
+        struct gl_view *read_only;
 
         if (command->type == GL_COMMAND_RENDER_TARGET && command->u.render_targets.dsv)
         {
@@ -5364,7 +5299,7 @@ static void STDMETHODCALLTYPE list_BeginRenderPass(ID3D12GraphicsCommandList6 *i
                 list_set_error(list, hr, __func__, __LINE__);
                 return;
             }
-            ID3D11DepthStencilView_Release(command->u.render_targets.dsv);
+            d3d12_gl_view_release(command->u.render_targets.dsv);
             list->record_dsv = command->u.render_targets.dsv = read_only;
         }
     }
