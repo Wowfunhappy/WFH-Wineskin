@@ -1106,7 +1106,12 @@ HRESULT CDECL wined3d_adapter_get_video_memory_info(const struct wined3d_adapter
             info->current_reservation = 0;
             break;
         case WINED3D_MEMORY_SEGMENT_GROUP_NON_LOCAL:
-            memset(info, 0, sizeof(*info));
+            /* WINESKIN: the budget is the memory the adapter shares with the CPU; residency managers take a
+             * budget of 0 for no room at all. */
+            info->budget = adapter_id.shared_system_memory;
+            info->current_usage = 0;
+            info->available_reservation = adapter_id.shared_system_memory / 2;
+            info->current_reservation = 0;
             break;
     }
     return WINED3D_OK;

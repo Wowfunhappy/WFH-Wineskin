@@ -216,16 +216,24 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
     if (!gl_info->supported[ARB_TEXTURE_VIEW])
     {
         context_release(context);
-        /* WINESKIN: a view of all of a typeless texture's layers in a format of the texture's own
-         * family is the texture itself, with the levels and the sRGB decoding that the view asks
-         * for set where it is bound (wined3d_shader_resource_view_gl_apply_view()). */
+        /* WINESKIN: a view of all of a texture's layers in the texture's format, or in a format of its
+         * family when the texture is typeless or stored for sRGB views (srgb_view_internal), is the texture
+         * itself, with the levels and the sRGB decoding that the view asks for set where it is bound
+         * (wined3d_shader_resource_view_gl_apply_view()). */
         if (view_target == texture_gl->target && !desc->u.texture.layer_idx
-                && desc->u.texture.layer_count >= texture_gl->t.layer_count
-                && view_format->typeless_id == texture_gl->t.resource.format->typeless_id
-                && wined3d_format_is_typeless(texture_gl->t.resource.format)
-                && (view_format_gl->internal == wined3d_format_gl(texture_gl->t.resource.format)->internal
-                || view_format_gl->internal == wined3d_format_gl(texture_gl->t.resource.format)->srgb_view_internal))
-            return;
+                && desc->u.texture.layer_count >= texture_gl->t.layer_count)
+        {
+            const struct wined3d_format *format = texture_gl->t.resource.format;
+            const struct wined3d_format_gl *format_gl = wined3d_format_gl(format);
+            bool srgb_storage = format_gl->srgb_view_internal && wined3d_gl_get_internal_format(
+                    &texture_gl->t.resource, format_gl, false) == format_gl->srgb_view_internal;
+
+            if (view_format->id == format->id || (view_format->typeless_id == format->typeless_id
+                    && (wined3d_format_is_typeless(format) || srgb_storage)
+                    && (view_format_gl->internal == format_gl->internal
+                    || view_format_gl->internal == format_gl->srgb_view_internal)))
+                return;
+        }
         /* WINESKIN: what the view asks for */
         /* FIXME("OpenGL implementation does not support texture views.\n"); */
         FIXME("OpenGL implementation does not support texture views (texture %p %s %ux%u, %u levels, %u layers, target %#x;"
