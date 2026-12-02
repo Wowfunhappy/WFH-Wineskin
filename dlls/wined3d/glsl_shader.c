@@ -4122,6 +4122,13 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                                 string_buffer_sprintf(register_name, "(%#x + wined3d_nan_guard)", reg->u.immconst_data[0]);
                                 break;
                             }
+                            /* WINESKIN: in OpenCL C a literal that doesn't fit an int is unsigned, where GLSL has an
+                             * int of those bits: "max(i, 0xffffff80)" is ambiguous and "i < 0xffffff80" unsigned. */
+                            if (priv->cl_key && (int)reg->u.immconst_data[0] < 0)
+                            {
+                                string_buffer_sprintf(register_name, "((int)%#xu)", reg->u.immconst_data[0]);
+                                break;
+                            }
                             string_buffer_sprintf(register_name, "%#x", reg->u.immconst_data[0]);
                             break;
                         case WINED3D_DATA_RESOURCE:
