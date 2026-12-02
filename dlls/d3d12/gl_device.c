@@ -1484,7 +1484,7 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
         device->depth_bounds_supported = device->d3d11_frontend->lpVtbl->DepthBoundsSupported(device->d3d11_frontend);
         device->d3d11_frontend->lpVtbl->GetWineD3DDevice(device->d3d11_frontend, &device->wined3d_device,
                 &device->wined3d_context);
-        d3d12_gl_samplers_init(device);
+        d3d12_gl_device_objects_init(device);
         device->uav_shader_stages = device->d3d11_frontend->lpVtbl->UavShaderStages(device->d3d11_frontend);
     }
     else

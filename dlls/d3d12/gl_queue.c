@@ -277,7 +277,7 @@ struct gl_command
         } clear_depth;
         UINT stencil_ref;
         struct { FLOAT min, max; } depth_bounds;
-        D3D11_VIEWPORT viewport;
+        D3D12_VIEWPORT viewport;
         RECT scissor;
         D3D12_PRIMITIVE_TOPOLOGY topology;
         struct { UINT vertices, instances, start_vertex, start_instance; INT base_vertex; BOOL indexed; } draw;
@@ -316,7 +316,7 @@ struct gl_command
         struct { BOOL compute; UINT parameter; D3D12_GPU_DESCRIPTOR_HANDLE handle; } root_table;
         struct { BOOL compute; UINT parameter, offset, count; UINT *values; } root_constants;
         struct { BOOL compute; UINT parameter; D3D12_GPU_VIRTUAL_ADDRESS address; } root_address;
-        struct { UINT count; D3D11_VIEWPORT *viewports; } viewports;
+        struct { UINT count; D3D12_VIEWPORT *viewports; } viewports;
         struct { UINT count; RECT *rects; } scissors;
         FLOAT blend_factor[4];
         struct { struct gl_view *view; BOOL uint; UINT values[4]; UINT rect_count; RECT *rects; } clear_uav;
@@ -1217,7 +1217,7 @@ static HRESULT execute_vertex_buffers(struct d3d12_gl_device *device, const stru
     }
     if (SUCCEEDED(hr))
     {
-        ID3D11DeviceContext_IASetVertexBuffers(device->d3d11_context, command->u.vertex_buffers.start,
+        d3d12_gl_set_vertex_buffers(device, command->u.vertex_buffers.start,
                 command->u.vertex_buffers.count, buffers, strides, offsets);
         for (i = 0; i < command->u.vertex_buffers.count; ++i)
             state[command->u.vertex_buffers.start + i] = command->u.vertex_buffers.bindings[i];
@@ -1242,7 +1242,7 @@ static HRESULT execute_index_buffer(struct d3d12_gl_device *device, const struct
                 command->u.index_buffer.view.SizeInBytes, D3D11_BIND_INDEX_BUFFER, &buffer, &offset);
     if (SUCCEEDED(hr))
     {
-        ID3D11DeviceContext_IASetIndexBuffer(device->d3d11_context, buffer, command->u.index_buffer.view.Format, offset);
+        d3d12_gl_set_index_buffer(device, buffer, command->u.index_buffer.view.Format, offset);
         *state = command->u.index_buffer;
     }
     if (buffer) ID3D11Buffer_Release(buffer);
@@ -1698,8 +1698,8 @@ static HRESULT execute_specialized_draw(struct d3d12_gl_device *device, ID3D12Pi
     struct gl_run_entry *entry = NULL;
     struct gl_run_dependency dependencies[1 + D3D12_GL_MAX_FLAT_SELECTORS] = {{0}};
     struct gl_run_key key;
-    ID3D11Buffer *saved_indices = NULL;
-    DXGI_FORMAT saved_format = DXGI_FORMAT_UNKNOWN;
+    struct wined3d_buffer *saved_indices = NULL;
+    enum wined3d_format_id saved_format = WINED3DFMT_UNKNOWN;
     BYTE *indices = NULL, *vertex_data = NULL;
     UINT *triangle_ids = NULL, *instance_ids = NULL, tuple[D3D12_GL_MAX_FLAT_SELECTORS] = {0};
     UINT triangles = command->u.draw.vertices / 3, instances = command->u.draw.instances, saved_offset = 0;
@@ -1826,8 +1826,9 @@ static HRESULT execute_specialized_draw(struct d3d12_gl_device *device, ID3D12Pi
     }
     if (entry->indices)
     {
-        ID3D11DeviceContext_IAGetIndexBuffer(device->d3d11_context, &saved_indices, &saved_format, &saved_offset);
-        ID3D11DeviceContext_IASetIndexBuffer(device->d3d11_context, entry->indices, entry->index_format, 0);
+        if ((saved_indices = wined3d_device_context_get_index_buffer(device->wined3d_context, &saved_format, &saved_offset)))
+            wined3d_buffer_incref(saved_indices);
+        d3d12_gl_set_index_buffer(device, entry->indices, entry->index_format, 0);
     }
     for (run = 0; run < entry->run_count; ++run)
     {
@@ -1853,8 +1854,8 @@ static HRESULT execute_specialized_draw(struct d3d12_gl_device *device, ID3D12Pi
     }
     if (entry->indices)
     {
-        ID3D11DeviceContext_IASetIndexBuffer(device->d3d11_context, saved_indices, saved_format, saved_offset);
-        if (saved_indices) ID3D11Buffer_Release(saved_indices);
+        wined3d_device_context_set_index_buffer(device->wined3d_context, saved_indices, saved_format, saved_offset);
+        if (saved_indices) wined3d_buffer_decref(saved_indices);
     }
 done:
     if (entry && !cached) run_entry_destroy(entry);
@@ -2188,7 +2189,7 @@ static HRESULT so_begin(struct general_exec *e, struct so_draw *so)
             if (FAILED(hr = ID3D11Device_CreateQuery(e->device->d3d11_device, &desc, &so->queries[i]))) break;
             ID3D11DeviceContext_Begin(e->context, (ID3D11Asynchronous *)so->queries[i]);
         }
-        ID3D11DeviceContext_SOSetTargets(e->context, D3D12_SO_BUFFER_SLOT_COUNT, buffers, offsets);
+        d3d12_gl_set_stream_outputs(e->device, buffers, offsets);
     }
     for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT; ++i) if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
     return hr;
@@ -2210,7 +2211,7 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
         ID3D11Query_Release(so->queries[i]);
         if (FAILED(hr)) memset(&statistics[i], 0, sizeof(statistics[i]));
     }
-    ID3D11DeviceContext_SOSetTargets(e->context, 0, NULL, NULL);
+    d3d12_gl_set_stream_outputs(e->device, NULL, NULL);
     hr = S_OK;
     for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT && SUCCEEDED(hr); ++i)
     {
@@ -2390,7 +2391,7 @@ static HRESULT general_index_scratch_bind(struct general_exec *e)
     }
     ID3D11DeviceContext_CopySubresourceRegion(e->context, (ID3D11Resource *)e->index_scratch, 0, 0, 0, 0,
             (ID3D11Resource *)e->index_d3d11, 0, &box);
-    ID3D11DeviceContext_IASetIndexBuffer(e->context, e->index_scratch, e->index_d3d11_format, 0);
+    d3d12_gl_set_index_buffer(e->device, e->index_scratch, e->index_d3d11_format, 0);
     return S_OK;
 }
 
@@ -2452,7 +2453,7 @@ static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command
                     reference.buffer, offset);
     }
     if (scratch)
-        ID3D11DeviceContext_IASetIndexBuffer(e->context, e->index_d3d11, e->index_d3d11_format, e->index_d3d11_offset);
+        d3d12_gl_set_index_buffer(e->device, e->index_d3d11, e->index_d3d11_format, e->index_d3d11_offset);
     d3d12_gl_buffer_reference_release(&reference);
     return TRUE;
 }
@@ -2630,7 +2631,7 @@ static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_co
             break;
     }
     if (SUCCEEDED(hr))
-        ID3D11DeviceContext_IASetVertexBuffers(e->context, command->u.vertex_buffers.start,
+        d3d12_gl_set_vertex_buffers(e->device, command->u.vertex_buffers.start,
                 command->u.vertex_buffers.count, buffers, strides, offsets);
     for (i = 0; i < command->u.vertex_buffers.count; ++i)
         if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
@@ -2647,7 +2648,7 @@ static HRESULT general_index_buffer(struct general_exec *e, const struct gl_comm
             && FAILED(hr = d3d12_gl_buffer_gpu_copy_range(e->device, &command->u.index_buffer.reference,
             command->u.index_buffer.view.SizeInBytes, &buffer, &offset)))
         return hr;
-    ID3D11DeviceContext_IASetIndexBuffer(e->context, buffer, command->u.index_buffer.view.Format, offset);
+    d3d12_gl_set_index_buffer(e->device, buffer, command->u.index_buffer.view.Format, offset);
     if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
     e->index_d3d11 = buffer;
     e->index_d3d11_offset = offset;
@@ -2789,7 +2790,7 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
             case GL_COMMAND_STENCIL_REF:
                 e->stencil_ref = command->u.stencil_ref;
                 if (e->general && !e->general->compute)
-                    ID3D11DeviceContext_OMSetDepthStencilState(e->context, e->general->depth, e->stencil_ref);
+                    d3d12_gl_set_depth_stencil_state(device, e->general->depth, e->stencil_ref);
                 break;
             case GL_COMMAND_DEPTH_BOUNDS:
                 e->depth_min = command->u.depth_bounds.min;
@@ -2801,24 +2802,24 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
             case GL_COMMAND_BLEND_FACTOR:
                 memcpy(e->blend_factor, command->u.blend_factor, sizeof(e->blend_factor));
                 if (e->general && !e->general->compute)
-                    ID3D11DeviceContext_OMSetBlendState(e->context, e->general->blend, e->blend_factor,
+                    d3d12_gl_set_blend_state(device, e->general->blend, e->blend_factor,
                             e->general->sample_mask);
                 break;
             case GL_COMMAND_VIEWPORT:
-                ID3D11DeviceContext_RSSetViewports(e->context, 1, &command->u.viewport);
+                d3d12_gl_set_viewports(device, 1, &command->u.viewport);
                 break;
             case GL_COMMAND_VIEWPORTS:
-                ID3D11DeviceContext_RSSetViewports(e->context, command->u.viewports.count, command->u.viewports.viewports);
+                d3d12_gl_set_viewports(device, command->u.viewports.count, command->u.viewports.viewports);
                 break;
             case GL_COMMAND_SCISSOR:
-                ID3D11DeviceContext_RSSetScissorRects(e->context, 1, &command->u.scissor);
+                d3d12_gl_set_scissor_rects(device, 1, &command->u.scissor);
                 break;
             case GL_COMMAND_SCISSORS:
-                ID3D11DeviceContext_RSSetScissorRects(e->context, command->u.scissors.count, command->u.scissors.rects);
+                d3d12_gl_set_scissor_rects(device, command->u.scissors.count, command->u.scissors.rects);
                 break;
             case GL_COMMAND_TOPOLOGY:
                 e->topology = command->u.topology;
-                ID3D11DeviceContext_IASetPrimitiveTopology(e->context, command->u.topology);
+                d3d12_gl_set_topology(device, command->u.topology);
                 break;
             case GL_COMMAND_SO_TARGETS:
                 for (i = 0; i < command->u.so_targets.count; ++i)
@@ -3075,15 +3076,15 @@ static HRESULT list_execute(struct gl_list *list)
                 CMD_TRACE("viewport (%g, %g) %gx%g depth %g-%g.\n", command->u.viewport.TopLeftX,
                         command->u.viewport.TopLeftY, command->u.viewport.Width, command->u.viewport.Height,
                         command->u.viewport.MinDepth, command->u.viewport.MaxDepth);
-                ID3D11DeviceContext_RSSetViewports(list->device->d3d11_context, 1, &command->u.viewport);
+                d3d12_gl_set_viewports(list->device, 1, &command->u.viewport);
                 break;
             case GL_COMMAND_SCISSOR:
                 CMD_TRACE("scissor %s.\n", wine_dbgstr_rect(&command->u.scissor));
-                ID3D11DeviceContext_RSSetScissorRects(list->device->d3d11_context, 1, &command->u.scissor);
+                d3d12_gl_set_scissor_rects(list->device, 1, &command->u.scissor);
                 break;
             case GL_COMMAND_TOPOLOGY:
                 topology = command->u.topology;
-                ID3D11DeviceContext_IASetPrimitiveTopology(list->device->d3d11_context, topology);
+                d3d12_gl_set_topology(list->device, topology);
                 break;
             case GL_COMMAND_VERTEX_BUFFERS:
                 hr = execute_vertex_buffers(list->device, command, vertex_buffers, &copies);
@@ -4234,11 +4235,11 @@ static void STDMETHODCALLTYPE list_RSSetViewports(ID3D12GraphicsCommandList *Thi
                     && viewports[i].MaxDepth >= 0.0f && viewports[i].MaxDepth <= 1.0f))
             { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
         if (!(command = list_new_command(object, GL_COMMAND_VIEWPORTS))) return;
-        if (viewport_count && !(command->u.viewports.viewports = calloc(viewport_count, sizeof(D3D11_VIEWPORT))))
+        if (viewport_count && !(command->u.viewports.viewports = calloc(viewport_count, sizeof(D3D12_VIEWPORT))))
         { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
         command->u.viewports.count = viewport_count;
         for (i = 0; i < viewport_count; ++i)
-            memcpy(&command->u.viewports.viewports[i], &viewports[i], sizeof(D3D11_VIEWPORT));
+            memcpy(&command->u.viewports.viewports[i], &viewports[i], sizeof(D3D12_VIEWPORT));
         object->record_viewport = !!viewport_count;
         list_mark_general(object, "viewport count");
         list_append_command(object, command);

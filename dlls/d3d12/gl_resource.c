@@ -2942,8 +2942,7 @@ struct gl_resolve
     ID3DDeviceContextState *state;
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps[GL_RESOLVE_KIND_COUNT][2][2];
-    ID3D11DepthStencilState *depth_write, *depth_off;
-    ID3D11RasterizerState *rasterizer;
+    struct gl_state *depth_write, *depth_off, *rasterizer;
     ID3D11Buffer *constants;
 };
 
@@ -2966,9 +2965,9 @@ void d3d12_gl_resolve_destroy(struct d3d12_gl_device *device)
         for (j = 0; j < 2; ++j)
             for (k = 0; k < 2; ++k)
                 if (resolve->ps[i][j][k]) ID3D11PixelShader_Release(resolve->ps[i][j][k]);
-    if (resolve->depth_write) ID3D11DepthStencilState_Release(resolve->depth_write);
-    if (resolve->depth_off) ID3D11DepthStencilState_Release(resolve->depth_off);
-    if (resolve->rasterizer) ID3D11RasterizerState_Release(resolve->rasterizer);
+    d3d12_gl_state_release(resolve->depth_write);
+    d3d12_gl_state_release(resolve->depth_off);
+    d3d12_gl_state_release(resolve->rasterizer);
     if (resolve->constants) ID3D11Buffer_Release(resolve->constants);
     free(resolve);
     device->resolve = NULL;
@@ -3088,22 +3087,18 @@ static HRESULT resolve_prepare(struct d3d12_gl_device *device, enum gl_resolve_k
     resolve = device->resolve;
     if (!resolve->state)
     {
-        D3D11_DEPTH_STENCIL_DESC depth = {TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_ALWAYS};
-        D3D11_RASTERIZER_DESC rasterizer = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+        D3D12_DEPTH_STENCIL_DESC depth = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_ALWAYS};
+        D3D12_RASTERIZER_DESC rasterizer = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
         D3D11_BUFFER_DESC constants = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
         D3D_FEATURE_LEVEL level = ID3D11Device_GetFeatureLevel(device->d3d11_device);
         ID3D11Device1 *device1;
 
         if (FAILED(hr = resolve_compile(device, vs_source, "vs_5_0", (ID3D11DeviceChild **)&resolve->vs))) return hr;
-        if (FAILED(hr = ID3D11Device_CreateDepthStencilState(device->d3d11_device, &depth, &resolve->depth_write)))
-            return hr;
+        if (FAILED(hr = d3d12_gl_depth_stencil_state_create(device, &depth, &resolve->depth_write))) return hr;
         depth.DepthEnable = FALSE;
-        depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-        if (FAILED(hr = ID3D11Device_CreateDepthStencilState(device->d3d11_device, &depth, &resolve->depth_off)))
-            return hr;
+        if (FAILED(hr = d3d12_gl_depth_stencil_state_create(device, &depth, &resolve->depth_off))) return hr;
         rasterizer.DepthClipEnable = TRUE;
-        if (FAILED(hr = ID3D11Device_CreateRasterizerState(device->d3d11_device, &rasterizer, &resolve->rasterizer)))
-            return hr;
+        if (FAILED(hr = d3d12_gl_rasterizer_state_create(device, &rasterizer, &resolve->rasterizer))) return hr;
         if (FAILED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &constants, NULL, &resolve->constants)))
             return hr;
         if (FAILED(hr = ID3D11Device_QueryInterface(device->d3d11_device, &IID_ID3D11Device1, (void **)&device1)))
@@ -3169,9 +3164,11 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     enum gl_resolve_kind kind = depth ? GL_RESOLVE_DEPTH : !(get_format(format)->flags & FORMAT_INTEGER)
             ? GL_RESOLVE_FLOAT : format_sint(format) ? GL_RESOLVE_SINT : GL_RESOLVE_UINT;
     D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {0};
-    D3D11_VIEWPORT viewport = {(FLOAT)dst_x, (FLOAT)dst_y, (FLOAT)width, (FLOAT)height, 0.0f, 1.0f};
+    D3D12_VIEWPORT viewport = {(FLOAT)dst_x, (FLOAT)dst_y, (FLOAT)width, (FLOAT)height, 0.0f, 1.0f};
+    RECT scissor = {dst_x, dst_y, dst_x + width, dst_y + height};
     ID3DDeviceContextState *previous = NULL;
     struct gl_view *srv = NULL, *rtv = NULL, *dsv = NULL, *null_srv = NULL;
+    struct wined3d_buffer *constant_buffer;
     ID3D11Resource *target = d->texture;
     ID3D11DeviceContext1 *context1;
     ID3D11Texture2D *scratch = NULL;
@@ -3209,6 +3206,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
         target = (ID3D11Resource *)scratch;
         mip = layer = 0;
         viewport.TopLeftX = viewport.TopLeftY = 0.0f;
+        SetRect(&scissor, 0, 0, width, height);
         x = y = 0;
     }
     if (depth)
@@ -3249,21 +3247,22 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
         d3d12_gl_set_depth_bounds(device, FALSE, 0.0f, 1.0f);
     }
     ID3D11DeviceContext1_SwapDeviceContextState(context1, device->resolve->state, &previous);
+    constant_buffer = d3d12_gl_wined3d_buffer(device, device->resolve->constants);
     constants[0] = rect->left - (INT)x;
     constants[1] = rect->top - (INT)y;
     constants[2] = s->desc.SampleDesc.Count;
     constants[3] = 0;
     ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)device->resolve->constants, 0, NULL,
             constants, 0, 0);
-    ID3D11DeviceContext_IASetPrimitiveTopology(device->d3d11_context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    d3d12_gl_set_topology(device, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(device->d3d11_context, device->resolve->vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(device->d3d11_context, ps, NULL, 0);
     d3d12_gl_set_shader_resources(device, D3D12_GL_STAGE_PS, 0, 1, &srv);
-    ID3D11DeviceContext_PSSetConstantBuffers(device->d3d11_context, 0, 1, &device->resolve->constants);
-    ID3D11DeviceContext_RSSetState(device->d3d11_context, device->resolve->rasterizer);
-    ID3D11DeviceContext_RSSetViewports(device->d3d11_context, 1, &viewport);
-    ID3D11DeviceContext_OMSetDepthStencilState(device->d3d11_context,
-            depth ? device->resolve->depth_write : device->resolve->depth_off, 0);
+    d3d12_gl_set_constant_buffers(device, D3D12_GL_STAGE_PS, 0, 1, &constant_buffer);
+    d3d12_gl_set_rasterizer_state(device, device->resolve->rasterizer);
+    d3d12_gl_set_viewports(device, 1, &viewport);
+    d3d12_gl_set_scissor_rects(device, 1, &scissor);
+    d3d12_gl_set_depth_stencil_state(device, depth ? device->resolve->depth_write : device->resolve->depth_off, 0);
     d3d12_gl_set_render_targets(device, 1, &rtv, dsv);
     ID3D11DeviceContext_Draw(device->d3d11_context, 3, 0);
     d3d12_gl_set_render_targets(device, 0, NULL, NULL);

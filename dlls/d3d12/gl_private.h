@@ -23,11 +23,13 @@ struct gl_cpu_memory;
 struct gl_wrapped;
 struct gl_resolve;
 struct gl_sampler;
+struct gl_state;
 struct gl_view;
 struct gl_view_cache;
 struct wined3d_rendertarget_view;
 struct wined3d_shader_resource_view;
 struct wined3d_unordered_access_view;
+struct wined3d_vertex_declaration;
 
 /* A stream-output statistics query between its Begin and End: the draws of its stream add to "data". */
 struct d3d12_gl_so_query
@@ -48,7 +50,7 @@ struct d3d12_gl_device
     /* The wined3d device and immediate context under them (IWineD3D11Frontend GetWineD3DDevice()). */
     struct wined3d_device *wined3d_device;
     struct wined3d_device_context *wined3d_context;
-    struct wine_rb_tree samplers; /* gl_wined3d.c */
+    struct wine_rb_tree samplers, states; /* gl_wined3d.c */
     struct gl_view_cache *view_cache; /* gl_view_cache.c */
     /* The UAV slots the Direct3D 11 device binds at the output merger and the compute shader (gl_general.c):
      * D3D11_1_UAV_SLOT_COUNT at feature level 11_1, D3D11_PS_CS_UAV_REGISTER_COUNT below it. */
@@ -92,9 +94,8 @@ struct d3d12_gl_device
     BOOL application_shader_cache_disabled;
     /* What Direct3D 11 offers the frontend alone. */
     IWineD3D11Frontend *d3d11_frontend;
-    /* What the frontend last set of the context's depth bounds and primitive restart, which the
-     * context's state blocks and ClearState() leave out of their reach; valid while the "known"
-     * flags are set. */
+    /* What the frontend last set of depth bounds and primitive restart, which are in no wined3d state
+     * block; valid while the "known" flags are set. */
     BOOL depth_bounds_supported, depth_bounds_known, depth_bounds_enable;
     FLOAT depth_bounds_min, depth_bounds_max;
     BOOL strip_cut_known, primitive_restart;
@@ -385,7 +386,9 @@ struct d3d12_gl_general_stage
     struct d3d12_gl_general_binding *bindings;
     UINT cb_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT constant_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    /* The Direct3D 11 buffers, which are filled, and their wined3d buffers, which are bound. */
     ID3D11Buffer *constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    struct wined3d_buffer *wined3d_constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     /* What each constant buffer holds, so that filling it with the same bytes is skipped: its constant_size
      * bytes, zero from constant_used on. NULL while the contents are not known (filled on the GPU). */
     BYTE *constant_shadow[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
@@ -398,10 +401,8 @@ struct d3d12_gl_general_pipeline
     BOOL compute;
     struct d3d12_gl_general_stage stages[D3D12_GL_STAGE_COUNT];
     ID3D11GeometryShader *stream_output;
-    ID3D11InputLayout *input_layout;
-    ID3D11RasterizerState *rasterizer;
-    ID3D11BlendState *blend;
-    ID3D11DepthStencilState *depth;
+    struct wined3d_vertex_declaration *input_layout;
+    struct gl_state *rasterizer, *blend, *depth;
     UINT sample_mask, rt_count, rasterized_stream;
     /* Stream output: each buffer's stride and stream, and the vertices of each primitive written (0 when
      * the draw's topology decides). */
@@ -452,11 +453,46 @@ BOOL d3d12_gl_pipeline_tailored(ID3D12PipelineState *);
 BOOL d3d12_gl_root_tailored(ID3D12RootSignature *);
 
 /* What the frontend creates and binds through wined3d directly (gl_wined3d.c). */
-void d3d12_gl_samplers_init(struct d3d12_gl_device *);
+void d3d12_gl_device_objects_init(struct d3d12_gl_device *);
 HRESULT d3d12_gl_sampler_create(struct d3d12_gl_device *, const D3D11_SAMPLER_DESC *, struct gl_sampler **);
 const D3D11_SAMPLER_DESC *d3d12_gl_sampler_desc(const struct gl_sampler *);
 void d3d12_gl_set_samplers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT, struct gl_sampler *const *);
 static inline void d3d12_gl_sampler_release(struct gl_sampler *sampler) { if (sampler) IUnknown_Release((IUnknown *)sampler); }
+
+/* Pipeline states: a pipeline has one reference on each of its own, and equal states are one object. A blend state is
+ * for "rt_count" render targets, with or without a pixel shader. "code" is the vertex shader wined3d gets. Invalid
+ * descriptions give E_INVALIDARG, those wined3d has no state for E_NOTIMPL. */
+HRESULT d3d12_gl_blend_state_create(struct d3d12_gl_device *, const D3D12_BLEND_DESC *, UINT rt_count,
+        BOOL pixel_shader, struct gl_state **);
+HRESULT d3d12_gl_depth_stencil_state_create(struct d3d12_gl_device *, const D3D12_DEPTH_STENCIL_DESC *,
+        struct gl_state **);
+HRESULT d3d12_gl_rasterizer_state_create(struct d3d12_gl_device *, const D3D12_RASTERIZER_DESC *, struct gl_state **);
+void d3d12_gl_state_release(struct gl_state *);
+HRESULT d3d12_gl_input_layout_create(struct d3d12_gl_device *, const D3D12_INPUT_ELEMENT_DESC *, UINT count,
+        const void *code, SIZE_T size, struct wined3d_vertex_declaration **);
+void d3d12_gl_input_layout_release(struct wined3d_vertex_declaration *);
+void d3d12_gl_set_blend_state(struct d3d12_gl_device *, struct gl_state *, const FLOAT factor[4], UINT sample_mask);
+void d3d12_gl_set_depth_stencil_state(struct d3d12_gl_device *, struct gl_state *, UINT stencil_ref);
+void d3d12_gl_set_rasterizer_state(struct d3d12_gl_device *, struct gl_state *);
+void d3d12_gl_set_input_layout(struct d3d12_gl_device *, struct wined3d_vertex_declaration *);
+void d3d12_gl_set_topology(struct d3d12_gl_device *, D3D12_PRIMITIVE_TOPOLOGY);
+void d3d12_gl_set_viewports(struct d3d12_gl_device *, UINT, const D3D12_VIEWPORT *);
+void d3d12_gl_set_scissor_rects(struct d3d12_gl_device *, UINT, const RECT *);
+void d3d12_gl_set_strip_cut(struct d3d12_gl_device *, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
+void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *, BOOL, FLOAT, FLOAT);
+void d3d12_gl_clear_state(struct d3d12_gl_device *);
+void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *);
+
+/* Buffer bindings. The wined3d buffer of a Direct3D 11 buffer is not referenced; it is NULL for NULL, and null
+ * buffers unbind their slots. Constant buffers are bound whole, index buffers by their R16_UINT or R32_UINT
+ * indices. Stream outputs set all D3D12_SO_BUFFER_SLOT_COUNT slots, "buffers" NULL unbinding them. */
+struct wined3d_buffer *d3d12_gl_wined3d_buffer(struct d3d12_gl_device *, ID3D11Buffer *);
+void d3d12_gl_set_constant_buffers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT,
+        struct wined3d_buffer *const *);
+void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *, UINT, UINT, ID3D11Buffer *const *, const UINT *strides,
+        const UINT *offsets);
+void d3d12_gl_set_index_buffer(struct d3d12_gl_device *, ID3D11Buffer *, DXGI_FORMAT, UINT offset);
+void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *, ID3D11Buffer *const *buffers, const UINT *offsets);
 
 /* A view: a wined3d view and the Direct3D 11 description it is made from. Descriptors, command lists and the view
  * cache hold references to it. It stays in memory, and "resource" with it, as long as wined3d refers to the
@@ -573,10 +609,6 @@ HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *, const D3D12_GRAPHICS_
 HRESULT d3d12_gl_root_validate(struct d3d12_gl_device *, ID3D12RootSignature *);
 HRESULT d3d12_gl_pipeline_validate(struct d3d12_gl_device *, ID3D12PipelineState *);
 HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *, ID3D12PipelineState *);
-void d3d12_gl_set_strip_cut(struct d3d12_gl_device *, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
-void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *, BOOL, FLOAT, FLOAT);
-void d3d12_gl_clear_state(struct d3d12_gl_device *);
-void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *);
 BOOL d3d12_gl_pipeline_depth_bounds_enabled(ID3D12PipelineState *);
 HRESULT d3d12_gl_validate_draw(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
         D3D12_PRIMITIVE_TOPOLOGY);

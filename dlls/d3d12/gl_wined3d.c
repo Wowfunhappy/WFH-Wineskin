@@ -1,5 +1,6 @@
 /* The D3D12 frontend's wined3d objects: what it creates and binds through wined3d directly. */
 #include "gl_private.h"
+#include "vkd3d_shader.h"
 #include "wine/wined3d.h"
 #include "wine/debug.h"
 
@@ -27,11 +28,6 @@ static int gl_sampler_compare(const void *key, const struct wine_rb_entry *entry
 {
     const struct gl_sampler *sampler = WINE_RB_ENTRY_VALUE(entry, struct gl_sampler, entry);
     return memcmp(key, &sampler->desc, sizeof(sampler->desc));
-}
-
-void d3d12_gl_samplers_init(struct d3d12_gl_device *device)
-{
-    wine_rb_init(&device->samplers, gl_sampler_compare);
 }
 
 static inline struct gl_sampler *sampler_from_IUnknown(IUnknown *iface)
@@ -192,6 +188,449 @@ void d3d12_gl_set_samplers(struct d3d12_gl_device *device, enum d3d12_gl_stage s
     for (i = 0; i < count; ++i) wined3d_samplers[i] = samplers[i] ? samplers[i]->wined3d_sampler : NULL;
     wined3d_device_context_set_samplers(device->wined3d_context, wined3d_stage_type(stage), start, count,
             wined3d_samplers);
+}
+
+/* Blend, depth-stencil and rasterizer states. Equal descriptions are one object, so that binding the state of
+ * another pipeline changes nothing in wined3d when the states are equal. The wined3d lock guards the tree and the
+ * reference counts: a pipeline made on another thread doesn't wait for the lists being executed. */
+
+enum gl_state_kind { GL_STATE_BLEND, GL_STATE_DEPTH_STENCIL, GL_STATE_RASTERIZER };
+
+struct gl_state_key
+{
+    enum gl_state_kind kind;
+    union
+    {
+        struct wined3d_blend_state_desc blend;
+        struct wined3d_depth_stencil_state_desc depth_stencil;
+        struct wined3d_rasterizer_state_desc rasterizer;
+    } desc;
+};
+
+struct gl_state
+{
+    UINT refcount;
+    struct wine_rb_entry entry;
+    struct d3d12_gl_device *device;
+    struct gl_state_key key;
+    union
+    {
+        struct wined3d_blend_state *blend;
+        struct wined3d_depth_stencil_state *depth_stencil;
+        struct wined3d_rasterizer_state *rasterizer;
+    } wined3d;
+};
+
+static int gl_state_compare(const void *key, const struct wine_rb_entry *entry)
+{
+    return memcmp(key, &WINE_RB_ENTRY_VALUE(entry, struct gl_state, entry)->key, sizeof(struct gl_state_key));
+}
+
+void d3d12_gl_device_objects_init(struct d3d12_gl_device *device)
+{
+    wine_rb_init(&device->samplers, gl_sampler_compare);
+    wine_rb_init(&device->states, gl_state_compare);
+}
+
+/* The state of a key, every byte of which is set. */
+static HRESULT gl_state_create(struct d3d12_gl_device *device, const struct gl_state_key *key, struct gl_state **out)
+{
+    struct wine_rb_entry *entry;
+    struct gl_state *state;
+    HRESULT hr = S_OK;
+
+    *out = NULL;
+    wined3d_mutex_lock();
+    if ((entry = wine_rb_get(&device->states, key)))
+    {
+        *out = WINE_RB_ENTRY_VALUE(entry, struct gl_state, entry);
+        ++(*out)->refcount;
+        wined3d_mutex_unlock();
+        return S_OK;
+    }
+    if (!(state = calloc(1, sizeof(*state))))
+    {
+        wined3d_mutex_unlock();
+        return E_OUTOFMEMORY;
+    }
+    state->refcount = 1;
+    state->device = device;
+    state->key = *key;
+    switch (key->kind)
+    {
+        case GL_STATE_BLEND:
+            hr = wined3d_blend_state_create(device->wined3d_device, &key->desc.blend, state, &gl_wined3d_parent_ops,
+                    &state->wined3d.blend);
+            break;
+        case GL_STATE_DEPTH_STENCIL:
+            hr = wined3d_depth_stencil_state_create(device->wined3d_device, &key->desc.depth_stencil, state,
+                    &gl_wined3d_parent_ops, &state->wined3d.depth_stencil);
+            break;
+        case GL_STATE_RASTERIZER:
+            hr = wined3d_rasterizer_state_create(device->wined3d_device, &key->desc.rasterizer, state,
+                    &gl_wined3d_parent_ops, &state->wined3d.rasterizer);
+            break;
+    }
+    if (SUCCEEDED(hr))
+    {
+        wine_rb_put(&device->states, &state->key, &state->entry);
+        *out = state;
+    }
+    else
+    {
+        WARN("Failed to create a state of kind %u, hr %#lx.\n", key->kind, hr);
+        free(state);
+    }
+    wined3d_mutex_unlock();
+    return hr;
+}
+
+void d3d12_gl_state_release(struct gl_state *state)
+{
+    if (!state) return;
+    wined3d_mutex_lock();
+    if (!--state->refcount)
+    {
+        wine_rb_remove(&state->device->states, &state->entry);
+        switch (state->key.kind)
+        {
+            case GL_STATE_BLEND: wined3d_blend_state_decref(state->wined3d.blend); break;
+            case GL_STATE_DEPTH_STENCIL: wined3d_depth_stencil_state_decref(state->wined3d.depth_stencil); break;
+            case GL_STATE_RASTERIZER: wined3d_rasterizer_state_decref(state->wined3d.rasterizer); break;
+        }
+        free(state);
+    }
+    wined3d_mutex_unlock();
+}
+
+/* Fields without effect have one value, so that states that differ in them alone are one. */
+HRESULT d3d12_gl_blend_state_create(struct d3d12_gl_device *device, const D3D12_BLEND_DESC *desc, UINT rt_count,
+        BOOL pixel_shader, struct gl_state **out)
+{
+    struct wined3d_blend_state_desc *blend;
+    struct gl_state_key key;
+    UINT i;
+
+    memset(&key, 0, sizeof(key));
+    key.kind = GL_STATE_BLEND;
+    blend = &key.desc.blend;
+    blend->alpha_to_coverage = !!desc->AlphaToCoverageEnable;
+    blend->independent = !!desc->IndependentBlendEnable;
+    blend->logic_op = WINED3D_LOGIC_OP_COPY;
+    for (i = 0; i < ARRAY_SIZE(blend->rt); ++i)
+    {
+        const D3D12_RENDER_TARGET_BLEND_DESC *rt = &desc->RenderTarget[blend->independent ? i : 0];
+
+        blend->rt[i].src = blend->rt[i].src_alpha = WINED3D_BLEND_ONE;
+        blend->rt[i].dst = blend->rt[i].dst_alpha = WINED3D_BLEND_ZERO;
+        blend->rt[i].op = blend->rt[i].op_alpha = WINED3D_BLEND_OP_ADD;
+        /* The descriptions of targets the pipeline doesn't have may hold anything. */
+        if (blend->independent && i >= rt_count) continue;
+        /* A logic operation applies to every target and replaces blending. */
+        if (rt->LogicOpEnable && (blend->independent || rt->BlendEnable || rt->LogicOp > D3D12_LOGIC_OP_OR_INVERTED))
+            return E_INVALIDARG;
+        if (rt->BlendEnable)
+        {
+            if (rt->SrcBlend > D3D12_BLEND_INV_SRC1_ALPHA || rt->DestBlend > D3D12_BLEND_INV_SRC1_ALPHA
+                    || rt->SrcBlendAlpha > D3D12_BLEND_INV_SRC1_ALPHA || rt->DestBlendAlpha > D3D12_BLEND_INV_SRC1_ALPHA)
+                return E_NOTIMPL;
+            blend->rt[i].enable = TRUE;
+            blend->rt[i].src = (enum wined3d_blend)rt->SrcBlend;
+            blend->rt[i].dst = (enum wined3d_blend)rt->DestBlend;
+            blend->rt[i].op = (enum wined3d_blend_op)rt->BlendOp;
+            blend->rt[i].src_alpha = (enum wined3d_blend)rt->SrcBlendAlpha;
+            blend->rt[i].dst_alpha = (enum wined3d_blend)rt->DestBlendAlpha;
+            blend->rt[i].op_alpha = (enum wined3d_blend_op)rt->BlendOpAlpha;
+        }
+        if (rt->LogicOpEnable)
+        {
+            blend->logic_op_enable = TRUE;
+            blend->logic_op = (enum wined3d_logic_op)rt->LogicOp;
+        }
+        /* Without a pixel shader nothing writes the render targets. */
+        blend->rt[i].writemask = pixel_shader ? rt->RenderTargetWriteMask : 0;
+    }
+    return gl_state_create(device, &key, out);
+}
+
+static void stencil_op_desc(struct wined3d_stencil_op_desc *out, const D3D12_DEPTH_STENCILOP_DESC *desc)
+{
+    out->fail_op = (enum wined3d_stencil_op)desc->StencilFailOp;
+    out->depth_fail_op = (enum wined3d_stencil_op)desc->StencilDepthFailOp;
+    out->pass_op = (enum wined3d_stencil_op)desc->StencilPassOp;
+    out->func = (enum wined3d_cmp_func)desc->StencilFunc;
+}
+
+/* The depth buffer bound at draw time decides; a pipeline whose DSV format is unknown still tests it. */
+HRESULT d3d12_gl_depth_stencil_state_create(struct d3d12_gl_device *device, const D3D12_DEPTH_STENCIL_DESC *desc,
+        struct gl_state **out)
+{
+    static const D3D12_DEPTH_STENCILOP_DESC keep = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+            D3D12_COMPARISON_FUNC_ALWAYS};
+    struct wined3d_depth_stencil_state_desc *ds;
+    struct gl_state_key key;
+
+    memset(&key, 0, sizeof(key));
+    key.kind = GL_STATE_DEPTH_STENCIL;
+    ds = &key.desc.depth_stencil;
+    ds->depth = !!desc->DepthEnable;
+    ds->depth_write = ds->depth && desc->DepthWriteMask;
+    ds->depth_func = ds->depth ? (enum wined3d_cmp_func)desc->DepthFunc : WINED3D_CMP_LESS;
+    ds->stencil = !!desc->StencilEnable;
+    ds->stencil_read_mask = ds->stencil ? desc->StencilReadMask : D3D12_DEFAULT_STENCIL_READ_MASK;
+    ds->stencil_write_mask = ds->stencil ? desc->StencilWriteMask : D3D12_DEFAULT_STENCIL_WRITE_MASK;
+    stencil_op_desc(&ds->front, ds->stencil ? &desc->FrontFace : &keep);
+    stencil_op_desc(&ds->back, ds->stencil ? &desc->BackFace : &keep);
+    return gl_state_create(device, &key, out);
+}
+
+HRESULT d3d12_gl_rasterizer_state_create(struct d3d12_gl_device *device, const D3D12_RASTERIZER_DESC *desc,
+        struct gl_state **out)
+{
+    struct wined3d_rasterizer_state_desc *rasterizer;
+    struct gl_state_key key;
+
+    memset(&key, 0, sizeof(key));
+    key.kind = GL_STATE_RASTERIZER;
+    rasterizer = &key.desc.rasterizer;
+    rasterizer->fill_mode = (enum wined3d_fill_mode)desc->FillMode;
+    rasterizer->cull_mode = (enum wined3d_cull)desc->CullMode;
+    rasterizer->front_ccw = !!desc->FrontCounterClockwise;
+    rasterizer->depth_bias = desc->DepthBias;
+    rasterizer->depth_bias_clamp = desc->DepthBiasClamp;
+    rasterizer->scale_bias = desc->SlopeScaledDepthBias;
+    rasterizer->depth_clip = !!desc->DepthClipEnable;
+    rasterizer->scissor = TRUE; /* D3D12 rasterization always applies scissors. */
+    rasterizer->line_antialias = !!desc->AntialiasedLineEnable;
+    rasterizer->forced_sample_count = desc->ForcedSampleCount;
+    return gl_state_create(device, &key, out);
+}
+
+/* The input layout of elements for a vertex shader, the DXBC code wined3d gets: each input of the shader is an
+ * element of the same semantic. */
+HRESULT d3d12_gl_input_layout_create(struct d3d12_gl_device *device, const D3D12_INPUT_ELEMENT_DESC *elements,
+        UINT count, const void *code, SIZE_T size, struct wined3d_vertex_declaration **out)
+{
+    struct wined3d_vertex_element wined3d_elements[D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
+    const struct vkd3d_shader_code dxbc = {code, size};
+    struct vkd3d_shader_signature signature;
+    HRESULT hr = S_OK;
+    UINT i, j;
+
+    *out = NULL;
+    if (count > ARRAY_SIZE(wined3d_elements) || vkd3d_shader_parse_input_signature(&dxbc, &signature, NULL) < 0)
+        return E_INVALIDARG;
+    memset(wined3d_elements, 0, sizeof(wined3d_elements));
+    for (i = 0; i < count; ++i)
+    {
+        wined3d_elements[i].format = d3d12_gl_wined3d_format(elements[i].Format);
+        wined3d_elements[i].input_slot = elements[i].InputSlot;
+        wined3d_elements[i].offset = elements[i].AlignedByteOffset;
+        wined3d_elements[i].output_slot = WINED3D_OUTPUT_SLOT_UNUSED;
+        wined3d_elements[i].input_slot_class = (enum wined3d_input_classification)elements[i].InputSlotClass;
+        wined3d_elements[i].instance_data_step_rate = elements[i].InstanceDataStepRate;
+        wined3d_elements[i].method = WINED3D_DECL_METHOD_DEFAULT;
+    }
+    for (i = 0; i < signature.element_count; ++i)
+    {
+        const struct vkd3d_shader_signature_element *input = &signature.elements[i];
+
+        for (j = 0; j < count; ++j)
+            if (!input->stream_index && input->semantic_index == elements[j].SemanticIndex
+                    && !stricmp(input->semantic_name, elements[j].SemanticName)) break;
+        if (j < count) wined3d_elements[j].output_slot = input->register_index;
+        else if (stricmp(input->semantic_name, "sv_vertexid") && stricmp(input->semantic_name, "sv_instanceid"))
+        {
+            WARN("The input layout has no element %s%u of the vertex shader.\n", debugstr_a(input->semantic_name),
+                    input->semantic_index);
+            hr = E_INVALIDARG;
+        }
+    }
+    vkd3d_shader_free_shader_signature(&signature);
+    if (FAILED(hr)) return hr;
+    wined3d_mutex_lock();
+    hr = wined3d_vertex_declaration_create(device->wined3d_device, wined3d_elements, count, NULL, &gl_wined3d_parent_ops,
+            out);
+    wined3d_mutex_unlock();
+    if (FAILED(hr)) WARN("Failed to create a vertex declaration, hr %#lx.\n", hr);
+    return hr;
+}
+
+void d3d12_gl_input_layout_release(struct wined3d_vertex_declaration *layout)
+{
+    if (layout) wined3d_vertex_declaration_decref(layout);
+}
+
+void d3d12_gl_set_input_layout(struct d3d12_gl_device *device, struct wined3d_vertex_declaration *layout)
+{
+    wined3d_device_context_set_vertex_declaration(device->wined3d_context, layout);
+}
+
+void d3d12_gl_set_blend_state(struct d3d12_gl_device *device, struct gl_state *state, const FLOAT factor[4],
+        UINT sample_mask)
+{
+    const struct wined3d_color color = {factor[0], factor[1], factor[2], factor[3]};
+
+    wined3d_device_context_set_blend_state(device->wined3d_context, state->wined3d.blend, &color, sample_mask);
+}
+
+void d3d12_gl_set_depth_stencil_state(struct d3d12_gl_device *device, struct gl_state *state, UINT stencil_ref)
+{
+    wined3d_device_context_set_depth_stencil_state(device->wined3d_context, state->wined3d.depth_stencil, stencil_ref);
+}
+
+void d3d12_gl_set_rasterizer_state(struct d3d12_gl_device *device, struct gl_state *state)
+{
+    wined3d_device_context_set_rasterizer_state(device->wined3d_context, state->wined3d.rasterizer);
+}
+
+void d3d12_gl_set_topology(struct d3d12_gl_device *device, D3D12_PRIMITIVE_TOPOLOGY topology)
+{
+    enum wined3d_primitive_type type = WINED3D_PT_UNDEFINED;
+    UINT patch_vertices = 0;
+
+    if (topology <= D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ) type = (enum wined3d_primitive_type)topology;
+    else if (topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST
+            && topology <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)
+    {
+        type = WINED3D_PT_PATCH;
+        patch_vertices = topology - D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1;
+    }
+    else WARN("Invalid primitive topology %#x.\n", topology);
+    wined3d_device_context_set_primitive_type(device->wined3d_context, type, patch_vertices);
+}
+
+void d3d12_gl_set_viewports(struct d3d12_gl_device *device, UINT count, const D3D12_VIEWPORT *viewports)
+{
+    struct wined3d_viewport wined3d_viewports[WINED3D_MAX_VIEWPORTS];
+    UINT i;
+
+    if (count > ARRAY_SIZE(wined3d_viewports)) return;
+    for (i = 0; i < count; ++i)
+    {
+        wined3d_viewports[i].x = viewports[i].TopLeftX;
+        wined3d_viewports[i].y = viewports[i].TopLeftY;
+        wined3d_viewports[i].width = viewports[i].Width;
+        wined3d_viewports[i].height = viewports[i].Height;
+        wined3d_viewports[i].min_z = viewports[i].MinDepth;
+        wined3d_viewports[i].max_z = viewports[i].MaxDepth;
+    }
+    wined3d_device_context_set_viewports(device->wined3d_context, count, wined3d_viewports);
+}
+
+void d3d12_gl_set_scissor_rects(struct d3d12_gl_device *device, UINT count, const RECT *rects)
+{
+    if (count <= WINED3D_MAX_VIEWPORTS) wined3d_device_context_set_scissor_rects(device->wined3d_context, count, rects);
+}
+
+/* Indexed strip draws restart at the all-ones index unless the pipeline's IBStripCutValue is DISABLED. No wined3d
+ * state block holds primitive restart or depth bounds: the frontend sets them when they differ from what it set
+ * last. */
+void d3d12_gl_set_strip_cut(struct d3d12_gl_device *device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut)
+{
+    BOOL enable = strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+
+    if (device->strip_cut_known && device->primitive_restart == enable) return;
+    wined3d_device_context_set_primitive_restart(device->wined3d_context, enable);
+    device->primitive_restart = enable;
+    device->strip_cut_known = TRUE;
+}
+
+/* Bounds are tested only where wined3d can (OPTIONS2.DepthBoundsTestSupported); disabled bounds are
+ * equal whatever their values. */
+void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *device, BOOL enable, FLOAT min, FLOAT max)
+{
+    enable = !!enable;
+    if (!device->depth_bounds_supported) return;
+    if (device->depth_bounds_known && device->depth_bounds_enable == enable
+            && (!enable || (device->depth_bounds_min == min && device->depth_bounds_max == max)))
+        return;
+    wined3d_device_context_apply_depth_bounds(device->wined3d_context, enable, min, max);
+    device->depth_bounds_enable = enable;
+    device->depth_bounds_min = min;
+    device->depth_bounds_max = max;
+    device->depth_bounds_known = TRUE;
+}
+
+/* Everything bound and set goes back to the defaults; what the frontend set of primitive restart and depth bounds
+ * is unknown after it. */
+void d3d12_gl_clear_state(struct d3d12_gl_device *device)
+{
+    wined3d_device_context_reset_state(device->wined3d_context);
+    device->strip_cut_known = device->depth_bounds_known = FALSE;
+}
+
+/* Primitive restart on and depth bounds off, as Direct3D 11 has them. */
+void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *device)
+{
+    d3d12_gl_set_strip_cut(device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF);
+    d3d12_gl_set_depth_bounds(device, FALSE, 0.0f, 1.0f);
+}
+
+/* Buffer bindings. wined3d refers to the buffers it has bound, which keeps their Direct3D 11 objects in memory. */
+
+struct wined3d_buffer *d3d12_gl_wined3d_buffer(struct d3d12_gl_device *device, ID3D11Buffer *buffer)
+{
+    return buffer ? device->d3d11_frontend->lpVtbl->GetWineD3DBuffer(device->d3d11_frontend, buffer) : NULL;
+}
+
+void d3d12_gl_set_constant_buffers(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, UINT start, UINT count,
+        struct wined3d_buffer *const *buffers)
+{
+    struct wined3d_constant_buffer_state states[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    UINT i;
+
+    if (count > ARRAY_SIZE(states)) return;
+    for (i = 0; i < count; ++i)
+    {
+        states[i].buffer = buffers[i];
+        states[i].offset = 0;
+        states[i].size = WINED3D_MAX_CONSTANT_BUFFER_SIZE * sizeof(struct wined3d_vec4);
+    }
+    wined3d_device_context_set_constant_buffers(device->wined3d_context, wined3d_stage_type(stage), start, count, states);
+}
+
+void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *device, UINT start, UINT count, ID3D11Buffer *const *buffers,
+        const UINT *strides, const UINT *offsets)
+{
+    struct wined3d_stream_state streams[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+    HRESULT hr;
+    UINT i;
+
+    if (count > ARRAY_SIZE(streams)) return;
+    for (i = 0; i < count; ++i)
+    {
+        streams[i].buffer = d3d12_gl_wined3d_buffer(device, buffers[i]);
+        streams[i].offset = offsets[i];
+        streams[i].stride = strides[i];
+        streams[i].frequency = 1;
+        streams[i].flags = 0;
+    }
+    if (FAILED(hr = wined3d_device_context_set_stream_sources(device->wined3d_context, start, count, streams)))
+        WARN("Failed to set vertex buffers %u to %u, hr %#lx.\n", start, start + count, hr);
+}
+
+void d3d12_gl_set_index_buffer(struct d3d12_gl_device *device, ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
+{
+    enum wined3d_format_id format_id = format == DXGI_FORMAT_R16_UINT ? WINED3DFMT_R16_UINT
+            : format == DXGI_FORMAT_R32_UINT ? WINED3DFMT_R32_UINT : WINED3DFMT_UNKNOWN;
+
+    if (buffer && format_id == WINED3DFMT_UNKNOWN) WARN("Index format %u is neither R16_UINT nor R32_UINT.\n", format);
+    wined3d_device_context_set_index_buffer(device->wined3d_context, d3d12_gl_wined3d_buffer(device, buffer), format_id,
+            offset);
+}
+
+void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *device, ID3D11Buffer *const *buffers, const UINT *offsets)
+{
+    struct wined3d_stream_output outputs[WINED3D_MAX_STREAM_OUTPUT_BUFFERS] = {{0}};
+    UINT i;
+
+    for (i = 0; buffers && i < ARRAY_SIZE(outputs); ++i)
+    {
+        outputs[i].buffer = d3d12_gl_wined3d_buffer(device, buffers[i]);
+        outputs[i].offset = offsets[i];
+    }
+    wined3d_device_context_set_stream_outputs(device->wined3d_context, outputs);
 }
 
 /* Views. The wined3d view is the one reference a view has on its resource. */

@@ -13,14 +13,6 @@
 
 static const GUID GUID_WineD3D12GLViewCasting =
         {0xe07b9e8c, 0xaf45, 0x4e2f, {0xb5, 0x36, 0x15, 0x93, 0x6f, 0x75, 0x73, 0x92}};
-static const GUID GUID_WineD3D12GLDepthBounds =
-        {0x2f7b446a, 0xe4f5, 0x4ad8, {0xa1, 0x31, 0x82, 0xc7, 0x37, 0x5e, 0x94, 0x01}};
-
-struct wine_d3d12_gl_depth_bounds
-{
-    BOOL enable;
-    FLOAT min, max;
-};
 
 /* What Direct3D 11 offers the frontend alone, through QueryInterface() of the Direct3D 11 device. */
 static const GUID IID_IWineD3D11Frontend =
@@ -41,7 +33,7 @@ typedef struct IWineD3D11FrontendVtbl
      * D3D11_TEXTURE3D_DESC), whose MiscFlags may hold D3D11_RESOURCE_MISC_WINE_* flags. */
     HRESULT (STDMETHODCALLTYPE *CreateTexture)(IWineD3D11Frontend *iface, D3D11_RESOURCE_DIMENSION dimension,
             const void *desc, const D3D11_SUBRESOURCE_DATA *data, ID3D11Resource **texture);
-    /* Whether the bounds set under GUID_WineD3D12GLDepthBounds are tested. */
+    /* Whether wined3d tests depth bounds (wined3d_device_context_apply_depth_bounds()). */
     BOOL (STDMETHODCALLTYPE *DepthBoundsSupported)(IWineD3D11Frontend *iface);
     /* The Direct3D 12 device ID3D11On12Device::GetD3D12Device() gives, not referenced; NULL once it is
      * destroyed. */

@@ -37,10 +37,8 @@ struct gl_pipeline
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     ID3D11ComputeShader *cs;
-    ID3D11RasterizerState *rasterizer;
-    ID3D11BlendState *blend;
-    ID3D11DepthStencilState *depth;
-    ID3D11InputLayout *input_layout;
+    struct gl_state *rasterizer, *blend, *depth;
+    struct wined3d_vertex_declaration *input_layout;
     struct d3d12_gl_vertex_input vertex_input;
     struct d3d12_gl_shader_specialization specialization;
     struct d3d12_gl_vertex_specialization vertex_specialization;
@@ -57,6 +55,7 @@ struct gl_pipeline
     UINT cb_sizes[2][14];
     UINT cb_parameters[2][14];
     ID3D11Buffer *constant_buffers[2][14];
+    struct wined3d_buffer *wined3d_constant_buffers[2][14];
     /* What each native constant buffer holds, so a draw that binds the same
      * constants again uploads nothing: a copy of its first "bytes" bytes when
      * they came from CPU memory, or the GPU range they were copied from and
@@ -513,10 +512,10 @@ static ULONG STDMETHODCALLTYPE pipeline_Release(ID3D12PipelineState *iface)
         if (pipeline->vs) ID3D11VertexShader_Release(pipeline->vs);
         if (pipeline->ps) ID3D11PixelShader_Release(pipeline->ps);
         if (pipeline->cs) ID3D11ComputeShader_Release(pipeline->cs);
-        if (pipeline->rasterizer) ID3D11RasterizerState_Release(pipeline->rasterizer);
-        if (pipeline->blend) ID3D11BlendState_Release(pipeline->blend);
-        if (pipeline->depth) ID3D11DepthStencilState_Release(pipeline->depth);
-        if (pipeline->input_layout) ID3D11InputLayout_Release(pipeline->input_layout);
+        d3d12_gl_state_release(pipeline->rasterizer);
+        d3d12_gl_state_release(pipeline->blend);
+        d3d12_gl_state_release(pipeline->depth);
+        d3d12_gl_input_layout_release(pipeline->input_layout);
         d3d12_gl_general_pipeline_destroy(pipeline->general);
         root_internal_release(pipeline->root);
         ID3D12Device9_Release(&pipeline->device->ID3D12Device_iface);
@@ -918,14 +917,6 @@ static BOOL valid_stencil_face(const D3D12_DEPTH_STENCILOP_DESC *face)
             && face->StencilFunc >= D3D12_COMPARISON_FUNC_NEVER && face->StencilFunc <= D3D12_COMPARISON_FUNC_ALWAYS;
 }
 
-static void map_stencil_face(D3D11_DEPTH_STENCILOP_DESC *dst, const D3D12_DEPTH_STENCILOP_DESC *src)
-{
-    dst->StencilFailOp = (D3D11_STENCIL_OP)src->StencilFailOp;
-    dst->StencilDepthFailOp = (D3D11_STENCIL_OP)src->StencilDepthFailOp;
-    dst->StencilPassOp = (D3D11_STENCIL_OP)src->StencilPassOp;
-    dst->StencilFunc = (D3D11_COMPARISON_FUNC)src->StencilFunc;
-}
-
 static UINT64 shader_hash(const D3D12_SHADER_BYTECODE *code)
 {
     const BYTE *bytes = code->pShaderBytecode;
@@ -1051,13 +1042,13 @@ BOOL d3d12_gl_vertex_format_supported(DXGI_FORMAT format)
 }
 
 static HRESULT map_input_layout(const D3D12_INPUT_LAYOUT_DESC *desc, const D3D12_SHADER_BYTECODE *vs,
-        D3D11_INPUT_ELEMENT_DESC elements[32], UINT *element_count, struct d3d12_gl_vertex_input *input)
+        D3D12_INPUT_ELEMENT_DESC elements[32], UINT *element_count, struct d3d12_gl_vertex_input *input)
 {
     const struct vkd3d_shader_code code = {vs->pShaderBytecode, vs->BytecodeLength};
     struct vkd3d_shader_signature signature = {0};
     const struct vkd3d_shader_signature_element *semantic;
     const D3D12_INPUT_ELEMENT_DESC *e;
-    D3D11_INPUT_ELEMENT_DESC *mapped;
+    D3D12_INPUT_ELEMENT_DESC *mapped;
     UINT i, j, size, alignment, offset, slot, next_offset[32] = {0};
     BOOL instance;
     HRESULT hr = S_OK;
@@ -1099,13 +1090,8 @@ static HRESULT map_input_layout(const D3D12_INPUT_LAYOUT_DESC *desc, const D3D12
         input->step[slot] = e->InstanceDataStepRate;
         input->extent[slot] = max(input->extent[slot], offset + size);
         mapped = &elements[(*element_count)++];
-        mapped->SemanticName = e->SemanticName;
-        mapped->SemanticIndex = e->SemanticIndex;
-        mapped->Format = e->Format;
-        mapped->InputSlot = slot;
+        *mapped = *e;
         mapped->AlignedByteOffset = offset;
-        mapped->InputSlotClass = (D3D11_INPUT_CLASSIFICATION)e->InputSlotClass;
-        mapped->InstanceDataStepRate = e->InstanceDataStepRate;
     }
 done:
     vkd3d_shader_free_shader_signature(&signature);
@@ -1132,13 +1118,10 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
 {
     struct gl_pipeline *pipeline = NULL;
     struct gl_root *root;
-    D3D11_BLEND_DESC blend = {0};
-    D3D11_RASTERIZER_DESC rasterizer = {0};
-    D3D11_DEPTH_STENCIL_DESC depth = {0};
     D3D11_BUFFER_DESC cb_desc = {0};
     UINT cb_sizes[2][14] = {{0}}, cb_parameters[2][14] = {{0}}, stage, reg, parameter, offset;
     BOOL textured = FALSE;
-    D3D11_INPUT_ELEMENT_DESC elements[32];
+    D3D12_INPUT_ELEMENT_DESC elements[32];
     UINT element_count;
     struct d3d12_gl_vertex_input vertex_input = {0};
     struct d3d12_gl_shader_specialization specialization = {0};
@@ -1211,32 +1194,12 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
             && (!valid_stencil_face(&desc->DepthStencilState.FrontFace)
             || !valid_stencil_face(&desc->DepthStencilState.BackFace)))
         return reject_graphics_pipeline(E_INVALIDARG, "stencil operations");
-    for (i = 0; i < ARRAY_SIZE(blend.RenderTarget); ++i)
+    /* Without independent blending every target uses the first description; those of targets the pipeline doesn't
+     * have may hold anything. */
+    for (i = 0; i < desc->NumRenderTargets; ++i)
     {
-        /* Unused descriptors may contain arbitrary values and cannot reject
-         * or affect this PSO. Without independent blending, every target
-         * uses the first descriptor. */
-        if (i >= desc->NumRenderTargets)
-        {
-            blend.RenderTarget[i].SrcBlend = blend.RenderTarget[i].SrcBlendAlpha = D3D11_BLEND_ONE;
-            blend.RenderTarget[i].DestBlend = blend.RenderTarget[i].DestBlendAlpha = D3D11_BLEND_ZERO;
-            blend.RenderTarget[i].BlendOp = blend.RenderTarget[i].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-            continue;
-        }
         rt = &desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? i : 0];
         if (rt->LogicOpEnable) return reject_graphics_pipeline(E_NOTIMPL, "active render-target logic operation");
-        /* Factors introduced after D3D11 have no matching state enum. */
-        if (rt->BlendEnable && (rt->SrcBlend > D3D12_BLEND_INV_SRC1_ALPHA || rt->DestBlend > D3D12_BLEND_INV_SRC1_ALPHA
-                || rt->SrcBlendAlpha > D3D12_BLEND_INV_SRC1_ALPHA || rt->DestBlendAlpha > D3D12_BLEND_INV_SRC1_ALPHA))
-            return reject_graphics_pipeline(E_NOTIMPL, "active render-target blend factors");
-        blend.RenderTarget[i].BlendEnable = rt->BlendEnable;
-        blend.RenderTarget[i].SrcBlend = rt->BlendEnable ? (D3D11_BLEND)rt->SrcBlend : D3D11_BLEND_ONE;
-        blend.RenderTarget[i].DestBlend = rt->BlendEnable ? (D3D11_BLEND)rt->DestBlend : D3D11_BLEND_ZERO;
-        blend.RenderTarget[i].BlendOp = rt->BlendEnable ? (D3D11_BLEND_OP)rt->BlendOp : D3D11_BLEND_OP_ADD;
-        blend.RenderTarget[i].SrcBlendAlpha = rt->BlendEnable ? (D3D11_BLEND)rt->SrcBlendAlpha : D3D11_BLEND_ONE;
-        blend.RenderTarget[i].DestBlendAlpha = rt->BlendEnable ? (D3D11_BLEND)rt->DestBlendAlpha : D3D11_BLEND_ZERO;
-        blend.RenderTarget[i].BlendOpAlpha = rt->BlendEnable ? (D3D11_BLEND_OP)rt->BlendOpAlpha : D3D11_BLEND_OP_ADD;
-        blend.RenderTarget[i].RenderTargetWriteMask = rt->RenderTargetWriteMask;
     }
     vs_bytecode = desc->VS;
     failure_stage = "vertex resource specialization";
@@ -1313,33 +1276,6 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
         for (reg = 0; reg < 14; ++reg)
             if (cb_sizes[stage][reg] && FAILED(hr = find_cb_parameter(root, stage, reg,
                     cb_sizes[stage][reg], &cb_parameters[stage][reg]))) goto done;
-    blend.AlphaToCoverageEnable = desc->BlendState.AlphaToCoverageEnable;
-    blend.IndependentBlendEnable = desc->BlendState.IndependentBlendEnable;
-    rasterizer.FillMode = (D3D11_FILL_MODE)desc->RasterizerState.FillMode;
-    rasterizer.CullMode = (D3D11_CULL_MODE)desc->RasterizerState.CullMode;
-    rasterizer.FrontCounterClockwise = desc->RasterizerState.FrontCounterClockwise;
-    rasterizer.DepthBias = desc->RasterizerState.DepthBias;
-    rasterizer.DepthBiasClamp = desc->RasterizerState.DepthBiasClamp;
-    rasterizer.SlopeScaledDepthBias = desc->RasterizerState.SlopeScaledDepthBias;
-    rasterizer.DepthClipEnable = desc->RasterizerState.DepthClipEnable;
-    rasterizer.ScissorEnable = TRUE; /* D3D12 rasterization always applies scissors. */
-    rasterizer.MultisampleEnable = desc->RasterizerState.MultisampleEnable;
-    rasterizer.AntialiasedLineEnable = desc->RasterizerState.AntialiasedLineEnable;
-    depth.DepthEnable = desc->DepthStencilState.DepthEnable;
-    depth.DepthWriteMask = depth.DepthEnable ? (D3D11_DEPTH_WRITE_MASK)desc->DepthStencilState.DepthWriteMask
-            : D3D11_DEPTH_WRITE_MASK_ZERO;
-    depth.DepthFunc = depth.DepthEnable ? (D3D11_COMPARISON_FUNC)desc->DepthStencilState.DepthFunc : D3D11_COMPARISON_ALWAYS;
-    depth.StencilEnable = desc->DepthStencilState.StencilEnable;
-    depth.StencilReadMask = desc->DepthStencilState.StencilReadMask;
-    depth.StencilWriteMask = desc->DepthStencilState.StencilWriteMask;
-    depth.FrontFace.StencilFailOp = depth.FrontFace.StencilDepthFailOp = depth.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-    depth.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
-    depth.BackFace = depth.FrontFace;
-    if (depth.StencilEnable)
-    {
-        map_stencil_face(&depth.FrontFace, &desc->DepthStencilState.FrontFace);
-        map_stencil_face(&depth.BackFace, &desc->DepthStencilState.BackFace);
-    }
     failure_stage = "pipeline allocation";
     if (!(pipeline = calloc(1, sizeof(*pipeline)))) { hr = E_OUTOFMEMORY; goto done; }
     pipeline->ID3D12PipelineState_iface.lpVtbl = &pipeline_vtbl;
@@ -1356,7 +1292,8 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
     pipeline->vs_hash = shader_hash(&desc->VS);
     pipeline->ps_hash = shader_hash(&desc->PS);
     for (i = 0; i < desc->NumRenderTargets; ++i)
-        if (blend.RenderTarget[i].BlendEnable) pipeline->order_dependent = TRUE;
+        if (desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? i : 0].BlendEnable)
+            pipeline->order_dependent = TRUE;
     pipeline->vertex_input = vertex_input;
     pipeline->specialization = specialization;
     pipeline->vertex_specialization = vertex_specialization;
@@ -1370,16 +1307,17 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
     failure_stage = "native pixel shader creation";
     if (ps_bytecode.BytecodeLength && FAILED(hr = ID3D11Device_CreatePixelShader(device->d3d11_device,
             ps_bytecode.pShaderBytecode, ps_bytecode.BytecodeLength, NULL, &pipeline->ps))) goto done;
-    failure_stage = "native blend-state creation";
-    if (FAILED(hr = ID3D11Device_CreateBlendState(device->d3d11_device, &blend, &pipeline->blend))) goto done;
-    failure_stage = "native rasterizer-state creation";
-    if (FAILED(hr = ID3D11Device_CreateRasterizerState(device->d3d11_device, &rasterizer, &pipeline->rasterizer))) goto done;
-    failure_stage = "native depth-stencil-state creation";
-    if (FAILED(hr = ID3D11Device_CreateDepthStencilState(device->d3d11_device, &depth, &pipeline->depth))) goto done;
+    failure_stage = "blend-state creation";
+    if (FAILED(hr = d3d12_gl_blend_state_create(device, &desc->BlendState, desc->NumRenderTargets,
+            !!desc->PS.BytecodeLength, &pipeline->blend))) goto done;
+    failure_stage = "rasterizer-state creation";
+    if (FAILED(hr = d3d12_gl_rasterizer_state_create(device, &desc->RasterizerState, &pipeline->rasterizer))) goto done;
+    failure_stage = "depth-stencil-state creation";
+    if (FAILED(hr = d3d12_gl_depth_stencil_state_create(device, &desc->DepthStencilState, &pipeline->depth))) goto done;
     if (element_count)
     {
-        failure_stage = "native input-layout creation";
-        if (FAILED(hr = ID3D11Device_CreateInputLayout(device->d3d11_device, elements, element_count,
+        failure_stage = "input-layout creation";
+        if (FAILED(hr = d3d12_gl_input_layout_create(device, elements, element_count,
                 vs_bytecode.pShaderBytecode, vs_bytecode.BytecodeLength, &pipeline->input_layout))) goto done;
     }
     cb_desc.Usage = D3D11_USAGE_DEFAULT;
@@ -1391,14 +1329,17 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
             if (!(cb_desc.ByteWidth = cb_sizes[stage][reg])) continue;
             if (FAILED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &cb_desc, NULL,
                     &pipeline->constant_buffers[stage][reg]))) goto done;
+            pipeline->wined3d_constant_buffers[stage][reg] = d3d12_gl_wined3d_buffer(device,
+                    pipeline->constant_buffers[stage][reg]);
         }
+    rt = &desc->BlendState.RenderTarget[0];
     TRACE_(d3d12_cmd)("pipeline %p: VS %s PS %s, blend %u (%u,%u,%u / %u,%u,%u) mask %#x, depth %u write %u func %u stencil %u, cull %u, "
             "textured %u, specialized %u bindings %u flat selectors, %u vertex bindings.\n", pipeline,
             wine_dbgstr_longlong(shader_hash(&desc->VS)), wine_dbgstr_longlong(shader_hash(&desc->PS)),
-            blend.RenderTarget[0].BlendEnable, blend.RenderTarget[0].SrcBlend, blend.RenderTarget[0].DestBlend,
-            blend.RenderTarget[0].BlendOp, blend.RenderTarget[0].SrcBlendAlpha, blend.RenderTarget[0].DestBlendAlpha,
-            blend.RenderTarget[0].BlendOpAlpha, blend.RenderTarget[0].RenderTargetWriteMask,
-            depth.DepthEnable, depth.DepthWriteMask, depth.DepthFunc, depth.StencilEnable, rasterizer.CullMode,
+            rt->BlendEnable, rt->SrcBlend, rt->DestBlend, rt->BlendOp, rt->SrcBlendAlpha, rt->DestBlendAlpha,
+            rt->BlendOpAlpha, rt->RenderTargetWriteMask, desc->DepthStencilState.DepthEnable,
+            desc->DepthStencilState.DepthWriteMask, desc->DepthStencilState.DepthFunc,
+            desc->DepthStencilState.StencilEnable, desc->RasterizerState.CullMode,
             textured, specialization.enabled ? specialization.binding_count : 0, specialization.flat_count,
             vertex_specialization.enabled ? vertex_specialization.binding_count : 0);
     failure_stage = "requested pipeline interface";
@@ -1484,7 +1425,7 @@ HRESULT d3d12_gl_pipeline_bind_depth(struct d3d12_gl_device *device, ID3D12Pipel
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(iface);
     if (!pipeline || pipeline->device != device || pipeline->cs) return E_INVALIDARG;
-    ID3D11DeviceContext_OMSetDepthStencilState(device->d3d11_context, pipeline->depth, stencil_ref);
+    d3d12_gl_set_depth_stencil_state(device, pipeline->depth, stencil_ref);
     return S_OK;
 }
 
@@ -1514,10 +1455,10 @@ HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *device, ID3D12PipelineSta
     ID3D11DeviceContext_GSSetShader(device->d3d11_context, NULL, NULL, 0);
     ID3D11DeviceContext_HSSetShader(device->d3d11_context, NULL, NULL, 0);
     ID3D11DeviceContext_DSSetShader(device->d3d11_context, NULL, NULL, 0);
-    ID3D11DeviceContext_IASetInputLayout(device->d3d11_context, pipeline->input_layout);
-    ID3D11DeviceContext_RSSetState(device->d3d11_context, pipeline->rasterizer);
-    ID3D11DeviceContext_OMSetBlendState(device->d3d11_context, pipeline->blend, blend_factor, pipeline->sample_mask);
-    ID3D11DeviceContext_OMSetDepthStencilState(device->d3d11_context, pipeline->depth, 0);
+    d3d12_gl_set_input_layout(device, pipeline->input_layout);
+    d3d12_gl_set_rasterizer_state(device, pipeline->rasterizer);
+    d3d12_gl_set_blend_state(device, pipeline->blend, blend_factor, pipeline->sample_mask);
+    d3d12_gl_set_depth_stencil_state(device, pipeline->depth, 0);
     d3d12_gl_set_strip_cut(device, pipeline->strip_cut);
     return S_OK;
 }
@@ -1707,8 +1648,8 @@ HRESULT d3d12_gl_graphics_bind_constants(struct d3d12_gl_device *device, ID3D12P
                 pipeline->constant_state[stage][reg].bytes = pipeline->constant_state[stage][reg].gpu ? bytes : 0;
             }
         }
-    ID3D11DeviceContext_VSSetConstantBuffers(device->d3d11_context, 0, 14, pipeline->constant_buffers[0]);
-    ID3D11DeviceContext_PSSetConstantBuffers(device->d3d11_context, 0, 14, pipeline->constant_buffers[1]);
+    d3d12_gl_set_constant_buffers(device, D3D12_GL_STAGE_VS, 0, 14, pipeline->wined3d_constant_buffers[0]);
+    d3d12_gl_set_constant_buffers(device, D3D12_GL_STAGE_PS, 0, 14, pipeline->wined3d_constant_buffers[1]);
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
 }
 
