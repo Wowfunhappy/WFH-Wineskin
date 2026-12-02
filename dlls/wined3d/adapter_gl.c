@@ -4732,7 +4732,9 @@ static void wined3d_view_gl_destroy_object(void *object)
         if (ctx->gl_view->name)
         {
             context_gl_resource_released(device, ctx->gl_view->name, FALSE);
-            gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->name);
+            /* WINESKIN: kernels read a view's stencil in its own texture (cl_compute.c); OpenCL deletes it later */
+            if (!wined3d_cl_forget_gl_object(true, ctx->gl_view->name))
+                gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->name);
             if (ctx->gl_view->words4_name) /* WINESKIN: see struct wined3d_gl_view */
             {
                 context_gl_resource_released(device, ctx->gl_view->words4_name, FALSE);
