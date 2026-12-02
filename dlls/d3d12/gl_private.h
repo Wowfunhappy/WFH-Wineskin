@@ -158,6 +158,7 @@ struct d3d12_gl_perf
     UINT64 upload_copy_bytes;
     /* resource traffic */
     UINT pipelines_created, pipelines_rejected, textures_created, buffers_created, views_created, descriptor_copies;
+    UINT placed_buffers_made, placed_buffers_reused;
     UINT texture_uploads, texture_readbacks, buffer_copies, resource_copies;
     UINT64 texture_upload_bytes, buffer_copy_bytes, texture_bytes_created;
     LONGLONG pipeline_create_ticks, pipeline_create_max;

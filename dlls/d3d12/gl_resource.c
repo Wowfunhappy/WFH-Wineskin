@@ -766,6 +766,18 @@ struct gl_texture_slot
     UINT users; /* Live placed resources; protected by the device mutex. */
 };
 
+/* The Direct3D 11 buffer of the buffers placed at one range of a GPU heap with the same use. */
+struct gl_buffer_slot
+{
+    struct gl_buffer_slot *next; /* Most recently placed first. */
+    UINT64 offset, size;
+    BOOL unordered_access;
+    ID3D11Buffer *buffer;
+    ID3D11UnorderedAccessView *uav;
+    struct gl_buffer_storage *storage;
+    UINT users; /* Live placed resources; protected by the device mutex. */
+};
+
 /* A heap lives while the application or a placed resource refers to it:
  * "refcount" counts the application's references, "internal" the placed
  * resources and one for the application's references together. */
@@ -777,10 +789,10 @@ struct gl_memory_heap
     D3D12_HEAP_DESC desc;
     BOOL cpu_visible;
     struct gl_cpu_memory memory;
-    ID3D11Buffer *buffer;
     UINT64 gpu_address;
     struct gl_texture_slot *textures;
-    struct gl_buffer_storage *storage;
+    struct gl_buffer_slot *buffers;
+    UINT64 unused_buffer_bytes; /* In buffer slots without users. */
 };
 
 struct gl_resource
@@ -814,6 +826,9 @@ struct gl_resource
     UINT64 gpu_address;
     struct gl_resource *next;
     struct gl_buffer_storage *storage;
+    /* A buffer placed in a GPU heap: the slot whose Direct3D 11 buffer it uses, so that OpenCL and OpenGL track
+     * it apart from the heap's other buffers; aliases in other slots share contents through aliasing barriers. */
+    struct gl_buffer_slot *buffer_slot;
 };
 
 enum gl_descriptor_kind { GL_DESCRIPTOR_EMPTY, GL_DESCRIPTOR_RTV, GL_DESCRIPTOR_SRV,
@@ -938,6 +953,8 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
         memset(device->buffer_lookup, 0, sizeof(device->buffer_lookup));
     }
     if (!ref && resource->texture_slot) --resource->texture_slot->users;
+    if (!ref && resource->buffer_slot && !--resource->buffer_slot->users)
+        resource->heap->unused_buffer_bytes += resource->buffer_slot->size;
     if (!ref && resource->memory == &resource->own_memory) cpu_memory_cleanup(device, &resource->own_memory);
     if (!ref) wrapped_forget(device, resource);
     d3d12_gl_device_unlock(device);
@@ -4943,9 +4960,18 @@ static ULONG STDMETHODCALLTYPE memory_heap_AddRef(ID3D12Heap *iface)
     if (ref == 1) InterlockedIncrement(&heap->internal);
     return ref;
 }
+static void buffer_slot_destroy(struct gl_buffer_slot *slot)
+{
+    buffer_storage_destroy(slot->storage);
+    if (slot->uav) ID3D11UnorderedAccessView_Release(slot->uav);
+    if (slot->buffer) ID3D11Buffer_Release(slot->buffer);
+    free(slot);
+}
+
 static void memory_heap_destroy(struct gl_memory_heap *heap)
 {
     struct d3d12_gl_device *device = heap->device;
+    struct gl_buffer_slot *buffer_slot, *next_buffer_slot;
     struct gl_texture_slot *slot, *next;
     for (slot = heap->textures; slot; slot = next)
     {
@@ -4954,11 +4980,14 @@ static void memory_heap_destroy(struct gl_memory_heap *heap)
         ID3D11Resource_Release(slot->texture);
         free(slot);
     }
-    buffer_storage_destroy(heap->storage);
+    for (buffer_slot = heap->buffers; buffer_slot; buffer_slot = next_buffer_slot)
+    {
+        next_buffer_slot = buffer_slot->next;
+        buffer_slot_destroy(buffer_slot);
+    }
     d3d12_gl_device_lock(device);
     cpu_memory_cleanup(device, &heap->memory);
     d3d12_gl_device_unlock(device);
-    if (heap->buffer) ID3D11Buffer_Release(heap->buffer);
     d3d12_gl_private_destroy(&heap->ID3D12Heap_iface);
     free(heap);
     ID3D12Device9_Release(&device->ID3D12Device_iface);
@@ -5110,17 +5139,6 @@ HRESULT d3d12_gl_existing_heap_create(struct d3d12_gl_device *device, void *data
     return hr;
 }
 
-/* The heap's Direct3D 11 buffer, created when the first buffer is placed in
- * a GPU heap. Caller holds the device mutex. */
-static HRESULT memory_heap_buffer(struct d3d12_gl_device *device, struct gl_memory_heap *heap)
-{
-    HRESULT hr;
-    if (heap->buffer) return S_OK;
-    if (FAILED(hr = create_gpu_buffer(device, heap->desc.SizeInBytes, TRUE, &heap->buffer))) return hr;
-    heap->storage = buffer_storage_create(device, heap->desc.SizeInBytes);
-    return S_OK;
-}
-
 static HRESULT create_placed_texture(struct d3d12_gl_device *device, struct gl_memory_heap *heap,
         struct gl_resource *resource, UINT64 offset, UINT64 size)
 {
@@ -5181,6 +5199,68 @@ static HRESULT create_placed_texture(struct d3d12_gl_device *device, struct gl_m
         resource->texture = slot->texture;
         resource->compressed = slot->compressed;
         ID3D11Resource_AddRef(resource->texture);
+    }
+    d3d12_gl_device_unlock(device);
+    return hr;
+}
+
+/* Placing a buffer of the same size and use at the same offset again takes over the slot's Direct3D 11 buffer.
+ * Programs place and release buffers of a few layouts in one range in turn, so slots no resource refers to stay,
+ * the least recently placed going first, while their bytes exceed the heap's size. */
+static HRESULT create_placed_buffer(struct d3d12_gl_device *device, struct gl_memory_heap *heap,
+        struct gl_resource *resource, UINT64 offset)
+{
+    BOOL unordered_access = !!(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    struct gl_buffer_slot *slot, **previous, **oldest;
+    UINT64 size = resource->desc.Width;
+    HRESULT hr = S_OK;
+
+    d3d12_gl_device_lock(device);
+    for (previous = &heap->buffers; (slot = *previous); previous = &slot->next)
+        if (offset == slot->offset && size == slot->size && unordered_access == slot->unordered_access) break;
+    if (slot)
+    {
+        *previous = slot->next;
+        if (!slot->users) heap->unused_buffer_bytes -= slot->size;
+        ++d3d12_gl_perf.placed_buffers_reused;
+    }
+    else if (!(slot = calloc(1, sizeof(*slot)))) hr = E_OUTOFMEMORY;
+    else if (FAILED(hr = create_gpu_buffer(device, size, unordered_access, &slot->buffer))
+            || (unordered_access && FAILED(hr = create_buffer_uav(device, slot->buffer, 0, size, &slot->uav))))
+    {
+        buffer_slot_destroy(slot);
+        slot = NULL;
+    }
+    else
+    {
+        TRACE("heap %p of %s bytes: new slot at %s, %s bytes, unordered access %u.\n", heap,
+                wine_dbgstr_longlong(heap->desc.SizeInBytes), wine_dbgstr_longlong(offset),
+                wine_dbgstr_longlong(size), unordered_access);
+        slot->storage = buffer_storage_create(device, size);
+        slot->offset = offset;
+        slot->size = size;
+        slot->unordered_access = unordered_access;
+        ++d3d12_gl_perf.placed_buffers_made;
+    }
+    if (SUCCEEDED(hr))
+    {
+        slot->next = heap->buffers;
+        heap->buffers = slot;
+        ++slot->users;
+        resource->buffer_slot = slot;
+        resource->storage = slot->storage;
+        resource->buffer = slot->buffer;
+        ID3D11Buffer_AddRef(resource->buffer);
+        if ((resource->uav = slot->uav)) ID3D11UnorderedAccessView_AddRef(resource->uav);
+        while (heap->unused_buffer_bytes > heap->desc.SizeInBytes)
+        {
+            for (oldest = NULL, previous = &heap->buffers; *previous; previous = &(*previous)->next)
+                if (!(*previous)->users) oldest = previous;
+            slot = *oldest;
+            *oldest = slot->next;
+            heap->unused_buffer_bytes -= slot->size;
+            buffer_slot_destroy(slot);
+        }
     }
     d3d12_gl_device_unlock(device);
     return hr;
@@ -5248,19 +5328,59 @@ HRESULT d3d12_gl_placed_resource_create(struct d3d12_gl_device *device, ID3D12He
         }
         else
         {
-            d3d12_gl_device_lock(device);
-            if (SUCCEEDED(hr = memory_heap_buffer(device, heap)))
-            {
-                resource->buffer = heap->buffer;
-                ID3D11Buffer_AddRef(resource->buffer);
-                resource->storage = heap->storage;
-            }
-            d3d12_gl_device_unlock(device);
-            if (SUCCEEDED(hr) && (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-                hr = create_buffer_uav(device, resource->buffer, offset, desc->Width, &resource->uav);
+            resource->buffer_offset = 0;
+            hr = create_placed_buffer(device, heap, resource, offset);
         }
     }
     return resource_return(resource, hr, iid, out);
+}
+
+/* Makes "after", a buffer placed in a GPU heap, the active one of the buffers that share its bytes: it gets
+ * their contents from "before", or without one from the buffer active there until now, and addresses in its
+ * range resolve to it. */
+static void placed_buffer_activate(struct d3d12_gl_device *device, struct gl_resource *before,
+        struct gl_resource *after)
+{
+    UINT64 after_begin = after->gpu_address, after_end = after->gpu_address + after->desc.Width, begin, end;
+    struct gl_resource **cursor, *source = NULL;
+    D3D11_BOX box = {0, 0, 0, 0, 1, 1};
+
+    d3d12_gl_device_lock(device);
+    if (before && before != after && before->buffer_slot && before->heap == after->heap)
+        source = before;
+    for (cursor = &device->buffers; *cursor; cursor = &(*cursor)->next)
+    {
+        struct gl_resource *resource = *cursor;
+        if (resource == after) continue;
+        if (!source && resource->buffer_slot && resource->heap == after->heap
+                && resource->gpu_address < after_end && resource->gpu_address + resource->desc.Width > after_begin)
+            source = resource;
+    }
+    /* Buffers in one slot are one Direct3D 11 buffer. */
+    if (source && source->buffer_slot != after->buffer_slot)
+    {
+        begin = max(after_begin, source->gpu_address);
+        end = min(after_end, source->gpu_address + source->desc.Width);
+        if (begin < end && end - begin <= 0xffffffffu)
+        {
+            box.left = begin - source->gpu_address;
+            box.right = end - source->gpu_address;
+            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)after->buffer, 0,
+                    begin - after_begin, 0, 0, (ID3D11Resource *)source->buffer, 0, &box);
+            buffer_cache_invalidate(after->storage, begin - after_begin, end - begin);
+        }
+    }
+    /* The list holds each buffer once; the active one goes first. */
+    for (cursor = &device->buffers; *cursor; cursor = &(*cursor)->next)
+    {
+        if (*cursor != after) continue;
+        *cursor = after->next;
+        after->next = device->buffers;
+        device->buffers = after;
+        break;
+    }
+    memset(device->buffer_lookup, 0, sizeof(device->buffer_lookup));
+    d3d12_gl_device_unlock(device);
 }
 
 HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *device, ID3D12Resource *before_iface,
@@ -5270,12 +5390,15 @@ HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *device, ID3D12Resource
     ID3D11UnorderedAccessView *null_uav = NULL;
     if ((before_iface && (!before || before->device != device))
             || (after_iface && (!after || after->device != device))) return E_INVALIDARG;
-    /* Buffer aliases share one actual buffer and textures placed again with the
-     * same description share one texture slot, so their contents carry over.
-     * Other aliases start with undefined contents, as the API specifies.
+    /* Textures placed again with the same description share one texture slot, so their contents carry over;
+     * a buffer placed in a GPU heap takes over the bytes it shares with the buffer active there before it
+     * (placed_buffer_activate()). Other aliases start with undefined contents, as the API specifies.
      * Unbinding UAVs removes a previous writable binding. */
     if (execute)
+    {
         ID3D11DeviceContext_CSSetUnorderedAccessViews(device->d3d11_context, 0, 1, &null_uav, NULL);
+        if (after && after->buffer_slot) placed_buffer_activate(device, before, after);
+    }
     return S_OK;
 }
 
@@ -5287,11 +5410,10 @@ static BOOL buffer_reference_fill(struct gl_resource *resource, UINT64 base, UIN
     UINT64 offset = address - base;
 
     memset(out, 0, sizeof(*out));
-    if (resource->heap)
+    if (resource->heap && !resource->buffer_slot)
     {
         out->owner = (IUnknown *)&resource->heap->ID3D12Heap_iface;
-        if (resource->cpu) out->cpu_data = resource->heap->memory.data + (SIZE_T)offset;
-        else out->buffer = resource->heap->buffer;
+        out->cpu_data = resource->heap->memory.data + (SIZE_T)offset;
     }
     else
     {
@@ -5311,9 +5433,10 @@ static BOOL buffer_reference_fill(struct gl_resource *resource, UINT64 base, UIN
     return TRUE;
 }
 
-/* The buffer is the first of the device's buffers whose range has the address: a placed buffer's range is
- * its heap's. Ranges found recently are looked up first (struct d3d12_gl_device's buffer_lookup); the
- * buffers a range is found in all give the same reference. */
+/* The buffer is the first of the device's buffers whose range has the address: a buffer placed in CPU-visible
+ * memory has its heap's range, and the buffers placed in a GPU heap are ordered by their last activation
+ * (d3d12_gl_aliasing_barrier()), so an address that aliases resolves to the active one. Ranges found recently
+ * are looked up first (struct d3d12_gl_device's buffer_lookup). */
 HRESULT d3d12_gl_buffer_reference_acquire_aligned(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
         UINT alignment, struct d3d12_gl_buffer_reference *out)
 {
@@ -5337,7 +5460,7 @@ HRESULT d3d12_gl_buffer_reference_acquire_aligned(struct d3d12_gl_device *device
     }
     for (resource = device->buffers; resource; resource = resource->next)
     {
-        if (resource->heap)
+        if (resource->heap && !resource->buffer_slot)
         {
             base = resource->heap->gpu_address;
             size = resource->heap->desc.SizeInBytes;

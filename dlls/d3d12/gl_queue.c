@@ -88,12 +88,14 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
             p->resource_binds, p->srv_binds, p->vertex_srv_binds, p->pipeline_binds, p->pipeline_first_uses,
             p->constant_updates, p->constant_bytes, p->constant_gpu_copies, p->constant_skips, p->texture_bind_skips,
             p->upload_copies, p->upload_copy_bytes, p->upload_mirrors_created);
-    TRACE_(d3d12_perf)("  resources: pipelines +%u (rejected %u, %.1f ms, max %.1f), textures +%u (%I64u bytes), buffers +%u,"
-            " views +%u, descriptor copies %u, texture uploads %u (%I64u bytes), readbacks %u, buffer copies %u (%I64u bytes),"
-            " resource copies %u.\n", p->pipelines_created, p->pipelines_rejected, perf_ms(p->pipeline_create_ticks),
+    TRACE_(d3d12_perf)("  resources: pipelines +%u (rejected %u, %.1f ms, max %.1f), textures +%u (%I64u bytes), buffers +%u"
+            " (placed in GPU heaps: %u made, %u reused), views +%u, descriptor copies %u, texture uploads %u (%I64u bytes),"
+            " readbacks %u, buffer copies %u (%I64u bytes), resource copies %u.\n",
+            p->pipelines_created, p->pipelines_rejected, perf_ms(p->pipeline_create_ticks),
             perf_ms(p->pipeline_create_max), p->textures_created, p->texture_bytes_created, p->buffers_created,
-            p->views_created, p->descriptor_copies, p->texture_uploads, p->texture_upload_bytes, p->texture_readbacks,
-            p->buffer_copies, p->buffer_copy_bytes, p->resource_copies);
+            p->placed_buffers_made, p->placed_buffers_reused, p->views_created, p->descriptor_copies,
+            p->texture_uploads, p->texture_upload_bytes, p->texture_readbacks, p->buffer_copies, p->buffer_copy_bytes,
+            p->resource_copies);
     TRACE_(d3d12_perf)("  general: %u binds %.1f ms, %u constant-buffer updates (%s bytes), %u descriptor reads, %u views made.\n",
             d3d12_gl_perf.general_binds, perf_ms(d3d12_gl_perf.general_bind_ticks), d3d12_gl_perf.general_cb_updates,
             wine_dbgstr_longlong(d3d12_gl_perf.general_cb_bytes), d3d12_gl_perf.general_descriptor_reads,
