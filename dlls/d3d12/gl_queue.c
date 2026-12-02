@@ -84,10 +84,10 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
             device ? device->buffer_cache_bytes : 0);
     TRACE_(d3d12_perf)("  state: %u resource binds, %u pixel + %u vertex texture binds, %u pipeline binds (%u first uses),"
             " constants %u updates (%I64u bytes) + %u GPU copies, %u unchanged; texture binds unchanged %u;"
-            " upload buffer copies %u (%I64u bytes, %u mirrors made).\n",
+            " upload buffer copies %u (%I64u bytes, %u mirrors made; %I64u bytes unchanged).\n",
             p->resource_binds, p->srv_binds, p->vertex_srv_binds, p->pipeline_binds, p->pipeline_first_uses,
             p->constant_updates, p->constant_bytes, p->constant_gpu_copies, p->constant_skips, p->texture_bind_skips,
-            p->upload_copies, p->upload_copy_bytes, p->upload_mirrors_created);
+            p->upload_copies, p->upload_copy_bytes, p->upload_mirrors_created, p->upload_unchanged_bytes);
     TRACE_(d3d12_perf)("  resources: pipelines +%u (rejected %u, %.1f ms, max %.1f), textures +%u (%I64u bytes), buffers +%u"
             " (placed in GPU heaps: %u made, %u reused), views +%u (%u reused), descriptor copies %u, texture uploads %u (%I64u bytes), readbacks %u, buffer copies %u (%I64u bytes),"
             " resource copies %u.\n", p->pipelines_created, p->pipelines_rejected, perf_ms(p->pipeline_create_ticks),

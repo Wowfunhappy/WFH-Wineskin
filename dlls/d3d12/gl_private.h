@@ -169,6 +169,7 @@ struct d3d12_gl_perf
     UINT64 constant_bytes;
     UINT upload_copies, upload_mirrors_created;
     UINT64 upload_copy_bytes;
+    UINT64 upload_unchanged_bytes; /* read by the GPU and not uploaded again */
     /* resource traffic */
     UINT pipelines_created, pipelines_rejected, textures_created, buffers_created, views_created, descriptor_copies;
     UINT placed_buffers_made, placed_buffers_reused, view_reuses;

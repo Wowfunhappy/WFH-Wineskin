@@ -559,10 +559,34 @@ static void compressed_texture_destroy(struct gl_compressed_texture *texture)
  * when it executes (cpu_memory_prepare()), once each per execution:
  * "ranges" are the byte ranges uploaded since the device's upload serial was
  * "serial", sorted and disjoint. Memories with a copy are on the device's list
- * and "id" names them for the device's lifetime. */
+ * and "id" names them for the device's lifetime.
+ *
+ * Much of what is read is the same as at the last execution: programs submit
+ * several times a frame and keep meshes that don't change in upload heaps. So
+ * "shadow" keeps what was uploaded, and "blocks" which bytes of each block of
+ * it the GPU copy holds; bytes that are equal to them are not uploaded again
+ * (cpu_memory_upload()). Uploads that a block's record covers come from the
+ * shadow, so that it is what the GPU copy holds also while the program writes
+ * next to the bytes. Whatever else writes the GPU copy drops the record
+ * (cpu_memory_shadow_drop()). */
 struct gl_upload_range
 {
     UINT64 begin, end;
+};
+
+#define GL_UPLOAD_BLOCK_SIZE 4096u
+/* A block that was different this many times in a row is uploaded without a record for the next
+ * GL_UPLOAD_BLOCK_SKIPS times: it holds data that are new each time. */
+#define GL_UPLOAD_BLOCK_MISSES 3
+#define GL_UPLOAD_BLOCK_SKIPS 100
+/* Unchanged bytes between two changed ranges that cost less to upload than a second command. */
+#define GL_UPLOAD_MERGE_SIZE 16384u
+
+struct gl_upload_block
+{
+    /* Bytes [begin, end) of the block are in the shadow and in the GPU copy; none when end is 0. */
+    UINT16 begin, end;
+    BYTE misses, skips;
 };
 struct gl_cpu_memory
 {
@@ -577,6 +601,9 @@ struct gl_cpu_memory
     UINT64 id, serial;
     struct gl_upload_range *ranges;
     SIZE_T range_count, range_capacity;
+    BYTE *shadow;
+    struct gl_upload_block *blocks;
+    BOOL no_shadow;
 };
 
 static HRESULT cpu_memory_init(struct gl_cpu_memory *memory, UINT64 size, BOOL unordered_access)
@@ -615,6 +642,8 @@ static void cpu_memory_cleanup(struct d3d12_gl_device *device, struct gl_cpu_mem
     if (memory->mapped_view) UnmapViewOfFile(memory->data);
     else if (memory->virtual_allocated) VirtualFree(memory->data, 0, MEM_RELEASE);
     free(memory->ranges);
+    free(memory->blocks);
+    if (memory->shadow) VirtualFree(memory->shadow, 0, MEM_RELEASE);
     memset(memory, 0, sizeof(*memory));
 }
 
@@ -658,15 +687,132 @@ static ID3D11Buffer *cpu_memory_buffer(struct d3d12_gl_device *device, struct gl
     return memory->buffer;
 }
 
-static void cpu_memory_upload(struct d3d12_gl_device *device, struct gl_cpu_memory *memory, UINT64 begin, UINT64 end)
+static void cpu_memory_upload_bytes(struct d3d12_gl_device *device, struct gl_cpu_memory *memory,
+        const BYTE *source, UINT64 begin, UINT64 end)
 {
     D3D11_BOX box = {0, 0, 0, 0, 1, 1};
     box.left = begin;
     box.right = end;
     ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)memory->buffer,
-            0, &box, memory->data + (SIZE_T)begin, 0, 0);
+            0, &box, source + (SIZE_T)begin, 0, 0);
     ++d3d12_gl_perf.upload_copies;
     d3d12_gl_perf.upload_copy_bytes += end - begin;
+}
+
+/* The shadow's pages take memory when they are written. */
+static BOOL cpu_memory_shadow_init(struct gl_cpu_memory *memory)
+{
+    SIZE_T block_count = (SIZE_T)((memory->size + GL_UPLOAD_BLOCK_SIZE - 1) / GL_UPLOAD_BLOCK_SIZE);
+
+    if (memory->blocks) return TRUE;
+    if (memory->no_shadow) return FALSE;
+    /* A 32-bit process has no address space to spare for a second copy of large heaps. */
+    if ((sizeof(void *) > 4 || memory->size <= 0x100000)
+            && (memory->shadow = VirtualAlloc(NULL, memory->allocation, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+            && (memory->blocks = calloc(block_count, sizeof(*memory->blocks))))
+        return TRUE;
+    if (memory->shadow) VirtualFree(memory->shadow, 0, MEM_RELEASE);
+    memory->shadow = NULL;
+    memory->no_shadow = TRUE;
+    return FALSE;
+}
+
+/* The GPU copy's bytes [begin, end) were written by something else than cpu_memory_upload(). Caller holds the
+ * device mutex. */
+static void cpu_memory_shadow_drop(struct gl_cpu_memory *memory, UINT64 begin, UINT64 end)
+{
+    UINT64 i;
+
+    if (!memory->blocks) return;
+    end = min(end, memory->size);
+    for (i = begin / GL_UPLOAD_BLOCK_SIZE; i * GL_UPLOAD_BLOCK_SIZE < end; ++i)
+        memory->blocks[i].begin = memory->blocks[i].end = 0;
+}
+
+static BOOL bytes_equal(const BYTE *a, const BYTE *b, SIZE_T size)
+{
+    SIZE_T i, j;
+
+    for (i = 0; i + 64 <= size; i += 64)
+    {
+        UINT64 x[8], y[8], difference = 0;
+
+        memcpy(x, a + i, sizeof(x));
+        memcpy(y, b + i, sizeof(y));
+        for (j = 0; j < ARRAY_SIZE(x); ++j) difference |= x[j] ^ y[j];
+        if (difference) return FALSE;
+    }
+    return !memcmp(a + i, b + i, size - i);
+}
+
+/* Uploads the bytes [begin, end) that are not those the GPU copy holds. Caller holds the device mutex. */
+static void cpu_memory_upload(struct d3d12_gl_device *device, struct gl_cpu_memory *memory, UINT64 begin, UINT64 end)
+{
+    UINT64 pos, next, run_begin = 0, run_end = 0;
+    const BYTE *run_source = NULL;
+
+    if (!cpu_memory_shadow_init(memory))
+    {
+        cpu_memory_upload_bytes(device, memory, memory->data, begin, end);
+        return;
+    }
+    for (pos = begin; pos < end; pos = next)
+    {
+        struct gl_upload_block *block = &memory->blocks[pos / GL_UPLOAD_BLOCK_SIZE];
+        UINT first = pos % GL_UPLOAD_BLOCK_SIZE, last;
+        const BYTE *source = memory->shadow;
+
+        next = min(end, pos - first + GL_UPLOAD_BLOCK_SIZE);
+        last = first + (UINT)(next - pos);
+        if (block->skips)
+        {
+            --block->skips;
+            source = memory->data;
+        }
+        else if (first >= block->begin && last <= block->end
+                && bytes_equal(memory->data + (SIZE_T)pos, memory->shadow + (SIZE_T)pos, (SIZE_T)(next - pos)))
+        {
+            block->misses = 0;
+            d3d12_gl_perf.upload_unchanged_bytes += next - pos;
+            continue;
+        }
+        else if (block->end && ++block->misses >= GL_UPLOAD_BLOCK_MISSES)
+        {
+            /* One more difference after the skips starts them again. */
+            block->misses = GL_UPLOAD_BLOCK_MISSES - 1;
+            block->skips = GL_UPLOAD_BLOCK_SKIPS;
+            block->begin = block->end = 0;
+            source = memory->data;
+        }
+        else
+        {
+            memcpy(memory->shadow + (SIZE_T)pos, memory->data + (SIZE_T)pos, (SIZE_T)(next - pos));
+            if (!block->end || first > block->end || last < block->begin)
+            {
+                block->begin = first;
+                block->end = last;
+            }
+            else
+            {
+                block->begin = min(block->begin, first);
+                block->end = max(block->end, last);
+            }
+        }
+        /* The bytes between two ranges from the shadow are unchanged, so the shadow has them. */
+        if (run_source && (source != run_source || (pos != run_end
+                && (source != memory->shadow || pos - run_end > GL_UPLOAD_MERGE_SIZE))))
+        {
+            cpu_memory_upload_bytes(device, memory, run_source, run_begin, run_end);
+            run_source = NULL;
+        }
+        if (!run_source)
+        {
+            run_source = source;
+            run_begin = pos;
+        }
+        run_end = next;
+    }
+    if (run_source) cpu_memory_upload_bytes(device, memory, run_source, run_begin, run_end);
 }
 
 /* Brings "size" bytes at "offset" of the GPU copy up to date with the CPU's
@@ -763,6 +909,7 @@ static void cpu_memory_write(struct d3d12_gl_device *device, struct gl_cpu_memor
     if (!size) return;
     memmove(memory->data + (SIZE_T)offset, data, (SIZE_T)size);
     if (!memory->buffer) return;
+    cpu_memory_shadow_drop(memory, offset, offset + size);
     box.left = offset;
     box.right = offset + size;
     ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)memory->buffer,
@@ -2770,8 +2917,11 @@ static HRESULT execute_buffer_copy(struct d3d12_gl_device *device, struct gl_res
         box.left = s->buffer_offset + src_offset;
         box.right = box.left + size;
         if (d->memory->buffer)
+        {
+            cpu_memory_shadow_drop(d->memory, d->buffer_offset + dst_offset, d->buffer_offset + dst_offset + size);
             ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)d->memory->buffer,
                     0, d->buffer_offset + dst_offset, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
+        }
         desc.ByteWidth = size;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -3495,6 +3645,7 @@ static void buffer_gpu_written(struct d3d12_gl_device *device, struct gl_resourc
     if (!size) return;
     if (resource->storage) buffer_cache_invalidate(resource->storage, resource->buffer_offset + offset, size);
     if (!resource->cpu || !(memory = resource->memory)->buffer) return;
+    cpu_memory_shadow_drop(memory, resource->buffer_offset + offset, resource->buffer_offset + offset + size);
     /* Only bytes uploaded for this execution can have been read or written
      * by the GPU since; the rest of the copy is older than the CPU memory. */
     if (memory->serial != device->upload_serial) return;
