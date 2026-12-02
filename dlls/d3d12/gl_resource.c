@@ -598,7 +598,11 @@ static void cpu_memory_cleanup(struct d3d12_gl_device *device, struct gl_cpu_mem
         for (cursor = &device->cpu_memories; *cursor; cursor = &(*cursor)->next)
             if (*cursor == memory) { *cursor = memory->next; break; }
     }
-    if (memory->buffer) ID3D11Buffer_Release(memory->buffer);
+    if (memory->buffer)
+    {
+        d3d12_gl_view_cache_purge(device, (ID3D11Resource *)memory->buffer);
+        ID3D11Buffer_Release(memory->buffer);
+    }
     if (memory->mapped_view) UnmapViewOfFile(memory->data);
     else if (memory->virtual_allocated) VirtualFree(memory->data, 0, MEM_RELEASE);
     free(memory->ranges);
@@ -931,6 +935,13 @@ static ULONG STDMETHODCALLTYPE resource_AddRef(ID3D12Resource *iface)
     if (ref == 1 && resource->swapchain) IUnknown_AddRef(resource->swapchain);
     return ref;
 }
+/* Drops the cached views of a Direct3D 11 object whose owner lets it go. */
+static void view_cache_purge(struct d3d12_gl_device *device, ID3D11Resource *target)
+{
+    d3d12_gl_device_lock(device);
+    d3d12_gl_view_cache_purge(device, target);
+    d3d12_gl_device_unlock(device);
+}
 static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
 {
     struct gl_resource *resource = resource_from_iface(iface), **cursor;
@@ -966,8 +977,16 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
             compressed_texture_destroy(resource->compressed);
         }
         if (resource->uav) ID3D11UnorderedAccessView_Release(resource->uav);
-        if (resource->buffer) ID3D11Buffer_Release(resource->buffer);
-        if (resource->texture) ID3D11Resource_Release(resource->texture);
+        if (resource->buffer)
+        {
+            if (!resource->buffer_slot) view_cache_purge(device, (ID3D11Resource *)resource->buffer);
+            ID3D11Buffer_Release(resource->buffer);
+        }
+        if (resource->texture)
+        {
+            if (!resource->texture_slot) view_cache_purge(device, resource->texture);
+            ID3D11Resource_Release(resource->texture);
+        }
         if (resource->heap) memory_heap_release_internal(resource->heap);
         d3d12_gl_private_destroy(iface);
         free(resource);
@@ -3936,7 +3955,7 @@ HRESULT d3d12_gl_srv_acquire(struct d3d12_gl_device *device, ID3D12DescriptorHea
         D3D12_GPU_DESCRIPTOR_HANDLE handle, ID3D11ShaderResourceView **out)
 { return acquire_gpu_descriptor(device, heap, handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, GL_DESCRIPTOR_SRV, (IUnknown **)out); }
 HRESULT d3d12_gl_sampler_acquire(struct d3d12_gl_device *device, ID3D12DescriptorHeap *heap,
-        D3D12_GPU_DESCRIPTOR_HANDLE handle, ID3D11SamplerState **out)
+        D3D12_GPU_DESCRIPTOR_HANDLE handle, struct gl_sampler **out)
 { return acquire_gpu_descriptor(device, heap, handle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, GL_DESCRIPTOR_SAMPLER, (IUnknown **)out); }
 
 static struct d3d12_gl_heap *find_gpu_heap(struct d3d12_gl_device *device, D3D12_GPU_DESCRIPTOR_HANDLE handle,
@@ -4005,6 +4024,31 @@ void d3d12_gl_descriptor_value_cleanup(struct d3d12_gl_descriptor_value *value)
 
 /* The Direct3D 11 buffer that views of a buffer resource use, and the
  * resource's offset in it. Caller holds the device mutex. */
+/* Takes the view of "desc" from the cache, or NULL; back buffers' views aren't cached, so that the swapchain can be
+ * resized. */
+static IUnknown *view_cache_get(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind,
+        const struct gl_resource *resource, ID3D11Resource *target, const void *desc, SIZE_T size, const BYTE *mapping,
+        FLOAT min_lod)
+{
+    IUnknown *view;
+
+    if (resource->swapchain || resource->detached) return NULL;
+    d3d12_gl_device_lock(device);
+    view = d3d12_gl_view_cache_get(device, kind, target, desc, size, mapping, min_lod);
+    d3d12_gl_device_unlock(device);
+    return view;
+}
+
+static void view_cache_put(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind,
+        const struct gl_resource *resource, ID3D11Resource *target, const void *desc, SIZE_T size, const BYTE *mapping,
+        FLOAT min_lod, IUnknown *view)
+{
+    if (resource->swapchain || resource->detached) return;
+    d3d12_gl_device_lock(device);
+    d3d12_gl_view_cache_put(device, kind, target, desc, size, mapping, min_lod, view);
+    d3d12_gl_device_unlock(device);
+}
+
 static HRESULT buffer_view_storage(struct d3d12_gl_device *device, struct gl_resource *resource, BOOL unordered_access,
         ID3D11Buffer **buffer, UINT64 *offset)
 {
@@ -4238,7 +4282,15 @@ HRESULT d3d12_gl_create_rtv(struct d3d12_gl_device *device, ID3D12Resource *ifac
             }
         }
     }
-    if (FAILED(hr = ID3D11Device_CreateRenderTargetView(device->d3d11_device, target, &view_desc, &view)))
+    if ((view = (ID3D11RenderTargetView *)view_cache_get(device, D3D12_GL_VIEW_RTV, resource, target, &view_desc,
+            sizeof(view_desc), NULL, 0.0f))) hr = S_OK;
+    else if (SUCCEEDED(hr = ID3D11Device_CreateRenderTargetView(device->d3d11_device, target, &view_desc, &view)))
+    {
+        ++d3d12_gl_perf.views_created;
+        view_cache_put(device, D3D12_GL_VIEW_RTV, resource, target, &view_desc, sizeof(view_desc), NULL, 0.0f,
+                (IUnknown *)view);
+    }
+    if (FAILED(hr))
     {
         if (SUCCEEDED(ID3D11Resource_QueryInterface(target, &IID_ID3D11Texture2D, (void **)&target_texture)))
         {
@@ -4528,24 +4580,31 @@ HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *device, ID3D12Resource *ifac
         if (FAILED(hr = srv_desc_from_d3d12(resource, desc, &view_desc))) return hr;
         target = resource->texture;
     }
-    ++d3d12_gl_perf.views_created;
-    if (FAILED(hr = ID3D11Device_CreateShaderResourceView(device->d3d11_device, target, &view_desc, &view)))
+    min_lod = desc ? srv_min_lod_clamp(desc) : 0.0f;
+    if (!(view = (ID3D11ShaderResourceView *)view_cache_get(device, D3D12_GL_VIEW_SRV, resource, target, &view_desc,
+            sizeof(view_desc), mapped ? mapping : NULL, min_lod)))
     {
-        WARN("Failed to create a shader resource view: format %u, dimension %u, hr %#lx.\n",
-                view_desc.Format, view_desc.ViewDimension, hr);
-        return hr;
-    }
-    if (mapped && FAILED(hr = ID3D11ShaderResourceView_SetPrivateData(view,
-            &component_mapping_guid, sizeof(mapping), mapping)))
-    {
-        ID3D11ShaderResourceView_Release(view);
-        return hr;
-    }
-    if (desc && (min_lod = srv_min_lod_clamp(desc)) > 0.0f && FAILED(hr = ID3D11ShaderResourceView_SetPrivateData(view,
-            &min_lod_guid, sizeof(min_lod), &min_lod)))
-    {
-        ID3D11ShaderResourceView_Release(view);
-        return hr;
+        ++d3d12_gl_perf.views_created;
+        if (FAILED(hr = ID3D11Device_CreateShaderResourceView(device->d3d11_device, target, &view_desc, &view)))
+        {
+            WARN("Failed to create a shader resource view: format %u, dimension %u, hr %#lx.\n",
+                    view_desc.Format, view_desc.ViewDimension, hr);
+            return hr;
+        }
+        if (mapped && FAILED(hr = ID3D11ShaderResourceView_SetPrivateData(view,
+                &component_mapping_guid, sizeof(mapping), mapping)))
+        {
+            ID3D11ShaderResourceView_Release(view);
+            return hr;
+        }
+        if (min_lod > 0.0f && FAILED(hr = ID3D11ShaderResourceView_SetPrivateData(view,
+                &min_lod_guid, sizeof(min_lod), &min_lod)))
+        {
+            ID3D11ShaderResourceView_Release(view);
+            return hr;
+        }
+        view_cache_put(device, D3D12_GL_VIEW_SRV, resource, target, &view_desc, sizeof(view_desc),
+                mapped ? mapping : NULL, min_lod, (IUnknown *)view);
     }
     value.object = (IUnknown *)view;
     value.resource = iface;
@@ -4689,11 +4748,19 @@ HRESULT d3d12_gl_create_uav(struct d3d12_gl_device *device, ID3D12Resource *ifac
             if (FAILED(hr)) return hr;
         }
     }
-    if (FAILED(hr = ID3D11Device_CreateUnorderedAccessView(device->d3d11_device, target, &view_desc, &view)))
+    /* A view with a counter holds the counter's value, so it belongs to its descriptor. */
+    if (counter || !(view = (ID3D11UnorderedAccessView *)view_cache_get(device, D3D12_GL_VIEW_UAV, resource, target,
+            &view_desc, sizeof(view_desc), NULL, 0.0f)))
     {
-        WARN("Failed to create an unordered access view: format %u, dimension %u, hr %#lx.\n",
-                view_desc.Format, view_desc.ViewDimension, hr);
-        return hr;
+        ++d3d12_gl_perf.views_created;
+        if (FAILED(hr = ID3D11Device_CreateUnorderedAccessView(device->d3d11_device, target, &view_desc, &view)))
+        {
+            WARN("Failed to create an unordered access view: format %u, dimension %u, hr %#lx.\n",
+                    view_desc.Format, view_desc.ViewDimension, hr);
+            return hr;
+        }
+        if (!counter) view_cache_put(device, D3D12_GL_VIEW_UAV, resource, target, &view_desc, sizeof(view_desc), NULL,
+                0.0f, (IUnknown *)view);
     }
     value.object = (IUnknown *)view;
     value.resource = iface;
@@ -4721,7 +4788,7 @@ HRESULT d3d12_gl_create_sampler(struct d3d12_gl_device *device, const D3D12_SAMP
 {
     struct gl_descriptor value = {GL_DESCRIPTOR_SAMPLER};
     D3D11_SAMPLER_DESC sampler_desc;
-    ID3D11SamplerState *sampler;
+    struct gl_sampler *sampler;
     HRESULT hr;
     TRACE("desc %p, destination %#Ix.\n", desc, handle.ptr);
     if (!desc) return E_INVALIDARG;
@@ -4738,10 +4805,10 @@ HRESULT d3d12_gl_create_sampler(struct d3d12_gl_device *device, const D3D12_SAMP
     memcpy(sampler_desc.BorderColor, desc->BorderColor, sizeof(sampler_desc.BorderColor));
     sampler_desc.MinLOD = desc->MinLOD;
     sampler_desc.MaxLOD = desc->MaxLOD;
-    if (FAILED(hr = ID3D11Device_CreateSamplerState(device->d3d11_device, &sampler_desc, &sampler))) return hr;
+    if (FAILED(hr = d3d12_gl_sampler_create(device, &sampler_desc, &sampler))) return hr;
     value.object = (IUnknown *)sampler;
     hr = write_descriptor(device, handle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, &value);
-    ID3D11SamplerState_Release(sampler);
+    d3d12_gl_sampler_release(sampler);
     return hr;
 }
 
@@ -4922,8 +4989,15 @@ HRESULT d3d12_gl_create_dsv(struct d3d12_gl_device *device, ID3D12Resource *ifac
                 && FAILED(hr = texture_view_range(view_desc.Texture2DMSArray.FirstArraySlice,
                 &view_desc.Texture2DMSArray.ArraySize, layers))) return hr;
     }
-    if (FAILED(hr = ID3D11Device_CreateDepthStencilView(device->d3d11_device,
-            resource->texture, &view_desc, &view))) return hr;
+    if (!(view = (ID3D11DepthStencilView *)view_cache_get(device, D3D12_GL_VIEW_DSV, resource, resource->texture,
+            &view_desc, sizeof(view_desc), NULL, 0.0f)))
+    {
+        if (FAILED(hr = ID3D11Device_CreateDepthStencilView(device->d3d11_device,
+                resource->texture, &view_desc, &view))) return hr;
+        ++d3d12_gl_perf.views_created;
+        view_cache_put(device, D3D12_GL_VIEW_DSV, resource, resource->texture, &view_desc, sizeof(view_desc), NULL, 0.0f,
+                (IUnknown *)view);
+    }
     value.object = (IUnknown *)view;
     hr = write_descriptor(device, handle, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, &value);
     ID3D11DepthStencilView_Release(view);
@@ -4968,8 +5042,14 @@ static ULONG STDMETHODCALLTYPE memory_heap_AddRef(ID3D12Heap *iface)
     if (ref == 1) InterlockedIncrement(&heap->internal);
     return ref;
 }
-static void buffer_slot_destroy(struct gl_buffer_slot *slot)
+static void buffer_slot_destroy(struct d3d12_gl_device *device, struct gl_buffer_slot *slot)
 {
+    if (slot->buffer)
+    {
+        d3d12_gl_device_lock(device);
+        d3d12_gl_view_cache_purge(device, (ID3D11Resource *)slot->buffer);
+        d3d12_gl_device_unlock(device);
+    }
     buffer_storage_destroy(slot->storage);
     if (slot->uav) ID3D11UnorderedAccessView_Release(slot->uav);
     if (slot->buffer) ID3D11Buffer_Release(slot->buffer);
@@ -4985,13 +5065,14 @@ static void memory_heap_destroy(struct gl_memory_heap *heap)
     {
         next = slot->next;
         compressed_texture_destroy(slot->compressed);
+        view_cache_purge(device, slot->texture);
         ID3D11Resource_Release(slot->texture);
         free(slot);
     }
     for (buffer_slot = heap->buffers; buffer_slot; buffer_slot = next_buffer_slot)
     {
         next_buffer_slot = buffer_slot->next;
-        buffer_slot_destroy(buffer_slot);
+        buffer_slot_destroy(device, buffer_slot);
     }
     d3d12_gl_device_lock(device);
     cpu_memory_cleanup(device, &heap->memory);
@@ -5172,6 +5253,7 @@ static HRESULT create_placed_texture(struct d3d12_gl_device *device, struct gl_m
         if (slot->users) { previous = &slot->next; continue; }
         *previous = slot->next;
         compressed_texture_destroy(slot->compressed);
+        view_cache_purge(device, slot->texture);
         ID3D11Resource_Release(slot->texture);
         free(slot);
     }
@@ -5236,7 +5318,7 @@ static HRESULT create_placed_buffer(struct d3d12_gl_device *device, struct gl_me
     else if (FAILED(hr = create_gpu_buffer(device, size, unordered_access, &slot->buffer))
             || (unordered_access && FAILED(hr = create_buffer_uav(device, slot->buffer, 0, size, &slot->uav))))
     {
-        buffer_slot_destroy(slot);
+        buffer_slot_destroy(device, slot);
         slot = NULL;
     }
     else
@@ -5267,7 +5349,7 @@ static HRESULT create_placed_buffer(struct d3d12_gl_device *device, struct gl_me
             slot = *oldest;
             *oldest = slot->next;
             heap->unused_buffer_bytes -= slot->size;
-            buffer_slot_destroy(slot);
+            buffer_slot_destroy(device, slot);
         }
     }
     d3d12_gl_device_unlock(device);

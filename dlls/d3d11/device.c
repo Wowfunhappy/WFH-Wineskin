@@ -4392,6 +4392,17 @@ static void STDMETHODCALLTYPE d3d11_frontend_SetOn12Device(IWineD3D11Frontend *i
     wined3d_mutex_unlock();
 }
 
+static void STDMETHODCALLTYPE d3d11_frontend_GetWineD3DDevice(IWineD3D11Frontend *iface,
+        struct wined3d_device **wined3d_device, struct wined3d_device_context **context)
+{
+    struct d3d_device *device = impl_from_IWineD3D11Frontend(iface);
+
+    TRACE("iface %p, wined3d_device %p, context %p.\n", iface, wined3d_device, context);
+
+    *wined3d_device = device->wined3d_device;
+    *context = device->immediate_context.wined3d_context;
+}
+
 static const IWineD3D11FrontendVtbl d3d11_frontend_vtbl =
 {
     d3d11_frontend_QueryInterface,
@@ -4401,6 +4412,7 @@ static const IWineD3D11FrontendVtbl d3d11_frontend_vtbl =
     d3d11_frontend_DepthBoundsSupported,
     d3d11_frontend_SetOn12Device,
     d3d11_frontend_UavShaderStages,
+    d3d11_frontend_GetWineD3DDevice,
 };
 
 /* ID3D11Device methods */

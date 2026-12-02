@@ -9,6 +9,7 @@
 #include "d3d12.h"
 #include "dxgi1_2.h"
 #include "wine/d3d12_gl.h"
+#include "wine/rbtree.h"
 
 struct gl_fence;
 struct gl_queue;
@@ -21,6 +22,8 @@ struct gl_upload_mirrors;
 struct gl_cpu_memory;
 struct gl_wrapped;
 struct gl_resolve;
+struct gl_sampler;
+struct gl_view_cache;
 
 /* A stream-output statistics query between its Begin and End: the draws of its stream add to "data". */
 struct d3d12_gl_so_query
@@ -38,6 +41,11 @@ struct d3d12_gl_device
     UINT so_query_count;
     ID3D11Device *d3d11_device;
     ID3D11DeviceContext *d3d11_context;
+    /* The wined3d device and immediate context under them (IWineD3D11Frontend GetWineD3DDevice()). */
+    struct wined3d_device *wined3d_device;
+    struct wined3d_device_context *wined3d_context;
+    struct wine_rb_tree samplers; /* gl_wined3d.c */
+    struct gl_view_cache *view_cache; /* gl_view_cache.c */
     /* The UAV slots the Direct3D 11 device binds at the output merger and the compute shader (gl_general.c):
      * D3D11_1_UAV_SLOT_COUNT at feature level 11_1, D3D11_PS_CS_UAV_REGISTER_COUNT below it. */
     UINT uav_slot_count;
@@ -158,13 +166,14 @@ struct d3d12_gl_perf
     UINT64 upload_copy_bytes;
     /* resource traffic */
     UINT pipelines_created, pipelines_rejected, textures_created, buffers_created, views_created, descriptor_copies;
-    UINT placed_buffers_made, placed_buffers_reused;
+    UINT placed_buffers_made, placed_buffers_reused, view_reuses;
     UINT texture_uploads, texture_readbacks, buffer_copies, resource_copies;
     UINT64 texture_upload_bytes, buffer_copy_bytes, texture_bytes_created;
     LONGLONG pipeline_create_ticks, pipeline_create_max;
     /* fences */
     UINT signals, signals_completed, pending_max, fence_waits;
     /* general path */
+    UINT general_cb_skips;
     UINT general_binds, general_cb_updates, general_descriptor_reads, general_views_created;
     UINT64 general_cb_bytes;
     LONGLONG general_bind_ticks;
@@ -350,7 +359,7 @@ struct d3d12_gl_general_root
     {
         UINT space, reg;
         D3D12_SHADER_VISIBILITY visibility;
-        ID3D11SamplerState *state;
+        struct gl_sampler *state;
     } *static_samplers;
 };
 /* One Direct3D 11 slot of a stage and where its descriptor comes from. "parameter" is the root parameter
@@ -372,6 +381,10 @@ struct d3d12_gl_general_stage
     UINT cb_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT constant_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     ID3D11Buffer *constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    /* What each constant buffer holds, so that filling it with the same bytes is skipped: its constant_size
+     * bytes, zero from constant_used on. NULL while the contents are not known (filled on the GPU). */
+    BYTE *constant_shadow[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    UINT constant_used[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     /* How many slots of each kind the last binding set. */
     UINT srv_bound, sampler_bound, cb_bound;
 };
@@ -432,6 +445,23 @@ struct d3d12_gl_general_pipeline *d3d12_gl_pipeline_general(ID3D12PipelineState 
 struct d3d12_gl_general_root *d3d12_gl_root_general(ID3D12RootSignature *);
 BOOL d3d12_gl_pipeline_tailored(ID3D12PipelineState *);
 BOOL d3d12_gl_root_tailored(ID3D12RootSignature *);
+
+/* What the frontend creates and binds through wined3d directly (gl_wined3d.c). */
+void d3d12_gl_samplers_init(struct d3d12_gl_device *);
+HRESULT d3d12_gl_sampler_create(struct d3d12_gl_device *, const D3D11_SAMPLER_DESC *, struct gl_sampler **);
+const D3D11_SAMPLER_DESC *d3d12_gl_sampler_desc(const struct gl_sampler *);
+void d3d12_gl_set_samplers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT, struct gl_sampler *const *);
+static inline void d3d12_gl_sampler_release(struct gl_sampler *sampler) { if (sampler) IUnknown_Release((IUnknown *)sampler); }
+
+/* Reused views (gl_view_cache.c). A view has a component mapping and a minimum level of detail of its own; "desc" is its
+ * Direct3D 11 description, every byte of which counts. */
+enum d3d12_gl_view_kind { D3D12_GL_VIEW_SRV, D3D12_GL_VIEW_UAV, D3D12_GL_VIEW_RTV, D3D12_GL_VIEW_DSV };
+IUnknown *d3d12_gl_view_cache_get(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
+        SIZE_T, const BYTE *, FLOAT);
+void d3d12_gl_view_cache_put(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
+        SIZE_T, const BYTE *, FLOAT, IUnknown *);
+void d3d12_gl_view_cache_purge(struct d3d12_gl_device *, ID3D11Resource *);
+void d3d12_gl_view_cache_destroy(struct d3d12_gl_device *);
 
 /* Queries and command signatures (gl_query.c). */
 HRESULT d3d12_gl_query_heap_create(struct d3d12_gl_device *, const D3D12_QUERY_HEAP_DESC *, REFIID, void **);
@@ -545,7 +575,7 @@ HRESULT d3d12_gl_descriptor_handle_validate(struct d3d12_gl_device *, ID3D12Desc
 HRESULT d3d12_gl_srv_acquire(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE,
         ID3D11ShaderResourceView **);
 HRESULT d3d12_gl_sampler_acquire(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE,
-        ID3D11SamplerState **);
+        struct gl_sampler **);
 HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_SHADER_RESOURCE_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
 HRESULT d3d12_gl_create_uav(struct d3d12_gl_device *, ID3D12Resource *, ID3D12Resource *,
@@ -555,7 +585,7 @@ HRESULT d3d12_gl_create_sampler(struct d3d12_gl_device *, const D3D12_SAMPLER_DE
 HRESULT d3d12_gl_copy_descriptors(struct d3d12_gl_device *, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, const UINT *,
         UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, const UINT *, D3D12_DESCRIPTOR_HEAP_TYPE);
 /* What a descriptor in a shader-visible heap holds. "object" is a referenced
- * ID3D11ShaderResourceView, ID3D11UnorderedAccessView or ID3D11SamplerState,
+ * ID3D11ShaderResourceView, ID3D11UnorderedAccessView or struct gl_sampler,
  * NULL for a constant buffer view or a null descriptor. "counter" is a UAV's
  * counter resource (not referenced) or NULL. */
 struct d3d12_gl_descriptor_value
@@ -574,9 +604,10 @@ struct d3d12_gl_descriptor_value
 HRESULT d3d12_gl_descriptor_read(struct d3d12_gl_device *, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE,
         struct d3d12_gl_descriptor_value *);
 void d3d12_gl_descriptor_value_cleanup(struct d3d12_gl_descriptor_value *);
-/* Called before each command list executes: the bytes of CPU-visible memory
- * the list's commands read through Direct3D 11 copies are uploaded once each
- * for the execution, when the commands bind them. */
+/* Called before each ExecuteCommandLists() executes: the bytes of CPU-visible memory
+ * its lists read through Direct3D 11 copies are uploaded once each for the submission,
+ * when the commands bind them. The program may not write memory the GPU may still
+ * read, so it holds still from the call on. */
 void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *);
 BOOL d3d12_gl_buffer_alive(struct d3d12_gl_device *, ID3D12Resource *);
 void d3d12_gl_resource_attach_swapchain(ID3D12Resource *, IUnknown *);

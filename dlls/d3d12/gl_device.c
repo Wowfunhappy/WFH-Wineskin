@@ -86,6 +86,7 @@ static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
     {
         d3d12_gl_signal_worker_stop(device);
         d3d12_gl_run_cache_destroy(device);
+        d3d12_gl_view_cache_destroy(device);
         d3d12_gl_upload_mirrors_destroy(device);
         d3d12_gl_resolve_destroy(device);
         d3d12_gl_wrapped_destroy(device);
@@ -1481,9 +1482,20 @@ HRESULT d3d12_gl_device_create(IUnknown *adapter, D3D_FEATURE_LEVEL level, REFII
             (void **)&device->d3d11_frontend)))
     {
         device->depth_bounds_supported = device->d3d11_frontend->lpVtbl->DepthBoundsSupported(device->d3d11_frontend);
+        device->d3d11_frontend->lpVtbl->GetWineD3DDevice(device->d3d11_frontend, &device->wined3d_device,
+                &device->wined3d_context);
+        d3d12_gl_samplers_init(device);
         device->uav_shader_stages = device->d3d11_frontend->lpVtbl->UavShaderStages(device->d3d11_frontend);
     }
-    else WARN("Direct3D 11 has no frontend entry points.\n");
+    else
+    {
+        WARN("Direct3D 11 has no frontend entry points.\n");
+        ID3D11DeviceContext_Release(device->d3d11_context);
+        ID3D11Device_Release(device->d3d11_device);
+        DeleteCriticalSection(&device->mutex);
+        free(device);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     if (SUCCEEDED(hr = ID3D11Device_QueryInterface(device->d3d11_device, &IID_IDXGIDevice, (void **)&dxgi_device)))
     {
         hr = IDXGIDevice_GetAdapter(dxgi_device, &dxgi_adapter);

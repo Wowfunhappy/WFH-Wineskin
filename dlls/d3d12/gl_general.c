@@ -105,7 +105,7 @@ void d3d12_gl_general_root_destroy(struct d3d12_gl_general_root *root)
     if (!root) return;
     for (i = 0; i < root->parameter_count; ++i) free(root->parameters[i].ranges);
     for (i = 0; i < root->static_sampler_count; ++i)
-        if (root->static_samplers[i].state) ID3D11SamplerState_Release(root->static_samplers[i].state);
+        d3d12_gl_sampler_release(root->static_samplers[i].state);
     free(root->parameters);
     free(root->static_samplers);
     free(root);
@@ -232,8 +232,7 @@ HRESULT d3d12_gl_general_root_create(struct d3d12_gl_device *device, const D3D12
         root->static_samplers[i].space = s->RegisterSpace;
         root->static_samplers[i].visibility = s->ShaderVisibility;
         map_static_sampler(&sampler_desc, s);
-        if (FAILED(hr = ID3D11Device_CreateSamplerState(device->d3d11_device, &sampler_desc,
-                &root->static_samplers[i].state))) goto done;
+        if (FAILED(hr = d3d12_gl_sampler_create(device, &sampler_desc, &root->static_samplers[i].state))) goto done;
         checks[check_count].type = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
         checks[check_count].space = s->RegisterSpace;
         checks[check_count].base = s->ShaderRegister;
@@ -440,7 +439,10 @@ static void stage_cleanup(struct d3d12_gl_general_stage *stage)
     UINT i;
     if (stage->shader) ID3D11DeviceChild_Release(stage->shader);
     for (i = 0; i < ARRAY_SIZE(stage->constant_buffers); ++i)
+    {
         if (stage->constant_buffers[i]) ID3D11Buffer_Release(stage->constant_buffers[i]);
+        free(stage->constant_shadow[i]);
+    }
     free(stage->bindings);
     memset(stage, 0, sizeof(*stage));
 }
@@ -973,34 +975,40 @@ void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct
     d3d12_gl_set_strip_cut(device, pipeline->strip_cut);
 }
 
-static const BYTE zero_constants[D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16];
-
-/* Writes "bytes" bytes of "data" to the start of a pipeline-owned constant buffer of "cb_size" bytes, and zeros
- * after them. Data that fills the buffer goes to it as it is, without a copy. */
-static HRESULT write_constant_buffer(struct d3d12_gl_device *device, ID3D11Buffer *cb, UINT cb_size,
+/* Writes "bytes" bytes of "data" to the start of the stage's constant buffer of a slot, and zeros after them,
+ * unless the buffer holds just that. */
+static HRESULT write_constant_buffer(struct d3d12_gl_device *device, struct d3d12_gl_general_stage *s, UINT slot,
         const void *data, UINT bytes)
 {
-    BYTE *copy;
+    UINT cb_size = s->constant_size[slot], used = s->constant_used[slot];
+    BYTE *shadow = s->constant_shadow[slot];
 
-    if (!bytes) data = zero_constants;
-    else if (bytes < cb_size)
+    if (shadow && used <= bytes && (!bytes || !memcmp(shadow, data, bytes)))
     {
-        if (!(copy = malloc(cb_size))) return E_OUTOFMEMORY;
-        memcpy(copy, data, bytes);
-        memset(copy + bytes, 0, cb_size - bytes);
-        ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, copy, 0, 0);
-        free(copy);
+        ++d3d12_gl_perf.general_cb_skips;
         return S_OK;
     }
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)cb, 0, NULL, data, 0, 0);
+    if (!shadow)
+    {
+        if (!(shadow = calloc(1, cb_size))) return E_OUTOFMEMORY;
+        s->constant_shadow[slot] = shadow;
+        used = 0;
+    }
+    if (bytes) memcpy(shadow, data, bytes);
+    if (used > bytes) memset(shadow + bytes, 0, used - bytes);
+    s->constant_used[slot] = bytes;
+    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)s->constant_buffers[slot],
+            0, NULL, shadow, 0, 0);
     return S_OK;
 }
 
 /* Fills a pipeline-owned constant buffer from GPU memory (or with zeros for a null address). */
-static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buffer *cb, UINT cb_size,
+static HRESULT update_constant_buffer(struct d3d12_gl_device *device, struct d3d12_gl_general_stage *s, UINT slot,
         D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 size)
 {
     struct d3d12_gl_buffer_reference reference = {0};
+    ID3D11Buffer *cb = s->constant_buffers[slot];
+    UINT cb_size = s->constant_size[slot];
     D3D11_BOX box = {0, 0, 0, 0, 1, 1};
     UINT bytes;
     HRESULT hr;
@@ -1008,7 +1016,7 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buff
     if (!address || FAILED(d3d12_gl_buffer_reference_acquire(device, address, &reference)))
     {
         if (address) WARN("Constant buffer address %s is not in a buffer.\n", wine_dbgstr_longlong(address));
-        return write_constant_buffer(device, cb, cb_size, NULL, 0);
+        return write_constant_buffer(device, s, slot, NULL, 0);
     }
     bytes = (UINT)min(min(size, (UINT64)cb_size), reference.size);
     ++d3d12_gl_perf.general_cb_updates;
@@ -1017,12 +1025,14 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buff
             reference.cpu_data ? "CPU" : "GPU", reference.buffer, reference.offset, bytes);
     hr = S_OK;
     if (reference.cpu_data)
-        hr = write_constant_buffer(device, cb, cb_size, reference.cpu_data, bytes);
+        hr = write_constant_buffer(device, s, slot, reference.cpu_data, bytes);
     else if (reference.buffer)
     {
         /* Only the view's bytes are copied: what a shader reads past a view's size is undefined. */
         box.left = (UINT)reference.offset;
         box.right = box.left + bytes;
+        free(s->constant_shadow[slot]);
+        s->constant_shadow[slot] = NULL;
         ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)cb, 0, 0, 0, 0,
                 (ID3D11Resource *)reference.buffer, 0, &box);
     }
@@ -1031,10 +1041,10 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, ID3D11Buff
     return hr;
 }
 
-static HRESULT update_root_constants(struct d3d12_gl_device *device, ID3D11Buffer *cb, UINT cb_size,
+static HRESULT update_root_constants(struct d3d12_gl_device *device, struct d3d12_gl_general_stage *s, UINT slot,
         const UINT *values, UINT count)
 {
-    return write_constant_buffer(device, cb, cb_size, values, min(count * 4, cb_size));
+    return write_constant_buffer(device, s, slot, values, min(count * 4, s->constant_size[slot]));
 }
 
 /* A view of a root SRV or UAV: a buffer from the given address to its end, raw or structured as the shader
@@ -1210,12 +1220,11 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     {
                         d3d12_gl_descriptor_value_cleanup(&value);
                         if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
-                            hr = update_constant_buffer(device, s->constant_buffers[b->slot],
-                                    s->constant_size[b->slot], 0, 0);
+                            hr = update_constant_buffer(device, s, b->slot, 0, 0);
                         continue;
                     }
                     if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
-                        hr = update_constant_buffer(device, s->constant_buffers[b->slot], s->constant_size[b->slot],
+                        hr = update_constant_buffer(device, s, b->slot,
                                 value.cbv_address, value.cbv_size);
                     else if ((object = value.object)) IUnknown_AddRef(object);
                     if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && object)
@@ -1240,11 +1249,11 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                     break;
                 }
                 case D3D12_GL_SOURCE_ROOT_CBV:
-                    hr = update_constant_buffer(device, s->constant_buffers[b->slot], s->constant_size[b->slot],
+                    hr = update_constant_buffer(device, s, b->slot,
                             argument->address, s->constant_size[b->slot]);
                     break;
                 case D3D12_GL_SOURCE_ROOT_CONSTANTS:
-                    hr = update_root_constants(device, s->constant_buffers[b->slot], s->constant_size[b->slot],
+                    hr = update_root_constants(device, s, b->slot,
                             argument->constants, root->parameters[b->parameter].constant_count);
                     break;
                 case D3D12_GL_SOURCE_ROOT_SRV:
@@ -1301,8 +1310,8 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
             if (cb_count) ID3D11DeviceContext_##prefix##SetConstantBuffers(context, 0, cb_count, cbs); \
             if (srv_count) ID3D11DeviceContext_##prefix##SetShaderResources(context, 0, srv_count, \
                     (ID3D11ShaderResourceView *const *)srvs); \
-            if (sampler_count) ID3D11DeviceContext_##prefix##SetSamplers(context, 0, sampler_count, \
-                    (ID3D11SamplerState *const *)samplers); \
+            if (sampler_count) d3d12_gl_set_samplers(device, D3D12_GL_STAGE_##prefix, 0, sampler_count, \
+                    (struct gl_sampler *const *)samplers); \
             break;
             case D3D12_GL_STAGE_VS: BIND(VS)
             case D3D12_GL_STAGE_HS: BIND(HS)

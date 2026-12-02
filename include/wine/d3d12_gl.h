@@ -28,6 +28,9 @@ struct wine_d3d12_gl_depth_bounds
 static const GUID IID_IWineD3D11Frontend =
         {0x6fa00ff0, 0x50db, 0x40fc, {0xa0, 0x0c, 0x85, 0xe1, 0x40, 0x4b, 0x9a, 0x28}};
 
+struct wined3d_device;
+struct wined3d_device_context;
+
 typedef struct IWineD3D11Frontend IWineD3D11Frontend;
 typedef struct IWineD3D11FrontendVtbl
 {
@@ -46,6 +49,9 @@ typedef struct IWineD3D11FrontendVtbl
     /* The graphics stages other than the pixel stage whose shaders' stores and atomics on unordered access
      * views take effect, as a mask of 1u << D3D12_SHADER_VISIBILITY_VERTEX, ... */
     UINT (STDMETHODCALLTYPE *UavShaderStages)(IWineD3D11Frontend *iface);
+    /* The wined3d device, and its immediate context, under the Direct3D 11 device; neither is referenced. */
+    void (STDMETHODCALLTYPE *GetWineD3DDevice)(IWineD3D11Frontend *iface, struct wined3d_device **device,
+            struct wined3d_device_context **context);
 } IWineD3D11FrontendVtbl;
 struct IWineD3D11Frontend
 {

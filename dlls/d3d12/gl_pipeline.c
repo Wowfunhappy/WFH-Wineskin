@@ -1782,7 +1782,7 @@ HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *device, 
     const struct d3d12_gl_vertex_shader_binding *binding;
     struct d3d12_gl_shader_binding source;
     ID3D11ShaderResourceView *views[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
-    ID3D11SamplerState *samplers[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
+    struct gl_sampler *samplers[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
     D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
     D3D12_GPU_DESCRIPTOR_HANDLE handle;
     UINT slot, guard, value, parameter, offset;
@@ -1842,14 +1842,14 @@ HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *device, 
     if (pipeline->vertex_specialization.binding_count || device->vertex_resources_bound)
     {
         ID3D11DeviceContext_VSSetShaderResources(device->d3d11_context, 0, D3D12_GL_MAX_SHADER_BINDINGS, views);
-        ID3D11DeviceContext_VSSetSamplers(device->d3d11_context, 0, D3D12_GL_MAX_SHADER_BINDINGS, samplers);
+        d3d12_gl_set_samplers(device, D3D12_GL_STAGE_VS, 0, D3D12_GL_MAX_SHADER_BINDINGS, samplers);
         device->vertex_resources_bound = !!pipeline->vertex_specialization.binding_count;
     }
 done:
     for (slot = 0; slot < D3D12_GL_MAX_SHADER_BINDINGS; ++slot)
     {
         if (views[slot]) ID3D11ShaderResourceView_Release(views[slot]);
-        if (samplers[slot]) ID3D11SamplerState_Release(samplers[slot]);
+        d3d12_gl_sampler_release(samplers[slot]);
     }
     return hr;
 }

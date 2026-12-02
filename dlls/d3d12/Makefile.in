@@ -15,4 +15,6 @@ SOURCES = \
 	gl_queue.c \
 	gl_resource.c \
 	gl_shader.c \
-	gl_swapchain.c
+	gl_swapchain.c \
+	gl_view_cache.c \
+	gl_wined3d.c

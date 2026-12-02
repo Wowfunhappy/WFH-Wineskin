@@ -89,16 +89,15 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
             p->constant_updates, p->constant_bytes, p->constant_gpu_copies, p->constant_skips, p->texture_bind_skips,
             p->upload_copies, p->upload_copy_bytes, p->upload_mirrors_created);
     TRACE_(d3d12_perf)("  resources: pipelines +%u (rejected %u, %.1f ms, max %.1f), textures +%u (%I64u bytes), buffers +%u"
-            " (placed in GPU heaps: %u made, %u reused), views +%u, descriptor copies %u, texture uploads %u (%I64u bytes),"
-            " readbacks %u, buffer copies %u (%I64u bytes), resource copies %u.\n",
-            p->pipelines_created, p->pipelines_rejected, perf_ms(p->pipeline_create_ticks),
+            " (placed in GPU heaps: %u made, %u reused), views +%u (%u reused), descriptor copies %u, texture uploads %u (%I64u bytes), readbacks %u, buffer copies %u (%I64u bytes),"
+            " resource copies %u.\n", p->pipelines_created, p->pipelines_rejected, perf_ms(p->pipeline_create_ticks),
             perf_ms(p->pipeline_create_max), p->textures_created, p->texture_bytes_created, p->buffers_created,
-            p->placed_buffers_made, p->placed_buffers_reused, p->views_created, p->descriptor_copies,
-            p->texture_uploads, p->texture_upload_bytes, p->texture_readbacks, p->buffer_copies, p->buffer_copy_bytes,
-            p->resource_copies);
-    TRACE_(d3d12_perf)("  general: %u binds %.1f ms, %u constant-buffer updates (%s bytes), %u descriptor reads, %u views made.\n",
+            p->placed_buffers_made, p->placed_buffers_reused, p->views_created, p->view_reuses, p->descriptor_copies, p->texture_uploads, p->texture_upload_bytes, p->texture_readbacks,
+            p->buffer_copies, p->buffer_copy_bytes, p->resource_copies);
+    TRACE_(d3d12_perf)("  general: %u binds %.1f ms, %u constant-buffer updates (%s bytes; %u skipped), %u descriptor reads, %u views made.\n",
             d3d12_gl_perf.general_binds, perf_ms(d3d12_gl_perf.general_bind_ticks), d3d12_gl_perf.general_cb_updates,
-            wine_dbgstr_longlong(d3d12_gl_perf.general_cb_bytes), d3d12_gl_perf.general_descriptor_reads,
+            wine_dbgstr_longlong(d3d12_gl_perf.general_cb_bytes), d3d12_gl_perf.general_cb_skips,
+            d3d12_gl_perf.general_descriptor_reads,
             d3d12_gl_perf.general_views_created);
     {
         UINT k;
@@ -934,7 +933,7 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
         const struct d3d12_gl_root_argument *arguments, const UINT *flat)
 {
     ID3D11ShaderResourceView *srvs[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
-    ID3D11SamplerState *samplers[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
+    struct gl_sampler *samplers[D3D12_GL_MAX_SHADER_BINDINGS] = {NULL};
     struct d3d12_gl_shader_specialization specialization;
     D3D11_SHADER_RESOURCE_VIEW_DESC desc;
     D3D_SRV_DIMENSION dimension;
@@ -974,8 +973,7 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
             if (FAILED(hr = d3d12_gl_sampler_acquire(device, bindings->heaps[1], handles[1], &samplers[slot]))) goto done;
             if (samplers[slot] && (TRACE_ON(d3d12_cmd) || target_dump_frame))
             {
-                D3D11_SAMPLER_DESC sampler_desc;
-                ID3D11SamplerState_GetDesc(samplers[slot], &sampler_desc);
+                D3D11_SAMPLER_DESC sampler_desc = *d3d12_gl_sampler_desc(samplers[slot]);
                 CMD_TRACE("pixel slot %u sampler %p: filter %#x, address %u/%u/%u, LOD %g to %g bias %g, anisotropy %u.\n",
                         slot, samplers[slot], sampler_desc.Filter, sampler_desc.AddressU, sampler_desc.AddressV,
                         sampler_desc.AddressW, sampler_desc.MinLOD, sampler_desc.MaxLOD, sampler_desc.MipLODBias,
@@ -990,7 +988,7 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
     else
     {
         ID3D11DeviceContext_PSSetShaderResources(device->d3d11_context, 0, D3D12_GL_MAX_SHADER_BINDINGS, srvs);
-        ID3D11DeviceContext_PSSetSamplers(device->d3d11_context, 0, D3D12_GL_MAX_SHADER_BINDINGS, samplers);
+        d3d12_gl_set_samplers(device, D3D12_GL_STAGE_PS, 0, D3D12_GL_MAX_SHADER_BINDINGS, samplers);
         memcpy(device->pixel_views, srvs, sizeof(device->pixel_views));
         memcpy(device->pixel_samplers, samplers, sizeof(device->pixel_samplers));
         device->pixel_resources_known = TRUE;
@@ -999,7 +997,7 @@ static HRESULT graphics_tables_bind_values(struct d3d12_gl_device *device, ID3D1
 done:
     for (slot = 0; slot < D3D12_GL_MAX_SHADER_BINDINGS; ++slot)
     {
-        if (samplers[slot]) ID3D11SamplerState_Release(samplers[slot]);
+        d3d12_gl_sampler_release(samplers[slot]);
         if (srvs[slot]) ID3D11ShaderResourceView_Release(srvs[slot]);
     }
     return hr;
@@ -2624,7 +2622,6 @@ static HRESULT list_execute_general(struct gl_list *list)
     ID3D11DeviceContext_QueryInterface(e->context, &IID_ID3D11DeviceContext1, (void **)&e->context1);
     d3d12_gl_clear_state(device);
     device->vertex_resources_bound = device->pixel_resources_known = FALSE;
-    d3d12_gl_sync_upload_heaps(device);
     hr = general_run(e, list->commands);
     for (i = 0; i < e->copies.count; ++i) ID3D11Buffer_Release(e->copies.entries[i].buffer);
     if (e->context1) ID3D11DeviceContext1_Release(e->context1);
@@ -2966,7 +2963,6 @@ static HRESULT list_execute(struct gl_list *list)
     LONGLONG scan_start = d3d12_gl_perf_ticks();
     if (list->general) return list_execute_general(list);
     CMD_TRACE("executing list %p.\n", list);
-    d3d12_gl_sync_upload_heaps(list->device);
     list_scan_upload_extents(list, &copies);
     d3d12_gl_perf.scan_ticks += d3d12_gl_perf_ticks() - scan_start;
     ++d3d12_gl_perf.lists;
@@ -3390,6 +3386,7 @@ static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
     {
         HRESULT hr;
         application_state = d3d12_gl_on12_enter(object->device);
+        d3d12_gl_sync_upload_heaps(object->device);
         for (i = 0; i < command_list_count; ++i)
         {
             /* A list without commands executes as nothing. */
