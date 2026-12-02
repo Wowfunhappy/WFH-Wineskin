@@ -948,6 +948,7 @@ struct wined3d_context_gl
     unsigned int free_pipeline_statistics_query_count;
 
     GLuint blit_vbo;
+    GLuint dummy_array_vbo; /* WINESKIN: see wined3d_context_gl_draw_primitive_arrays() */
     unsigned int restart_index_size; /* WINESKIN: see wined3d_context_gl_set_restart_index() */
 
     unsigned int tex_unit_map[WINED3D_MAX_COMBINED_SAMPLERS];
