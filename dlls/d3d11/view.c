@@ -1222,7 +1222,7 @@ static void wined3d_depth_stencil_view_desc_from_d3d11(struct wined3d_view_desc 
             break;
 
         case D3D11_DSV_DIMENSION_TEXTURE1DARRAY:
-            wined3d_desc->flags = WINED3D_VIEW_TEXTURE_ARRAY;
+            wined3d_desc->flags |= WINED3D_VIEW_TEXTURE_ARRAY; /* WINESKIN: beside the read-only flags */
             wined3d_desc->u.texture.level_idx = desc->Texture1DArray.MipSlice;
             wined3d_desc->u.texture.layer_idx = desc->Texture1DArray.FirstArraySlice;
             wined3d_desc->u.texture.layer_count = desc->Texture1DArray.ArraySize;
@@ -1235,7 +1235,7 @@ static void wined3d_depth_stencil_view_desc_from_d3d11(struct wined3d_view_desc 
             break;
 
         case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
-            wined3d_desc->flags = WINED3D_VIEW_TEXTURE_ARRAY;
+            wined3d_desc->flags |= WINED3D_VIEW_TEXTURE_ARRAY; /* WINESKIN: beside the read-only flags */
             wined3d_desc->u.texture.level_idx = desc->Texture2DArray.MipSlice;
             wined3d_desc->u.texture.layer_idx = desc->Texture2DArray.FirstArraySlice;
             wined3d_desc->u.texture.layer_count = desc->Texture2DArray.ArraySize;
@@ -1248,7 +1248,7 @@ static void wined3d_depth_stencil_view_desc_from_d3d11(struct wined3d_view_desc 
             break;
 
         case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
-            wined3d_desc->flags = WINED3D_VIEW_TEXTURE_ARRAY;
+            wined3d_desc->flags |= WINED3D_VIEW_TEXTURE_ARRAY; /* WINESKIN: beside the read-only flags */
             wined3d_desc->u.texture.level_idx = 0;
             wined3d_desc->u.texture.layer_idx = desc->Texture2DMSArray.FirstArraySlice;
             wined3d_desc->u.texture.layer_count = desc->Texture2DMSArray.ArraySize;
