@@ -85,6 +85,7 @@ static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
     if (!refcount)
     {
         d3d12_gl_signal_worker_stop(device);
+        if (device->new_query) ID3D11Query_Release(device->new_query);
         d3d12_gl_run_cache_destroy(device);
         d3d12_gl_index_cache_destroy(device);
         d3d12_gl_view_cache_destroy(device);

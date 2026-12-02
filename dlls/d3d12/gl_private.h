@@ -84,6 +84,10 @@ struct d3d12_gl_device
     struct gl_run_cache *run_cache;
     struct gl_index_cache *index_cache; /* gl_index.c */
     struct gl_signal_worker *signal_worker;
+    /* Pipelines drawn with for the first time: by the submission that executes, and by earlier ones that "new_query"
+     * has not seen the end of (new_pipelines_wait()). */
+    UINT new_pipelines, new_pending;
+    ID3D11Query *new_query;
     struct gl_upload_mirrors *upload_mirrors;
     /* What the executing command list has bound natively, so that binding the
      * same views again is skipped. Not references: a bound view stays alive. */
@@ -466,6 +470,8 @@ struct d3d12_gl_general_pipeline
     struct gl_general_source *source;
     struct d3d12_gl_general_pipeline *elements;
     BOOL elements_tried;
+    /* A draw has used it (d3d12_gl_device.new_pipelines). */
+    BOOL drawn;
 };
 struct d3d12_gl_general_argument
 {

@@ -1446,6 +1446,7 @@ HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *device, ID3D12PipelineSta
     {
         pipeline->used = TRUE;
         ++d3d12_gl_perf.pipeline_first_uses;
+        if (!pipeline->cs) ++device->new_pipelines;
     }
     if (pipeline->cs)
     {

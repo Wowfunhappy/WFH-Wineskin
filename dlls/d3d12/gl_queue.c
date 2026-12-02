@@ -2320,6 +2320,11 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         d3d12_gl_index_draw_cleanup(&draw);
         return hr;
     }
+    if (!pipeline->drawn)
+    {
+        pipeline->drawn = TRUE;
+        ++e->device->new_pipelines;
+    }
     if (d3d12_gl_index_varies(pipeline->index) && !indirect)
     {
         hr = d3d12_gl_index_draw(e->device, pipeline, d3d12_gl_root_general(e->roots[0]), &e->arguments[0], &draw, rtvs,
@@ -3390,6 +3395,57 @@ static void STDMETHODCALLTYPE queue_CopyTileMappings(ID3D12CommandQueue *This,
     FIXME("Unsupported queue operation CopyTileMappings.\n");
 }
 
+/* Direct3D 12 drivers compile a pipeline when it is created. Here OpenGL generates its code at the first draw, on
+ * the command stream's side, in the middle of the work a fence stands for, 20 to 50 ms for a pipeline on a first launch:
+ * Unity gives up on a fence after 3 seconds, and The Gardens Between uses 283 new pipelines in one frame. So a
+ * submission that brings the pipelines drawn with for the first time, and not yet known to have run, to
+ * NEW_PIPELINES_WAIT or more waits until they have. The time passes in ExecuteCommandLists(), which has no limit, and
+ * the fences after it are soon reached. Fewer cost no wait: the stream runs them beside the application.
+ * WINESKIN_D3D12_NO_PIPELINE_WAIT=1 turns it off. */
+#define NEW_PIPELINES_WAIT 32
+
+/* Caller holds the device lock, after a submission's commands. */
+static void new_pipelines_mark(struct d3d12_gl_device *device)
+{
+    static const D3D11_QUERY_DESC desc = {D3D11_QUERY_EVENT, 0};
+
+    if (!device->new_pipelines) return;
+    if (!device->new_query && FAILED(ID3D11Device_CreateQuery(device->d3d11_device, &desc, &device->new_query)))
+        device->new_query = NULL;
+    else
+    {
+        device->new_pending += device->new_pipelines;
+        ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)device->new_query);
+    }
+    device->new_pipelines = 0;
+}
+
+/* Called without the device lock on the application's thread. */
+static void new_pipelines_wait(struct d3d12_gl_device *device)
+{
+    static LONG state; /* 1 on, 2 off */
+    DWORD start = GetTickCount();
+    UINT pending, waited = 0;
+    char value[8];
+
+    if (!state)
+        state = GetEnvironmentVariableA("WINESKIN_D3D12_NO_PIPELINE_WAIT", value, sizeof(value)) == 1 && *value == '1' ? 2 : 1;
+    if (state == 2 || !ReadNoFence((LONG *)&device->new_pending)) return;
+    for (;;)
+    {
+        d3d12_gl_device_lock(device);
+        if (device->new_pending && ID3D11DeviceContext_GetData(device->d3d11_context,
+                (ID3D11Asynchronous *)device->new_query, NULL, 0, 0) != S_FALSE) device->new_pending = 0;
+        pending = device->new_pending;
+        d3d12_gl_device_unlock(device);
+        waited = max(waited, pending);
+        if (pending < NEW_PIPELINES_WAIT || GetTickCount() - start > 60000) break;
+        Sleep(1);
+    }
+    if (waited >= NEW_PIPELINES_WAIT)
+        TRACE_(d3d12_perf)("waited %lu ms for %u new pipelines.\n", GetTickCount() - start, waited);
+}
+
 static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
         ID3D12CommandList *const *command_lists)
 {
@@ -3447,6 +3503,7 @@ static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
                 break;
             }
         }
+        new_pipelines_mark(object->device);
         d3d12_gl_on12_leave(object->device, application_state);
     }
     elapsed = d3d12_gl_perf_ticks() - execute_start;
@@ -3825,6 +3882,7 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
             d3d12_gl_device_mark_removed(object->device, E_OUTOFMEMORY);
     }
     d3d12_gl_device_unlock(object->device);
+    new_pipelines_wait(object->device);
 }
 
 static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This,
