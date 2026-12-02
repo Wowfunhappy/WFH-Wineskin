@@ -465,9 +465,10 @@ struct wined3d_bo_gl
     uint64_t command_fence_id;
     bool gl_stale; /* WINESKIN: the OpenGL buffer is older than the current copy, see cb_uniforms_gl.c */
     /* WINESKIN: the command fence of the last draw whose shaders may store to the buffer object through the
-     * NVIDIA fast path (nv_fastpath.c, view.c). The driver sees such a draw only read the buffer, so it
-     * orders no later transfer from the buffer after the draw's stores; such a transfer waits for this
-     * fence (wined3d_context_gl_copy_bo_address()). */
+     * NVIDIA fast path (nv_fastpath.c, view.c); 0 when there was none. The driver sees such a draw only read the
+     * buffer: it orders no later transfer from the buffer after the draw's stores, and it may serve a read to the
+     * CPU from a copy of the buffer that is older than them. A transfer on the GPU is ordered by a barrier, a read to
+     * the CPU goes through a buffer the driver knows to be written (wined3d_context_gl_copy_bo_address()). */
     uint64_t nvfp_fence_id;
     /* WINESKIN: the buffer object's storage was used on the GPU, which makes its
      * GPU resource, before the fast path looked up its address (view.c,

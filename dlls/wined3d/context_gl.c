@@ -3113,18 +3113,51 @@ void wined3d_context_gl_flush_bo_address(struct wined3d_context_gl *context_gl,
     flush_bo_ranges(context_gl, data, 1, &range);
 }
 
-/* WINESKIN: waits for the last draw that may have stored to "bo" through the
- * NVIDIA fast path (wined3d_bo_gl.nvfp_fence_id) to complete. */
-static void wined3d_context_gl_wait_nvfp_bo(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo)
+/* WINESKIN: the last draw that may have stored to "bo" through the NVIDIA fast path (wined3d_bo_gl.nvfp_fence_id)
+ * has not completed. */
+static bool wined3d_bo_gl_nvfp_pending(const struct wined3d_context_gl *context_gl, const struct wined3d_bo_gl *bo)
 {
+    const struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
+
+    return bo->nvfp_fence_id && bo->nvfp_fence_id > device_gl->completed_fence_id && context_gl->c.d3d_info->fences;
+}
+
+/* WINESKIN: orders a transfer on the GPU from "bo" after the stores the NVIDIA fast path has in flight to it. A texture
+ * barrier does it on the GPU; without one the CPU waits for them. */
+static void wined3d_context_gl_order_nvfp_bo(struct wined3d_context_gl *context_gl, const struct wined3d_bo_gl *bo)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
 
-    if (!bo->nvfp_fence_id || bo->nvfp_fence_id <= device_gl->completed_fence_id
-            || !context_gl->c.d3d_info->fences)
+    if (!wined3d_bo_gl_nvfp_pending(context_gl, bo))
         return;
+    if (gl_info->supported[NV_TEXTURE_BARRIER])
+    {
+        GL_EXTCALL(glTextureBarrierNV());
+        return;
+    }
     if (bo->nvfp_fence_id == device_gl->current_fence_id)
         wined3d_context_gl_submit_command_fence(context_gl);
     wined3d_context_gl_wait_command_fence(context_gl, bo->nvfp_fence_id);
+}
+
+/* WINESKIN: reads a range of a buffer object the NVIDIA fast path has stored to. OpenGL does not know of these stores and
+ * can return an older copy of the buffer it keeps on the CPU, so the range is copied on the GPU into a buffer of its own
+ * first, which OpenGL knows to have been written. */
+static void wined3d_context_gl_read_nvfp_bo(struct wined3d_context_gl *context_gl, const struct wined3d_bo_gl *bo,
+        size_t offset, size_t size, void *data)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLuint copy;
+
+    GL_EXTCALL(glGenBuffers(1, &copy));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, bo->id));
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, copy));
+    GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, size, NULL, GL_STREAM_READ));
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, 0, size));
+    GL_EXTCALL(glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, size, data));
+    GL_EXTCALL(glDeleteBuffers(1, &copy));
+    checkGLcall("fast path buffer read");
 }
 
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
@@ -3149,7 +3182,7 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
     if (src_bo) /* WINESKIN: cb_uniforms_gl.c */
         wined3d_bo_gl_update_stale(context_gl, src_bo);
     if (src_bo) /* WINESKIN: see wined3d_bo_gl.nvfp_fence_id */
-        wined3d_context_gl_wait_nvfp_bo(context_gl, src_bo);
+        wined3d_context_gl_order_nvfp_bo(context_gl, src_bo);
     if (dst_bo) /* WINESKIN: see struct wined3d_bo */
     {
         ++dst_bo->b.content_serial;
@@ -3189,6 +3222,12 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
             wined3d_context_gl_unmap_bo_address(context_gl, dst, range_count, ranges);
             wined3d_context_gl_unmap_bo_address(context_gl, src, 0, NULL);
         }
+    }
+    else if (!dst_bo && src_bo && src_bo->nvfp_fence_id && gl_info->supported[ARB_COPY_BUFFER]) /* WINESKIN */
+    {
+        for (i = 0; i < range_count; ++i)
+            wined3d_context_gl_read_nvfp_bo(context_gl, src_bo, src_bo->b.buffer_offset + (uintptr_t)src->addr
+                    + ranges[i].offset, ranges[i].size, dst->addr + ranges[i].offset);
     }
     else if (!dst_bo && src_bo)
     {
