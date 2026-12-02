@@ -633,6 +633,350 @@ void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *device, ID3D11Buffer *c
     wined3d_device_context_set_stream_outputs(device->wined3d_context, outputs);
 }
 
+/* Buffer contents. Direct3D 11 buffers are the arguments; only their wined3d buffers are used. */
+
+/* Writes "bytes" bytes at "offset", or the whole buffer (D3D12_GL_WHOLE_BUFFER). */
+void d3d12_gl_buffer_update(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset, UINT bytes, const void *data)
+{
+    struct wined3d_buffer *wined3d_buffer = d3d12_gl_wined3d_buffer(device, buffer);
+    struct wined3d_box box;
+
+    if (!bytes) return;
+    if (bytes != D3D12_GL_WHOLE_BUFFER) wined3d_box_set(&box, offset, 0, offset + bytes, 1, 0, 1);
+    wined3d_device_context_update_sub_resource(device->wined3d_context, wined3d_buffer_get_resource(wined3d_buffer), 0,
+            bytes == D3D12_GL_WHOLE_BUFFER ? NULL : &box, data, 0, 0, 0);
+}
+
+void d3d12_gl_buffer_copy(struct d3d12_gl_device *device, ID3D11Buffer *dst, UINT dst_offset, ID3D11Buffer *src, UINT src_offset,
+        UINT bytes)
+{
+    struct wined3d_buffer *wined3d_dst = d3d12_gl_wined3d_buffer(device, dst), *wined3d_src = d3d12_gl_wined3d_buffer(device, src);
+    struct wined3d_box box;
+
+    wined3d_box_set(&box, src_offset, 0, src_offset + bytes, 1, 0, 1);
+    wined3d_device_context_copy_sub_resource_region(device->wined3d_context, wined3d_buffer_get_resource(wined3d_dst), 0,
+            dst_offset, 0, 0, wined3d_buffer_get_resource(wined3d_src), 0, &box, 0);
+}
+
+/* Shaders. wined3d counts their references itself. */
+
+static HRESULT validate_stream_output_entries(const D3D12_SO_DECLARATION_ENTRY *entries, unsigned int entry_count,
+        const unsigned int *buffer_strides, unsigned int buffer_stride_count)
+{
+    unsigned int i, j;
+
+    for (i = 0; i < entry_count; ++i)
+    {
+        const D3D12_SO_DECLARATION_ENTRY *e = &entries[i];
+
+        TRACE("Stream: %u, semantic: %s, semantic idx: %u, start component: %u, "
+                "component count %u, output slot %u.\n",
+                e->Stream, debugstr_a(e->SemanticName), e->SemanticIndex,
+                e->StartComponent, e->ComponentCount, e->OutputSlot);
+
+        if (e->Stream >= D3D12_SO_STREAM_COUNT)
+        {
+            WARN("Invalid stream %u.\n", e->Stream);
+            return E_INVALIDARG;
+        }
+        /* Each output slot takes the elements of one stream. */
+        for (j = 0; j < i; ++j)
+        {
+            if (entries[j].OutputSlot == e->OutputSlot && entries[j].Stream != e->Stream)
+            {
+                WARN("Output slot %u takes streams %u and %u.\n", e->OutputSlot, entries[j].Stream, e->Stream);
+                return E_INVALIDARG;
+            }
+        }
+        if (e->OutputSlot >= D3D12_SO_BUFFER_SLOT_COUNT)
+        {
+            WARN("Invalid output slot %u.\n", e->OutputSlot);
+            return E_INVALIDARG;
+        }
+
+        if (!e->SemanticName)
+        {
+            if (e->SemanticIndex)
+            {
+                WARN("Invalid semantic idx %u for stream output gap.\n", e->SemanticIndex);
+                return E_INVALIDARG;
+            }
+            if (e->StartComponent || !e->ComponentCount)
+            {
+                WARN("Invalid stream output gap %u-%u.\n", e->StartComponent, e->ComponentCount);
+                return E_INVALIDARG;
+            }
+        }
+        else
+        {
+            if (e->StartComponent > 3 || e->ComponentCount > 4 || !e->ComponentCount
+                    || e->StartComponent + e->ComponentCount > 4)
+            {
+                WARN("Invalid component range %u-%u.\n", e->StartComponent, e->ComponentCount);
+                return E_INVALIDARG;
+            }
+        }
+    }
+
+    for (i = 0; i < entry_count; ++i)
+    {
+        const D3D12_SO_DECLARATION_ENTRY *e1 = &entries[i];
+        if (!e1->SemanticName) /* gap */
+            continue;
+
+        for (j = i + 1; j < entry_count; ++j)
+        {
+            const D3D12_SO_DECLARATION_ENTRY *e2 = &entries[j];
+            if (!e2->SemanticName) /* gap */
+                continue;
+
+            if (e1->Stream == e2->Stream
+                    && !stricmp(e1->SemanticName, e2->SemanticName)
+                    && e1->SemanticIndex == e2->SemanticIndex
+                    && e1->StartComponent < e2->StartComponent + e2->ComponentCount
+                    && e1->StartComponent + e1->ComponentCount > e2->StartComponent)
+            {
+                WARN("Stream output elements %u and %u overlap.\n", i, j);
+                return E_INVALIDARG;
+            }
+        }
+    }
+
+    for (i = 0; i < D3D12_SO_STREAM_COUNT; ++i)
+    {
+        unsigned int current_stride[D3D12_SO_BUFFER_SLOT_COUNT] = {0};
+        unsigned int element_count[D3D12_SO_BUFFER_SLOT_COUNT] = {0};
+        unsigned int gap_count[D3D12_SO_BUFFER_SLOT_COUNT] = {0};
+
+        for (j = 0; j < entry_count; ++j)
+        {
+            const D3D12_SO_DECLARATION_ENTRY *e = &entries[j];
+
+            if (e->Stream != i)
+                continue;
+            current_stride[e->OutputSlot] += 4 * e->ComponentCount;
+            ++element_count[e->OutputSlot];
+            if (!e->SemanticName)
+                ++gap_count[e->OutputSlot];
+        }
+
+        for (j = 0; j < D3D12_SO_BUFFER_SLOT_COUNT; ++j)
+        {
+            if (!element_count[j])
+                continue;
+            if (element_count[j] == gap_count[j])
+            {
+                WARN("Stream %u, output slot %u contains only gaps.\n", i, j);
+                return E_INVALIDARG;
+            }
+            if (buffer_stride_count)
+            {
+                if (buffer_stride_count <= j)
+                {
+                    WARN("Buffer strides are required for all buffer slots.\n");
+                    return E_INVALIDARG;
+                }
+                if (buffer_strides[j] < current_stride[j] || buffer_strides[j] % 4)
+                {
+                    WARN("Invalid stride %u for buffer slot %u.\n", buffer_strides[j], j);
+                    return E_INVALIDARG;
+                }
+            }
+        }
+    }
+
+    return S_OK;
+}
+
+/* "so" for a geometry shader that streams out. The bytecode of a vertex or domain shader makes a geometry shader that passes
+ * its outputs through. */
+HRESULT d3d12_gl_shader_create(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, const void *code, SIZE_T size,
+        const D3D12_STREAM_OUTPUT_DESC *so, struct wined3d_shader **shader)
+{
+    struct wined3d_stream_output_desc so_desc = {0};
+    struct wined3d_shader_desc desc = {code, size};
+    HRESULT hr;
+    UINT i;
+
+    if (so)
+    {
+        if (!so->NumEntries || so->NumEntries > D3D12_SO_STREAM_COUNT * D3D12_SO_OUTPUT_COMPONENT_COUNT
+                || (so->RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM && so->RasterizedStream >= D3D12_SO_STREAM_COUNT))
+        {
+            WARN("Invalid stream output of %u entries, rasterized stream %u.\n", so->NumEntries, so->RasterizedStream);
+            return E_INVALIDARG;
+        }
+        if (FAILED(hr = validate_stream_output_entries(so->pSODeclaration, so->NumEntries, so->pBufferStrides, so->NumStrides)))
+            return hr;
+        so_desc.elements = (const struct wined3d_stream_output_element *)so->pSODeclaration;
+        so_desc.element_count = so->NumEntries;
+        for (i = 0; i < min(so->NumStrides, ARRAY_SIZE(so_desc.buffer_strides)); ++i)
+            so_desc.buffer_strides[i] = so->pBufferStrides[i];
+        so_desc.buffer_stride_count = so->NumStrides;
+        so_desc.rasterizer_stream_idx = so->RasterizedStream;
+    }
+    wined3d_mutex_lock();
+    switch (stage)
+    {
+        case D3D12_GL_STAGE_VS:
+            hr = wined3d_shader_create_vs(device->wined3d_device, &desc, NULL, &gl_wined3d_parent_ops, shader);
+            break;
+        case D3D12_GL_STAGE_HS:
+            hr = wined3d_shader_create_hs(device->wined3d_device, &desc, NULL, &gl_wined3d_parent_ops, shader);
+            break;
+        case D3D12_GL_STAGE_DS:
+            hr = wined3d_shader_create_ds(device->wined3d_device, &desc, NULL, &gl_wined3d_parent_ops, shader);
+            break;
+        case D3D12_GL_STAGE_GS:
+            hr = wined3d_shader_create_gs(device->wined3d_device, &desc, so ? &so_desc : NULL, NULL, &gl_wined3d_parent_ops, shader);
+            break;
+        case D3D12_GL_STAGE_PS:
+            hr = wined3d_shader_create_ps(device->wined3d_device, &desc, NULL, &gl_wined3d_parent_ops, shader);
+            break;
+        case D3D12_GL_STAGE_CS:
+            hr = wined3d_shader_create_cs(device->wined3d_device, &desc, NULL, &gl_wined3d_parent_ops, shader);
+            break;
+        default:
+            hr = E_INVALIDARG;
+            break;
+    }
+    wined3d_mutex_unlock();
+    if (FAILED(hr)) WARN("Failed to create a shader of stage %u, hr %#lx.\n", stage, hr);
+    return FAILED(hr) ? E_INVALIDARG : S_OK;
+}
+
+void d3d12_gl_set_shader(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, struct wined3d_shader *shader)
+{
+    wined3d_device_context_set_shader(device->wined3d_context, wined3d_stage_type(stage), shader);
+}
+
+/* Copies, uploads and maps of any resource. Direct3D 11 resources are the arguments; only their wined3d resources are used. */
+
+static struct wined3d_resource *wined3d_resource_of(struct d3d12_gl_device *device, ID3D11Resource *resource)
+{
+    return device->d3d11_frontend->lpVtbl->GetWineD3DResource(device->d3d11_frontend, resource);
+}
+
+static const struct wined3d_box *wined3d_box_of(const D3D11_BOX *box, struct wined3d_box *out)
+{
+    if (!box) return NULL;
+    wined3d_box_set(out, box->left, box->top, box->right, box->bottom, box->front, box->back);
+    return out;
+}
+
+void d3d12_gl_copy_region(struct d3d12_gl_device *device, ID3D11Resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
+        ID3D11Resource *src, UINT src_sub, const D3D11_BOX *box)
+{
+    struct wined3d_box wined3d_box;
+
+    wined3d_device_context_copy_sub_resource_region(device->wined3d_context, wined3d_resource_of(device, dst), dst_sub, x, y, z,
+            wined3d_resource_of(device, src), src_sub, wined3d_box_of(box, &wined3d_box), 0);
+}
+
+void d3d12_gl_copy_whole(struct d3d12_gl_device *device, ID3D11Resource *dst, ID3D11Resource *src)
+{
+    wined3d_device_context_copy_resource(device->wined3d_context, wined3d_resource_of(device, dst), wined3d_resource_of(device, src));
+}
+
+void d3d12_gl_resolve(struct d3d12_gl_device *device, ID3D11Resource *dst, UINT dst_sub, ID3D11Resource *src, UINT src_sub,
+        DXGI_FORMAT format)
+{
+    wined3d_device_context_resolve_sub_resource(device->wined3d_context, wined3d_resource_of(device, dst), dst_sub,
+            wined3d_resource_of(device, src), src_sub, WINED3D_BLT_RAW, d3d12_gl_wined3d_format(format));
+}
+
+void d3d12_gl_update_texture(struct d3d12_gl_device *device, ID3D11Resource *resource, UINT sub, const D3D11_BOX *box,
+        const void *data, UINT64 row_pitch, UINT64 slice_pitch)
+{
+    struct wined3d_box wined3d_box;
+
+    wined3d_device_context_update_sub_resource(device->wined3d_context, wined3d_resource_of(device, resource), sub,
+            wined3d_box_of(box, &wined3d_box), data, row_pitch, slice_pitch, 0);
+}
+
+/* Reads a staging resource. */
+HRESULT d3d12_gl_map_read(struct d3d12_gl_device *device, ID3D11Resource *resource, UINT sub, D3D11_MAPPED_SUBRESOURCE *mapped)
+{
+    struct wined3d_map_desc desc;
+    HRESULT hr;
+
+    memset(mapped, 0, sizeof(*mapped));
+    if (SUCCEEDED(hr = wined3d_device_context_map(device->wined3d_context, wined3d_resource_of(device, resource), sub, &desc, NULL,
+            WINED3D_MAP_READ)))
+    {
+        mapped->pData = desc.data;
+        mapped->RowPitch = desc.row_pitch;
+        mapped->DepthPitch = desc.slice_pitch;
+    }
+    return hr;
+}
+
+void d3d12_gl_unmap(struct d3d12_gl_device *device, ID3D11Resource *resource, UINT sub)
+{
+    wined3d_device_context_unmap(device->wined3d_context, wined3d_resource_of(device, resource), sub);
+}
+
+void d3d12_gl_flush(struct d3d12_gl_device *device)
+{
+    wined3d_device_context_flush(device->wined3d_context);
+}
+
+/* Queries. wined3d counts their references itself. */
+
+HRESULT d3d12_gl_wined3d_query_create(struct d3d12_gl_device *device, enum wined3d_query_type type, struct wined3d_query **query)
+{
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    hr = wined3d_query_create(device->wined3d_device, type, NULL, &gl_wined3d_parent_ops, query);
+    wined3d_mutex_unlock();
+    return hr;
+}
+
+void d3d12_gl_wined3d_query_issue(struct d3d12_gl_device *device, struct wined3d_query *query, UINT flags)
+{
+    wined3d_device_context_issue_query(device->wined3d_context, query, flags);
+}
+
+/* S_FALSE while the query isn't complete. "data_size" is the size of the query's data, or 0 to only ask whether it is. */
+HRESULT d3d12_gl_wined3d_query_get_data(struct wined3d_query *query, void *data, UINT data_size, BOOL flush)
+{
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    hr = wined3d_query_get_data(query, data, data_size, flush ? WINED3DGETDATA_FLUSH : 0);
+    wined3d_mutex_unlock();
+    return hr == WINED3DERR_INVALIDCALL ? DXGI_ERROR_INVALID_CALL : hr;
+}
+
+/* Draws and dispatches. */
+
+void d3d12_gl_draw(struct d3d12_gl_device *device, UINT count, UINT instances, UINT start, UINT start_instance)
+{
+    if (instances) wined3d_device_context_draw(device->wined3d_context, start, count, start_instance, instances);
+}
+
+void d3d12_gl_draw_indexed(struct d3d12_gl_device *device, UINT count, UINT instances, UINT start, INT base_vertex,
+        UINT start_instance)
+{
+    if (instances) wined3d_device_context_draw_indexed(device->wined3d_context, base_vertex, start, count, start_instance, instances);
+}
+
+void d3d12_gl_draw_indirect(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset, BOOL indexed)
+{
+    wined3d_device_context_draw_indirect(device->wined3d_context, d3d12_gl_wined3d_buffer(device, buffer), offset, indexed);
+}
+
+void d3d12_gl_dispatch(struct d3d12_gl_device *device, UINT x, UINT y, UINT z)
+{
+    wined3d_device_context_dispatch(device->wined3d_context, x, y, z);
+}
+
+void d3d12_gl_dispatch_indirect(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset)
+{
+    wined3d_device_context_dispatch_indirect(device->wined3d_context, d3d12_gl_wined3d_buffer(device, buffer), offset);
+}
+
 /* Views. The wined3d view is the one reference a view has on its resource. */
 
 static void STDMETHODCALLTYPE gl_view_wined3d_object_destroyed(void *parent)

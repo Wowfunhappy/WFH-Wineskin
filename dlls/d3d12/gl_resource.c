@@ -690,11 +690,7 @@ static ID3D11Buffer *cpu_memory_buffer(struct d3d12_gl_device *device, struct gl
 static void cpu_memory_upload_bytes(struct d3d12_gl_device *device, struct gl_cpu_memory *memory,
         const BYTE *source, UINT64 begin, UINT64 end)
 {
-    D3D11_BOX box = {0, 0, 0, 0, 1, 1};
-    box.left = begin;
-    box.right = end;
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)memory->buffer,
-            0, &box, source + (SIZE_T)begin, 0, 0);
+    d3d12_gl_buffer_update(device, memory->buffer, begin, end - begin, source + (SIZE_T)begin);
     ++d3d12_gl_perf.upload_copies;
     d3d12_gl_perf.upload_copy_bytes += end - begin;
 }
@@ -905,15 +901,11 @@ void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *device)
 static void cpu_memory_write(struct d3d12_gl_device *device, struct gl_cpu_memory *memory, UINT64 offset,
         const void *data, UINT64 size)
 {
-    D3D11_BOX box = {0, 0, 0, 0, 1, 1};
     if (!size) return;
     memmove(memory->data + (SIZE_T)offset, data, (SIZE_T)size);
     if (!memory->buffer) return;
     cpu_memory_shadow_drop(memory, offset, offset + size);
-    box.left = offset;
-    box.right = offset + size;
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)memory->buffer,
-            0, &box, memory->data + (SIZE_T)offset, 0, 0);
+    d3d12_gl_buffer_update(device, memory->buffer, offset, size, memory->data + (SIZE_T)offset);
 }
 
 struct gl_texture_slot
@@ -2250,12 +2242,12 @@ static HRESULT d3d11_texture_read(struct d3d12_gl_device *device, struct gl_reso
     /* WineD3D copies 3D boxes that start past the first slice wrongly: 3D
      * subresources are staged whole. */
     if (texture->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, staging, level,
+        d3d12_gl_copy_region(device, staging, level,
                 0, 0, 0, texture->texture, d3d11_sub, NULL);
     else
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, staging, level,
+        d3d12_gl_copy_region(device, staging, level,
                 box->left, box->top, box->front, texture->texture, d3d11_sub, (const D3D11_BOX *)box);
-    hr = ID3D11DeviceContext_Map(device->d3d11_context, staging, level, D3D11_MAP_READ, 0, &mapped);
+    hr = d3d12_gl_map_read(device, staging, level, &mapped);
     if (SUCCEEDED(hr))
     {
         for (slice = 0; slice < box->back - box->front; ++slice)
@@ -2266,7 +2258,7 @@ static HRESULT d3d11_texture_read(struct d3d12_gl_device *device, struct gl_reso
                 memcpy(data + (SIZE_T)(slice * slice_pitch + row * row_pitch),
                         source + (SIZE_T)row * mapped.RowPitch, (SIZE_T)row_bytes);
         }
-        ID3D11DeviceContext_Unmap(device->d3d11_context, staging, level);
+        d3d12_gl_unmap(device, staging, level);
     }
     ID3D11Resource_Release(staging);
     return hr;
@@ -2315,10 +2307,10 @@ static HRESULT texture_read_deferred(struct d3d12_gl_device *device, struct gl_r
     }
     /* WineD3D copies 3D boxes that start past the first slice wrongly: 3D subresources are staged whole. */
     if (texture->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, staging, level,
+        d3d12_gl_copy_region(device, staging, level,
                 0, 0, 0, texture->texture, d3d11_sub, NULL);
     else
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, staging, level,
+        d3d12_gl_copy_region(device, staging, level,
                 box->left, box->top, box->front, texture->texture, d3d11_sub, (const D3D11_BOX *)box);
     readback->device = device;
     readback->texture = staging;
@@ -2347,7 +2339,7 @@ static HRESULT d3d11_texture_write(struct d3d12_gl_device *device, struct gl_res
     box_extent(texture->desc.Format, box, &rows, &row_bytes);
     ++d3d12_gl_perf.texture_uploads;
     d3d12_gl_perf.texture_upload_bytes += row_pitch * rows * (box->back - box->front);
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, texture->texture, d3d11_sub,
+    d3d12_gl_update_texture(device, texture->texture, d3d11_sub,
             (const D3D11_BOX *)box, data, row_pitch, slice_pitch);
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
 }
@@ -2496,7 +2488,6 @@ static HRESULT buffer_read(struct d3d12_gl_device *device, struct gl_resource *b
 static HRESULT buffer_write(struct d3d12_gl_device *device, struct gl_resource *buffer, UINT64 offset, UINT64 size,
         const void *data)
 {
-    D3D11_BOX box = {0, 0, 0, 0, 1, 1};
     if (!size) return S_OK;
     if (buffer->cpu)
     {
@@ -2504,9 +2495,7 @@ static HRESULT buffer_write(struct d3d12_gl_device *device, struct gl_resource *
         return S_OK;
     }
     buffer_cache_invalidate(buffer->storage, buffer->buffer_offset + offset, size);
-    box.left = buffer->buffer_offset + offset;
-    box.right = box.left + size;
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)buffer->buffer, 0, &box, data, 0, 0);
+    d3d12_gl_buffer_update(device, buffer->buffer, buffer->buffer_offset + offset, size, data);
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
 }
 
@@ -2793,7 +2782,7 @@ static HRESULT copy_texture_region(struct d3d12_gl_device *device, struct copy_r
         if (native_texture_copy(region))
         {
             ++d3d12_gl_perf.resource_copies;
-            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, region->dst->texture,
+            d3d12_gl_copy_region(device, region->dst->texture,
                     texture_d3d11_subresource(region->dst, region->dst_sub), region->dst_box.left, region->dst_box.top,
                     region->dst_box.front, region->src->texture, texture_d3d11_subresource(region->src, region->src_sub),
                     (const D3D11_BOX *)&region->src_box);
@@ -2919,16 +2908,14 @@ static HRESULT execute_buffer_copy(struct d3d12_gl_device *device, struct gl_res
         if (d->memory->buffer)
         {
             cpu_memory_shadow_drop(d->memory, d->buffer_offset + dst_offset, d->buffer_offset + dst_offset + size);
-            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)d->memory->buffer,
-                    0, d->buffer_offset + dst_offset, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
+            d3d12_gl_buffer_copy(device, d->memory->buffer, d->buffer_offset + dst_offset, s->buffer, box.left, size);
         }
         desc.ByteWidth = size;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (SUCCEEDED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, NULL, &staging)))
         {
-            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging,
-                    0, 0, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
+            d3d12_gl_buffer_copy(device, staging, 0, s->buffer, box.left, size);
             hr = readback_defer(device, staging, d, d->cpu + (SIZE_T)dst_offset, size);
             ID3D11Buffer_Release(staging);
             return hr;
@@ -2959,17 +2946,12 @@ static HRESULT execute_buffer_copy(struct d3d12_gl_device *device, struct gl_res
             free(data);
             return hr;
         }
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging,
-                0, 0, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
-        box.left = 0;
-        box.right = size;
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)d->buffer,
-                0, d->buffer_offset + dst_offset, 0, 0, (ID3D11Resource *)staging, 0, &box);
+        d3d12_gl_buffer_copy(device, staging, 0, s->buffer, box.left, size);
+        d3d12_gl_buffer_copy(device, d->buffer, d->buffer_offset + dst_offset, staging, 0, size);
         ID3D11Buffer_Release(staging);
         return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
     }
-    ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)d->buffer,
-            0, d->buffer_offset + dst_offset, 0, 0, (ID3D11Resource *)s->buffer, 0, &box);
+    d3d12_gl_buffer_copy(device, d->buffer, d->buffer_offset + dst_offset, s->buffer, box.left, size);
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
 }
 
@@ -3023,7 +3005,7 @@ HRESULT d3d12_gl_copy_resource(struct d3d12_gl_device *device, ID3D12Resource *d
             && !!resource_depth_storage(&d->desc) == !!resource_depth_storage(&s->desc))
     {
         ++d3d12_gl_perf.resource_copies;
-        ID3D11DeviceContext_CopyResource(device->d3d11_context, d->texture, s->texture);
+        d3d12_gl_copy_whole(device, d->texture, s->texture);
         hr = ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
     }
     else
@@ -3063,7 +3045,7 @@ HRESULT d3d12_gl_resolve_subresource(struct d3d12_gl_device *device, ID3D12Resou
             || mip_extent(d->desc.Height, d_mip) != mip_extent(s->desc.Height, s_mip)) return E_INVALIDARG;
     if (d->compressed || s->compressed) return E_INVALIDARG;
     if (!execute) return S_OK;
-    ID3D11DeviceContext_ResolveSubresource(device->d3d11_context, d->texture, texture_d3d11_subresource(d, dst_sub),
+    d3d12_gl_resolve(device, d->texture, texture_d3d11_subresource(d, dst_sub),
             s->texture, src_sub, format);
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
 }
@@ -3090,8 +3072,7 @@ struct gl_resolve
     struct gl_resolve_scratch *scratch;
     UINT scratch_count;
     ID3DDeviceContextState *state;
-    ID3D11VertexShader *vs;
-    ID3D11PixelShader *ps[GL_RESOLVE_KIND_COUNT][2][2];
+    struct wined3d_shader *vs, *ps[GL_RESOLVE_KIND_COUNT][2][2];
     struct gl_state *depth_write, *depth_off, *rasterizer;
     ID3D11Buffer *constants;
 };
@@ -3110,11 +3091,11 @@ void d3d12_gl_resolve_destroy(struct d3d12_gl_device *device)
         free(scratch);
     }
     if (resolve->state) ID3DDeviceContextState_Release(resolve->state);
-    if (resolve->vs) ID3D11VertexShader_Release(resolve->vs);
+    if (resolve->vs) wined3d_shader_decref(resolve->vs);
     for (i = 0; i < GL_RESOLVE_KIND_COUNT; ++i)
         for (j = 0; j < 2; ++j)
             for (k = 0; k < 2; ++k)
-                if (resolve->ps[i][j][k]) ID3D11PixelShader_Release(resolve->ps[i][j][k]);
+                if (resolve->ps[i][j][k]) wined3d_shader_decref(resolve->ps[i][j][k]);
     d3d12_gl_state_release(resolve->depth_write);
     d3d12_gl_state_release(resolve->depth_off);
     d3d12_gl_state_release(resolve->rasterizer);
@@ -3172,7 +3153,7 @@ static ID3D11Texture2D *resolve_scratch(struct d3d12_gl_device *device, DXGI_FOR
 }
 
 static HRESULT resolve_compile(struct d3d12_gl_device *device, const char *source, const char *profile,
-        ID3D11DeviceChild **shader)
+        struct wined3d_shader **shader)
 {
     struct vkd3d_shader_hlsl_source_info hlsl = {VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO};
     struct vkd3d_shader_compile_info info = {VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO};
@@ -3195,19 +3176,15 @@ static HRESULT resolve_compile(struct d3d12_gl_device *device, const char *sourc
         return E_FAIL;
     }
     vkd3d_shader_free_messages(messages);
-    if (profile[0] == 'v')
-        hr = ID3D11Device_CreateVertexShader(device->d3d11_device, code.code, code.size, NULL,
-                (ID3D11VertexShader **)shader);
-    else
-        hr = ID3D11Device_CreatePixelShader(device->d3d11_device, code.code, code.size, NULL,
-                (ID3D11PixelShader **)shader);
+    hr = d3d12_gl_shader_create(device, profile[0] == 'v' ? D3D12_GL_STAGE_VS : D3D12_GL_STAGE_PS, code.code, code.size,
+            NULL, shader);
     vkd3d_shader_free_shader_code(&code);
     return hr;
 }
 
 /* The shaders and states of resolve draws. Caller holds the device lock. */
 static HRESULT resolve_prepare(struct d3d12_gl_device *device, enum gl_resolve_kind kind, BOOL max, BOOL array,
-        ID3D11PixelShader **ps)
+        struct wined3d_shader **ps)
 {
     static const char vs_source[] =
             "float4 main(uint id : SV_VertexID) : SV_Position\n"
@@ -3243,7 +3220,7 @@ static HRESULT resolve_prepare(struct d3d12_gl_device *device, enum gl_resolve_k
         D3D_FEATURE_LEVEL level = ID3D11Device_GetFeatureLevel(device->d3d11_device);
         ID3D11Device1 *device1;
 
-        if (FAILED(hr = resolve_compile(device, vs_source, "vs_5_0", (ID3D11DeviceChild **)&resolve->vs))) return hr;
+        if (FAILED(hr = resolve_compile(device, vs_source, "vs_5_0", &resolve->vs))) return hr;
         if (FAILED(hr = d3d12_gl_depth_stencil_state_create(device, &depth, &resolve->depth_write))) return hr;
         depth.DepthEnable = FALSE;
         if (FAILED(hr = d3d12_gl_depth_stencil_state_create(device, &depth, &resolve->depth_off))) return hr;
@@ -3268,7 +3245,7 @@ static HRESULT resolve_prepare(struct d3d12_gl_device *device, enum gl_resolve_k
                     i, max ? "max" : "min", i);
         snprintf(source + length, sizeof(source) - length, "    return value;\n}\n");
         if (FAILED(hr = resolve_compile(device, source, "ps_5_0",
-                (ID3D11DeviceChild **)&resolve->ps[kind][max][array])))
+                &resolve->ps[kind][max][array])))
             return hr;
     }
     *ps = resolve->ps[kind][max][array];
@@ -3326,7 +3303,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     FLOAT bounds_min = 0.0f, bounds_max = 1.0f;
     UINT x = dst_x, y = dst_y;
     INT constants[4];
-    ID3D11PixelShader *ps;
+    struct wined3d_shader *ps;
     HRESULT hr;
 
     if (FAILED(hr = resolve_prepare(device, kind, max, array, &ps))) return hr;
@@ -3402,11 +3379,10 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     constants[1] = rect->top - (INT)y;
     constants[2] = s->desc.SampleDesc.Count;
     constants[3] = 0;
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)device->resolve->constants, 0, NULL,
-            constants, 0, 0);
+    d3d12_gl_buffer_update(device, device->resolve->constants, 0, D3D12_GL_WHOLE_BUFFER, constants);
     d3d12_gl_set_topology(device, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_VSSetShader(device->d3d11_context, device->resolve->vs, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(device->d3d11_context, ps, NULL, 0);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_VS, device->resolve->vs);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_PS, ps);
     d3d12_gl_set_shader_resources(device, D3D12_GL_STAGE_PS, 0, 1, &srv);
     d3d12_gl_set_constant_buffers(device, D3D12_GL_STAGE_PS, 0, 1, &constant_buffer);
     d3d12_gl_set_rasterizer_state(device, device->resolve->rasterizer);
@@ -3414,7 +3390,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     d3d12_gl_set_scissor_rects(device, 1, &scissor);
     d3d12_gl_set_depth_stencil_state(device, depth ? device->resolve->depth_write : device->resolve->depth_off, 0);
     d3d12_gl_set_render_targets(device, 1, &rtv, dsv);
-    ID3D11DeviceContext_Draw(device->d3d11_context, 3, 0);
+    d3d12_gl_draw(device, 3, 1, 0, 0);
     d3d12_gl_set_render_targets(device, 0, NULL, NULL);
     d3d12_gl_set_shader_resources(device, D3D12_GL_STAGE_PS, 0, 1, &null_srv);
     ID3D11DeviceContext1_SwapDeviceContextState(context1, previous, NULL);
@@ -3424,7 +3400,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     if (scratch)
     {
         D3D11_BOX box = {0, 0, 0, width, height, 1};
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, d->texture,
+        d3d12_gl_copy_region(device, d->texture,
                 texture_d3d11_subresource(d, dst_sub), dst_x, dst_y, 0, (ID3D11Resource *)scratch, 0, &box);
     }
     d3d12_gl_view_release(dsv);
@@ -3486,7 +3462,7 @@ HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *device, ID3D12Resource *
     if (!rect->left && !rect->top && rect->right == whole.right && rect->bottom == whole.bottom && !dst_x && !dst_y
             && width == mip_extent(d->desc.Width, mip) && height == mip_extent(d->desc.Height, mip))
     {
-        ID3D11DeviceContext_ResolveSubresource(device->d3d11_context, d->texture, texture_d3d11_subresource(d, dst_sub),
+        d3d12_gl_resolve(device, d->texture, texture_d3d11_subresource(d, dst_sub),
                 s->texture, src_sub, format);
         return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
     }
@@ -3494,7 +3470,7 @@ HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *device, ID3D12Resource *
     if (!(scratch = resolve_scratch(device, depth ? depth_view_format(format) : format, whole.right, whole.bottom,
             depth ? D3D11_BIND_DEPTH_STENCIL : 0)))
         return E_OUTOFMEMORY;
-    ID3D11DeviceContext_ResolveSubresource(device->d3d11_context, (ID3D11Resource *)scratch, 0, s->texture, src_sub,
+    d3d12_gl_resolve(device, (ID3D11Resource *)scratch, 0, s->texture, src_sub,
             depth ? depth_view_format(format) : format);
     box.left = rect->left;
     box.top = rect->top;
@@ -3502,7 +3478,7 @@ HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *device, ID3D12Resource *
     box.right = rect->right;
     box.bottom = rect->bottom;
     box.back = 1;
-    ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, d->texture, texture_d3d11_subresource(d, dst_sub),
+    d3d12_gl_copy_region(device, d->texture, texture_d3d11_subresource(d, dst_sub),
             dst_x, dst_y, 0, (ID3D11Resource *)scratch, 0, &box);
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
 }
@@ -3547,8 +3523,7 @@ static void readback_complete(struct gl_readback *readback)
     }
     if (readback->texture)
     {
-        if (SUCCEEDED(ID3D11DeviceContext_Map(readback->device->d3d11_context, readback->texture, readback->level,
-                D3D11_MAP_READ, 0, &mapped)))
+        if (SUCCEEDED(d3d12_gl_map_read(readback->device, readback->texture, readback->level, &mapped)))
         {
             for (slice = 0; slice < readback->box.back - readback->box.front; ++slice)
             {
@@ -3558,18 +3533,17 @@ static void readback_complete(struct gl_readback *readback)
                 for (row = 0; row < readback->rows; ++row)
                     memcpy(readback->cpu + (SIZE_T)(slice * readback->slice_pitch + row * readback->row_pitch), source + (SIZE_T)row * mapped.RowPitch, (SIZE_T)readback->row_bytes);
             }
-            ID3D11DeviceContext_Unmap(readback->device->d3d11_context, readback->texture, readback->level);
+            d3d12_gl_unmap(readback->device, readback->texture, readback->level);
         }
         ID3D11Resource_Release(readback->texture);
         ID3D12Resource_Release(readback->resource);
         free(readback);
         return;
     }
-    if (SUCCEEDED(ID3D11DeviceContext_Map(readback->device->d3d11_context, (ID3D11Resource *)readback->staging, 0,
-            D3D11_MAP_READ, 0, &mapped)))
+    if (SUCCEEDED(d3d12_gl_map_read(readback->device, (ID3D11Resource *)readback->staging, 0, &mapped)))
     {
         memcpy(readback->cpu, mapped.pData, readback->size);
-        ID3D11DeviceContext_Unmap(readback->device->d3d11_context, (ID3D11Resource *)readback->staging, 0);
+        d3d12_gl_unmap(readback->device, (ID3D11Resource *)readback->staging, 0);
     }
     ID3D11Buffer_Release(readback->staging);
     ID3D12Resource_Release(readback->resource);
@@ -3673,7 +3647,7 @@ static void buffer_gpu_readback(struct d3d12_gl_device *device, struct gl_resour
     if (FAILED(ID3D11Device_CreateBuffer(device->d3d11_device, &desc, NULL, &staging))) return;
     box.left = resource->buffer_offset + offset;
     box.right = box.left + size;
-    ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging, 0, 0, 0, 0,
+    d3d12_gl_copy_region(device, (ID3D11Resource *)staging, 0, 0, 0, 0,
             (ID3D11Resource *)resource->memory->buffer, 0, &box);
     if (!(readback = calloc(1, sizeof(*readback))))
     {
@@ -5544,7 +5518,6 @@ static void placed_buffer_activate(struct d3d12_gl_device *device, struct gl_res
 {
     UINT64 after_begin = after->gpu_address, after_end = after->gpu_address + after->desc.Width, begin, end;
     struct gl_resource **cursor, *source = NULL;
-    D3D11_BOX box = {0, 0, 0, 0, 1, 1};
 
     d3d12_gl_device_lock(device);
     if (before && before != after && before->buffer_slot && before->heap == after->heap)
@@ -5564,10 +5537,7 @@ static void placed_buffer_activate(struct d3d12_gl_device *device, struct gl_res
         end = min(after_end, source->gpu_address + source->desc.Width);
         if (begin < end && end - begin <= 0xffffffffu)
         {
-            box.left = begin - source->gpu_address;
-            box.right = end - source->gpu_address;
-            ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)after->buffer, 0,
-                    begin - after_begin, 0, 0, (ID3D11Resource *)source->buffer, 0, &box);
+            d3d12_gl_buffer_copy(device, after->buffer, begin - after_begin, source->buffer, begin - source->gpu_address, end - begin);
             buffer_cache_invalidate(after->storage, begin - after_begin, end - begin);
         }
     }
@@ -5822,14 +5792,14 @@ HRESULT d3d12_gl_buffer_reference_read(struct d3d12_gl_device *device,
          * shared-buffer ownership. Do not bypass its mirrors or read stale
          * host storage. Callers read a contiguous range once per source draw. */
         d3d12_gl_set_compute_uavs(device, 0, 1, &null_uav, NULL);
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging,
+        d3d12_gl_copy_region(device, (ID3D11Resource *)staging,
                 0, 0, 0, 0, (ID3D11Resource *)reference->buffer, 0, &box);
-        hr = ID3D11DeviceContext_Map(device->d3d11_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
+        hr = d3d12_gl_map_read(device, (ID3D11Resource *)staging, 0, &mapped);
         if (SUCCEEDED(hr))
         {
             memcpy(out, mapped.pData, (SIZE_T)size);
             buffer_cache_store(reference->storage, reference->offset + offset, size, out);
-            ID3D11DeviceContext_Unmap(device->d3d11_context, (ID3D11Resource *)staging, 0);
+            d3d12_gl_unmap(device, (ID3D11Resource *)staging, 0);
         }
         ID3D11Buffer_Release(staging);
     }

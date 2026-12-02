@@ -34,9 +34,7 @@ struct gl_pipeline
     /* The general form runs on every command list; a tailored pipeline also has the fields below. */
     struct d3d12_gl_general_pipeline *general;
     BOOL tailored;
-    ID3D11VertexShader *vs;
-    ID3D11PixelShader *ps;
-    ID3D11ComputeShader *cs;
+    struct wined3d_shader *vs, *ps, *cs;
     struct gl_state *rasterizer, *blend, *depth;
     struct wined3d_vertex_declaration *input_layout;
     struct d3d12_gl_vertex_input vertex_input;
@@ -517,9 +515,9 @@ static ULONG STDMETHODCALLTYPE pipeline_Release(ID3D12PipelineState *iface)
                 if (pipeline->constant_buffers[stage][reg]) ID3D11Buffer_Release(pipeline->constant_buffers[stage][reg]);
                 free(pipeline->constant_state[stage][reg].data);
             }
-        if (pipeline->vs) ID3D11VertexShader_Release(pipeline->vs);
-        if (pipeline->ps) ID3D11PixelShader_Release(pipeline->ps);
-        if (pipeline->cs) ID3D11ComputeShader_Release(pipeline->cs);
+        if (pipeline->vs) wined3d_shader_decref(pipeline->vs);
+        if (pipeline->ps) wined3d_shader_decref(pipeline->ps);
+        if (pipeline->cs) wined3d_shader_decref(pipeline->cs);
         d3d12_gl_state_release(pipeline->rasterizer);
         d3d12_gl_state_release(pipeline->blend);
         d3d12_gl_state_release(pipeline->depth);
@@ -1310,10 +1308,10 @@ static HRESULT tailored_graphics_create(struct d3d12_gl_device *device, const D3
     ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     root_internal_addref(root);
     failure_stage = "native vertex shader creation";
-    if (FAILED(hr = ID3D11Device_CreateVertexShader(device->d3d11_device, vs_bytecode.pShaderBytecode,
+    if (FAILED(hr = d3d12_gl_shader_create(device, D3D12_GL_STAGE_VS, vs_bytecode.pShaderBytecode,
             vs_bytecode.BytecodeLength, NULL, &pipeline->vs))) goto done;
     failure_stage = "native pixel shader creation";
-    if (ps_bytecode.BytecodeLength && FAILED(hr = ID3D11Device_CreatePixelShader(device->d3d11_device,
+    if (ps_bytecode.BytecodeLength && FAILED(hr = d3d12_gl_shader_create(device, D3D12_GL_STAGE_PS,
             ps_bytecode.pShaderBytecode, ps_bytecode.BytecodeLength, NULL, &pipeline->ps))) goto done;
     failure_stage = "blend-state creation";
     if (FAILED(hr = d3d12_gl_blend_state_create(device, &desc->BlendState, desc->NumRenderTargets,
@@ -1450,20 +1448,20 @@ HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *device, ID3D12PipelineSta
     }
     if (pipeline->cs)
     {
-        ID3D11DeviceContext_CSSetShader(device->d3d11_context, pipeline->cs, NULL, 0);
-        ID3D11DeviceContext_VSSetShader(device->d3d11_context, NULL, NULL, 0);
-        ID3D11DeviceContext_PSSetShader(device->d3d11_context, NULL, NULL, 0);
-        ID3D11DeviceContext_GSSetShader(device->d3d11_context, NULL, NULL, 0);
-        ID3D11DeviceContext_HSSetShader(device->d3d11_context, NULL, NULL, 0);
-        ID3D11DeviceContext_DSSetShader(device->d3d11_context, NULL, NULL, 0);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_CS, pipeline->cs);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_VS, NULL);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_PS, NULL);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_GS, NULL);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_HS, NULL);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_DS, NULL);
         return S_OK;
     }
-    ID3D11DeviceContext_CSSetShader(device->d3d11_context, NULL, NULL, 0);
-    ID3D11DeviceContext_VSSetShader(device->d3d11_context, pipeline->vs, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(device->d3d11_context, pipeline->ps, NULL, 0);
-    ID3D11DeviceContext_GSSetShader(device->d3d11_context, NULL, NULL, 0);
-    ID3D11DeviceContext_HSSetShader(device->d3d11_context, NULL, NULL, 0);
-    ID3D11DeviceContext_DSSetShader(device->d3d11_context, NULL, NULL, 0);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_CS, NULL);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_VS, pipeline->vs);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_PS, pipeline->ps);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_GS, NULL);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_HS, NULL);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_DS, NULL);
     d3d12_gl_set_input_layout(device, pipeline->input_layout);
     d3d12_gl_set_rasterizer_state(device, pipeline->rasterizer);
     d3d12_gl_set_blend_state(device, pipeline->blend, blend_factor, pipeline->sample_mask);
@@ -1498,7 +1496,7 @@ static HRESULT tailored_compute_create(struct d3d12_gl_device *device, const D3D
     pipeline->tailored = TRUE;
     ID3D12Device9_AddRef(&device->ID3D12Device_iface);
     root_internal_addref(root);
-    if (SUCCEEDED(hr = ID3D11Device_CreateComputeShader(device->d3d11_device, desc->CS.pShaderBytecode,
+    if (SUCCEEDED(hr = d3d12_gl_shader_create(device, D3D12_GL_STAGE_CS, desc->CS.pShaderBytecode,
             desc->CS.BytecodeLength, NULL, &pipeline->cs)))
     {
         hr = ID3D12PipelineState_QueryInterface(&pipeline->ID3D12PipelineState_iface, iid, &object);
@@ -1526,7 +1524,7 @@ HRESULT d3d12_gl_compute_bind(struct d3d12_gl_device *device, ID3D12PipelineStat
 {
     struct gl_pipeline *pipeline = pipeline_from_iface(iface);
     if (!pipeline || pipeline->device != device || !pipeline->cs || !uav) return E_INVALIDARG;
-    ID3D11DeviceContext_CSSetShader(device->d3d11_context, pipeline->cs, NULL, 0);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_CS, pipeline->cs);
     d3d12_gl_set_compute_uavs(device, 0, 1, &uav, NULL);
     return S_OK;
 }
@@ -1575,7 +1573,6 @@ static void update_constants(struct d3d12_gl_device *device, struct gl_pipeline 
         const void *data, UINT bytes)
 {
     UINT size = pipeline->cb_sizes[stage][reg];
-    D3D11_BOX box = {0, 0, 0, bytes, 1, 1};
     if (!pipeline->constant_state[stage][reg].data)
         pipeline->constant_state[stage][reg].data = malloc(size);
     else if (!pipeline->constant_state[stage][reg].gpu && pipeline->constant_state[stage][reg].bytes >= bytes
@@ -1586,8 +1583,7 @@ static void update_constants(struct d3d12_gl_device *device, struct gl_pipeline 
     }
     ++d3d12_gl_perf.constant_updates;
     d3d12_gl_perf.constant_bytes += bytes;
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context,
-            (ID3D11Resource *)pipeline->constant_buffers[stage][reg], 0, bytes < size ? &box : NULL, data, 0, 0);
+    d3d12_gl_buffer_update(device, pipeline->constant_buffers[stage][reg], 0, bytes < size ? bytes : D3D12_GL_WHOLE_BUFFER, data);
     pipeline->constant_state[stage][reg].gpu = FALSE;
     if (pipeline->constant_state[stage][reg].data)
     {
@@ -1606,7 +1602,6 @@ HRESULT d3d12_gl_graphics_bind_constants(struct d3d12_gl_device *device, ID3D12P
     const D3D12_ROOT_PARAMETER *p;
     UINT values[64], stage, reg, bytes, words, parameter;
     UINT64 id, serial;
-    D3D11_BOX box = {0};
     HRESULT hr;
     if (FAILED(hr = d3d12_gl_graphics_arguments_validate(device, iface, root_iface, arguments))) return hr;
     for (stage = 0; stage < 2; ++stage)
@@ -1644,13 +1639,8 @@ HRESULT d3d12_gl_graphics_bind_constants(struct d3d12_gl_device *device, ID3D12P
                     ++d3d12_gl_perf.constant_skips;
                     continue;
                 }
-                box.left = argument->cbv.offset;
-                box.right = box.left + bytes;
-                box.bottom = box.back = 1;
                 ++d3d12_gl_perf.constant_gpu_copies;
-                ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context,
-                        (ID3D11Resource *)pipeline->constant_buffers[stage][reg], 0, 0, 0, 0,
-                        (ID3D11Resource *)argument->cbv.buffer, 0, &box);
+                d3d12_gl_buffer_copy(device, pipeline->constant_buffers[stage][reg], 0, argument->cbv.buffer, argument->cbv.offset, bytes);
                 pipeline->constant_state[stage][reg].gpu = d3d12_gl_buffer_reference_identity(device, &argument->cbv,
                         &pipeline->constant_state[stage][reg].gpu_id, &pipeline->constant_state[stage][reg].gpu_serial);
                 pipeline->constant_state[stage][reg].gpu_offset = argument->cbv.offset;

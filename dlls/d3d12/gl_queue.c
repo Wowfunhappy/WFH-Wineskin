@@ -519,8 +519,8 @@ static void target_dump(struct d3d12_gl_device *device, const struct gl_view *vi
     if (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
             && SUCCEEDED(ID3D11Device_CreateTexture2D(device->d3d11_device, &desc, NULL, &staging)))
     {
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)staging, 0, 0, 0, 0, resource, 0, NULL);
-        if (SUCCEEDED(ID3D11DeviceContext_Map(device->d3d11_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped)))
+        d3d12_gl_copy_region(device, (ID3D11Resource *)staging, 0, 0, 0, 0, resource, 0, NULL);
+        if (SUCCEEDED(d3d12_gl_map_read(device, (ID3D11Resource *)staging, 0, &mapped)))
         {
             snprintf(path, sizeof(path), "%s\\%04u-%s-%p.bmp", directory, step, what, resource);
             target_dump_note("  -> image %04u-%s-%p.bmp\n", step, what, resource);
@@ -552,7 +552,7 @@ static void target_dump(struct d3d12_gl_device *device, const struct gl_view *vi
                 free(row);
             }
             if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-            ID3D11DeviceContext_Unmap(device->d3d11_context, (ID3D11Resource *)staging, 0);
+            d3d12_gl_unmap(device, (ID3D11Resource *)staging, 0);
         }
         ID3D11Texture2D_Release(staging);
     }
@@ -1176,8 +1176,7 @@ static HRESULT materialize_buffer(struct d3d12_gl_device *device, struct gl_uplo
     {
         box.left = begin;
         box.right = end;
-        ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)mirror->buffer, 0, &box,
-                reference->cpu_data + begin, 0, 0);
+        d3d12_gl_buffer_update(device, mirror->buffer, begin, end - begin, reference->cpu_data + begin);
         ++d3d12_gl_perf.upload_copies;
         d3d12_gl_perf.upload_copy_bytes += end - begin;
     }
@@ -1284,10 +1283,9 @@ static HRESULT emit_native_draw(struct d3d12_gl_device *device, const struct gl_
     ++d3d12_gl_perf.native_draws;
     d3d12_gl_perf.native_elements += (UINT64)count * instances;
     if (command->u.draw.indexed)
-        ID3D11DeviceContext_DrawIndexedInstanced(device->d3d11_context, count, instances,
-                start, command->u.draw.base_vertex, start_instance);
+        d3d12_gl_draw_indexed(device, count, instances, start, command->u.draw.base_vertex, start_instance);
     else
-        ID3D11DeviceContext_DrawInstanced(device->d3d11_context, count, instances, start, start_instance);
+        d3d12_gl_draw(device, count, instances, start, start_instance);
     return S_OK;
 }
 
@@ -1842,7 +1840,7 @@ static HRESULT execute_specialized_draw(struct d3d12_gl_device *device, ID3D12Pi
         {
             ++d3d12_gl_perf.native_draws;
             d3d12_gl_perf.native_elements += (UINT64)entry->runs[run].count * 3 * instances;
-            ID3D11DeviceContext_DrawIndexedInstanced(device->d3d11_context, entry->runs[run].count * 3, instances,
+            d3d12_gl_draw_indexed(device, entry->runs[run].count * 3, instances,
                 entry->runs[run].first * 3, command->u.draw.indexed ? command->u.draw.base_vertex
                 : (INT)command->u.draw.start_vertex, command->u.draw.start_instance);
         }
@@ -2148,7 +2146,7 @@ static UINT topology_vertices(D3D12_PRIMITIVE_TOPOLOGY topology)
  * the primitives each stream wrote move the filled sizes on, as D3D12 keeps them in GPU memory. */
 struct so_draw
 {
-    ID3D11Query *queries[D3D11_SO_STREAM_COUNT];
+    struct wined3d_query *queries[D3D11_SO_STREAM_COUNT];
     UINT64 filled[D3D12_SO_BUFFER_SLOT_COUNT];
     BOOL active;
 };
@@ -2184,9 +2182,9 @@ static HRESULT so_begin(struct general_exec *e, struct so_draw *so)
     {
         for (i = 0; i < D3D11_SO_STREAM_COUNT; ++i)
         {
-            D3D11_QUERY_DESC desc = {D3D11_QUERY_SO_STATISTICS_STREAM0 + i * 2, 0};
-            if (FAILED(hr = ID3D11Device_CreateQuery(e->device->d3d11_device, &desc, &so->queries[i]))) break;
-            ID3D11DeviceContext_Begin(e->context, (ID3D11Asynchronous *)so->queries[i]);
+            if (FAILED(hr = d3d12_gl_wined3d_query_create(e->device, WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM0 + i,
+                    &so->queries[i]))) break;
+            d3d12_gl_wined3d_query_issue(e->device, so->queries[i], WINED3DISSUE_BEGIN);
         }
         d3d12_gl_set_stream_outputs(e->device, buffers, offsets);
     }
@@ -2204,10 +2202,10 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
     for (i = 0; i < D3D11_SO_STREAM_COUNT; ++i)
     {
         if (!so->queries[i]) continue;
-        ID3D11DeviceContext_End(e->context, (ID3D11Asynchronous *)so->queries[i]);
-        while ((hr = ID3D11DeviceContext_GetData(e->context, (ID3D11Asynchronous *)so->queries[i],
-                &statistics[i], sizeof(statistics[i]), 0)) == S_FALSE) SwitchToThread();
-        ID3D11Query_Release(so->queries[i]);
+        d3d12_gl_wined3d_query_issue(e->device, so->queries[i], WINED3DISSUE_END);
+        while ((hr = d3d12_gl_wined3d_query_get_data(so->queries[i], &statistics[i], sizeof(statistics[i]), TRUE)) == S_FALSE)
+            SwitchToThread();
+        wined3d_query_decref(so->queries[i]);
         if (FAILED(hr)) memset(&statistics[i], 0, sizeof(statistics[i]));
     }
     d3d12_gl_set_stream_outputs(e->device, NULL, NULL);
@@ -2340,14 +2338,12 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         return hr;
     }
     if (FAILED(hr = so_begin(e, &so))) return hr;
-    if (indirect && indexed)
-        ID3D11DeviceContext_DrawIndexedInstancedIndirect(e->context, indirect, indirect_offset);
-    else if (indirect)
-        ID3D11DeviceContext_DrawInstancedIndirect(e->context, indirect, indirect_offset);
+    if (indirect)
+        d3d12_gl_draw_indirect(e->device, indirect, indirect_offset, indexed);
     else if (indexed)
-        ID3D11DeviceContext_DrawIndexedInstanced(e->context, count, instances, start, base_vertex, start_instance);
+        d3d12_gl_draw_indexed(e->device, count, instances, start, base_vertex, start_instance);
     else
-        ID3D11DeviceContext_DrawInstanced(e->context, count, instances, start, start_instance);
+        d3d12_gl_draw(e->device, count, instances, start, start_instance);
     d3d12_gl_general_writes_finish(e->device, &writes);
     if (FAILED(hr = so_end(e, &so))) return hr;
     CMD_TRACE("general draw %u x %u (indexed %u, start %u, base %d, start instance %u).\n",
@@ -2377,8 +2373,8 @@ static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z, 
         WARN("Binding the dispatch's resources failed, hr %#lx.\n", hr);
         return hr;
     }
-    if (indirect) ID3D11DeviceContext_DispatchIndirect(e->context, indirect, indirect_offset);
-    else ID3D11DeviceContext_Dispatch(e->context, x, y, z);
+    if (indirect) d3d12_gl_dispatch_indirect(e->device, indirect, indirect_offset);
+    else d3d12_gl_dispatch(e->device, x, y, z);
     d3d12_gl_general_writes_finish(e->device, &writes);
     return S_OK;
 }
@@ -2448,8 +2444,7 @@ static HRESULT general_index_scratch_bind(struct general_exec *e)
         if (FAILED(hr = ID3D11Device_CreateBuffer(e->device->d3d11_device, &desc, NULL, &e->index_scratch))) return hr;
         e->index_scratch_size = desc.ByteWidth;
     }
-    ID3D11DeviceContext_CopySubresourceRegion(e->context, (ID3D11Resource *)e->index_scratch, 0, 0, 0, 0,
-            (ID3D11Resource *)e->index_d3d11, 0, &box);
+    d3d12_gl_buffer_copy(e->device, e->index_scratch, 0, e->index_d3d11, box.left, box.right - box.left);
     d3d12_gl_set_index_buffer(e->device, e->index_scratch, e->index_d3d11_format, 0);
     return S_OK;
 }
@@ -3104,8 +3099,7 @@ static HRESULT list_execute(struct gl_list *list)
                      * backing suffix before issuing a possible GPU write.
                      * Binding alone is read-only and must preserve the cache. */
                     d3d12_gl_buffer_reference_invalidate(list->device, uav_reference, 0, uav_reference->size);
-                    ID3D11DeviceContext_Dispatch(list->device->d3d11_context,
-                            command->u.dispatch.x, command->u.dispatch.y, command->u.dispatch.z);
+                    d3d12_gl_dispatch(list->device, command->u.dispatch.x, command->u.dispatch.y, command->u.dispatch.z);
                 }
                 break;
             case GL_COMMAND_COPY_BUFFER:
@@ -3407,15 +3401,13 @@ static void STDMETHODCALLTYPE queue_CopyTileMappings(ID3D12CommandQueue *This,
 /* Caller holds the device lock, after a submission's commands. */
 static void new_pipelines_mark(struct d3d12_gl_device *device)
 {
-    static const D3D11_QUERY_DESC desc = {D3D11_QUERY_EVENT, 0};
-
     if (!device->new_pipelines) return;
-    if (!device->new_query && FAILED(ID3D11Device_CreateQuery(device->d3d11_device, &desc, &device->new_query)))
+    if (!device->new_query && FAILED(d3d12_gl_wined3d_query_create(device, WINED3D_QUERY_TYPE_EVENT, &device->new_query)))
         device->new_query = NULL;
     else
     {
         device->new_pending += device->new_pipelines;
-        ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)device->new_query);
+        d3d12_gl_wined3d_query_issue(device, device->new_query, WINED3DISSUE_END);
     }
     device->new_pipelines = 0;
 }
@@ -3434,8 +3426,8 @@ static void new_pipelines_wait(struct d3d12_gl_device *device)
     for (;;)
     {
         d3d12_gl_device_lock(device);
-        if (device->new_pending && ID3D11DeviceContext_GetData(device->d3d11_context,
-                (ID3D11Asynchronous *)device->new_query, NULL, 0, 0) != S_FALSE) device->new_pending = 0;
+        if (device->new_pending && d3d12_gl_wined3d_query_get_data(device->new_query, NULL, 0, TRUE) != S_FALSE)
+            device->new_pending = 0;
         pending = device->new_pending;
         d3d12_gl_device_unlock(device);
         waited = max(waited, pending);
@@ -3553,7 +3545,7 @@ static void STDMETHODCALLTYPE queue_EndEvent(ID3D12CommandQueue *This)
 struct gl_pending_signal
 {
     struct gl_pending_signal *next;
-    ID3D11Query *query;
+    struct wined3d_query *query;
     ID3D12Fence *fence;
     UINT64 value;
     DWORD start;
@@ -3565,7 +3557,6 @@ struct gl_signal_worker
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE wake;
     struct gl_pending_signal *head, **tail;
-    ID3D11DeviceContext *context;
     DWORD thread_id;
     UINT pending;
     BOOL stop;
@@ -3587,8 +3578,7 @@ static DWORD WINAPI signal_worker_proc(void *argument)
         LeaveCriticalSection(&worker->lock);
         if (!signal) break;
         complete = FALSE;
-        hr = ID3D11DeviceContext_GetData(worker->context, (ID3D11Asynchronous *)signal->query,
-                &complete, sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        hr = d3d12_gl_wined3d_query_get_data(signal->query, &complete, sizeof(complete), FALSE);
         if (SUCCEEDED(hr) && !(hr == S_OK && complete))
         {
             /* WineD3D can spend many seconds compiling shaders before work behind them runs; only a signal that
@@ -3628,7 +3618,7 @@ static DWORD WINAPI signal_worker_proc(void *argument)
         EnterCriticalSection(&worker->lock);
         if (!(worker->head = signal->next)) worker->tail = &worker->head;
         LeaveCriticalSection(&worker->lock);
-        ID3D11Query_Release(signal->query);
+        wined3d_query_decref(signal->query);
         ID3D12Fence_Release(signal->fence);
         free(signal);
         EnterCriticalSection(&worker->lock);
@@ -3636,7 +3626,6 @@ static DWORD WINAPI signal_worker_proc(void *argument)
         WakeAllConditionVariable(&worker->wake);
         LeaveCriticalSection(&worker->lock);
     }
-    ID3D11DeviceContext_Release(worker->context);
     DeleteCriticalSection(&worker->lock);
     free(worker);
     return 0;
@@ -3651,11 +3640,8 @@ static struct gl_signal_worker *signal_worker_get(struct d3d12_gl_device *device
     InitializeCriticalSection(&worker->lock);
     InitializeConditionVariable(&worker->wake);
     worker->tail = &worker->head;
-    worker->context = device->d3d11_context;
-    ID3D11DeviceContext_AddRef(worker->context);
     if (!(thread = CreateThread(NULL, 0, signal_worker_proc, worker, 0, NULL)))
     {
-        ID3D11DeviceContext_Release(worker->context);
         DeleteCriticalSection(&worker->lock);
         free(worker);
         return NULL;
@@ -3688,10 +3674,9 @@ void d3d12_gl_signal_worker_stop(struct d3d12_gl_device *device)
 static HRESULT queue_signal_now(struct gl_queue *object, ID3D12Fence *fence, UINT64 value)
 {
     struct gl_fence *target = (struct gl_fence *)fence;
-    D3D11_QUERY_DESC desc = {D3D11_QUERY_EVENT, 0};
     struct gl_pending_signal *signal = NULL, *cursor;
     struct gl_signal_worker *worker;
-    ID3D11Query *query = NULL;
+    struct wined3d_query *query = NULL;
     UINT pending;
     HRESULT hr;
     if (!fence || fence->lpVtbl != &fence_vtbl || target->device != object->device)
@@ -3703,15 +3688,15 @@ static HRESULT queue_signal_now(struct gl_queue *object, ID3D12Fence *fence, UIN
         return hr;
     }
     if (!(worker = signal_worker_get(object->device)) || !(signal = calloc(1, sizeof(*signal)))) hr = E_OUTOFMEMORY;
-    else hr = ID3D11Device_CreateQuery(object->device->d3d11_device, &desc, &query);
+    else hr = d3d12_gl_wined3d_query_create(object->device, WINED3D_QUERY_TYPE_EVENT, &query);
     if (SUCCEEDED(hr))
     {
         /* QUERY_ISSUE deliberately does not end WineD3D's OpenCL batch.
          * Submit/release that batch before inserting the GL completion query,
          * so this fence covers preceding compute as well as graphics work. */
-        ID3D11DeviceContext_Flush(object->device->d3d11_context);
-        ID3D11DeviceContext_End(object->device->d3d11_context, (ID3D11Asynchronous *)query);
-        ID3D11DeviceContext_Flush(object->device->d3d11_context);
+        d3d12_gl_flush(object->device);
+        d3d12_gl_wined3d_query_issue(object->device, query, WINED3DISSUE_END);
+        d3d12_gl_flush(object->device);
         signal->query = query;
         signal->fence = fence;
         signal->value = value;

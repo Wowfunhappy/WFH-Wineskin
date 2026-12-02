@@ -1414,7 +1414,6 @@ static HRESULT emit_flush(struct emission *e)
 {
     const struct d3d12_gl_index_draw *draw = e->draw;
     struct d3d12_gl_index_plan *plan = e->pipeline->index;
-    ID3D11DeviceContext *context = e->device->d3d11_context;
     struct d3d12_gl_general_writes writes;
     UINT i, start, count, start_instance;
     HRESULT hr;
@@ -1456,13 +1455,13 @@ static HRESULT emit_flush(struct emission *e)
     ++d3d12_gl_perf.native_draws;
     d3d12_gl_perf.native_elements += (UINT64)count * e->pending.instances;
     if (e->own_indices)
-        ID3D11DeviceContext_DrawIndexedInstanced(context, count, e->pending.instances, start,
+        d3d12_gl_draw_indexed(e->device, count, e->pending.instances, start,
                 draw->indexed ? draw->base_vertex : (INT)draw->start, start_instance);
     else if (draw->indexed)
-        ID3D11DeviceContext_DrawIndexedInstanced(context, count, e->pending.instances, draw->start + start,
+        d3d12_gl_draw_indexed(e->device, count, e->pending.instances, draw->start + start,
                 draw->base_vertex, start_instance);
     else
-        ID3D11DeviceContext_DrawInstanced(context, count, e->pending.instances, draw->start + start, start_instance);
+        d3d12_gl_draw(e->device, count, e->pending.instances, draw->start + start, start_instance);
     d3d12_gl_general_writes_finish(e->device, &writes);
     return S_OK;
 }

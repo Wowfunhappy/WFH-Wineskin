@@ -10,6 +10,7 @@
 #include "dxgi1_2.h"
 #include "wine/d3d12_gl.h"
 #include "wine/rbtree.h"
+#include "wine/wined3d.h"
 
 struct gl_fence;
 struct gl_queue;
@@ -87,7 +88,7 @@ struct d3d12_gl_device
     /* Pipelines drawn with for the first time: by the submission that executes, and by earlier ones that "new_query"
      * has not seen the end of (new_pipelines_wait()). */
     UINT new_pipelines, new_pending;
-    ID3D11Query *new_query;
+    struct wined3d_query *new_query;
     struct gl_upload_mirrors *upload_mirrors;
     /* What the executing command list has bound natively, so that binding the
      * same views again is skipped. Not references: a bound view stays alive. */
@@ -421,7 +422,7 @@ struct d3d12_gl_general_binding
 };
 struct d3d12_gl_general_stage
 {
-    ID3D11DeviceChild *shader;
+    struct wined3d_shader *shader;
     UINT binding_count;
     struct d3d12_gl_general_binding *bindings;
     UINT cb_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
@@ -448,7 +449,7 @@ struct d3d12_gl_general_pipeline
 {
     BOOL compute;
     struct d3d12_gl_general_stage stages[D3D12_GL_STAGE_COUNT];
-    ID3D11GeometryShader *stream_output;
+    struct wined3d_shader *stream_output;
     struct wined3d_vertex_declaration *input_layout;
     struct gl_state *rasterizer, *blend, *depth;
     UINT sample_mask, rt_count, rasterized_stream;
@@ -612,6 +613,29 @@ void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *);
  * buffers unbind their slots. Constant buffers are bound whole, index buffers by their R16_UINT or R32_UINT
  * indices. Stream outputs set all D3D12_SO_BUFFER_SLOT_COUNT slots, "buffers" NULL unbinding them. */
 struct wined3d_buffer *d3d12_gl_wined3d_buffer(struct d3d12_gl_device *, ID3D11Buffer *);
+/* "bytes" for the whole buffer. */
+#define D3D12_GL_WHOLE_BUFFER (~0u)
+void d3d12_gl_buffer_update(struct d3d12_gl_device *, ID3D11Buffer *, UINT, UINT, const void *);
+void d3d12_gl_buffer_copy(struct d3d12_gl_device *, ID3D11Buffer *, UINT, ID3D11Buffer *, UINT, UINT);
+void d3d12_gl_copy_region(struct d3d12_gl_device *, ID3D11Resource *, UINT, UINT, UINT, UINT, ID3D11Resource *, UINT,
+        const D3D11_BOX *);
+void d3d12_gl_copy_whole(struct d3d12_gl_device *, ID3D11Resource *, ID3D11Resource *);
+void d3d12_gl_resolve(struct d3d12_gl_device *, ID3D11Resource *, UINT, ID3D11Resource *, UINT, DXGI_FORMAT);
+void d3d12_gl_update_texture(struct d3d12_gl_device *, ID3D11Resource *, UINT, const D3D11_BOX *, const void *, UINT64, UINT64);
+HRESULT d3d12_gl_map_read(struct d3d12_gl_device *, ID3D11Resource *, UINT, D3D11_MAPPED_SUBRESOURCE *);
+void d3d12_gl_unmap(struct d3d12_gl_device *, ID3D11Resource *, UINT);
+void d3d12_gl_flush(struct d3d12_gl_device *);
+HRESULT d3d12_gl_shader_create(struct d3d12_gl_device *, enum d3d12_gl_stage, const void *, SIZE_T,
+        const D3D12_STREAM_OUTPUT_DESC *, struct wined3d_shader **);
+void d3d12_gl_set_shader(struct d3d12_gl_device *, enum d3d12_gl_stage, struct wined3d_shader *);
+HRESULT d3d12_gl_wined3d_query_create(struct d3d12_gl_device *, enum wined3d_query_type, struct wined3d_query **);
+void d3d12_gl_wined3d_query_issue(struct d3d12_gl_device *, struct wined3d_query *, UINT);
+HRESULT d3d12_gl_wined3d_query_get_data(struct wined3d_query *, void *, UINT, BOOL);
+void d3d12_gl_draw(struct d3d12_gl_device *, UINT, UINT, UINT, UINT);
+void d3d12_gl_draw_indexed(struct d3d12_gl_device *, UINT, UINT, UINT, INT, UINT);
+void d3d12_gl_draw_indirect(struct d3d12_gl_device *, ID3D11Buffer *, UINT, BOOL);
+void d3d12_gl_dispatch(struct d3d12_gl_device *, UINT, UINT, UINT);
+void d3d12_gl_dispatch_indirect(struct d3d12_gl_device *, ID3D11Buffer *, UINT);
 void d3d12_gl_set_constant_buffers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT,
         struct wined3d_buffer *const *);
 void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *, UINT, UINT, ID3D11Buffer *const *, const UINT *strides,

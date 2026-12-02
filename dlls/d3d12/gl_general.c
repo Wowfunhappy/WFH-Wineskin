@@ -444,7 +444,7 @@ static BOOL dxbc_has_chunk(const D3D12_SHADER_BYTECODE *code, UINT tag)
 static void stage_cleanup(struct d3d12_gl_general_stage *stage)
 {
     UINT i;
-    if (stage->shader) ID3D11DeviceChild_Release(stage->shader);
+    if (stage->shader) wined3d_shader_decref(stage->shader);
     for (i = 0; i < ARRAY_SIZE(stage->constant_buffers); ++i)
     {
         if (stage->constant_buffers[i]) ID3D11Buffer_Release(stage->constant_buffers[i]);
@@ -908,7 +908,7 @@ void d3d12_gl_general_pipeline_destroy(struct d3d12_gl_general_pipeline *pipelin
     general_source_destroy(pipeline->source);
     d3d12_gl_index_plan_destroy(pipeline->index);
     for (i = 0; i < D3D12_GL_STAGE_COUNT; ++i) stage_cleanup(&pipeline->stages[i]);
-    if (pipeline->stream_output) ID3D11GeometryShader_Release(pipeline->stream_output);
+    if (pipeline->stream_output) wined3d_shader_decref(pipeline->stream_output);
     d3d12_gl_input_layout_release(pipeline->input_layout);
     d3d12_gl_state_release(pipeline->rasterizer);
     d3d12_gl_state_release(pipeline->blend);
@@ -916,21 +916,6 @@ void d3d12_gl_general_pipeline_destroy(struct d3d12_gl_general_pipeline *pipelin
     free(pipeline);
 }
 
-static HRESULT create_stage_shader(struct d3d12_gl_device *device, enum d3d12_gl_stage stage,
-        const struct vkd3d_shader_code *code, struct d3d12_gl_general_stage *out)
-{
-    ID3D11Device *d3d11 = device->d3d11_device;
-    switch (stage)
-    {
-        case D3D12_GL_STAGE_VS: return ID3D11Device_CreateVertexShader(d3d11, code->code, code->size, NULL, (ID3D11VertexShader **)&out->shader);
-        case D3D12_GL_STAGE_HS: return ID3D11Device_CreateHullShader(d3d11, code->code, code->size, NULL, (ID3D11HullShader **)&out->shader);
-        case D3D12_GL_STAGE_DS: return ID3D11Device_CreateDomainShader(d3d11, code->code, code->size, NULL, (ID3D11DomainShader **)&out->shader);
-        case D3D12_GL_STAGE_GS: return ID3D11Device_CreateGeometryShader(d3d11, code->code, code->size, NULL, (ID3D11GeometryShader **)&out->shader);
-        case D3D12_GL_STAGE_PS: return ID3D11Device_CreatePixelShader(d3d11, code->code, code->size, NULL, (ID3D11PixelShader **)&out->shader);
-        case D3D12_GL_STAGE_CS: return ID3D11Device_CreateComputeShader(d3d11, code->code, code->size, NULL, (ID3D11ComputeShader **)&out->shader);
-        default: return E_INVALIDARG;
-    }
-}
 
 static HRESULT create_constant_buffers(struct d3d12_gl_device *device, struct d3d12_gl_general_stage *stage)
 {
@@ -996,7 +981,7 @@ static HRESULT compute_create(struct d3d12_gl_device *device, const D3D12_COMPUT
         hr = d3d12_gl_index_plan_create(root, NULL, infos, pipeline);
     }
     stage_index_cleanup(&index);
-    if (SUCCEEDED(hr)) hr = create_stage_shader(device, D3D12_GL_STAGE_CS, &code, &pipeline->stages[D3D12_GL_STAGE_CS]);
+    if (SUCCEEDED(hr)) hr = d3d12_gl_shader_create(device, D3D12_GL_STAGE_CS, code.code, code.size, NULL, &pipeline->stages[D3D12_GL_STAGE_CS].shader);
     if (SUCCEEDED(hr)) hr = create_constant_buffers(device, &pipeline->stages[D3D12_GL_STAGE_CS]);
     vkd3d_shader_free_shader_code(&code);
     if (FAILED(hr)) d3d12_gl_general_pipeline_destroy(pipeline);
@@ -1132,7 +1117,6 @@ static BOOL reads_vertex_id(const struct vkd3d_shader_code *code)
 static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
         const struct d3d12_gl_general_root *root, BOOL elements, struct d3d12_gl_general_pipeline **out)
 {
-    D3D11_SO_DECLARATION_ENTRY so_entries[D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT];
     struct vkd3d_shader_code codes[D3D12_GL_STAGE_CS] = {{0}}, *so_code;
     struct d3d12_gl_general_pipeline *pipeline;
     UINT i, rt_count = desc->NumRenderTargets;
@@ -1147,7 +1131,7 @@ static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPH
             || (desc->InputLayout.NumElements && !desc->InputLayout.pInputElementDescs)) return E_INVALIDARG;
     if (desc->InputLayout.NumElements && !(root->flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT))
         return E_INVALIDARG;
-    if (desc->StreamOutput.NumEntries > ARRAY_SIZE(so_entries)
+    if (desc->StreamOutput.NumEntries > D3D12_SO_STREAM_COUNT * D3D12_SO_OUTPUT_COMPONENT_COUNT
             || (desc->StreamOutput.NumEntries && !desc->StreamOutput.pSODeclaration)) return E_INVALIDARG;
     /* An undefined topology type accepts every topology of a draw. */
     if (desc->PrimitiveTopologyType > D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH) return E_INVALIDARG;
@@ -1183,7 +1167,7 @@ static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPH
     for (i = 0; i < D3D12_GL_STAGE_CS; ++i)
     {
         if (!codes[i].size) continue;
-        if (FAILED(hr = create_stage_shader(device, i, &codes[i], &pipeline->stages[i]))) goto done;
+        if (FAILED(hr = d3d12_gl_shader_create(device, i, codes[i].code, codes[i].size, NULL, &pipeline->stages[i].shader))) goto done;
         if (FAILED(hr = create_constant_buffers(device, &pipeline->stages[i]))) goto done;
     }
     pipeline->order_free = graphics_order_free(desc, pipeline);
@@ -1197,20 +1181,10 @@ static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPH
 
     if (desc->StreamOutput.NumEntries)
     {
-        /* Direct3D 11 streams out through a geometry shader; a vertex shader's outputs go through the
+        /* wined3d streams out through a geometry shader; a vertex shader's outputs go through the
          * pass-through geometry shader made from the vertex shader itself. */
         so_code = codes[D3D12_GL_STAGE_GS].size ? &codes[D3D12_GL_STAGE_GS]
                 : codes[D3D12_GL_STAGE_DS].size ? &codes[D3D12_GL_STAGE_DS] : &codes[D3D12_GL_STAGE_VS];
-        for (i = 0; i < desc->StreamOutput.NumEntries; ++i)
-        {
-            const D3D12_SO_DECLARATION_ENTRY *e = &desc->StreamOutput.pSODeclaration[i];
-            so_entries[i].Stream = e->Stream;
-            so_entries[i].SemanticName = e->SemanticName;
-            so_entries[i].SemanticIndex = e->SemanticIndex;
-            so_entries[i].StartComponent = e->StartComponent;
-            so_entries[i].ComponentCount = e->ComponentCount;
-            so_entries[i].OutputSlot = e->OutputSlot;
-        }
         for (i = 0; i < desc->StreamOutput.NumStrides && i < D3D12_SO_BUFFER_SLOT_COUNT; ++i)
             pipeline->so_strides[i] = desc->StreamOutput.pBufferStrides[i];
         for (i = 0; i < desc->StreamOutput.NumEntries; ++i)
@@ -1219,10 +1193,8 @@ static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPH
                         = desc->StreamOutput.pSODeclaration[i].Stream;
         if (codes[D3D12_GL_STAGE_GS].size) pipeline->so_vertices = scan_output_vertices(&codes[D3D12_GL_STAGE_GS]);
         else if (codes[D3D12_GL_STAGE_HS].size) pipeline->so_vertices = scan_output_vertices(&codes[D3D12_GL_STAGE_HS]);
-        if (FAILED(hr = ID3D11Device_CreateGeometryShaderWithStreamOutput(device->d3d11_device, so_code->code,
-                so_code->size, so_entries, desc->StreamOutput.NumEntries, desc->StreamOutput.pBufferStrides,
-                desc->StreamOutput.NumStrides, desc->StreamOutput.RasterizedStream, NULL, &pipeline->stream_output)))
-            goto done;
+        if (FAILED(hr = d3d12_gl_shader_create(device, D3D12_GL_STAGE_GS, so_code->code, so_code->size, &desc->StreamOutput,
+                &pipeline->stream_output))) goto done;
     }
 
     if (desc->InputLayout.NumElements && FAILED(hr = d3d12_gl_input_layout_create(device,
@@ -1271,20 +1243,18 @@ struct d3d12_gl_general_pipeline *d3d12_gl_general_elements(struct d3d12_gl_devi
 void d3d12_gl_general_bind_pipeline(struct d3d12_gl_device *device, const struct d3d12_gl_general_pipeline *pipeline,
         const float blend_factor[4], UINT stencil_ref)
 {
-    ID3D11DeviceContext *context = device->d3d11_context;
     const struct d3d12_gl_general_stage *s = pipeline->stages;
 
     if (pipeline->compute)
     {
-        ID3D11DeviceContext_CSSetShader(context, (ID3D11ComputeShader *)s[D3D12_GL_STAGE_CS].shader, NULL, 0);
+        d3d12_gl_set_shader(device, D3D12_GL_STAGE_CS, s[D3D12_GL_STAGE_CS].shader);
         return;
     }
-    ID3D11DeviceContext_VSSetShader(context, (ID3D11VertexShader *)s[D3D12_GL_STAGE_VS].shader, NULL, 0);
-    ID3D11DeviceContext_HSSetShader(context, (ID3D11HullShader *)s[D3D12_GL_STAGE_HS].shader, NULL, 0);
-    ID3D11DeviceContext_DSSetShader(context, (ID3D11DomainShader *)s[D3D12_GL_STAGE_DS].shader, NULL, 0);
-    ID3D11DeviceContext_GSSetShader(context, pipeline->stream_output ? pipeline->stream_output
-            : (ID3D11GeometryShader *)s[D3D12_GL_STAGE_GS].shader, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(context, (ID3D11PixelShader *)s[D3D12_GL_STAGE_PS].shader, NULL, 0);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_VS, s[D3D12_GL_STAGE_VS].shader);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_HS, s[D3D12_GL_STAGE_HS].shader);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_DS, s[D3D12_GL_STAGE_DS].shader);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_GS, pipeline->stream_output ? pipeline->stream_output : s[D3D12_GL_STAGE_GS].shader);
+    d3d12_gl_set_shader(device, D3D12_GL_STAGE_PS, s[D3D12_GL_STAGE_PS].shader);
     d3d12_gl_set_input_layout(device, pipeline->input_layout);
     d3d12_gl_set_rasterizer_state(device, pipeline->rasterizer);
     d3d12_gl_set_blend_state(device, pipeline->blend, blend_factor, pipeline->sample_mask);
@@ -1315,8 +1285,7 @@ static HRESULT write_constant_buffer(struct d3d12_gl_device *device, struct d3d1
     if (bytes) memcpy(shadow, data, bytes);
     if (used > bytes) memset(shadow + bytes, 0, used - bytes);
     s->constant_used[slot] = bytes;
-    ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)s->constant_buffers[slot],
-            0, NULL, shadow, 0, 0);
+    d3d12_gl_buffer_update(device, s->constant_buffers[slot], 0, D3D12_GL_WHOLE_BUFFER, shadow);
     return S_OK;
 }
 
@@ -1327,7 +1296,6 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, struct d3d
     struct d3d12_gl_buffer_reference reference = {0};
     ID3D11Buffer *cb = s->constant_buffers[slot];
     UINT cb_size = s->constant_size[slot];
-    D3D11_BOX box = {0, 0, 0, 0, 1, 1};
     UINT bytes;
     HRESULT hr;
 
@@ -1358,12 +1326,9 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, struct d3d
             return S_OK;
         }
         /* Only the view's bytes are copied: what a shader reads past a view's size is undefined. */
-        box.left = (UINT)reference.offset;
-        box.right = box.left + bytes;
         free(s->constant_shadow[slot]);
         s->constant_shadow[slot] = NULL;
-        ID3D11DeviceContext_CopySubresourceRegion(device->d3d11_context, (ID3D11Resource *)cb, 0, 0, 0, 0,
-                (ID3D11Resource *)reference.buffer, 0, &box);
+        d3d12_gl_buffer_copy(device, cb, 0, reference.buffer, (UINT)reference.offset, bytes);
         s->constant_gpu[slot].id = id;
         s->constant_gpu[slot].serial = serial;
         s->constant_gpu[slot].offset = reference.offset;
@@ -1600,8 +1565,7 @@ void d3d12_gl_general_set_offsets(struct d3d12_gl_device *device, struct d3d12_g
         if (!s->offset_buffer || (s->offset_values[0] == instance && s->offset_values[1] == primitive)) continue;
         s->offset_values[0] = instance;
         s->offset_values[1] = primitive;
-        ID3D11DeviceContext_UpdateSubresource(device->d3d11_context, (ID3D11Resource *)s->offset_buffer, 0, NULL,
-                s->offset_values, 0, 0);
+        d3d12_gl_buffer_update(device, s->offset_buffer, 0, D3D12_GL_WHOLE_BUFFER, s->offset_values);
     }
 }
 

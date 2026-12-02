@@ -17,7 +17,7 @@ struct gl_query_heap
     LONG refcount;
     struct d3d12_gl_device *device;
     D3D12_QUERY_HEAP_DESC desc;
-    ID3D11Query **queries;
+    struct wined3d_query **queries;
     /* Stream-output statistics count on the CPU from each stream-output draw's statistics: Direct3D 11
      * stream-output queries on one stream cannot overlap in OpenGL, and the draws use their own. */
     D3D12_QUERY_DATA_SO_STATISTICS *so_data;
@@ -86,7 +86,7 @@ static ULONG STDMETHODCALLTYPE query_heap_Release(ID3D12QueryHeap *iface)
     if (!ref)
     {
         for (i = 0; i < heap->desc.Count; ++i)
-            if (heap->queries[i]) ID3D11Query_Release(heap->queries[i]);
+            if (heap->queries[i]) wined3d_query_decref(heap->queries[i]);
         d3d12_gl_device_lock(heap->device);
         so_query_remove(heap->device, iface, NULL);
         d3d12_gl_device_unlock(heap->device);
@@ -207,39 +207,37 @@ HRESULT d3d12_gl_query_validate(struct d3d12_gl_device *device, ID3D12QueryHeap 
     return S_OK;
 }
 
-static D3D11_QUERY native_query_type(D3D12_QUERY_TYPE type)
+static enum wined3d_query_type native_query_type(D3D12_QUERY_TYPE type)
 {
     switch (type)
     {
-        case D3D12_QUERY_TYPE_OCCLUSION: return D3D11_QUERY_OCCLUSION;
-        case D3D12_QUERY_TYPE_BINARY_OCCLUSION: return D3D11_QUERY_OCCLUSION;
-        case D3D12_QUERY_TYPE_TIMESTAMP: return D3D11_QUERY_TIMESTAMP;
-        case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: return D3D11_QUERY_PIPELINE_STATISTICS;
-        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0: return D3D11_QUERY_SO_STATISTICS_STREAM0;
-        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1: return D3D11_QUERY_SO_STATISTICS_STREAM1;
-        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2: return D3D11_QUERY_SO_STATISTICS_STREAM2;
-        default: return D3D11_QUERY_SO_STATISTICS_STREAM3;
+        case D3D12_QUERY_TYPE_OCCLUSION: return WINED3D_QUERY_TYPE_OCCLUSION;
+        case D3D12_QUERY_TYPE_BINARY_OCCLUSION: return WINED3D_QUERY_TYPE_OCCLUSION;
+        case D3D12_QUERY_TYPE_TIMESTAMP: return WINED3D_QUERY_TYPE_TIMESTAMP;
+        case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: return WINED3D_QUERY_TYPE_PIPELINE_STATISTICS;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0: return WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM0;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1: return WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM1;
+        case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2: return WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM2;
+        default: return WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM3;
     }
 }
 
-static HRESULT query_get(struct gl_query_heap *heap, D3D12_QUERY_TYPE type, UINT index, ID3D11Query **out)
+static HRESULT query_get(struct gl_query_heap *heap, D3D12_QUERY_TYPE type, UINT index, struct wined3d_query **out)
 {
-    D3D11_QUERY_DESC desc = {native_query_type(type), 0};
+    enum wined3d_query_type native_type = native_query_type(type);
     HRESULT hr;
-    D3D11_QUERY_DESC current;
 
     if (heap->queries[index])
     {
-        ID3D11Query_GetDesc(heap->queries[index], &current);
-        if (current.Query == desc.Query)
+        if (wined3d_query_get_type(heap->queries[index]) == native_type)
         {
             *out = heap->queries[index];
             return S_OK;
         }
-        ID3D11Query_Release(heap->queries[index]);
+        wined3d_query_decref(heap->queries[index]);
         heap->queries[index] = NULL;
     }
-    if (FAILED(hr = ID3D11Device_CreateQuery(heap->device->d3d11_device, &desc, &heap->queries[index]))) return hr;
+    if (FAILED(hr = d3d12_gl_wined3d_query_create(heap->device, native_type, &heap->queries[index]))) return hr;
     *out = heap->queries[index];
     return S_OK;
 }
@@ -247,7 +245,7 @@ static HRESULT query_get(struct gl_query_heap *heap, D3D12_QUERY_TYPE type, UINT
 HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type, UINT index)
 {
     struct gl_query_heap *heap = query_heap_from_iface(iface);
-    ID3D11Query *query;
+    struct wined3d_query *query;
     HRESULT hr;
     if (so_query_type(type))
     {
@@ -265,14 +263,14 @@ HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *if
         return S_OK;
     }
     if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
-    ID3D11DeviceContext_Begin(device->d3d11_context, (ID3D11Asynchronous *)query);
+    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_BEGIN);
     return S_OK;
 }
 
 HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *iface, D3D12_QUERY_TYPE type, UINT index)
 {
     struct gl_query_heap *heap = query_heap_from_iface(iface);
-    ID3D11Query *query;
+    struct wined3d_query *query;
     HRESULT hr;
     if (so_query_type(type))
     {
@@ -282,14 +280,14 @@ HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *ifac
         return S_OK;
     }
     if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
-    ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
+    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
     return S_OK;
 }
 
-static HRESULT query_wait(struct d3d12_gl_device *device, ID3D11Asynchronous *query, void *data, UINT size)
+static HRESULT query_wait(struct wined3d_query *query, void *data, UINT size)
 {
     HRESULT hr;
-    while ((hr = ID3D11DeviceContext_GetData(device->d3d11_context, query, data, size, 0)) == S_FALSE)
+    while ((hr = d3d12_gl_wined3d_query_get_data(query, data, size, TRUE)) == S_FALSE)
         SwitchToThread();
     return hr;
 }
@@ -327,10 +325,10 @@ struct deferred_resolve
     struct d3d12_gl_device *device;
     D3D12_QUERY_TYPE type;
     UINT count;
-    ID3D11Query *queries[1];
+    struct wined3d_query *queries[1];
 };
 
-static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, ID3D11Query *const *queries,
+static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, struct wined3d_query *const *queries,
         UINT count, BYTE *results);
 
 static void deferred_resolve_complete(void *context, BYTE *cpu)
@@ -339,7 +337,7 @@ static void deferred_resolve_complete(void *context, BYTE *cpu)
     UINT i;
     query_results(resolve->device, resolve->type, resolve->queries, resolve->count, cpu);
     for (i = 0; i < resolve->count; ++i)
-        if (resolve->queries[i]) ID3D11Query_Release(resolve->queries[i]);
+        if (resolve->queries[i]) wined3d_query_decref(resolve->queries[i]);
     free(resolve);
 }
 
@@ -369,10 +367,10 @@ HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *
         resolve->type = type;
         resolve->count = count;
         for (i = 0; i < count; ++i)
-            if ((resolve->queries[i] = heap->queries[start + i])) ID3D11Query_AddRef(resolve->queries[i]);
+            if ((resolve->queries[i] = heap->queries[start + i])) wined3d_query_incref(resolve->queries[i]);
         if (d3d12_gl_readback_callback(device, buffer, offset, deferred_resolve_complete, resolve)) return S_OK;
         for (i = 0; i < count; ++i)
-            if (resolve->queries[i]) ID3D11Query_Release(resolve->queries[i]);
+            if (resolve->queries[i]) wined3d_query_decref(resolve->queries[i]);
         free(resolve);
     }
     if (!(results = calloc(count, size))) return E_OUTOFMEMORY;
@@ -383,7 +381,7 @@ HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *
     return hr;
 }
 
-static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, ID3D11Query *const *queries,
+static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, struct wined3d_query *const *queries,
         UINT count, BYTE *results)
 {
     UINT size = query_result_size(type), i;
@@ -391,34 +389,32 @@ static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE ty
 
     for (i = 0; i < count && SUCCEEDED(hr); ++i)
     {
-        ID3D11Query *query = queries[i];
+        struct wined3d_query *query = queries[i];
         BYTE *result = results + (SIZE_T)i * size;
-        D3D11_QUERY_DESC desc;
 
         /* A query that was never issued resolves to zero. */
         memset(result, 0, size);
         if (!query) continue;
-        ID3D11Query_GetDesc(query, &desc);
-        if (desc.Query != native_query_type(type)) continue;
+        if (wined3d_query_get_type(query) != native_query_type(type)) continue;
         switch (type)
         {
             case D3D12_QUERY_TYPE_OCCLUSION:
             case D3D12_QUERY_TYPE_BINARY_OCCLUSION:
             {
                 UINT64 samples;
-                if (FAILED(hr = query_wait(device, (ID3D11Asynchronous *)query, &samples, sizeof(samples)))) break;
+                if (FAILED(hr = query_wait(query, &samples, sizeof(samples)))) break;
                 if (type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) samples = !!samples;
                 memcpy(result, &samples, sizeof(samples));
                 break;
             }
             case D3D12_QUERY_TYPE_TIMESTAMP:
-                hr = query_wait(device, (ID3D11Asynchronous *)query, result, sizeof(UINT64));
+                hr = query_wait(query, result, sizeof(UINT64));
                 break;
             case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
             {
                 D3D11_QUERY_DATA_PIPELINE_STATISTICS statistics;
                 D3D12_QUERY_DATA_PIPELINE_STATISTICS out;
-                if (FAILED(hr = query_wait(device, (ID3D11Asynchronous *)query, &statistics, sizeof(statistics)))) break;
+                if (FAILED(hr = query_wait(query, &statistics, sizeof(statistics)))) break;
                 out.IAVertices = statistics.IAVertices;
                 out.IAPrimitives = statistics.IAPrimitives;
                 out.VSInvocations = statistics.VSInvocations;
@@ -437,7 +433,7 @@ static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE ty
             {
                 D3D11_QUERY_DATA_SO_STATISTICS statistics;
                 D3D12_QUERY_DATA_SO_STATISTICS out;
-                if (FAILED(hr = query_wait(device, (ID3D11Asynchronous *)query, &statistics, sizeof(statistics)))) break;
+                if (FAILED(hr = query_wait(query, &statistics, sizeof(statistics)))) break;
                 out.NumPrimitivesWritten = statistics.NumPrimitivesWritten;
                 out.PrimitivesStorageNeeded = statistics.PrimitivesStorageNeeded;
                 memcpy(result, &out, sizeof(out));
@@ -451,39 +447,37 @@ static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE ty
 /* The GPU timestamp frequency. Timestamps count in the units a disjoint query reports. */
 HRESULT d3d12_gl_timestamp_frequency(struct d3d12_gl_device *device, UINT64 *frequency)
 {
-    D3D11_QUERY_DESC desc = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
-    ID3D11Query *query;
+    struct wined3d_query *query;
     HRESULT hr;
 
     if (!frequency) return E_INVALIDARG;
-    if (FAILED(hr = ID3D11Device_CreateQuery(device->d3d11_device, &desc, &query))) return hr;
+    if (FAILED(hr = d3d12_gl_wined3d_query_create(device, WINED3D_QUERY_TYPE_TIMESTAMP_DISJOINT, &query))) return hr;
     d3d12_gl_device_lock(device);
-    ID3D11DeviceContext_Begin(device->d3d11_context, (ID3D11Asynchronous *)query);
-    ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
-    hr = query_wait(device, (ID3D11Asynchronous *)query, &data, sizeof(data));
+    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_BEGIN);
+    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
+    hr = query_wait(query, &data, sizeof(data));
     d3d12_gl_device_unlock(device);
-    ID3D11Query_Release(query);
+    wined3d_query_decref(query);
     if (SUCCEEDED(hr)) *frequency = data.Frequency;
     return hr;
 }
 
 HRESULT d3d12_gl_clock_calibration(struct d3d12_gl_device *device, UINT64 *gpu, UINT64 *cpu)
 {
-    D3D11_QUERY_DESC desc = {D3D11_QUERY_TIMESTAMP, 0};
     LARGE_INTEGER counter;
-    ID3D11Query *query;
+    struct wined3d_query *query;
     HRESULT hr;
 
     if (!gpu || !cpu) return E_INVALIDARG;
-    if (FAILED(hr = ID3D11Device_CreateQuery(device->d3d11_device, &desc, &query))) return hr;
+    if (FAILED(hr = d3d12_gl_wined3d_query_create(device, WINED3D_QUERY_TYPE_TIMESTAMP, &query))) return hr;
     d3d12_gl_device_lock(device);
-    ID3D11DeviceContext_End(device->d3d11_context, (ID3D11Asynchronous *)query);
-    hr = query_wait(device, (ID3D11Asynchronous *)query, gpu, sizeof(*gpu));
+    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
+    hr = query_wait(query, gpu, sizeof(*gpu));
     d3d12_gl_device_unlock(device);
     QueryPerformanceCounter(&counter);
     *cpu = counter.QuadPart;
-    ID3D11Query_Release(query);
+    wined3d_query_decref(query);
     return hr;
 }
 

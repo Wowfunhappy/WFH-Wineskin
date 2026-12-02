@@ -84,9 +84,8 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
         DeleteFileA(path);
         return;
     }
-    ID3D11DeviceContext_CopyResource(chain->device->d3d11_context, (ID3D11Resource *)staging, (ID3D11Resource *)source);
-    if (SUCCEEDED(ID3D11DeviceContext_Map(chain->device->d3d11_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ,
-            0, &mapped)) && (row = malloc(desc.Width * 4)))
+    d3d12_gl_copy_whole(chain->device, (ID3D11Resource *)staging, (ID3D11Resource *)source);
+    if (SUCCEEDED(d3d12_gl_map_read(chain->device, (ID3D11Resource *)staging, 0, &mapped)) && (row = malloc(desc.Width * 4)))
     {
         snprintf(path, sizeof(path), "%s\\present.bmp", directory);
         file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -132,7 +131,7 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
             CloseHandle(file);
         }
         free(row);
-        ID3D11DeviceContext_Unmap(chain->device->d3d11_context, (ID3D11Resource *)staging, 0);
+        d3d12_gl_unmap(chain->device, (ID3D11Resource *)staging, 0);
     }
     ID3D11Texture2D_Release(staging);
     /* The trigger goes once the picture is complete. */
@@ -168,7 +167,7 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
     {
         if (FAILED(hr = d3d12_gl_texture_acquire(chain->device, chain->buffers[chain->current], &src))) goto done;
         if (FAILED(hr = IDXGISwapChain3_GetBuffer(chain->native, 0, &IID_ID3D11Texture2D, (void **)&dst))) goto done;
-        ID3D11DeviceContext_CopyResource(chain->device->d3d11_context, (ID3D11Resource *)dst, (ID3D11Resource *)src);
+        d3d12_gl_copy_whole(chain->device, (ID3D11Resource *)dst, (ID3D11Resource *)src);
         swapchain_dump(chain, src);
         if (FAILED(hr = ID3D11Device_GetDeviceRemovedReason(chain->device->d3d11_device)))
         {
