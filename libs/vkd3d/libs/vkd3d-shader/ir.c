@@ -17706,6 +17706,10 @@ enum vkd3d_result vsir_program_transform(struct vsir_program *program, uint64_t 
     return ctx.result;
 }
 
+/* WINESKIN: the register space of the single-register ranges that vsir_program_resolve_descriptor_indices()
+ * declares; Direct3D 12 reserves spaces from 0xfffffff0 on, so that no shader has it. */
+#define SM5_INDEX_SLOT_SPACE (~0u)
+
 /* WINESKIN: a shader model 5.1 (or 4.x/5.0) program written back as 4.x/5.0 bytecode for a Direct3D 11
  * device: each descriptor range of the program moves to the flat register its binding in the interface
  * info gives (binding.binding is the register of the binding's first descriptor), in space 0; a range of
@@ -17915,6 +17919,7 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
 {
     const struct vkd3d_shader_interface_info *interface = vkd3d_find_struct(compile_info->next, INTERFACE_INFO);
     enum vkd3d_shader_visibility visibility = sm5_remap_visibility(program->shader_version.type);
+    bool index_slots = !!vkd3d_find_struct(compile_info->next, DESCRIPTOR_INDEX_INFO);
     struct sm5_descriptor_remap *remaps = NULL;
     struct vkd3d_shader_instruction *ins;
     struct vsir_program_iterator it;
@@ -17933,14 +17938,17 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
         const struct vkd3d_shader_resource_binding *binding = NULL;
         enum vkd3d_shader_descriptor_type type;
         unsigned int first, count, base, k;
+        bool bound;
 
         if (!(range = sm5_remap_declaration(ins, &reg)))
             continue;
+        /* The range of an index slot is at its register. */
+        bound = interface && !(index_slots && range->space == SM5_INDEX_SLOT_SPACE);
         type = sm5_remap_descriptor_type(reg->type);
         first = range->first;
         count = range->last == ~0u ? 1 : range->last - range->first + 1;
         base = first;
-        for (i = 0; interface && i < interface->binding_count; ++i)
+        for (i = 0; bound && i < interface->binding_count; ++i)
         {
             const struct vkd3d_shader_resource_binding *b = &interface->bindings[i];
 
@@ -17951,7 +17959,7 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
             binding = b;
             break;
         }
-        if (interface && !binding)
+        if (bound && !binding)
         {
             vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
                     "No binding for descriptor type %#x, space %u, registers %u-%u.",
@@ -18035,6 +18043,1419 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
 
     ret = sm5_lower_descriptor_indexing(program, remaps, remap_count, message_context);
     vkd3d_free(remaps);
+    return ret;
+}
+
+/* WINESKIN: descriptor indices that are pure functions of values the caller has: literals, constant buffers
+ * at constant addresses and, with VKD3D_SHADER_DESCRIPTOR_INDEX_INPUTS, constant pixel shader inputs or a
+ * vertex shader's inputs, instance ID and vertex ID (struct vkd3d_shader_descriptor_index_info). The program
+ * is the parser's: the SSA values and blocks of DXIL, or the temps and structured control flow of 4.x/5.x
+ * bytecode.
+ *
+ * The analysis walks the instructions once, in order, and gives each register component the expression it
+ * holds, or none. An SSA value has one definition, which dominates its uses. A temp has the expression of its
+ * last definition; where control flow joins it keeps it only if all paths agree, and a loop or switch takes it
+ * away from every temp written inside, on entry, at each case, and at the end. */
+
+#define SM5_INDEX_BUCKET_COUNT 256
+
+/* Nodes and expressions are named by their index plus one; 0 is an unknown expression. */
+struct sm5_index_node
+{
+    struct vkd3d_shader_index_node node;
+    unsigned int next;
+};
+
+/* A declared range of descriptors. */
+struct sm5_index_range
+{
+    enum vsir_register_type type;
+    unsigned int id;
+    struct vsir_register_range range;
+    /* An access has an unknown index: the range needs a register for each descriptor. */
+    bool elements;
+    /* All accesses go through those registers. */
+    bool elements_only;
+    bool written;
+    bool may_alias;
+};
+
+/* An operand that names a descriptor of an array. */
+struct sm5_index_access
+{
+    struct vsir_operand *reg;
+    unsigned int range;
+    unsigned int value;
+    /* Index of the slot plus one, or 0. */
+    unsigned int slot;
+};
+
+struct sm5_index_slot
+{
+    unsigned int range;
+    unsigned int value;
+};
+
+struct sm5_index_output
+{
+    unsigned int value;
+    unsigned int write_count;
+    unsigned int block;
+};
+
+struct sm5_index_frame
+{
+    enum vkd3d_shader_opcode opcode;
+    /* The instruction that opens the frame. */
+    size_t start;
+    /* Of an IF: the state at its start and at the end of its first branch. */
+    unsigned int *entry, *first_exit;
+};
+
+struct sm5_index_analysis
+{
+    struct vsir_program *program;
+    const struct vkd3d_shader_descriptor_index_info *info;
+    unsigned int flags;
+    bool out_of_memory;
+
+    struct sm5_index_node *nodes;
+    size_t node_count, node_capacity;
+    unsigned int buckets[SM5_INDEX_BUCKET_COUNT];
+
+    struct sm5_index_range *ranges;
+    size_t range_count, range_capacity;
+    struct sm5_index_access *accesses;
+    size_t access_count, access_capacity;
+    struct sm5_index_slot *slots;
+    size_t slot_count, slot_capacity;
+
+    /* The expressions of the SSA values of a program in blocks. */
+    unsigned int *ssas;
+    /* The expressions of the temps and then the output registers of a structured program. */
+    unsigned int *values;
+    size_t value_count;
+    unsigned int temp_count;
+    struct sm5_index_frame *frames;
+    size_t frame_count, frame_capacity;
+
+    /* The outputs of a vertex shader: what they hold wherever it returns, or, in a program in blocks, the
+     * only write to each. */
+    struct sm5_index_output outputs[MAX_REG_OUTPUT * VKD3D_VEC4_SIZE];
+    unsigned int return_count, return_block;
+};
+
+static uint32_t sm5_index_float_to_u32(uint32_t bits)
+{
+    union { uint32_t u; float f; } v = {bits};
+
+    if (!(v.f > 0.0f))
+        return 0;
+    return v.f >= 4294967296.0f ? ~0u : (uint32_t)v.f;
+}
+
+static uint32_t sm5_index_float_to_i32(uint32_t bits)
+{
+    union { uint32_t u; float f; } v = {bits};
+
+    if (v.f != v.f)
+        return 0;
+    if (v.f >= 2147483648.0f)
+        return INT32_MAX;
+    return v.f <= -2147483648.0f ? 0x80000000u : (uint32_t)(int32_t)v.f;
+}
+
+static uint32_t sm5_index_float_bits(float f)
+{
+    union { float f; uint32_t u; } v = {f};
+
+    return v.u;
+}
+
+static unsigned int vsir_index_op_operand_count(enum vkd3d_shader_index_op op)
+{
+    switch (op)
+    {
+        case VKD3D_SHADER_INDEX_OP_LITERAL:
+        case VKD3D_SHADER_INDEX_OP_CBV:
+        case VKD3D_SHADER_INDEX_OP_INPUT:
+        case VKD3D_SHADER_INDEX_OP_INSTANCE_ID:
+        case VKD3D_SHADER_INDEX_OP_VERTEX_ID:
+            return 0;
+        case VKD3D_SHADER_INDEX_OP_NEG:
+        case VKD3D_SHADER_INDEX_OP_NOT:
+        case VKD3D_SHADER_INDEX_OP_FTOI:
+        case VKD3D_SHADER_INDEX_OP_FTOU:
+        case VKD3D_SHADER_INDEX_OP_ITOF:
+        case VKD3D_SHADER_INDEX_OP_UTOF:
+            return 1;
+        case VKD3D_SHADER_INDEX_OP_UBFE:
+        case VKD3D_SHADER_INDEX_OP_IBFE:
+        case VKD3D_SHADER_INDEX_OP_SELECT:
+            return 3;
+        case VKD3D_SHADER_INDEX_OP_BFI:
+            return 4;
+        default:
+            return 2;
+    }
+}
+
+static uint32_t vsir_index_op_evaluate(enum vkd3d_shader_index_op op, const uint32_t *v)
+{
+    uint32_t width, offset, mask;
+
+    switch (op)
+    {
+        case VKD3D_SHADER_INDEX_OP_ADD: return v[0] + v[1];
+        case VKD3D_SHADER_INDEX_OP_MUL: return v[0] * v[1];
+        case VKD3D_SHADER_INDEX_OP_NEG: return 0u - v[0];
+        case VKD3D_SHADER_INDEX_OP_AND: return v[0] & v[1];
+        case VKD3D_SHADER_INDEX_OP_OR: return v[0] | v[1];
+        case VKD3D_SHADER_INDEX_OP_XOR: return v[0] ^ v[1];
+        case VKD3D_SHADER_INDEX_OP_NOT: return ~v[0];
+        case VKD3D_SHADER_INDEX_OP_SHL: return v[0] << (v[1] & 31);
+        case VKD3D_SHADER_INDEX_OP_USHR: return v[0] >> (v[1] & 31);
+        case VKD3D_SHADER_INDEX_OP_ISHR: return (int32_t)v[0] >> (v[1] & 31);
+        case VKD3D_SHADER_INDEX_OP_IMIN: return min((int32_t)v[0], (int32_t)v[1]);
+        case VKD3D_SHADER_INDEX_OP_IMAX: return max((int32_t)v[0], (int32_t)v[1]);
+        case VKD3D_SHADER_INDEX_OP_UMIN: return min(v[0], v[1]);
+        case VKD3D_SHADER_INDEX_OP_UMAX: return max(v[0], v[1]);
+        case VKD3D_SHADER_INDEX_OP_EQ: return v[0] == v[1] ? ~0u : 0;
+        case VKD3D_SHADER_INDEX_OP_NE: return v[0] != v[1] ? ~0u : 0;
+        case VKD3D_SHADER_INDEX_OP_ILT: return (int32_t)v[0] < (int32_t)v[1] ? ~0u : 0;
+        case VKD3D_SHADER_INDEX_OP_IGE: return (int32_t)v[0] >= (int32_t)v[1] ? ~0u : 0;
+        case VKD3D_SHADER_INDEX_OP_ULT: return v[0] < v[1] ? ~0u : 0;
+        case VKD3D_SHADER_INDEX_OP_UGE: return v[0] >= v[1] ? ~0u : 0;
+        case VKD3D_SHADER_INDEX_OP_SELECT: return v[0] ? v[1] : v[2];
+        case VKD3D_SHADER_INDEX_OP_FTOI: return sm5_index_float_to_i32(v[0]);
+        case VKD3D_SHADER_INDEX_OP_FTOU: return sm5_index_float_to_u32(v[0]);
+        case VKD3D_SHADER_INDEX_OP_ITOF: return sm5_index_float_bits((int32_t)v[0]);
+        case VKD3D_SHADER_INDEX_OP_UTOF: return sm5_index_float_bits(v[0]);
+
+        case VKD3D_SHADER_INDEX_OP_UBFE:
+        case VKD3D_SHADER_INDEX_OP_IBFE:
+            width = v[0] & 31;
+            offset = v[1] & 31;
+            if (!width)
+                return 0;
+            mask = width + offset < 32 ? v[2] << (32 - width - offset) : v[2];
+            offset = width + offset < 32 ? 32 - width : offset;
+            return op == VKD3D_SHADER_INDEX_OP_UBFE ? mask >> offset : (uint32_t)((int32_t)mask >> offset);
+
+        case VKD3D_SHADER_INDEX_OP_BFI:
+            width = v[0] & 31;
+            offset = v[1] & 31;
+            mask = ((1u << width) - 1) << offset;
+            return ((v[2] << offset) & mask) | (v[3] & ~mask);
+
+        default:
+            return 0;
+    }
+}
+
+void vkd3d_shader_evaluate_index_nodes(const struct vkd3d_shader_index_node *nodes,
+        unsigned int node_count, uint32_t *values, unsigned int flags)
+{
+    unsigned int i, j, count;
+    uint32_t operands[4];
+
+    for (i = 0; i < node_count; ++i)
+    {
+        if ((nodes[i].flags & flags) != flags)
+            continue;
+        if (nodes[i].op == VKD3D_SHADER_INDEX_OP_LITERAL)
+            values[i] = nodes[i].u.literal;
+        else if ((count = vsir_index_op_operand_count(nodes[i].op)))
+        {
+            for (j = 0; j < count; ++j)
+                operands[j] = values[nodes[i].u.operands[j]];
+            values[i] = vsir_index_op_evaluate(nodes[i].op, operands);
+        }
+    }
+}
+
+static const struct vkd3d_shader_index_node *sm5_index_get_node(const struct sm5_index_analysis *a,
+        unsigned int value)
+{
+    return &a->nodes[value - 1].node;
+}
+
+static bool sm5_index_is_literal(const struct sm5_index_analysis *a, unsigned int value)
+{
+    return sm5_index_get_node(a, value)->op == VKD3D_SHADER_INDEX_OP_LITERAL;
+}
+
+/* The expression of a node whose unused members are zero. */
+static unsigned int sm5_index_add_node(struct sm5_index_analysis *a, const struct vkd3d_shader_index_node *node)
+{
+    const uint32_t *words = (const uint32_t *)node;
+    unsigned int hash = 0, i, value;
+
+    for (i = 0; i < sizeof(*node) / sizeof(*words); ++i)
+        hash = (hash ^ words[i]) * 0x9e3779b1u;
+    hash >>= 24;
+
+    for (value = a->buckets[hash]; value; value = a->nodes[value - 1].next)
+    {
+        if (!memcmp(&a->nodes[value - 1].node, node, sizeof(*node)))
+            return value;
+    }
+    if (!vkd3d_array_reserve((void **)&a->nodes, &a->node_capacity, a->node_count + 1, sizeof(*a->nodes)))
+    {
+        a->out_of_memory = true;
+        return 0;
+    }
+    a->nodes[a->node_count].node = *node;
+    a->nodes[a->node_count].next = a->buckets[hash];
+    return a->buckets[hash] = ++a->node_count;
+}
+
+static unsigned int sm5_index_literal(struct sm5_index_analysis *a, uint32_t literal)
+{
+    struct vkd3d_shader_index_node node;
+
+    memset(&node, 0, sizeof(node));
+    node.op = VKD3D_SHADER_INDEX_OP_LITERAL;
+    node.u.literal = literal;
+    return sm5_index_add_node(a, &node);
+}
+
+static unsigned int sm5_index_operation(struct sm5_index_analysis *a, enum vkd3d_shader_index_op op,
+        unsigned int v0, unsigned int v1, unsigned int v2, unsigned int v3)
+{
+    unsigned int count = vsir_index_op_operand_count(op), i, literal_count = 0;
+    const struct vkd3d_shader_index_node *node;
+    struct vkd3d_shader_index_node new_node;
+    unsigned int values[] = {v0, v1, v2, v3};
+    uint32_t operands[4] = {0}, literal;
+
+    for (i = 0; i < count; ++i)
+    {
+        if (!values[i])
+            return 0;
+        node = sm5_index_get_node(a, values[i]);
+        if (node->op == VKD3D_SHADER_INDEX_OP_LITERAL)
+        {
+            operands[i] = node->u.literal;
+            ++literal_count;
+        }
+    }
+    if (literal_count == count)
+        return sm5_index_literal(a, vsir_index_op_evaluate(op, operands));
+
+    /* The operands of a commutative operation have one order, a literal last. */
+    switch (op)
+    {
+        case VKD3D_SHADER_INDEX_OP_ADD:
+        case VKD3D_SHADER_INDEX_OP_MUL:
+        case VKD3D_SHADER_INDEX_OP_AND:
+        case VKD3D_SHADER_INDEX_OP_OR:
+        case VKD3D_SHADER_INDEX_OP_XOR:
+        case VKD3D_SHADER_INDEX_OP_IMIN:
+        case VKD3D_SHADER_INDEX_OP_IMAX:
+        case VKD3D_SHADER_INDEX_OP_UMIN:
+        case VKD3D_SHADER_INDEX_OP_UMAX:
+        case VKD3D_SHADER_INDEX_OP_EQ:
+        case VKD3D_SHADER_INDEX_OP_NE:
+            if (sm5_index_is_literal(a, values[0]) || (!literal_count && values[0] > values[1]))
+            {
+                i = values[0];
+                values[0] = values[1];
+                values[1] = i;
+            }
+            break;
+        default:
+            break;
+    }
+
+    if (count == 2 && sm5_index_is_literal(a, values[1]))
+    {
+        literal = sm5_index_get_node(a, values[1])->u.literal;
+        node = sm5_index_get_node(a, values[0]);
+        if (op == VKD3D_SHADER_INDEX_OP_ADD && node->op == VKD3D_SHADER_INDEX_OP_ADD
+                && sm5_index_is_literal(a, node->u.operands[1] + 1))
+        {
+            values[0] = node->u.operands[0] + 1;
+            literal += sm5_index_get_node(a, node->u.operands[1] + 1)->u.literal;
+            if (!(values[1] = sm5_index_literal(a, literal)))
+                return 0;
+        }
+        if (!literal && (op == VKD3D_SHADER_INDEX_OP_ADD || op == VKD3D_SHADER_INDEX_OP_OR
+                || op == VKD3D_SHADER_INDEX_OP_XOR || op == VKD3D_SHADER_INDEX_OP_SHL
+                || op == VKD3D_SHADER_INDEX_OP_USHR || op == VKD3D_SHADER_INDEX_OP_ISHR))
+            return values[0];
+        if (literal == ~0u && op == VKD3D_SHADER_INDEX_OP_AND)
+            return values[0];
+    }
+
+    memset(&new_node, 0, sizeof(new_node));
+    new_node.op = op;
+    for (i = 0; i < count; ++i)
+    {
+        new_node.flags |= sm5_index_get_node(a, values[i])->flags;
+        new_node.u.operands[i] = values[i] - 1;
+    }
+    return sm5_index_add_node(a, &new_node);
+}
+
+static struct sm5_index_range *sm5_index_find_range(const struct sm5_index_analysis *a,
+        const struct vsir_operand *reg)
+{
+    size_t i;
+
+    for (i = 0; i < a->range_count; ++i)
+    {
+        if (a->ranges[i].type == reg->type && a->ranges[i].id == reg->idx[0].offset)
+            return &a->ranges[i];
+    }
+    return NULL;
+}
+
+/* 32-bit values and the booleans of DXIL, which are ~0u or 0 in expressions. */
+static bool sm5_index_has_value(const struct vsir_operand *reg)
+{
+    if (reg->precision != VKD3D_SHADER_REGISTER_PRECISION_DEFAULT)
+        return false;
+    return reg->data_type == VSIR_DATA_BOOL || reg->data_type == VSIR_DATA_F32
+            || reg->data_type == VSIR_DATA_I32 || reg->data_type == VSIR_DATA_U32;
+}
+
+static unsigned int sm5_index_source(struct sm5_index_analysis *a, const struct vsir_src_operand *src,
+        unsigned int lane);
+
+/* The expression of a register index. */
+static unsigned int sm5_index_address(struct sm5_index_analysis *a, const struct vsir_register_index *idx)
+{
+    unsigned int value = sm5_index_literal(a, idx->offset);
+
+    if (!idx->rel_addr)
+        return value;
+    return sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_ADD, sm5_index_source(a, idx->rel_addr, 0), value, 0, 0);
+}
+
+static unsigned int sm5_index_constant_buffer(struct sm5_index_analysis *a,
+        const struct vsir_operand *reg, unsigned int component)
+{
+    struct vkd3d_shader_index_node node;
+    const struct sm5_index_range *range;
+    unsigned int buffer, offset;
+
+    if (reg->idx_count != 3 || !(range = sm5_index_find_range(a, reg)))
+        return 0;
+    if (!(buffer = sm5_index_address(a, &reg->idx[1])) || !sm5_index_is_literal(a, buffer)
+            || !(offset = sm5_index_address(a, &reg->idx[2])) || !sm5_index_is_literal(a, offset))
+        return 0;
+    memset(&node, 0, sizeof(node));
+    node.op = VKD3D_SHADER_INDEX_OP_CBV;
+    node.u.cbv.register_space = range->range.space;
+    node.u.cbv.register_index = sm5_index_get_node(a, buffer)->u.literal;
+    node.u.cbv.offset = sm5_index_get_node(a, offset)->u.literal;
+    node.u.cbv.component = component;
+    return sm5_index_add_node(a, &node);
+}
+
+/* The signature component that an I/O operand names. The component of a source operand is relative to the
+ * element's first one in DXIL; that of a destination is the register's. */
+static const struct vsir_signature_element *sm5_index_signature_component(const struct sm5_index_analysis *a,
+        const struct vsir_signature *signature, const struct vsir_operand *reg, unsigned int component,
+        bool relative, struct vkd3d_shader_index_io *io)
+{
+    const struct vsir_signature_element *e;
+    unsigned int i, row = 0;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            return NULL;
+    }
+    if (a->program->normalisation_level == VSIR_NORMALISED_SM6)
+    {
+        if (!reg->idx_count || reg->idx_count > 2
+                || reg->idx[reg->idx_count - 1].offset >= signature->element_count)
+            return NULL;
+        e = &signature->elements[reg->idx[reg->idx_count - 1].offset];
+        if (reg->idx_count == 2)
+            row = reg->idx[0].offset;
+        if (relative && e->mask)
+            component += vsir_write_mask_get_component_idx(e->mask);
+    }
+    else
+    {
+        if (reg->idx_count != 1
+                || !(e = vsir_signature_find_element_for_reg(signature, reg->idx[0].offset, 1u << component)))
+            return NULL;
+        row = reg->idx[0].offset - e->register_index;
+    }
+    if (component >= VKD3D_VEC4_SIZE || !(e->mask & (1u << component)) || row >= e->register_count
+            || e->register_index == UINT_MAX || e->min_precision != VKD3D_SHADER_MINIMUM_PRECISION_NONE)
+        return NULL;
+
+    for (i = 0, io->element = row; &signature->elements[i] != e; ++i)
+        io->element += signature->elements[i].register_count;
+    io->register_index = e->register_index + row;
+    io->component = component;
+    return e;
+}
+
+static unsigned int sm5_index_input(struct sm5_index_analysis *a, const struct vsir_operand *reg,
+        unsigned int component)
+{
+    enum vkd3d_shader_type type = a->program->shader_version.type;
+    const struct vsir_signature_element *e;
+    struct vkd3d_shader_index_node node;
+
+    if (!(a->flags & VKD3D_SHADER_DESCRIPTOR_INDEX_INPUTS))
+        return 0;
+    if (type != VKD3D_SHADER_TYPE_VERTEX && type != VKD3D_SHADER_TYPE_PIXEL)
+        return 0;
+
+    memset(&node, 0, sizeof(node));
+    node.op = VKD3D_SHADER_INDEX_OP_INPUT;
+    node.flags = VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS;
+    if (!(e = sm5_index_signature_component(a, &a->program->input_signature, reg, component, true, &node.u.io)))
+        return 0;
+    if (a->flags & VKD3D_SHADER_DESCRIPTOR_INDEX_INPUT_MASKS
+            && (node.u.io.register_index >= ARRAY_SIZE(a->info->input_masks)
+            || !(a->info->input_masks[node.u.io.register_index] & (1u << node.u.io.component))))
+        return 0;
+
+    if (type == VKD3D_SHADER_TYPE_VERTEX && (e->sysval_semantic == VKD3D_SHADER_SV_INSTANCE_ID
+            || e->sysval_semantic == VKD3D_SHADER_SV_VERTEX_ID))
+    {
+        memset(&node.u, 0, sizeof(node.u));
+        node.op = e->sysval_semantic == VKD3D_SHADER_SV_INSTANCE_ID
+                ? VKD3D_SHADER_INDEX_OP_INSTANCE_ID : VKD3D_SHADER_INDEX_OP_VERTEX_ID;
+        return sm5_index_add_node(a, &node);
+    }
+    if (e->sysval_semantic != VKD3D_SHADER_SV_NONE)
+        return 0;
+    if (type == VKD3D_SHADER_TYPE_PIXEL && e->interpolation_mode != VKD3DSIM_CONSTANT)
+        return 0;
+    return sm5_index_add_node(a, &node);
+}
+
+static unsigned int sm5_index_source(struct sm5_index_analysis *a, const struct vsir_src_operand *src,
+        unsigned int lane)
+{
+    unsigned int component = vsir_swizzle_get_component(src->swizzle, lane), value = 0;
+    const struct vsir_operand *reg = &src->reg;
+    uint32_t literal;
+
+    if (!sm5_index_has_value(reg))
+        return 0;
+
+    switch (reg->type)
+    {
+        case VSIR_REGISTER_IMMCONST:
+            literal = reg->u.immconst_u32[reg->dimension == VSIR_DIMENSION_VEC4 ? component : 0];
+            if (reg->data_type == VSIR_DATA_BOOL)
+                literal = literal ? ~0u : 0;
+            value = sm5_index_literal(a, literal);
+            break;
+
+        case VSIR_REGISTER_CONSTBUFFER:
+            value = sm5_index_constant_buffer(a, reg, component);
+            break;
+
+        case VSIR_REGISTER_INPUT:
+            value = sm5_index_input(a, reg, component);
+            break;
+
+        case VSIR_REGISTER_SSA:
+            if (a->ssas && reg->idx[0].offset < a->program->ssa_count)
+                value = a->ssas[reg->idx[0].offset * VKD3D_VEC4_SIZE + component];
+            break;
+
+        case VSIR_REGISTER_TEMP:
+            if (a->values && reg->idx[0].offset < a->temp_count)
+                value = a->values[reg->idx[0].offset * VKD3D_VEC4_SIZE + component];
+            break;
+
+        default:
+            break;
+    }
+
+    if (src->modifiers == VKD3DSPSM_NONE)
+        return value;
+    if (src->modifiers == VKD3DSPSM_NEG && (reg->data_type == VSIR_DATA_I32 || reg->data_type == VSIR_DATA_U32))
+        return sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_NEG, value, 0, 0, 0);
+    return 0;
+}
+
+/* The expression of a component that an instruction writes. */
+static unsigned int sm5_index_result(struct sm5_index_analysis *a, const struct vkd3d_shader_instruction *ins,
+        unsigned int dst_idx, unsigned int lane)
+{
+    const struct vsir_dst_operand *dst = &ins->dst[dst_idx];
+    bool bool_src = false, bool_dst = dst->reg.data_type == VSIR_DATA_BOOL;
+    unsigned int v[4] = {0}, i;
+
+    if (ins->predicate || dst->modifiers || dst->shift || !sm5_index_has_value(&dst->reg)
+            || ins->src_count > ARRAY_SIZE(v))
+        return 0;
+
+    switch (ins->opcode)
+    {
+        case VSIR_OP_AND:
+        case VSIR_OP_BFI:
+        case VSIR_OP_FTOI:
+        case VSIR_OP_FTOU:
+        case VSIR_OP_IADD:
+        case VSIR_OP_IBFE:
+        case VSIR_OP_IEQ:
+        case VSIR_OP_IGE:
+        case VSIR_OP_ILT:
+        case VSIR_OP_IMAD:
+        case VSIR_OP_IMAX:
+        case VSIR_OP_IMIN:
+        case VSIR_OP_IMUL:
+        case VSIR_OP_IMUL_LOW:
+        case VSIR_OP_INE:
+        case VSIR_OP_INEG:
+        case VSIR_OP_ISHL:
+        case VSIR_OP_ISHR:
+        case VSIR_OP_ITOF:
+        case VSIR_OP_ITOI:
+        case VSIR_OP_MOV:
+        case VSIR_OP_MOVC:
+        case VSIR_OP_NOT:
+        case VSIR_OP_OR:
+        case VSIR_OP_UBFE:
+        case VSIR_OP_UGE:
+        case VSIR_OP_ULT:
+        case VSIR_OP_UMAX:
+        case VSIR_OP_UMIN:
+        case VSIR_OP_UMUL:
+        case VSIR_OP_USHR:
+        case VSIR_OP_UTOF:
+        case VSIR_OP_UTOU:
+        case VSIR_OP_XOR:
+            break;
+        default:
+            return 0;
+    }
+
+    for (i = 0; i < ins->src_count; ++i)
+    {
+        bool_src |= ins->src[i].reg.data_type == VSIR_DATA_BOOL;
+        if (!(v[i] = sm5_index_source(a, &ins->src[i], lane)))
+            return 0;
+    }
+
+    /* Operations on the booleans of DXIL that ~0u and 0 are right for. */
+    switch (ins->opcode)
+    {
+        case VSIR_OP_AND:
+        case VSIR_OP_MOV:
+        case VSIR_OP_NOT:
+        case VSIR_OP_OR:
+        case VSIR_OP_XOR:
+            if (bool_src != bool_dst)
+                return 0;
+            break;
+        case VSIR_OP_IEQ:
+        case VSIR_OP_INE:
+        case VSIR_OP_ITOF:
+        case VSIR_OP_ITOI:
+        case VSIR_OP_MOVC:
+        case VSIR_OP_UTOF:
+        case VSIR_OP_UTOU:
+            break;
+        default:
+            if (bool_src)
+                return 0;
+            break;
+    }
+
+#define SM5_INDEX_OP(op) sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_##op, v[0], v[1], v[2], v[3])
+    switch (ins->opcode)
+    {
+        case VSIR_OP_MOV: return v[0];
+        case VSIR_OP_AND: return SM5_INDEX_OP(AND);
+        case VSIR_OP_OR: return SM5_INDEX_OP(OR);
+        case VSIR_OP_XOR: return SM5_INDEX_OP(XOR);
+        case VSIR_OP_NOT: return SM5_INDEX_OP(NOT);
+        case VSIR_OP_IADD: return SM5_INDEX_OP(ADD);
+        case VSIR_OP_INEG: return SM5_INDEX_OP(NEG);
+        case VSIR_OP_IMUL_LOW: return SM5_INDEX_OP(MUL);
+        case VSIR_OP_ISHL: return SM5_INDEX_OP(SHL);
+        case VSIR_OP_ISHR: return SM5_INDEX_OP(ISHR);
+        case VSIR_OP_USHR: return SM5_INDEX_OP(USHR);
+        case VSIR_OP_UBFE: return SM5_INDEX_OP(UBFE);
+        case VSIR_OP_IBFE: return SM5_INDEX_OP(IBFE);
+        case VSIR_OP_BFI: return SM5_INDEX_OP(BFI);
+        case VSIR_OP_IMIN: return SM5_INDEX_OP(IMIN);
+        case VSIR_OP_IMAX: return SM5_INDEX_OP(IMAX);
+        case VSIR_OP_UMIN: return SM5_INDEX_OP(UMIN);
+        case VSIR_OP_UMAX: return SM5_INDEX_OP(UMAX);
+        case VSIR_OP_IEQ: return SM5_INDEX_OP(EQ);
+        case VSIR_OP_INE: return SM5_INDEX_OP(NE);
+        case VSIR_OP_ILT: return SM5_INDEX_OP(ILT);
+        case VSIR_OP_IGE: return SM5_INDEX_OP(IGE);
+        case VSIR_OP_ULT: return SM5_INDEX_OP(ULT);
+        case VSIR_OP_UGE: return SM5_INDEX_OP(UGE);
+        case VSIR_OP_MOVC: return SM5_INDEX_OP(SELECT);
+        case VSIR_OP_FTOI: return SM5_INDEX_OP(FTOI);
+        case VSIR_OP_FTOU: return SM5_INDEX_OP(FTOU);
+        case VSIR_OP_ITOF: return SM5_INDEX_OP(ITOF);
+
+        case VSIR_OP_IMUL:
+        case VSIR_OP_UMUL:
+            /* The high half is the first result. */
+            return dst_idx == 1 ? SM5_INDEX_OP(MUL) : 0;
+
+        case VSIR_OP_IMAD:
+            v[0] = SM5_INDEX_OP(MUL);
+            return sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_ADD, v[0], v[2], 0, 0);
+
+        case VSIR_OP_UTOF:
+            if (bool_src)
+                v[0] = sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_AND, v[0], sm5_index_literal(a, 1), 0, 0);
+            return SM5_INDEX_OP(UTOF);
+
+        case VSIR_OP_ITOI:
+        case VSIR_OP_UTOU:
+            if (bool_src == bool_dst || (bool_src && ins->opcode == VSIR_OP_ITOI))
+                return v[0];
+            v[0] = sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_AND, v[0], sm5_index_literal(a, 1), 0, 0);
+            return bool_src ? v[0]
+                    : sm5_index_operation(a, VKD3D_SHADER_INDEX_OP_NE, v[0], sm5_index_literal(a, 0), 0, 0);
+
+        default:
+            return 0;
+    }
+#undef SM5_INDEX_OP
+}
+
+static bool sm5_index_is_uav_read(const struct vkd3d_shader_instruction *ins)
+{
+    switch (ins->opcode)
+    {
+        case VSIR_OP_BUFINFO:
+        case VSIR_OP_LD_RAW:
+        case VSIR_OP_LD_RAW_S:
+        case VSIR_OP_LD_STRUCTURED:
+        case VSIR_OP_LD_STRUCTURED_S:
+        case VSIR_OP_LD_UAV_TYPED:
+        case VSIR_OP_LD_UAV_TYPED_S:
+        case VSIR_OP_RESINFO:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Records the accesses to descriptor arrays in an operand and in its relative addresses. */
+static bool sm5_index_add_accesses(struct sm5_index_analysis *a, const struct vkd3d_shader_instruction *ins,
+        struct vsir_operand *reg)
+{
+    struct sm5_index_access *access;
+    struct sm5_index_range *range;
+    unsigned int i, value;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr && !sm5_index_add_accesses(a, ins, &reg->idx[i].rel_addr->reg))
+            return false;
+    }
+    if (sm5_remap_descriptor_type(reg->type) == VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT || reg->idx_count < 2
+            || !(range = sm5_index_find_range(a, reg)) || range->range.first == range->range.last)
+        return true;
+
+    value = sm5_index_address(a, &reg->idx[1]);
+
+    if (!vkd3d_array_reserve((void **)&a->accesses, &a->access_capacity, a->access_count + 1, sizeof(*a->accesses)))
+        return false;
+    access = &a->accesses[a->access_count++];
+    access->reg = reg;
+    access->range = range - a->ranges;
+    access->value = value;
+    access->slot = 0;
+
+    if (!value)
+        range->elements = true;
+    if (reg->type == VSIR_REGISTER_UAV && !sm5_index_is_uav_read(ins))
+        range->written = true;
+    return !a->out_of_memory;
+}
+
+/* The place of an output register's component in a->values, or of its expression in a->outputs. */
+static bool sm5_index_output_component(const struct sm5_index_analysis *a, const struct vsir_operand *reg,
+        unsigned int component, unsigned int *idx)
+{
+    struct vkd3d_shader_index_io io;
+
+    if (!sm5_index_signature_component(a, &a->program->output_signature, reg, component, false, &io)
+            || io.register_index >= MAX_REG_OUTPUT)
+        return false;
+    *idx = io.register_index * VKD3D_VEC4_SIZE + io.component;
+    return true;
+}
+
+static bool sm5_index_is_indirect(const struct vsir_operand *reg)
+{
+    unsigned int i;
+
+    for (i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            return true;
+    }
+    return false;
+}
+
+/* Gives what an instruction writes its expressions, or takes them away without "known". */
+static void sm5_index_write(struct sm5_index_analysis *a, const struct vkd3d_shader_instruction *ins,
+        unsigned int block, bool known)
+{
+    unsigned int values[2][VKD3D_VEC4_SIZE] = {0}, i, j, idx;
+    const struct vsir_dst_operand *dst;
+
+    for (i = 0; known && i < ins->dst_count && i < ARRAY_SIZE(values); ++i)
+    {
+        for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
+        {
+            if (ins->dst[i].write_mask & (1u << j))
+                values[i][j] = sm5_index_result(a, ins, i, j);
+        }
+    }
+
+    for (i = 0; i < ins->dst_count; ++i)
+    {
+        dst = &ins->dst[i];
+
+        if (dst->reg.type == VSIR_REGISTER_OUTPUT && sm5_index_is_indirect(&dst->reg))
+        {
+            /* Any output. */
+            for (j = 0; j < ARRAY_SIZE(a->outputs); ++j)
+            {
+                if (a->values)
+                    a->values[a->temp_count * VKD3D_VEC4_SIZE + j] = 0;
+                else
+                    a->outputs[j].write_count += 2;
+            }
+            continue;
+        }
+
+        for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
+        {
+            if (!(dst->write_mask & (1u << j)))
+                continue;
+            switch (dst->reg.type)
+            {
+                case VSIR_REGISTER_SSA:
+                    if (a->ssas && dst->reg.idx[0].offset < a->program->ssa_count)
+                        a->ssas[dst->reg.idx[0].offset * VKD3D_VEC4_SIZE + j]
+                                = i < ARRAY_SIZE(values) ? values[i][j] : 0;
+                    break;
+
+                case VSIR_REGISTER_TEMP:
+                    if (a->values && dst->reg.idx[0].offset < a->temp_count)
+                        a->values[dst->reg.idx[0].offset * VKD3D_VEC4_SIZE + j]
+                                = i < ARRAY_SIZE(values) ? values[i][j] : 0;
+                    break;
+
+                case VSIR_REGISTER_OUTPUT:
+                    if (!sm5_index_output_component(a, &dst->reg, j, &idx))
+                        break;
+                    if (a->values)
+                    {
+                        a->values[a->temp_count * VKD3D_VEC4_SIZE + idx] = i < ARRAY_SIZE(values) ? values[i][j] : 0;
+                    }
+                    else
+                    {
+                        a->outputs[idx].value = i < ARRAY_SIZE(values) ? values[i][j] : 0;
+                        ++a->outputs[idx].write_count;
+                        a->outputs[idx].block = block;
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+        }
+    }
+}
+
+/* Takes the expressions away from everything written between a LOOP or SWITCH and its end. */
+static void sm5_index_forget_written(struct sm5_index_analysis *a, size_t start)
+{
+    const struct vkd3d_shader_instruction_array *instructions = &a->program->instructions;
+    enum vkd3d_shader_opcode open = instructions->elements[start].opcode;
+    enum vkd3d_shader_opcode close = open == VSIR_OP_LOOP ? VSIR_OP_ENDLOOP : VSIR_OP_ENDSWITCH;
+    unsigned int depth = 0;
+    size_t i;
+
+    for (i = start; i < instructions->count; ++i)
+    {
+        const struct vkd3d_shader_instruction *ins = &instructions->elements[i];
+
+        if (ins->opcode == open)
+            ++depth;
+        else if (ins->opcode == close && !--depth)
+            break;
+        else if (!vsir_instruction_is_dcl(ins))
+            sm5_index_write(a, ins, 0, false);
+    }
+}
+
+static void sm5_index_join(struct sm5_index_analysis *a, const unsigned int *other)
+{
+    size_t i;
+
+    for (i = 0; i < a->value_count; ++i)
+    {
+        if (a->values[i] != other[i])
+            a->values[i] = 0;
+    }
+}
+
+static void sm5_index_pop_frame(struct sm5_index_analysis *a)
+{
+    struct sm5_index_frame *frame = &a->frames[--a->frame_count];
+
+    vkd3d_free(frame->entry);
+    vkd3d_free(frame->first_exit);
+}
+
+/* The state after an instruction of structured control flow. */
+static enum vkd3d_result sm5_index_control_flow(struct sm5_index_analysis *a,
+        const struct vkd3d_shader_instruction *ins, size_t ins_idx)
+{
+    size_t size = a->value_count * sizeof(*a->values);
+    struct sm5_index_frame *frame = a->frame_count ? &a->frames[a->frame_count - 1] : NULL;
+
+    switch (ins->opcode)
+    {
+        case VSIR_OP_IF:
+        case VSIR_OP_LOOP:
+        case VSIR_OP_SWITCH:
+            if (!vkd3d_array_reserve((void **)&a->frames, &a->frame_capacity, a->frame_count + 1, sizeof(*a->frames)))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            frame = &a->frames[a->frame_count];
+            memset(frame, 0, sizeof(*frame));
+            frame->opcode = ins->opcode;
+            frame->start = ins_idx;
+            ++a->frame_count;
+            if (ins->opcode == VSIR_OP_IF)
+            {
+                if (!(frame->entry = vkd3d_malloc(size)))
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                memcpy(frame->entry, a->values, size);
+            }
+            else
+            {
+                sm5_index_forget_written(a, ins_idx);
+            }
+            return VKD3D_OK;
+
+        case VSIR_OP_ELSE:
+            if (!frame || frame->opcode != VSIR_OP_IF || frame->first_exit)
+                return VKD3D_ERROR_INVALID_SHADER;
+            if (!(frame->first_exit = vkd3d_malloc(size)))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            memcpy(frame->first_exit, a->values, size);
+            memcpy(a->values, frame->entry, size);
+            return VKD3D_OK;
+
+        case VSIR_OP_ENDIF:
+            if (!frame || frame->opcode != VSIR_OP_IF)
+                return VKD3D_ERROR_INVALID_SHADER;
+            sm5_index_join(a, frame->first_exit ? frame->first_exit : frame->entry);
+            sm5_index_pop_frame(a);
+            return VKD3D_OK;
+
+        case VSIR_OP_CASE:
+        case VSIR_OP_DEFAULT:
+            if (!frame || frame->opcode != VSIR_OP_SWITCH)
+                return VKD3D_ERROR_INVALID_SHADER;
+            sm5_index_forget_written(a, frame->start);
+            return VKD3D_OK;
+
+        case VSIR_OP_ENDLOOP:
+        case VSIR_OP_ENDSWITCH:
+            if (!frame || frame->opcode != (ins->opcode == VSIR_OP_ENDLOOP ? VSIR_OP_LOOP : VSIR_OP_SWITCH))
+                return VKD3D_ERROR_INVALID_SHADER;
+            sm5_index_forget_written(a, frame->start);
+            sm5_index_pop_frame(a);
+            return VKD3D_OK;
+
+        case VSIR_OP_HS_CONTROL_POINT_PHASE:
+        case VSIR_OP_HS_FORK_PHASE:
+        case VSIR_OP_HS_JOIN_PHASE:
+            memset(a->values, 0, size);
+            return VKD3D_OK;
+
+        default:
+            return VKD3D_OK;
+    }
+}
+
+/* Outputs at a return of a structured program: those that every return agrees on keep their expressions. */
+static void sm5_index_return(struct sm5_index_analysis *a)
+{
+    const unsigned int *values = &a->values[a->temp_count * VKD3D_VEC4_SIZE];
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(a->outputs); ++i)
+    {
+        if (!a->return_count)
+            a->outputs[i].value = values[i];
+        else if (a->outputs[i].value != values[i])
+            a->outputs[i].value = 0;
+    }
+}
+
+/* Temps are followed in structured programs without subroutines. */
+static bool sm5_index_tracks_temps(struct vsir_program *program)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins;
+
+    if (program->cf_type != VSIR_CF_STRUCTURED)
+        return false;
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (ins->opcode == VSIR_OP_CALL || ins->opcode == VSIR_OP_CALLNZ || ins->opcode == VSIR_OP_FCALL
+                || ins->opcode == VSIR_OP_LABEL)
+            return false;
+    }
+    return true;
+}
+
+static bool sm5_index_distinct(const struct sm5_index_analysis *a, unsigned int v0, unsigned int v1)
+{
+    const struct vkd3d_shader_index_node *node;
+    unsigned int values[2] = {v0, v1}, i;
+    uint32_t addends[2] = {0};
+
+    for (i = 0; i < 2; ++i)
+    {
+        node = sm5_index_get_node(a, values[i]);
+        if (node->op == VKD3D_SHADER_INDEX_OP_LITERAL)
+        {
+            addends[i] = node->u.literal;
+            values[i] = 0;
+        }
+        else if (node->op == VKD3D_SHADER_INDEX_OP_ADD && sm5_index_is_literal(a, node->u.operands[1] + 1))
+        {
+            addends[i] = sm5_index_get_node(a, node->u.operands[1] + 1)->u.literal;
+            values[i] = node->u.operands[0] + 1;
+        }
+    }
+    return values[0] == values[1] && addends[0] != addends[1];
+}
+
+/* Chooses the accesses that get slots. */
+static enum vkd3d_result sm5_index_assign_slots(struct sm5_index_analysis *a)
+{
+    struct sm5_index_access *access;
+    struct sm5_index_range *range;
+    size_t i, j;
+
+    /* Two expressions of one UAV array can have the same value. With a register for each descriptor both
+     * accesses use the same one then; with slots they use two registers with one resource, whose order is
+     * not defined in the target when one of them writes. */
+    for (i = 0; i < a->access_count; ++i)
+    {
+        access = &a->accesses[i];
+        range = &a->ranges[access->range];
+        if (!range->written || range->may_alias)
+            continue;
+        if (range->elements)
+            range->may_alias = true;
+        for (j = 0; j < i && !range->may_alias; ++j)
+        {
+            if (a->accesses[j].range == access->range && a->accesses[j].value != access->value
+                    && !sm5_index_distinct(a, a->accesses[j].value, access->value))
+                range->may_alias = true;
+        }
+        if (range->may_alias && !(a->flags & VKD3D_SHADER_DESCRIPTOR_INDEX_ALIASING_UAVS))
+            range->elements = range->elements_only = true;
+    }
+
+    for (i = 0; i < a->access_count; ++i)
+    {
+        access = &a->accesses[i];
+        range = &a->ranges[access->range];
+        if (!access->value || range->elements_only)
+            continue;
+        /* The register of the element. An unbounded range may get fewer registers than it has descriptors. */
+        if (range->elements && range->range.last != ~0u && sm5_index_is_literal(a, access->value))
+            continue;
+
+        for (j = 0; j < a->slot_count; ++j)
+        {
+            if (a->slots[j].range == access->range && a->slots[j].value == access->value)
+                break;
+        }
+        if (j == a->slot_count)
+        {
+            if (!vkd3d_array_reserve((void **)&a->slots, &a->slot_capacity, a->slot_count + 1, sizeof(*a->slots)))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+            a->slots[j].range = access->range;
+            a->slots[j].value = access->value;
+            ++a->slot_count;
+        }
+        access->slot = j + 1;
+    }
+    return VKD3D_OK;
+}
+
+static void sm5_index_analysis_cleanup(struct sm5_index_analysis *a)
+{
+    while (a->frame_count)
+        sm5_index_pop_frame(a);
+    vkd3d_free(a->frames);
+    vkd3d_free(a->values);
+    vkd3d_free(a->ssas);
+    vkd3d_free(a->slots);
+    vkd3d_free(a->accesses);
+    vkd3d_free(a->ranges);
+    vkd3d_free(a->nodes);
+}
+
+/* With "outputs" the outputs are wanted, if the caller asked for them. */
+static enum vkd3d_result sm5_index_analysis_init(struct sm5_index_analysis *a, struct vsir_program *program,
+        const struct vkd3d_shader_descriptor_index_info *info, bool outputs)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins;
+    unsigned int block = 0, i;
+    bool analyse = false;
+    enum vkd3d_result ret;
+
+    memset(a, 0, sizeof(*a));
+    a->program = program;
+    a->info = info;
+    a->flags = info->flags;
+    if (!outputs || program->shader_version.type != VKD3D_SHADER_TYPE_VERTEX)
+        a->flags &= ~VKD3D_SHADER_DESCRIPTOR_INDEX_OUTPUTS;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        const struct vsir_register_range *range;
+        struct sm5_index_range *r;
+        struct vsir_operand *reg;
+
+        if (!(range = sm5_remap_declaration(ins, &reg)))
+            continue;
+        if (!vkd3d_array_reserve((void **)&a->ranges, &a->range_capacity, a->range_count + 1, sizeof(*a->ranges)))
+            goto out_of_memory;
+        r = &a->ranges[a->range_count++];
+        memset(r, 0, sizeof(*r));
+        r->type = reg->type;
+        r->id = reg->idx[0].offset;
+        r->range = *range;
+        if (range->first != range->last)
+            analyse = true;
+    }
+    if (!analyse && !(a->flags & VKD3D_SHADER_DESCRIPTOR_INDEX_OUTPUTS))
+        return VKD3D_OK;
+
+    if (program->cf_type == VSIR_CF_BLOCKS && program->ssa_count
+            && !(a->ssas = vkd3d_calloc(program->ssa_count, VKD3D_VEC4_SIZE * sizeof(*a->ssas))))
+        goto out_of_memory;
+    if (sm5_index_tracks_temps(program))
+    {
+        a->temp_count = program->temp_count;
+        a->value_count = (size_t)a->temp_count * VKD3D_VEC4_SIZE + ARRAY_SIZE(a->outputs);
+        if (!(a->values = vkd3d_calloc(a->value_count, sizeof(*a->values))))
+            goto out_of_memory;
+    }
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (vsir_instruction_is_dcl(ins))
+            continue;
+        if (ins->opcode == VSIR_OP_LABEL && program->cf_type == VSIR_CF_BLOCKS)
+        {
+            ++block;
+            continue;
+        }
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            if (!sm5_index_add_accesses(a, ins, &ins->dst[i].reg))
+                goto out_of_memory;
+        }
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            if (!sm5_index_add_accesses(a, ins, &ins->src[i].reg))
+                goto out_of_memory;
+        }
+
+        if (ins->opcode == VSIR_OP_RET || ins->opcode == VSIR_OP_RETP)
+        {
+            if (a->values)
+                sm5_index_return(a);
+            ++a->return_count;
+            a->return_block = block;
+        }
+        if (a->values && (ret = sm5_index_control_flow(a, ins, it.idx)) < 0)
+        {
+            sm5_index_analysis_cleanup(a);
+            return ret;
+        }
+        sm5_index_write(a, ins, block, true);
+    }
+    if (a->out_of_memory)
+        goto out_of_memory;
+
+    /* A program in blocks: an output has the expression of its only write if that is in the first block or in
+     * the one that returns. */
+    if (!a->values)
+    {
+        for (i = 0; i < ARRAY_SIZE(a->outputs); ++i)
+        {
+            if (program->cf_type != VSIR_CF_BLOCKS || a->return_count != 1 || a->outputs[i].write_count != 1
+                    || (a->outputs[i].block != 1 && a->outputs[i].block != a->return_block))
+                a->outputs[i].value = 0;
+        }
+    }
+
+    if ((ret = sm5_index_assign_slots(a)) < 0)
+        sm5_index_analysis_cleanup(a);
+    return ret;
+
+out_of_memory:
+    sm5_index_analysis_cleanup(a);
+    return VKD3D_ERROR_OUT_OF_MEMORY;
+}
+
+/* Marks a node and its operands in "used". */
+static void sm5_index_mark_nodes(const struct sm5_index_analysis *a, unsigned int *used, unsigned int value)
+{
+    unsigned int count, i, j;
+
+    used[value - 1] = 1;
+    for (i = value; i--;)
+    {
+        if (!used[i])
+            continue;
+        count = vsir_index_op_operand_count(a->nodes[i].node.op);
+        for (j = 0; j < count; ++j)
+            used[a->nodes[i].node.u.operands[j]] = 1;
+    }
+}
+
+/* Fills the output members of struct vkd3d_shader_descriptor_index_info, which are zero, after a scan for
+ * descriptors. */
+enum vkd3d_result vsir_program_scan_descriptor_indices(struct vsir_program *program,
+        struct vkd3d_shader_scan_descriptor_info *descriptors, struct vkd3d_shader_descriptor_index_info *info)
+{
+    const struct vsir_signature *signature = &program->output_signature;
+    unsigned int *map = NULL, i, j, k, count;
+    struct vkd3d_shader_index_output *output;
+    struct sm5_index_analysis a;
+    enum vkd3d_result ret;
+
+    if ((ret = sm5_index_analysis_init(&a, program, info, true)) < 0)
+        return ret;
+
+    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+    if (!(map = vkd3d_calloc(a.node_count + 1, sizeof(*map))))
+        goto done;
+    if (a.slot_count && !(info->slots = vkd3d_calloc(a.slot_count, sizeof(*info->slots))))
+        goto done;
+    if (a.flags & VKD3D_SHADER_DESCRIPTOR_INDEX_OUTPUTS
+            && !(info->outputs = vkd3d_calloc(ARRAY_SIZE(a.outputs), sizeof(*info->outputs))))
+        goto done;
+
+    for (i = 0; i < a.range_count; ++i)
+    {
+        const struct sm5_index_range *range = &a.ranges[i];
+
+        if (range->range.first == range->range.last)
+            continue;
+        for (j = 0; j < program->descriptors.count; ++j)
+        {
+            if (program->descriptors.descriptors[j].type == sm5_remap_descriptor_type(range->type)
+                    && program->descriptors.descriptors[j].register_id == range->id)
+                break;
+        }
+        if (j == program->descriptors.count || j >= descriptors->descriptor_count)
+        {
+            ret = VKD3D_ERROR_INVALID_SHADER;
+            goto done;
+        }
+        if (!range->elements)
+            descriptors->descriptors[j].flags |= VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_INDEX_SLOTS;
+        for (k = 0; k < a.slot_count; ++k)
+        {
+            if (a.slots[k].range != i)
+                continue;
+            info->slots[k].descriptor = descriptors->descriptors[j];
+            if (range->may_alias)
+                info->slots[k].flags |= VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_MAY_ALIAS;
+        }
+    }
+    info->slot_count = a.slot_count;
+
+    for (i = 0; i < a.slot_count; ++i)
+    {
+        for (j = 0; j < i; ++j)
+            info->slots[i].slot += info->slots[j].descriptor.type == info->slots[i].descriptor.type;
+        info->slots[i].node = a.slots[i].value;
+        sm5_index_mark_nodes(&a, map, a.slots[i].value);
+    }
+
+    if (info->outputs)
+    {
+        for (i = 0, count = 0; i < signature->element_count; ++i)
+        {
+            const struct vsir_signature_element *e = &signature->elements[i];
+
+            for (j = 0; j < e->register_count; ++j, ++count)
+            {
+                for (k = 0; k < VKD3D_VEC4_SIZE; ++k)
+                {
+                    unsigned int reg = e->register_index + j, value;
+
+                    if (e->sysval_semantic != VKD3D_SHADER_SV_NONE || reg >= MAX_REG_OUTPUT || !(e->mask & (1u << k))
+                            || !(value = a.outputs[reg * VKD3D_VEC4_SIZE + k].value))
+                        continue;
+                    output = &info->outputs[info->output_count++];
+                    output->io.element = count;
+                    output->io.register_index = reg;
+                    output->io.component = k;
+                    output->node = value;
+                    sm5_index_mark_nodes(&a, map, value);
+                }
+            }
+        }
+    }
+
+    /* The nodes in use, in their order. */
+    for (i = 0; i < a.node_count; ++i)
+        info->node_count += map[i];
+    if (info->node_count && !(info->nodes = vkd3d_calloc(info->node_count, sizeof(*info->nodes))))
+        goto done;
+    for (i = 0, count = 0; i < a.node_count; ++i)
+    {
+        if (!map[i])
+            continue;
+        info->nodes[count] = a.nodes[i].node;
+        for (j = 0; j < vsir_index_op_operand_count(a.nodes[i].node.op); ++j)
+            info->nodes[count].u.operands[j] = map[a.nodes[i].node.u.operands[j]];
+        map[i] = count++;
+    }
+    for (i = 0; i < info->slot_count; ++i)
+        info->slots[i].node = map[info->slots[i].node - 1];
+    for (i = 0; i < info->output_count; ++i)
+        info->outputs[i].node = map[info->outputs[i].node - 1];
+    ret = VKD3D_OK;
+
+done:
+    if (ret < 0)
+        vkd3d_shader_free_descriptor_index_info(info);
+    vkd3d_free(map);
+    sm5_index_analysis_cleanup(&a);
+    return ret;
+}
+
+/* Moves the accesses with slots of struct vkd3d_shader_descriptor_index_info to single-register ranges of their
+ * own, in SM5_INDEX_SLOT_SPACE at the slot's register, and drops the arrays that no other access needs. */
+enum vkd3d_result vsir_program_resolve_descriptor_indices(struct vsir_program *program,
+        const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_location location = {.source_name = compile_info->source_name};
+    const struct vkd3d_shader_descriptor_index_info *info;
+    unsigned int first_id = 0, i, j, count;
+    struct vkd3d_shader_instruction *ins;
+    const struct vsir_descriptor *array;
+    struct vsir_register_range *range;
+    struct vsir_descriptor *d;
+    struct sm5_index_analysis a;
+    struct vsir_operand *reg;
+    enum vkd3d_result ret;
+
+    if (!(info = vkd3d_find_struct(compile_info->next, DESCRIPTOR_INDEX_INFO)))
+        return VKD3D_OK;
+    if ((ret = sm5_index_analysis_init(&a, program, info, false)) < 0)
+        return ret;
+
+    for (i = 0; i < a.slot_count && i < info->slot_count; ++i)
+    {
+        if (info->slots[i].descriptor.type != sm5_remap_descriptor_type(a.ranges[a.slots[i].range].type)
+                || info->slots[i].descriptor.register_space != a.ranges[a.slots[i].range].range.space
+                || info->slots[i].descriptor.register_index != a.ranges[a.slots[i].range].range.first)
+            break;
+    }
+    if (i < a.slot_count || i < info->slot_count)
+    {
+        vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
+                "The descriptor index information has %u slots that differ from the %zu of the shader.",
+                info->slot_count, a.slot_count);
+        ret = VKD3D_ERROR_INVALID_ARGUMENT;
+        goto done;
+    }
+
+    /* The slots' ranges have the IDs after the declared ones. */
+    for (i = 0; i < a.range_count; ++i)
+        first_id = max(first_id, a.ranges[i].id + 1);
+
+    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        struct vkd3d_shader_instruction declaration;
+        const struct sm5_index_range *r;
+
+        if (!(range = sm5_remap_declaration(ins, &reg)) || range->first == range->last
+                || !(r = sm5_index_find_range(&a, reg)))
+            continue;
+        declaration = *ins;
+        for (i = 0, count = 0; i < a.slot_count; ++i)
+            count += a.slots[i].range == r - a.ranges;
+        if (!r->elements)
+            vkd3d_shader_instruction_make_nop(ins);
+        if (count && !vsir_program_iterator_insert_after(&it, count))
+            goto done;
+        for (i = 0; i < a.slot_count; ++i)
+        {
+            if (a.slots[i].range != r - a.ranges)
+                continue;
+            ins = vsir_program_iterator_next(&it);
+            *ins = declaration;
+            range = sm5_remap_declaration(ins, &reg);
+            range->space = SM5_INDEX_SLOT_SPACE;
+            range->first = range->last = info->slots[i].slot;
+            reg->idx[0].offset = first_id + i;
+            for (j = 1; j < reg->idx_count; ++j)
+                reg->idx[j].offset = info->slots[i].slot;
+
+            if (!program->normalisation_flags.has_descriptor_info
+                    || !(array = vkd3d_shader_find_descriptor(&program->descriptors,
+                    sm5_remap_descriptor_type(r->type), r->id)))
+                continue;
+            j = array - program->descriptors.descriptors;
+            if (!(d = vsir_program_add_descriptor(program, sm5_remap_descriptor_type(r->type), first_id + i, range,
+                    array->resource_type, array->resource_data_type)))
+                goto done;
+            array = &program->descriptors.descriptors[j];
+            d->flags = array->flags;
+            d->sample_count = array->sample_count;
+            d->buffer_size = array->buffer_size;
+            d->structure_stride = array->structure_stride;
+            d->uav_flags = array->uav_flags;
+        }
+    }
+
+    for (i = 0; i < a.access_count; ++i)
+    {
+        if (!a.accesses[i].slot)
+            continue;
+        reg = a.accesses[i].reg;
+        reg->idx[0].offset = first_id + a.accesses[i].slot - 1;
+        reg->idx[1].offset = info->slots[a.accesses[i].slot - 1].slot;
+        reg->idx[1].rel_addr = NULL;
+        reg->non_uniform = false;
+    }
+    ret = VKD3D_OK;
+
+done:
+    sm5_index_analysis_cleanup(&a);
     return ret;
 }
 

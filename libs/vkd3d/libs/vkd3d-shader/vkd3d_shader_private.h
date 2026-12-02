@@ -1813,6 +1813,10 @@ int vsir_program_compile(struct vsir_program *program, const struct vkd3d_shader
 enum vkd3d_result vsir_program_lower_d3dbc(struct vsir_program *program, uint64_t config_flags,
         const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context);
 /* WINESKIN: see ir.c */
+enum vkd3d_result vsir_program_scan_descriptor_indices(struct vsir_program *program,
+        struct vkd3d_shader_scan_descriptor_info *descriptors, struct vkd3d_shader_descriptor_index_info *info);
+enum vkd3d_result vsir_program_resolve_descriptor_indices(struct vsir_program *program,
+        const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context);
 enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *program,
         const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context);
 enum vkd3d_result vsir_program_lower_sm6_for_sm5(struct vsir_program *program, uint64_t config_flags,

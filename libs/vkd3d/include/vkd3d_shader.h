@@ -139,6 +139,8 @@ enum vkd3d_shader_structure_type
      * \since 2.0
      */
     VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DENORMAL_MODE_INFO,
+    /** The structure is a vkd3d_shader_descriptor_index_info structure. WINESKIN. */
+    VKD3D_SHADER_STRUCTURE_TYPE_DESCRIPTOR_INDEX_INFO,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_STRUCTURE_TYPE),
 };
@@ -2300,6 +2302,13 @@ enum vkd3d_shader_descriptor_info_flag
     VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_UAV_ATOMICS             = 0x00000008,
     /** The descriptor is a raw (byte-addressed) buffer. \since 1.9 */
     VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_RAW_BUFFER              = 0x00000010,
+    /**
+     * WINESKIN: The descriptor is an array whose every access has a slot in
+     * struct vkd3d_shader_descriptor_index_info. The array itself takes no
+     * registers of the target and needs no binding. Set only when that
+     * structure is passed to vkd3d_shader_scan().
+     */
+    VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_INDEX_SLOTS             = 0x40000000,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_DESCRIPTOR_INFO_FLAG),
 };
@@ -2381,6 +2390,252 @@ struct vkd3d_shader_scan_descriptor_info
     struct vkd3d_shader_descriptor_info *descriptors;
     /** Output; size, in elements, of \ref descriptors. */
     unsigned int descriptor_count;
+};
+
+/**
+ * WINESKIN: The operation of a node of a descriptor index expression. Values
+ * are 32 bits wide; comparisons give ~0u or 0.
+ */
+enum vkd3d_shader_index_op
+{
+    /** The value vkd3d_shader_index_node.u.literal. */
+    VKD3D_SHADER_INDEX_OP_LITERAL,
+    /** A 32-bit component of a constant buffer, vkd3d_shader_index_node.u.cbv. */
+    VKD3D_SHADER_INDEX_OP_CBV,
+    /**
+     * A component of the input signature, vkd3d_shader_index_node.u.io: in a
+     * pixel shader an input with constant interpolation (the value of the
+     * primitive's leading vertex), in a vertex shader a vertex element as the
+     * input assembler delivers it.
+     */
+    VKD3D_SHADER_INDEX_OP_INPUT,
+    /** SV_InstanceID of a vertex shader: 0 for the first instance of a draw. */
+    VKD3D_SHADER_INDEX_OP_INSTANCE_ID,
+    /** SV_VertexID of a vertex shader: without the base vertex location of an indexed draw. */
+    VKD3D_SHADER_INDEX_OP_VERTEX_ID,
+
+    /** operands[0] + operands[1] */
+    VKD3D_SHADER_INDEX_OP_ADD,
+    /** The low 32 bits of operands[0] * operands[1]. */
+    VKD3D_SHADER_INDEX_OP_MUL,
+    /** -operands[0] */
+    VKD3D_SHADER_INDEX_OP_NEG,
+    VKD3D_SHADER_INDEX_OP_AND,
+    VKD3D_SHADER_INDEX_OP_OR,
+    VKD3D_SHADER_INDEX_OP_XOR,
+    VKD3D_SHADER_INDEX_OP_NOT,
+    /** Shifts of operands[0] by the low 5 bits of operands[1]. */
+    VKD3D_SHADER_INDEX_OP_SHL,
+    VKD3D_SHADER_INDEX_OP_USHR,
+    VKD3D_SHADER_INDEX_OP_ISHR,
+    /** The operands of the ubfe, ibfe and bfi instructions, in their order: width, offset, value(s). */
+    VKD3D_SHADER_INDEX_OP_UBFE,
+    VKD3D_SHADER_INDEX_OP_IBFE,
+    VKD3D_SHADER_INDEX_OP_BFI,
+    VKD3D_SHADER_INDEX_OP_IMIN,
+    VKD3D_SHADER_INDEX_OP_IMAX,
+    VKD3D_SHADER_INDEX_OP_UMIN,
+    VKD3D_SHADER_INDEX_OP_UMAX,
+    VKD3D_SHADER_INDEX_OP_EQ,
+    VKD3D_SHADER_INDEX_OP_NE,
+    VKD3D_SHADER_INDEX_OP_ILT,
+    VKD3D_SHADER_INDEX_OP_IGE,
+    VKD3D_SHADER_INDEX_OP_ULT,
+    VKD3D_SHADER_INDEX_OP_UGE,
+    /** operands[0] ? operands[1] : operands[2] */
+    VKD3D_SHADER_INDEX_OP_SELECT,
+    /** Conversions between integers and the bits of single-precision values, as the Direct3D instructions do them. */
+    VKD3D_SHADER_INDEX_OP_FTOI,
+    VKD3D_SHADER_INDEX_OP_FTOU,
+    VKD3D_SHADER_INDEX_OP_ITOF,
+    VKD3D_SHADER_INDEX_OP_UTOF,
+
+    VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_INDEX_OP),
+};
+
+/** WINESKIN: Flags of a node of a descriptor index expression. */
+enum vkd3d_shader_index_node_flag
+{
+    /**
+     * The value depends on the shader's inputs, the instance ID or the vertex
+     * ID, and may differ between the vertices or primitives of a draw. The
+     * value of any other node is the same for a whole draw.
+     */
+    VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS = 0x00000001,
+
+    VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_INDEX_NODE_FLAG),
+};
+
+/** WINESKIN: A component of a shader's input or output signature. */
+struct vkd3d_shader_index_io
+{
+    /**
+     * Index of the element in vkd3d_shader_scan_signature_info.input or
+     * vkd3d_shader_scan_signature_info.output.
+     */
+    unsigned int element;
+    /** The register of the element, by which adjacent shader stages are linked. */
+    unsigned int register_index;
+    /** The component of the register, 0 to 3. */
+    unsigned int component;
+};
+
+/** WINESKIN: A node of a descriptor index expression. */
+struct vkd3d_shader_index_node
+{
+    enum vkd3d_shader_index_op op;
+    /** Bitwise combination of members of \ref vkd3d_shader_index_node_flag. */
+    unsigned int flags;
+    union
+    {
+        uint32_t literal;
+        struct
+        {
+            unsigned int register_space;
+            unsigned int register_index;
+            /** The vector and the component in it, at byte 16 * offset + 4 * component. */
+            unsigned int offset;
+            unsigned int component;
+        } cbv;
+        struct vkd3d_shader_index_io io;
+        /** Indices of the nodes that are the operands; lower than this node's. */
+        unsigned int operands[4];
+    } u;
+};
+
+/** WINESKIN: Flags of a slot of struct vkd3d_shader_descriptor_index_info. */
+enum vkd3d_shader_descriptor_index_slot_flag
+{
+    /**
+     * The shader writes to the UAV array the slot is of, and another access
+     * to the array may reach the same descriptor through another register.
+     * Returned only with VKD3D_SHADER_DESCRIPTOR_INDEX_ALIASING_UAVS.
+     */
+    VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_MAY_ALIAS = 0x00000001,
+
+    VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG),
+};
+
+/** WINESKIN: A descriptor that a shader takes from an array through a known index. */
+struct vkd3d_shader_descriptor_index_slot
+{
+    /**
+     * The array: vkd3d_shader_descriptor_info.register_index is its first
+     * register and vkd3d_shader_descriptor_info.count its size. The other
+     * members describe every descriptor of the array.
+     */
+    struct vkd3d_shader_descriptor_info descriptor;
+    /**
+     * The register of the target that all accesses with this index use, in
+     * space 0. vkd3d_shader_scan() numbers the slots of each descriptor type
+     * from 0; the caller may change the numbers before the structure is
+     * passed to vkd3d_shader_compile().
+     */
+    unsigned int slot;
+    /**
+     * The expression of the index. Its value is a register index, so that the
+     * descriptor is element (value - descriptor.register_index) of the array.
+     */
+    unsigned int node;
+    /** Bitwise combination of members of \ref vkd3d_shader_descriptor_index_slot_flag. */
+    unsigned int flags;
+};
+
+/** WINESKIN: The value of an output component of a vertex shader. */
+struct vkd3d_shader_index_output
+{
+    struct vkd3d_shader_index_io io;
+    /** The expression of the value. */
+    unsigned int node;
+};
+
+/** WINESKIN: Options of struct vkd3d_shader_descriptor_index_info. */
+enum vkd3d_shader_descriptor_index_flag
+{
+    /**
+     * Expressions may depend on constant pixel shader inputs, vertex shader
+     * inputs, instance IDs and vertex IDs. Without this flag they depend on
+     * literals and constant buffers only.
+     */
+    VKD3D_SHADER_DESCRIPTOR_INDEX_INPUTS        = 0x00000001,
+    /** Return the known output components of a vertex shader. */
+    VKD3D_SHADER_DESCRIPTOR_INDEX_OUTPUTS       = 0x00000002,
+    /**
+     * Give slots to UAV arrays that the shader writes to even when two of its
+     * accesses may reach the same descriptor through different registers (see
+     * VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_MAY_ALIAS). Without this flag
+     * such arrays have a register for each of their descriptors.
+     */
+    VKD3D_SHADER_DESCRIPTOR_INDEX_ALIASING_UAVS = 0x00000004,
+    /**
+     * Expressions depend only on the inputs (and IDs) in
+     * vkd3d_shader_descriptor_index_info.input_masks.
+     */
+    VKD3D_SHADER_DESCRIPTOR_INDEX_INPUT_MASKS   = 0x00000008,
+
+    VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_DESCRIPTOR_INDEX_FLAG),
+};
+
+/**
+ * WINESKIN: A chained structure for the descriptor arrays of a shader whose
+ * target is VKD3D_SHADER_TARGET_DXBC_TPF.
+ *
+ * Shader model 5.0 has no descriptor arrays. Without this structure an
+ * instruction that indexes an array runs once for each element, under a test
+ * of the index, and the array takes a register for each of its descriptors.
+ * With it, accesses whose index is a pure function of values the caller has
+ * (see enum vkd3d_shader_index_op) use one register for each such function;
+ * the caller evaluates the function and binds the descriptor it selects.
+ *
+ * This structure extends vkd3d_shader_compile_info. It is used in two steps:
+ *
+ * - vkd3d_shader_scan(), with a struct vkd3d_shader_scan_descriptor_info in
+ *   the same chain, fills the output members, and sets
+ *   VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_INDEX_SLOTS for the arrays that need no
+ *   registers of their own. The other arrays have an access with an unknown
+ *   index, or are UAV arrays as VKD3D_SHADER_DESCRIPTOR_INDEX_ALIASING_UAVS
+ *   describes. They need a binding as without this structure; accesses with
+ *   literal indices may use its registers instead of slots.
+ * - vkd3d_shader_compile() for the same shader, with the same structure and
+ *   vkd3d_shader_descriptor_index_slot.slot set to the registers to use. It
+ *   only reads the structure. Slots and bindings must not overlap.
+ *
+ * The output members are allocated by vkd3d-shader and should be freed with
+ * vkd3d_shader_free_descriptor_index_info() after use. Shaders
+ * that are neither dxbc-tpf nor dxbc-dxil have no slots and no outputs.
+ */
+struct vkd3d_shader_descriptor_index_info
+{
+    /** Input; must be set to VKD3D_SHADER_STRUCTURE_TYPE_DESCRIPTOR_INDEX_INFO. */
+    enum vkd3d_shader_structure_type type;
+    /** Input; optional pointer to a structure containing further parameters. */
+    const void *next;
+
+    /** Input; bitwise combination of members of \ref vkd3d_shader_descriptor_index_flag. */
+    unsigned int flags;
+    /**
+     * Input; with VKD3D_SHADER_DESCRIPTOR_INDEX_INPUT_MASKS, the components
+     * (bits 0 to 3) of each input register that the caller has the values of.
+     */
+    uint8_t input_masks[32];
+
+    /**
+     * Output; the nodes of all expressions. Identical expressions are one
+     * node, and the operands of a node come before it.
+     */
+    struct vkd3d_shader_index_node *nodes;
+    unsigned int node_count;
+
+    /** Output, and input of vkd3d_shader_compile(). */
+    struct vkd3d_shader_descriptor_index_slot *slots;
+    unsigned int slot_count;
+
+    /**
+     * Output; the known components of the outputs of a vertex shader that are
+     * not system values, if VKD3D_SHADER_DESCRIPTOR_INDEX_OUTPUTS is set.
+     */
+    struct vkd3d_shader_index_output *outputs;
+    unsigned int output_count;
 };
 
 /**
@@ -3308,6 +3563,36 @@ VKD3D_SHADER_API void vkd3d_shader_free_scan_descriptor_info(
         struct vkd3d_shader_scan_descriptor_info *scan_descriptor_info);
 
 /**
+ * WINESKIN: Free members of struct vkd3d_shader_descriptor_index_info
+ * allocated by vkd3d_shader_scan().
+ *
+ * This function does not free the structure itself.
+ *
+ * \param info Descriptor index information to free.
+ */
+VKD3D_SHADER_API void vkd3d_shader_free_descriptor_index_info(struct vkd3d_shader_descriptor_index_info *info);
+
+/**
+ * WINESKIN: Evaluate the nodes of descriptor index expressions.
+ *
+ * \param nodes The nodes of struct vkd3d_shader_descriptor_index_info.
+ *
+ * \param node_count The number of nodes to evaluate, from the first one.
+ *
+ * \param values One value for each node. On input, the values of the
+ * VKD3D_SHADER_INDEX_OP_CBV, VKD3D_SHADER_INDEX_OP_INPUT,
+ * VKD3D_SHADER_INDEX_OP_INSTANCE_ID and VKD3D_SHADER_INDEX_OP_VERTEX_ID
+ * nodes; on output, those of all nodes.
+ *
+ * \param flags Only nodes that have all of these flags (members of
+ * enum vkd3d_shader_index_node_flag) are evaluated, the others keep their
+ * values. With 0 all nodes are evaluated; after that, with
+ * VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS, only what may change inside a draw.
+ */
+VKD3D_SHADER_API void vkd3d_shader_evaluate_index_nodes(const struct vkd3d_shader_index_node *nodes,
+        unsigned int node_count, uint32_t *values, unsigned int flags);
+
+/**
  * Read the input signature of a compiled DXBC shader, returning a structural
  * description which can be easily parsed by C code.
  *
@@ -3604,6 +3889,12 @@ typedef int (*PFN_vkd3d_shader_scan)(const struct vkd3d_shader_compile_info *com
 /** Type of vkd3d_shader_free_scan_descriptor_info(). */
 typedef void (*PFN_vkd3d_shader_free_scan_descriptor_info)(
         struct vkd3d_shader_scan_descriptor_info *scan_descriptor_info);
+
+/** Type of vkd3d_shader_free_descriptor_index_info(). WINESKIN. */
+typedef void (*PFN_vkd3d_shader_free_descriptor_index_info)(struct vkd3d_shader_descriptor_index_info *info);
+/** Type of vkd3d_shader_evaluate_index_nodes(). WINESKIN. */
+typedef void (*PFN_vkd3d_shader_evaluate_index_nodes)(const struct vkd3d_shader_index_node *nodes,
+        unsigned int node_count, uint32_t *values, unsigned int flags);
 
 /** Type of vkd3d_shader_parse_input_signature(). */
 typedef int (*PFN_vkd3d_shader_parse_input_signature)(const struct vkd3d_shader_code *dxbc,

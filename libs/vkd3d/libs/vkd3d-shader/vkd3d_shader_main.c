@@ -1801,8 +1801,57 @@ static int vsir_program_scan(struct vsir_program *program, const struct vkd3d_sh
     return ret;
 }
 
+/* WINESKIN: the output members of struct vkd3d_shader_descriptor_index_info without any allocation. */
+static void init_descriptor_index_info(struct vkd3d_shader_descriptor_index_info *info)
+{
+    info->nodes = NULL;
+    info->node_count = 0;
+    info->slots = NULL;
+    info->slot_count = 0;
+    info->outputs = NULL;
+    info->output_count = 0;
+}
+
+/* WINESKIN */
+void vkd3d_shader_free_descriptor_index_info(struct vkd3d_shader_descriptor_index_info *info)
+{
+    TRACE("info %p.\n", info);
+
+    vkd3d_free(info->nodes);
+    vkd3d_free(info->slots);
+    vkd3d_free(info->outputs);
+    init_descriptor_index_info(info);
+}
+
+/* WINESKIN: see struct vkd3d_shader_descriptor_index_info. */
+static int vsir_program_scan_index_info(struct vsir_program *program,
+        const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_descriptor_index_info *info)
+{
+    struct vkd3d_shader_scan_combined_resource_sampler_info *combined_sampler_info;
+    struct vkd3d_shader_scan_descriptor_info *descriptor_info;
+    struct vkd3d_shader_scan_signature_info *signature_info;
+    int ret = VKD3D_ERROR_INVALID_ARGUMENT;
+
+    if (compile_info->source_type != VKD3D_SHADER_SOURCE_DXBC_TPF
+            && compile_info->source_type != VKD3D_SHADER_SOURCE_DXBC_DXIL)
+        return VKD3D_OK;
+    if ((descriptor_info = vkd3d_find_struct(compile_info->next, SCAN_DESCRIPTOR_INFO)))
+        ret = vsir_program_scan_descriptor_indices(program, descriptor_info, info);
+    if (ret >= 0)
+        return ret;
+
+    if (descriptor_info)
+        vkd3d_shader_free_scan_descriptor_info(descriptor_info);
+    if ((combined_sampler_info = vkd3d_find_struct(compile_info->next, SCAN_COMBINED_RESOURCE_SAMPLER_INFO)))
+        vkd3d_shader_free_scan_combined_resource_sampler_info(combined_sampler_info);
+    if ((signature_info = vkd3d_find_struct(compile_info->next, SCAN_SIGNATURE_INFO)))
+        vkd3d_shader_free_scan_signature_info(signature_info);
+    return ret;
+}
+
 int vkd3d_shader_scan(const struct vkd3d_shader_compile_info *compile_info, char **messages)
 {
+    struct vkd3d_shader_descriptor_index_info *index_info; /* WINESKIN */
     struct vkd3d_shader_message_context message_context;
     struct vkd3d_shader_code reflection_data = {0};
     struct shader_dump_data dump_data;
@@ -1818,6 +1867,8 @@ int vkd3d_shader_scan(const struct vkd3d_shader_compile_info *compile_info, char
         return ret;
 
     init_scan_signature_info(compile_info);
+    if ((index_info = vkd3d_find_struct(compile_info->next, DESCRIPTOR_INDEX_INFO))) /* WINESKIN */
+        init_descriptor_index_info(index_info);
 
     vkd3d_shader_message_context_init(&message_context, compile_info->log_level);
 
@@ -1828,6 +1879,8 @@ int vkd3d_shader_scan(const struct vkd3d_shader_compile_info *compile_info, char
             &dump_data, &message_context, &program, &reflection_data)))
     {
         ret = vsir_program_scan(&program, compile_info, &message_context, false);
+        if (ret >= 0 && index_info) /* WINESKIN */
+            ret = vsir_program_scan_index_info(&program, compile_info, index_info);
         vkd3d_shader_free_shader_code(&reflection_data);
         vsir_program_cleanup(&program);
     }
@@ -1915,7 +1968,12 @@ int vsir_program_compile(struct vsir_program *program, const struct vkd3d_shader
         case VKD3D_SHADER_TARGET_DXBC_TPF:
             /* WINESKIN: bytecode written back as 4.x/5.0 for Direct3D 11, its descriptors moved by the
              * interface info (vsir_program_remap_descriptors_for_sm5()); DXIL programs are first put
-             * into the 5.0 form (vsir_program_lower_sm6_for_sm5()). */
+             * into the 5.0 form (vsir_program_lower_sm6_for_sm5()). Before both, the descriptors that the
+             * descriptor index info has slots for get ranges of their own. */
+            if ((compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_TPF
+                    || compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)
+                    && (ret = vsir_program_resolve_descriptor_indices(program, compile_info, message_context)) < 0)
+                return ret;
             if (compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL
                     && (ret = vsir_program_lower_sm6_for_sm5(program, config_flags, compile_info, message_context)) < 0)
                 return ret;
