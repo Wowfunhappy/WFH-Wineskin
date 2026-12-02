@@ -1,7 +1,18 @@
 MODULE    = powershell.exe
-IMPORTS   = shell32 advapi32
+IMPORTS   = uuid shell32 advapi32
+DELAYIMPORTS = ole32 oleaut32 user32 version wininet
 
 EXTRADLLFLAGS = -mconsole -municode
 
 SOURCES = \
-	main.c
+	cmdlets.c \
+	dotnet.c \
+	error.c \
+	eval.c \
+	items.c \
+	main.c \
+	output.c \
+	parser.c \
+	pipeline.c \
+	regex.c \
+	value.c
