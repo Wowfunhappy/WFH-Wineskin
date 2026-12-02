@@ -171,6 +171,7 @@ struct cl_kernel
     cl_kernel kernel; /* NULL until a build in the background has finished */
     struct cl_build_job *job; /* that build */
     unsigned int group_threads;
+    unsigned int number; /* in the order of creation */
 };
 
 /* WINESKIN: a group's open batch (wined3d_cl_dispatch_params.batch). A group is a wined3d device;
@@ -274,11 +275,15 @@ static void batch_flush_users(struct cl_device_context *ctx, cl_mem mem, const s
  * (cl_stats_dispatch_done()); with them the waits for OpenCL work (host_reserve(),
  * cl_finish_bounded()) and the bytes of WINED3D_CL_ARG_HOST_DATA copies each batch writes. */
 static int cl_stats = -1;
-/* WINESKIN_CL_STATS=2 also times the batches' commands on the GPU (cl_prof_add()). */
+/* WINESKIN_CL_STATS=2 also times the batches' commands on the GPU (cl_prof_add()), and each kernel, numbered as
+ * WINESKIN_CL_DUMP's files are, whose source's first line it prints when it is built. */
 static int cl_prof = -1;
 enum cl_prof_type {CL_PROF_WRITE, CL_PROF_ACQUIRE, CL_PROF_KERNEL, CL_PROF_COPY, CL_PROF_RELEASE, CL_PROF_COUNT};
 #define CL_PROF_MAX 8192
-static struct {cl_event event; enum cl_prof_type type;} cl_prof_events[CL_PROF_MAX];
+static struct {cl_event event; enum cl_prof_type type; unsigned int kernel; size_t global[3];} cl_prof_events[CL_PROF_MAX];
+#define CL_PROF_KERNELS 1024
+static struct {cl_ulong ns; unsigned int count; size_t global[3];} cl_prof_kernels[CL_PROF_KERNELS];
+static unsigned int cl_kernel_count;
 static unsigned int cl_prof_count;
 static uint64_t cl_stat_wait_time, cl_stat_reserve_time, cl_stat_host_bytes;
 static unsigned int cl_stat_waits, cl_stat_reserves;
@@ -1084,6 +1089,7 @@ static NTSTATUS cl_build(void *args)
     struct cl_device_context *ctx;
     struct cl_kernel *kernel;
     cl_program program;
+    unsigned int number;
     cl_int err = 0;
     size_t wg;
 
@@ -1103,19 +1109,21 @@ static NTSTATUS cl_build(void *args)
         return STATUS_UNSUCCESSFUL;
     }
 
+    number = cl_kernel_count++;
+    if (cl_prof > 0)
+        fprintf(stderr, "CLPROF kernel %u is %.*s\n", number, (int)strcspn(source, "\n"), source);
     job = build_program(program, ctx->device, &err);
     {
         /* WINESKIN_CL_DUMP names a directory that receives the source of
          * every kernel; the first line of a compute shader's kernel
          * names the shader. */
         const char *dir = getenv("WINESKIN_CL_DUMP");
-        static unsigned int count;
         char path[1024];
         FILE *f;
 
         if (dir && strlen(dir) < sizeof(path) - 40)
         {
-            snprintf(path, sizeof(path), "%s/kernel-%u%s.cl", dir, count++,
+            snprintf(path, sizeof(path), "%s/kernel-%u%s.cl", dir, number,
                     job ? "-slow" : err ? "-failed" : "");
             if ((f = fopen(path, "w")))
             {
@@ -1153,6 +1161,7 @@ static NTSTATUS cl_build(void *args)
     kernel->ctx = ctx;
     kernel->program = program;
     kernel->job = job;
+    kernel->number = number;
     kernel->group_threads = params->group_size[0] * params->group_size[1] * params->group_size[2];
     if (job)
     {
@@ -1237,13 +1246,21 @@ static void cl_stat(enum cl_stat stat)
 }
 
 /* The event to time a command of type "type" by, or NULL. */
-static cl_event *cl_prof_add(enum cl_prof_type type)
+static cl_event *cl_prof_add_kernel(enum cl_prof_type type, unsigned int kernel, const size_t *global)
 {
     if (cl_prof <= 0 || cl_prof_count == CL_PROF_MAX)
         return NULL;
     cl_prof_events[cl_prof_count].type = type;
+    cl_prof_events[cl_prof_count].kernel = kernel;
+    if (global)
+        memcpy(cl_prof_events[cl_prof_count].global, global, sizeof(cl_prof_events[cl_prof_count].global));
     cl_prof_events[cl_prof_count].event = NULL;
     return &cl_prof_events[cl_prof_count++].event;
+}
+
+static cl_event *cl_prof_add(enum cl_prof_type type)
+{
+    return cl_prof_add_kernel(type, CL_PROF_KERNELS, NULL);
 }
 
 static void cl_prof_print(void)
@@ -1269,6 +1286,12 @@ static void cl_prof_print(void)
         {
             ++counts[type];
             busy[type] += t[3] - t[2];
+            if (type == CL_PROF_KERNEL && cl_prof_events[i].kernel < CL_PROF_KERNELS)
+            {
+                cl_prof_kernels[cl_prof_events[i].kernel].ns += t[3] - t[2];
+                ++cl_prof_kernels[cl_prof_events[i].kernel].count;
+                memcpy(cl_prof_kernels[cl_prof_events[i].kernel].global, cl_prof_events[i].global, sizeof(cl_prof_events[i].global));
+            }
             latency[type] += t[2] - t[0];
             if (type == CL_PROF_ACQUIRE)
                 batch_start = t[2];
@@ -1284,6 +1307,22 @@ static void cl_prof_print(void)
     snprintf(line + len, sizeof(line) - len, "; batch span %.1f us, kernels %.1f ms in total\n",
             counts[CL_PROF_RELEASE] ? span / 1000.0 / counts[CL_PROF_RELEASE] : 0.0, busy[CL_PROF_KERNEL] / 1.0e6);
     fputs(line, stderr);
+    /* The kernels that took the most time since the last report, and the global size of their last run. */
+    for (len = 0; len < 12; ++len)
+    {
+        unsigned int best = CL_PROF_KERNELS;
+
+        for (i = 0; i < CL_PROF_KERNELS; ++i)
+            if (cl_prof_kernels[i].ns && (best == CL_PROF_KERNELS || cl_prof_kernels[i].ns > cl_prof_kernels[best].ns))
+                best = i;
+        if (best == CL_PROF_KERNELS)
+            break;
+        fprintf(stderr, "CLPROF kernel %u: %u x %.1f us, %.1f ms, last of %zux%zux%zu\n", best, cl_prof_kernels[best].count,
+                cl_prof_kernels[best].ns / 1000.0 / cl_prof_kernels[best].count, cl_prof_kernels[best].ns / 1.0e6,
+                cl_prof_kernels[best].global[0], cl_prof_kernels[best].global[1], cl_prof_kernels[best].global[2]);
+        cl_prof_kernels[best].ns = cl_prof_kernels[best].count = 0;
+    }
+    memset(cl_prof_kernels, 0, sizeof(cl_prof_kernels));
     cl_prof_count = 0;
 }
 
@@ -1810,7 +1849,8 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
                 ERR("Failed to copy an image to its words, error %d.\n", err);
         }
         if ((err = clEnqueueNDRangeKernel(ctx->queue, dispatch->kernel->kernel, 3, NULL,
-                dispatch->global, dispatch->local, 0, NULL, cl_prof_add(CL_PROF_KERNEL))))
+                dispatch->global, dispatch->local, 0, NULL,
+                cl_prof_add_kernel(CL_PROF_KERNEL, dispatch->kernel->number, dispatch->global))))
             ERR("Failed to enqueue the kernel (global %zux%zux%zu, local %zux%zux%zu), error %d.\n",
                     dispatch->global[0], dispatch->global[1], dispatch->global[2],
                     dispatch->local[0], dispatch->local[1], dispatch->local[2], err);

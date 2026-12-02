@@ -1231,19 +1231,9 @@ static void wined3d_shader_resource_view_gl_cs_init(void *object)
 
     if (resource->type == WINED3D_RTYPE_BUFFER)
     {
-        struct wined3d_buffer *buffer = buffer_from_resource(resource);
-        struct wined3d_context *context;
-
-        context = context_acquire(resource->device, NULL, 0);
-        create_buffer_view(&view_gl->gl_view, context, desc, buffer, view_format);
-        /* WINESKIN: without buffer textures the view has no GL objects, and the buffer may have
-         * no buffer object yet. */
-        if (buffer->buffer_object)
-        {
-            view_gl->bo_user.valid = true;
-            list_add_head(&buffer->buffer_object->users, &view_gl->bo_user.entry);
-        }
-        context_release(context);
+        /* WINESKIN: the first draw that reads the view makes its buffer texture (context_gl_load_shader_resources());
+         * the view is not valid until then. OpenCL kernels read the buffer itself and need no texture. */
+        TRACE("Buffer view %p gets its buffer texture when a draw reads it.\n", view_gl);
     }
     else
     {

@@ -2476,10 +2476,24 @@ void wined3d_device_context_emit_reset_state(struct wined3d_device_context *cont
     wined3d_device_context_submit(context, WINED3D_CS_QUEUE_DEFAULT);
 }
 
+/* WINESKIN */
+static int cs_stats;
+static void cs_stat_callback(void (*callback)(void *object), LONGLONG time);
+
 static void wined3d_cs_exec_callback(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_callback *op = data;
 
+    if (cs_stats > 0) /* WINESKIN */
+    {
+        LARGE_INTEGER start, end;
+
+        QueryPerformanceCounter(&start);
+        op->callback(op->object);
+        QueryPerformanceCounter(&end);
+        cs_stat_callback(op->callback, end.QuadPart - start.QuadPart);
+        return;
+    }
     op->callback(op->object);
 }
 
@@ -4094,6 +4108,56 @@ static LONGLONG cs_stat_time[CS_STAT_COUNT], cs_stat_last, cs_stat_freq;
 static unsigned int cs_stat_ops[CS_STAT_COUNT], cs_stat_frames, cs_stat_slow;
 static const void *cs_stat_slow_op; /* the operation being timed; the first 60 copies taking over half a millisecond are named */
 
+/* The time and the number of the calls of each callback since the last report; callbacks beyond the table are
+ * left out. */
+#define CS_STAT_CALLBACKS 64
+static struct
+{
+    void (*callback)(void *object);
+    LONGLONG time;
+    unsigned int count;
+} cs_stat_callbacks[CS_STAT_CALLBACKS];
+
+static void cs_stat_callback(void (*callback)(void *object), LONGLONG time)
+{
+    unsigned int i;
+
+    for (i = 0; i < CS_STAT_CALLBACKS; ++i)
+    {
+        if (cs_stat_callbacks[i].callback && cs_stat_callbacks[i].callback != callback)
+            continue;
+        cs_stat_callbacks[i].callback = callback;
+        cs_stat_callbacks[i].time += time;
+        ++cs_stat_callbacks[i].count;
+        return;
+    }
+}
+
+/* The callbacks that took the most time, as offsets in wined3d.dll. */
+static void cs_stat_print_callbacks(LONGLONG freq)
+{
+    const char *module = (const char *)GetModuleHandleW(L"wined3d.dll");
+    unsigned int i, j, best;
+
+    for (i = 0; i < 8; ++i)
+    {
+        best = CS_STAT_CALLBACKS;
+        for (j = 0; j < CS_STAT_CALLBACKS; ++j)
+        {
+            if (cs_stat_callbacks[j].time && (best == CS_STAT_CALLBACKS
+                    || cs_stat_callbacks[j].time > cs_stat_callbacks[best].time))
+                best = j;
+        }
+        if (best == CS_STAT_CALLBACKS)
+            break;
+        MESSAGE("CSSTATS callback +%#Ix: %.1f per frame, %.2f ms per frame\n",
+                (const char *)cs_stat_callbacks[best].callback - module, (double)cs_stat_callbacks[best].count / cs_stat_frames,
+                cs_stat_callbacks[best].time * 1000.0 / freq / cs_stat_frames);
+        cs_stat_callbacks[best].time = 0;
+    }
+    memset(cs_stat_callbacks, 0, sizeof(cs_stat_callbacks));
+}
+
 static void cs_stat(unsigned int bucket)
 {
     LARGE_INTEGER now, freq;
@@ -4148,6 +4212,7 @@ static void cs_stat(unsigned int bucket)
             (double)cs_stat_usr_count[0] / cs_stat_frames, cs_stat_usr_bytes[0] / 1024.0 / cs_stat_frames,
             (double)cs_stat_usr_count[1] / cs_stat_frames, cs_stat_usr_bytes[1] / 1024.0 / cs_stat_frames,
             (double)wined3d_cs_stat_copy_count / cs_stat_frames, wined3d_cs_stat_copy_texels / 1e6 / cs_stat_frames);
+    cs_stat_print_callbacks(freq.QuadPart);
     wined3d_cs_stat_upload_bytes = 0;
     wined3d_cs_stat_copy_texels = 0;
     wined3d_cs_stat_copy_count = 0;
