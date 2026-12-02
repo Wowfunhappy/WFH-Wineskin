@@ -1243,7 +1243,7 @@ static unsigned int name_filter( int is_dir )
 /* compares the directory's entries with what is known of them, and reports the difference */
 static void fsevents_rescan( struct dir *dir, int notify )
 {
-    struct known_item *item, *next;
+    struct known_item *item;
     struct dirent *de;
     struct stat st;
     char path[PATH_MAX];
@@ -1270,13 +1270,18 @@ static void fsevents_rescan( struct dir *dir, int notify )
     closedir( d );
 
     for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
-        LIST_FOR_EACH_ENTRY_SAFE( item, next, &dir->known[i], struct known_item, entry )
+    {
+        /* remove_known() frees what is known below the item too, in this bucket as well: start the bucket over */
+    restart:
+        LIST_FOR_EACH_ENTRY( item, &dir->known[i], struct known_item, entry )
         {
             if (item->scan == fsevents_scan || memchr( item->name, '/', item->len )) continue;
             if (notify && (dir->filter & (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME)))
                 fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, item->name, item->len );
             remove_known( dir, item );
+            goto restart;
         }
+    }
 }
 
 static void fsevents_dispatch( const struct mac_fsevent *event, const char *path )

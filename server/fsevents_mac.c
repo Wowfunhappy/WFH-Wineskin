@@ -166,11 +166,15 @@ void *mac_fsevents_watch( const char *path, int id )
     return stream;
 }
 
+/* The stream ends on the queue its callbacks run on, so none of them runs while it and its watch are freed. They
+ * never block (the pipe doesn't), so neither does the server here. */
 void mac_fsevents_unwatch( void *stream )
 {
-    pFSEventStreamStop( stream );
-    pFSEventStreamInvalidate( stream );
-    pFSEventStreamRelease( stream );
+    dispatch_sync( queue, ^{
+        pFSEventStreamStop( stream );
+        pFSEventStreamInvalidate( stream );
+        pFSEventStreamRelease( stream );
+    } );
 }
 
 int mac_fsevents_overflowed( void )
