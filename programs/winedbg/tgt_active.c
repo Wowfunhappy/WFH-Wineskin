@@ -904,6 +904,18 @@ enum dbg_start    dbg_active_launch(int argc, char* argv[])
     return start_ok;
 }
 
+/* WINESKIN: whether a process has ended, or there is none with the identifier. */
+static BOOL process_has_ended(DWORD pid)
+{
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    BOOL ended;
+
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER;
+    ended = !WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return ended;
+}
+
 /******************************************************************
  *		dbg_active_auto
  *
@@ -922,7 +934,9 @@ enum dbg_start dbg_active_auto(int argc, char* argv[])
     argc--; argv++;
     ds = dbg_active_attach(argc, argv);
     if (ds != start_ok) {
-        msgbox_res_id(NULL, IDS_INVALID_PARAMS, IDS_AUTO_CAPTION, MB_OK);
+        /* WINESKIN: a program can crash in one thread while another ends it: then there is nothing to report on. */
+        if (ds != start_error_init || !process_has_ended(atoi(argv[0])))
+            msgbox_res_id(NULL, IDS_INVALID_PARAMS, IDS_AUTO_CAPTION, MB_OK);
         return ds;
     }
 
