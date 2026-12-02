@@ -525,6 +525,8 @@ struct wined3d_event_query
 
     struct wined3d_fence fence;
     BOOL signalled;
+    /* WINESKIN: in wined3d_device.cl_batch_queries while the fence waits for the open OpenCL batch */
+    struct list cl_batch_entry;
 };
 
 /* WINESKIN: a 32-bit word an occlusion query's draws at a forced sample count

@@ -274,6 +274,7 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
         wined3d_gl_gpu_times_batch(wined3d_context_gl(context), false);
     cl_copy_back_shadows(wined3d_context_gl(context));
     context_release(context);
+    wined3d_cl_batch_queries_issue(device);
 }
 
 /* An operation of the command stream (enum wined3d_cs_op in cs.c, or the

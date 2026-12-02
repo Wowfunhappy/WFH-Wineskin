@@ -5726,6 +5726,7 @@ HRESULT wined3d_device_init(struct wined3d_device *device, struct wined3d *wined
     list_init(&device->shaders);
     device->surface_alignment = surface_alignment;
     device->cl_batch_serial = 1; /* WINESKIN: see struct wined3d_device */
+    list_init(&device->cl_batch_queries); /* WINESKIN */
 
     /* Save the creation parameters. */
     device->create_parms.adapter_idx = adapter_idx;

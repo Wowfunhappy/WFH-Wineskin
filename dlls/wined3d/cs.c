@@ -1328,8 +1328,9 @@ void CDECL wined3d_device_context_draw_indirect(struct wined3d_device_context *c
  * submission, and a flush while the command stream thread has nothing to do still keeps it from the
  * next commands until the submission is done. So the flush waits: a buffer swap flushes everything
  * before it, waits for a mapped resource or a fence flush themselves, and the command stream thread
- * flushes only when queries have been pending for WINED3D_CS_FLUSH_DELAY_MS with none completing
- * while it had no commands, as a query that can't complete before a submission would. Without a
+ * flushes when queries have been pending for WINED3D_CS_FLUSH_DELAY_MS with none completing
+ * while it had no commands, as a query that can't complete before a submission would (and see
+ * WINED3D_CS_SHORT_FLUSH_LIMIT_US). Without a
  * command stream thread the flush is immediate. */
 #define WINED3D_CS_FLUSH_DELAY_MS 50
 /* WINESKIN: an application whose queries complete only after a flush (Rez Infinite's Area X: every
@@ -1339,6 +1340,13 @@ void CDECL wined3d_device_context_draw_indirect(struct wined3d_device_context *c
  * the long delay back. */
 #define WINED3D_CS_SHORT_FLUSH_DELAY_US 500
 #define WINED3D_CS_FLUSHES_HELPED 3
+/* WINESKIN: commands of other threads (objects they create and release, small uploads) can keep the
+ * command stream from being idle that long for as long as they come, and a fence the application
+ * waits for would never complete. So the idleness needed is bounded by the age of the flush: one asked
+ * for WINED3D_CS_FLUSH_DELAY_MS ago happens whether or not there are commands, and once flushes are
+ * known to help, one asked for WINED3D_CS_SHORT_FLUSH_LIMIT_US ago happens as soon as the queues are
+ * empty. Both need pending queries of which none has completed meanwhile. */
+#define WINED3D_CS_SHORT_FLUSH_LIMIT_US 2000
 
 static LONGLONG wineskin_qpc(void)
 {
@@ -1365,6 +1373,8 @@ static void wined3d_cs_exec_flush(struct wined3d_cs *cs, const void *data)
 
     TRACE_(d3d_perf)("Flushing adapter.\n");
     /* WINESKIN: see wined3d_cs_flush_deferred() */
+    if (!cs->flush_deferred)
+        cs->flush_deferred_time = wineskin_qpc();
     cs->flush_deferred = TRUE;
     if (!cs->thread)
         wined3d_cs_flush_deferred(cs);
@@ -3401,6 +3411,7 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
         case WINED3D_CS_OP_SET_TEXTURE_STATE:
             return;
 
+        /* An event query waits for the batch, see struct wined3d_device. */
         case WINED3D_CS_OP_QUERY_ISSUE:
             return;
 
@@ -4302,6 +4313,26 @@ static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const vo
     }
 }
 
+/* WINESKIN: see wined3d_cs_flush_deferred(). The flush counts as one that may help: "idle_flush" is its
+ * time, until a query completes or the next flush. */
+static void wined3d_cs_flush_for_queries(struct wined3d_cs *cs, LONGLONG *idle_flush,
+        unsigned int *flushes_helped, LONGLONG *flush_delay, LONGLONG long_flush_delay)
+{
+    /* an earlier flush that no query completed after: back to the long delay */
+    if (*idle_flush)
+    {
+        *flushes_helped = 0;
+        *flush_delay = long_flush_delay;
+    }
+    /* event queries may be waiting for the open OpenCL batch */
+    if (cs->c.device->cl_batch)
+        wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_FLUSH);
+    wined3d_cs_flush_deferred(cs);
+    *idle_flush = wineskin_qpc();
+    if (cs_stats > 0)
+        cs_stat(WINED3D_CS_OP_FLUSH);
+}
+
 static DWORD WINAPI wined3d_cs_run(void *ctx)
 {
     struct wined3d_cs_queue *queue;
@@ -4312,6 +4343,7 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     LONGLONG last_poll = 0; /* WINESKIN */
     LONGLONG idle_start = 0, query_progress = 0, flush_delay; /* WINESKIN: see wined3d_cs_flush_deferred() */
     LONGLONG long_flush_delay = 0, short_flush_delay = 0, idle_flush = 0; /* WINESKIN */
+    LONGLONG short_flush_limit = 0; /* WINESKIN */
     unsigned int flushes_helped = 0; /* WINESKIN */
     BOOL idle_poll = FALSE; /* WINESKIN */
     bool run = true;
@@ -4332,6 +4364,7 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
         flush_delay = freq.QuadPart * WINED3D_CS_FLUSH_DELAY_MS / 1000;
         long_flush_delay = flush_delay; /* WINESKIN */
         short_flush_delay = freq.QuadPart * WINED3D_CS_SHORT_FLUSH_DELAY_US / 1000000;
+        short_flush_limit = freq.QuadPart * WINED3D_CS_SHORT_FLUSH_LIMIT_US / 1000000;
     }
     if (cs_stats < 0) /* WINESKIN */
     {
@@ -4366,6 +4399,13 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
             // poll_queries(cs);
             if (cs_stats > 0) /* WINESKIN */
                 cs_stat(CS_STAT_POLL);
+            if (cs->flush_deferred && !list_empty(&cs->query_poll_list)) /* WINESKIN: see WINED3D_CS_SHORT_FLUSH_LIMIT_US */
+            {
+                LONGLONG now = wineskin_qpc();
+
+                if (now - cs->flush_deferred_time >= long_flush_delay && now - query_progress >= long_flush_delay)
+                    wined3d_cs_flush_for_queries(cs, &idle_flush, &flushes_helped, &flush_delay, long_flush_delay);
+            }
             wined3d_cs_command_unlock(cs);
             poll = 0;
             idle_poll = FALSE; /* WINESKIN */
@@ -4405,22 +4445,15 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
 
                         if (!idle_start)
                             idle_start = now;
-                        if (list_empty(&cs->query_poll_list) || now - idle_start < flush_delay
-                                || now - query_progress < flush_delay)
+                        if (list_empty(&cs->query_poll_list) || now - query_progress < flush_delay)
+                            goto no_flush;
+                        if (now - idle_start < flush_delay && (flush_delay == long_flush_delay
+                                || now - cs->flush_deferred_time < short_flush_limit))
                             goto no_flush;
                         wined3d_cs_command_lock(cs);
                         if (cs_stats > 0)
                             cs_stat(CS_STAT_IDLE);
-                        /* an earlier idle flush that no query completed after: back to the long delay */
-                        if (idle_flush)
-                        {
-                            flushes_helped = 0;
-                            flush_delay = long_flush_delay;
-                        }
-                        wined3d_cs_flush_deferred(cs);
-                        idle_flush = wineskin_qpc();
-                        if (cs_stats > 0)
-                            cs_stat(WINED3D_CS_OP_FLUSH);
+                        wined3d_cs_flush_for_queries(cs, &idle_flush, &flushes_helped, &flush_delay, long_flush_delay);
                         wined3d_cs_command_unlock(cs);
                     }
 no_flush: /* WINESKIN */

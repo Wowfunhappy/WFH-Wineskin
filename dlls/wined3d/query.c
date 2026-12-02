@@ -596,12 +596,34 @@ static BOOL wined3d_occlusion_query_ops_poll(struct wined3d_query *query, uint32
     return available;
 }
 
+/* WINESKIN: see struct wined3d_device. Called on the thread that runs the commands. */
+void wined3d_cl_batch_queries_issue(struct wined3d_device *device)
+{
+    struct wined3d_event_query *event_query, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE(event_query, next, &device->cl_batch_queries, struct wined3d_event_query, cl_batch_entry)
+    {
+        list_remove(&event_query->cl_batch_entry);
+        list_init(&event_query->cl_batch_entry);
+        wined3d_fence_issue(&event_query->fence, device);
+    }
+}
+
 static BOOL wined3d_event_query_ops_poll(struct wined3d_query *query, uint32_t flags)
 {
     struct wined3d_event_query *event_query = wined3d_event_query_from_query(query);
     enum wined3d_fence_result ret;
 
     TRACE("query %p, flags %#x.\n", query, flags);
+
+    /* WINESKIN: the batch is enqueued when the command stream runs out of commands at the latest; without a
+     * command stream thread, when the application asks. */
+    if (!list_empty(&event_query->cl_batch_entry))
+    {
+        if (query->device->cs->thread)
+            return event_query->signalled = FALSE;
+        wined3d_cl_flush_batch(query->device);
+    }
 
     ret = wined3d_fence_test(&event_query->fence, query->device, flags);
     switch (ret)
@@ -649,6 +671,12 @@ static BOOL wined3d_event_query_ops_issue(struct wined3d_query *query, uint32_t 
     {
         struct wined3d_event_query *event_query = wined3d_event_query_from_query(query);
 
+        if (query->device->cl_batch) /* WINESKIN: see struct wined3d_device */
+        {
+            if (list_empty(&event_query->cl_batch_entry))
+                list_add_tail(&query->device->cl_batch_queries, &event_query->cl_batch_entry);
+            return TRUE;
+        }
         wined3d_fence_issue(&event_query->fence, query->device);
         return TRUE;
     }
@@ -1139,6 +1167,7 @@ static void wined3d_event_query_ops_destroy(struct wined3d_query *query)
 {
     struct wined3d_event_query *event_query = wined3d_event_query_from_query(query);
 
+    list_remove(&event_query->cl_batch_entry); /* WINESKIN */
     wined3d_fence_free(&event_query->fence);
     free(event_query);
 }
@@ -1171,6 +1200,7 @@ static HRESULT wined3d_event_query_create(struct wined3d_device *device,
         return hr;
     }
 
+    list_init(&object->cl_batch_entry); /* WINESKIN */
     wined3d_query_init(&object->query, device, type, &object->signalled,
             sizeof(object->signalled), &event_query_ops, parent, parent_ops);
 

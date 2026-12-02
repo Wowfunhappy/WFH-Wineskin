@@ -3290,10 +3290,14 @@ struct wined3d_device
     bool cl_batch;
     /* What wined3d_resource.cl_batch_serial is for the resources the open batch uses; never 0. */
     uint32_t cl_batch_serial;
+    /* Event queries issued while a batch is open: the batch's kernels are commands before them, so their
+     * fences are issued once it is enqueued (wined3d_cl_batch_queries_issue()). */
+    struct list cl_batch_queries;
 };
 
 /* WINESKIN: see struct wined3d_device. */
 void wined3d_cl_flush_batch(struct wined3d_device *device);
+void wined3d_cl_batch_queries_issue(struct wined3d_device *device);
 void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int opcode);
 bool wined3d_cl_batch_uses_resource(const struct wined3d_device *device, const struct wined3d_resource *resource);
 extern LONGLONG wined3d_cs_stat_upload_bytes; /* WINESKIN: see cs_stat() in cs.c */
@@ -3968,6 +3972,7 @@ struct wined3d_cs
     BOOL queries_flushed;
     BOOL query_awaited; /* WINESKIN: see cs_query_poll_due() */
     BOOL flush_deferred; /* WINESKIN: see wined3d_cs_exec_flush() */
+    LONGLONG flush_deferred_time; /* WINESKIN: when it was set */
 
     HANDLE event;
     LONG waiting_for_event;
