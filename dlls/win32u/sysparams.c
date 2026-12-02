@@ -1951,16 +1951,33 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
     }
 }
 
+/* WINESKIN: the name a monitor's device description gives: the one in its EDID, or that of a generic monitor
+ * with an EDID or without one. */
+static void get_monitor_description( const struct monitor *monitor, char desc[32] )
+{
+    const struct edid_monitor_info *info = &monitor->edid_info;
+    unsigned int i;
+
+    if (info->flags & MONITOR_INFO_HAS_MONITOR_NAME && info->monitor_name[0])
+    {
+        for (i = 0; info->monitor_name[i]; ++i) desc[i] = info->monitor_name[i];
+        desc[i] = 0;
+    }
+    else if (info->flags & MONITOR_INFO_HAS_MONITOR_ID) strcpy( desc, "Generic PnP Monitor" );
+    else strcpy( desc, "Generic Non-PnP Monitor" );
+}
+
 static BOOL write_monitor_to_registry( struct monitor *monitor, const BYTE *edid, UINT edid_len )
 {
-    char buffer[1024], *tmp;
+    char desc[32], buffer[1024], *tmp;
     WCHAR bufferW[1024];
     HKEY hkey, subkey;
     unsigned int len;
 
     if (!(hkey = reg_create_ascii_key( enum_key, monitor->path, 0, NULL ))) return FALSE;
 
-    set_reg_ascii_value( hkey, "DeviceDesc", "Generic Non-PnP Monitor" );
+    get_monitor_description( monitor, desc );
+    set_reg_ascii_value( hkey, "DeviceDesc", desc );
 
     set_reg_ascii_value( hkey, "Class", "Monitor" );
     snprintf( buffer, sizeof(buffer), "%s\\%04X", guid_devclass_monitorA, monitor->output_id );
@@ -4021,7 +4038,12 @@ NTSTATUS WINAPI NtUserEnumDisplayDevices( UNICODE_STRING *device, DWORD index,
         }
         if (info->cb >= offsetof(DISPLAY_DEVICEW, DeviceString) + sizeof(info->DeviceString))
         {
-            if (monitor) asciiz_to_unicode( info->DeviceString, "Generic Non-PnP Monitor" );
+            if (monitor)
+            {
+                char desc[32];
+                get_monitor_description( monitor, desc );
+                asciiz_to_unicode( info->DeviceString, desc );
+            }
             else lstrcpynW( info->DeviceString, source->gpu->name, ARRAY_SIZE(info->DeviceString) );
         }
         if (info->cb >= offsetof(DISPLAY_DEVICEW, StateFlags) + sizeof(info->StateFlags))
