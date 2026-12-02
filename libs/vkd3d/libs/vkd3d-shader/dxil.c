@@ -496,6 +496,10 @@ enum dx_intrinsic_opcode
     DX_DOT2_ADD_HALF                = 162,
     DX_DOT4_ADD_I8_PACKED           = 163,
     DX_DOT4_ADD_U8_PACKED           = 164,
+    DX_ANNOTATE_HANDLE              = 216,
+    DX_CREATE_HANDLE_FROM_BINDING   = 217,
+    DX_UNPACK4X8                    = 219,
+    DX_PACK4X8                      = 220,
 };
 
 enum dxil_cast_code
@@ -3899,8 +3903,6 @@ static enum vkd3d_result sm6_parser_constants_init(struct sm6_parser *sm6, const
                         type->u.struc->elem_count, type->u.struc->elem_count, sm6))
                     return VKD3D_ERROR_INVALID_SHADER;
 
-                dst->value_type = VALUE_TYPE_CONSTANT;
-
                 for (j = 0; j < record->operand_count; ++j)
                 {
                     const struct sm6_type *elem_type = type->u.struc->elem_types[j];
@@ -3911,9 +3913,10 @@ static enum vkd3d_result sm6_parser_constants_init(struct sm6_parser *sm6, const
                                 "The type of a structure element is not an integer of width <= 32 bits.");
                         return VKD3D_ERROR_INVALID_SHADER;
                     }
-                    dst->u.constant.immconst.immconst_u32[j] = sm6_value_get_constant_uint(
-                            &sm6->values[record->operands[j]], sm6);
                 }
+                /* WINESKIN: the elements may be defined after it: resolved below. */
+                dst->value_type = VALUE_TYPE_CONSTANT;
+                memset(&dst->u.constant, 0, sizeof(dst->u.constant));
                 break;
 
             case CST_CODE_CE_CAST:
@@ -3970,6 +3973,24 @@ static enum vkd3d_result sm6_parser_constants_init(struct sm6_parser *sm6, const
                 continue;
 
             default:
+                break;
+
+            case CST_CODE_AGGREGATE: /* WINESKIN */
+                dst = &sm6->values[value_idx];
+                for (j = 0; j < record->operand_count; ++j)
+                {
+                    if (record->operands[j] >= sm6->cur_max_value
+                            || (!sm6_value_is_constant(&sm6->values[record->operands[j]])
+                            && !sm6_value_is_undef(&sm6->values[record->operands[j]])))
+                    {
+                        vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
+                                "Element %zu of a constant aggregate is not a constant.", j);
+                        return VKD3D_ERROR_INVALID_SHADER;
+                    }
+                    if (sm6_value_is_constant(&sm6->values[record->operands[j]]))
+                        dst->u.constant.immconst.immconst_u32[j] = sm6_value_get_constant_uint(
+                                &sm6->values[record->operands[j]], sm6);
+                }
                 break;
 
             case CST_CODE_CE_CAST:
@@ -6079,6 +6100,48 @@ static void sm6_parser_emit_dx_create_handle(struct sm6_parser *sm6, enum dx_int
     dst->u.handle.non_uniform = !!sm6_value_get_constant_uint(operands[3], sm6);
 }
 
+/* WINESKIN: shader model 6.6. The operand is a struct {lower bound, upper bound, space, class} that names a range
+ * of the resource metadata; the index is the register, as for DX_CREATE_HANDLE. */
+static void sm6_parser_emit_dx_create_handle_from_binding(struct sm6_parser *sm6, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    const uint32_t *binding = operands[0]->u.constant.immconst.immconst_u32;
+    const struct sm6_descriptor_info *d = NULL;
+    struct sm6_value *dst;
+    size_t i;
+
+    for (i = 0; i < sm6->descriptor_count; ++i)
+    {
+        d = &sm6->descriptors[i];
+        if (d->type == binding[3] && d->range.space == binding[2]
+                && d->range.first == binding[0] && d->range.last == binding[1])
+            break;
+    }
+    if (i == sm6->descriptor_count)
+    {
+        vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
+                "Descriptor for resource type %#x, space %u, registers %u to %u was not found.",
+                binding[3], binding[2], binding[0], binding[1]);
+        return;
+    }
+
+    dst = sm6_parser_get_current_value(sm6);
+    dst->value_type = VALUE_TYPE_HANDLE;
+    dst->u.handle.d = d;
+    dst->u.handle.index = operands[1];
+    dst->u.handle.non_uniform = !!sm6_value_get_constant_uint(operands[2], sm6);
+}
+
+/* WINESKIN: the properties repeat what the resource metadata says of a bound resource. */
+static void sm6_parser_emit_dx_annotate_handle(struct sm6_parser *sm6, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    struct sm6_value *dst = sm6_parser_get_current_value(sm6);
+
+    dst->value_type = VALUE_TYPE_HANDLE;
+    dst->u.handle = operands[0]->u.handle;
+}
+
 static void sm6_parser_emit_dx_stream(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
         const struct sm6_value **operands, struct function_emission_state *state)
 {
@@ -6394,6 +6457,98 @@ static void sm6_parser_emit_dx_dot_add(struct sm6_parser *dxil, enum dx_intrinsi
         else if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_IMAD, VSIR_DATA_I32, srcs, 3, &acc))
             return;
     }
+}
+
+/* WINESKIN: Pack4x8: the low bytes of four integers (mode 0), or the integers as signed ones clamped to
+ * 0 to 255 (1) or to -128 to 127 (2), in the bytes of one. */
+static void sm6_parser_emit_dx_pack4x8(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    unsigned int mode = sm6_value_get_constant_uint(operands[0], dxil), k;
+    struct vsir_src_operand srcs[2], byte, acc;
+
+    if (mode > 2)
+    {
+        vkd3d_shader_parser_error(&dxil->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
+                "Pack mode %u is unhandled.", mode);
+        return;
+    }
+
+    for (k = 0; k < 4; ++k)
+    {
+        src_param_init_from_value(&byte, operands[k + 1], 0, dxil);
+        if (mode)
+        {
+            srcs[0] = byte;
+            src_param_make_constant_uint(&srcs[1], mode == 1 ? 0 : -128);
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_IMAX, VSIR_DATA_I32, srcs, 2, &byte))
+                return;
+            srcs[0] = byte;
+            src_param_make_constant_uint(&srcs[1], mode == 1 ? 255 : 127);
+            if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_IMIN, VSIR_DATA_I32, srcs, 2, &byte))
+                return;
+        }
+        srcs[0] = byte;
+        src_param_make_constant_uint(&srcs[1], 0xff);
+        if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_AND, VSIR_DATA_U32, srcs, 2, &byte))
+            return;
+        if (!k)
+        {
+            acc = byte;
+            continue;
+        }
+        srcs[0] = byte;
+        src_param_make_constant_uint(&srcs[1], 8 * k);
+        if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_ISHL, VSIR_DATA_U32, srcs, 2, &byte))
+            return;
+        srcs[0] = acc;
+        srcs[1] = byte;
+        if (k == 3)
+            sm6_parser_emit_value_op(dxil, state, VSIR_OP_OR, srcs, 2);
+        else if (!sm6_parser_emit_ssa_op(dxil, state, VSIR_OP_OR, VSIR_DATA_U32, srcs, 2, &acc))
+            return;
+    }
+}
+
+/* WINESKIN: Unpack4x8: the bytes of an integer, zero- (mode 0) or sign-extended (1); an SSA vector. */
+static void sm6_parser_emit_dx_unpack4x8(struct sm6_parser *dxil, enum dx_intrinsic_opcode op,
+        const struct sm6_value **operands, struct function_emission_state *state)
+{
+    unsigned int mode = sm6_value_get_constant_uint(operands[0], dxil), k;
+    struct vsir_operand regs[VKD3D_VEC4_SIZE], vector;
+    struct vsir_src_operand srcs[3], byte;
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_src_operand *src_params;
+
+    if (mode > 1)
+    {
+        vkd3d_shader_parser_error(&dxil->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
+                "Unpack mode %u is unhandled.", mode);
+        return;
+    }
+
+    for (k = 0; k < VKD3D_VEC4_SIZE; ++k)
+    {
+        src_param_make_constant_uint(&srcs[0], 8);
+        src_param_make_constant_uint(&srcs[1], 8 * k);
+        src_param_init_from_value(&srcs[2], operands[1], 0, dxil);
+        if (!sm6_parser_emit_ssa_op(dxil, state, mode ? VSIR_OP_IBFE : VSIR_OP_UBFE, VSIR_DATA_U32, srcs, 3, &byte))
+            return;
+        regs[k] = byte.reg;
+    }
+    if (!sm6_parser_emit_reg_composite_construct(dxil, regs, VKD3D_VEC4_SIZE, state, &vector))
+        return;
+    if (!(ins = sm6_parser_add_function_instruction(dxil, state)))
+        return;
+    vsir_instruction_init(ins, &dxil->p.location, VSIR_OP_MOV);
+    if (!(src_params = instruction_src_params_alloc(ins, 1, dxil)))
+    {
+        vkd3d_shader_instruction_make_nop(ins);
+        return;
+    }
+    src_param_init_vector_from_reg(&src_params[0], &vector);
+    if (!instruction_dst_param_init_ssa_vector(ins, VKD3D_VEC4_SIZE, dxil))
+        vkd3d_shader_instruction_make_nop(ins);
 }
 
 /* WINESKIN: IMul and UMul (high and low halves), UDiv (quotient and remainder), UAddc and USubb (result and
@@ -8021,6 +8176,10 @@ static const struct sm6_dx_opcode_info sm6_dx_op_table[] =
     [DX_DOT2_ADD_HALF                 ] = {"f", "feeee", sm6_parser_emit_dx_dot_add},
     [DX_DOT4_ADD_I8_PACKED            ] = {"i", "iii",  sm6_parser_emit_dx_dot_add},
     [DX_DOT4_ADD_U8_PACKED            ] = {"i", "iii",  sm6_parser_emit_dx_dot_add},
+    [DX_ANNOTATE_HANDLE               ] = {"H", "HP",   sm6_parser_emit_dx_annotate_handle},
+    [DX_CREATE_HANDLE_FROM_BINDING    ] = {"H", "Bib",  sm6_parser_emit_dx_create_handle_from_binding},
+    [DX_PACK4X8                       ] = {"i", "ciiii", sm6_parser_emit_dx_pack4x8},
+    [DX_UNPACK4X8                     ] = {"V", "ci",   sm6_parser_emit_dx_unpack4x8},
     [DX_WAVE_ACTIVE_ALL_EQUAL         ] = {"1", "n",    sm6_parser_emit_dx_unary},
     [DX_WAVE_ACTIVE_BALLOT            ] = {"V", "1",    sm6_parser_emit_dx_wave_active_ballot},
     [DX_WAVE_ACTIVE_BIT               ] = {"m", "Rc",   sm6_parser_emit_dx_wave_active_bit},
@@ -8080,6 +8239,12 @@ static bool sm6_parser_validate_operand_type(struct sm6_parser *sm6, const struc
             return sm6_type_is_floating_point(type);
         case 'H':
             return sm6_value_is_handle(value) && type->u.struc->well_known == WELL_KNOWN_HANDLE;
+        case 'B': /* WINESKIN */
+            return sm6_value_is_constant(value) && sm6_type_is_struct(type)
+                    && type->u.struc->well_known == WELL_KNOWN_RESBIND;
+        case 'P': /* WINESKIN */
+            return sm6_value_is_constant(value) && sm6_type_is_struct(type)
+                    && type->u.struc->well_known == WELL_KNOWN_RESOURCE_PROPERTIES;
         case 'D':
             return sm6_type_is_struct(type) && type->u.struc->well_known == WELL_KNOWN_DIMENSIONS;
         case 'S':
@@ -11720,6 +11885,13 @@ static enum vkd3d_result sm6_parser_entry_point_init(struct sm6_parser *sm6)
                case SHADER_PROPERTIES_COMPUTE:
                     if ((ret = sm6_parser_emit_thread_group(sm6, node->operands[i + 1])) < 0)
                         return ret;
+                    break;
+                /* WINESKIN: the space the compiler put resources without a register in; the metadata has it. */
+                case SHADER_PROPERTIES_AUTO_BINDING_SPACE:
+                    break;
+                /* WINESKIN: the lanes wave operations see; without wave operations it changes nothing. */
+                case SHADER_PROPERTIES_WAVE_SIZE:
+                    WARN("Ignoring the wave size.\n");
                     break;
                 default:
                     vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_PROPERTIES,
