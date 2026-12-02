@@ -2561,6 +2561,14 @@ static void wined3d_cs_exec_query_issue(struct wined3d_cs *cs, const void *data)
         return;
     }
 
+    /* WINESKIN: an event query issued again while it was pending has a new fence: it goes behind the others,
+     * see poll_queries(). */
+    if (poll && query->type == WINED3D_QUERY_TYPE_EVENT)
+    {
+        list_remove(&query->poll_list_entry);
+        list_add_tail(&cs->query_poll_list, &query->poll_list_entry);
+    }
+
     /* This can happen if occlusion queries are restarted. This discards the
      * old result, since polling it could result in a GL error. */
     if ((op->flags & WINED3DISSUE_BEGIN) && !poll && !list_empty(&query->poll_list_entry))
@@ -3992,7 +4000,7 @@ static BOOL poll_queries(struct wined3d_cs *cs)
 {
     struct wined3d_query *query, *cursor;
     BOOL completed = FALSE; /* WINESKIN */
-    BOOL occlusion_pending = FALSE; /* WINESKIN */
+    BOOL occlusion_pending = FALSE, event_pending = FALSE; /* WINESKIN */
 
     cs->query_awaited = FALSE; /* WINESKIN: see cs_query_poll_due() */
     LIST_FOR_EACH_ENTRY_SAFE(query, cursor, &cs->query_poll_list, struct wined3d_query, poll_list_entry)
@@ -4001,8 +4009,9 @@ static BOOL poll_queries(struct wined3d_cs *cs)
          * end, so they are in the list in the order the GPU completes them: after one that isn't complete,
          * the others aren't polled. With the multithreaded OpenGL engine of macOS each poll is a round
          * trip to the engine's thread; The Witness has ~170 occlusion queries pending in a frame and polled
-         * them all, 5000 glGetQueryObjectuiv() calls a frame. Other queries can be re-issued in place, and
-         * are all polled. */
+         * them all, 5000 glGetQueryObjectuiv() calls a frame. Event queries are in the list in the order of
+         * their fences too (wined3d_cs_exec_query_issue()): BIT.TRIP Rerunner signals ~33 Direct3D 12 fences
+         * a frame, with up to 30 pending. Other queries can be re-issued in place, and are all polled. */
         if (query->type == WINED3D_QUERY_TYPE_OCCLUSION)
         {
             if (occlusion_pending)
@@ -4010,6 +4019,16 @@ static BOOL poll_queries(struct wined3d_cs *cs)
             if (!query->query_ops->query_poll(query, 0))
             {
                 occlusion_pending = TRUE;
+                continue;
+            }
+        }
+        else if (query->type == WINED3D_QUERY_TYPE_EVENT)
+        {
+            if (event_pending)
+                continue;
+            if (!query->query_ops->query_poll(query, 0))
+            {
+                event_pending = TRUE;
                 continue;
             }
         }
