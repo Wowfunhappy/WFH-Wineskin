@@ -591,6 +591,7 @@ HRESULT wave_download_to_dsound(IDirectMusicObject *iface, IDirectSound *dsound,
     DSBUFFERDESC desc =
     {
         .dwSize = sizeof(desc),
+        .dwFlags = DSBCAPS_CTRLVOLUME, /* WINESKIN: for the wave's volume and its audio path's */
         .dwBufferBytes = This->pcm_size,
         .lpwfxFormat = &This->pcm_format.format,
     };

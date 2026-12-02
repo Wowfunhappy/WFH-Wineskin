@@ -203,7 +203,13 @@ static HRESULT WINAPI band_Download(IDirectMusicBand *iface,
             IDirectMusicInstrument_Release(instrument);
         }
 
-        if (FAILED(hr)) break;
+        if (FAILED(hr))
+        {
+            /* WINESKIN: DownloadInstrument() gives the port when the download to it fails too */
+            if (entry->download_port) IDirectMusicPort_Release(entry->download_port);
+            entry->download_port = NULL;
+            break;
+        }
     }
 
     if (FAILED(hr)) WARN("Failed to download instruments, hr %#lx\n", hr);

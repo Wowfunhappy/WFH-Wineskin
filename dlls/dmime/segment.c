@@ -108,6 +108,7 @@ static ULONG WINAPI segment_Release(IDirectMusicSegment8 *iface)
             list_remove(&entry->entry);
             track_entry_destroy(entry);
         }
+        if (This->pGraph) IDirectMusicGraph_Release(This->pGraph); /* WINESKIN */
         free(This);
     }
 

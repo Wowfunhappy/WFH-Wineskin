@@ -71,7 +71,10 @@ void collection_internal_release(struct collection *collection)
     TRACE( "collection %p, internal ref %lu.\n", collection, ref );
 
     if (!ref)
+    {
+        free(collection->pool); /* WINESKIN */
         free(collection);
+    }
 }
 
 HRESULT collection_get_wave(struct collection *collection, DWORD index, IDirectMusicObject **out)

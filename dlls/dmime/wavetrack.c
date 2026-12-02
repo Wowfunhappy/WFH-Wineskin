@@ -458,6 +458,27 @@ void wave_track_stop(IDirectMusicTrack *iface)
 }
 
 
+/* WINESKIN: sets the volume of the track's waves that play on an audio path of volume path_volume */
+void wave_track_set_path_volume(IDirectMusicTrack *iface, LONG path_volume)
+{
+    struct wave_track *This;
+    struct wave_part *part;
+    struct wave_item *item;
+
+    if (!iface || iface->lpVtbl != (void *)&dmtrack8_vtbl) return;
+    This = impl_from_IDirectMusicTrack8((IDirectMusicTrack8 *)iface);
+
+    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
+    {
+        LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
+        {
+            LONG volume = This->header.lVolume + part->header.lVolume + item->header.lVolume + path_volume;
+            if (!item->buffer) continue;
+            IDirectSoundBuffer_SetVolume(item->buffer, max(DSBVOLUME_MIN, min(DSBVOLUME_MAX, volume)));
+        }
+    }
+}
+
 static HRESULT parse_wave_item(struct wave_part *part, IStream *stream, struct chunk_entry *wavi)
 {
     struct chunk_entry wave = {.parent = wavi};

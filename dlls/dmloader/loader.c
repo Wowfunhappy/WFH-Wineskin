@@ -74,6 +74,10 @@ struct loader
 {
     IDirectMusicLoader8 IDirectMusicLoader8_iface;
     LONG ref;
+    /* WINESKIN: the references of the loader's streams, and one while ref isn't 0. A cached object can keep a stream
+       it was loaded from (a wave its data's, a container its own): the loader's cache goes with the last reference of
+       the application, whatever streams are left, and the loader itself with the last stream. */
+    LONG private_ref;
     WCHAR *search_paths[ARRAY_SIZE(classes)];
     unsigned int cache_class;
     struct list cache;
@@ -160,7 +164,28 @@ static ULONG WINAPI loader_AddRef(IDirectMusicLoader8 *iface)
 
     TRACE("(%p)->(): new ref = %lu\n", iface, ref);
 
+    if (ref == 1) loader_private_addref((IDirectMusicLoader *)iface); /* WINESKIN */
+
     return ref;
+}
+
+/* WINESKIN: see struct loader */
+void loader_private_addref(IDirectMusicLoader *iface)
+{
+    struct loader *This = impl_from_IDirectMusicLoader8((IDirectMusicLoader8 *)iface);
+    ULONG ref = InterlockedIncrement(&This->private_ref);
+
+    TRACE("(%p): new private ref = %lu\n", iface, ref);
+}
+
+void loader_private_release(IDirectMusicLoader *iface)
+{
+    struct loader *This = impl_from_IDirectMusicLoader8((IDirectMusicLoader8 *)iface);
+    ULONG ref = InterlockedDecrement(&This->private_ref);
+
+    TRACE("(%p): new private ref = %lu\n", iface, ref);
+
+    if (!ref) free(This);
 }
 
 static ULONG WINAPI loader_Release(IDirectMusicLoader8 *iface)
@@ -171,18 +196,23 @@ static ULONG WINAPI loader_Release(IDirectMusicLoader8 *iface)
     TRACE("(%p)->(): new ref = %lu\n", iface, ref);
 
     if (!ref) {
-        struct cache_entry *obj, *obj2;
+        struct cache_entry *obj;
+        struct list *ptr;
         unsigned int i;
 
-        LIST_FOR_EACH_ENTRY_SAFE(obj, obj2, &This->cache, struct cache_entry, entry) {
+        /* WINESKIN: an object can use the loader as it is released (a container has it release its objects) */
+        while ((ptr = list_head(&This->cache))) {
+            obj = LIST_ENTRY(ptr, struct cache_entry, entry);
+            list_remove(&obj->entry);
             if ((obj->Desc.dwValidData & DMUS_OBJ_LOADED) && obj->pObject)
                 IDirectMusicObject_Release(obj->pObject);
-            list_remove(&obj->entry);
             free(obj);
         }
-        for (i = 0; i < ARRAY_SIZE(classes); i++)
+        for (i = 0; i < ARRAY_SIZE(classes); i++) {
             free(This->search_paths[i]);
-        free(This);
+            This->search_paths[i] = NULL;
+        }
+        loader_private_release((IDirectMusicLoader *)iface); /* WINESKIN */
     }
 
     return ref;
@@ -932,6 +962,7 @@ HRESULT create_dmloader(REFIID lpcGUID, void **ppobj)
     if (!(obj = calloc(1, sizeof(*obj)))) return E_OUTOFMEMORY;
     obj->IDirectMusicLoader8_iface.lpVtbl = &loader_vtbl;
     obj->ref = 1;
+    obj->private_ref = 1; /* WINESKIN */
     list_init(&obj->cache);
     /* Caching is enabled by default for all classes */
     obj->cache_class = ~0;

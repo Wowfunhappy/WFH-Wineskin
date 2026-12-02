@@ -510,15 +510,18 @@ static HRESULT parse_lbnd_list(struct band_track *This, IStream *stream, struct 
             break;
         }
 
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr))
+        {
+            if (band) IDirectMusicBand_Release(band); /* WINESKIN */
+            return hr;
+        }
     }
 
     if (!band) return S_FALSE;
 
     if (!(entry = calloc(1, sizeof(*entry)))) return E_OUTOFMEMORY;
     entry->head = header2;
-    entry->band = band;
-    IDirectMusicBand_AddRef(band);
+    entry->band = band; /* WINESKIN: with the reference CoCreateInstance() gave */
     list_add_tail(&This->bands, &entry->entry);
 
     return S_OK;

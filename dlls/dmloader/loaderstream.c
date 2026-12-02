@@ -80,8 +80,8 @@ static ULONG WINAPI loader_stream_Release(IStream *iface)
 
     if (!ref)
     {
-        IDirectMusicLoader_Release(This->loader);
         IStream_Release(This->stream);
+        loader_private_release(This->loader); /* WINESKIN */
         free(This);
     }
 
@@ -251,7 +251,7 @@ HRESULT loader_stream_create(IDirectMusicLoader *loader, IStream *stream,
     obj->stream = stream;
     IStream_AddRef(stream);
     obj->loader = loader;
-    IDirectMusicLoader_AddRef(loader);
+    loader_private_addref(loader); /* WINESKIN */
 
     *ret_iface = &obj->IStream_iface;
     return S_OK;

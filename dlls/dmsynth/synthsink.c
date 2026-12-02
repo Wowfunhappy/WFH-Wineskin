@@ -113,7 +113,10 @@ static HRESULT synth_sink_wait_write(struct synth_sink *sink, IDirectSoundBuffer
     else
         timeout = 0;
 
-    if (!sink->written || timeout > WRITE_PERIOD * 2)
+    /* WINESKIN: current_offset is how far the written data is ahead of the play position, in the circular buffer: more than half
+     * of it means that the data is behind, an underrun. A smaller one, however large the timeout (playback stalled, or
+     * the play position is an old one), is data that is still to be played, and the sink waits for it. */
+    if (!sink->written || current_offset > caps->dwBufferBytes / 2)
     {
         if (sink->written)
             ERR("Underrun detected, sink %p, estimated play pos %#lx, current pos %#lx!\n",

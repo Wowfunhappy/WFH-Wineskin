@@ -168,6 +168,14 @@ struct _fluid_rvoice_t
     fluid_iir_filter_t resonant_filter; /* IIR resonant dsp filter */
     fluid_iir_filter_t resonant_custom_filter; /* optional custom/general-purpose IIR resonant filter */
     fluid_rvoice_buffers_t buffers;
+
+    /* WINESKIN: the voice's sound comes start_delay samples (0 to FLUID_BUFSIZE) after the start of its first block: the
+     * tail has the tail_count samples that the next block starts with. After the voice's last block (ended), only
+     * the tail is left. */
+    int start_delay;
+    int tail_count;
+    int ended;
+    fluid_real_t tail[FLUID_BUFSIZE];
 };
 
 
@@ -179,6 +187,7 @@ DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_buffers_set_mapping);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_noteoff);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_voiceoff);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_reset);
+DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_start_delay); /* WINESKIN */
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_multi_retrigger_attack);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_portamento);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_output_rate);

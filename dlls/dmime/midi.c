@@ -46,6 +46,12 @@ struct midi_event
             BYTE meta_type;
             ULONG tempo;
         };
+        /* WINESKIN: the bytes of a system exclusive event, which the parser frees */
+        struct
+        {
+            BYTE *sysex;
+            ULONG sysex_size;
+        };
     };
 };
 
@@ -67,6 +73,10 @@ struct midi_parser
     IDirectMusicTrack *chordtrack;
     IDirectMusicTrack *bandtrack;
     IDirectMusicTrack *tempotrack;
+    /* WINESKIN: the system exclusive track, and the message that the next events continue */
+    IDirectMusicTrack *sysextrack;
+    BYTE *sysex;
+    ULONG sysex_size;
     MUSIC_TIME time;
     IStream *stream;
     DWORD division;
@@ -208,19 +218,19 @@ static HRESULT read_midi_event(IStream *stream, struct midi_event *event, BYTE *
     }
     else if (event->status == MIDI_SYSEX1 || event->status == MIDI_SYSEX2)
     {
-        if (byte & 0x80)
-        {
-            if ((hr = read_variable_length_number(stream, &length, bytes_left)) != S_OK) return hr;
-            length = length << 8 | (byte & 0x7f);
-        }
-        else length = byte;
+        /* WINESKIN: byte is the first of the length, a variable length number */
+        for (length = byte & 0x7f; byte & 0x80; length = (length << 7) | (byte & 0x7f))
+            if ((hr = stream_read_at_most(stream, &byte, 1, bytes_left)) != S_OK) return hr;
 
         if (*bytes_left < length) return S_FALSE;
-        offset.QuadPart = length;
-        if (FAILED(hr = IStream_Seek(stream, offset, STREAM_SEEK_CUR, NULL))) return hr;
-        *bytes_left -= length;
-        FIXME("MIDI sysex event type %#02x, length %lu, time +%lu. not supported\n", event->status,
-                length, delta_time);
+        if (!(event->sysex = malloc(max(length, 1)))) return E_OUTOFMEMORY;
+        event->sysex_size = length;
+        if (length && (hr = stream_read_at_most(stream, event->sysex, length, bytes_left)) != S_OK)
+        {
+            free(event->sysex);
+            return hr;
+        }
+        TRACE("MIDI sysex event type %#02x, length %lu, time +%lu\n", event->status, length, delta_time);
         return S_OK;
     }
 
@@ -250,6 +260,42 @@ static HRESULT midi_parser_handle_set_tempo(struct midi_parser *parser, struct m
     tempo.dblTempo = 60 * 1000000.0 / event->tempo;
     TRACE("Adding tempo at time %lu, tempo %f\n", dmusic_time, tempo.dblTempo);
     return IDirectMusicTrack_SetParam(parser->tempotrack, &GUID_TempoParam, dmusic_time, &tempo);
+}
+
+/* WINESKIN: a system exclusive message goes to the first PChannel, for its channel group. It starts with an event of
+ * type 0xf0 and ends with the byte 0xf7, in that event or in one of type 0xf7 that continues it. */
+static HRESULT midi_parser_handle_sysex(struct midi_parser *parser, struct midi_event *event)
+{
+    BOOL first = event->status == MIDI_SYSEX1;
+    ULONG size = first ? 1 : parser->sysex_size;
+    HRESULT hr = S_OK;
+    BYTE *sysex;
+
+    if (!first && !size)
+    {
+        FIXME("MIDI bytes %s not supported\n", debugstr_an((char *)event->sysex, min(event->sysex_size, 32)));
+        free(event->sysex);
+        return S_OK;
+    }
+
+    if (!(sysex = realloc(parser->sysex, size + event->sysex_size))) hr = E_OUTOFMEMORY;
+    else
+    {
+        if (first) sysex[0] = MIDI_SYSEX1;
+        memcpy(sysex + size, event->sysex, event->sysex_size);
+        parser->sysex = sysex;
+        parser->sysex_size = size + event->sysex_size;
+    }
+    free(event->sysex);
+    if (FAILED(hr) || parser->sysex[parser->sysex_size - 1] != MIDI_SYSEX2) return hr;
+
+    if (!parser->sysextrack) hr = CoCreateInstance(&CLSID_DirectMusicSysExTrack, NULL, CLSCTX_INPROC_SERVER,
+            &IID_IDirectMusicTrack, (void **)&parser->sysextrack);
+    if (SUCCEEDED(hr)) hr = sysex_track_add_item(parser->sysextrack,
+            (ULONGLONG)parser->time * DMUS_PPQ / parser->division, 0, parser->sysex, parser->sysex_size);
+    parser->sysex_size = 0;
+
+    return hr;
 }
 
 static HRESULT midi_parser_handle_program_change(struct midi_parser *parser, struct midi_event *event, BOOL std_midi)
@@ -454,6 +500,8 @@ static HRESULT midi_parser_parse(struct midi_parser *parser, IDirectMusicSegment
                     break;
                 }
             }
+            else if (event.status == MIDI_SYSEX1 || event.status == MIDI_SYSEX2) /* WINESKIN */
+                hr = midi_parser_handle_sysex(parser, &event);
             else
             {
                 switch (event.status & 0xf0)
@@ -483,6 +531,7 @@ static HRESULT midi_parser_parse(struct midi_parser *parser, IDirectMusicSegment
         TRACE("End of track %u\n", i);
         if (parser->time > music_length) music_length = parser->time;
         parser->time = 0;
+        parser->sysex_size = 0; /* WINESKIN */
         memset(parser->note_states, 0, sizeof(parser->note_states));
     }
     if (FAILED(hr))
@@ -537,6 +586,8 @@ static HRESULT midi_parser_parse(struct midi_parser *parser, IDirectMusicSegment
         hr = IDirectMusicSegment8_InsertTrack(segment, parser->tempotrack, 0xffff);
     if (SUCCEEDED(hr))
         hr = IDirectMusicSegment8_InsertTrack(segment, (IDirectMusicTrack *)parser->seqtrack, 0xffff);
+    if (SUCCEEDED(hr) && parser->sysextrack) /* WINESKIN */
+        hr = IDirectMusicSegment8_InsertTrack(segment, parser->sysextrack, 0xffff);
 
     return hr;
 }
@@ -549,6 +600,8 @@ static void midi_parser_destroy(struct midi_parser *parser)
     if (parser->chordtrack) IDirectMusicTrack_Release(parser->chordtrack);
     if (parser->tempotrack) IDirectMusicTrack_Release(parser->tempotrack);
     if (parser->seqtrack) IDirectMusicTrack8_Release(parser->seqtrack);
+    if (parser->sysextrack) IDirectMusicTrack_Release(parser->sysextrack); /* WINESKIN */
+    free(parser->sysex);
     LIST_FOR_EACH_ENTRY_SAFE(item, next_item, &parser->seqtrack_items, struct midi_seqtrack_item, entry)
     {
         list_remove(&item->entry);

@@ -20,17 +20,26 @@
 
 #include "dmime_private.h"
 #include "dmusic_midi.h"
+#include "dmusbuff.h"
 #include "dmksctrl.h"
 #include "wine/rbtree.h"
 #include <math.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(dmime);
 
+/* WINESKIN */
+#define MIDI_CC_VOLUME          0x07
+#define MIDI_CC_SUSTAIN         0x40
+#define MIDI_CC_ALL_SOUND_OFF   0x78
+#define MIDI_CC_RESET_ALL       0x79
+#define MIDI_DEFAULT_VOLUME     100
+
 enum dmus_internal_message_type
 {
     DMUS_PMSGT_INTERNAL_FIRST = 0x10,
     DMUS_PMSGT_INTERNAL_SEGMENT_END = DMUS_PMSGT_INTERNAL_FIRST,
     DMUS_PMSGT_INTERNAL_SEGMENT_TICK,
+    DMUS_PMSGT_INTERNAL_PATH_VOLUME, /* WINESKIN: see performance_set_path_volume() */
 };
 
 struct channel
@@ -38,11 +47,16 @@ struct channel
     DWORD midi_group;
     DWORD midi_channel;
     IDirectMusicPort *port;
+    /* WINESKIN: the channel's volume controller as messages set it, and as the port has it, with the volume of
+       the audio path */
+    BYTE volume, port_volume;
 };
 
 struct channel_block
 {
     DWORD block_num;   /* Block 0 is PChannels 0-15, Block 1 is PChannels 16-31, etc */
+    struct path_channels *path; /* WINESKIN: the audio path the PChannels are of, or NULL */
+    BOOL used; /* WINESKIN: a message went to one of the PChannels */
     struct channel channels[16];
     struct wine_rb_entry entry;
 };
@@ -65,7 +79,10 @@ struct performance
 
     BOOL audio_paths_enabled;
     IDirectMusicAudioPath *pDefaultPath;
+    struct list audio_paths; /* WINESKIN: the struct path_channels of the audio paths */
+    IDirectMusicPort *path_port; /* WINESKIN: the audio paths' port */
     REFERENCE_TIME latency_offset;
+    REFERENCE_TIME queue_time; /* WINESKIN: the latest time of the messages sent to the ports */
     DWORD dwBumperLength;
     DWORD dwPrepareTime;
 
@@ -307,6 +324,7 @@ static HRESULT channel_block_init(struct performance *This, DWORD block_num,
         struct channel *channel = block->channels + i;
         channel->midi_group = midi_group;
         channel->midi_channel = i;
+        channel->volume = channel->port_volume = MIDI_DEFAULT_VOLUME; /* WINESKIN */
         if (channel->port) IDirectMusicPort_Release(channel->port);
         if ((channel->port = port)) IDirectMusicPort_AddRef(channel->port);
     }
@@ -453,6 +471,13 @@ static ULONG WINAPI performance_Release(IDirectMusicPerformance8 *iface)
   if (ref == 0) {
     if (This->channel_blocks.root)
       WARN("(%p): CloseDown was not called on this performance.\n", This);
+    if (This->message_thread)
+    {
+      /* WINESKIN: ends the message thread and leaves the audio paths to their other owners */
+      InterlockedIncrement(&This->ref);
+      IDirectMusicPerformance8_CloseDown(iface);
+    }
+    if (This->pToolGraph) IDirectMusicGraph_Release(This->pToolGraph); /* WINESKIN */
     This->safe.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection(&This->safe);
     free(This);
@@ -634,6 +659,7 @@ static BOOL message_needs_flushing(struct message *message, IDirectMusicSegmentS
     {
     case DMUS_PMSGT_MIDI:
     case DMUS_PMSGT_NOTE:
+    case DMUS_PMSGT_SYSEX: /* WINESKIN */
     case DMUS_PMSGT_CURVE:
     case DMUS_PMSGT_PATCH:
     case DMUS_PMSGT_WAVE:
@@ -652,6 +678,9 @@ static BOOL message_needs_flushing(struct message *message, IDirectMusicSegmentS
     case DMUS_PMSGT_INTERNAL_SEGMENT_END:
         if ((IDirectMusicSegmentState *)message->msg.punkUser != state) return FALSE;
         break;
+
+    case DMUS_PMSGT_INTERNAL_PATH_VOLUME: /* WINESKIN */
+        return FALSE;
 
     default:
         FIXME("Unhandled message type %#lx\n", message->msg.dwType);
@@ -677,6 +706,8 @@ static void performance_flush_messages(struct performance *This, IDirectMusicSeg
     LIST_FOR_EACH_ENTRY_SAFE(message, next, &This->messages, struct message, entry)
     {
         if (!message_needs_flushing(message, state)) continue;
+        /* WINESKIN: an audio path's volume goes on changing when everything is stopped, until the performance closes */
+        if (message->msg.dwType == DMUS_PMSGT_INTERNAL_PATH_VOLUME && This->message_thread) continue;
 
         list_remove(&message->entry);
         list_init(&message->entry);
@@ -725,7 +756,39 @@ static void performance_flush_messages(struct performance *This, IDirectMusicSeg
     }
 }
 
-static void performance_reset_controllers(struct performance *This, MUSIC_TIME music_time); /* WINESKIN */
+static void performance_reset_controllers(struct performance *This, struct path_channels *path, MUSIC_TIME music_time); /* WINESKIN */
+
+/* WINESKIN: the earliest reference time that nothing sent to the ports is after: the latest time of the messages sent, at
+ * most a bumper length after the latency time (a message can be sent any time ahead), and the latency time at least */
+static HRESULT performance_get_queue_time(struct performance *This, REFERENCE_TIME *time)
+{
+    REFERENCE_TIME latency_time;
+    HRESULT hr;
+
+    if (FAILED(hr = IDirectMusicPerformance8_GetLatencyTime(&This->IDirectMusicPerformance8_iface, &latency_time)))
+        return hr;
+    EnterCriticalSection(&This->safe);
+    *time = max(latency_time, min(This->queue_time, latency_time + This->dwBumperLength * (REFERENCE_TIME)10000));
+    LeaveCriticalSection(&This->safe);
+
+    return S_OK;
+}
+
+/* WINESKIN: "as soon as possible" for a segment or a stop: no port has played the time yet, so that the events from then on
+ * play at their times, and no event of what plays until then comes later */
+HRESULT performance_get_start_time(IDirectMusicPerformance8 *iface, MUSIC_TIME *music_time)
+{
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    REFERENCE_TIME time, queue_time;
+    HRESULT hr;
+
+    if (FAILED(hr = performance_get_queue_time(This, &queue_time))) return hr;
+    if (FAILED(hr = IDirectMusicPerformance8_ReferenceToMusicTime(iface, queue_time, music_time))) return hr;
+    /* the music time is rounded; the events just before it come after the last ones sent */
+    if (This->queue_time && FAILED(hr = IDirectMusicPerformance8_MusicToReferenceTime(iface, *music_time, &time))) return hr;
+    if (This->queue_time && time <= min(This->queue_time, queue_time)) *music_time += 1;
+    return S_OK;
+}
 
 static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectMusicSegment *segment,
         IDirectMusicSegmentState *state, MUSIC_TIME music_time, DWORD flags)
@@ -735,6 +798,7 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
     struct state_entry *entry, *next;
     DMUS_PMSG msg = {.mtTime = -1};
     BOOL primary_stopped = FALSE; /* WINESKIN */
+    struct path_channels *path = NULL; /* WINESKIN: the stopped primary segment's */
     HRESULT hr;
 
     FIXME("(%p, %p, %p, %ld, %ld): semi-stub\n", This, segment, state, music_time, flags);
@@ -742,7 +806,7 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
     if (music_time) FIXME("time parameter %lu not implemented\n", music_time);
     if (flags != DMUS_SEGF_DEFAULT) FIXME("flags parameter %#lx not implemented\n", flags);
 
-    if (!music_time && FAILED(hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time)))
+    if (!music_time && FAILED(hr = performance_get_start_time(iface, &music_time))) /* WINESKIN */
         return hr;
 
     EnterCriticalSection(&This->safe);
@@ -767,7 +831,10 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
     {
         /* WINESKIN: see below */
         if (This->primary_segment && segment_state_has_segment(entry->state, This->primary_segment))
+        {
             primary_stopped = TRUE;
+            path = audiopath_get_channels(segment_state_get_audio_path(entry->state));
+        }
         if (FAILED(hr = performance_send_notification_pmsg(This, music_time, This->notification_segment,
                 GUID_NOTIFICATION_SEGMENT, DMUS_NOTIFICATION_SEGABORT, (IUnknown *)entry->state)))
             ERR("Failed to send DMUS_NOTIFICATION_SEGABORT, hr %#lx\n", hr);
@@ -782,10 +849,11 @@ static HRESULT WINAPI performance_Stop(IDirectMusicPerformance8 *iface, IDirectM
     /* WINESKIN: a stopped primary segment leaves the PChannels with their controllers reset, the sustain pedal
        up first: its sounding notes are turned off above, and a note held by the pedal would ring on until the
        next primary segment (performance_reset_controllers()) */
-    if (primary_stopped && (state || segment)) performance_reset_controllers(This, music_time);
+    if (primary_stopped && (state || segment)) performance_reset_controllers(This, path, music_time);
 
     if (!state && !segment)
     {
+        msg.mtTime = music_time; /* WINESKIN: after the notes that are with the ports */
         if (FAILED(hr = performance_send_midi_pmsg(This, &msg, DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE,
                 MIDI_SYSTEM_RESET, 0, 0)))
             ERR("Failed to send MIDI_SYSTEM_RESET message, hr %#lx\n", hr);
@@ -891,6 +959,22 @@ static HRESULT WINAPI performance_SendPMsg(IDirectMusicPerformance8 *iface, DMUS
     else
     {
         if (!(msg->dwFlags & delivery_flags)) msg->dwFlags |= DMUS_PMSGF_TOOL_IMMEDIATE;
+        if (!list_empty(&This->audio_paths)) /* WINESKIN */
+        {
+            switch (msg->dwType)
+            {
+            case DMUS_PMSGT_MIDI:
+            case DMUS_PMSGT_NOTE:
+            case DMUS_PMSGT_SYSEX:
+            case DMUS_PMSGT_PATCH:
+            case DMUS_PMSGT_TRANSPOSE:
+            case DMUS_PMSGT_CHANNEL_PRIORITY:
+            case DMUS_PMSGT_CURVE:
+            case DMUS_PMSGT_WAVE:
+                segment_states_convert_pchannel(msg->dwVirtualTrackID, &msg->dwPChannel);
+                break;
+            }
+        }
         if (!(msg->dwFlags & DMUS_PMSGF_MUSICTIME))
         {
             if (FAILED(hr = IDirectMusicPerformance8_ReferenceToMusicTime(iface,
@@ -1317,11 +1401,10 @@ static void set_port_volume(IDirectMusicPort *port, LONG volume)
     IKsControl_Release(control);
 }
 
-static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *params)
+static HRESULT perf_create_port(struct performance *perf, DMUS_PORTPARAMS *params, IDirectMusicPort **ret_port)
 {
     IDirectMusicPort *port;
     GUID guid;
-    unsigned int i;
     HRESULT hr;
 
     if (FAILED(hr = IDirectMusic_GetDefaultPort(perf->dmusic, &guid)))
@@ -1337,6 +1420,22 @@ static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *par
         return hr;
     }
 
+    performance_update_latency_time(perf, port, NULL);
+    set_port_volume(port, perf->lMasterVolume);
+
+    *ret_port = port;
+    return S_OK;
+}
+
+static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *params)
+{
+    IDirectMusicPort *port;
+    unsigned int i;
+    HRESULT hr;
+
+    if (FAILED(hr = perf_create_port(perf, params, &port)))
+        return hr;
+
     wine_rb_destroy(&perf->channel_blocks, channel_block_free, NULL);
 
     for (i = 0; i < params->dwChannelGroups; i++)
@@ -1345,10 +1444,220 @@ static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *par
             ERR("Failed to init channel block, hr %#lx\n", hr);
     }
 
-    performance_update_latency_time(perf, port, NULL);
-    set_port_volume(port, perf->lMasterVolume);
     IDirectMusicPort_Release(port);
     return S_OK;
+}
+
+/* WINESKIN: gives an audio path count PChannels of its own, in the first PChannel blocks of the performance's that are free:
+ * block n is channel group n + 1 of the one port the paths share (native's standard audio paths share its synthesizer
+ * too), so an instrument downloaded for one path is there for every one. The port is made with the first path, as params
+ * say, and gets more channel groups for the later ones. */
+static HRESULT performance_add_path(struct performance *This, struct path_channels *path, DWORD count,
+        DMUS_PORTPARAMS *params)
+{
+    DWORD groups = max(1, (count + 15) / 16), first = 0, block, port_groups = 0;
+    struct channel_block *channel_block;
+    struct wine_rb_entry *entry;
+    HRESULT hr = S_OK;
+
+    EnterCriticalSection(&This->safe);
+
+    for (block = 0; block < first + groups; block++)
+    {
+        if (!wine_rb_get(&This->channel_blocks, &block)) continue;
+        first = max(block + 1, groups); /* see struct path_channels */
+        block = first - 1;
+    }
+
+    if (!This->path_port)
+    {
+        params->dwChannelGroups = first + groups;
+        hr = perf_create_port(This, params, &This->path_port);
+    }
+    else if (FAILED(hr = IDirectMusicPort_GetNumChannelGroups(This->path_port, &port_groups)) || port_groups < first + groups)
+        hr = IDirectMusicPort_SetNumChannelGroups(This->path_port, first + groups);
+
+    for (block = first; SUCCEEDED(hr) && block < first + groups; block++)
+    {
+        if (FAILED(hr = channel_block_init(This, block, This->path_port, block + 1))) break;
+        entry = wine_rb_get(&This->channel_blocks, &block);
+        channel_block = WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry);
+        channel_block->path = path;
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        path->base = first * 16;
+        path->count = groups * 16;
+        path->factor = path->start_factor = 1.0;
+        list_add_tail(&This->audio_paths, &path->entry);
+        TRACE("path %p has PChannels %lu-%lu\n", path, path->base, path->base + path->count - 1);
+    }
+    else while (block-- > first)
+    {
+        if (!(entry = wine_rb_get(&This->channel_blocks, &block))) continue;
+        wine_rb_remove(&This->channel_blocks, entry);
+        channel_block_free(entry, NULL);
+    }
+
+    LeaveCriticalSection(&This->safe);
+
+    if (FAILED(hr)) WARN("Failed to add an audio path of %lu PChannels, hr %#lx\n", count, hr);
+    return hr;
+}
+
+/* WINESKIN: the PChannels of a path that goes are free for the next one, which finds them silent and as a port starts with
+ * them */
+void performance_remove_path(IDirectMusicPerformance8 *iface, struct path_channels *path)
+{
+    static const BYTE reset[][2] =
+    {
+        {MIDI_CC_ALL_SOUND_OFF, 0}, {MIDI_CC_RESET_ALL, 0}, {MIDI_CC_BANK_MSB, 0}, {MIDI_CC_BANK_LSB, 0},
+        {MIDI_CC_VOLUME, MIDI_DEFAULT_VOLUME}, {0x0a /* pan */, 64}, {0x5b /* reverb */, 0}, {0x5d /* chorus */, 0},
+        {0x65, 0}, {0x64, 0}, {0x06, 2}, {0x26, 0}, {0x65, 127}, {0x64, 127}, /* pitch bend range */
+    };
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = (ARRAY_SIZE(reset) + 1) * DMUS_EVENT_SIZE(sizeof(DWORD))};
+    struct channel_block *block;
+    struct wine_rb_entry *entry;
+    IDirectMusicBuffer *buffer;
+    DWORD block_num, i, j;
+    REFERENCE_TIME time;
+    MUSIC_TIME music_time;
+
+    EnterCriticalSection(&This->safe);
+
+    if (!list_empty(&path->entry))
+    {
+        if (SUCCEEDED(performance_get_start_time(iface, &music_time)))
+            performance_reset_controllers(This, path, music_time);
+
+        for (block_num = path->base / 16; block_num < (path->base + path->count) / 16; block_num++)
+        {
+            if (!(entry = wine_rb_get(&This->channel_blocks, &block_num))) continue;
+            block = WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry);
+
+            for (i = 0; block->used && i < ARRAY_SIZE(block->channels); i++)
+            {
+                struct channel *channel = &block->channels[i];
+
+                if (FAILED(performance_get_queue_time(This, &time))
+                        || FAILED(IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL)))
+                    break;
+                for (j = 0; j < ARRAY_SIZE(reset); j++)
+                    IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
+                            MIDI_CONTROL_CHANGE | channel->midi_channel | (reset[j][0] << 8) | (reset[j][1] << 16));
+                IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
+                        MIDI_PROGRAM_CHANGE | channel->midi_channel);
+                IDirectMusicPort_PlayBuffer(channel->port, buffer);
+                IDirectMusicBuffer_Release(buffer);
+            }
+
+            wine_rb_remove(&This->channel_blocks, entry);
+            channel_block_free(entry, NULL);
+        }
+
+        list_remove(&path->entry);
+        list_init(&path->entry);
+    }
+
+    LeaveCriticalSection(&This->safe);
+}
+
+/* WINESKIN: the factor of a path's volume controllers at a time */
+static double path_factor_at(const struct path_channels *path, REFERENCE_TIME time)
+{
+    if (time >= path->end_time) return path->factor;
+    if (time <= path->start_time) return path->start_factor;
+    return path->start_factor + (path->factor - path->start_factor) * (time - path->start_time)
+            / (path->end_time - path->start_time);
+}
+
+/* WINESKIN: in hundredths of a dB */
+static LONG path_volume_at(const struct path_channels *path, REFERENCE_TIME time)
+{
+    double factor = path_factor_at(path, time);
+    return factor > 0 ? max(DSBVOLUME_MIN, lround(4000 * log10(factor))) : DSBVOLUME_MIN;
+}
+
+static BYTE path_channel_volume(const struct path_channels *path, const struct channel *channel, REFERENCE_TIME time)
+{
+    return lround(channel->volume * path_factor_at(path, time));
+}
+
+/* WINESKIN: gives the port the path's volume at a time, for the channels that are used; a channel that isn't gets it
+ * with its first message. The channels whose volume is the same as the last one sent only get it if all is set. */
+static void performance_send_path_volume(struct performance *This, IDirectMusicAudioPath *audio_path, REFERENCE_TIME time,
+        BOOL all)
+{
+    struct path_channels *path = audiopath_get_channels(audio_path);
+    DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = 16 * DMUS_EVENT_SIZE(sizeof(DWORD))};
+    DWORD block_num, i;
+
+    for (block_num = path->base / 16; block_num < (path->base + path->count) / 16; block_num++)
+    {
+        struct wine_rb_entry *entry = wine_rb_get(&This->channel_blocks, &block_num);
+        struct channel_block *block = entry ? WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry) : NULL;
+        IDirectMusicBuffer *buffer;
+        BOOL play = FALSE;
+
+        if (!block || !block->used || FAILED(IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL))) continue;
+        for (i = 0; i < ARRAY_SIZE(block->channels); i++)
+        {
+            struct channel *channel = &block->channels[i];
+            BYTE volume = path_channel_volume(path, channel, time);
+
+            if (volume == channel->port_volume && !all) continue;
+            channel->port_volume = volume;
+            play |= SUCCEEDED(IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
+                    MIDI_CONTROL_CHANGE | channel->midi_channel | (MIDI_CC_VOLUME << 8) | (volume << 16)));
+        }
+        if (play) IDirectMusicPort_PlayBuffer(This->path_port, buffer);
+        IDirectMusicBuffer_Release(buffer);
+    }
+
+    segment_states_set_path_volume(audio_path, path_volume_at(path, time));
+}
+
+/* WINESKIN: changes the volume of an audio path, in hundredths of a dB, over duration milliseconds. It applies on top of the
+ * volume controllers of what plays on the path: the port gets each channel's volume with the path's in it. A message
+ * goes round the performance's queue while the volume changes, and a last time when the events sent with the earlier
+ * volume are played. */
+void performance_set_path_volume(IDirectMusicPerformance8 *iface, IDirectMusicAudioPath *audio_path, LONG volume,
+        DWORD duration)
+{
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    struct path_channels *path = audiopath_get_channels(audio_path);
+    REFERENCE_TIME time;
+    DMUS_PMSG *msg;
+
+    EnterCriticalSection(&This->safe);
+
+    if (!list_empty(&path->entry) && SUCCEEDED(IDirectMusicPerformance8_GetLatencyTime(iface, &time)))
+    {
+        path->start_factor = path_factor_at(path, time);
+        path->factor = volume <= -9600 ? 0 : pow(10, volume / 4000.0);
+        path->start_time = time;
+        path->end_time = time + duration * (REFERENCE_TIME)10000;
+        path->settle_time = path->end_time + (This->dwBumperLength + 20) * (REFERENCE_TIME)10000;
+        path->serial++;
+        TRACE("path %p volume factor %f -> %f in %lu ms\n", path, path->start_factor, path->factor, duration);
+
+        performance_send_path_volume(This, audio_path, time, FALSE);
+
+        if (SUCCEEDED(IDirectMusicPerformance8_AllocPMsg(iface, sizeof(*msg), &msg)))
+        {
+            msg->rtTime = duration ? time : path->settle_time;
+            msg->dwFlags = DMUS_PMSGF_REFTIME | DMUS_PMSGF_TOOL_ATTIME;
+            msg->dwType = DMUS_PMSGT_INTERNAL_PATH_VOLUME;
+            msg->dwVoiceID = path->serial;
+            msg->punkUser = (IUnknown *)audio_path;
+            IDirectMusicAudioPath_AddRef(audio_path);
+            if (FAILED(IDirectMusicPerformance8_SendPMsg(iface, msg))) IDirectMusicPerformance8_FreePMsg(iface, msg);
+        }
+    }
+
+    LeaveCriticalSection(&This->safe);
 }
 
 static HRESULT WINAPI performance_AddPort(IDirectMusicPerformance8 *iface, IDirectMusicPort *port)
@@ -1469,7 +1778,14 @@ static HRESULT WINAPI performance_DownloadInstrument(IDirectMusicPerformance8 *i
 
     if (!port) port = &tmp_port;
     if (FAILED(hr = IDirectMusicPerformance8_PChannelInfo(iface, port_channel, port, group, music_channel)))
-        return hr;
+    {
+        /* WINESKIN: a PChannel of an audio path's that the performance doesn't have: the paths share their port */
+        if (!This->path_port) return hr;
+        *port = This->path_port;
+        IDirectMusicPort_AddRef(*port);
+        if (group) *group = port_channel / 16 + 1;
+        if (music_channel) *music_channel = port_channel % 16;
+    }
 
     hr = IDirectMusicPort_DownloadInstrument(*port, instrument, downloaded, note_ranges, note_range_count);
     if (tmp_port) IDirectMusicPort_Release(tmp_port);
@@ -1587,8 +1903,11 @@ static HRESULT WINAPI performance_GetQueueTime(IDirectMusicPerformance8 *iface, 
 {
         struct performance *This = impl_from_IDirectMusicPerformance8(iface);
 
-	FIXME("(%p, %p): stub\n", This, prtTime);
-	return S_OK;
+	TRACE("(%p, %p)\n", This, prtTime);
+
+        /* WINESKIN */
+        if (!prtTime) return E_POINTER;
+        return performance_get_queue_time(This, prtTime);
 }
 
 static HRESULT WINAPI performance_AdjustTime(IDirectMusicPerformance8 *iface, REFERENCE_TIME rtAmount)
@@ -1606,6 +1925,7 @@ static HRESULT WINAPI performance_CloseDown(IDirectMusicPerformance8 *iface)
     struct state_entry *entry, *next;
     DMUS_PMSG msg = {.mtTime = -1};
     HANDLE message_thread;
+    struct list *ptr; /* WINESKIN */
     HRESULT hr;
 
     FIXME("(%p): semi-stub\n", This);
@@ -1644,7 +1964,22 @@ static HRESULT WINAPI performance_CloseDown(IDirectMusicPerformance8 *iface)
 
     performance_set_primary_segment(This, NULL);
     performance_set_control_segment(This, NULL);
+
+    /* WINESKIN: a closed performance's audio paths have no PChannels */
+    EnterCriticalSection(&This->safe);
+    while ((ptr = list_head(&This->audio_paths)))
+    {
+        list_remove(ptr);
+        list_init(ptr);
+    }
+    LeaveCriticalSection(&This->safe);
+
     wine_rb_destroy(&This->channel_blocks, channel_block_free, NULL);
+    if (This->path_port) IDirectMusicPort_Release(This->path_port); /* WINESKIN */
+    This->path_port = NULL;
+    if (This->pDefaultPath) IDirectMusicAudioPath_Release(This->pDefaultPath);
+    This->pDefaultPath = NULL;
+    This->queue_time = 0;
 
     if (This->master_clock)
     {
@@ -1753,15 +2088,18 @@ static HRESULT WINAPI performance_InitAudio(IDirectMusicPerformance8 *iface, IDi
     return S_OK;
 }
 
-/* WINESKIN: the PChannels start a primary segment with their controllers reset (sustain pedal up, then
- * Reset All Controllers: modulation, expression, pitch bend...), sent to the ports just before the segment's
- * start. Native gives each audio path PChannels of its own, and a piece starts on channels nothing has
- * touched; the audio paths here share theirs, and a piece stopped with its sustain pedal down (one of
- * Kirby's) or a pitch bend held would leave it on the next piece's notes. */
-static void performance_reset_controllers(struct performance *This, MUSIC_TIME music_time)
+/* WINESKIN: the PChannels of the audio path a primary segment plays on (or all, without audio paths) start the segment with
+ * their controllers reset (sustain pedal up, then Reset All Controllers: modulation, expression, pitch bend...) and the
+ * master volume up, sent to the ports just before the segment's start: a piece stopped with its sustain pedal down (one
+ * of Kirby's) or a pitch bend held would leave it on the notes of the next piece on the path. */
+static void performance_reset_controllers(struct performance *This, struct path_channels *path, MUSIC_TIME music_time)
 {
-    static const UINT event_size = sizeof(DMUS_EVENTHEADER) + sizeof(DWORD);
-    DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = 2 * event_size};
+    static BYTE master_volume[] = {MIDI_SYSEX1, 0x7f, 0x7f, 0x04, 0x01, 0x7f, 0x7f, MIDI_SYSEX2};
+    DMUS_BUFFERDESC desc =
+    {
+        .dwSize = sizeof(desc),
+        .cbBuffer = 2 * DMUS_EVENT_SIZE(sizeof(DWORD)) + DMUS_EVENT_SIZE(sizeof(master_volume)),
+    };
     struct channel_block *block;
     REFERENCE_TIME time;
     UINT i;
@@ -1773,6 +2111,8 @@ static void performance_reset_controllers(struct performance *This, MUSIC_TIME m
 
     WINE_RB_FOR_EACH_ENTRY(block, &This->channel_blocks, struct channel_block, entry)
     {
+        if (block->path != path || (path && !block->used)) continue;
+
         for (i = 0; i < ARRAY_SIZE(block->channels); i++)
         {
             struct channel *channel = &block->channels[i];
@@ -1780,10 +2120,12 @@ static void performance_reset_controllers(struct performance *This, MUSIC_TIME m
 
             if (!channel->port) continue;
             if (FAILED(IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL))) return;
+            if (!i || channel->port != channel[-1].port || channel->midi_group != channel[-1].midi_group)
+                IDirectMusicBuffer_PackUnstructured(buffer, time, channel->midi_group, sizeof(master_volume), master_volume);
             if (SUCCEEDED(IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
-                    MIDI_CONTROL_CHANGE | channel->midi_channel | (0x40 << 8))) /* sustain pedal up */
+                    MIDI_CONTROL_CHANGE | channel->midi_channel | (MIDI_CC_SUSTAIN << 8)))
                     && SUCCEEDED(IDirectMusicBuffer_PackStructured(buffer, time, channel->midi_group,
-                    MIDI_CONTROL_CHANGE | channel->midi_channel | (0x79 << 8)))) /* reset all controllers */
+                    MIDI_CONTROL_CHANGE | channel->midi_channel | (MIDI_CC_RESET_ALL << 8))))
                 IDirectMusicPort_PlayBuffer(channel->port, buffer);
             IDirectMusicBuffer_Release(buffer);
         }
@@ -1796,6 +2138,7 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
 {
     BOOL primary = !(segment_flags & DMUS_SEGF_SECONDARY), control = (segment_flags & DMUS_SEGF_CONTROL);
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    IDirectMusicAudioPath *path = NULL; /* WINESKIN */
     IDirectMusicSegmentState *state;
     IDirectMusicSegment *segment;
     MUSIC_TIME music_time;
@@ -1804,14 +2147,30 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
     FIXME("(%p, %p, %s, %p, %#lx, %I64d, %p, %p, %p): stub\n", This, source, debugstr_w(segment_name),
             transition, segment_flags, start_time, segment_state, from, audio_path);
 
-    /* NOTE: The time is in music time unless the DMUS_SEGF_REFTIME flag is set. */
+    /* WINESKIN: NOTE: The time is in music time unless the DMUS_SEGF_REFTIME flag is set. */
+    if (start_time && (segment_flags & DMUS_SEGF_REFTIME))
+    {
+        if (FAILED(hr = IDirectMusicPerformance8_ReferenceToMusicTime(iface, start_time, &music_time))) return hr;
+        start_time = music_time;
+    }
+    segment_flags &= ~DMUS_SEGF_REFTIME;
+
     if (segment_flags) FIXME("flags %#lx not implemented\n", segment_flags);
     if (start_time) FIXME("start_time %I64d not implemented\n", start_time);
 
     if (FAILED(hr = IUnknown_QueryInterface(source, &IID_IDirectMusicSegment, (void **)&segment)))
         return hr;
 
+    /* WINESKIN: the path the segment plays on is the one given, or the default one */
+    if (audio_path && FAILED(hr = IUnknown_QueryInterface(audio_path, &IID_IDirectMusicAudioPath, (void **)&path)))
+    {
+        WARN("%p is no audio path, hr %#lx\n", audio_path, hr);
+        path = NULL;
+    }
+
     EnterCriticalSection(&This->safe);
+
+    if (!path && This->audio_paths_enabled && (path = This->pDefaultPath)) IDirectMusicAudioPath_AddRef(path);
 
     /* WINESKIN: a primary segment takes the place of the one playing, which stops (unless the new one
        is queued after it): Game Maker 8 starts a room's music as a primary segment and relies on the
@@ -1834,14 +2193,13 @@ static HRESULT WINAPI performance_PlaySegmentEx(IDirectMusicPerformance8 *iface,
     if (primary) performance_set_primary_segment(This, segment);
     if (control) performance_set_control_segment(This, segment);
 
-    /* if ((!(music_time = start_time) && FAILED(hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time)))
-            || FAILED(hr = segment_state_create(segment, music_time, iface, &state))) */
-    /* WINESKIN: see performance_reset_controllers() */
-    hr = S_OK;
-    if (!(music_time = start_time)) hr = IDirectMusicPerformance8_GetTime(iface, NULL, &music_time);
-    if (SUCCEEDED(hr) && primary && !(segment_flags & DMUS_SEGF_QUEUE))
-        performance_reset_controllers(This, music_time);
-    if (FAILED(hr) || FAILED(hr = segment_state_create(segment, music_time, iface, &state)))
+    /* WINESKIN */
+    if (SUCCEEDED(hr = segment_state_create(segment, start_time, iface, path, &state))
+            && primary && !(segment_flags & DMUS_SEGF_QUEUE)
+            && SUCCEEDED(IDirectMusicSegmentState_GetStartTime(state, &music_time)))
+        performance_reset_controllers(This, audiopath_get_channels(path), music_time);
+    if (path) IDirectMusicAudioPath_Release(path);
+    if (FAILED(hr))
     {
         if (primary) performance_set_primary_segment(This, NULL);
         if (control) performance_set_control_segment(This, NULL);
@@ -1909,7 +2267,21 @@ static HRESULT WINAPI performance_StopEx(IDirectMusicPerformance8 *iface, IUnkno
         }
         if (SUCCEEDED(IUnknown_QueryInterface(pObjectToStop, &IID_IDirectMusicAudioPath, (void **)&path)))
         {
-            FIXME("stopping audio path %p not implemented\n", path);
+            /* WINESKIN: everything that plays on the path */
+            struct list states = LIST_INIT(states);
+            struct state_entry *entry, *next;
+
+            EnterCriticalSection(&This->safe);
+            enum_segment_states(This, NULL, &states);
+            LIST_FOR_EACH_ENTRY_SAFE(entry, next, &states, struct state_entry, entry)
+            {
+                if (segment_state_get_audio_path(entry->state) == path && !segment_state_was_stopped(entry->state)
+                        && FAILED(hr = IDirectMusicPerformance8_Stop(iface, NULL, entry->state, music_time, dwFlags)))
+                    WARN("Failed to stop segment state %p, hr %#lx\n", entry->state, hr);
+                state_entry_destroy(entry);
+            }
+            LeaveCriticalSection(&This->safe);
+
             IDirectMusicAudioPath_Release(path);
             return S_OK;
         }
@@ -1971,10 +2343,6 @@ static HRESULT WINAPI performance_CreateAudioPath(IDirectMusicPerformance8 *ifac
     if (FAILED(hr))
         return hr;
 
-    hr = perf_dmport_create(This, &port_params);
-    if (FAILED(hr))
-        return hr;
-
     hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
     if (FAILED(hr))
         return DSERR_BUFFERLOST;
@@ -1996,6 +2364,13 @@ static HRESULT WINAPI performance_CreateAudioPath(IDirectMusicPerformance8 *ifac
     set_audiopath_perf_pointer(pPath, iface);
     set_audiopath_dsound_buffer(pPath, buffer);
     set_audiopath_primary_dsound_buffer(pPath, primary_buffer);
+
+    /* WINESKIN */
+    if (FAILED(hr = performance_add_path(This, audiopath_get_channels(pPath), port_params.dwChannelGroups * 16, &port_params)))
+    {
+        IDirectMusicAudioPath_Release(pPath);
+        return hr;
+    }
     TRACE(" returning IDirectMusicAudioPath interface at %p.\n", *ret_iface);
 
     *ret_iface = pPath;
@@ -2059,27 +2434,11 @@ static HRESULT WINAPI performance_CreateStandardAudioPath(IDirectMusicPerformanc
 	        return E_INVALIDARG;
 	}
 
-        /* Create a port */
+        /* The port the audio paths share, when this is the first */
         params.dwSize = sizeof(params);
         params.dwValidParams = DMUS_PORTPARAMS_CHANNELGROUPS | DMUS_PORTPARAMS_AUDIOCHANNELS;
         params.dwChannelGroups = (pchannel_count + 15) / 16;
         params.dwAudioChannels = format.nChannels;
-        /* WINESKIN: audio paths share the performance's port, as native's standard audio paths share its
-           synthesizer: a port of its own for each would map the performance's PChannels to the newest port,
-           and the instruments segments download through the performance (Game Maker 8 makes an audio path
-           and downloads a segment for each of its MIDI pieces, then plays one) would sit in the earlier
-           ports' synthesizers while every segment plays on the last one. A port is made while the
-           PChannels the path needs aren't mapped yet. */
-        {
-            DWORD block;
-
-            for (block = 0; block < params.dwChannelGroups; block++)
-                if (!wine_rb_get(&This->channel_blocks, &block)) break;
-            if (block < params.dwChannelGroups && FAILED(hr = perf_dmport_create(This, &params)))
-                return hr;
-        }
-        /* if (FAILED(hr = perf_dmport_create(This, &params)))
-                return hr; */
 
         hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
 	if (FAILED(hr))
@@ -2101,6 +2460,13 @@ static HRESULT WINAPI performance_CreateStandardAudioPath(IDirectMusicPerformanc
 	set_audiopath_perf_pointer(pPath, iface);
 	set_audiopath_dsound_buffer(pPath, buffer);
 	set_audiopath_primary_dsound_buffer(pPath, primary_buffer);
+
+    /* WINESKIN */
+    if (FAILED(hr = performance_add_path(This, audiopath_get_channels(pPath), pchannel_count, &params)))
+    {
+        IDirectMusicAudioPath_Release(pPath);
+        return hr;
+    }
 
     *ret_iface = pPath;
     TRACE(" returning IDirectMusicAudioPath interface at %p.\n", *ret_iface);
@@ -2369,14 +2735,16 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
     {
     case DMUS_PMSGT_MIDI:
     {
-        static const UINT event_size = sizeof(DMUS_EVENTHEADER) + sizeof(DWORD);
-        DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = 2 * event_size};
+        DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = 2 * DMUS_EVENT_SIZE(sizeof(DWORD))};
+        DWORD block_num = msg->dwPChannel / 16; /* WINESKIN */
+        struct channel_block *block;
+        struct wine_rb_entry *entry;
         DMUS_MIDI_PMSG *midi = (DMUS_MIDI_PMSG *)msg;
         REFERENCE_TIME latency_time;
         IDirectMusicBuffer *buffer;
         IDirectMusicPort *port;
         DWORD group, channel;
-        UINT value = 0;
+        UINT value = 0, i;
 
         if (FAILED(hr = IDirectMusicPerformance_PChannelInfo(performance, msg->dwPChannel,
                 &port, &group, &channel)))
@@ -2394,10 +2762,73 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
         if (SUCCEEDED(hr = IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL)))
         {
             if (msg->rtTime == -1) msg->rtTime = latency_time;
+
+            /* WINESKIN: the volume controller with the audio path's volume, see performance_set_path_volume() */
+            entry = wine_rb_get(&This->channel_blocks, &block_num);
+            block = WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry);
+            block->used = TRUE;
+            if (midi->bStatus == MIDI_SYSTEM_RESET)
+            {
+                WINE_RB_FOR_EACH_ENTRY(block, &This->channel_blocks, struct channel_block, entry)
+                    for (i = 0; i < ARRAY_SIZE(block->channels); i++)
+                        block->channels[i].volume = block->channels[i].port_volume = MIDI_DEFAULT_VOLUME;
+            }
+            else
+            {
+                struct channel *pchannel = &block->channels[msg->dwPChannel % 16];
+                BOOL set = (midi->bStatus & 0xf0) == MIDI_CONTROL_CHANGE && midi->bByte1 == MIDI_CC_VOLUME;
+
+                if (set) pchannel->volume = midi->bByte2;
+                if (block->path)
+                {
+                    BYTE volume = path_channel_volume(block->path, pchannel, msg->rtTime);
+
+                    if (set) value = (value & 0xffff) | (volume << 16);
+                    else if (volume != pchannel->port_volume) IDirectMusicBuffer_PackStructured(buffer, msg->rtTime, group,
+                            MIDI_CONTROL_CHANGE | channel | (MIDI_CC_VOLUME << 8) | (volume << 16));
+                    pchannel->port_volume = volume;
+                }
+            }
+            This->queue_time = max(This->queue_time, msg->rtTime);
+
             hr = IDirectMusicBuffer_PackStructured(buffer, msg->rtTime, group, value);
             if (SUCCEEDED(hr)) hr = IDirectMusicPort_PlayBuffer(port, buffer);
             IDirectMusicBuffer_Release(buffer);
         }
+
+        IDirectMusicPort_Release(port);
+        break;
+    }
+
+    case DMUS_PMSGT_SYSEX: /* WINESKIN */
+    {
+        DMUS_SYSEX_PMSG *sysex = (DMUS_SYSEX_PMSG *)msg;
+        DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = DMUS_EVENT_SIZE(sysex->dwLen)};
+        DWORD block_num = msg->dwPChannel / 16, group, channel;
+        REFERENCE_TIME latency_time;
+        struct wine_rb_entry *entry;
+        IDirectMusicBuffer *buffer;
+        IDirectMusicPort *port;
+
+        if (FAILED(hr = IDirectMusicPerformance_PChannelInfo(performance, msg->dwPChannel,
+                &port, &group, &channel)))
+        {
+            WARN("Failed to get message port, hr %#lx\n", hr);
+            return DMUS_S_FREE;
+        }
+        performance_update_latency_time(This, port, &latency_time);
+
+        if (SUCCEEDED(hr = IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL)))
+        {
+            if (msg->rtTime == -1) msg->rtTime = latency_time;
+            entry = wine_rb_get(&This->channel_blocks, &block_num);
+            WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry)->used = TRUE;
+            This->queue_time = max(This->queue_time, msg->rtTime);
+            hr = IDirectMusicBuffer_PackUnstructured(buffer, msg->rtTime, group, sysex->dwLen, sysex->abData);
+            if (SUCCEEDED(hr)) hr = IDirectMusicPort_PlayBuffer(port, buffer);
+            IDirectMusicBuffer_Release(buffer);
+        }
+        if (FAILED(hr)) WARN("Failed to send a system exclusive message, hr %#lx\n", hr);
 
         IDirectMusicPort_Release(port);
         break;
@@ -2523,11 +2954,35 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
     }
 
     case DMUS_PMSGT_WAVE:
+    {
+        DWORD block_num = msg->dwPChannel / 16;
+        struct wine_rb_entry *entry = wine_rb_get(&This->channel_blocks, &block_num);
+        struct channel_block *block = entry ? WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry) : NULL;
+        LONG volume = ((DMUS_WAVE_PMSG *)msg)->lVolume;
+
+        /* WINESKIN: with the volume of the message and of the audio path */
+        if (block && block->path) volume += path_volume_at(block->path, msg->rtTime);
+        IDirectSoundBuffer_SetVolume((IDirectSoundBuffer *)msg->punkUser, max(DSBVOLUME_MIN, min(DSBVOLUME_MAX, volume)));
+
         /* WINESKIN: a wave plays from its start, a wave played again while it plays too */
         IDirectSoundBuffer_SetCurrentPosition((IDirectSoundBuffer *)msg->punkUser, 0);
         if (FAILED(hr = IDirectSoundBuffer_Play((IDirectSoundBuffer *)msg->punkUser, 0, 0, 0)))
             WARN("Failed to play wave buffer, hr %#lx\n", hr);
         break;
+    }
+
+    case DMUS_PMSGT_INTERNAL_PATH_VOLUME: /* WINESKIN: see performance_set_path_volume() */
+    {
+        struct path_channels *path = audiopath_get_channels((IDirectMusicAudioPath *)msg->punkUser);
+
+        if (list_empty(&path->entry) || msg->dwVoiceID != path->serial) return DMUS_S_FREE;
+        performance_send_path_volume(This, (IDirectMusicAudioPath *)msg->punkUser, msg->rtTime,
+                msg->rtTime >= path->settle_time);
+        if (msg->rtTime >= path->settle_time) return DMUS_S_FREE;
+        if (msg->rtTime >= path->end_time) msg->rtTime = path->settle_time;
+        else msg->rtTime = min(msg->rtTime + 200000, path->end_time);
+        return DMUS_S_REQUEUE;
+    }
 
     case DMUS_PMSGT_INTERNAL_SEGMENT_TICK:
         msg->rtTime += 10000000;
@@ -2549,7 +3004,8 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
            as a stopped one does (performance_Stop()): a piece that ends with its sustain pedal down */
         if (This->primary_segment && !segment_state_was_stopped((IDirectMusicSegmentState *)msg->punkUser)
                 && segment_state_has_segment((IDirectMusicSegmentState *)msg->punkUser, This->primary_segment))
-            performance_reset_controllers(This, msg->mtTime);
+            performance_reset_controllers(This, audiopath_get_channels(segment_state_get_audio_path(
+                    (IDirectMusicSegmentState *)msg->punkUser)), msg->mtTime);
         if (FAILED(hr = segment_state_end_play((IDirectMusicSegmentState *)msg->punkUser,
                 (IDirectMusicPerformance8 *)performance)))
             WARN("Failed to end segment state %p, hr %#lx\n", msg->punkUser, hr);
@@ -2608,6 +3064,7 @@ HRESULT create_dmperformance(REFIID iid, void **ret_iface)
 
     list_init(&obj->messages);
     list_init(&obj->notifications);
+    list_init(&obj->audio_paths); /* WINESKIN */
 
     obj->latency_offset = 50;
     obj->dwBumperLength =   50; /* 50 ms default */

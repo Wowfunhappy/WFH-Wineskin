@@ -21,6 +21,14 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dmime);
 
+/* WINESKIN: a system exclusive message, with its 0xf0 and 0xf7 bytes */
+struct sysex_item
+{
+    struct list entry;
+    DMUS_IO_SYSEX_ITEM item;
+    BYTE data[];
+};
+
 /*****************************************************************************
  * IDirectMusicSysExTrack implementation
  */
@@ -28,6 +36,7 @@ typedef struct IDirectMusicSysExTrack {
     IDirectMusicTrack8 IDirectMusicTrack8_iface;
     struct dmobject dmobj;  /* IPersistStream only */
     LONG ref;
+    struct list items; /* WINESKIN: sorted by time */
 } IDirectMusicSysExTrack;
 
 /* IDirectMusicSysExTrack IDirectMusicTrack8 part: */
@@ -77,6 +86,10 @@ static ULONG WINAPI sysex_track_Release(IDirectMusicTrack8 *iface)
     TRACE("(%p) ref=%ld\n", This, ref);
 
     if (!ref) {
+        struct sysex_item *item, *next;
+
+        LIST_FOR_EACH_ENTRY_SAFE(item, next, &This->items, struct sysex_item, entry) /* WINESKIN */
+            free(item);
         free(This);
     }
 
@@ -106,13 +119,52 @@ static HRESULT WINAPI sysex_track_EndPlay(IDirectMusicTrack8 *iface, void *pStat
 	return S_OK;
 }
 
-static HRESULT WINAPI sysex_track_Play(IDirectMusicTrack8 *iface, void *pStateData,
-        MUSIC_TIME mtStart, MUSIC_TIME mtEnd, MUSIC_TIME mtOffset, DWORD dwFlags,
-        IDirectMusicPerformance *pPerf, IDirectMusicSegmentState *pSegSt, DWORD dwVirtualID)
+static HRESULT WINAPI sysex_track_Play(IDirectMusicTrack8 *iface, void *state_data,
+        MUSIC_TIME start_time, MUSIC_TIME end_time, MUSIC_TIME time_offset, DWORD track_flags,
+        IDirectMusicPerformance *performance, IDirectMusicSegmentState *segment_state, DWORD track_id)
 {
-        IDirectMusicSysExTrack *This = impl_from_IDirectMusicTrack8(iface);
-	FIXME("(%p, %p, %ld, %ld, %ld, %ld, %p, %p, %ld): stub\n", This, pStateData, mtStart, mtEnd, mtOffset, dwFlags, pPerf, pSegSt, dwVirtualID);
-	return S_OK;
+    IDirectMusicSysExTrack *This = impl_from_IDirectMusicTrack8(iface);
+    struct sysex_item *item;
+    IDirectMusicGraph *graph;
+    HRESULT hr;
+
+    TRACE("(%p, %p, %ld, %ld, %ld, %#lx, %p, %p, %ld)\n", This, state_data, start_time, end_time,
+            time_offset, track_flags, performance, segment_state, track_id);
+
+    /* WINESKIN */
+    if (FAILED(hr = IDirectMusicPerformance_QueryInterface(performance, &IID_IDirectMusicGraph, (void **)&graph)))
+        return hr;
+
+    LIST_FOR_EACH_ENTRY(item, &This->items, struct sysex_item, entry)
+    {
+        DMUS_SYSEX_PMSG *msg;
+
+        if (item->item.mtTime < start_time) continue;
+        if (item->item.mtTime >= end_time) break;
+
+        if (FAILED(hr = IDirectMusicPerformance_AllocPMsg(performance,
+                offsetof(DMUS_SYSEX_PMSG, abData[item->item.dwSysExLength]), (DMUS_PMSG **)&msg)))
+            break;
+
+        msg->mtTime = item->item.mtTime + time_offset;
+        msg->dwFlags = DMUS_PMSGF_MUSICTIME;
+        msg->dwPChannel = item->item.dwPChannel;
+        msg->dwVirtualTrackID = track_id;
+        msg->dwType = DMUS_PMSGT_SYSEX;
+        msg->dwGroupID = 1;
+        msg->dwLen = item->item.dwSysExLength;
+        memcpy(msg->abData, item->data, item->item.dwSysExLength);
+
+        if (FAILED(hr = IDirectMusicGraph_StampPMsg(graph, (DMUS_PMSG *)msg))
+                || FAILED(hr = IDirectMusicPerformance_SendPMsg(performance, (DMUS_PMSG *)msg)))
+        {
+            IDirectMusicPerformance_FreePMsg(performance, (DMUS_PMSG *)msg);
+            break;
+        }
+    }
+
+    IDirectMusicGraph_Release(graph);
+    return hr;
 }
 
 static HRESULT WINAPI sysex_track_GetParam(IDirectMusicTrack8 *iface, REFGUID type, MUSIC_TIME time,
@@ -236,10 +288,79 @@ static const IDirectMusicTrack8Vtbl dmtrack8_vtbl = {
     sysex_track_Join
 };
 
+/* WINESKIN */
+static HRESULT sysex_track_insert_item(IDirectMusicSysExTrack *This, struct sysex_item *item)
+{
+    struct sysex_item *prev;
+
+    LIST_FOR_EACH_ENTRY_REV(prev, &This->items, struct sysex_item, entry)
+        if (prev->item.mtTime <= item->item.mtTime) break;
+    list_add_after(&prev->entry, &item->entry);
+
+    return S_OK;
+}
+
+/* WINESKIN: adds a system exclusive message, with its 0xf0 and 0xf7 bytes */
+HRESULT sysex_track_add_item(IDirectMusicTrack *iface, MUSIC_TIME time, DWORD pchannel, const BYTE *data, UINT size)
+{
+    IDirectMusicSysExTrack *This = impl_from_IDirectMusicTrack8((IDirectMusicTrack8 *)iface);
+    struct sysex_item *item;
+
+    if (!(item = malloc(offsetof(struct sysex_item, data[size])))) return E_OUTOFMEMORY;
+    item->item.mtTime = time;
+    item->item.dwPChannel = pchannel;
+    item->item.dwSysExLength = size;
+    memcpy(item->data, data, size);
+
+    return sysex_track_insert_item(This, item);
+}
+
 static HRESULT WINAPI sys_IPersistStream_Load(IPersistStream *iface, IStream *stream)
 {
-	FIXME(": Loading not implemented yet\n");
-	return S_OK;
+    IDirectMusicSysExTrack *This = CONTAINING_RECORD(iface, IDirectMusicSysExTrack, dmobj.IPersistStream_iface);
+    struct chunk_entry chunk = {0};
+    DMUS_IO_SYSEX_ITEM header;
+    struct sysex_item *item;
+    DWORD left;
+    HRESULT hr;
+
+    TRACE("(%p, %p)\n", This, stream);
+
+    /* WINESKIN: the chunk is the messages one after the other, each a DMUS_IO_SYSEX_ITEM and its bytes */
+    if ((hr = stream_get_chunk(stream, &chunk)) != S_OK) return FAILED(hr) ? hr : DMUS_E_UNSUPPORTED_STREAM;
+    if (chunk.id != DMUS_FOURCC_SYSEX_TRACK)
+    {
+        WARN("Invalid sysex track chunk %s\n", debugstr_chunk(&chunk));
+        stream_skip_chunk(stream, &chunk);
+        return DMUS_E_UNSUPPORTED_STREAM;
+    }
+
+    for (left = chunk.size; left >= sizeof(header); left -= header.dwSysExLength)
+    {
+        if (FAILED(hr = stream_read(stream, &header, sizeof(header)))) break;
+        left -= sizeof(header);
+        if (header.dwSysExLength > left)
+        {
+            hr = DMUS_E_UNSUPPORTED_STREAM;
+            break;
+        }
+
+        if (!(item = malloc(offsetof(struct sysex_item, data[header.dwSysExLength]))))
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+        item->item = header;
+        if (FAILED(hr = stream_read(stream, item->data, header.dwSysExLength)))
+        {
+            free(item);
+            break;
+        }
+        sysex_track_insert_item(This, item);
+    }
+
+    stream_skip_chunk(stream, &chunk);
+    return FAILED(hr) ? hr : S_OK;
 }
 
 static const IPersistStreamVtbl persiststream_vtbl = {
@@ -263,6 +384,7 @@ HRESULT create_dmsysextrack(REFIID lpcGUID, void **ppobj)
     if (!(track = calloc(1, sizeof(*track)))) return E_OUTOFMEMORY;
     track->IDirectMusicTrack8_iface.lpVtbl = &dmtrack8_vtbl;
     track->ref = 1;
+    list_init(&track->items); /* WINESKIN */
     dmobject_init(&track->dmobj, &CLSID_DirectMusicSysExTrack,
                   (IUnknown *)&track->IDirectMusicTrack8_iface);
     track->dmobj.IPersistStream_iface.lpVtbl = &persiststream_vtbl;

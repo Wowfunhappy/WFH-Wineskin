@@ -22,6 +22,17 @@ WINE_DEFAULT_DEBUG_CHANNEL(dmime);
 
 static DWORD next_track_id;
 
+/* WINESKIN: the segment states of performances, for the audio path that a message of a track plays on */
+static struct list segment_states = LIST_INIT(segment_states);
+static CRITICAL_SECTION segment_states_cs;
+static CRITICAL_SECTION_DEBUG segment_states_cs_debug =
+{
+    0, 0, &segment_states_cs,
+    { &segment_states_cs_debug.ProcessLocksList, &segment_states_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": segment_states_cs") }
+};
+static CRITICAL_SECTION segment_states_cs = { &segment_states_cs_debug, -1, 0, 0, 0, 0 };
+
 struct track_entry
 {
     struct list entry;
@@ -66,6 +77,9 @@ struct segment_state
     DWORD track_flags;
 
     struct list tracks;
+
+    struct list entry; /* WINESKIN: in segment_states */
+    IDirectMusicAudioPath *audio_path; /* WINESKIN: the path the segment plays on, or NULL */
 };
 
 static inline struct segment_state *impl_from_IDirectMusicSegmentState8(IDirectMusicSegmentState8 *iface)
@@ -121,7 +135,12 @@ static ULONG WINAPI segment_state_Release(IDirectMusicSegmentState8 *iface)
 
     if (!ref)
     {
+        EnterCriticalSection(&segment_states_cs); /* WINESKIN */
+        list_remove(&This->entry);
+        LeaveCriticalSection(&segment_states_cs);
+
         segment_state_end_play((IDirectMusicSegmentState *)iface, NULL);
+        if (This->audio_path) IDirectMusicAudioPath_Release(This->audio_path); /* WINESKIN */
         if (This->segment) IDirectMusicSegment_Release(This->segment);
         if (This->parent_graph) IDirectMusicGraph_Release(This->parent_graph);
         free(This);
@@ -190,8 +209,14 @@ static HRESULT WINAPI segment_state_GetObjectInPath(IDirectMusicSegmentState8 *i
         DWORD dwStage, DWORD dwBuffer, REFGUID guidObject, DWORD dwIndex, REFGUID iidInterface, void **ppObject)
 {
     struct segment_state *This = impl_from_IDirectMusicSegmentState8(iface);
-    FIXME("(%p, %ld, %ld, %ld, %s, %ld, %s, %p): stub\n", This, dwPChannel, dwStage, dwBuffer, debugstr_dmguid(guidObject), dwIndex, debugstr_dmguid(iidInterface), ppObject);
-    return S_OK;
+    TRACE("(%p, %ld, %ld, %ld, %s, %ld, %s, %p)\n", This, dwPChannel, dwStage, dwBuffer, debugstr_dmguid(guidObject), dwIndex, debugstr_dmguid(iidInterface), ppObject);
+
+    /* WINESKIN: the objects are those of the audio path the segment plays on */
+    if (!ppObject) return E_POINTER;
+    *ppObject = NULL;
+    if (!This->audio_path) return DMUS_E_NOT_FOUND;
+    return IDirectMusicAudioPath_GetObjectInPath(This->audio_path, dwPChannel, dwStage, dwBuffer, guidObject,
+            dwIndex, iidInterface, ppObject);
 }
 
 static const IDirectMusicSegmentState8Vtbl segment_state_vtbl =
@@ -287,6 +312,7 @@ HRESULT create_dmsegmentstate(REFIID riid, void **ret_iface)
     obj->start_time = -1;
     obj->tempo_played = INT_MIN; /* WINESKIN */
     list_init(&obj->tracks);
+    list_init(&obj->entry); /* WINESKIN */
 
     TRACE("Created IDirectMusicSegmentState %p\n", obj);
     hr = IDirectMusicSegmentState8_QueryInterface(&obj->IDirectMusicSegmentState8_iface, riid, ret_iface);
@@ -294,56 +320,64 @@ HRESULT create_dmsegmentstate(REFIID riid, void **ret_iface)
     return hr;
 }
 
+/* WINESKIN: sets the music times the segment plays at, start_time or as soon as possible (0) */
+static HRESULT segment_state_set_start_time(struct segment_state *This, IDirectMusicPerformance8 *performance,
+        MUSIC_TIME start_time)
+{
+    REFERENCE_TIME rt_length, time;
+    HRESULT hr;
+
+    if (!start_time && FAILED(hr = performance_get_start_time(performance, &start_time))) return hr;
+    This->start_time = start_time;
+
+    if (FAILED(hr = IDirectMusicSegment_GetStartPoint(This->segment, &This->start_point))) return hr;
+    if (FAILED(hr = IDirectMusicSegment_GetLength(This->segment, &This->length))) return hr;
+    if (FAILED(hr = IDirectMusicSegment_GetLoopPoints(This->segment, &This->loop_start, &This->loop_end))) return hr;
+    if (FAILED(hr = IDirectMusicSegment_GetRepeats(This->segment, &This->repeats))) return hr;
+
+    if (S_OK == segment_get_rt_length(This->segment, &rt_length))
+    {
+        if (FAILED(hr = IDirectMusicPerformance8_MusicToReferenceTime(performance, start_time, &time))) return hr;
+        if (FAILED(hr = IDirectMusicPerformance8_ReferenceToMusicTime(performance, time + rt_length, &This->end_point)))
+            return hr;
+        This->end_point -= start_time;
+    }
+    else
+    {
+        This->end_point = This->repeats && This->loop_end ? This->loop_end : This->length;
+        This->played = This->start_point;
+    }
+    This->actual_start_time = start_time - This->played;
+    This->actual_repeats = This->repeats;
+
+    return S_OK;
+}
+
 HRESULT segment_state_create(IDirectMusicSegment *segment, MUSIC_TIME start_time,
-        IDirectMusicPerformance8 *performance, IDirectMusicSegmentState **ret_iface)
+        IDirectMusicPerformance8 *performance, IDirectMusicAudioPath *audio_path, IDirectMusicSegmentState **ret_iface)
 {
     IDirectMusicSegmentState *iface;
     struct segment_state *This;
-    IDirectMusicGraph *graph;
     IDirectMusicTrack *track;
-    REFERENCE_TIME rt_length;
-    REFERENCE_TIME time;
     HRESULT hr;
     UINT i;
 
-    TRACE("(%p, %lu, %p)\n", segment, start_time, ret_iface);
+    TRACE("(%p, %lu, %p, %p)\n", segment, start_time, audio_path, ret_iface);
 
     if (FAILED(hr = create_dmsegmentstate(&IID_IDirectMusicSegmentState, (void **)&iface))) return hr;
     This = impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface);
 
     This->segment = segment;
     IDirectMusicSegment_AddRef(This->segment);
+    if ((This->audio_path = audio_path)) IDirectMusicAudioPath_AddRef(This->audio_path); /* WINESKIN */
 
-    hr = IDirectMusicPerformance8_QueryInterface(performance, &IID_IDirectMusicGraph, (void **)&graph);
+    hr = IDirectMusicPerformance8_QueryInterface(performance, &IID_IDirectMusicGraph, (void **)&This->parent_graph);
 
     if (SUCCEEDED(hr) &&
         SUCCEEDED(hr = IDirectMusicPerformance8_GetGlobalParam(performance, &GUID_PerfAutoDownload,
             &This->auto_download, sizeof(This->auto_download))) && This->auto_download)
         hr = IDirectMusicSegment_SetParam(segment, &GUID_DownloadToAudioPath, -1,
                     DMUS_SEG_ALLTRACKS, 0, performance);
-
-    This->start_time = start_time;
-    if (SUCCEEDED(hr)) hr = IDirectMusicSegment_GetStartPoint(segment, &This->start_point);
-    if (SUCCEEDED(hr)) hr = IDirectMusicSegment_GetLength(segment, &This->length);
-    if (SUCCEEDED(hr)) hr = IDirectMusicSegment_GetLoopPoints(segment, &This->loop_start, &This->loop_end);
-    if (SUCCEEDED(hr)) hr = IDirectMusicSegment_GetRepeats(segment, &This->repeats);
-    if (SUCCEEDED(hr))
-    {
-        if (S_OK == segment_get_rt_length(This->segment, &rt_length))
-        {
-            hr = IDirectMusicPerformance8_MusicToReferenceTime(performance, start_time, &time);
-            if (SUCCEEDED(hr))
-                hr = IDirectMusicPerformance8_ReferenceToMusicTime(performance, time + rt_length, &This->end_point);
-            if (SUCCEEDED(hr)) This->end_point -= start_time;
-        }
-        else
-        {
-            This->end_point = This->repeats && This->loop_end ? This->loop_end : This->length;
-            This->played = This->start_point;
-        }
-        This->actual_start_time = start_time - This->played;
-        This->actual_repeats = This->repeats;
-    }
 
     for (i = 0; SUCCEEDED(hr); i++)
     {
@@ -374,16 +408,19 @@ HRESULT segment_state_create(IDirectMusicSegment *segment, MUSIC_TIME start_time
         }
     }
 
+    /* WINESKIN: the instruments are downloaded by now, which takes a while: "as soon as possible" is from here */
+    if (SUCCEEDED(hr)) hr = segment_state_set_start_time(This, performance, start_time);
+
     if (SUCCEEDED(hr))
     {
+        EnterCriticalSection(&segment_states_cs); /* WINESKIN */
+        list_add_tail(&segment_states, &This->entry);
+        LeaveCriticalSection(&segment_states_cs);
+
         *ret_iface = iface;
-        This->parent_graph = graph;
     }
     else
-    {
         IDirectMusicSegmentState_Release(iface);
-        IDirectMusicGraph_Release(graph);
-    }
 
     return hr;
 }
@@ -551,10 +588,15 @@ HRESULT segment_state_stop(IDirectMusicSegmentState *iface, IDirectMusicPerforma
 HRESULT segment_state_end_play(IDirectMusicSegmentState *iface, IDirectMusicPerformance8 *performance)
 {
     struct segment_state *This = impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface);
+    struct list tracks = LIST_INIT(tracks); /* WINESKIN */
     struct track_entry *entry, *next;
     HRESULT hr;
 
-    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &This->tracks, struct track_entry, entry)
+    EnterCriticalSection(&segment_states_cs); /* WINESKIN */
+    list_move_tail(&tracks, &This->tracks);
+    LeaveCriticalSection(&segment_states_cs);
+
+    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &tracks, struct track_entry, entry)
     {
         list_remove(&entry->entry);
         track_entry_destroy(entry);
@@ -597,4 +639,44 @@ BOOL segment_state_has_track(IDirectMusicSegmentState *iface, DWORD track_id)
         if (entry->track_id == track_id) return TRUE;
 
     return FALSE;
+}
+
+/* WINESKIN: the audio path the segment plays on, or NULL, without a reference */
+IDirectMusicAudioPath *segment_state_get_audio_path(IDirectMusicSegmentState *iface)
+{
+    return impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface)->audio_path;
+}
+
+/* WINESKIN: a track's messages name the PChannels of the audio path the track's segment plays on */
+void segment_states_convert_pchannel(DWORD track_id, DWORD *pchannel)
+{
+    struct segment_state *state;
+
+    EnterCriticalSection(&segment_states_cs);
+    LIST_FOR_EACH_ENTRY(state, &segment_states, struct segment_state, entry)
+    {
+        struct path_channels *path = audiopath_get_channels(state->audio_path);
+
+        if (!path || !segment_state_has_track((IDirectMusicSegmentState *)&state->IDirectMusicSegmentState8_iface, track_id))
+            continue;
+        if (!list_empty(&path->entry) && *pchannel < path->count) *pchannel += path->base;
+        break;
+    }
+    LeaveCriticalSection(&segment_states_cs);
+}
+
+/* WINESKIN: sets the volume of an audio path for the waves of the segments that play on it */
+void segment_states_set_path_volume(IDirectMusicAudioPath *audio_path, LONG volume)
+{
+    struct segment_state *state;
+    struct track_entry *entry;
+
+    EnterCriticalSection(&segment_states_cs);
+    LIST_FOR_EACH_ENTRY(state, &segment_states, struct segment_state, entry)
+    {
+        if (state->audio_path != audio_path) continue;
+        LIST_FOR_EACH_ENTRY(entry, &state->tracks, struct track_entry, entry)
+            wave_track_set_path_volume(entry->track, volume);
+    }
+    LeaveCriticalSection(&segment_states_cs);
 }

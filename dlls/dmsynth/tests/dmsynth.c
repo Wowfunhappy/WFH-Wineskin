@@ -1074,7 +1074,7 @@ static void test_IDirectMusicSynth(void)
 
     /* SetNumChannelGroups needs Open */
     hr = IDirectMusicSynth_SetNumChannelGroups(synth, 1);
-    todo_wine ok(hr == DMUS_E_SYNTHNOTCONFIGURED, "got %#lx\n", hr);
+    ok(hr == DMUS_E_SYNTHNOTCONFIGURED, "got %#lx\n", hr);
     /* GetFormat needs Open */
     hr = IDirectMusicSynth_GetFormat(synth, NULL, NULL);
     ok(hr == E_POINTER, "got %#lx\n", hr);

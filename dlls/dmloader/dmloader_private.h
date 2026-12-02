@@ -81,6 +81,8 @@ extern HRESULT WINAPI IDirectMusicLoaderResourceStream_Attach(LPSTREAM iface, LP
         LONGLONG llMemLength, LONGLONG llPos);
 
 extern HRESULT loader_stream_create(IDirectMusicLoader *loader, IStream *stream, IStream **ret_iface);
+extern void loader_private_addref(IDirectMusicLoader *iface); /* WINESKIN */
+extern void loader_private_release(IDirectMusicLoader *iface); /* WINESKIN */
 extern HRESULT file_stream_create(const WCHAR *path, IStream **ret_iface);
 
 #include "debug.h"

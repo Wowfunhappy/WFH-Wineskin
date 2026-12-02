@@ -300,8 +300,8 @@ fluid_rvoice_check_sample_sanity(fluid_rvoice_t *voice)
  * Panning, reverb and chorus are processed separately. The dsp interpolation
  * routine is in (fluid_rvoice_dsp.c).
  */
-int
-fluid_rvoice_write(fluid_rvoice_t *voice, fluid_real_t *dsp_buf)
+static int
+fluid_rvoice_write_block(fluid_rvoice_t *voice, fluid_real_t *dsp_buf)
 {
     int ticks = voice->envlfo.ticks;
     int count, is_looping;
@@ -500,6 +500,46 @@ fluid_rvoice_write(fluid_rvoice_t *voice, fluid_real_t *dsp_buf)
 }
 
 /**
+ * WINESKIN: Synthesize a block of a voice, its sound moved by its start delay: the voice's blocks start where the synth's
+ * do, and its sound starts at any sample. Returns as fluid_rvoice_write_block() does.
+ */
+int
+fluid_rvoice_write(fluid_rvoice_t *voice, fluid_real_t *dsp_buf)
+{
+    fluid_real_t tail[FLUID_BUFSIZE];
+    int count, first, tail_count = voice->tail_count;
+
+    if(!voice->start_delay)
+    {
+        return fluid_rvoice_write_block(voice, dsp_buf);
+    }
+
+    if(voice->ended)
+    {
+        FLUID_MEMCPY(dsp_buf, voice->tail, tail_count * sizeof(*dsp_buf));
+        voice->tail_count = 0;
+        return tail_count;
+    }
+
+    if((count = fluid_rvoice_write_block(voice, dsp_buf)) < 0)
+    {
+        /* the block is silent, the tail may not be */
+        FLUID_MEMSET(dsp_buf, 0, FLUID_BUFSIZE * sizeof(*dsp_buf));
+        count = FLUID_BUFSIZE;
+    }
+
+    voice->ended = count < FLUID_BUFSIZE;
+    first = count < FLUID_BUFSIZE - tail_count ? count : FLUID_BUFSIZE - tail_count;
+    FLUID_MEMCPY(tail, dsp_buf + first, (count - first) * sizeof(*dsp_buf));
+    memmove(dsp_buf + tail_count, dsp_buf, first * sizeof(*dsp_buf));
+    FLUID_MEMCPY(dsp_buf, voice->tail, tail_count * sizeof(*dsp_buf));
+    FLUID_MEMCPY(voice->tail, tail, (count - first) * sizeof(*dsp_buf));
+    voice->tail_count = count - first;
+
+    return tail_count + first;
+}
+
+/**
  * Initialize buffers up to (and including) bufnum
  */
 static int
@@ -561,6 +601,7 @@ DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_reset)
 {
     fluid_rvoice_t *voice = obj;
 
+    voice->start_delay = voice->tail_count = voice->ended = 0; /* WINESKIN */
     voice->dsp.has_looped = 0;
     voice->envlfo.ticks = 0;
     voice->envlfo.noteoff_ticks = 0;
@@ -927,6 +968,16 @@ DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_loopend)
 
     voice->dsp.loopend = value;
     voice->dsp.check_sample_sanity_flag |= FLUID_SAMPLESANITY_CHECK;
+}
+
+/* WINESKIN: for a voice that hasn't started */
+DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_start_delay)
+{
+    fluid_rvoice_t *voice = obj;
+
+    voice->start_delay = voice->tail_count = param[0].i;
+    voice->ended = 0;
+    FLUID_MEMSET(voice->tail, 0, sizeof(voice->tail));
 }
 
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_samplemode)

@@ -50,6 +50,20 @@
 typedef struct IDirectMusicAudioPathImpl IDirectMusicAudioPathImpl;
 struct midi_parser;
 
+/* WINESKIN: an audio path's PChannels and volume, which the performance keeps (performance.c). The path's PChannels, 0 to
+ * count - 1, are PChannels of the performance's from base on. Messages name a path's PChannels by either: base is 0 or
+ * at least count, so that a PChannel that is already the performance's converts to itself. The volume is a factor of
+ * the volume controller (CC 7, gain is its square), going from start_factor at start_time to factor at end_time. */
+struct path_channels
+{
+    struct list entry; /* in the performance's audio paths, or an empty list */
+    DWORD base, count;
+    double start_factor, factor;
+    REFERENCE_TIME start_time, end_time;
+    REFERENCE_TIME settle_time; /* when every event that was sent with an earlier volume is played */
+    DWORD serial; /* of the last volume change */
+};
+
 /*****************************************************************************
  * ClassFactory
  */
@@ -73,6 +87,7 @@ extern HRESULT create_dmwavetrack(REFIID riid, void **ret_iface);
 /* Parse a MIDI file. Note the stream might still be modified even when this function fails. */
 extern HRESULT parse_midi(IStream *stream, IDirectMusicSegment8 *segment);
 
+extern struct path_channels *audiopath_get_channels(IDirectMusicAudioPath *iface); /* WINESKIN */
 extern void set_audiopath_perf_pointer(IDirectMusicAudioPath*,IDirectMusicPerformance8*);
 extern void set_audiopath_dsound_buffer(IDirectMusicAudioPath*,IDirectSoundBuffer*);
 extern void set_audiopath_primary_dsound_buffer(IDirectMusicAudioPath*,IDirectSoundBuffer*);
@@ -80,7 +95,7 @@ extern void set_audiopath_primary_dsound_buffer(IDirectMusicAudioPath*,IDirectSo
 extern HRESULT segment_get_rt_length(IDirectMusicSegment *iface, REFERENCE_TIME *length);
 
 extern HRESULT segment_state_create(IDirectMusicSegment *segment, MUSIC_TIME start_time,
-        IDirectMusicPerformance8 *performance, IDirectMusicSegmentState **ret_iface);
+        IDirectMusicPerformance8 *performance, IDirectMusicAudioPath *audio_path, IDirectMusicSegmentState **ret_iface);
 extern HRESULT segment_state_play(IDirectMusicSegmentState *iface, IDirectMusicPerformance8 *performance);
 extern HRESULT segment_state_tick(IDirectMusicSegmentState *iface, IDirectMusicPerformance8 *performance);
 extern HRESULT segment_state_stop(IDirectMusicSegmentState *iface, IDirectMusicPerformance8 *performance);
@@ -90,7 +105,17 @@ extern BOOL segment_state_is_playing(IDirectMusicSegmentState *iface); /* WINESK
 extern BOOL segment_state_was_stopped(IDirectMusicSegmentState *iface); /* WINESKIN */
 extern void performance_set_tempo(IDirectMusicPerformance8 *iface, MUSIC_TIME music_time, double tempo); /* WINESKIN */
 extern BOOL performance_is_tempo_segment(IDirectMusicPerformance8 *iface, IDirectMusicSegment *segment); /* WINESKIN */
+extern HRESULT performance_get_start_time(IDirectMusicPerformance8 *iface, MUSIC_TIME *music_time); /* WINESKIN */
+extern void performance_set_path_volume(IDirectMusicPerformance8 *iface, IDirectMusicAudioPath *audio_path,
+        LONG volume, DWORD duration); /* WINESKIN */
+extern void performance_remove_path(IDirectMusicPerformance8 *iface, struct path_channels *path); /* WINESKIN */
+extern IDirectMusicAudioPath *segment_state_get_audio_path(IDirectMusicSegmentState *iface); /* WINESKIN */
+extern void segment_states_convert_pchannel(DWORD track_id, DWORD *pchannel); /* WINESKIN */
+extern void segment_states_set_path_volume(IDirectMusicAudioPath *audio_path, LONG volume); /* WINESKIN */
 extern void wave_track_stop(IDirectMusicTrack *iface); /* WINESKIN */
+extern void wave_track_set_path_volume(IDirectMusicTrack *iface, LONG path_volume); /* WINESKIN */
+extern HRESULT sysex_track_add_item(IDirectMusicTrack *iface, MUSIC_TIME time, DWORD pchannel,
+        const BYTE *data, UINT size); /* WINESKIN */
 extern BOOL segment_state_has_track(IDirectMusicSegmentState *iface, DWORD track_id);
 
 extern HRESULT wave_track_create_from_chunk(IStream *stream, struct chunk_entry *parent,

@@ -255,12 +255,14 @@ static HRESULT WINAPI synth_port_DeviceIoControl(IDirectMusicPort *iface, DWORD 
 static HRESULT WINAPI synth_port_SetNumChannelGroups(IDirectMusicPort *iface, DWORD channel_groups)
 {
     struct synth_port *This = synth_from_IDirectMusicPort(iface);
+    HRESULT hr;
 
-    FIXME("(%p, %ld): semi-stub\n", iface, channel_groups);
+    TRACE("(%p, %ld)\n", iface, channel_groups);
 
-    This->nrofgroups = channel_groups;
+    if (SUCCEEDED(hr = IDirectMusicSynth_SetNumChannelGroups(This->synth, channel_groups)))
+        This->nrofgroups = channel_groups;
 
-    return S_OK;
+    return hr;
 }
 
 static HRESULT WINAPI synth_port_GetNumChannelGroups(IDirectMusicPort *iface, DWORD *channel_groups)
@@ -807,6 +809,7 @@ HRESULT synth_port_create(IDirectMusic8Impl *parent, DMUS_PORTPARAMS *port_param
     }
 
     if (SUCCEEDED(hr)) {
+        obj->nrofgroups = port_params->dwChannelGroups; /* WINESKIN: Open() gives the parameters it uses */
         *port = &obj->IDirectMusicPort_iface;
         return S_OK;
     }

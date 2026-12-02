@@ -28,6 +28,7 @@ struct IDirectMusicAudioPathImpl {
     IDirectMusicGraph*        pToolGraph;
     IDirectSoundBuffer*       pDSBuffer;
     IDirectSoundBuffer*       pPrimary;
+    struct path_channels channels; /* WINESKIN */
 
     BOOL fActive;
 };
@@ -62,6 +63,14 @@ struct audio_path_config
 static inline struct IDirectMusicAudioPathImpl *impl_from_IDirectMusicAudioPath(IDirectMusicAudioPath *iface)
 {
     return CONTAINING_RECORD(iface, struct IDirectMusicAudioPathImpl, IDirectMusicAudioPath_iface);
+}
+
+/* WINESKIN: NULL for an audio path that isn't of this module */
+static const IDirectMusicAudioPathVtbl DirectMusicAudioPathVtbl;
+struct path_channels *audiopath_get_channels(IDirectMusicAudioPath *iface)
+{
+    if (!iface || iface->lpVtbl != &DirectMusicAudioPathVtbl) return NULL;
+    return &impl_from_IDirectMusicAudioPath(iface)->channels;
 }
 
 static inline struct audio_path_config *impl_from_IPersistStream(IPersistStream *iface)
@@ -128,6 +137,9 @@ static ULONG WINAPI IDirectMusicAudioPathImpl_Release (IDirectMusicAudioPath *if
     TRACE("(%p): ref=%ld\n", This, ref);
 
     if (ref == 0) {
+        if (!list_empty(&This->channels.entry)) performance_remove_path(This->pPerf, &This->channels); /* WINESKIN */
+        if (This->pToolGraph)
+            IDirectMusicGraph_Release(This->pToolGraph);
         if (This->pPrimary)
             IDirectSoundBuffer_Release(This->pPrimary);
         if (This->pDSBuffer)
@@ -255,18 +267,22 @@ static HRESULT WINAPI IDirectMusicAudioPathImpl_Activate(IDirectMusicAudioPath *
 static HRESULT WINAPI IDirectMusicAudioPathImpl_SetVolume (IDirectMusicAudioPath *iface, LONG lVolume, DWORD dwDuration)
 {
   struct IDirectMusicAudioPathImpl *This = impl_from_IDirectMusicAudioPath(iface);
-  FIXME("(%p, %li, %ld): stub\n", This, lVolume, dwDuration);
+  TRACE("(%p, %li, %ld)\n", This, lVolume, dwDuration);
+  /* WINESKIN: a path of a performance that is closed down has no PChannels */
+  if (list_empty(&This->channels.entry)) return DMUS_E_AUDIOPATH_INACTIVE;
+  performance_set_path_volume(This->pPerf, iface, max(-9600, min(0, lVolume)), dwDuration);
   return S_OK;
 }
 
-/* WINESKIN: an audio path's PChannels are the performance's own here (no path has PChannels of its
- * own mapped onto the performance's), so a PChannel converts to itself. */
+/* WINESKIN: see struct path_channels */
 static HRESULT WINAPI IDirectMusicAudioPathImpl_ConvertPChannel (IDirectMusicAudioPath *iface, DWORD dwPChannelIn, DWORD* pdwPChannelOut)
 {
   struct IDirectMusicAudioPathImpl *This = impl_from_IDirectMusicAudioPath(iface);
   TRACE("(%p, %ld, %p)\n", This, dwPChannelIn, pdwPChannelOut);
   if (!pdwPChannelOut) return E_POINTER;
-  *pdwPChannelOut = dwPChannelIn;
+  if (list_empty(&This->channels.entry)) return DMUS_E_AUDIOPATH_INACTIVE;
+  if (dwPChannelIn >= This->channels.count) return DMUS_E_NOT_FOUND;
+  *pdwPChannelOut = This->channels.base + dwPChannelIn;
   return S_OK;
 }
 
@@ -743,6 +759,7 @@ HRESULT create_dmaudiopath(REFIID riid, void **ppobj)
     if (!(obj = calloc(1, sizeof(*obj)))) return E_OUTOFMEMORY;
     obj->IDirectMusicAudioPath_iface.lpVtbl = &DirectMusicAudioPathVtbl;
     obj->ref = 1;
+    list_init(&obj->channels.entry); /* WINESKIN */
 
     hr = IDirectMusicAudioPath_QueryInterface(&obj->IDirectMusicAudioPath_iface, riid, ppobj);
     IDirectMusicAudioPath_Release(&obj->IDirectMusicAudioPath_iface);

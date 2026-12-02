@@ -369,6 +369,20 @@ fluid_voice_init(fluid_voice_t *voice, fluid_sample_t *sample,
 
 
 /**
+ * WINESKIN: Delay the sound of a voice that hasn't started yet.
+ *
+ * A voice started between two writes of a synth's samples sounds from the start of the synth's next block
+ * of 64 samples, or the given number of samples (0 to 64) later.
+ */
+void
+fluid_voice_set_start_delay(fluid_voice_t *voice, int samples)
+{
+    fluid_return_if_fail(voice != NULL);
+    fluid_clip(samples, 0, FLUID_BUFSIZE);
+    UPDATE_RVOICE_I1(fluid_rvoice_set_start_delay, samples);
+}
+
+/**
  * Update sample rate.
  *
  * @note If the voice is active, it will be turned off.
