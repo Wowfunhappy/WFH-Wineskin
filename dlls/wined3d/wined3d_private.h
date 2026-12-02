@@ -3584,8 +3584,18 @@ void wined3d_decompress_bc6h_uf16(const BYTE *src, BYTE *dst, unsigned int src_r
 void wined3d_decompress_bc6h_sf16(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
         unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
         unsigned int width, unsigned int height, unsigned int depth);
+void wined3d_decompress_bc4_snorm(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth);
+void wined3d_decompress_bc5_unorm(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth);
+void wined3d_decompress_bc5_snorm(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth);
 const struct wined3d_format *wined3d_resource_get_decompress_format(
         const struct wined3d_resource *resource);
+bool wined3d_format_decompresses_to_bgra(const struct wined3d_format *format);
 unsigned int wined3d_resource_get_sample_count(const struct wined3d_resource *resource);
 BOOL wined3d_resource_is_offscreen(struct wined3d_resource *resource);
 BOOL wined3d_resource_prepare_sysmem(struct wined3d_resource *resource);

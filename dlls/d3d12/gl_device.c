@@ -537,6 +537,7 @@ static HRESULT STDMETHODCALLTYPE gl_device_CheckFeatureSupport(ID3D12Device9 *if
                     }
                 }
             }
+            TRACE("format %u: support %#x, %#x.\n", data->Format, data->Support1, data->Support2);
             return S_OK;
         }
         case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS:

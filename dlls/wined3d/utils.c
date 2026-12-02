@@ -4282,6 +4282,43 @@ static void init_format_bptc_decompress_info(struct wined3d_adapter *adapter, co
     }
 }
 
+/* WINESKIN: 3D textures of the RGTC formats OpenGL has none of (bptc_decompress.c). BC4_UNORM is in
+ * format_decompress_info. */
+static void init_format_rgtc_decompress_info(struct wined3d_adapter *adapter)
+{
+    static const struct
+    {
+        enum wined3d_format_id id, decompressed_id;
+        void (*decompress)(const BYTE *src, BYTE *dst, unsigned int src_row_pitch, unsigned int src_slice_pitch,
+                unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+                unsigned int width, unsigned int height, unsigned int depth);
+    }
+    formats[] =
+    {
+        {WINED3DFMT_BC4_SNORM, WINED3DFMT_R16_SNORM,    wined3d_decompress_bc4_snorm},
+        {WINED3DFMT_BC5_UNORM, WINED3DFMT_R16G16_UNORM, wined3d_decompress_bc5_unorm},
+        {WINED3DFMT_BC5_SNORM, WINED3DFMT_R16G16_SNORM, wined3d_decompress_bc5_snorm},
+    };
+    const struct wined3d_format *decompressed;
+    struct wined3d_format *format;
+    unsigned int i, caps;
+
+    for (i = 0; i < ARRAY_SIZE(formats); ++i)
+    {
+        if (!(format = get_format_internal(adapter, formats[i].id))
+                || !(format->caps[WINED3D_GL_RES_TYPE_TEX_2D] & WINED3D_FORMAT_CAP_TEXTURE)
+                || !(decompressed = get_format_internal(adapter, formats[i].decompressed_id)))
+            continue;
+
+        caps = decompressed->caps[WINED3D_GL_RES_TYPE_TEX_3D];
+        if (!(caps & WINED3D_FORMAT_CAP_TEXTURE))
+            continue;
+        format->decompress = formats[i].decompress;
+        format->caps[WINED3D_GL_RES_TYPE_TEX_3D] |= WINED3D_FORMAT_CAP_DECOMPRESS
+                | (caps & (WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_FILTERING));
+    }
+}
+
 /* WINESKIN: WINEDEBUG=+d3d_formats prints every format's capabilities, so
  * that two runs (with and without WINESKIN_NO_DRIVER_CHECKS=1, see
  * ~/WineskinTests/probe-air/capsdiff.sh) can be compared. */
@@ -4320,6 +4357,7 @@ BOOL wined3d_adapter_gl_init_format_info(struct wined3d_adapter *adapter, struct
     init_format_depth_bias_scale(adapter, ctx);
 
     init_format_bptc_decompress_info(adapter, gl_info); /* WINESKIN */
+    init_format_rgtc_decompress_info(adapter); /* WINESKIN */
 
     /* WINESKIN: see init_typeless_formats(). */
     if (!init_typeless_formats(adapter, !gl_info->supported[ARB_TEXTURE_VIEW])) goto fail;

@@ -259,7 +259,7 @@ static struct wined3d_texture *surface_convert_format(struct wined3d_texture *sr
             || !is_identity_fixup(src_format->color_fixup) || src_format->conv_byte_count
             || !is_identity_fixup(dst_format->color_fixup) || dst_format->conv_byte_count
             || ((src_format->attrs & WINED3D_FORMAT_ATTR_COMPRESSED)
-            && !src_format->decompress)))
+            && !wined3d_format_decompresses_to_bgra(src_format))))
     {
         FIXME("Cannot find a conversion function from format %s to %s.\n",
                 debug_d3dformat(src_format->id), debug_d3dformat(dst_format->id));

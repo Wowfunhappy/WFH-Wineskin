@@ -472,10 +472,41 @@ const struct wined3d_format *wined3d_resource_get_decompress_format(const struct
     if (resource->format->id == WINED3DFMT_BC6H_UF16 || resource->format->id == WINED3DFMT_BC6H_SF16
             || resource->format->id == WINED3DFMT_BC6H_TYPELESS)
         return wined3d_get_format(adapter, WINED3DFMT_R16G16B16A16_FLOAT, resource->bind_flags);
+    switch (resource->format->id)
+    {
+        case WINED3DFMT_BC4_SNORM:
+            return wined3d_get_format(adapter, WINED3DFMT_R16_SNORM, resource->bind_flags);
+        case WINED3DFMT_BC5_TYPELESS:
+        case WINED3DFMT_BC5_UNORM:
+            return wined3d_get_format(adapter, WINED3DFMT_R16G16_UNORM, resource->bind_flags);
+        case WINED3DFMT_BC5_SNORM:
+            return wined3d_get_format(adapter, WINED3DFMT_R16G16_SNORM, resource->bind_flags);
+        default:
+            break;
+    }
     if (resource->format_caps & (WINED3D_FORMAT_CAP_SRGB_READ | WINED3D_FORMAT_CAP_SRGB_WRITE)
             && !(adapter->d3d_info.wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL))
         return wined3d_get_format(adapter, WINED3DFMT_B8G8R8A8_UNORM_SRGB, resource->bind_flags);
     return wined3d_get_format(adapter, WINED3DFMT_B8G8R8A8_UNORM, resource->bind_flags);
+}
+
+/* WINESKIN: whether decompress() of the format writes B8G8R8A8 texels, as conversions to another format
+ * expect; the others write texels for wined3d_resource_get_decompress_format() of a texture of the format. */
+bool wined3d_format_decompresses_to_bgra(const struct wined3d_format *format)
+{
+    switch (format->id)
+    {
+        case WINED3DFMT_BC4_SNORM:
+        case WINED3DFMT_BC5_TYPELESS:
+        case WINED3DFMT_BC5_UNORM:
+        case WINED3DFMT_BC5_SNORM:
+        case WINED3DFMT_BC6H_TYPELESS:
+        case WINED3DFMT_BC6H_UF16:
+        case WINED3DFMT_BC6H_SF16:
+            return false;
+        default:
+            return !!format->decompress;
+    }
 }
 
 unsigned int wined3d_resource_get_sample_count(const struct wined3d_resource *resource)

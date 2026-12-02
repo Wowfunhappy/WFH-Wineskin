@@ -8,6 +8,10 @@
  * memory and is B8G8R8A8 (BC7; sRGB for BC7_UNORM_SRGB) or R16G16B16A16_FLOAT
  * (BC6H) in OpenGL. The decoder is bcdec (bcdec.h).
  *
+ * OpenGL has no 3D textures of the RGTC formats either, which Direct3D 11 requires:
+ * BC4_SNORM, BC5_UNORM and BC5_SNORM 3D textures are decoded to 16-bit texels of their
+ * one or two channels (decompress_rgtc()); the interpolated values need more than 8 bits.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -117,4 +121,96 @@ void wined3d_decompress_bc6h_sf16(const BYTE *src, BYTE *dst, unsigned int src_r
 {
     decompress_bc6h(src, dst, src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
             width, height, depth, 1);
+}
+
+/* The eight 16-bit values of an RGTC channel's block. */
+static void rgtc_palette(const BYTE *block, BOOL is_signed, int palette[8])
+{
+    int e0, e1, i;
+
+    if (is_signed)
+    {
+        /* -128 is the same as -127, -1.0. */
+        e0 = max((signed char)block[0], -127);
+        e1 = max((signed char)block[1], -127);
+        palette[0] = e0 * 32767 / 127;
+        palette[1] = e1 * 32767 / 127;
+    }
+    else
+    {
+        e0 = block[0];
+        e1 = block[1];
+        palette[0] = e0 * 257;
+        palette[1] = e1 * 257;
+    }
+    if (e0 > e1)
+    {
+        for (i = 1; i < 7; ++i)
+            palette[i + 1] = ((7 - i) * palette[0] + i * palette[1]) / 7;
+        return;
+    }
+    for (i = 1; i < 5; ++i)
+        palette[i + 1] = ((5 - i) * palette[0] + i * palette[1]) / 5;
+    palette[6] = is_signed ? -32767 : 0;
+    palette[7] = is_signed ? 32767 : 65535;
+}
+
+static void decompress_rgtc(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth, unsigned int channels, BOOL is_signed)
+{
+    unsigned int x, y, z, i, j, c, block_w, block_h;
+    const BYTE *block;
+    int palette[8];
+    UINT64 indices;
+    WORD *texel;
+
+    for (z = 0; z < depth; ++z)
+    {
+        for (y = 0; y < height; y += 4)
+        {
+            block_h = min(height - y, 4);
+            for (x = 0; x < width; x += 4)
+            {
+                block_w = min(width - x, 4);
+                for (c = 0; c < channels; ++c)
+                {
+                    block = &src[z * src_slice_pitch + (y / 4) * src_row_pitch + (x / 4) * 8 * channels + c * 8];
+                    rgtc_palette(block, is_signed, palette);
+                    memcpy(&indices, block, sizeof(indices));
+                    indices >>= 16;
+                    for (j = 0; j < block_h; ++j)
+                    {
+                        texel = (WORD *)&dst[z * dst_slice_pitch + (y + j) * dst_row_pitch];
+                        for (i = 0; i < block_w; ++i)
+                            texel[(x + i) * channels + c] = palette[(indices >> (3 * (4 * j + i))) & 7];
+                    }
+                }
+            }
+        }
+    }
+}
+
+void wined3d_decompress_bc4_snorm(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth)
+{
+    decompress_rgtc(src, dst, src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
+            width, height, depth, 1, TRUE);
+}
+
+void wined3d_decompress_bc5_unorm(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth)
+{
+    decompress_rgtc(src, dst, src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
+            width, height, depth, 2, FALSE);
+}
+
+void wined3d_decompress_bc5_snorm(const BYTE *src, BYTE *dst, unsigned int src_row_pitch,
+        unsigned int src_slice_pitch, unsigned int dst_row_pitch, unsigned int dst_slice_pitch,
+        unsigned int width, unsigned int height, unsigned int depth)
+{
+    decompress_rgtc(src, dst, src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
+            width, height, depth, 2, TRUE);
 }

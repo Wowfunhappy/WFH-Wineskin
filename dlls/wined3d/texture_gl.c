@@ -2002,7 +2002,7 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
     }
 
     decompress = (dst_texture->resource.format_caps & WINED3D_FORMAT_CAP_DECOMPRESS)
-            || (src_format->decompress && src_format->id != dst_texture->resource.format->id);
+            || (wined3d_format_decompresses_to_bgra(src_format) && src_format->id != dst_texture->resource.format->id);
 
     if (src_format->upload || decompress
             || (alpha_fixup_format_id = wined3d_get_alpha_fixup_format(src_format->id,
