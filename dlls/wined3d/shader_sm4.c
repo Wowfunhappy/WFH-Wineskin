@@ -438,6 +438,8 @@ enum wined3d_sm4_resource_type
     WINED3D_SM4_RESOURCE_TEXTURE_2DARRAY    = 0x8,
     WINED3D_SM4_RESOURCE_TEXTURE_2DMSARRAY  = 0x9,
     WINED3D_SM4_RESOURCE_TEXTURE_CUBEARRAY  = 0xa,
+    WINED3D_SM5_RESOURCE_RAW_BUFFER         = 0xb, /* WINESKIN */
+    WINED3D_SM5_RESOURCE_STRUCTURED_BUFFER  = 0xc, /* WINESKIN */
 };
 
 enum wined3d_sm4_data_type
@@ -447,6 +449,7 @@ enum wined3d_sm4_data_type
     WINED3D_SM4_DATA_INT    = 0x3,
     WINED3D_SM4_DATA_UINT   = 0x4,
     WINED3D_SM4_DATA_FLOAT  = 0x5,
+    WINED3D_SM5_DATA_MIXED  = 0x6, /* WINESKIN: of raw and structured buffers */
 };
 
 enum wined3d_sm4_sampler_mode
@@ -534,6 +537,8 @@ static const enum wined3d_shader_resource_type resource_type_table[] =
     /* WINED3D_SM4_RESOURCE_TEXTURE_2DARRAY */      WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY,
     /* WINED3D_SM4_RESOURCE_TEXTURE_2DMSARRAY */    WINED3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY,
     /* WINED3D_SM4_RESOURCE_TEXTURE_CUBEARRAY */    WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY,
+    /* WINED3D_SM5_RESOURCE_RAW_BUFFER */           WINED3D_SHADER_RESOURCE_BUFFER, /* WINESKIN */
+    /* WINED3D_SM5_RESOURCE_STRUCTURED_BUFFER */    WINED3D_SHADER_RESOURCE_BUFFER, /* WINESKIN */
 };
 
 static const enum wined3d_data_type data_type_table[] =
@@ -544,6 +549,7 @@ static const enum wined3d_data_type data_type_table[] =
     /* WINED3D_SM4_DATA_INT */      WINED3D_DATA_INT,
     /* WINED3D_SM4_DATA_UINT */     WINED3D_DATA_UINT,
     /* WINED3D_SM4_DATA_FLOAT */    WINED3D_DATA_FLOAT,
+    /* WINED3D_SM5_DATA_MIXED */    WINED3D_DATA_UINT, /* WINESKIN: raw data */
 };
 
 static BOOL shader_sm4_read_src_param(struct wined3d_sm4_data *priv, const DWORD **ptr, const DWORD *end,
