@@ -4622,7 +4622,13 @@ static DWORD shader_glsl_append_dst_ext(struct wined3d_string_buffer *buffer,
     if ((mask = shader_glsl_add_dst_param(ins, dst, &glsl_dst)))
     {
         if (ins->flags & WINED3DSI_PRECISE_XYZW)
+        {
             sprintf(glsl_dst.reg_name, "tmp_precise[%u]", dst_idx);
+            /* WINESKIN: a scalar register (depth, sample mask, stencil reference) has no write mask; its
+             * value goes through the vec4 temporary's x */
+            if (!glsl_dst.mask_str[0])
+                strcpy(glsl_dst.mask_str, ".x");
+        }
 
         switch (data_type)
         {
@@ -4709,8 +4715,8 @@ static void shader_glsl_add_instruction_modifiers(const struct wined3d_shader_in
         if (ins->flags & WINED3DSI_PRECISE_XYZW)
         {
             shader_glsl_add_dst_param(ins, dst, &dst_param);
-            shader_addline(ins->ctx->buffer, "%s%s = tmp_precise[%u]%s;\n",
-                    dst_param.reg_name, dst_param.mask_str, i, dst_param.mask_str);
+            shader_addline(ins->ctx->buffer, "%s%s = tmp_precise[%u]%s;\n", dst_param.reg_name, dst_param.mask_str, i,
+                    dst_param.mask_str[0] ? dst_param.mask_str : ".x" /* WINESKIN: a scalar register, see shader_glsl_append_dst_ext() */);
         }
 
         if (!(modifiers = dst->modifiers))
