@@ -26,10 +26,6 @@ struct gl_sampler;
 struct gl_state;
 struct gl_view;
 struct gl_view_cache;
-struct wined3d_rendertarget_view;
-struct wined3d_shader_resource_view;
-struct wined3d_unordered_access_view;
-struct wined3d_vertex_declaration;
 
 /* A stream-output statistics query between its Begin and End: the draws of its stream add to "data". */
 struct d3d12_gl_so_query
@@ -86,7 +82,7 @@ struct d3d12_gl_device
      * has not seen the end of (new_pipelines_wait()). */
     UINT new_pipelines, new_pending;
     struct wined3d_query *new_query;
-    /* CPU-visible memories that have a Direct3D 11 copy (gl_resource.c). */
+    /* CPU-visible memories that have a GPU copy (gl_resource.c). */
     struct gl_cpu_memory *cpu_memories;
     /* Counts executions: CPU-visible memory is uploaded once per execution (gl_resource.c). */
     UINT64 upload_serial, next_memory_id;
@@ -192,7 +188,7 @@ struct d3d12_gl_buffer_reference
 {
     IUnknown *owner;
     const BYTE *cpu_data;
-    ID3D11Buffer *buffer;
+    struct wined3d_buffer *buffer;
     UINT64 offset;
     UINT64 size;
     struct gl_buffer_storage *storage;
@@ -225,6 +221,11 @@ void d3d12_gl_signal_worker_stop(struct d3d12_gl_device *);
 BOOL d3d12_gl_vertex_format_supported(DXGI_FORMAT);
 BOOL d3d12_gl_texture_format_info(DXGI_FORMAT, BOOL *, BOOL *, BOOL *);
 UINT d3d12_gl_wined3d_format(DXGI_FORMAT);
+/* What wined3d does with a format, as D3D12_FORMAT_SUPPORT1_* flags; 0 for a format it doesn't know. */
+UINT d3d12_gl_format_support(struct d3d12_gl_device *, DXGI_FORMAT);
+/* 0 for a format that has no textures of more than one sample, or not "samples". */
+UINT d3d12_gl_multisample_quality_levels(struct d3d12_gl_device *, DXGI_FORMAT, UINT samples);
+BOOL d3d12_gl_logic_op_supported(struct d3d12_gl_device *);
 
 /* Root signatures, pipelines and binding (gl_general.c). */
 #define D3D12_GL_MAX_ROOT_PARAMETERS 64
@@ -307,9 +308,7 @@ struct d3d12_gl_general_stage
     struct d3d12_gl_general_binding *bindings;
     UINT cb_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     UINT constant_size[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-    /* The Direct3D 11 buffers, which are filled, and their wined3d buffers, which are bound. */
-    ID3D11Buffer *constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-    struct wined3d_buffer *wined3d_constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    struct wined3d_buffer *constant_buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
     /* What each constant buffer holds, so that filling it with the same bytes is skipped: its constant_size
      * bytes, zero from constant_used on. NULL while the contents are not known (filled on the GPU). */
     BYTE *constant_shadow[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
@@ -321,8 +320,7 @@ struct d3d12_gl_general_stage
      * shader and word 1 to SV_PrimitiveID in a pixel shader (struct vkd3d_shader_system_value_offset_info), and the keys of
      * the windows are from word 4 on. NULL when the shader uses none of them. "offsets_system_value": it reads the
      * stage's system value. */
-    ID3D11Buffer *offset_buffer;
-    struct wined3d_buffer *wined3d_offset_buffer;
+    struct wined3d_buffer *offset_buffer;
     UINT offset_slot, offset_values[D3D12_GL_OFFSET_WORDS];
     BOOL offsets_system_value, offsets_changed;
     /* How many slots of each kind the last binding set. */
@@ -497,21 +495,38 @@ void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *, BOOL, FLOAT, FLOAT);
 void d3d12_gl_clear_state(struct d3d12_gl_device *);
 void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *);
 
-/* Buffer bindings. The wined3d buffer of a Direct3D 11 buffer is not referenced; it is NULL for NULL, and null
- * buffers unbind their slots. Constant buffers are bound whole, index buffers by their R16_UINT or R32_UINT
- * indices. Stream outputs set all D3D12_SO_BUFFER_SLOT_COUNT slots, "buffers" NULL unbinding them. */
-struct wined3d_buffer *d3d12_gl_wined3d_buffer(struct d3d12_gl_device *, ID3D11Buffer *);
+/* Buffers and textures: wined3d counts their references. A buffer of the GPU has WINED3D_BIND_* flags and starts with the bytes
+ * at "data", or zeros for NULL; a staging buffer is only copied to and read. */
+HRESULT d3d12_gl_buffer_create(struct d3d12_gl_device *, UINT size, UINT bind_flags, const void *data,
+        struct wined3d_buffer **);
+HRESULT d3d12_gl_staging_buffer_create(struct d3d12_gl_device *, UINT size, struct wined3d_buffer **);
+static inline void d3d12_gl_buffer_release(struct wined3d_buffer *buffer) { if (buffer) wined3d_buffer_decref(buffer); }
+/* Its size and bind flags, among others. */
+static inline void d3d12_gl_buffer_desc(struct wined3d_buffer *buffer, struct wined3d_resource_desc *desc)
+{
+    wined3d_resource_get_desc(wined3d_buffer_get_resource(buffer), desc);
+}
 /* "bytes" for the whole buffer. */
 #define D3D12_GL_WHOLE_BUFFER (~0u)
-void d3d12_gl_buffer_update(struct d3d12_gl_device *, ID3D11Buffer *, UINT, UINT, const void *);
-void d3d12_gl_buffer_copy(struct d3d12_gl_device *, ID3D11Buffer *, UINT, ID3D11Buffer *, UINT, UINT);
-void d3d12_gl_copy_region(struct d3d12_gl_device *, ID3D11Resource *, UINT, UINT, UINT, UINT, ID3D11Resource *, UINT,
-        const D3D11_BOX *);
-void d3d12_gl_copy_whole(struct d3d12_gl_device *, ID3D11Resource *, ID3D11Resource *);
-void d3d12_gl_resolve(struct d3d12_gl_device *, ID3D11Resource *, UINT, ID3D11Resource *, UINT, DXGI_FORMAT);
-void d3d12_gl_update_texture(struct d3d12_gl_device *, ID3D11Resource *, UINT, const D3D11_BOX *, const void *, UINT64, UINT64);
-HRESULT d3d12_gl_map_read(struct d3d12_gl_device *, ID3D11Resource *, UINT, D3D11_MAPPED_SUBRESOURCE *);
-void d3d12_gl_unmap(struct d3d12_gl_device *, ID3D11Resource *, UINT);
+void d3d12_gl_buffer_update(struct d3d12_gl_device *, struct wined3d_buffer *, UINT offset, UINT bytes, const void *);
+void d3d12_gl_buffer_copy(struct d3d12_gl_device *, struct wined3d_buffer *, UINT, struct wined3d_buffer *, UINT, UINT bytes);
+/* "flags" are WINED3D_TEXTURE_CREATE_* flags. */
+HRESULT d3d12_gl_texture_create(struct d3d12_gl_device *, const struct wined3d_resource_desc *, UINT layers, UINT levels,
+        UINT flags, struct wined3d_texture **);
+/* A texture of one level, layer and sample. */
+HRESULT d3d12_gl_texture_create_2d(struct d3d12_gl_device *, DXGI_FORMAT, UINT width, UINT height, UINT bind_flags,
+        struct wined3d_texture **);
+
+/* Copies, uploads and maps of any resource. */
+void d3d12_gl_copy_region(struct d3d12_gl_device *, struct wined3d_resource *, UINT, UINT, UINT, UINT,
+        struct wined3d_resource *, UINT, const D3D12_BOX *);
+void d3d12_gl_copy_whole(struct d3d12_gl_device *, struct wined3d_resource *, struct wined3d_resource *);
+void d3d12_gl_resolve(struct d3d12_gl_device *, struct wined3d_resource *, UINT, struct wined3d_resource *, UINT, DXGI_FORMAT);
+void d3d12_gl_update_texture(struct d3d12_gl_device *, struct wined3d_resource *, UINT, const D3D12_BOX *, const void *, UINT64,
+        UINT64);
+/* Reads a staging resource. */
+HRESULT d3d12_gl_map_read(struct d3d12_gl_device *, struct wined3d_resource *, UINT, struct wined3d_map_desc *);
+void d3d12_gl_unmap(struct d3d12_gl_device *, struct wined3d_resource *, UINT);
 void d3d12_gl_flush(struct d3d12_gl_device *);
 HRESULT d3d12_gl_shader_create(struct d3d12_gl_device *, enum d3d12_gl_stage, const void *, SIZE_T,
         const D3D12_STREAM_OUTPUT_DESC *, struct wined3d_shader **);
@@ -521,15 +536,18 @@ void d3d12_gl_wined3d_query_issue(struct d3d12_gl_device *, struct wined3d_query
 HRESULT d3d12_gl_wined3d_query_get_data(struct wined3d_query *, void *, UINT, BOOL);
 void d3d12_gl_draw(struct d3d12_gl_device *, UINT, UINT, UINT, UINT);
 void d3d12_gl_draw_indexed(struct d3d12_gl_device *, UINT, UINT, UINT, INT, UINT);
-void d3d12_gl_draw_indirect(struct d3d12_gl_device *, ID3D11Buffer *, UINT, BOOL);
+void d3d12_gl_draw_indirect(struct d3d12_gl_device *, struct wined3d_buffer *, UINT, BOOL);
 void d3d12_gl_dispatch(struct d3d12_gl_device *, UINT, UINT, UINT);
-void d3d12_gl_dispatch_indirect(struct d3d12_gl_device *, ID3D11Buffer *, UINT);
+void d3d12_gl_dispatch_indirect(struct d3d12_gl_device *, struct wined3d_buffer *, UINT);
+
+/* Buffer bindings. Null buffers unbind their slots. Constant buffers are bound whole, index buffers by their R16_UINT or
+ * R32_UINT indices. Stream outputs set all D3D12_SO_BUFFER_SLOT_COUNT slots, "buffers" NULL unbinding them. */
 void d3d12_gl_set_constant_buffers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT,
         struct wined3d_buffer *const *);
-void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *, UINT, UINT, ID3D11Buffer *const *, const UINT *strides,
+void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *, UINT, UINT, struct wined3d_buffer *const *, const UINT *strides,
         const UINT *offsets);
-void d3d12_gl_set_index_buffer(struct d3d12_gl_device *, ID3D11Buffer *, DXGI_FORMAT, UINT offset);
-void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *, ID3D11Buffer *const *buffers, const UINT *offsets);
+void d3d12_gl_set_index_buffer(struct d3d12_gl_device *, struct wined3d_buffer *, DXGI_FORMAT, UINT offset);
+void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *, struct wined3d_buffer *const *buffers, const UINT *offsets);
 
 /* A view: a wined3d view and the Direct3D 11 description it is made from. Descriptors, command lists and the view
  * cache hold references to it. It stays in memory, and "resource" with it, as long as wined3d refers to the
@@ -540,7 +558,7 @@ struct gl_view
     IUnknown IUnknown_iface; /* First: a descriptor's object is cast to the view. */
     LONG refcount;
     enum d3d12_gl_view_kind kind;
-    ID3D11Resource *resource;
+    struct wined3d_resource *resource;
     union
     {
         D3D11_SHADER_RESOURCE_VIEW_DESC srv;
@@ -557,7 +575,7 @@ struct gl_view
 };
 /* "desc" is the Direct3D 11 description of the kind. A shader resource view may have a component mapping (four
  * bytes) and a minimum level of detail. */
-HRESULT d3d12_gl_view_create(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *desc,
+HRESULT d3d12_gl_view_create(struct d3d12_gl_device *, enum d3d12_gl_view_kind, struct wined3d_resource *, const void *desc,
         SIZE_T size, const BYTE *mapping, FLOAT min_lod, struct gl_view **);
 static inline void d3d12_gl_view_addref(struct gl_view *view) { if (view) IUnknown_AddRef(&view->IUnknown_iface); }
 static inline void d3d12_gl_view_release(struct gl_view *view) { if (view) IUnknown_Release(&view->IUnknown_iface); }
@@ -578,15 +596,15 @@ void d3d12_gl_clear_depth_stencil(struct d3d12_gl_device *, struct gl_view *, D3
 void d3d12_gl_clear_uav(struct d3d12_gl_device *, struct gl_view *, BOOL uint, const UINT values[4]);
 /* The hidden counter of an unordered access view: any value, and its copy into a buffer. */
 void d3d12_gl_set_uav_counter(struct d3d12_gl_device *, struct gl_view *, UINT value);
-void d3d12_gl_copy_uav_counter(struct d3d12_gl_device *, ID3D11Buffer *, UINT offset, struct gl_view *);
+void d3d12_gl_copy_uav_counter(struct d3d12_gl_device *, struct wined3d_buffer *, UINT offset, struct gl_view *);
 
 /* Reused views (gl_view_cache.c). A view has a component mapping and a minimum level of detail of its own; "desc" is its
  * Direct3D 11 description, every byte of which counts. */
-struct gl_view *d3d12_gl_view_cache_get(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
-        SIZE_T, const BYTE *, FLOAT);
-void d3d12_gl_view_cache_put(struct d3d12_gl_device *, enum d3d12_gl_view_kind, ID3D11Resource *, const void *,
+struct gl_view *d3d12_gl_view_cache_get(struct d3d12_gl_device *, enum d3d12_gl_view_kind, struct wined3d_resource *,
+        const void *, SIZE_T, const BYTE *, FLOAT);
+void d3d12_gl_view_cache_put(struct d3d12_gl_device *, enum d3d12_gl_view_kind, struct wined3d_resource *, const void *,
         SIZE_T, const BYTE *, FLOAT, struct gl_view *);
-void d3d12_gl_view_cache_purge(struct d3d12_gl_device *, ID3D11Resource *);
+void d3d12_gl_view_cache_purge(struct d3d12_gl_device *, struct wined3d_resource *);
 void d3d12_gl_view_cache_destroy(struct d3d12_gl_device *);
 
 /* Queries and command signatures (gl_query.c). */
@@ -680,7 +698,8 @@ HRESULT d3d12_gl_placed_resource_create(struct d3d12_gl_device *, ID3D12Heap *, 
         const D3D12_RESOURCE_DESC *, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE *, REFIID, void **);
 void d3d12_gl_allocation_info(UINT, UINT, const D3D12_RESOURCE_DESC *,
         D3D12_RESOURCE_ALLOCATION_INFO *, D3D12_RESOURCE_ALLOCATION_INFO1 *);
-HRESULT d3d12_gl_texture_acquire(struct d3d12_gl_device *, ID3D12Resource *, ID3D11Texture2D **);
+/* The wined3d texture of a texture, not referenced. */
+struct wined3d_texture *d3d12_gl_resource_texture(ID3D12Resource *);
 HRESULT d3d12_gl_descriptor_heap_validate(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_DESCRIPTOR_HEAP_TYPE);
 HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_SHADER_RESOURCE_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
@@ -710,7 +729,7 @@ HRESULT d3d12_gl_descriptor_read(struct d3d12_gl_device *, D3D12_GPU_DESCRIPTOR_
         struct d3d12_gl_descriptor_value *);
 void d3d12_gl_descriptor_value_cleanup(struct d3d12_gl_descriptor_value *);
 /* Called before each ExecuteCommandLists() executes: the bytes of CPU-visible memory
- * its lists read through Direct3D 11 copies are uploaded once each for the submission,
+ * its lists read through GPU copies are uploaded once each for the submission,
  * when the commands bind them. The program may not write memory the GPU may still
  * read, so it holds still from the call on. */
 void d3d12_gl_sync_upload_heaps(struct d3d12_gl_device *);
@@ -719,10 +738,11 @@ void d3d12_gl_resource_attach_swapchain(ID3D12Resource *, IUnknown *);
 void d3d12_gl_resource_detach_swapchain(ID3D12Resource *);
 void d3d12_gl_resource_hold(ID3D12Resource *);
 void d3d12_gl_resource_drop(ID3D12Resource *);
-HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, ID3D11Buffer **, UINT *);
+HRESULT d3d12_gl_buffer_gpu_copy(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, struct wined3d_buffer **,
+        UINT *);
 HRESULT d3d12_gl_buffer_gpu_copy_range(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64,
-        ID3D11Buffer **, UINT *);
-/* Called after a GPU command wrote "resource" through its Direct3D 11 objects:
+        struct wined3d_buffer **, UINT *);
+/* Called after a GPU command wrote "resource" through its wined3d objects:
  * CPU-visible memory receives the GPU copy's contents and cached GPU buffer
  * contents are dropped. */
 void d3d12_gl_resource_gpu_written(struct d3d12_gl_device *, ID3D12Resource *);

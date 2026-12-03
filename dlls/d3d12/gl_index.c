@@ -756,7 +756,7 @@ struct gl_index_runs
     BOOL reordered;
     struct index_partition partition;
     /* Strips as lists, or lists in the order of their runs; NULL for the draw's own order. */
-    ID3D11Buffer *indices;
+    struct wined3d_buffer *indices;
     /* What the cache counts: these arrays, the partition's and "indices". */
     SIZE_T bytes;
 };
@@ -767,7 +767,7 @@ struct gl_index_cache
     UINT count;
     SIZE_T bytes;
     /* 0, 1, 2..., for draws without an index buffer whose vertex shader reads SV_VertexID. */
-    ID3D11Buffer *identity;
+    struct wined3d_buffer *identity;
     UINT identity_count;
 };
 
@@ -784,7 +784,7 @@ static void partition_cleanup(struct index_partition *partition)
 static void runs_destroy(struct gl_index_runs *runs)
 {
     if (!runs) return;
-    if (runs->indices) ID3D11Buffer_Release(runs->indices);
+    d3d12_gl_buffer_release(runs->indices);
     free(runs->runs);
     free(runs->members);
     free(runs->tuples);
@@ -812,7 +812,7 @@ void d3d12_gl_index_cache_destroy(struct d3d12_gl_device *device)
 {
     if (!device->index_cache) return;
     cache_clear(device->index_cache);
-    if (device->index_cache->identity) ID3D11Buffer_Release(device->index_cache->identity);
+    d3d12_gl_buffer_release(device->index_cache->identity);
     free(device->index_cache);
     device->index_cache = NULL;
 }
@@ -1164,8 +1164,6 @@ static HRESULT vertex_runs_build(struct d3d12_gl_device *device, const struct d3
     BOOL whole = FALSE, keep = regroup || !topology_list_size(draw->topology);
     INT64 vertex, first = 0, last = -1;
     struct assembler assembler;
-    D3D11_BUFFER_DESC desc = {0};
-    D3D11_SUBRESOURCE_DATA data = {0};
     BYTE *indices = NULL;
     UINT64 begin, end;
     HRESULT hr = S_OK;
@@ -1258,12 +1256,9 @@ static HRESULT vertex_runs_build(struct d3d12_gl_device *device, const struct d3
     {
         if (regroup && FAILED(hr = runs_regroup(runs, &primitives, size))) goto done;
         runs->list_vertices = size;
-        desc.ByteWidth = runs->primitive_count * size * sizeof(*primitives);
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
-        desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        data.pSysMem = primitives;
-        hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, &runs->indices);
-        if (SUCCEEDED(hr)) runs->bytes = desc.ByteWidth;
+        hr = d3d12_gl_buffer_create(device, runs->primitive_count * size * sizeof(*primitives), WINED3D_BIND_INDEX_BUFFER,
+                primitives, &runs->indices);
+        if (SUCCEEDED(hr)) runs->bytes = runs->primitive_count * size * sizeof(*primitives);
     }
     runs->bytes += sizeof(*runs) + (SIZE_T)runs->run_capacity * sizeof(*runs->runs)
             + (SIZE_T)runs->member_capacity * sizeof(*runs->members)
@@ -1498,11 +1493,9 @@ void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *draw)
 
 /* Drawing. */
 
-static HRESULT identity_indices(struct d3d12_gl_device *device, UINT count, ID3D11Buffer **out)
+static HRESULT identity_indices(struct d3d12_gl_device *device, UINT count, struct wined3d_buffer **out)
 {
     struct gl_index_cache *cache = cache_get(device);
-    D3D11_SUBRESOURCE_DATA data = {0};
-    D3D11_BUFFER_DESC desc = {0};
     UINT *indices, size, i;
     HRESULT hr;
 
@@ -1514,14 +1507,10 @@ static HRESULT identity_indices(struct d3d12_gl_device *device, UINT count, ID3D
         size = max(size, count);
         if (!(indices = malloc((SIZE_T)size * sizeof(*indices)))) return E_OUTOFMEMORY;
         for (i = 0; i < size; ++i) indices[i] = i;
-        desc.ByteWidth = size * sizeof(*indices);
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
-        desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        data.pSysMem = indices;
-        hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, out);
+        hr = d3d12_gl_buffer_create(device, size * sizeof(*indices), WINED3D_BIND_INDEX_BUFFER, indices, out);
         free(indices);
         if (FAILED(hr)) return hr;
-        if (cache->identity) ID3D11Buffer_Release(cache->identity);
+        d3d12_gl_buffer_release(cache->identity);
         cache->identity = *out;
         cache->identity_count = size;
     }
@@ -1751,7 +1740,7 @@ static HRESULT emission_split(struct emission *e)
 {
     static const D3D12_PRIMITIVE_TOPOLOGY lists[] = {D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_LINELIST,
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
-    ID3D11Buffer *indices = e->runs->indices;
+    struct wined3d_buffer *indices = e->runs->indices;
     HRESULT hr;
 
     if (e->own_indices) return S_OK;

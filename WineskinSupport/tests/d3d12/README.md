@@ -101,8 +101,8 @@ writes invalidate it, and missing data is read back through a staging buffer.
 - The device is created for a minimum feature level of 11_0 only, and
   `CheckFeatureSupport` reports what the frontend does: feature level 11_0,
   shader model 5.1, root signature 1.0, resource binding and heap tier 1, no
-  multisampling, and for each format the uses that both the frontend and the
-  D3D11 device underneath handle. Capability structures it has nothing for are
+  multisampling, and for each format the uses that both the frontend and
+  wined3d handle. Capability structures it has nothing for are
   all zeroes.
 - A placed texture keeps its contents when the same description is placed at the
   same heap offset again. A different description over the range gets new
@@ -110,7 +110,7 @@ writes invalidate it, and missing data is read back through a staging buffer.
 - `ID3D12CommandQueue::Signal` returns at once; a worker thread signals the
   fence when the GPU has finished the work submitted before it. Command list
   execution itself is synchronous with the calling thread.
-- CPU-visible memory bound as a vertex or index buffer is copied to a Direct3D 11
+- CPU-visible memory bound as a vertex or index buffer is copied to a wined3d
   buffer of that memory, each byte at most once per `ExecuteCommandLists()`.
 - A pipeline's constant buffer is filled only when its contents change.
 - A root constant buffer the application leaves unbound and unset root constants

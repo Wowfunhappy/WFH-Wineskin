@@ -453,7 +453,7 @@ static BOOL validate_buffer_desc(D3D11_BUFFER_DESC *desc, D3D_FEATURE_LEVEL feat
 }
 
 static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *device,
-        const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *data)
+        const D3D11_BUFFER_DESC *desc, struct wined3d_buffer *wined3d_buffer, const D3D11_SUBRESOURCE_DATA *data)
 {
     struct wined3d_buffer_desc wined3d_desc;
     HRESULT hr;
@@ -475,7 +475,13 @@ static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *dev
 
     wined3d_mutex_lock();
 
-    if (FAILED(hr = wined3d_buffer_create(device->wined3d_device, &wined3d_desc,
+    if (wined3d_buffer)
+    {
+        wined3d_resource_set_parent(wined3d_buffer_get_resource(wined3d_buffer), buffer, &d3d_buffer_wined3d_parent_ops);
+        wined3d_buffer_incref(wined3d_buffer);
+        buffer->wined3d_buffer = wined3d_buffer;
+    }
+    else if (FAILED(hr = wined3d_buffer_create(device->wined3d_device, &wined3d_desc,
             (const struct wined3d_sub_resource_data *)data, buffer,
             &d3d_buffer_wined3d_parent_ops, &buffer->wined3d_buffer)))
     {
@@ -502,7 +508,7 @@ static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *dev
 }
 
 HRESULT d3d_buffer_create(struct d3d_device *device, const D3D11_BUFFER_DESC *desc,
-        const D3D11_SUBRESOURCE_DATA *data, struct d3d_buffer **buffer)
+        struct wined3d_buffer *wined3d_buffer, const D3D11_SUBRESOURCE_DATA *data, struct d3d_buffer **buffer)
 {
     struct d3d_buffer *object;
     HRESULT hr;
@@ -510,7 +516,7 @@ HRESULT d3d_buffer_create(struct d3d_device *device, const D3D11_BUFFER_DESC *de
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    if (FAILED(hr = d3d_buffer_init(object, device, desc, data)))
+    if (FAILED(hr = d3d_buffer_init(object, device, desc, wined3d_buffer, data)))
     {
         WARN("Failed to initialise buffer, hr %#lx.\n", hr);
         free(object);

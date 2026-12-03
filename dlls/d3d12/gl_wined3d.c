@@ -562,11 +562,71 @@ void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *device)
     d3d12_gl_set_depth_bounds(device, FALSE, 0.0f, 1.0f);
 }
 
-/* Buffer bindings. wined3d refers to the buffers it has bound, which keeps their Direct3D 11 objects in memory. */
+/* Buffers and textures. wined3d refers to those it has bound. They have no parent until D3D11On12 wraps them, which gives them
+ * their Direct3D 11 object as their parent (IWineD3D11Frontend WrapBuffer() and WrapTexture()). */
 
-struct wined3d_buffer *d3d12_gl_wined3d_buffer(struct d3d12_gl_device *device, ID3D11Buffer *buffer)
+static HRESULT buffer_create(struct d3d12_gl_device *device, UINT size, UINT bind_flags, UINT access, const void *data,
+        struct wined3d_buffer **buffer)
 {
-    return buffer ? device->d3d11_frontend->lpVtbl->GetWineD3DBuffer(device->d3d11_frontend, buffer) : NULL;
+    const struct wined3d_sub_resource_data initial = {data};
+    struct wined3d_buffer_desc desc = {0};
+    HRESULT hr;
+
+    desc.byte_width = size;
+    desc.bind_flags = bind_flags;
+    desc.access = access;
+    wined3d_mutex_lock();
+    hr = wined3d_buffer_create(device->wined3d_device, &desc, data ? &initial : NULL, NULL, &gl_wined3d_parent_ops, buffer);
+    wined3d_mutex_unlock();
+    if (FAILED(hr))
+    {
+        WARN("Failed to create a buffer of %#x bytes, bind flags %#x, access %#x, hr %#lx.\n", size, bind_flags, access, hr);
+        *buffer = NULL;
+    }
+    return hr;
+}
+
+HRESULT d3d12_gl_buffer_create(struct d3d12_gl_device *device, UINT size, UINT bind_flags, const void *data,
+        struct wined3d_buffer **buffer)
+{
+    return buffer_create(device, size, bind_flags, WINED3D_RESOURCE_ACCESS_GPU, data, buffer);
+}
+
+HRESULT d3d12_gl_staging_buffer_create(struct d3d12_gl_device *device, UINT size, struct wined3d_buffer **buffer)
+{
+    return buffer_create(device, size, 0, WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R, NULL, buffer);
+}
+
+HRESULT d3d12_gl_texture_create(struct d3d12_gl_device *device, const struct wined3d_resource_desc *desc, UINT layers,
+        UINT levels, UINT flags, struct wined3d_texture **texture)
+{
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    hr = wined3d_texture_create(device->wined3d_device, desc, layers, levels, flags, NULL, NULL, &gl_wined3d_parent_ops,
+            texture);
+    wined3d_mutex_unlock();
+    if (FAILED(hr))
+    {
+        WARN("Failed to create a texture of type %u, format %u, %ux%ux%u, %u layers, %u levels, usage %#x, bind flags %#x, "
+                "access %#x, flags %#x, hr %#lx.\n", desc->resource_type, desc->format, desc->width, desc->height,
+                desc->depth, layers, levels, desc->usage, desc->bind_flags, desc->access, flags, hr);
+        *texture = NULL;
+    }
+    return hr == WINED3DERR_NOTAVAILABLE || hr == WINED3DERR_INVALIDCALL ? E_INVALIDARG : hr;
+}
+
+HRESULT d3d12_gl_texture_create_2d(struct d3d12_gl_device *device, DXGI_FORMAT format, UINT width, UINT height,
+        UINT bind_flags, struct wined3d_texture **texture)
+{
+    struct wined3d_resource_desc desc = {WINED3D_RTYPE_TEXTURE_2D, d3d12_gl_wined3d_format(format)};
+
+    desc.bind_flags = bind_flags;
+    desc.access = WINED3D_RESOURCE_ACCESS_GPU;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = 1;
+    return d3d12_gl_texture_create(device, &desc, 1, 1, 0, texture);
 }
 
 void d3d12_gl_set_constant_buffers(struct d3d12_gl_device *device, enum d3d12_gl_stage stage, UINT start, UINT count,
@@ -585,8 +645,8 @@ void d3d12_gl_set_constant_buffers(struct d3d12_gl_device *device, enum d3d12_gl
     wined3d_device_context_set_constant_buffers(device->wined3d_context, wined3d_stage_type(stage), start, count, states);
 }
 
-void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *device, UINT start, UINT count, ID3D11Buffer *const *buffers,
-        const UINT *strides, const UINT *offsets)
+void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *device, UINT start, UINT count,
+        struct wined3d_buffer *const *buffers, const UINT *strides, const UINT *offsets)
 {
     struct wined3d_stream_state streams[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
     HRESULT hr;
@@ -595,7 +655,7 @@ void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *device, UINT start, UIN
     if (count > ARRAY_SIZE(streams)) return;
     for (i = 0; i < count; ++i)
     {
-        streams[i].buffer = d3d12_gl_wined3d_buffer(device, buffers[i]);
+        streams[i].buffer = buffers[i];
         streams[i].offset = offsets[i];
         streams[i].stride = strides[i];
         streams[i].frequency = 1;
@@ -605,52 +665,48 @@ void d3d12_gl_set_vertex_buffers(struct d3d12_gl_device *device, UINT start, UIN
         WARN("Failed to set vertex buffers %u to %u, hr %#lx.\n", start, start + count, hr);
 }
 
-void d3d12_gl_set_index_buffer(struct d3d12_gl_device *device, ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
+void d3d12_gl_set_index_buffer(struct d3d12_gl_device *device, struct wined3d_buffer *buffer, DXGI_FORMAT format, UINT offset)
 {
     enum wined3d_format_id format_id = format == DXGI_FORMAT_R16_UINT ? WINED3DFMT_R16_UINT
             : format == DXGI_FORMAT_R32_UINT ? WINED3DFMT_R32_UINT : WINED3DFMT_UNKNOWN;
 
     if (buffer && format_id == WINED3DFMT_UNKNOWN) WARN("Index format %u is neither R16_UINT nor R32_UINT.\n", format);
-    wined3d_device_context_set_index_buffer(device->wined3d_context, d3d12_gl_wined3d_buffer(device, buffer), format_id,
-            offset);
+    wined3d_device_context_set_index_buffer(device->wined3d_context, buffer, format_id, offset);
 }
 
-void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *device, ID3D11Buffer *const *buffers, const UINT *offsets)
+void d3d12_gl_set_stream_outputs(struct d3d12_gl_device *device, struct wined3d_buffer *const *buffers, const UINT *offsets)
 {
     struct wined3d_stream_output outputs[WINED3D_MAX_STREAM_OUTPUT_BUFFERS] = {{0}};
     UINT i;
 
     for (i = 0; buffers && i < ARRAY_SIZE(outputs); ++i)
     {
-        outputs[i].buffer = d3d12_gl_wined3d_buffer(device, buffers[i]);
+        outputs[i].buffer = buffers[i];
         outputs[i].offset = offsets[i];
     }
     wined3d_device_context_set_stream_outputs(device->wined3d_context, outputs);
 }
 
-/* Buffer contents. Direct3D 11 buffers are the arguments; only their wined3d buffers are used. */
-
 /* Writes "bytes" bytes at "offset", or the whole buffer (D3D12_GL_WHOLE_BUFFER). */
-void d3d12_gl_buffer_update(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset, UINT bytes, const void *data)
+void d3d12_gl_buffer_update(struct d3d12_gl_device *device, struct wined3d_buffer *buffer, UINT offset, UINT bytes,
+        const void *data)
 {
-    struct wined3d_buffer *wined3d_buffer = d3d12_gl_wined3d_buffer(device, buffer);
     struct wined3d_box box;
 
     if (!bytes) return;
     if (bytes != D3D12_GL_WHOLE_BUFFER) wined3d_box_set(&box, offset, 0, offset + bytes, 1, 0, 1);
-    wined3d_device_context_update_sub_resource(device->wined3d_context, wined3d_buffer_get_resource(wined3d_buffer), 0,
+    wined3d_device_context_update_sub_resource(device->wined3d_context, wined3d_buffer_get_resource(buffer), 0,
             bytes == D3D12_GL_WHOLE_BUFFER ? NULL : &box, data, 0, 0, 0);
 }
 
-void d3d12_gl_buffer_copy(struct d3d12_gl_device *device, ID3D11Buffer *dst, UINT dst_offset, ID3D11Buffer *src, UINT src_offset,
-        UINT bytes)
+void d3d12_gl_buffer_copy(struct d3d12_gl_device *device, struct wined3d_buffer *dst, UINT dst_offset,
+        struct wined3d_buffer *src, UINT src_offset, UINT bytes)
 {
-    struct wined3d_buffer *wined3d_dst = d3d12_gl_wined3d_buffer(device, dst), *wined3d_src = d3d12_gl_wined3d_buffer(device, src);
     struct wined3d_box box;
 
     wined3d_box_set(&box, src_offset, 0, src_offset + bytes, 1, 0, 1);
-    wined3d_device_context_copy_sub_resource_region(device->wined3d_context, wined3d_buffer_get_resource(wined3d_dst), 0,
-            dst_offset, 0, 0, wined3d_buffer_get_resource(wined3d_src), 0, &box, 0);
+    wined3d_device_context_copy_sub_resource_region(device->wined3d_context, wined3d_buffer_get_resource(dst), 0,
+            dst_offset, 0, 0, wined3d_buffer_get_resource(src), 0, &box, 0);
 }
 
 /* Shaders. wined3d counts their references itself. */
@@ -845,70 +901,149 @@ void d3d12_gl_set_shader(struct d3d12_gl_device *device, enum d3d12_gl_stage sta
     wined3d_device_context_set_shader(device->wined3d_context, wined3d_stage_type(stage), shader);
 }
 
-/* Copies, uploads and maps of any resource. Direct3D 11 resources are the arguments; only their wined3d resources are used. */
+/* Formats. The frontend's devices have feature level 11_0 at least. */
 
-static struct wined3d_resource *wined3d_resource_of(struct d3d12_gl_device *device, ID3D11Resource *resource)
+static struct wined3d_adapter *device_adapter(struct d3d12_gl_device *device, struct wined3d_device_creation_parameters *params)
 {
-    return device->d3d11_frontend->lpVtbl->GetWineD3DResource(device->d3d11_frontend, resource);
+    wined3d_device_get_creation_parameters(device->wined3d_device, params);
+    return wined3d_get_adapter(wined3d_device_get_wined3d(device->wined3d_device), params->adapter_idx);
 }
 
-static const struct wined3d_box *wined3d_box_of(const D3D11_BOX *box, struct wined3d_box *out)
+static BOOL multisample_supported(struct wined3d_adapter *adapter, enum wined3d_device_type type,
+        enum wined3d_format_id format, UINT samples, UINT *levels)
+{
+    return wined3d_check_device_multisample_type(adapter, type, format, TRUE, samples, levels) == WINED3D_OK;
+}
+
+UINT d3d12_gl_format_support(struct d3d12_gl_device *device, DXGI_FORMAT format)
+{
+    static const struct
+    {
+        enum wined3d_resource_type type;
+        UINT bind_flags, usage, support;
+    }
+    uses[] =
+    {
+        {WINED3D_RTYPE_BUFFER, WINED3D_BIND_SHADER_RESOURCE, 0, D3D12_FORMAT_SUPPORT1_BUFFER},
+        {WINED3D_RTYPE_BUFFER, WINED3D_BIND_VERTEX_BUFFER, 0, D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER},
+        {WINED3D_RTYPE_BUFFER, WINED3D_BIND_INDEX_BUFFER, 0, D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER},
+        {WINED3D_RTYPE_TEXTURE_1D, WINED3D_BIND_SHADER_RESOURCE, 0, D3D12_FORMAT_SUPPORT1_TEXTURE1D},
+        {WINED3D_RTYPE_TEXTURE_2D, WINED3D_BIND_SHADER_RESOURCE, 0, D3D12_FORMAT_SUPPORT1_TEXTURE2D},
+        {WINED3D_RTYPE_TEXTURE_3D, WINED3D_BIND_SHADER_RESOURCE, 0, D3D12_FORMAT_SUPPORT1_TEXTURE3D},
+        {WINED3D_RTYPE_NONE, WINED3D_BIND_RENDER_TARGET, 0, D3D12_FORMAT_SUPPORT1_RENDER_TARGET},
+        {WINED3D_RTYPE_NONE, WINED3D_BIND_DEPTH_STENCIL, 0, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL},
+        {WINED3D_RTYPE_NONE, WINED3D_BIND_UNORDERED_ACCESS, 0, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW},
+        {WINED3D_RTYPE_TEXTURE_2D, WINED3D_BIND_SHADER_RESOURCE, WINED3DUSAGE_QUERY_WRAPANDMIP, D3D12_FORMAT_SUPPORT1_MIP},
+        {WINED3D_RTYPE_TEXTURE_2D, WINED3D_BIND_RENDER_TARGET, WINED3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING,
+                D3D12_FORMAT_SUPPORT1_BLENDABLE},
+    };
+    enum wined3d_format_id wined3d_format = d3d12_gl_wined3d_format(format);
+    struct wined3d_device_creation_parameters params;
+    struct wined3d_adapter *adapter;
+    UINT support = 0, i;
+    HRESULT hr = S_OK;
+
+    if (wined3d_format == WINED3DFMT_UNKNOWN) return 0;
+    wined3d_mutex_lock();
+    adapter = device_adapter(device, &params);
+    for (i = 0; i < ARRAY_SIZE(uses) && SUCCEEDED(hr); ++i)
+    {
+        hr = wined3d_check_device_format(wined3d_device_get_wined3d(device->wined3d_device), adapter, params.device_type,
+                WINED3DFMT_UNKNOWN, uses[i].usage, uses[i].bind_flags, uses[i].type, wined3d_format);
+        if (hr == WINED3D_OK) support |= uses[i].support;
+        else if (hr == WINED3DERR_NOTAVAILABLE) hr = S_OK;
+    }
+    /* Formats of multisample textures have 4 and 8 samples. */
+    if (SUCCEEDED(hr) && multisample_supported(adapter, params.device_type, wined3d_format, 4, NULL)
+            && multisample_supported(adapter, params.device_type, wined3d_format, 8, NULL))
+        support |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET
+                | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+    wined3d_mutex_unlock();
+    if (FAILED(hr))
+    {
+        WARN("Failed to check format %u, hr %#lx.\n", format, hr);
+        return 0;
+    }
+    if (support & (D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D))
+        support |= D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+                | D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
+    return support;
+}
+
+UINT d3d12_gl_multisample_quality_levels(struct d3d12_gl_device *device, DXGI_FORMAT format, UINT samples)
+{
+    enum wined3d_format_id wined3d_format = d3d12_gl_wined3d_format(format);
+    struct wined3d_device_creation_parameters params;
+    UINT levels = 0;
+    BOOL supported;
+
+    if (wined3d_format == WINED3DFMT_UNKNOWN || samples < 2) return 0;
+    wined3d_mutex_lock();
+    supported = multisample_supported(device_adapter(device, &params), params.device_type, wined3d_format, samples, &levels);
+    wined3d_mutex_unlock();
+    return supported ? levels : 0;
+}
+
+BOOL d3d12_gl_logic_op_supported(struct d3d12_gl_device *device)
+{
+    struct wined3d_caps caps;
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    hr = wined3d_device_get_device_caps(device->wined3d_device, &caps);
+    wined3d_mutex_unlock();
+    return SUCCEEDED(hr) && caps.logic_op;
+}
+
+/* Copies, uploads and maps of any resource. */
+
+static const struct wined3d_box *wined3d_box_of(const D3D12_BOX *box, struct wined3d_box *out)
 {
     if (!box) return NULL;
     wined3d_box_set(out, box->left, box->top, box->right, box->bottom, box->front, box->back);
     return out;
 }
 
-void d3d12_gl_copy_region(struct d3d12_gl_device *device, ID3D11Resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
-        ID3D11Resource *src, UINT src_sub, const D3D11_BOX *box)
+void d3d12_gl_copy_region(struct d3d12_gl_device *device, struct wined3d_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
+        struct wined3d_resource *src, UINT src_sub, const D3D12_BOX *box)
 {
     struct wined3d_box wined3d_box;
 
-    wined3d_device_context_copy_sub_resource_region(device->wined3d_context, wined3d_resource_of(device, dst), dst_sub, x, y, z,
-            wined3d_resource_of(device, src), src_sub, wined3d_box_of(box, &wined3d_box), 0);
+    wined3d_device_context_copy_sub_resource_region(device->wined3d_context, dst, dst_sub, x, y, z, src, src_sub,
+            wined3d_box_of(box, &wined3d_box), 0);
 }
 
-void d3d12_gl_copy_whole(struct d3d12_gl_device *device, ID3D11Resource *dst, ID3D11Resource *src)
+void d3d12_gl_copy_whole(struct d3d12_gl_device *device, struct wined3d_resource *dst, struct wined3d_resource *src)
 {
-    wined3d_device_context_copy_resource(device->wined3d_context, wined3d_resource_of(device, dst), wined3d_resource_of(device, src));
+    wined3d_device_context_copy_resource(device->wined3d_context, dst, src);
 }
 
-void d3d12_gl_resolve(struct d3d12_gl_device *device, ID3D11Resource *dst, UINT dst_sub, ID3D11Resource *src, UINT src_sub,
-        DXGI_FORMAT format)
+void d3d12_gl_resolve(struct d3d12_gl_device *device, struct wined3d_resource *dst, UINT dst_sub, struct wined3d_resource *src,
+        UINT src_sub, DXGI_FORMAT format)
 {
-    wined3d_device_context_resolve_sub_resource(device->wined3d_context, wined3d_resource_of(device, dst), dst_sub,
-            wined3d_resource_of(device, src), src_sub, WINED3D_BLT_RAW, d3d12_gl_wined3d_format(format));
+    wined3d_device_context_resolve_sub_resource(device->wined3d_context, dst, dst_sub, src, src_sub, WINED3D_BLT_RAW,
+            d3d12_gl_wined3d_format(format));
 }
 
-void d3d12_gl_update_texture(struct d3d12_gl_device *device, ID3D11Resource *resource, UINT sub, const D3D11_BOX *box,
+void d3d12_gl_update_texture(struct d3d12_gl_device *device, struct wined3d_resource *resource, UINT sub, const D3D12_BOX *box,
         const void *data, UINT64 row_pitch, UINT64 slice_pitch)
 {
     struct wined3d_box wined3d_box;
 
-    wined3d_device_context_update_sub_resource(device->wined3d_context, wined3d_resource_of(device, resource), sub,
-            wined3d_box_of(box, &wined3d_box), data, row_pitch, slice_pitch, 0);
+    wined3d_device_context_update_sub_resource(device->wined3d_context, resource, sub, wined3d_box_of(box, &wined3d_box), data,
+            row_pitch, slice_pitch, 0);
 }
 
-/* Reads a staging resource. */
-HRESULT d3d12_gl_map_read(struct d3d12_gl_device *device, ID3D11Resource *resource, UINT sub, D3D11_MAPPED_SUBRESOURCE *mapped)
+HRESULT d3d12_gl_map_read(struct d3d12_gl_device *device, struct wined3d_resource *resource, UINT sub,
+        struct wined3d_map_desc *mapped)
 {
-    struct wined3d_map_desc desc;
-    HRESULT hr;
-
     memset(mapped, 0, sizeof(*mapped));
-    if (SUCCEEDED(hr = wined3d_device_context_map(device->wined3d_context, wined3d_resource_of(device, resource), sub, &desc, NULL,
-            WINED3D_MAP_READ)))
-    {
-        mapped->pData = desc.data;
-        mapped->RowPitch = desc.row_pitch;
-        mapped->DepthPitch = desc.slice_pitch;
-    }
-    return hr;
+    return wined3d_device_context_map(device->wined3d_context, resource, sub, mapped, NULL, WINED3D_MAP_READ);
 }
 
-void d3d12_gl_unmap(struct d3d12_gl_device *device, ID3D11Resource *resource, UINT sub)
+void d3d12_gl_unmap(struct d3d12_gl_device *device, struct wined3d_resource *resource, UINT sub)
 {
-    wined3d_device_context_unmap(device->wined3d_context, wined3d_resource_of(device, resource), sub);
+    wined3d_device_context_unmap(device->wined3d_context, resource, sub);
 }
 
 void d3d12_gl_flush(struct d3d12_gl_device *device)
@@ -957,9 +1092,9 @@ void d3d12_gl_draw_indexed(struct d3d12_gl_device *device, UINT count, UINT inst
     if (instances) wined3d_device_context_draw_indexed(device->wined3d_context, base_vertex, start, count, start_instance, instances);
 }
 
-void d3d12_gl_draw_indirect(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset, BOOL indexed)
+void d3d12_gl_draw_indirect(struct d3d12_gl_device *device, struct wined3d_buffer *buffer, UINT offset, BOOL indexed)
 {
-    wined3d_device_context_draw_indirect(device->wined3d_context, d3d12_gl_wined3d_buffer(device, buffer), offset, indexed);
+    wined3d_device_context_draw_indirect(device->wined3d_context, buffer, offset, indexed);
 }
 
 void d3d12_gl_dispatch(struct d3d12_gl_device *device, UINT x, UINT y, UINT z)
@@ -967,9 +1102,9 @@ void d3d12_gl_dispatch(struct d3d12_gl_device *device, UINT x, UINT y, UINT z)
     wined3d_device_context_dispatch(device->wined3d_context, x, y, z);
 }
 
-void d3d12_gl_dispatch_indirect(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset)
+void d3d12_gl_dispatch_indirect(struct d3d12_gl_device *device, struct wined3d_buffer *buffer, UINT offset)
 {
-    wined3d_device_context_dispatch_indirect(device->wined3d_context, d3d12_gl_wined3d_buffer(device, buffer), offset);
+    wined3d_device_context_dispatch_indirect(device->wined3d_context, buffer, offset);
 }
 
 /* Views. The wined3d view is the one reference a view has on its resource. */
@@ -1208,12 +1343,11 @@ static enum wined3d_resource_type view_desc_uav(const D3D11_UNORDERED_ACCESS_VIE
     }
 }
 
-HRESULT d3d12_gl_view_create(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, ID3D11Resource *resource,
+HRESULT d3d12_gl_view_create(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, struct wined3d_resource *resource,
         const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod, struct gl_view **out)
 {
     enum wined3d_resource_type type = WINED3D_RTYPE_NONE;
     struct wined3d_resource_desc resource_desc;
-    struct wined3d_resource *wined3d_resource;
     struct wined3d_view_desc view_desc;
     struct gl_view *view;
     HRESULT hr = S_OK;
@@ -1233,8 +1367,7 @@ HRESULT d3d12_gl_view_create(struct d3d12_gl_device *device, enum d3d12_gl_view_
         case D3D12_GL_VIEW_RTV: type = view_desc_rtv(&view->desc.rtv, &view_desc); break;
         case D3D12_GL_VIEW_DSV: type = view_desc_dsv(&view->desc.dsv, &view_desc); break;
     }
-    wined3d_resource = device->d3d11_frontend->lpVtbl->GetWineD3DResource(device->d3d11_frontend, resource);
-    wined3d_resource_get_desc(wined3d_resource, &resource_desc);
+    wined3d_resource_get_desc(resource, &resource_desc);
     if (type == WINED3D_RTYPE_NONE || type != resource_desc.resource_type)
     {
         WARN("A view of kind %u and resource type %u is not of resource type %u.\n", kind, type,
@@ -1250,18 +1383,18 @@ HRESULT d3d12_gl_view_create(struct d3d12_gl_device *device, enum d3d12_gl_view_
     switch (kind)
     {
         case D3D12_GL_VIEW_SRV:
-            hr = wined3d_shader_resource_view_create(&view_desc, wined3d_resource, view, &gl_view_wined3d_parent_ops,
+            hr = wined3d_shader_resource_view_create(&view_desc, resource, view, &gl_view_wined3d_parent_ops,
                     &view->wined3d.srv);
             if (SUCCEEDED(hr) && mapping) wined3d_shader_resource_view_set_component_mapping(view->wined3d.srv, mapping);
             if (SUCCEEDED(hr) && min_lod > 0.0f) wined3d_shader_resource_view_set_min_lod(view->wined3d.srv, min_lod);
             break;
         case D3D12_GL_VIEW_UAV:
-            hr = wined3d_unordered_access_view_create(&view_desc, wined3d_resource, view, &gl_view_wined3d_parent_ops,
+            hr = wined3d_unordered_access_view_create(&view_desc, resource, view, &gl_view_wined3d_parent_ops,
                     &view->wined3d.uav);
             break;
         case D3D12_GL_VIEW_RTV:
         case D3D12_GL_VIEW_DSV:
-            hr = wined3d_rendertarget_view_create(&view_desc, wined3d_resource, view, &gl_view_wined3d_parent_ops,
+            hr = wined3d_rendertarget_view_create(&view_desc, resource, view, &gl_view_wined3d_parent_ops,
                     &view->wined3d.rtv);
             break;
     }
@@ -1382,8 +1515,8 @@ void d3d12_gl_set_uav_counter(struct d3d12_gl_device *device, struct gl_view *vi
     wined3d_device_context_set_uav_counter(device->wined3d_context, view->wined3d.uav, value);
 }
 
-void d3d12_gl_copy_uav_counter(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT offset, struct gl_view *view)
+void d3d12_gl_copy_uav_counter(struct d3d12_gl_device *device, struct wined3d_buffer *buffer, UINT offset,
+        struct gl_view *view)
 {
-    wined3d_device_context_copy_uav_counter(device->wined3d_context,
-            device->d3d11_frontend->lpVtbl->GetWineD3DBuffer(device->d3d11_frontend, buffer), offset, view->wined3d.uav);
+    wined3d_device_context_copy_uav_counter(device->wined3d_context, buffer, offset, view->wined3d.uav);
 }

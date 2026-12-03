@@ -438,7 +438,7 @@ HRESULT d3d_device_create_dxgi_resource(IUnknown *device, struct wined3d_resourc
 }
 
 HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DESC *desc,
-        const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture1d **out)
+        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture1d **out)
 {
     struct wined3d_resource_desc wined3d_desc;
     struct d3d_texture1d *texture;
@@ -454,7 +454,6 @@ HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DE
     texture->ID3D10Texture1D_iface.lpVtbl = &d3d10_texture1d_vtbl;
     texture->refcount = 1;
     texture->desc = *desc;
-    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_PRIVATE;
     levels = desc->MipLevels ? desc->MipLevels : wined3d_log2i(desc->Width) + 1;
     texture->desc.MipLevels = levels;
 
@@ -475,7 +474,14 @@ HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DE
         flags |= WINED3D_TEXTURE_CREATE_GET_DC;
 
     wined3d_mutex_lock();
-    if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
+    if (wined3d_texture)
+    {
+        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
+                texture, &d3d_texture1d_wined3d_parent_ops);
+        wined3d_texture_incref(wined3d_texture);
+        texture->wined3d_texture = wined3d_texture;
+    }
+    else if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
             desc->ArraySize, levels, flags, (struct wined3d_sub_resource_data *)data,
             texture, &d3d_texture1d_wined3d_parent_ops, &texture->wined3d_texture)))
     {
@@ -982,7 +988,6 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
-    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_PRIVATE;
 
     if (wined3d_texture)
     {
@@ -1016,8 +1021,6 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
 
         if (desc->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
             flags |= WINED3D_TEXTURE_CREATE_GET_DC;
-        if (desc->MiscFlags & D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS)
-            flags |= WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS;
 
         if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
                 desc->ArraySize, levels, flags, (struct wined3d_sub_resource_data *)data,
@@ -1443,11 +1446,10 @@ static const struct wined3d_parent_ops d3d_texture3d_wined3d_parent_ops =
 };
 
 static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_device *device,
-        const D3D11_TEXTURE3D_DESC *desc, const D3D11_SUBRESOURCE_DATA *data)
+        const D3D11_TEXTURE3D_DESC *desc, struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data)
 {
     struct wined3d_resource_desc wined3d_desc;
     unsigned int levels;
-    DWORD flags = 0;
     HRESULT hr;
 
     if (desc->MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS
@@ -1463,7 +1465,6 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
-    texture->desc.MiscFlags &= ~D3D11_RESOURCE_MISC_WINE_PRIVATE;
 
     wined3d_desc.resource_type = WINED3D_RTYPE_TEXTURE_3D;
     wined3d_desc.format = wined3dformat_from_dxgi_format(desc->Format);
@@ -1479,11 +1480,16 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
     wined3d_desc.size = 0;
 
     levels = desc->MipLevels ? desc->MipLevels : wined3d_log2i(max(max(desc->Width, desc->Height), desc->Depth)) + 1;
-    if (desc->MiscFlags & D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS)
-        flags |= WINED3D_TEXTURE_CREATE_WINESKIN_SRGB_VIEWS;
 
-    if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
-            1, levels, flags, (struct wined3d_sub_resource_data *)data, texture,
+    if (wined3d_texture)
+    {
+        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
+                texture, &d3d_texture3d_wined3d_parent_ops);
+        wined3d_texture_incref(wined3d_texture);
+        texture->wined3d_texture = wined3d_texture;
+    }
+    else if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
+            1, levels, 0, (struct wined3d_sub_resource_data *)data, texture,
             &d3d_texture3d_wined3d_parent_ops, &texture->wined3d_texture)))
     {
         WARN("Failed to create wined3d texture, hr %#lx.\n", hr);
@@ -1512,7 +1518,7 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
 }
 
 HRESULT d3d_texture3d_create(struct d3d_device *device, const D3D11_TEXTURE3D_DESC *desc,
-        const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture3d **texture)
+        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture3d **texture)
 {
     struct d3d_texture3d *object;
     HRESULT hr;
@@ -1520,7 +1526,7 @@ HRESULT d3d_texture3d_create(struct d3d_device *device, const D3D11_TEXTURE3D_DE
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    if (FAILED(hr = d3d_texture3d_init(object, device, desc, data)))
+    if (FAILED(hr = d3d_texture3d_init(object, device, desc, wined3d_texture, data)))
     {
         WARN("Failed to initialise texture, hr %#lx.\n", hr);
         free(object);

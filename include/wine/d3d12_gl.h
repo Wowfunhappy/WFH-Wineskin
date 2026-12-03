@@ -4,24 +4,19 @@
 
 #include "d3d11on12.h"
 
-/* Misc flags of textures the frontend creates through IWineD3D11Frontend::CreateTexture(); Direct3D 11's own
- * entry points reject them. UNALIGNED_BLOCKS: block-compressed levels of any size. SRGB_VIEWS: storage that
- * views of the format and of its sRGB counterpart both read and write as their formats say. */
-#define D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS 0x80000000u
-#define D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS       0x40000000u
-#define D3D11_RESOURCE_MISC_WINE_PRIVATE (D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS | D3D11_RESOURCE_MISC_WINE_SRGB_VIEWS)
-
+/* Private data of a Direct3D 11 texture whose views can be of its format's sRGB counterpart (a BOOL). */
 static const GUID GUID_WineD3D12GLViewCasting =
         {0xe07b9e8c, 0xaf45, 0x4e2f, {0xb5, 0x36, 0x15, 0x93, 0x6f, 0x75, 0x73, 0x92}};
 
 /* What Direct3D 11 offers the frontend alone, through QueryInterface() of the Direct3D 11 device. */
 static const GUID IID_IWineD3D11Frontend =
-        {0x6fa00ff0, 0x50db, 0x40fc, {0xa0, 0x0c, 0x85, 0xe1, 0x40, 0x4b, 0x9a, 0x28}};
+        {0x2d3c7b16, 0x9e41, 0x4d0a, {0x8f, 0x63, 0x1b, 0x70, 0xc5, 0x2e, 0x94, 0xd7}};
 
 struct wined3d_buffer;
 struct wined3d_device;
 struct wined3d_device_context;
 struct wined3d_resource;
+struct wined3d_texture;
 
 typedef struct IWineD3D11Frontend IWineD3D11Frontend;
 typedef struct IWineD3D11FrontendVtbl
@@ -29,10 +24,6 @@ typedef struct IWineD3D11FrontendVtbl
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWineD3D11Frontend *iface, REFIID iid, void **out);
     ULONG (STDMETHODCALLTYPE *AddRef)(IWineD3D11Frontend *iface);
     ULONG (STDMETHODCALLTYPE *Release)(IWineD3D11Frontend *iface);
-    /* A texture of "dimension" described by "desc" (a D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC or
-     * D3D11_TEXTURE3D_DESC), whose MiscFlags may hold D3D11_RESOURCE_MISC_WINE_* flags. */
-    HRESULT (STDMETHODCALLTYPE *CreateTexture)(IWineD3D11Frontend *iface, D3D11_RESOURCE_DIMENSION dimension,
-            const void *desc, const D3D11_SUBRESOURCE_DATA *data, ID3D11Resource **texture);
     /* Whether wined3d tests depth bounds (wined3d_device_context_apply_depth_bounds()). */
     BOOL (STDMETHODCALLTYPE *DepthBoundsSupported)(IWineD3D11Frontend *iface);
     /* The Direct3D 12 device ID3D11On12Device::GetD3D12Device() gives, not referenced; NULL once it is
@@ -44,11 +35,17 @@ typedef struct IWineD3D11FrontendVtbl
     /* The wined3d device, and its immediate context, under the Direct3D 11 device; neither is referenced. */
     void (STDMETHODCALLTYPE *GetWineD3DDevice)(IWineD3D11Frontend *iface, struct wined3d_device **device,
             struct wined3d_device_context **context);
-    /* The wined3d resource of a Direct3D 11 resource of the device, and the wined3d buffer of a buffer, not
-     * referenced. Either one keeps the Direct3D 11 object in memory. */
+    /* The wined3d resource of a Direct3D 11 resource of the device (a swapchain's back buffer), not referenced.
+     * It keeps the Direct3D 11 object in memory. */
     struct wined3d_resource *(STDMETHODCALLTYPE *GetWineD3DResource)(IWineD3D11Frontend *iface,
             ID3D11Resource *resource);
-    struct wined3d_buffer *(STDMETHODCALLTYPE *GetWineD3DBuffer)(IWineD3D11Frontend *iface, ID3D11Buffer *buffer);
+    /* The Direct3D 11 object of a wined3d buffer or texture of the frontend, referenced for the caller. The first call for one
+     * makes the object, described by "desc" (a D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC or D3D11_TEXTURE3D_DESC for a
+     * texture of "dimension"); it is the wined3d object's parent and stays in memory as long as that. */
+    HRESULT (STDMETHODCALLTYPE *WrapBuffer)(IWineD3D11Frontend *iface, const D3D11_BUFFER_DESC *desc,
+            struct wined3d_buffer *buffer, ID3D11Resource **resource);
+    HRESULT (STDMETHODCALLTYPE *WrapTexture)(IWineD3D11Frontend *iface, D3D11_RESOURCE_DIMENSION dimension,
+            const void *desc, struct wined3d_texture *texture, ID3D11Resource **resource);
 } IWineD3D11FrontendVtbl;
 struct IWineD3D11Frontend
 {

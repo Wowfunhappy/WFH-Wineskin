@@ -56,14 +56,16 @@ static UINT half_to_byte(USHORT h)
     return value >= 1.0f ? 255 : (UINT)(value * 255.0f + 0.5f);
 }
 
-static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
+static void swapchain_dump(struct gl_swapchain *chain, struct wined3d_texture *source)
 {
+    const DXGI_SWAP_CHAIN_DESC1 *desc = &chain->desc;
     char directory[MAX_PATH], path[MAX_PATH];
     BITMAPFILEHEADER file_header = {0};
     BITMAPINFOHEADER info = {0};
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    D3D11_TEXTURE2D_DESC desc;
-    ID3D11Texture2D *staging;
+    struct wined3d_resource_desc staging_desc;
+    struct wined3d_texture *staging;
+    struct wined3d_resource *target;
+    struct wined3d_map_desc mapped;
     DWORD length, written;
     UINT x, y, *row;
     HANDLE file;
@@ -72,20 +74,20 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
     if (!length || length >= sizeof(directory) - 20) return;
     snprintf(path, sizeof(path), "%s\\trigger", directory);
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
-    ID3D11Texture2D_GetDesc(source, &desc);
-    WARN("Writing %s\\present.bmp from a %ux%u back buffer of format %#x.\n", directory, desc.Width, desc.Height,
-            desc.Format);
-    desc.MipLevels = desc.ArraySize = 1;
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = desc.MiscFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(ID3D11Device_CreateTexture2D(chain->device->d3d11_device, &desc, NULL, &staging)))
+    WARN("Writing %s\\present.bmp from a %ux%u back buffer of format %#x.\n", directory, desc->Width, desc->Height,
+            desc->Format);
+    wined3d_resource_get_desc(wined3d_texture_get_resource(source), &staging_desc);
+    staging_desc.bind_flags = 0;
+    staging_desc.size = 0;
+    staging_desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R;
+    if (FAILED(d3d12_gl_texture_create(chain->device, &staging_desc, 1, 1, 0, &staging)))
     {
         DeleteFileA(path);
         return;
     }
-    d3d12_gl_copy_whole(chain->device, (ID3D11Resource *)staging, (ID3D11Resource *)source);
-    if (SUCCEEDED(d3d12_gl_map_read(chain->device, (ID3D11Resource *)staging, 0, &mapped)) && (row = malloc(desc.Width * 4)))
+    target = wined3d_texture_get_resource(staging);
+    d3d12_gl_copy_whole(chain->device, target, wined3d_texture_get_resource(source));
+    if (SUCCEEDED(d3d12_gl_map_read(chain->device, target, 0, &mapped)) && (row = malloc(desc->Width * 4)))
     {
         snprintf(path, sizeof(path), "%s\\present.bmp", directory);
         file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -93,30 +95,30 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
         {
             file_header.bfType = 0x4d42;
             file_header.bfOffBits = sizeof(file_header) + sizeof(info);
-            file_header.bfSize = file_header.bfOffBits + desc.Width * desc.Height * 4;
+            file_header.bfSize = file_header.bfOffBits + desc->Width * desc->Height * 4;
             info.biSize = sizeof(info);
-            info.biWidth = desc.Width;
-            info.biHeight = -(LONG)desc.Height;
+            info.biWidth = desc->Width;
+            info.biHeight = -(LONG)desc->Height;
             info.biPlanes = 1;
             info.biBitCount = 32;
             WriteFile(file, &file_header, sizeof(file_header), &written, NULL);
             WriteFile(file, &info, sizeof(info), &written, NULL);
-            for (y = 0; y < desc.Height; ++y)
+            for (y = 0; y < desc->Height; ++y)
             {
-                const UINT *texels = (const UINT *)((const BYTE *)mapped.pData + (SIZE_T)y * mapped.RowPitch);
-                for (x = 0; x < desc.Width; ++x)
+                const UINT *texels = (const UINT *)((const BYTE *)mapped.data + (SIZE_T)y * mapped.row_pitch);
+                for (x = 0; x < desc->Width; ++x)
                 {
                     UINT t = texels[x], r, g, b;
-                    if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    if (desc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
                     {
                         const USHORT *half = (const USHORT *)texels + x * 4;
                         r = half_to_byte(half[0]); g = half_to_byte(half[1]); b = half_to_byte(half[2]);
                     }
-                    else if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+                    else if (desc->Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                     {
                         r = (t & 0x3ff) >> 2; g = ((t >> 10) & 0x3ff) >> 2; b = ((t >> 20) & 0x3ff) >> 2;
                     }
-                    else if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+                    else if (desc->Format == DXGI_FORMAT_B8G8R8A8_UNORM)
                     {
                         b = t & 0xff; g = (t >> 8) & 0xff; r = (t >> 16) & 0xff;
                     }
@@ -126,14 +128,14 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
                     }
                     row[x] = b | (g << 8) | (r << 16) | 0xff000000;
                 }
-                WriteFile(file, row, desc.Width * 4, &written, NULL);
+                WriteFile(file, row, desc->Width * 4, &written, NULL);
             }
             CloseHandle(file);
         }
         free(row);
-        d3d12_gl_unmap(chain->device, (ID3D11Resource *)staging, 0);
+        d3d12_gl_unmap(chain->device, target, 0);
     }
-    ID3D11Texture2D_Release(staging);
+    wined3d_texture_decref(staging);
     /* The trigger goes once the picture is complete. */
     snprintf(path, sizeof(path), "%s\\trigger", directory);
     DeleteFileA(path);
@@ -142,7 +144,8 @@ static void swapchain_dump(struct gl_swapchain *chain, ID3D11Texture2D *source)
 static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)iface;
-    ID3D11Texture2D *src = NULL, *dst = NULL;
+    struct wined3d_texture *src;
+    ID3D11Resource *dst = NULL;
     LONGLONG present_start;
     HRESULT hr;
     BOOL fullscreen;
@@ -164,9 +167,11 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
     if (FAILED(hr)) goto done;
     if (!(flags & DXGI_PRESENT_TEST))
     {
-        if (FAILED(hr = d3d12_gl_texture_acquire(chain->device, chain->buffers[chain->current], &src))) goto done;
-        if (FAILED(hr = IDXGISwapChain3_GetBuffer(chain->native, 0, &IID_ID3D11Texture2D, (void **)&dst))) goto done;
-        d3d12_gl_copy_whole(chain->device, (ID3D11Resource *)dst, (ID3D11Resource *)src);
+        src = d3d12_gl_resource_texture(chain->buffers[chain->current]);
+        /* DXGI's swapchain is one of the Direct3D 11 device, and so is its buffer. */
+        if (FAILED(hr = IDXGISwapChain3_GetBuffer(chain->native, 0, &IID_ID3D11Resource, (void **)&dst))) goto done;
+        d3d12_gl_copy_whole(chain->device, chain->device->d3d11_frontend->lpVtbl->GetWineD3DResource(
+                chain->device->d3d11_frontend, dst), wined3d_texture_get_resource(src));
         swapchain_dump(chain, src);
         if (FAILED(hr = ID3D11Device_GetDeviceRemovedReason(chain->device->d3d11_device)))
         {
@@ -182,8 +187,7 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
     else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG)
         d3d12_gl_device_mark_removed(chain->device, hr);
 done:
-    if (dst) ID3D11Texture2D_Release(dst);
-    if (src) ID3D11Texture2D_Release(src);
+    if (dst) ID3D11Resource_Release(dst);
     d3d12_gl_device_unlock(chain->device);
     return hr;
 }

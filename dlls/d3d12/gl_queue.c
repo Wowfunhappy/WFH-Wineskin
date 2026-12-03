@@ -682,13 +682,13 @@ struct general_exec
     UINT rtv_count;
     struct gl_vertex_binding vertex_buffers[32];
     struct gl_index_binding index_buffer;
-    /* The Direct3D 11 index buffer bound, the offset and format it is bound with, and its view's size. */
-    ID3D11Buffer *index_d3d11;
-    UINT index_d3d11_offset, index_d3d11_size;
-    DXGI_FORMAT index_d3d11_format;
+    /* The wined3d index buffer bound, the offset and format it is bound with, and its view's size. */
+    struct wined3d_buffer *index_bound;
+    UINT index_bound_offset, index_bound_size;
+    DXGI_FORMAT index_bound_format;
     /* Where an indexed draw from GPU arguments reads its indices from when the index buffer is bound at an
      * offset (general_indirect_gpu()). */
-    ID3D11Buffer *index_scratch;
+    struct wined3d_buffer *index_scratch;
     UINT index_scratch_size;
     FLOAT blend_factor[4];
     UINT stencil_ref;
@@ -807,7 +807,7 @@ static UINT topology_vertices(D3D12_PRIMITIVE_TOPOLOGY topology)
     }
 }
 
-/* Stream output: Direct3D 11 writes from the offset each buffer's filled size gives, and after the draw
+/* Stream output: wined3d writes from the offset each buffer's filled size gives, and after the draw
  * the primitives each stream wrote move the filled sizes on, as D3D12 keeps them in GPU memory. */
 struct so_draw
 {
@@ -818,7 +818,7 @@ struct so_draw
 
 static HRESULT so_begin(struct general_exec *e, struct so_draw *so)
 {
-    ID3D11Buffer *buffers[D3D12_SO_BUFFER_SLOT_COUNT] = {NULL};
+    struct wined3d_buffer *buffers[D3D12_SO_BUFFER_SLOT_COUNT] = {NULL};
     UINT offsets[D3D12_SO_BUFFER_SLOT_COUNT] = {0}, i;
     HRESULT hr = S_OK;
 
@@ -836,11 +836,11 @@ static HRESULT so_begin(struct general_exec *e, struct so_draw *so)
         if (FAILED(hr = d3d12_gl_buffer_reference_acquire(e->device, view->BufferLocation, &reference))) break;
         if ((buffers[i] = reference.buffer))
         {
-            ID3D11Buffer_AddRef(buffers[i]);
+            wined3d_buffer_incref(buffers[i]);
             offsets[i] = (UINT)(reference.offset + so->filled[i]);
             so->active = TRUE;
         }
-        else WARN("Stream-output buffer %u has no Direct3D 11 buffer.\n", i);
+        else WARN("Stream-output buffer %u has no GPU buffer.\n", i);
         d3d12_gl_buffer_reference_release(&reference);
     }
     if (SUCCEEDED(hr) && so->active)
@@ -853,7 +853,7 @@ static HRESULT so_begin(struct general_exec *e, struct so_draw *so)
         }
         d3d12_gl_set_stream_outputs(e->device, buffers, offsets);
     }
-    for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT; ++i) if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
+    for (i = 0; i < D3D12_SO_BUFFER_SLOT_COUNT; ++i) d3d12_gl_buffer_release(buffers[i]);
     return hr;
 }
 
@@ -934,7 +934,7 @@ static HRESULT general_select(struct general_exec *e, BOOL compute, struct d3d12
 
 /* A draw with the given arguments, or with those at "indirect_offset" in "indirect" when that buffer is given. */
 static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UINT instances, UINT start,
-        INT base_vertex, UINT start_instance, ID3D11Buffer *indirect, UINT indirect_offset)
+        INT base_vertex, UINT start_instance, struct wined3d_buffer *indirect, UINT indirect_offset)
 {
     struct d3d12_gl_index_draw draw = {indexed, count, instances, start, start_instance, base_vertex, e->topology,
             e->vertex_buffers, &e->index_buffer};
@@ -960,15 +960,14 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
     {
         if (!e->dummy_rtv)
         {
-            D3D11_TEXTURE2D_DESC desc = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
-                    D3D11_BIND_RENDER_TARGET};
             D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
-            ID3D11Texture2D *texture;
-            if (SUCCEEDED(ID3D11Device_CreateTexture2D(e->device->d3d11_device, &desc, NULL, &texture)))
+            struct wined3d_texture *texture;
+            if (SUCCEEDED(d3d12_gl_texture_create_2d(e->device, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1,
+                    WINED3D_BIND_RENDER_TARGET, &texture)))
             {
-                d3d12_gl_view_create(e->device, D3D12_GL_VIEW_RTV, (ID3D11Resource *)texture, &rtv_desc,
+                d3d12_gl_view_create(e->device, D3D12_GL_VIEW_RTV, wined3d_texture_get_resource(texture), &rtv_desc,
                         sizeof(rtv_desc), NULL, 0.0f, &e->dummy_rtv);
-                ID3D11Texture2D_Release(texture);
+                wined3d_texture_decref(texture);
             }
         }
         if (e->dummy_rtv)
@@ -1021,7 +1020,7 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
 
 /* A dispatch of the given thread groups, or of those at "indirect_offset" in "indirect" when that buffer is
  * given. */
-static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z, ID3D11Buffer *indirect,
+static HRESULT general_dispatch(struct general_exec *e, UINT x, UINT y, UINT z, struct wined3d_buffer *indirect,
         UINT indirect_offset)
 {
     struct d3d12_gl_general_pipeline *pipeline;
@@ -1093,27 +1092,25 @@ static BOOL general_pipeline_draws_indirect(const struct d3d12_gl_general_pipeli
  * index buffer is bound at. */
 static HRESULT general_index_scratch_bind(struct general_exec *e)
 {
-    D3D11_BOX box = {e->index_d3d11_offset, 0, 0, e->index_d3d11_offset + e->index_d3d11_size, 1, 1};
-    D3D11_BUFFER_DESC desc;
+    struct wined3d_resource_desc desc;
+    UINT size, scratch_size;
     HRESULT hr;
 
-    ID3D11Buffer_GetDesc(e->index_d3d11, &desc);
-    if (!e->index_d3d11_size || e->index_d3d11_offset >= desc.ByteWidth) return E_INVALIDARG;
-    box.right = min(box.right, desc.ByteWidth);
-    if (e->index_scratch_size < box.right - box.left)
+    d3d12_gl_buffer_desc(e->index_bound, &desc);
+    if (!e->index_bound_size || e->index_bound_offset >= desc.size) return E_INVALIDARG;
+    size = min(e->index_bound_size, desc.size - e->index_bound_offset);
+    if (e->index_scratch_size < size)
     {
-        if (e->index_scratch) ID3D11Buffer_Release(e->index_scratch);
+        d3d12_gl_buffer_release(e->index_scratch);
         e->index_scratch = NULL;
         e->index_scratch_size = 0;
-        memset(&desc, 0, sizeof(desc));
-        desc.ByteWidth = (box.right - box.left + 255) & ~255u;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-        if (FAILED(hr = ID3D11Device_CreateBuffer(e->device->d3d11_device, &desc, NULL, &e->index_scratch))) return hr;
-        e->index_scratch_size = desc.ByteWidth;
+        scratch_size = (size + 255) & ~255u;
+        if (FAILED(hr = d3d12_gl_buffer_create(e->device, scratch_size, WINED3D_BIND_INDEX_BUFFER, NULL, &e->index_scratch)))
+            return hr;
+        e->index_scratch_size = scratch_size;
     }
-    d3d12_gl_buffer_copy(e->device, e->index_scratch, 0, e->index_d3d11, box.left, box.right - box.left);
-    d3d12_gl_set_index_buffer(e->device, e->index_scratch, e->index_d3d11_format, 0);
+    d3d12_gl_buffer_copy(e->device, e->index_scratch, 0, e->index_bound, e->index_bound_offset, size);
+    d3d12_gl_set_index_buffer(e->device, e->index_scratch, e->index_bound_format, 0);
     return S_OK;
 }
 
@@ -1128,7 +1125,7 @@ static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command
     struct d3d12_gl_buffer_reference reference = {0};
     UINT count = command->u.indirect.max_count, size, i;
     BOOL scratch = FALSE;
-    D3D11_BUFFER_DESC desc;
+    struct wined3d_resource_desc desc;
     UINT64 extent;
 
     if (signature->NumArgumentDescs != 1 || command->u.indirect.count) return FALSE;
@@ -1142,9 +1139,9 @@ static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command
             size = sizeof(D3D12_DRAW_ARGUMENTS);
             break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
-            if (!general_pipeline_draws_indirect(e->general) || !e->index_d3d11) return FALSE;
+            if (!general_pipeline_draws_indirect(e->general) || !e->index_bound) return FALSE;
             size = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
-            scratch = !!e->index_d3d11_offset;
+            scratch = !!e->index_bound_offset;
             break;
         default:
             return FALSE;
@@ -1157,9 +1154,8 @@ static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command
         d3d12_gl_buffer_reference_release(&reference);
         return FALSE;
     }
-    /* Direct3D 11 draws and dispatches from a buffer that allows indirect arguments. */
-    ID3D11Buffer_GetDesc(reference.buffer, &desc);
-    if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) || (scratch && FAILED(general_index_scratch_bind(e))))
+    d3d12_gl_buffer_desc(reference.buffer, &desc);
+    if (!(desc.bind_flags & WINED3D_BIND_INDIRECT_BUFFER) || (scratch && FAILED(general_index_scratch_bind(e))))
     {
         d3d12_gl_buffer_reference_release(&reference);
         return FALSE;
@@ -1175,7 +1171,7 @@ static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command
                     reference.buffer, offset);
     }
     if (scratch)
-        d3d12_gl_set_index_buffer(e->device, e->index_d3d11, e->index_d3d11_format, e->index_d3d11_offset);
+        d3d12_gl_set_index_buffer(e->device, e->index_bound, e->index_bound_format, e->index_bound_offset);
     d3d12_gl_buffer_reference_release(&reference);
     return TRUE;
 }
@@ -1327,8 +1323,8 @@ static HRESULT list_execute(struct gl_list *list)
     hr = general_run(e, list->commands);
     general_release_buffers(e);
     d3d12_gl_view_release(e->dummy_rtv);
-    if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
-    if (e->index_scratch) ID3D11Buffer_Release(e->index_scratch);
+    d3d12_gl_buffer_release(e->index_bound);
+    d3d12_gl_buffer_release(e->index_scratch);
     free(e);
     if (FAILED(hr)) return hr;
     return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
@@ -1355,7 +1351,7 @@ static void general_release_buffers(struct general_exec *e)
 /* Vertex and index buffers are bound straight from the buffer that holds them. */
 static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_command *command)
 {
-    ID3D11Buffer *buffers[32] = {NULL};
+    struct wined3d_buffer *buffers[32] = {NULL};
     UINT strides[32], offsets[32] = {0}, i;
     HRESULT hr = S_OK;
 
@@ -1374,7 +1370,7 @@ static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_co
     for (i = 0; i < command->u.vertex_buffers.count; ++i)
     {
         struct gl_vertex_binding *bound;
-        if (buffers[i]) ID3D11Buffer_Release(buffers[i]);
+        d3d12_gl_buffer_release(buffers[i]);
         if (FAILED(hr) || command->u.vertex_buffers.start + i >= ARRAY_SIZE(e->vertex_buffers)) continue;
         bound = &e->vertex_buffers[command->u.vertex_buffers.start + i];
         general_reference_set(&bound->reference, &command->u.vertex_buffers.bindings[i].reference);
@@ -1385,7 +1381,7 @@ static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_co
 
 static HRESULT general_index_buffer(struct general_exec *e, const struct gl_command *command)
 {
-    ID3D11Buffer *buffer = NULL;
+    struct wined3d_buffer *buffer = NULL;
     UINT offset = 0;
     HRESULT hr = S_OK;
 
@@ -1394,11 +1390,11 @@ static HRESULT general_index_buffer(struct general_exec *e, const struct gl_comm
             command->u.index_buffer.view.SizeInBytes, &buffer, &offset)))
         return hr;
     d3d12_gl_set_index_buffer(e->device, buffer, command->u.index_buffer.view.Format, offset);
-    if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
-    e->index_d3d11 = buffer;
-    e->index_d3d11_offset = offset;
-    e->index_d3d11_size = buffer ? command->u.index_buffer.view.SizeInBytes : 0;
-    e->index_d3d11_format = command->u.index_buffer.view.Format;
+    d3d12_gl_buffer_release(e->index_bound);
+    e->index_bound = buffer;
+    e->index_bound_offset = offset;
+    e->index_bound_size = buffer ? command->u.index_buffer.view.SizeInBytes : 0;
+    e->index_bound_format = command->u.index_buffer.view.Format;
     general_reference_set(&e->index_buffer.reference, &command->u.index_buffer.reference);
     e->index_buffer.view = command->u.index_buffer.view;
     return S_OK;
@@ -1597,8 +1593,8 @@ static HRESULT general_run(struct general_exec *e, const struct gl_command *comm
                 memset(e->roots, 0, sizeof(e->roots));
                 memset(e->rtvs, 0, sizeof(e->rtvs));
                 general_release_buffers(e);
-                if (e->index_d3d11) ID3D11Buffer_Release(e->index_d3d11);
-                e->index_d3d11 = NULL;
+                d3d12_gl_buffer_release(e->index_bound);
+                e->index_bound = NULL;
                 memset(e->so_targets, 0, sizeof(e->so_targets));
                 e->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
                 e->rtv_count = 0;

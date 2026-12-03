@@ -129,7 +129,7 @@ struct d3d_texture1d
 };
 
 HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DESC *desc,
-        const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture1d **texture);
+        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture1d **texture);
 struct d3d_texture1d *unsafe_impl_from_ID3D11Texture1D(ID3D11Texture1D *iface);
 struct d3d_texture1d *unsafe_impl_from_ID3D10Texture1D(ID3D10Texture1D *iface);
 
@@ -172,7 +172,7 @@ struct d3d_texture3d
 };
 
 HRESULT d3d_texture3d_create(struct d3d_device *device, const D3D11_TEXTURE3D_DESC *desc,
-        const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture3d **texture);
+        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture3d **texture);
 struct d3d_texture3d *unsafe_impl_from_ID3D11Texture3D(ID3D11Texture3D *iface);
 struct d3d_texture3d *unsafe_impl_from_ID3D10Texture3D(ID3D10Texture3D *iface);
 
@@ -190,7 +190,7 @@ struct d3d_buffer
 };
 
 HRESULT d3d_buffer_create(struct d3d_device *device, const D3D11_BUFFER_DESC *desc,
-        const D3D11_SUBRESOURCE_DATA *data, struct d3d_buffer **buffer);
+        struct wined3d_buffer *wined3d_buffer, const D3D11_SUBRESOURCE_DATA *data, struct d3d_buffer **buffer);
 struct d3d_buffer *unsafe_impl_from_ID3D11Buffer(ID3D11Buffer *iface);
 struct d3d_buffer *unsafe_impl_from_ID3D10Buffer(ID3D10Buffer *iface);
 

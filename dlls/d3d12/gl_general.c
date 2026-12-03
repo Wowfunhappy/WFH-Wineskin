@@ -1,7 +1,7 @@
 /* D3D12 root signatures, pipelines and resource binding for the D3D12 frontend.
  * Licensed under the GNU LGPL version 2.1 or (at your option) any later version.
  *
- * Every shader stage is translated by vkd3d-shader into shader model 5.0 bytecode for the Direct3D 11
+ * Every shader stage is translated by vkd3d-shader into shader model 5.0 bytecode for the wined3d
  * device. Each descriptor the shader declares gets a Direct3D 11 slot of its type in that stage, and the
  * pipeline records where the slot's value comes from: a descriptor-table entry, a root descriptor, root
  * constants or a static sampler. Before each draw or dispatch, d3d12_gl_general_bind_resources() reads
@@ -451,10 +451,10 @@ static void stage_cleanup(struct d3d12_gl_general_stage *stage)
     if (stage->shader) wined3d_shader_decref(stage->shader);
     for (i = 0; i < ARRAY_SIZE(stage->constant_buffers); ++i)
     {
-        if (stage->constant_buffers[i]) ID3D11Buffer_Release(stage->constant_buffers[i]);
+        d3d12_gl_buffer_release(stage->constant_buffers[i]);
         free(stage->constant_shadow[i]);
     }
-    if (stage->offset_buffer) ID3D11Buffer_Release(stage->offset_buffer);
+    d3d12_gl_buffer_release(stage->offset_buffer);
     for (i = 0; i < stage->binding_count; ++i) free(stage->bindings[i].segments);
     free(stage->bindings);
     memset(stage, 0, sizeof(*stage));
@@ -1151,9 +1151,8 @@ void d3d12_gl_general_pipeline_destroy(struct d3d12_gl_general_pipeline *pipelin
 
 static HRESULT create_constant_buffers(struct d3d12_gl_device *device, struct d3d12_gl_general_stage *stage)
 {
-    D3D11_BUFFER_DESC desc = {0, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+    UINT size, i;
     HRESULT hr;
-    UINT i;
 
     for (i = 0; i < stage->binding_count; ++i)
     {
@@ -1161,24 +1160,23 @@ static HRESULT create_constant_buffers(struct d3d12_gl_device *device, struct d3
         UINT slot;
 
         if (binding->type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV) continue;
-        desc.ByteWidth = min(binding->size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
+        size = min(binding->size, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
         for (slot = binding->slot; slot < binding->slot + max(binding->window, 1); ++slot)
         {
-            stage->constant_size[slot] = desc.ByteWidth;
-            if (FAILED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, NULL, &stage->constant_buffers[slot])))
+            stage->constant_size[slot] = size;
+            if (FAILED(hr = d3d12_gl_buffer_create(device, size, WINED3D_BIND_CONSTANT_BUFFER, NULL,
+                    &stage->constant_buffers[slot])))
                 return hr;
-            stage->wined3d_constant_buffers[slot] = d3d12_gl_wined3d_buffer(device, stage->constant_buffers[slot]);
         }
     }
     /* The shader has the offset buffer if it declares the constant buffer after the others. */
     if (stage->offset_slot < GENERAL_CB_SLOTS && stage->cb_size[stage->offset_slot])
     {
-        D3D11_SUBRESOURCE_DATA data = {stage->offset_values};
-
-        desc.ByteWidth = min(stage->cb_size[stage->offset_slot], sizeof(stage->offset_values));
-        stage->constant_size[stage->offset_slot] = desc.ByteWidth;
-        if (FAILED(hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, &stage->offset_buffer))) return hr;
-        stage->wined3d_offset_buffer = d3d12_gl_wined3d_buffer(device, stage->offset_buffer);
+        size = min(stage->cb_size[stage->offset_slot], sizeof(stage->offset_values));
+        stage->constant_size[stage->offset_slot] = size;
+        if (FAILED(hr = d3d12_gl_buffer_create(device, size, WINED3D_BIND_CONSTANT_BUFFER, stage->offset_values,
+                &stage->offset_buffer)))
+            return hr;
     }
     return S_OK;
 }
@@ -1535,7 +1533,7 @@ static HRESULT update_constant_buffer(struct d3d12_gl_device *device, struct d3d
         D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 size)
 {
     struct d3d12_gl_buffer_reference reference = {0};
-    ID3D11Buffer *cb = s->constant_buffers[slot];
+    struct wined3d_buffer *cb = s->constant_buffers[slot];
     UINT cb_size = s->constant_size[slot];
     UINT bytes;
     HRESULT hr;
@@ -1593,8 +1591,9 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
         UINT stride, struct gl_view **out)
 {
     struct d3d12_gl_buffer_reference reference = {0};
-    D3D11_BUFFER_DESC buffer_desc;
-    ID3D11Buffer *buffer = NULL;
+    struct wined3d_resource_desc buffer_desc;
+    struct wined3d_buffer *buffer = NULL;
+    struct wined3d_resource *resource;
     UINT offset, size;
     HRESULT hr;
 
@@ -1605,22 +1604,23 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
     /* CPU-visible memory is read through its GPU copy. */
     if (FAILED(hr = d3d12_gl_buffer_gpu_copy(device, &reference, &buffer, &offset))) goto done;
     if (offset % 4) { hr = E_NOTIMPL; goto done; }
-    ID3D11Buffer_GetDesc(buffer, &buffer_desc);
-    size = buffer_desc.ByteWidth - offset;
+    resource = wined3d_buffer_get_resource(buffer);
+    wined3d_resource_get_desc(resource, &buffer_desc);
+    size = buffer_desc.size - offset;
     if (uav)
     {
         D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {DXGI_FORMAT_R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER};
         desc.Buffer.FirstElement = offset / 4;
         desc.Buffer.NumElements = size / 4;
         desc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_UAV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f, out);
+        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_UAV, resource, &desc, sizeof(desc), NULL, 0.0f, out);
     }
     else if (stride && !(stride % 16) && !(offset % 16))
     {
         D3D11_SHADER_RESOURCE_VIEW_DESC desc = {DXGI_FORMAT_R32G32B32A32_UINT, D3D11_SRV_DIMENSION_BUFFER};
         desc.Buffer.FirstElement = offset / 16;
         desc.Buffer.NumElements = size / 16;
-        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_SRV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f, out);
+        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_SRV, resource, &desc, sizeof(desc), NULL, 0.0f, out);
     }
     else
     {
@@ -1628,10 +1628,10 @@ static HRESULT root_buffer_view(struct d3d12_gl_device *device, D3D12_GPU_VIRTUA
         desc.BufferEx.FirstElement = offset / 4;
         desc.BufferEx.NumElements = size / 4;
         desc.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
-        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_SRV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f, out);
+        hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_SRV, resource, &desc, sizeof(desc), NULL, 0.0f, out);
     }
 done:
-    if (buffer) ID3D11Buffer_Release(buffer);
+    d3d12_gl_buffer_release(buffer);
     d3d12_gl_buffer_reference_release(&reference);
     return hr;
 }
@@ -1672,7 +1672,7 @@ void d3d12_gl_general_writes_finish(struct d3d12_gl_device *device, struct d3d12
     for (i = 0; i < writes->counter_count; ++i)
     {
         struct d3d12_gl_buffer_reference reference = {0};
-        ID3D11Buffer *buffer;
+        struct wined3d_buffer *buffer;
         UINT offset;
 
         if (d3d12_gl_buffer_alive(device, writes->counters[i])
@@ -1682,9 +1682,9 @@ void d3d12_gl_general_writes_finish(struct d3d12_gl_device *device, struct d3d12
             if (SUCCEEDED(d3d12_gl_buffer_gpu_copy(device, &reference, &buffer, &offset)))
             {
                 d3d12_gl_copy_uav_counter(device, buffer, offset, writes->counter_views[i]);
-                ID3D11Buffer_Release(buffer);
+                wined3d_buffer_decref(buffer);
             }
-            else WARN("Counter resource %p has no Direct3D 11 buffer.\n", writes->counters[i]);
+            else WARN("Counter resource %p has no GPU buffer.\n", writes->counters[i]);
             d3d12_gl_buffer_reference_release(&reference);
             d3d12_gl_resource_gpu_written(device, writes->counters[i]);
         }
@@ -1912,7 +1912,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                 if (source == D3D12_GL_SOURCE_NONE)
                 {
                     hr = update_constant_buffer(device, s, slot, 0, 0);
-                    cbs[slot] = s->wined3d_constant_buffers[slot];
+                    cbs[slot] = s->constant_buffers[slot];
                 }
             }
             argument = &arguments->parameters[parameter];
@@ -1940,7 +1940,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
                         if (b->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
                         {
                             hr = update_constant_buffer(device, s, slot, 0, 0);
-                            cbs[slot] = s->wined3d_constant_buffers[slot];
+                            cbs[slot] = s->constant_buffers[slot];
                         }
                         continue;
                     }
@@ -1992,7 +1992,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
             switch (b->type)
             {
                 case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
-                    cbs[slot] = s->wined3d_constant_buffers[slot];
+                    cbs[slot] = s->constant_buffers[slot];
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
                     srvs[slot] = (struct gl_view *)object;
@@ -2016,7 +2016,7 @@ HRESULT d3d12_gl_general_bind_resources(struct d3d12_gl_device *device, struct d
         }
         if (s->offset_buffer)
         {
-            cbs[s->offset_slot] = s->wined3d_offset_buffer;
+            cbs[s->offset_slot] = s->offset_buffer;
             cb_count = max(cb_count, s->offset_slot + 1);
         }
         /* Every slot the shader can read is set, so nothing from an earlier pipeline stays bound. */

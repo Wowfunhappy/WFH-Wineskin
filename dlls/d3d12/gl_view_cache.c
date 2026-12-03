@@ -11,7 +11,7 @@ struct gl_view_key
 {
     UINT kind;
     BOOL mapped; /* "mapping" is there: {0, 0, 0, 0} is a mapping too. */
-    ID3D11Resource *target;
+    struct wined3d_resource *target;
     BYTE desc[32], mapping[4];
     FLOAT min_lod;
 };
@@ -41,7 +41,7 @@ static UINT view_key_hash(const struct gl_view_key *key)
     return hash;
 }
 
-static void view_key_init(struct gl_view_key *key, enum d3d12_gl_view_kind kind, ID3D11Resource *target,
+static void view_key_init(struct gl_view_key *key, enum d3d12_gl_view_kind kind, struct wined3d_resource *target,
         const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod)
 {
     memset(key, 0, sizeof(*key));
@@ -66,7 +66,7 @@ static void view_cache_remove(struct gl_view_cache *cache, struct gl_cached_view
 
 /* The cached view of a key, referenced for the caller, or NULL. Caller holds the device mutex. */
 struct gl_view *d3d12_gl_view_cache_get(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind,
-        ID3D11Resource *target, const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod)
+        struct wined3d_resource *target, const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod)
 {
     struct gl_view_cache *cache = device->view_cache;
     struct gl_cached_view *entry;
@@ -89,7 +89,7 @@ struct gl_view *d3d12_gl_view_cache_get(struct d3d12_gl_device *device, enum d3d
 }
 
 /* Keeps a view, the least recently used one going when there are too many. Caller holds the device mutex. */
-void d3d12_gl_view_cache_put(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, ID3D11Resource *target,
+void d3d12_gl_view_cache_put(struct d3d12_gl_device *device, enum d3d12_gl_view_kind kind, struct wined3d_resource *target,
         const void *desc, SIZE_T size, const BYTE *mapping, FLOAT min_lod, struct gl_view *view)
 {
     struct gl_view_cache *cache = device->view_cache;
@@ -113,7 +113,7 @@ void d3d12_gl_view_cache_put(struct d3d12_gl_device *device, enum d3d12_gl_view_
 }
 
 /* Drops the views of "target", or of every target when it is NULL. Caller holds the device mutex. */
-void d3d12_gl_view_cache_purge(struct d3d12_gl_device *device, ID3D11Resource *target)
+void d3d12_gl_view_cache_purge(struct d3d12_gl_device *device, struct wined3d_resource *target)
 {
     struct gl_view_cache *cache = device->view_cache;
     struct gl_cached_view *entry, *next;

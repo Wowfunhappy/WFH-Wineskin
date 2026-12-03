@@ -458,8 +458,6 @@ uint32_t wined3d_usage_from_d3d11(enum D3D11_USAGE usage, UINT misc_flags)
         wined3d_usage |= WINED3DUSAGE_SHARED_NT_HANDLE;
     if (misc_flags & D3D11_RESOURCE_MISC_GENERATE_MIPS)
         wined3d_usage |= WINED3DUSAGE_GENERATE_MIPMAPS;
-    if (misc_flags & D3D11_RESOURCE_MISC_WINE_UNALIGNED_BLOCKS)
-        wined3d_usage |= WINED3DUSAGE_WINESKIN_UNALIGNED_BLOCKS;
 
     return wined3d_usage;
 }
