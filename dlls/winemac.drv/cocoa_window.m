@@ -1177,6 +1177,10 @@ static BOOL wineskin_layer_views(void)
                    name:WineDisplayConfigurationChangedNotification
                  object:NSApp];
         [window updateFullscreen];
+        [nc addObserver:window /* WINESKIN */
+               selector:@selector(wine_displayConfigurationChanged)
+                   name:WineDisplayConfigurationChangedNotification
+                 object:NSApp];
 
         [nc addObserver:window
                selector:@selector(applicationWillHide)
@@ -2118,6 +2122,29 @@ static BOOL wineskin_layer_views(void)
         if (!fullScreenSpacePending) return;
         fullScreenSpacePending = FALSE;
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(wine_enterFullScreenSpace) object:nil];
+    }
+
+    /* A display can go away and come back (a projector, a cable), and for a moment the Mac has a display of another size.
+       What Cocoa makes of a window in a Space of its own then can leave it off its screen's edge. Such a window covers
+       its screen, so it gets the screen's frame again when the display configuration has been quiet for a while, and once after
+       it entered. */
+    #define DISPLAY_SETTLE_DELAY 1.0
+
+    - (void) wine_refitFullScreenSpace
+    {
+        NSScreen* screen = [self screen] ?: [NSScreen mainScreen];
+
+        if (!screen || !([self styleMask] & NSWindowStyleMaskFullScreen) || enteringFullScreen || exitingFullScreen ||
+            !(ownsFullScreen || maximizedFullScreen) || NSEqualRects([self frame], [screen frame]))
+            return;
+        [self setFrame:[screen frame] display:YES];
+    }
+
+    - (void) wine_displayConfigurationChanged
+    {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(wine_refitFullScreenSpace) object:nil];
+        [self performSelector:@selector(wine_refitFullScreenSpace) withObject:nil afterDelay:DISPLAY_SETTLE_DELAY
+                      inModes:@[NSRunLoopCommonModes]];
     }
 
     - (void) wine_enterFullScreenSpace
@@ -3368,6 +3395,7 @@ static BOOL wineskin_layer_views(void)
         /* WINESKIN: the screen's frame, whatever Windows set while it entered */
         else if (maximizedFullScreen)
             [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
+        [self wine_displayConfigurationChanged]; /* WINESKIN: the display can have changed while it entered */
         [self wine_noteDisplay]; /* WINESKIN */
         [self wine_updateCoversScreen]; /* WINESKIN */
         /* WINESKIN: a window entering a full-screen Space has no drawable, so the OpenGL contexts it
