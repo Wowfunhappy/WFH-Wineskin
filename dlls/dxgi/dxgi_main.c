@@ -132,14 +132,63 @@ static HRESULT register_d3d10core_layers(HMODULE d3d10core)
     return S_OK;
 }
 
-HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory *factory, IDXGIAdapter *adapter,
-        unsigned int flags, const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count, void **device)
+/* A DXGI device with an object of "layer" above it. */
+HRESULT dxgi_device_create(const struct dxgi_device_layer *layer, IDXGIFactory *factory, IDXGIAdapter *adapter,
+        unsigned int flags, const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count,
+        struct dxgi_device *owner, struct dxgi_device **device)
 {
     struct layer_get_size_args get_size_args;
-    struct dxgi_device_layer d3d10_layer;
     struct dxgi_device *dxgi_device;
     UINT device_size;
     DWORD count;
+    HRESULT hr;
+
+    count = 0;
+    hr = layer->init(layer->id, &count, NULL);
+    if (FAILED(hr))
+    {
+        WARN("Failed to initialize device layer.\n");
+        return E_FAIL;
+    }
+
+    get_size_args.unknown0 = 0;
+    get_size_args.unknown1 = 0;
+    get_size_args.unknown2 = NULL;
+    get_size_args.unknown3 = NULL;
+    get_size_args.adapter = adapter;
+    get_size_args.interface_major = 10;
+    get_size_args.interface_minor = 1;
+    get_size_args.version_build = 4;
+    get_size_args.version_revision = 6000;
+
+    device_size = layer->get_size(layer->id, &get_size_args, 0);
+    device_size += sizeof(*dxgi_device);
+
+    if (!(dxgi_device = calloc(1, device_size)))
+    {
+        ERR("Failed to allocate device memory.\n");
+        return E_OUTOFMEMORY;
+    }
+
+    hr = dxgi_device_init(dxgi_device, layer, factory, adapter, flags, feature_levels, level_count, owner);
+    if (FAILED(hr))
+    {
+        WARN("Failed to initialize device, hr %#lx.\n", hr);
+        free(dxgi_device);
+        return hr;
+    }
+
+    TRACE("Created device %p.\n", dxgi_device);
+    *device = dxgi_device;
+
+    return S_OK;
+}
+
+HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory *factory, IDXGIAdapter *adapter,
+        unsigned int flags, const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count, void **device)
+{
+    struct dxgi_device_layer d3d10_layer;
+    struct dxgi_device *dxgi_device;
     HRESULT hr;
 
     TRACE("d3d10core %p, factory %p, adapter %p, flags %#x, feature_levels %p, level_count %u, device %p.\n",
@@ -164,43 +213,13 @@ HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory *factory, I
         return E_FAIL;
     }
 
-    count = 0;
-    hr = d3d10_layer.init(d3d10_layer.id, &count, NULL);
-    if (FAILED(hr))
+    if (FAILED(hr = dxgi_device_create(&d3d10_layer, factory, adapter, flags, feature_levels, level_count,
+            NULL, &dxgi_device)))
     {
-        WARN("Failed to initialize D3D10 device layer.\n");
-        return E_FAIL;
-    }
-
-    get_size_args.unknown0 = 0;
-    get_size_args.unknown1 = 0;
-    get_size_args.unknown2 = NULL;
-    get_size_args.unknown3 = NULL;
-    get_size_args.adapter = adapter;
-    get_size_args.interface_major = 10;
-    get_size_args.interface_minor = 1;
-    get_size_args.version_build = 4;
-    get_size_args.version_revision = 6000;
-
-    device_size = d3d10_layer.get_size(d3d10_layer.id, &get_size_args, 0);
-    device_size += sizeof(*dxgi_device);
-
-    if (!(dxgi_device = calloc(1, device_size)))
-    {
-        ERR("Failed to allocate device memory.\n");
-        return E_OUTOFMEMORY;
-    }
-
-    hr = dxgi_device_init(dxgi_device, &d3d10_layer, factory, adapter, flags, feature_levels, level_count);
-    if (FAILED(hr))
-    {
-        WARN("Failed to initialize device, hr %#lx.\n", hr);
-        free(dxgi_device);
         *device = NULL;
         return hr;
     }
 
-    TRACE("Created device %p.\n", dxgi_device);
     *device = &dxgi_device->IWineDXGIDevice_iface;
 
     return S_OK;

@@ -2228,7 +2228,7 @@ static HRESULT texture_write_native(struct d3d12_gl_device *device, struct gl_re
     ++d3d12_gl_perf.texture_uploads;
     d3d12_gl_perf.texture_upload_bytes += row_pitch * rows * (box->back - box->front);
     d3d12_gl_update_texture(device, texture_wined3d(texture), sub, box, data, row_pitch, slice_pitch);
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return S_OK;
 }
 
 /* Where a plane's bytes are in a depth-stencil texel of wined3d's. */
@@ -2383,7 +2383,7 @@ static HRESULT buffer_write(struct d3d12_gl_device *device, struct gl_resource *
     }
     buffer_cache_invalidate(buffer->storage, buffer->buffer_offset + offset, size);
     d3d12_gl_buffer_update(device, buffer->buffer, buffer->buffer_offset + offset, size, data);
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return S_OK;
 }
 
 /* Where a copy location's texture subresource is, and its format. */
@@ -2673,7 +2673,7 @@ static HRESULT copy_texture_region(struct d3d12_gl_device *device, struct copy_r
                     texture_wined3d_subresource(region->dst, region->dst_sub), region->dst_box.left, region->dst_box.top,
                     region->dst_box.front, texture_wined3d(region->src),
                     texture_wined3d_subresource(region->src, region->src_sub), &region->src_box);
-            return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+            return S_OK;
         }
         size = box_bytes(region->src_format, &region->src_box, &row_pitch, &slice_pitch);
         if ((UINT64)(SIZE_T)size != size || !(data = malloc((SIZE_T)size))) return E_OUTOFMEMORY;
@@ -2825,10 +2825,10 @@ static HRESULT execute_buffer_copy(struct d3d12_gl_device *device, struct gl_res
         d3d12_gl_buffer_copy(device, staging, 0, s->buffer, source, size);
         d3d12_gl_buffer_copy(device, d->buffer, d->buffer_offset + dst_offset, staging, 0, size);
         wined3d_buffer_decref(staging);
-        return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+        return S_OK;
     }
     d3d12_gl_buffer_copy(device, d->buffer, d->buffer_offset + dst_offset, s->buffer, source, size);
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return S_OK;
 }
 
 HRESULT d3d12_gl_copy_buffer(struct d3d12_gl_device *device, ID3D12Resource *dst, UINT64 dst_offset,
@@ -2882,7 +2882,6 @@ HRESULT d3d12_gl_copy_resource(struct d3d12_gl_device *device, ID3D12Resource *d
     {
         ++d3d12_gl_perf.resource_copies;
         d3d12_gl_copy_whole(device, texture_wined3d(d), texture_wined3d(s));
-        hr = ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
     }
     else
     {
@@ -2923,13 +2922,13 @@ HRESULT d3d12_gl_resolve_subresource(struct d3d12_gl_device *device, ID3D12Resou
     if (!execute) return S_OK;
     d3d12_gl_resolve(device, texture_wined3d(d), texture_wined3d_subresource(d, dst_sub),
             texture_wined3d(s), src_sub, format);
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return S_OK;
 }
 
 /* ResolveSubresourceRegion(): an average of the whole source is a ResolveSubresource() into the destination
  * itself, or into a scratch texture of the device copied from there; minimums and maximums are draws that read
- * each sample of the source and write the destination, or a scratch texture copied from there, in a Direct3D 11
- * context state of their own. */
+ * each sample of the source and write the destination, or a scratch texture copied from there, in a context state
+ * of their own. */
 struct gl_resolve_scratch
 {
     struct gl_resolve_scratch *next;
@@ -2947,7 +2946,7 @@ struct gl_resolve
 {
     struct gl_resolve_scratch *scratch;
     UINT scratch_count;
-    ID3DDeviceContextState *state;
+    struct wined3d_state *state;
     struct wined3d_shader *vs, *ps[GL_RESOLVE_KIND_COUNT][2][2];
     struct gl_state *depth_write, *depth_off, *rasterizer;
     struct wined3d_buffer *constants;
@@ -2966,7 +2965,7 @@ void d3d12_gl_resolve_destroy(struct d3d12_gl_device *device)
         wined3d_texture_decref(scratch->texture);
         free(scratch);
     }
-    if (resolve->state) ID3DDeviceContextState_Release(resolve->state);
+    d3d12_gl_context_state_destroy(resolve->state);
     if (resolve->vs) wined3d_shader_decref(resolve->vs);
     for (i = 0; i < GL_RESOLVE_KIND_COUNT; ++i)
         for (j = 0; j < 2; ++j)
@@ -3084,8 +3083,6 @@ static HRESULT resolve_prepare(struct d3d12_gl_device *device, enum gl_resolve_k
     {
         D3D12_DEPTH_STENCIL_DESC depth = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_ALWAYS};
         D3D12_RASTERIZER_DESC rasterizer = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
-        D3D_FEATURE_LEVEL level = ID3D11Device_GetFeatureLevel(device->d3d11_device);
-        ID3D11Device1 *device1;
 
         if (FAILED(hr = resolve_compile(device, vs_source, "vs_5_0", &resolve->vs))) return hr;
         if (FAILED(hr = d3d12_gl_depth_stencil_state_create(device, &depth, &resolve->depth_write))) return hr;
@@ -3095,12 +3092,7 @@ static HRESULT resolve_prepare(struct d3d12_gl_device *device, enum gl_resolve_k
         if (FAILED(hr = d3d12_gl_rasterizer_state_create(device, &rasterizer, &resolve->rasterizer))) return hr;
         if (FAILED(hr = d3d12_gl_buffer_create(device, 16, WINED3D_BIND_CONSTANT_BUFFER, NULL, &resolve->constants)))
             return hr;
-        if (FAILED(hr = ID3D11Device_QueryInterface(device->d3d11_device, &IID_ID3D11Device1, (void **)&device1)))
-            return hr;
-        hr = ID3D11Device1_CreateDeviceContextState(device1, 0, &level, 1, D3D11_SDK_VERSION, &IID_ID3D11Device,
-                NULL, &resolve->state);
-        ID3D11Device1_Release(device1);
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr = d3d12_gl_context_state_create(device, &resolve->state))) return hr;
     }
     if (!resolve->ps[kind][max][array])
     {
@@ -3160,10 +3152,9 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {0};
     D3D12_VIEWPORT viewport = {(FLOAT)dst_x, (FLOAT)dst_y, (FLOAT)width, (FLOAT)height, 0.0f, 1.0f};
     RECT scissor = {dst_x, dst_y, dst_x + width, dst_y + height};
-    ID3DDeviceContextState *previous = NULL;
+    struct wined3d_state *previous;
     struct gl_view *srv = NULL, *rtv = NULL, *dsv = NULL, *null_srv = NULL;
     struct wined3d_resource *target = texture_wined3d(d);
-    ID3D11DeviceContext1 *context1;
     struct wined3d_texture *scratch = NULL;
     BOOL bounds_enabled = FALSE;
     FLOAT bounds_min = 0.0f, bounds_max = 1.0f;
@@ -3222,8 +3213,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
         rtv_desc.Texture2DArray.ArraySize = 1;
         hr = d3d12_gl_view_create(device, D3D12_GL_VIEW_RTV, target, &rtv_desc, sizeof(rtv_desc), NULL, 0.0f, &rtv);
     }
-    if (FAILED(hr) || FAILED(hr = ID3D11DeviceContext_QueryInterface(device->d3d11_context,
-            &IID_ID3D11DeviceContext1, (void **)&context1)))
+    if (FAILED(hr))
     {
         d3d12_gl_view_release(dsv);
         d3d12_gl_view_release(rtv);
@@ -3239,7 +3229,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
         bounds_max = device->depth_bounds_max;
         d3d12_gl_set_depth_bounds(device, FALSE, 0.0f, 1.0f);
     }
-    ID3D11DeviceContext1_SwapDeviceContextState(context1, device->resolve->state, &previous);
+    previous = d3d12_gl_context_state_swap(device, device->resolve->state);
     constants[0] = rect->left - (INT)x;
     constants[1] = rect->top - (INT)y;
     constants[2] = s->desc.SampleDesc.Count;
@@ -3258,9 +3248,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     d3d12_gl_draw(device, 3, 1, 0, 0);
     d3d12_gl_set_render_targets(device, 0, NULL, NULL);
     d3d12_gl_set_shader_resources(device, D3D12_GL_STAGE_PS, 0, 1, &null_srv);
-    ID3D11DeviceContext1_SwapDeviceContextState(context1, previous, NULL);
-    if (previous) ID3DDeviceContextState_Release(previous);
-    ID3D11DeviceContext1_Release(context1);
+    d3d12_gl_context_state_swap(device, previous);
     if (bounds_enabled) d3d12_gl_set_depth_bounds(device, TRUE, bounds_min, bounds_max);
     if (scratch)
     {
@@ -3271,7 +3259,7 @@ static HRESULT resolve_draw(struct d3d12_gl_device *device, struct gl_resource *
     d3d12_gl_view_release(dsv);
     d3d12_gl_view_release(rtv);
     d3d12_gl_view_release(srv);
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return S_OK;
 }
 
 /* "rect" NULL is the whole source; "format" UNKNOWN the source's format. Stencil resolves are not
@@ -3329,7 +3317,7 @@ HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *device, ID3D12Resource *
     {
         d3d12_gl_resolve(device, texture_wined3d(d), texture_wined3d_subresource(d, dst_sub),
                 texture_wined3d(s), src_sub, format);
-        return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+        return S_OK;
     }
     if (!device->resolve && !(device->resolve = calloc(1, sizeof(*device->resolve)))) return E_OUTOFMEMORY;
     if (!(scratch = resolve_scratch(device, depth ? depth_view_format(format) : format, whole.right, whole.bottom,
@@ -3345,7 +3333,7 @@ HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *device, ID3D12Resource *
     box.back = 1;
     d3d12_gl_copy_region(device, texture_wined3d(d), texture_wined3d_subresource(d, dst_sub), dst_x, dst_y, 0,
             wined3d_texture_get_resource(scratch), 0, &box);
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return S_OK;
 }
 
 /* A depth-stencil view like "view" that the render pass flags make read-only in depth, stencil or both;

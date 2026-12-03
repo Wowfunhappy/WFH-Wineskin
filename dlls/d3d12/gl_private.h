@@ -7,7 +7,7 @@
 #include "windows.h"
 #include "d3d11_1.h"
 #include "d3d12.h"
-#include "dxgi1_2.h"
+#include "dxgi1_4.h"
 #include "wine/d3d12_gl.h"
 #include "wine/rbtree.h"
 #include "wine/wined3d.h"
@@ -41,22 +41,23 @@ struct d3d12_gl_device
     LONG refcount;
     struct d3d12_gl_so_query so_queries[16];
     UINT so_query_count;
-    ID3D11Device *d3d11_device;
-    ID3D11DeviceContext *d3d11_context;
-    /* The wined3d device and immediate context under them (IWineD3D11Frontend GetWineD3DDevice()). */
+    /* The DXGI device under this one, and its wined3d device and immediate context (gl_dxgi.c). */
+    IUnknown *dxgi_device;
     struct wined3d_device *wined3d_device;
     struct wined3d_device_context *wined3d_context;
     struct wine_rb_tree samplers, states; /* gl_wined3d.c */
     struct gl_view_cache *view_cache; /* gl_view_cache.c */
-    /* The UAV slots the Direct3D 11 device binds at the output merger and the compute shader (gl_general.c):
+    /* The UAV slots wined3d binds at the output merger and the compute shader (gl_general.c):
      * D3D11_1_UAV_SLOT_COUNT at feature level 11_1, D3D11_PS_CS_UAV_REGISTER_COUNT below it. */
     UINT uav_slot_count;
     /* The stages other than the pixel stage whose UAV stores take effect, as a mask of
-     * 1u << D3D12_SHADER_VISIBILITY_* (IWineD3D11Frontend UavShaderStages()). */
+     * 1u << D3D12_SHADER_VISIBILITY_* (wined3d_device_get_uav_shader_stages()). */
     UINT uav_shader_stages;
     CRITICAL_SECTION mutex;
     HRESULT removed_reason;
     LUID adapter_luid;
+    D3D_FEATURE_LEVEL feature_level;
+    BOOL uma; /* The graphics card shares the system's memory. */
     struct d3d12_gl_heap *descriptor_heaps;
     struct gl_resource *buffers;
     /* The address ranges d3d12_gl_buffer_reference_acquire_aligned() found last, and the buffer each is
@@ -87,20 +88,19 @@ struct d3d12_gl_device
     /* Counts executions: CPU-visible memory is uploaded once per execution (gl_resource.c). */
     UINT64 upload_serial, next_memory_id;
     BOOL application_shader_cache_disabled;
-    /* What Direct3D 11 offers the frontend alone. */
-    IWineD3D11Frontend *d3d11_frontend;
     /* What the frontend last set of depth bounds and primitive restart, which are in no wined3d state
      * block; valid while the "known" flags are set. */
     BOOL depth_bounds_supported, depth_bounds_known, depth_bounds_enable;
     FLOAT depth_bounds_min, depth_bounds_max;
     BOOL strip_cut_known, primitive_restart;
     /* D3D11On12: once a D3D11On12 device exists, "on12" is set for good, the device lock also holds the
-     * wined3d lock, taken first, and the frontend replays queue work in "on12_state", its own Direct3D 11
-     * context state, leaving the application's to the application. "wrapped" lists the resources
+     * wined3d lock, taken first, and the frontend replays queue work in "on12_state", its own context
+     * state, leaving the application's to the application. "wrapped" lists the resources
      * D3D11On12 wrapped. */
     IWineD3D12GLOn12 IWineD3D12GLOn12_iface;
     LONG on12;
-    ID3DDeviceContextState *on12_state;
+    IWineD3D11Frontend *d3d11_frontend; /* The Direct3D 11 device; NULL without D3D11On12. */
+    struct wined3d_state *on12_state;
     struct gl_wrapped *wrapped;
     /* Shaders, states and scratch textures of ResolveSubresourceRegion() (gl_resource.c). */
     struct gl_resolve *resolve;
@@ -278,7 +278,7 @@ struct d3d12_gl_general_segment
     enum d3d12_gl_source source;
     UINT parameter, offset;
 };
-/* One Direct3D 11 slot of a stage and where its descriptor comes from. "parameter" is the root parameter
+/* One wined3d slot of a stage and where its descriptor comes from. "parameter" is the root parameter
  * (or static sampler) index, "offset" the descriptor's index in a table, "size" a constant buffer's size and
  * "stride" a structured buffer's stride (0 for raw).
  * With "segments" the slot holds an element of a descriptor array instead, the one the value of node "node" of the
@@ -494,6 +494,9 @@ void d3d12_gl_set_strip_cut(struct d3d12_gl_device *, D3D12_INDEX_BUFFER_STRIP_C
 void d3d12_gl_set_depth_bounds(struct d3d12_gl_device *, BOOL, FLOAT, FLOAT);
 void d3d12_gl_clear_state(struct d3d12_gl_device *);
 void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *);
+HRESULT d3d12_gl_context_state_create(struct d3d12_gl_device *, struct wined3d_state **);
+void d3d12_gl_context_state_destroy(struct wined3d_state *);
+struct wined3d_state *d3d12_gl_context_state_swap(struct d3d12_gl_device *, struct wined3d_state *);
 
 /* Buffers and textures: wined3d counts their references. A buffer of the GPU has WINED3D_BIND_* flags and starts with the bytes
  * at "data", or zeros for NULL; a staging buffer is only copied to and read. */
@@ -683,9 +686,14 @@ HRESULT d3d12_gl_resolve_region(struct d3d12_gl_device *, ID3D12Resource *, UINT
 void d3d12_gl_resolve_destroy(struct d3d12_gl_device *);
 HRESULT d3d12_gl_dsv_read_only(struct d3d12_gl_device *, const struct gl_view *, D3D12_RENDER_PASS_FLAGS,
         struct gl_view **);
+/* The DXGI device (gl_dxgi.c). */
+HRESULT d3d12_gl_dxgi_device_create(struct d3d12_gl_device *, IDXGIAdapter *, const D3D_FEATURE_LEVEL *, UINT);
+HRESULT d3d12_gl_dxgi_device_factory(IUnknown *dxgi_device, IWineDXGIDeviceFactory **);
+/* The wined3d texture of buffer 0 of a swapchain of the DXGI device, referenced for the caller. */
+HRESULT d3d12_gl_dxgi_back_buffer(IDXGISwapChain3 *, struct wined3d_texture **);
 /* D3D11On12 (gl_device.c, gl_queue.c, gl_resource.c). */
-ID3DDeviceContextState *d3d12_gl_on12_enter(struct d3d12_gl_device *);
-void d3d12_gl_on12_leave(struct d3d12_gl_device *, ID3DDeviceContextState *);
+struct wined3d_state *d3d12_gl_on12_enter(struct d3d12_gl_device *);
+void d3d12_gl_on12_leave(struct d3d12_gl_device *, struct wined3d_state *);
 HRESULT d3d12_gl_queue_attach_on12(struct d3d12_gl_device *, IUnknown *);
 BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *);
 HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *, IUnknown *, const D3D11_RESOURCE_FLAGS *, REFIID, void **);

@@ -39,6 +39,13 @@ static HRESULT STDMETHODCALLTYPE dxgi_adapter_QueryInterface(IWineDXGIAdapter *i
 {
     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
 
+    if (IsEqualGUID(iid, &IID_IWineDXGIDeviceFactory))
+    {
+        IUnknown_AddRef(iface);
+        *out = &impl_from_IWineDXGIAdapter(iface)->IWineDXGIDeviceFactory_iface;
+        return S_OK;
+    }
+
     if (IsEqualGUID(iid, &IID_IWineDXGIAdapter)
             || IsEqualGUID(iid, &IID_IDXGIAdapter4)
             || IsEqualGUID(iid, &IID_IDXGIAdapter3)
@@ -415,6 +422,59 @@ static const struct IWineDXGIAdapterVtbl dxgi_adapter_vtbl =
     dxgi_adapter_get_adapter_info,
 };
 
+/* WINESKIN: IWineDXGIDeviceFactory methods */
+
+static inline struct dxgi_adapter *impl_from_IWineDXGIDeviceFactory(IWineDXGIDeviceFactory *iface)
+{
+    return CONTAINING_RECORD(iface, struct dxgi_adapter, IWineDXGIDeviceFactory_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_device_factory_QueryInterface(IWineDXGIDeviceFactory *iface,
+        REFIID iid, void **out)
+{
+    return dxgi_adapter_QueryInterface(&impl_from_IWineDXGIDeviceFactory(iface)->IWineDXGIAdapter_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE dxgi_device_factory_AddRef(IWineDXGIDeviceFactory *iface)
+{
+    return dxgi_adapter_AddRef(&impl_from_IWineDXGIDeviceFactory(iface)->IWineDXGIAdapter_iface);
+}
+
+static ULONG STDMETHODCALLTYPE dxgi_device_factory_Release(IWineDXGIDeviceFactory *iface)
+{
+    return dxgi_adapter_Release(&impl_from_IWineDXGIDeviceFactory(iface)->IWineDXGIAdapter_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_device_factory_CreateDevice(IWineDXGIDeviceFactory *iface,
+        const struct dxgi_device_layer *layer, UINT flags, const D3D_FEATURE_LEVEL *feature_levels,
+        UINT level_count, IUnknown *owner, IUnknown **device)
+{
+    struct dxgi_adapter *adapter = impl_from_IWineDXGIDeviceFactory(iface);
+    struct dxgi_device *owner_device = NULL, *object;
+    HRESULT hr;
+
+    TRACE("iface %p, layer %p, flags %#x, feature_levels %p, level_count %u, owner %p, device %p.\n",
+            iface, layer, flags, feature_levels, level_count, owner, device);
+
+    *device = NULL;
+    if (owner && !(owner_device = unsafe_impl_from_IWineDXGIDevice((IWineDXGIDevice *)owner)))
+        return E_INVALIDARG;
+    if (FAILED(hr = dxgi_device_create(layer, (IDXGIFactory *)&adapter->factory->IWineDXGIFactory_iface,
+            (IDXGIAdapter *)&adapter->IWineDXGIAdapter_iface, flags, feature_levels, level_count,
+            owner_device, &object)))
+        return hr;
+    *device = (IUnknown *)&object->IWineDXGIDevice_iface;
+    return S_OK;
+}
+
+static const IWineDXGIDeviceFactoryVtbl dxgi_device_factory_vtbl =
+{
+    dxgi_device_factory_QueryInterface,
+    dxgi_device_factory_AddRef,
+    dxgi_device_factory_Release,
+    dxgi_device_factory_CreateDevice,
+};
+
 struct dxgi_adapter *unsafe_impl_from_IDXGIAdapter(IDXGIAdapter *iface)
 {
     IWineDXGIAdapter *wine_adapter;
@@ -437,6 +497,7 @@ struct dxgi_adapter *unsafe_impl_from_IDXGIAdapter(IDXGIAdapter *iface)
 static void dxgi_adapter_init(struct dxgi_adapter *adapter, struct dxgi_factory *factory, UINT ordinal)
 {
     adapter->IWineDXGIAdapter_iface.lpVtbl = &dxgi_adapter_vtbl;
+    adapter->IWineDXGIDeviceFactory_iface.lpVtbl = &dxgi_device_factory_vtbl;
     adapter->refcount = 1;
     adapter->wined3d_adapter = wined3d_get_adapter(factory->wined3d, ordinal);
     wined3d_private_store_init(&adapter->private_store);

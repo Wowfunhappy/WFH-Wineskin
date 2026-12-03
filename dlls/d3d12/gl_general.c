@@ -2,7 +2,7 @@
  * Licensed under the GNU LGPL version 2.1 or (at your option) any later version.
  *
  * Every shader stage is translated by vkd3d-shader into shader model 5.0 bytecode for the wined3d
- * device. Each descriptor the shader declares gets a Direct3D 11 slot of its type in that stage, and the
+ * device. Each descriptor the shader declares gets a wined3d slot of its type in that stage, and the
  * pipeline records where the slot's value comes from: a descriptor-table entry, a root descriptor, root
  * constants or a static sampler. Before each draw or dispatch, d3d12_gl_general_bind_resources() reads
  * those sources from the bound root arguments and binds them.
@@ -24,7 +24,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 #define GENERAL_CB_SLOTS D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
 #define GENERAL_SRV_SLOTS D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT
 #define GENERAL_SAMPLER_SLOTS D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT
-/* The most UAV slots a Direct3D 11 device has; it binds device->uav_slot_count of them. */
+/* The most UAV slots a wined3d device has; it binds device->uav_slot_count of them. */
 #define GENERAL_UAV_SLOTS D3D11_1_UAV_SLOT_COUNT
 /* The textures and buffers a stage of an OpenGL program reads. */
 #define GENERAL_TEXTURE_UNITS 16
@@ -848,7 +848,7 @@ static HRESULT translate_registers(const struct d3d12_gl_general_root *root, enu
         }
         if (!n || n > slot_limit[type] - next_slot[type])
         {
-            WARN("Stage %u: %u descriptors of type %u exceed the %u Direct3D 11 slots.\n", stage, n, type, slot_limit[type]);
+            WARN("Stage %u: %u descriptors of type %u exceed the %u wined3d slots.\n", stage, n, type, slot_limit[type]);
             hr = E_NOTIMPL;
             goto done;
         }
@@ -893,7 +893,7 @@ static HRESULT translate_registers(const struct d3d12_gl_general_root *root, enu
 
         if (slot->window > slot_limit[type] - min(next_slot[type], slot_limit[type]))
         {
-            WARN("Stage %u: the slots of descriptor array indices of type %u exceed the %u Direct3D 11 slots.\n",
+            WARN("Stage %u: the slots of descriptor array indices of type %u exceed the %u wined3d slots.\n",
                     stage, type, slot_limit[type]);
             hr = E_NOTIMPL;
             goto done;
@@ -974,7 +974,7 @@ static void stage_bindings_cleanup(struct d3d12_gl_general_stage *stage)
     memset(stage->cb_size, 0, sizeof(stage->cb_size));
 }
 
-/* Translates one stage's shader and records its bindings. The stage's UAVs take the Direct3D 11 UAV slots
+/* Translates one stage's shader and records its bindings. The stage's UAVs take the wined3d UAV slots
  * from *uav_next up to uav_limit (pixel shaders share the slots with render targets); *uav_next gets the
  * first slot after them. */
 static HRESULT translate_stage(struct d3d12_gl_device *device, const struct d3d12_gl_general_root *root,
@@ -1259,7 +1259,7 @@ static HRESULT graphics_translate(struct d3d12_gl_device *device, const D3D12_GR
     memset(indices, 0, sizeof(indices));
     /* The graphics stages' UAVs share the output merger's slots after the render targets, each stage's after
      * those of the stages before it. The pixel shader's UAVs take slots, and a vertex, hull, domain or
-     * geometry shader's where Direct3D 11 stores through them in that stage (device->uav_shader_stages); a
+     * geometry shader's where wined3d stores through them in that stage (device->uav_shader_stages); a
      * pipeline whose shader of another stage has UAVs is not supported. */
     uav_next = desc->NumRenderTargets;
     for (i = 0; i < D3D12_GL_STAGE_CS && SUCCEEDED(hr); ++i)

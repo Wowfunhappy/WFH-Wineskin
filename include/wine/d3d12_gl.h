@@ -1,22 +1,72 @@
-/* Private interfaces and identities shared by the D3D12 GL frontend, Direct3D 11 and D3D11On12. */
+/* Private interfaces and identities shared by the D3D12 GL frontend, Direct3D 11, D3D11On12 and DXGI. */
 #ifndef __WINE_D3D12_GL_H
 #define __WINE_D3D12_GL_H
 
 #include "d3d11on12.h"
 
+/* Layered device */
+enum dxgi_device_layer_id
+{
+    DXGI_DEVICE_LAYER_DEBUG1        = 0x8,
+    DXGI_DEVICE_LAYER_THREAD_SAFE   = 0x10,
+    DXGI_DEVICE_LAYER_DEBUG2        = 0x20,
+    DXGI_DEVICE_LAYER_SWITCH_TO_REF = 0x30,
+    DXGI_DEVICE_LAYER_D3D10_DEVICE  = 0xffffffff,
+};
+
+struct layer_get_size_args
+{
+    DWORD unknown0;
+    DWORD unknown1;
+    DWORD *unknown2;
+    DWORD *unknown3;
+    IDXGIAdapter *adapter;
+    WORD interface_major;
+    WORD interface_minor;
+    WORD version_build;
+    WORD version_revision;
+};
+
+struct dxgi_device_layer
+{
+    enum dxgi_device_layer_id id;
+    HRESULT (WINAPI *init)(enum dxgi_device_layer_id id, DWORD *count, DWORD *values);
+    UINT (WINAPI *get_size)(enum dxgi_device_layer_id id, struct layer_get_size_args *args, DWORD unknown0);
+    HRESULT (WINAPI *create)(enum dxgi_device_layer_id id, void **layer_base, DWORD unknown0,
+            void *device_object, REFIID riid, void **device_layer);
+};
+
 /* Private data of a Direct3D 11 texture whose views can be of its format's sRGB counterpart (a BOOL). */
 static const GUID GUID_WineD3D12GLViewCasting =
         {0xe07b9e8c, 0xaf45, 0x4e2f, {0xb5, 0x36, 0x15, 0x93, 0x6f, 0x75, 0x73, 0x92}};
 
-/* What Direct3D 11 offers the frontend alone, through QueryInterface() of the Direct3D 11 device. */
-static const GUID IID_IWineD3D11Frontend =
-        {0x2d3c7b16, 0x9e41, 0x4d0a, {0x8f, 0x63, 0x1b, 0x70, 0xc5, 0x2e, 0x94, 0xd7}};
-
 struct wined3d_buffer;
-struct wined3d_device;
-struct wined3d_device_context;
-struct wined3d_resource;
 struct wined3d_texture;
+
+/* Makes DXGI devices for the Direct3D version above them, through QueryInterface() of a DXGI adapter. */
+static const GUID IID_IWineDXGIDeviceFactory =
+        {0x7c0e61d8, 0x4f2b, 0x4b57, {0x9d, 0x1c, 0x5e, 0xa8, 0x36, 0xf0, 0x72, 0x4b}};
+
+typedef struct IWineDXGIDeviceFactory IWineDXGIDeviceFactory;
+typedef struct IWineDXGIDeviceFactoryVtbl
+{
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWineDXGIDeviceFactory *iface, REFIID iid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IWineDXGIDeviceFactory *iface);
+    ULONG (STDMETHODCALLTYPE *Release)(IWineDXGIDeviceFactory *iface);
+    /* A DXGI device of the adapter with an object of "layer" above it, which implements IWineDXGIDeviceParent. It has a
+     * wined3d device of its own, of the first of the feature levels the adapter has, or that of "owner", a DXGI device
+     * this interface made, and then refers to the owner. */
+    HRESULT (STDMETHODCALLTYPE *CreateDevice)(IWineDXGIDeviceFactory *iface, const struct dxgi_device_layer *layer,
+            UINT flags, const D3D_FEATURE_LEVEL *feature_levels, UINT level_count, IUnknown *owner, IUnknown **device);
+} IWineDXGIDeviceFactoryVtbl;
+struct IWineDXGIDeviceFactory
+{
+    const IWineDXGIDeviceFactoryVtbl *lpVtbl;
+};
+
+/* What the Direct3D 11 device of D3D11On12 offers the frontend, through its QueryInterface(). */
+static const GUID IID_IWineD3D11Frontend =
+        {0x5f1b9a3e, 0x0c72, 0x4e88, {0xb3, 0x94, 0x6a, 0x2d, 0x81, 0xe7, 0x5c, 0x10}};
 
 typedef struct IWineD3D11Frontend IWineD3D11Frontend;
 typedef struct IWineD3D11FrontendVtbl
@@ -24,21 +74,9 @@ typedef struct IWineD3D11FrontendVtbl
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWineD3D11Frontend *iface, REFIID iid, void **out);
     ULONG (STDMETHODCALLTYPE *AddRef)(IWineD3D11Frontend *iface);
     ULONG (STDMETHODCALLTYPE *Release)(IWineD3D11Frontend *iface);
-    /* Whether wined3d tests depth bounds (wined3d_device_context_apply_depth_bounds()). */
-    BOOL (STDMETHODCALLTYPE *DepthBoundsSupported)(IWineD3D11Frontend *iface);
     /* The Direct3D 12 device ID3D11On12Device::GetD3D12Device() gives, not referenced; NULL once it is
      * destroyed. */
     void (STDMETHODCALLTYPE *SetOn12Device)(IWineD3D11Frontend *iface, IUnknown *device);
-    /* The graphics stages other than the pixel stage whose shaders' stores and atomics on unordered access
-     * views take effect, as a mask of 1u << D3D12_SHADER_VISIBILITY_VERTEX, ... */
-    UINT (STDMETHODCALLTYPE *UavShaderStages)(IWineD3D11Frontend *iface);
-    /* The wined3d device, and its immediate context, under the Direct3D 11 device; neither is referenced. */
-    void (STDMETHODCALLTYPE *GetWineD3DDevice)(IWineD3D11Frontend *iface, struct wined3d_device **device,
-            struct wined3d_device_context **context);
-    /* The wined3d resource of a Direct3D 11 resource of the device (a swapchain's back buffer), not referenced.
-     * It keeps the Direct3D 11 object in memory. */
-    struct wined3d_resource *(STDMETHODCALLTYPE *GetWineD3DResource)(IWineD3D11Frontend *iface,
-            ID3D11Resource *resource);
     /* The Direct3D 11 object of a wined3d buffer or texture of the frontend, referenced for the caller. The first call for one
      * makes the object, described by "desc" (a D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC or D3D11_TEXTURE3D_DESC for a
      * texture of "dimension"); it is the wined3d object's parent and stays in memory as long as that. */
@@ -52,9 +90,12 @@ struct IWineD3D11Frontend
     const IWineD3D11FrontendVtbl *lpVtbl;
 };
 
+/* Makes the Direct3D 11 device of D3D11On12 on the wined3d device of the DXGI device "owner". */
+typedef HRESULT (*wine_d3d11on12_create)(IWineDXGIDeviceFactory *factory, IUnknown *owner, IUnknown **device);
+
 /* D3D11On12 over the frontend, through QueryInterface() of the frontend's Direct3D 12 device. */
 static const GUID IID_IWineD3D12GLOn12 =
-        {0x8b533830, 0x84ce, 0x4d67, {0x8e, 0xe5, 0x45, 0xbb, 0x3b, 0x40, 0x01, 0x8f}};
+        {0x3ad75e02, 0xb16f, 0x4c39, {0x8a, 0x57, 0xd4, 0x09, 0x6b, 0xf2, 0x1e, 0xc3}};
 
 typedef struct IWineD3D12GLOn12 IWineD3D12GLOn12;
 typedef struct IWineD3D12GLOn12Vtbl
@@ -62,10 +103,10 @@ typedef struct IWineD3D12GLOn12Vtbl
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(IWineD3D12GLOn12 *iface, REFIID iid, void **out);
     ULONG (STDMETHODCALLTYPE *AddRef)(IWineD3D12GLOn12 *iface);
     ULONG (STDMETHODCALLTYPE *Release)(IWineD3D12GLOn12 *iface);
-    /* Gives Direct3D 11 work its place among the work of "queues", the device's direct queues, and returns
-     * the device's Direct3D 11 device. */
+    /* Gives Direct3D 11 work its place among the work of "queues", the device's direct queues, and returns the device's
+     * one Direct3D 11 device, which the first call makes. */
     HRESULT (STDMETHODCALLTYPE *Attach)(IWineD3D12GLOn12 *iface, IUnknown *const *queues, UINT queue_count,
-            ID3D11Device **device);
+            wine_d3d11on12_create create, ID3D11Device **device);
     /* The Direct3D 11 resource of a resource of the device, for Direct3D 11 uses "flags" names. */
     HRESULT (STDMETHODCALLTYPE *WrapResource)(IWineD3D12GLOn12 *iface, IUnknown *resource,
             const D3D11_RESOURCE_FLAGS *flags, REFIID iid, void **out);

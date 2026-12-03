@@ -16,7 +16,7 @@ case "$mode" in
     baseline|--reuse-experimental) ;;
     --experimental)
         . "$repo/WineskinSupport/scripts/env.sh"
-        make -C "$build" -j"$WS_JOBS" dlls/d3d12/all dlls/wined3d/all dlls/d3d11/all
+        make -C "$build" -j"$WS_JOBS" dlls/d3d12/all dlls/wined3d/all dlls/d3d11/all dlls/dxgi/all
         ;;
     *) echo "usage: $0 [baseline|--experimental|--reuse-experimental] [probe] (see README.md)" >&2; exit 2 ;;
 esac
@@ -42,7 +42,7 @@ if [ "$mode" = --experimental ]; then
     /usr/bin/rsync -a "$engine/" "$out/engine/"
     engine="$out/engine"
     # Existing Wine service processes may still map the previous DLL inode.
-    for probe_module in d3d12 wined3d d3d11; do
+    for probe_module in d3d12 wined3d d3d11 dxgi; do
         target="$engine/lib/wine/x86_64-windows/$probe_module.dll"
         cp "$build/dlls/$probe_module/x86_64-windows/$probe_module.dll" "$target.tmp.$$"
         mv -f "$target.tmp.$$" "$target"

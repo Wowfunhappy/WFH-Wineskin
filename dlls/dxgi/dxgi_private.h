@@ -39,42 +39,11 @@
 #endif
 #include "wine/wined3d.h"
 #include "wine/winedxgi.h"
+#include "wine/d3d12_gl.h"
 
 enum dxgi_frame_latency
 {
     DXGI_FRAME_LATENCY_MAX     = 16,
-};
-
-/* Layered device */
-enum dxgi_device_layer_id
-{
-    DXGI_DEVICE_LAYER_DEBUG1        = 0x8,
-    DXGI_DEVICE_LAYER_THREAD_SAFE   = 0x10,
-    DXGI_DEVICE_LAYER_DEBUG2        = 0x20,
-    DXGI_DEVICE_LAYER_SWITCH_TO_REF = 0x30,
-    DXGI_DEVICE_LAYER_D3D10_DEVICE  = 0xffffffff,
-};
-
-struct layer_get_size_args
-{
-    DWORD unknown0;
-    DWORD unknown1;
-    DWORD *unknown2;
-    DWORD *unknown3;
-    IDXGIAdapter *adapter;
-    WORD interface_major;
-    WORD interface_minor;
-    WORD version_build;
-    WORD version_revision;
-};
-
-struct dxgi_device_layer
-{
-    enum dxgi_device_layer_id id;
-    HRESULT (WINAPI *init)(enum dxgi_device_layer_id id, DWORD *count, DWORD *values);
-    UINT (WINAPI *get_size)(enum dxgi_device_layer_id id, struct layer_get_size_args *args, DWORD unknown0);
-    HRESULT (WINAPI *create)(enum dxgi_device_layer_id id, void **layer_base, DWORD unknown0,
-            void *device_object, REFIID riid, void **device_layer);
 };
 
 /* TRACE helper functions */
@@ -136,11 +105,17 @@ struct dxgi_device
     struct wined3d_device *wined3d_device;
     struct wined3d_swapchain *implicit_swapchain;
     IWineDXGIAdapter *adapter;
+    /* WINESKIN: the device whose wined3d device this one uses, or NULL. */
+    struct dxgi_device *owner;
 };
 
-HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *layer,
+HRESULT dxgi_device_create(const struct dxgi_device_layer *layer, IDXGIFactory *factory, IDXGIAdapter *adapter,
+        unsigned int flags, const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count,
+        struct dxgi_device *owner, struct dxgi_device **device);
+HRESULT dxgi_device_init(struct dxgi_device *device, const struct dxgi_device_layer *layer,
         IDXGIFactory *factory, IDXGIAdapter *adapter, unsigned int flags,
-        const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count);
+        const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count, struct dxgi_device *owner);
+struct dxgi_device *unsafe_impl_from_IWineDXGIDevice(IWineDXGIDevice *iface);
 
 /* IDXGIOutput */
 struct dxgi_output
@@ -160,6 +135,7 @@ struct dxgi_output *unsafe_impl_from_IDXGIOutput(IDXGIOutput *iface);
 struct dxgi_adapter
 {
     IWineDXGIAdapter IWineDXGIAdapter_iface;
+    IWineDXGIDeviceFactory IWineDXGIDeviceFactory_iface;
     LONG refcount;
     struct wined3d_adapter *wined3d_adapter;
     struct wined3d_private_store private_store;

@@ -17,9 +17,9 @@ bash WineskinSupport/tests/d3d12/run-queue.sh --experimental queue
 bash WineskinSupport/tests/d3d12/run-sm51-parser.sh
 ```
 
-`run-queue.sh --experimental <probe>` builds D3D12, D3D11 and WineD3D, copies the
+`run-queue.sh --experimental <probe>` builds D3D12, D3D11, DXGI and WineD3D, copies the
 staged engine into `/Users/Jonathan/WineskinTests/d3d12/engine`, and atomically
-replaces that copy's x86_64 `d3d12.dll`, `d3d11.dll` and `wined3d.dll`. Existing
+replaces that copy's x86_64 `d3d12.dll`, `d3d11.dll`, `dxgi.dll` and `wined3d.dll`. Existing
 wrappers and the main staged engine are not updated. Binaries, logs, and isolated
 `gl-prefix`/`staged-prefix` live under the same test directory.
 `WINESKIN_TEST_ROOT` overrides the root; it must contain the existing

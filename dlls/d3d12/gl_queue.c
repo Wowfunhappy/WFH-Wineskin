@@ -190,7 +190,7 @@ struct gl_fence
     CRITICAL_SECTION mutex;
     CONDITION_VARIABLE changed;
     UINT64 value;
-    /* The highest value a queue has been asked to signal: every queue runs on the one Direct3D 11 context
+    /* The highest value a queue has been asked to signal: every queue runs on the one wined3d context
      * in submission order, so work submitted after that signal already follows the work before it. */
     UINT64 issued;
     BOOL has_issued;
@@ -1326,8 +1326,7 @@ static HRESULT list_execute(struct gl_list *list)
     d3d12_gl_buffer_release(e->index_bound);
     d3d12_gl_buffer_release(e->index_scratch);
     free(e);
-    if (FAILED(hr)) return hr;
-    return ID3D11Device_GetDeviceRemovedReason(device->d3d11_device);
+    return hr;
 }
 
 /* "dst" keeps its own reference on the buffer's owner. */
@@ -1866,7 +1865,7 @@ static void new_pipelines_wait(struct d3d12_gl_device *device)
 static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
         ID3D12CommandList *const *command_lists)
 {
-    ID3DDeviceContextState *application_state = NULL;
+    struct wined3d_state *application_state = NULL;
     struct gl_list *list;
     LONGLONG wait_start = d3d12_gl_perf_ticks(), execute_start, elapsed;
     UINT i, draws_before, native_before, runs_before;
@@ -2153,7 +2152,7 @@ static HRESULT queue_signal_now(struct gl_queue *object, ID3D12Fence *fence, UIN
 }
 
 /* Whether work after a Wait for the value may run: the fence has the value, or a queue signal of the value
- * is already ahead of it on the Direct3D 11 context. */
+ * is already ahead of it on the wined3d context. */
 static BOOL fence_reached(struct gl_fence *fence, UINT64 value)
 {
     BOOL reached;
@@ -4203,7 +4202,7 @@ HRESULT d3d12_gl_queue_create(struct d3d12_gl_device *device,
     HRESULT hr;
     if (!out) return E_POINTER;
     *out = NULL;
-    /* Every queue runs its lists on the one Direct3D 11 context, in submission order. */
+    /* Every queue runs its lists on the one wined3d context, in submission order. */
     if (!desc || (desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT && desc->Type != D3D12_COMMAND_LIST_TYPE_COMPUTE
             && desc->Type != D3D12_COMMAND_LIST_TYPE_COPY)
             || (desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && desc->Priority != D3D12_COMMAND_QUEUE_PRIORITY_HIGH)

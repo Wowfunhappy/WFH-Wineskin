@@ -398,7 +398,29 @@ cleanup:
     return hr;
 }
 
-/* D3D11On12 over the Direct3D 12 GL frontend: the Direct3D 11 device is the one the frontend replays its
+/* The Direct3D 11 device is on the wined3d device of "owner", the Direct3D 12 frontend's DXGI device. The immediate
+ * context's state is one the frontend made for it. */
+static HRESULT on12_device_create(IWineDXGIDeviceFactory *factory, IUnknown *owner, IUnknown **device)
+{
+    static const struct dxgi_device_layer layer =
+            {DXGI_DEVICE_LAYER_D3D10_DEVICE, layer_init, layer_get_size, layer_create};
+    ID3D11Device *d3d11_device;
+    HRESULT hr;
+
+    if (FAILED(hr = factory->lpVtbl->CreateDevice(factory, &layer, 0, NULL, 0, owner, device)))
+        return hr;
+    if (FAILED(hr = IUnknown_QueryInterface(*device, &IID_ID3D11Device, (void **)&d3d11_device)))
+    {
+        IUnknown_Release(*device);
+        *device = NULL;
+        return hr;
+    }
+    impl_from_ID3D11Device(d3d11_device)->d3d11_only = TRUE;
+    ID3D11Device_Release(d3d11_device);
+    return S_OK;
+}
+
+/* D3D11On12 over the Direct3D 12 GL frontend: the Direct3D 11 device is on the wined3d device the frontend replays its
  * queues on, so that both share every resource; the frontend keeps Direct3D 11 work in order with the
  * work of the queues given here. */
 HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
@@ -465,7 +487,7 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
         return E_INVALIDARG;
     }
 
-    hr = bridge->lpVtbl->Attach(bridge, queues, queue_count, &native_device);
+    hr = bridge->lpVtbl->Attach(bridge, queues, queue_count, on12_device_create, &native_device);
     bridge->lpVtbl->Release(bridge);
     if (FAILED(hr)) return hr;
     if (selected_level != ID3D11Device_GetFeatureLevel(native_device))

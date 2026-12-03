@@ -330,7 +330,7 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     TRACE("adapter %p, minimum_feature_level %#x, iid %s, device %p.\n",
             adapter, minimum_feature_level, debugstr_guid(iid), device);
 
-    /* WINESKIN: the device that draws through Direct3D 11 and WineD3D is made when the graphics card is
+    /* WINESKIN: the device that draws through WineD3D is made when the graphics card is
      * said to do DirectX 12 (wined3d_get_max_directx_version(), which is UINT_MAX when nothing is set), or
      * when WINESKIN_D3D12_GL is 1. */
     max_directx = wined3d_get_max_directx_version();

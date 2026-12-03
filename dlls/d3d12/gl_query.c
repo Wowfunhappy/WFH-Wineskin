@@ -1,8 +1,8 @@
 /* Query heaps and command signatures for the D3D12 frontend.
  * Licensed under the GNU LGPL version 2.1 or (at your option) any later version.
  *
- * Each query of a heap is a Direct3D 11 query, made when the query is first begun or ended. Resolving
- * waits for the Direct3D 11 results and writes them into the destination buffer in the D3D12 layout; a
+ * Each query of a heap is a wined3d query, made when the query is first begun or ended. Resolving
+ * waits for the wined3d results and writes them into the destination buffer in the D3D12 layout; a
  * query that was never issued resolves to zero.
  */
 #include <stdlib.h>
@@ -18,7 +18,7 @@ struct gl_query_heap
     struct d3d12_gl_device *device;
     D3D12_QUERY_HEAP_DESC desc;
     struct wined3d_query **queries;
-    /* Stream-output statistics count on the CPU from each stream-output draw's statistics: Direct3D 11
+    /* Stream-output statistics count on the CPU from each stream-output draw's statistics: wined3d's
      * stream-output queries on one stream cannot overlap in OpenGL, and the draws use their own. */
     D3D12_QUERY_DATA_SO_STATISTICS *so_data;
 };

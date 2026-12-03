@@ -221,12 +221,6 @@ static int gl_state_compare(const void *key, const struct wine_rb_entry *entry)
     return memcmp(key, &WINE_RB_ENTRY_VALUE(entry, struct gl_state, entry)->key, sizeof(struct gl_state_key));
 }
 
-void d3d12_gl_device_objects_init(struct d3d12_gl_device *device)
-{
-    wine_rb_init(&device->samplers, gl_sampler_compare);
-    wine_rb_init(&device->states, gl_state_compare);
-}
-
 /* The state of a key, every byte of which is set. */
 static HRESULT gl_state_create(struct d3d12_gl_device *device, const struct gl_state_key *key, struct gl_state **out)
 {
@@ -560,6 +554,45 @@ void d3d12_gl_reset_hidden_state(struct d3d12_gl_device *device)
 {
     d3d12_gl_set_strip_cut(device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF);
     d3d12_gl_set_depth_bounds(device, FALSE, 0.0f, 1.0f);
+}
+
+/* Context states. Whatever the immediate context has bound and set but primitive restart and depth bounds is in the
+ * wined3d state that is current. wined3d destroys the one that is current as the wined3d device goes. */
+
+HRESULT d3d12_gl_context_state_create(struct d3d12_gl_device *device, struct wined3d_state **state)
+{
+    enum wined3d_feature_level level = (enum wined3d_feature_level)device->feature_level;
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    hr = wined3d_state_create(device->wined3d_device, &level, 1, state);
+    wined3d_mutex_unlock();
+    if (FAILED(hr))
+    {
+        WARN("Failed to create a context state, hr %#lx.\n", hr);
+        *state = NULL;
+    }
+    return hr;
+}
+
+void d3d12_gl_context_state_destroy(struct wined3d_state *state)
+{
+    if (!state) return;
+    wined3d_mutex_lock();
+    wined3d_state_destroy(state);
+    wined3d_mutex_unlock();
+}
+
+/* Returns the state that was current. */
+struct wined3d_state *d3d12_gl_context_state_swap(struct d3d12_gl_device *device, struct wined3d_state *state)
+{
+    struct wined3d_state *previous;
+
+    wined3d_mutex_lock();
+    previous = wined3d_device_get_state(device->wined3d_device);
+    wined3d_device_context_set_state(device->wined3d_context, state);
+    wined3d_mutex_unlock();
+    return previous;
 }
 
 /* Buffers and textures. wined3d refers to those it has bound. They have no parent until D3D11On12 wraps them, which gives them
@@ -993,6 +1026,53 @@ BOOL d3d12_gl_logic_op_supported(struct d3d12_gl_device *device)
     hr = wined3d_device_get_device_caps(device->wined3d_device, &caps);
     wined3d_mutex_unlock();
     return SUCCEEDED(hr) && caps.logic_op;
+}
+
+/* wined3d tests depth bounds where it reports the NVDB format, as Direct3D 9 drivers do. */
+static BOOL depth_bounds_supported(struct d3d12_gl_device *device)
+{
+    struct wined3d_device_creation_parameters params;
+    struct wined3d_adapter *adapter;
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    adapter = device_adapter(device, &params);
+    hr = wined3d_check_device_format(wined3d_device_get_wined3d(device->wined3d_device), adapter, params.device_type,
+            WINED3DFMT_B8G8R8X8_UNORM, 0, 0, WINED3D_RTYPE_TEXTURE_2D, WINED3DFMT_NVDB);
+    wined3d_mutex_unlock();
+    return hr == WINED3D_OK;
+}
+
+static UINT uav_shader_stages(struct d3d12_gl_device *device)
+{
+    static const struct
+    {
+        enum wined3d_shader_type type;
+        D3D12_SHADER_VISIBILITY visibility;
+    }
+    stages[] =
+    {
+        {WINED3D_SHADER_TYPE_VERTEX, D3D12_SHADER_VISIBILITY_VERTEX},
+        {WINED3D_SHADER_TYPE_HULL, D3D12_SHADER_VISIBILITY_HULL},
+        {WINED3D_SHADER_TYPE_DOMAIN, D3D12_SHADER_VISIBILITY_DOMAIN},
+        {WINED3D_SHADER_TYPE_GEOMETRY, D3D12_SHADER_VISIBILITY_GEOMETRY},
+    };
+    UINT mask, ret = 0, i;
+
+    wined3d_mutex_lock();
+    mask = wined3d_device_get_uav_shader_stages(device->wined3d_device);
+    wined3d_mutex_unlock();
+    for (i = 0; i < ARRAY_SIZE(stages); ++i)
+        if (mask & (1u << stages[i].type)) ret |= 1u << stages[i].visibility;
+    return ret;
+}
+
+void d3d12_gl_device_objects_init(struct d3d12_gl_device *device)
+{
+    device->depth_bounds_supported = depth_bounds_supported(device);
+    device->uav_shader_stages = uav_shader_stages(device);
+    wine_rb_init(&device->samplers, gl_sampler_compare);
+    wine_rb_init(&device->states, gl_state_compare);
 }
 
 /* Copies, uploads and maps of any resource. */

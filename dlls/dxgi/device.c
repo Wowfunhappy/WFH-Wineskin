@@ -95,11 +95,14 @@ static ULONG STDMETHODCALLTYPE dxgi_device_Release(IWineDXGIDevice *iface)
         if (device->child_layer)
             IUnknown_Release(device->child_layer);
         wined3d_mutex_lock();
-        wined3d_swapchain_decref(device->implicit_swapchain);
+        if (device->implicit_swapchain)
+            wined3d_swapchain_decref(device->implicit_swapchain);
         wined3d_device_decref(device->wined3d_device);
         wined3d_mutex_unlock();
         IWineDXGIAdapter_Release(device->adapter);
         wined3d_private_store_cleanup(&device->private_store);
+        if (device->owner)
+            IWineDXGIDevice_Release(&device->owner->IWineDXGIDevice_iface);
         free(device);
     }
 
@@ -484,9 +487,18 @@ static const struct IWineDXGISwapChainFactoryVtbl dxgi_swapchain_factory_vtbl =
     dxgi_swapchain_factory_create_swapchain,
 };
 
-HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *layer,
+struct dxgi_device *unsafe_impl_from_IWineDXGIDevice(IWineDXGIDevice *iface)
+{
+    if (!iface || iface->lpVtbl != &dxgi_device_vtbl)
+        return NULL;
+    return impl_from_IWineDXGIDevice(iface);
+}
+
+/* WINESKIN: with "owner" the device uses the owner's wined3d device. The wined3d device's parent is the owner's layer, so
+ * the owner stays in memory. */
+HRESULT dxgi_device_init(struct dxgi_device *device, const struct dxgi_device_layer *layer,
         IDXGIFactory *factory, IDXGIAdapter *adapter, unsigned int flags,
-        const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count)
+        const D3D_FEATURE_LEVEL *feature_levels, unsigned int level_count, struct dxgi_device *owner)
 {
     struct wined3d_device_parent *wined3d_device_parent;
     struct wined3d_swapchain_desc swapchain_desc;
@@ -565,6 +577,20 @@ HRESULT dxgi_device_init(struct dxgi_device *device, struct dxgi_device_layer *l
     }
     wined3d_device_parent = IWineDXGIDeviceParent_get_wined3d_device_parent(dxgi_device_parent);
     IWineDXGIDeviceParent_Release(dxgi_device_parent);
+
+    if (owner)
+    {
+        IWineDXGIDevice_AddRef(&owner->IWineDXGIDevice_iface);
+        device->owner = owner;
+        wined3d_device_incref(device->wined3d_device = owner->wined3d_device);
+        wined3d_device_parent->ops->wined3d_device_created(wined3d_device_parent, device->wined3d_device);
+        wined3d_mutex_unlock();
+
+        device->adapter = &dxgi_adapter->IWineDXGIAdapter_iface;
+        IWineDXGIAdapter_AddRef(device->adapter);
+
+        return S_OK;
+    }
 
     if (FAILED(hr = wined3d_device_create(dxgi_factory->wined3d,
             dxgi_adapter->wined3d_adapter, WINED3D_DEVICE_TYPE_HAL, NULL, 0, 4,

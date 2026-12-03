@@ -7,7 +7,6 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 #include "gl_private.h"
-#include "dxgi1_4.h"
 #include "wine/debug.h"
 #include <math.h>
 #include <stdio.h>
@@ -144,8 +143,7 @@ static void swapchain_dump(struct gl_swapchain *chain, struct wined3d_texture *s
 static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
 {
     struct gl_swapchain *chain = (struct gl_swapchain *)iface;
-    struct wined3d_texture *src;
-    ID3D11Resource *dst = NULL;
+    struct wined3d_texture *src, *dst = NULL;
     LONGLONG present_start;
     HRESULT hr;
     BOOL fullscreen;
@@ -168,16 +166,9 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
     if (!(flags & DXGI_PRESENT_TEST))
     {
         src = d3d12_gl_resource_texture(chain->buffers[chain->current]);
-        /* DXGI's swapchain is one of the Direct3D 11 device, and so is its buffer. */
-        if (FAILED(hr = IDXGISwapChain3_GetBuffer(chain->native, 0, &IID_ID3D11Resource, (void **)&dst))) goto done;
-        d3d12_gl_copy_whole(chain->device, chain->device->d3d11_frontend->lpVtbl->GetWineD3DResource(
-                chain->device->d3d11_frontend, dst), wined3d_texture_get_resource(src));
+        if (FAILED(hr = d3d12_gl_dxgi_back_buffer(chain->native, &dst))) goto done;
+        d3d12_gl_copy_whole(chain->device, wined3d_texture_get_resource(dst), wined3d_texture_get_resource(src));
         swapchain_dump(chain, src);
-        if (FAILED(hr = ID3D11Device_GetDeviceRemovedReason(chain->device->d3d11_device)))
-        {
-            d3d12_gl_device_mark_removed(chain->device, hr);
-            goto done;
-        }
     }
     present_start = d3d12_gl_perf_ticks();
     hr = IDXGISwapChain3_Present(chain->native, interval, flags);
@@ -187,7 +178,7 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
     else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG)
         d3d12_gl_device_mark_removed(chain->device, hr);
 done:
-    if (dst) ID3D11Resource_Release(dst);
+    if (dst) wined3d_texture_decref(dst);
     d3d12_gl_device_unlock(chain->device);
     return hr;
 }
@@ -688,13 +679,13 @@ HRESULT d3d12_gl_swapchain_create(struct d3d12_gl_device *device, ID3D12CommandQ
         if (other || window == GetDesktopWindow()) return E_ACCESSDENIED;
     }
     if (FAILED(hr = IDXGIFactory_QueryInterface(factory, &IID_IDXGIFactory2, (void **)&factory2))) return hr;
-    /* Passing the real D3D11 device selects its WineD3D swapchain factory,
-     * never this queue's factory or DXGI's Vulkan-specific D3D12 path. */
+    /* The DXGI device's swapchains are wined3d's: neither this queue's factory nor DXGI's Vulkan-specific
+     * Direct3D 12 path makes them. */
     native_desc = *desc;
     /* WineD3D uses the supplied sync interval for this behavior. Preserve the
      * public opt-in ourselves because the native descriptor drops this bit. */
     native_desc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)device->d3d11_device,
+    hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, device->dxgi_device,
             window, &native_desc, fullscreen_desc, output, &native);
     IDXGIFactory2_Release(factory2);
     if (FAILED(hr)) return hr;
