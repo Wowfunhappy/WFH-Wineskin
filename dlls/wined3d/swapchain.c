@@ -662,6 +662,27 @@ static bool swapchain_present_is_partial_copy(struct wined3d_swapchain *swapchai
     return false;
 }
 
+/* WINESKIN: macOS's multithreaded OpenGL engine (winemac.drv's MultithreadedOpenGL, on by default) runs the
+ * command stream's OpenGL calls on a thread of its own, and a swap with vertical sync holds that thread until
+ * the display takes the frame. A call that answers something, such as an event query's poll, waits until the
+ * engine's thread has run every call queued before it: with frames queued behind a waiting swap, a game's
+ * fence learns of a finished frame a refresh or two late, and a game that paces itself by its fences (Ori and
+ * the Blind Forest: 33-49 ms between some of its frames at 60 Hz, ~16 ms in most) loses whole refreshes. Before
+ * a swap with vertical sync the command stream waits until the engine's thread has run everything queued
+ * (glGetError() answers only then), so that the engine holds at most the swap being issued.
+ * WINESKIN_NO_PRESENT_SYNC=1 leaves the wait out. */
+static bool swapchain_gl_sync_before_swap(void)
+{
+    static int sync = -1;
+
+    if (sync < 0)
+    {
+        const char *env = getenv("WINESKIN_NO_PRESENT_SYNC");
+        sync = !(env && *env && *env != '0');
+    }
+    return sync;
+}
+
 static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags)
 {
@@ -717,6 +738,9 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
             WARN_(d3d_perf)("Multiple contexts, calling glFinish() to enforce ordering.\n");
             gl_info->gl_ops.gl.p_glFinish();
         }
+
+        if (swap_interval && swapchain_gl_sync_before_swap())
+            gl_info->gl_ops.gl.p_glGetError(); /* WINESKIN: the wait, see swapchain_gl_sync_before_swap() */
 
         /* call wglSwapBuffers through the gl table to avoid confusing the Steam overlay */
         gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
