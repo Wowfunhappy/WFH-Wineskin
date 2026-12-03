@@ -317,6 +317,17 @@ struct gl_render_pass_end
     D3D12_RENDER_PASS_ENDING_ACCESS access;
     D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS *subresources;
 };
+/* Memory of a list's commands, for one recording at a time: allocations are zero, are never freed on their own and go together when
+ * the list is cleared. Recording threads would otherwise meet at the process heap, thousands of times a frame. */
+struct gl_arena_chunk
+{
+    struct gl_arena_chunk *next;
+    SIZE_T size, used;
+};
+struct gl_arena
+{
+    struct gl_arena_chunk *first, *current;
+};
 struct gl_list
 {
     ID3D12GraphicsCommandList iface;
@@ -330,6 +341,8 @@ struct gl_list
     /* Submissions of the list that a queue holds back behind a Wait. */
     UINT held;
     struct gl_command *commands, **tail;
+    /* What the commands and their arrays are in. */
+    struct gl_arena arena;
     /* Non-owning pointers into commands; commands retain the objects. */
     ID3D12RootSignature *record_root, *record_compute_root;
     BOOL render_pass;
@@ -474,6 +487,85 @@ static void list_render_pass_clear(struct gl_list *list)
     list->render_pass_flags = 0;
 }
 
+/* A chunk's memory starts at a multiple of 16 bytes behind its header. */
+#define ARENA_HEADER ((sizeof(struct gl_arena_chunk) + 15) & ~(SIZE_T)15)
+#define ARENA_MIN_CHUNK (8 * 1024)
+#define ARENA_MAX_CHUNK (64 * 1024)
+#define ARENA_KEEP (128 * 1024)
+
+static void *arena_alloc(struct gl_arena *arena, SIZE_T size)
+{
+    struct gl_arena_chunk *chunk = arena->current, *next;
+    SIZE_T capacity;
+    void *ret;
+
+    if (size > ~(SIZE_T)0 - 64) return NULL;
+    size = (size + 15) & ~(SIZE_T)15;
+    while (chunk && chunk->size - chunk->used < size)
+    {
+        if (!(next = chunk->next)) break;
+        arena->current = chunk = next;
+    }
+    if (!chunk || chunk->size - chunk->used < size)
+    {
+        capacity = chunk ? min(chunk->size * 2, ARENA_MAX_CHUNK) : ARENA_MIN_CHUNK;
+        capacity = max(capacity, size);
+        if (!(next = malloc(ARENA_HEADER + capacity))) return NULL;
+        next->next = NULL;
+        next->size = capacity;
+        next->used = 0;
+        if (chunk) chunk->next = next;
+        else arena->first = next;
+        arena->current = chunk = next;
+    }
+    ret = (char *)chunk + ARENA_HEADER + chunk->used;
+    chunk->used += size;
+    memset(ret, 0, size);
+    return ret;
+}
+
+/* Makes everything allocated free for the next recording and gives back what is more than a usual list needs. */
+static void arena_rewind(struct gl_arena *arena)
+{
+    struct gl_arena_chunk *chunk, *next;
+    SIZE_T kept = 0;
+
+    for (chunk = arena->first; chunk; chunk = next)
+    {
+        next = chunk->next;
+        chunk->used = 0;
+        kept += chunk->size;
+        if (kept <= ARENA_KEEP || chunk == arena->first) continue;
+        break;
+    }
+    if (chunk)
+    {
+        /* "chunk" is the first one over the limit: it and what follows go. */
+        struct gl_arena_chunk *last = arena->first;
+
+        while (last->next != chunk) last = last->next;
+        last->next = NULL;
+        for (; chunk; chunk = next)
+        {
+            next = chunk->next;
+            free(chunk);
+        }
+    }
+    arena->current = arena->first;
+}
+
+static void arena_cleanup(struct gl_arena *arena)
+{
+    struct gl_arena_chunk *chunk, *next;
+
+    for (chunk = arena->first; chunk; chunk = next)
+    {
+        next = chunk->next;
+        free(chunk);
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
 /* Command lists own snapshots of CPU descriptors and retain their resources.
  * No immediate-context calls are made during recording. */
 static void list_clear_commands(struct gl_list *list)
@@ -488,7 +580,6 @@ static void list_clear_commands(struct gl_list *list)
         {
             case GL_COMMAND_CLEAR_RTV:
                 d3d12_gl_view_release(command->u.clear.view);
-                free(command->u.clear.rects);
                 break;
             case GL_COMMAND_COPY_TEXTURE:
                 d3d12_gl_resource_drop(command->u.copy.dst.pResource);
@@ -511,7 +602,6 @@ static void list_clear_commands(struct gl_list *list)
                 break;
             case GL_COMMAND_CLEAR_DSV:
                 d3d12_gl_view_release(command->u.clear_depth.view);
-                free(command->u.clear_depth.rects);
                 break;
             case GL_COMMAND_DESCRIPTOR_HEAPS:
                 if (command->u.heaps[0]) ID3D12DescriptorHeap_Release(command->u.heaps[0]);
@@ -520,7 +610,6 @@ static void list_clear_commands(struct gl_list *list)
             case GL_COMMAND_VERTEX_BUFFERS:
                 for (i = 0; i < command->u.vertex_buffers.count; ++i)
                     d3d12_gl_buffer_reference_release(&command->u.vertex_buffers.bindings[i].reference);
-                free(command->u.vertex_buffers.bindings);
                 break;
             case GL_COMMAND_INDEX_BUFFER:
                 d3d12_gl_buffer_reference_release(&command->u.index_buffer.reference);
@@ -541,18 +630,8 @@ static void list_clear_commands(struct gl_list *list)
                 if (command->u.aliasing.pResourceBefore) d3d12_gl_resource_drop(command->u.aliasing.pResourceBefore);
                 if (command->u.aliasing.pResourceAfter) d3d12_gl_resource_drop(command->u.aliasing.pResourceAfter);
                 break;
-            case GL_COMMAND_ROOT_CONSTANTS:
-                free(command->u.root_constants.values);
-                break;
-            case GL_COMMAND_VIEWPORTS:
-                free(command->u.viewports.viewports);
-                break;
-            case GL_COMMAND_SCISSORS:
-                free(command->u.scissors.rects);
-                break;
             case GL_COMMAND_CLEAR_UAV:
                 d3d12_gl_view_release(command->u.clear_uav.view);
-                free(command->u.clear_uav.rects);
                 break;
             case GL_COMMAND_QUERY_BEGIN:
             case GL_COMMAND_QUERY_END:
@@ -566,12 +645,6 @@ static void list_clear_commands(struct gl_list *list)
             case GL_COMMAND_BUNDLE:
                 ID3D12GraphicsCommandList_Release(command->u.bundle);
                 break;
-            case GL_COMMAND_SO_TARGETS:
-                free(command->u.so_targets.views);
-                break;
-            case GL_COMMAND_WRITE_IMMEDIATE:
-                free(command->u.write_immediate.parameters);
-                break;
             case GL_COMMAND_CLEAR_STATE:
                 if (command->u.pipeline) ID3D12PipelineState_Release(command->u.pipeline);
                 break;
@@ -583,8 +656,8 @@ static void list_clear_commands(struct gl_list *list)
             default:
                 break;
         }
-        free(command);
     }
+    arena_rewind(&list->arena);
     list->tail = &list->commands;
     list->record_root = list->record_compute_root = NULL;
 }
@@ -594,7 +667,7 @@ static struct gl_command *list_new_command(struct gl_list *list, enum gl_command
     struct gl_command *command;
     if (!list->recording) { list_set_error(list, E_FAIL, __func__, __LINE__); return NULL; }
     if (FAILED(list->error)) return NULL;
-    if (!(command = calloc(1, sizeof(*command))))
+    if (!(command = arena_alloc(&list->arena, sizeof(*command))))
     {
         list_set_error(list, E_OUTOFMEMORY, __func__, __LINE__);
         return NULL;
@@ -648,8 +721,8 @@ static void list_root_constants(struct gl_list *object, BOOL compute, UINT param
     command->u.root_constants.parameter = parameter;
     command->u.root_constants.offset = offset;
     command->u.root_constants.count = count;
-    if (count && !(command->u.root_constants.values = malloc(count * sizeof(UINT))))
-    { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+    if (count && !(command->u.root_constants.values = arena_alloc(&object->arena, (SIZE_T)count * sizeof(UINT))))
+    { list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
     if (count) memcpy(command->u.root_constants.values, data, count * sizeof(UINT));
     list_append_command(object, command);
 }
@@ -2421,6 +2494,7 @@ static ULONG STDMETHODCALLTYPE list_Release(ID3D12GraphicsCommandList *This)
         d3d12_gl_device_unlock(object->device);
         ID3D12Device9_Release(&object->device->ID3D12Device_iface);
         d3d12_gl_private_destroy(This);
+        arena_cleanup(&object->arena);
         free(object);
     }
     return count;
@@ -2518,6 +2592,7 @@ static void list_detach_held(struct gl_list *list)
     }
     list->commands = NULL;
     list->tail = &list->commands;
+    memset(&list->arena, 0, sizeof(list->arena)); /* The copy has it, with the commands. */
     list->held = 0;
 }
 
@@ -2538,17 +2613,16 @@ static HRESULT STDMETHODCALLTYPE list_Reset(ID3D12GraphicsCommandList *This,
     else if (next->recording) hr = E_INVALIDARG;
     else
     {
+        if (initial_state && FAILED(hr = d3d12_gl_pipeline_validate(object->device, initial_state))) goto done;
+        if (next->type != object->type) { hr = E_INVALIDARG; goto done; }
+        list_clear_commands(object);
         if (initial_state)
         {
-            hr = d3d12_gl_pipeline_validate(object->device, initial_state);
-            if (FAILED(hr)) goto done;
-            if (!(initial = calloc(1, sizeof(*initial)))) { hr = E_OUTOFMEMORY; goto done; }
+            if (!(initial = arena_alloc(&object->arena, sizeof(*initial)))) { hr = E_OUTOFMEMORY; goto done; }
             initial->type = GL_COMMAND_PIPELINE;
             initial->u.pipeline = initial_state;
             ID3D12PipelineState_AddRef(initial_state);
         }
-        if (next->type != object->type) { hr = E_INVALIDARG; goto done; }
-        list_clear_commands(object);
         allocator_internal_addref(next);
         allocator_internal_release(object->allocator);
         object->allocator = next;
@@ -2615,7 +2689,7 @@ static void STDMETHODCALLTYPE list_Dispatch(ID3D12GraphicsCommandList *This,
     if (x > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
             || u > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
             || z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
-    { free(command); list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+    { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
     command->u.dispatch.x = x;
     command->u.dispatch.y = u;
     command->u.dispatch.z = z;
@@ -2634,7 +2708,7 @@ static void STDMETHODCALLTYPE list_CopyBufferRegion(ID3D12GraphicsCommandList *T
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_COPY_BUFFER))) return;
     hr = d3d12_gl_validate_copy_buffer(object->device, dst_buffer, dst_offset, src_buffer, src_offset, byte_count);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     d3d12_gl_resource_hold(dst_buffer);
     d3d12_gl_resource_hold(src_buffer);
     command->u.buffer_copy.dst = dst_buffer;
@@ -2658,7 +2732,7 @@ static void STDMETHODCALLTYPE list_CopyTextureRegion(ID3D12GraphicsCommandList *
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_COPY_TEXTURE))) return;
     hr = d3d12_gl_validate_copy_texture(object->device, dst, dst_x, dst_y, dst_z, src, src_box);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     command->u.copy.dst = *dst;
     command->u.copy.src = *src;
     command->u.copy.x = dst_x;
@@ -2679,7 +2753,7 @@ static void STDMETHODCALLTYPE list_CopyResource(ID3D12GraphicsCommandList *This,
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_COPY_RESOURCE))) return;
     hr = d3d12_gl_copy_resource(object->device, dst_resource, src_resource, FALSE);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     d3d12_gl_resource_hold(dst_resource);
     d3d12_gl_resource_hold(src_resource);
     command->u.buffer_copy.dst = dst_resource;
@@ -2712,7 +2786,6 @@ static void STDMETHODCALLTYPE list_ResolveSubresource(ID3D12GraphicsCommandList 
     if (FAILED(hr = d3d12_gl_resolve_subresource(object->device, dst_resource, dst_sub_resource,
             src_resource, src_sub_resource, format, FALSE)))
     {
-        free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
     }
@@ -2753,8 +2826,8 @@ static void STDMETHODCALLTYPE list_RSSetViewports(ID3D12GraphicsCommandList *Thi
                     && viewports[i].MaxDepth >= 0.0f && viewports[i].MaxDepth <= 1.0f))
             { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
         if (!(command = list_new_command(object, GL_COMMAND_VIEWPORTS))) return;
-        if (viewport_count && !(command->u.viewports.viewports = calloc(viewport_count, sizeof(D3D12_VIEWPORT))))
-        { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+        if (viewport_count && !(command->u.viewports.viewports = arena_alloc(&object->arena, (SIZE_T)viewport_count * sizeof(D3D12_VIEWPORT))))
+        { list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
         command->u.viewports.count = viewport_count;
         for (i = 0; i < viewport_count; ++i)
             memcpy(&command->u.viewports.viewports[i], &viewports[i], sizeof(D3D12_VIEWPORT));
@@ -2789,8 +2862,8 @@ static void STDMETHODCALLTYPE list_RSSetScissorRects(ID3D12GraphicsCommandList *
     if (rect_count != 1)
     {
         if (!(command = list_new_command(object, GL_COMMAND_SCISSORS))) return;
-        if (rect_count && !(command->u.scissors.rects = calloc(rect_count, sizeof(RECT))))
-        { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+        if (rect_count && !(command->u.scissors.rects = arena_alloc(&object->arena, (SIZE_T)rect_count * sizeof(RECT))))
+        { list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
         command->u.scissors.count = rect_count;
         if (rect_count) memcpy(command->u.scissors.rects, rects, rect_count * sizeof(RECT));
         list_append_command(object, command);
@@ -2833,7 +2906,7 @@ static void STDMETHODCALLTYPE list_SetPipelineState(ID3D12GraphicsCommandList *T
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_PIPELINE))) return;
     hr = d3d12_gl_pipeline_validate(object->device, pipeline_state);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     ID3D12PipelineState_AddRef(pipeline_state);
     command->u.pipeline = pipeline_state;
     list_append_command(object, command);
@@ -2855,7 +2928,7 @@ static void STDMETHODCALLTYPE list_ResourceBarrier(ID3D12GraphicsCommandList *Th
         {
             if (!(command = list_new_command(object, GL_COMMAND_TRANSITION))) return;
             hr = d3d12_gl_transition_resource(object->device, &barriers[i].Transition, FALSE);
-            if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+            if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
             command->u.transition = barriers[i].Transition;
             d3d12_gl_resource_hold(command->u.transition.pResource);
         }
@@ -2863,7 +2936,7 @@ static void STDMETHODCALLTYPE list_ResourceBarrier(ID3D12GraphicsCommandList *Th
         {
             if (!(command = list_new_command(object, GL_COMMAND_UAV_BARRIER))) return;
             hr = d3d12_gl_uav_barrier(object->device, barriers[i].UAV.pResource, FALSE);
-            if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+            if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
             command->u.barrier_resource = barriers[i].UAV.pResource;
             if (command->u.barrier_resource) d3d12_gl_resource_hold(command->u.barrier_resource);
         }
@@ -2872,7 +2945,7 @@ static void STDMETHODCALLTYPE list_ResourceBarrier(ID3D12GraphicsCommandList *Th
             if (!(command = list_new_command(object, GL_COMMAND_ALIASING_BARRIER))) return;
             hr = d3d12_gl_aliasing_barrier(object->device, barriers[i].Aliasing.pResourceBefore,
                     barriers[i].Aliasing.pResourceAfter, FALSE);
-            if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+            if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
             command->u.aliasing = barriers[i].Aliasing;
             if (command->u.aliasing.pResourceBefore) d3d12_gl_resource_hold(command->u.aliasing.pResourceBefore);
             if (command->u.aliasing.pResourceAfter) d3d12_gl_resource_hold(command->u.aliasing.pResourceAfter);
@@ -2917,7 +2990,7 @@ static void STDMETHODCALLTYPE list_SetDescriptorHeaps(ID3D12GraphicsCommandList 
             slot = 1;
         }
         if (FAILED(hr) || selected[slot])
-        { free(command); list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+        { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
         selected[slot] = heaps[i];
     }
     for (i = 0; i < 2; ++i)
@@ -2936,7 +3009,7 @@ static void STDMETHODCALLTYPE list_SetComputeRootSignature(ID3D12GraphicsCommand
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_COMPUTE_ROOT))) return;
     hr = d3d12_gl_root_validate(object->device, root_signature);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     ID3D12RootSignature_AddRef(root_signature);
     command->u.root = object->record_compute_root = root_signature;
     list_append_command(object, command);
@@ -2950,7 +3023,7 @@ static void STDMETHODCALLTYPE list_SetGraphicsRootSignature(ID3D12GraphicsComman
     HRESULT hr;
     if (!(command = list_new_command(object, GL_COMMAND_ROOT))) return;
     hr = d3d12_gl_root_validate(object->device, root_signature);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     ID3D12RootSignature_AddRef(root_signature);
     /* Root arguments stay set when the root signature changes. */
     command->u.root = object->record_root = root_signature;
@@ -3057,15 +3130,14 @@ static void STDMETHODCALLTYPE list_IASetIndexBuffer(ID3D12GraphicsCommandList *T
     if (view && view->BufferLocation)
     {
         if (view->Format != DXGI_FORMAT_R16_UINT && view->Format != DXGI_FORMAT_R32_UINT)
-        { free(command); list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
+        { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
         alignment = view->Format == DXGI_FORMAT_R16_UINT ? 2 : 4;
         hr = d3d12_gl_buffer_reference_acquire_aligned(object->device, view->BufferLocation,
                 alignment, &command->u.index_buffer.reference);
-        if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+        if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
         if (!view->SizeInBytes || view->SizeInBytes % alignment || view->SizeInBytes > command->u.index_buffer.reference.size)
         {
             d3d12_gl_buffer_reference_release(&command->u.index_buffer.reference);
-            free(command);
             list_set_error(object, E_INVALIDARG, __func__, __LINE__);
             return;
         }
@@ -3088,8 +3160,8 @@ static void STDMETHODCALLTYPE list_IASetVertexBuffers(ID3D12GraphicsCommandList 
     if (!(command = list_new_command(object, GL_COMMAND_VERTEX_BUFFERS))) return;
     command->u.vertex_buffers.start = start_slot;
     command->u.vertex_buffers.count = view_count;
-    if (view_count && !(command->u.vertex_buffers.bindings = calloc(view_count, sizeof(*binding))))
-    { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+    if (view_count && !(command->u.vertex_buffers.bindings = arena_alloc(&object->arena, (SIZE_T)view_count * sizeof(*binding))))
+    { list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
     for (i = 0; views && i < view_count; ++i)
     {
         binding = &command->u.vertex_buffers.bindings[i];
@@ -3107,8 +3179,6 @@ static void STDMETHODCALLTYPE list_IASetVertexBuffers(ID3D12GraphicsCommandList 
     {
         for (i = 0; i < view_count; ++i)
             d3d12_gl_buffer_reference_release(&command->u.vertex_buffers.bindings[i].reference);
-        free(command->u.vertex_buffers.bindings);
-        free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
     }
@@ -3127,8 +3197,8 @@ static void STDMETHODCALLTYPE list_SOSetTargets(ID3D12GraphicsCommandList *This,
     if (!(command = list_new_command(object, GL_COMMAND_SO_TARGETS))) return;
     command->u.so_targets.start = start_slot;
     command->u.so_targets.count = view_count;
-    if (view_count && !(command->u.so_targets.views = calloc(view_count, sizeof(*views))))
-    { free(command); list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
+    if (view_count && !(command->u.so_targets.views = arena_alloc(&object->arena, (SIZE_T)view_count * sizeof(*views))))
+    { list_set_error(object, E_OUTOFMEMORY, __func__, __LINE__); return; }
     if (view_count && views) memcpy(command->u.so_targets.views, views, view_count * sizeof(*views));
     list_append_command(object, command);
 }
@@ -3173,7 +3243,6 @@ static void STDMETHODCALLTYPE list_OMSetRenderTargets(ID3D12GraphicsCommandList 
     {
         for (i = 0; i < command->u.render_targets.count; ++i)
             d3d12_gl_view_release(command->u.render_targets.rtv[i]);
-        free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
     }
@@ -3181,10 +3250,10 @@ static void STDMETHODCALLTYPE list_OMSetRenderTargets(ID3D12GraphicsCommandList 
 }
 
 /* The rectangles of a clear, for its command. */
-static HRESULT list_copy_rects(UINT count, const D3D12_RECT *rects, RECT **out)
+static HRESULT list_copy_rects(struct gl_list *list, UINT count, const D3D12_RECT *rects, RECT **out)
 {
     if (!count) return S_OK;
-    if (!(*out = calloc(count, sizeof(**out)))) return E_OUTOFMEMORY;
+    if (!(*out = arena_alloc(&list->arena, (SIZE_T)count * sizeof(**out)))) return E_OUTOFMEMORY;
     memcpy(*out, rects, count * sizeof(**out));
     return S_OK;
 }
@@ -3206,9 +3275,9 @@ static void STDMETHODCALLTYPE list_ClearDepthStencilView(ID3D12GraphicsCommandLi
     { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
     if (!(command = list_new_command(object, GL_COMMAND_CLEAR_DSV))) return;
     hr = d3d12_gl_dsv_acquire(object->device, dsv, &command->u.clear_depth.view);
-    if (FAILED(hr)) { free(command); list_set_error(object, hr, __func__, __LINE__); return; }
+    if (FAILED(hr)) { list_set_error(object, hr, __func__, __LINE__); return; }
     /* Clears of a valid null DSV discard writes, without touching any bound view. */
-    if (!command->u.clear_depth.view) { free(command); return; }
+    if (!command->u.clear_depth.view) { return; }
     format = command->u.clear_depth.view->desc.dsv.Format;
     /* A view without stencil clears its depth and ignores the stencil part. */
     if (format != DXGI_FORMAT_D24_UNORM_S8_UINT && format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
@@ -3216,16 +3285,14 @@ static void STDMETHODCALLTYPE list_ClearDepthStencilView(ID3D12GraphicsCommandLi
     if (!flags)
     {
         d3d12_gl_view_release(command->u.clear_depth.view);
-        free(command);
         return;
     }
     command->u.clear_depth.flags = flags;
     command->u.clear_depth.depth = depth;
     command->u.clear_depth.stencil = stencil;
-    if (FAILED(hr = list_copy_rects(rect_count, rects, &command->u.clear_depth.rects)))
+    if (FAILED(hr = list_copy_rects(object, rect_count, rects, &command->u.clear_depth.rects)))
     {
         d3d12_gl_view_release(command->u.clear_depth.view);
-        free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
     }
@@ -3245,11 +3312,10 @@ static void STDMETHODCALLTYPE list_ClearRenderTargetView(ID3D12GraphicsCommandLi
     if (!color || (rect_count && !rects)) { list_set_error(object, E_INVALIDARG, __func__, __LINE__); return; }
     if (!(command = list_new_command(object, GL_COMMAND_CLEAR_RTV))) return;
     hr = d3d12_gl_rtv_acquire(object->device, rtv, &command->u.clear.view);
-    if (SUCCEEDED(hr)) hr = list_copy_rects(rect_count, rects, &command->u.clear.rects);
+    if (SUCCEEDED(hr)) hr = list_copy_rects(object, rect_count, rects, &command->u.clear.rects);
     if (FAILED(hr))
     {
         d3d12_gl_view_release(command->u.clear.view);
-        free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
     }
@@ -3299,10 +3365,9 @@ static void list_clear_uav(struct gl_list *object, D3D12_GPU_DESCRIPTOR_HANDLE g
     d3d12_gl_descriptor_value_cleanup(&value);
     command->u.clear_uav.uint = uint;
     memcpy(command->u.clear_uav.values, values, sizeof(command->u.clear_uav.values));
-    if (FAILED(hr = list_copy_rects(rect_count, rects, &command->u.clear_uav.rects)))
+    if (FAILED(hr = list_copy_rects(object, rect_count, rects, &command->u.clear_uav.rects)))
     {
         d3d12_gl_view_release(command->u.clear_uav.view);
-        free(command);
         list_set_error(object, hr, __func__, __LINE__);
         return;
     }
@@ -3602,9 +3667,8 @@ static void STDMETHODCALLTYPE list_WriteBufferImmediate(ID3D12GraphicsCommandLis
     }
     if (!count) return;
     if (!(command = list_new_command(list, GL_COMMAND_WRITE_IMMEDIATE))) return;
-    if (!(command->u.write_immediate.parameters = calloc(count, sizeof(*parameters))))
+    if (!(command->u.write_immediate.parameters = arena_alloc(&list->arena, (SIZE_T)count * sizeof(*parameters))))
     {
-        free(command);
         list_set_error(list, E_OUTOFMEMORY, __func__, __LINE__);
         return;
     }
