@@ -33,17 +33,15 @@ echo "### prefix"
 "$APP/Contents/MacOS/Wineskin" --create-prefix || { echo "the prefix could not be created; see $APP/Contents/SharedSupport/Logs" >&2; exit 1; }
 rm -rf "$APP/Contents/SharedSupport/Logs"
 # The prefix is everyone's: nothing in it may name the person or the place it was built by or in.
-# - The Windows user's folder, as Wine made it, becomes users\Default, which the launcher fills a
-#   person's own folder in Application Support from (ApplyProfile() in src/main.m); Wine's links to
-#   the builder's Documents, Music and so on go. users\Wineskin stays as an empty directory.
+# - The Windows user's folder is empty: the launcher makes the folders programs expect in it
+#   (ApplyProfile() in src/main.m). Wine's links to the builder's Documents, Music and so on go.
 # - The registry's list of the fonts on the builder's Mac goes (Wine lists a Mac's fonts at each
 #   start), and the wrapper's place on the builder's disk becomes /Applications.
 # - The drive letters of the volumes mounted on the builder's Mac (and their device links) go; C: and Z:
 #   stay. A wrapper's own letters come from the volumes mounted where it runs.
 find "$APP/Contents/SharedSupport/prefix/dosdevices" -mindepth 1 ! -name 'c:' ! -name 'z:' -exec rm -f {} +
 USERS="$APP/Contents/SharedSupport/prefix/drive_c/users"
-rm -rf "$USERS/Default"
-mv "$USERS/Wineskin" "$USERS/Default"
+rm -rf "$USERS/Wineskin"
 mkdir "$USERS/Wineskin"
 find "$USERS" -type l -delete
 /usr/bin/python - "$APP" <<'PYTHON'

@@ -870,12 +870,13 @@ Each user's Desktop folder in the prefix is a directory of its own, not Wine's l
 Desktop, so the shortcuts installers leave there stay out of Finder. The launcher makes it so when it
 creates the prefix and before each run.
 
-A program's AppData folder lives in the wrapper's own folder in `~/Library/Application Support` (named
+The Windows user's folder (`C:\users\Wineskin`) is the wrapper's own folder in `~/Library/Application Support` (named
 after the wrapper the first time, kept in `Wineskin.plist` as `DataFolder`), where settings and saved games
-outlast the wrapper; the prefix's `AppData` is a link to it. Documents can live there too, instead of being
-Wine's link to the Mac's Documents. "AppData in Application Support" (on) and "Documents in Application
-Support" (off) in the configuration window choose; turning AppData off moves it back into the prefix, and
-turning Documents off links the Mac's Documents again, leaving what the program saved where it is.
+outlast the wrapper. It is laid over the folder in the prefix: the empty folders that Windows programs expect (`Saved Games`,
+`AppData\Local\Temp`, ...) are in the prefix, and one appears in Application Support when a program puts something into it
+("folders that are other Unix folders" in `dlls/ntdll/unix/file.c`). Documents, Downloads, Music, Pictures and Videos are the
+Mac's. "AppData in Application Support" (on) and "Documents in Application Support" (off) in the configuration window choose;
+turning AppData off moves it into the prefix, and turning Documents off uses the Mac's Documents again.
 
 A wrapper's shader cache (`dlls/wined3d/shader_precompile.h`) is in `~/Library/Caches/<DataFolder>/Shaders`, in a folder of
 the same name as the one in Application Support. The launcher names the folder to Wine in `WINESKIN_CACHE_FOLDER`;

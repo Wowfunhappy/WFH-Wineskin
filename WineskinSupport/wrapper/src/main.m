@@ -85,8 +85,9 @@ static BOOL Msync(NSDictionary *config)
    kDocumentsInSupportKey is on, and Downloads, Music, Pictures and Videos are the Mac's. With
    kAppDataInSupportKey off, AppData is kept in the wrapper instead. There are no links: Wine looks
    each of those folders up where WINESKIN_FOLDERS says ("folders that are other Unix folders" in
-   dlls/ntdll/unix/file.c; FolderRedirects()), and the folder's place keeps an empty directory. See
-   ApplyProfile().
+   dlls/ntdll/unix/file.c; FolderRedirects()). Application Support is laid over the user's folder in the
+   prefix, which has the empty folders Windows programs expect, so that it only gets the folders a
+   program puts something into. See ApplyProfile().
 
    A prefix made before the user was "Wineskin" has a user folder under the name of whoever made
    it. MigrateUser() moves it over once, and kProfileAliasKey keeps the old name, which Wine goes on
@@ -107,8 +108,8 @@ static NSString *const kIdentifierPathKey = @"IdentifierPath";
 static NSString *DataFolderPath(Wrapper *w);
 static NSString *FolderRedirects(Wrapper *w, BOOL ready);
 static NSString *CacheFolderPath(Wrapper *w);
-/* Set by --create-prefix: the user folder stays in the prefix as Wine makes it, for the build to make
-   users\Default of. */
+/* While the build makes a wrapper's prefix, the Windows user's folder stays in it: nothing of the person
+   who builds it is in the prefix, and nothing of the prefix in that person's Application Support. */
 static BOOL keepUserFolderInPrefix;
 
 static BOOL AppDataInSupport(NSDictionary *config)
@@ -908,16 +909,41 @@ static void KeepFolder(NSString *place)
     [[NSFileManager defaultManager] createDirectoryAtPath:place withIntermediateDirectories:NO attributes:nil error:NULL];
 }
 
+/* The folder of the Wineskin user in the prefix. */
+static NSString *ProfilePlace(Wrapper *w)
+{
+    return [[[w driveCPath] stringByAppendingPathComponent:@"users"] stringByAppendingPathComponent:kWindowsUser];
+}
+
 static NSString *MacFolder(NSSearchPathDirectory directory)
 {
     return NSSearchPathForDirectoriesInDomains(directory, NSUserDomainMask, YES).firstObject;
+}
+
+/* Readies a folder of the Wineskin user that is the Mac folder "target" (ReadyFolderRedirect()): what the
+   wrapper's folder in Application Support has under its name goes to the target, and its place in the
+   prefix is an empty directory. NO when the folder is to stay in Application Support. */
+static BOOL ReadyProfileFolder(Wrapper *w, NSString *name, NSString *target, BOOL anyLink, BOOL ready)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *old = [DataFolderPath(w) stringByAppendingPathComponent:name];
+    BOOL isDir;
+
+    if (!target || ![fm fileExistsAtPath:target isDirectory:&isDir] || !isDir) return NO;
+    if ([fm attributesOfItemAtPath:old error:NULL])
+    {
+        if (!ReadyFolderRedirect(old, target, anyLink, ready)) return NO;
+        if (ready && IsEmptyTree(old)) RemoveEmptyTree(old);
+    }
+    if (ready) KeepFolder([ProfilePlace(w) stringByAppendingPathComponent:name]);
+    return YES;
 }
 
 /* The folders of a Windows user's folder "home" that are other folders (by their names in it), as
    FolderRedirects() gives them: AppData in Application Support or in the wrapper, as kAppDataInSupportKey
    says; Documents the Mac's or in Application Support, as kDocumentsInSupportKey says; Downloads,
    Music, Pictures and Videos the Mac's. The Wineskin user's folder (profile) is the wrapper's folder in
-   Application Support itself; another user's is in the prefix. */
+   Application Support itself, laid over the one in the prefix; another user's is in the prefix. */
 static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profile, BOOL ready)
 {
     NSMutableDictionary *redirects = [NSMutableDictionary dictionary];
@@ -925,29 +951,37 @@ static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profil
     NSDictionary *macFolders = @{ @"Downloads" : @(NSDownloadsDirectory), @"Music" : @(NSMusicDirectory),
                                   @"Pictures" : @(NSPicturesDirectory), @"Videos" : @(NSMoviesDirectory) };
     BOOL documentsInSupport = [w.config[kDocumentsInSupportKey] boolValue];
+    BOOL (^readied)(NSString *, NSString *, BOOL) = ^BOOL(NSString *name, NSString *target, BOOL anyLink) {
+        if (profile) return ReadyProfileFolder(w, name, target, anyLink, ready);
+        return ReadyFolderRedirect([home stringByAppendingPathComponent:name], target, anyLink, ready);
+    };
 
     if (profile && !AppDataInSupport(w.config))
-        appData = [[w driveCPath] stringByAppendingPathComponent:@"users/Wineskin/AppData"];
+        appData = [ProfilePlace(w) stringByAppendingPathComponent:@"AppData"];
     else if (!profile && AppDataInSupport(w.config))
         appData = [data stringByAppendingPathComponent:@"AppData"];
     if (appData && ready)
         [[NSFileManager defaultManager] createDirectoryAtPath:appData withIntermediateDirectories:YES attributes:nil error:NULL];
-    if (ReadyFolderRedirect([home stringByAppendingPathComponent:@"AppData"], appData, NO, ready))
+    if (readied(@"AppData", appData, NO))
         redirects[@"AppData"] = appData;
 
     if (!documentsInSupport) documents = MacFolder(NSDocumentDirectory);
     else if (!profile) documents = [data stringByAppendingPathComponent:@"Documents"];
     if (documents && ready && documentsInSupport)
         [[NSFileManager defaultManager] createDirectoryAtPath:documents withIntermediateDirectories:YES attributes:nil error:NULL];
-    if (ReadyFolderRedirect([home stringByAppendingPathComponent:@"Documents"], documents, YES, ready))
+    if (readied(@"Documents", documents, YES))
         redirects[@"Documents"] = documents;
     else if (ready && profile && documentsInSupport)
-        KeepFolder([home stringByAppendingPathComponent:@"Documents"]);
+    {
+        KeepFolder([ProfilePlace(w) stringByAppendingPathComponent:@"Documents"]);
+        if (IsLink([data stringByAppendingPathComponent:@"Documents"]))
+            unlink([data stringByAppendingPathComponent:@"Documents"].fileSystemRepresentation);
+    }
 
     for (NSString *name in macFolders)
     {
         NSString *target = MacFolder([macFolders[name] unsignedIntegerValue]);
-        if (ReadyFolderRedirect([home stringByAppendingPathComponent:name], target, NO, ready))
+        if (readied(name, target, NO))
             redirects[name] = target;
     }
     return redirects;
@@ -956,7 +990,8 @@ static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profil
 /* The folders of the Windows file system that are other folders of the Mac, as Wine takes them from
    WINESKIN_FOLDERS ("folders that are other Unix folders" in dlls/ntdll/unix/file.c): a line for each,
    its Windows path, "|" and the Mac folder. For the Wineskin user they are the user's folder
-   (C:\users\Wineskin, also under kProfileAliasKey's name) and its folders of UserFolderRedirects(); for
+   (C:\users\Wineskin, also under kProfileAliasKey's name), with a tab and its place in the prefix, which
+   it is laid over, and its folders of UserFolderRedirects(); for
    the users of a prefix that MigrateUser() could not bring over yet, their folders of
    UserFolderRedirects(). With ready on, the places of the folders are readied first
    (ReadyFolderRedirect()). */
@@ -975,7 +1010,7 @@ static NSString *FolderRedirects(Wrapper *w, BOOL ready)
 
         if (alias.length && ![alias isEqual:kWindowsUser]) [names addObject:alias];
         for (NSString *name in names)
-            [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@|%@", name, data]];
+            [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@|%@\t%@", name, data, ProfilePlace(w)]];
         for (NSString *name in names)
             for (NSString *folder in folders)
                 [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@\\%@|%@", name, folder, folders[folder]]];
@@ -1036,6 +1071,11 @@ static void MigrateUser(Wrapper *w)
             [fm removeItemAtPath:home error:NULL];
             continue;
         }
+        for (NSString *item in [fm contentsOfDirectoryAtPath:home error:NULL])
+        {
+            NSString *path = [home stringByAppendingPathComponent:item];
+            if (IsEmptyTree(path)) RemoveEmptyTree(path);
+        }
         MergeFolder(home, data);
         if (rmdir(home.fileSystemRepresentation))
             [fm moveItemAtPath:home toPath:[users stringByAppendingPathComponent:
@@ -1072,26 +1112,40 @@ static void MigrateUser(Wrapper *w)
     }
     [fm createDirectoryAtPath:[users stringByAppendingPathComponent:kWindowsUser]
   withIntermediateDirectories:YES attributes:nil error:NULL];
+    rmdir(data.fileSystemRepresentation);  /* nothing was brought over */
     [w save];
 }
 
-/* Prepares the "Wineskin" user's folder, the wrapper's folder in Application Support, for the person
-   running the wrapper now. The prefix keeps an empty users\Wineskin directory (a listing of C:\users
-   shows it); what Wine put into it while its folders were not elsewhere goes to Application Support
-   (MoveItemsInto()). A new folder gets what users\Default holds (the folders Windows programs expect,
-   as the build left them). Then the folders that are other folders are readied
-   (FolderRedirects()), and Desktop is a directory of its own rather than Wine's link to the Mac's
-   Desktop, so the shortcuts installers put there stay out of Finder. */
+/* The folders of a Windows user that programs expect, each after the one it is in. */
+static NSString *const kUserFolders[] =
+{
+    @"AppData", @"AppData/Local", @"AppData/Local/Microsoft", @"AppData/Local/Microsoft/Windows",
+    @"AppData/Local/Microsoft/Windows/History", @"AppData/Local/Microsoft/Windows/INetCache",
+    @"AppData/Local/Microsoft/Windows/INetCookies", @"AppData/Local/Temp", @"AppData/LocalLow",
+    @"AppData/Roaming", @"AppData/Roaming/Microsoft", @"AppData/Roaming/Microsoft/Windows",
+    @"AppData/Roaming/Microsoft/Windows/AccountPictures", @"AppData/Roaming/Microsoft/Windows/Network Shortcuts",
+    @"AppData/Roaming/Microsoft/Windows/Printer Shortcuts", @"AppData/Roaming/Microsoft/Windows/Recent",
+    @"AppData/Roaming/Microsoft/Windows/SendTo", @"AppData/Roaming/Microsoft/Windows/Start Menu",
+    @"AppData/Roaming/Microsoft/Windows/Start Menu/Programs",
+    @"AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Administrative Tools",
+    @"AppData/Roaming/Microsoft/Windows/Start Menu/Programs/StartUp", @"AppData/Roaming/Microsoft/Windows/Templates",
+    @"AppData/Roaming/Microsoft/Windows/Themes", @"Contacts", @"Desktop", @"Favorites", @"Links", @"Saved Games",
+    @"Searches",
+};
+
+/* Readies the "Wineskin" user's folder for the person running the wrapper now. The wrapper's folder in
+   Application Support is laid over users\Wineskin in the prefix ("folders that are other Unix folders" in
+   dlls/ntdll/unix/file.c): the prefix's has the folders that Windows programs expect (kUserFolders)
+   and nothing in them, and Application Support gets a folder when a
+   program puts something into it. What else Wine put into the prefix's while the folders were not
+   elsewhere goes to Application Support (MoveItemsInto()), and a link Wine made there, such as Desktop's,
+   becomes a directory. Then the folders that are other folders are readied (FolderRedirects()). */
 static void ApplyProfile(Wrapper *w)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *users = [[w driveCPath] stringByAppendingPathComponent:@"users"];
-    NSString *profile = [users stringByAppendingPathComponent:kWindowsUser];
-    NSString *skeleton = [users stringByAppendingPathComponent:@"Default"];
-    NSString *data = DataFolderPath(w);
+    NSString *profile = ProfilePlace(w), *data = DataFolderPath(w);
     BOOL appDataInSupport = AppDataInSupport(w.config);
 
-    [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
     KeepFolder(profile);
     for (NSString *item in [fm contentsOfDirectoryAtPath:profile error:NULL])
     {
@@ -1100,27 +1154,27 @@ static void ApplyProfile(Wrapper *w)
 
         /* AppData is kept here with the option off */
         if (IsFinderItem(item) || ([item isEqual:@"AppData"] && !appDataInSupport)) continue;
-        if (!attrs) [fm moveItemAtPath:src toPath:dst error:NULL];
-        /* a link that Wine made there names a Mac folder; it goes, and the folder stays as it is */
-        else if (IsLink(src)) [fm removeItemAtPath:src error:NULL];
-        else if ([attrs[NSFileType] isEqual:NSFileTypeDirectory] && MoveItemsInto(src, dst))
+        /* a link that Wine made there names a Mac folder */
+        if (IsLink(src))
         {
-            for (NSString *finder in [fm contentsOfDirectoryAtPath:src error:NULL])
-                [fm removeItemAtPath:[src stringByAppendingPathComponent:finder] error:NULL];
-            rmdir(src.fileSystemRepresentation);
+            [fm removeItemAtPath:src error:NULL];
+            continue;
         }
-        else if (![attrs[NSFileType] isEqual:NSFileTypeDirectory])
-            [fm moveItemAtPath:src toPath:[data stringByAppendingPathComponent:FreeName(data, item, NO)] error:NULL];
+        if (IsEmptyTree(src)) continue;
+        [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
+        if (!attrs && [[fm attributesOfItemAtPath:src error:NULL][NSFileType] isEqual:NSFileTypeDirectory])
+        {
+            /* without the empty folders in it */
+            [fm createDirectoryAtPath:dst withIntermediateDirectories:NO attributes:nil error:NULL];
+            attrs = [fm attributesOfItemAtPath:dst error:NULL];
+        }
+        if (!attrs) [fm moveItemAtPath:src toPath:dst error:NULL];
+        else if ([attrs[NSFileType] isEqual:NSFileTypeDirectory]) MoveItemsInto(src, dst);
+        else [fm moveItemAtPath:src toPath:[data stringByAppendingPathComponent:FreeName(data, item, NO)] error:NULL];
     }
-    for (NSString *item in [fm contentsOfDirectoryAtPath:skeleton error:NULL])
-    {
-        NSString *to = [data stringByAppendingPathComponent:item];
-        if (![fm attributesOfItemAtPath:to error:NULL])
-            [fm copyItemAtPath:[skeleton stringByAppendingPathComponent:item] toPath:to error:NULL];
-    }
-    if (appDataInSupport) KeepFolder([data stringByAppendingPathComponent:@"AppData"]);
+    for (size_t i = 0; i < sizeof(kUserFolders) / sizeof(*kUserFolders); i++)
+        KeepFolder([profile stringByAppendingPathComponent:kUserFolders[i]]);
     FolderRedirects(w, YES);
-    KeepFolder([data stringByAppendingPathComponent:@"Desktop"]);
 }
 
 /* Puts the user folders where the options say: ApplyProfile() for the Wineskin user, after

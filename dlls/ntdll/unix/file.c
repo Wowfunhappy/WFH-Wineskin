@@ -2084,6 +2084,13 @@ static char *get_drive_root_path( int drive )
  * WINESKIN_FOLDERS lists such folders, one a line: the Windows path, "|", and the Unix folder
  * ("C:\users\Wineskin\Documents|/Users/name/Documents").
  *
+ * After a tab, a line can name the folder's place, a Unix folder that the Unix folder is laid over
+ * ("C:\users\Wineskin|/Users/name/Library/Application Support/Game<tab><prefix>/drive_c/users/Wineskin"):
+ * a directory that is missing in the Unix folder but is there in the place is that one
+ * (lookup_folder_place()), a listing shows those of both (append_place_entries()), and what a program
+ * makes is made in the Unix folder, after the directories it is in (make_place_parents()). The place
+ * holds directories only; the Unix folder itself can be missing until something is put into it.
+ *
  * A path in such a folder is looked up in its Unix folder. The folder's components match a path's as
  * names in a directory do, whatever their case or by their short names; of the folders that hold a
  * path, the longest counts (find_folder_redirect()). Where the folder is on its drive, the parent keeps
@@ -2111,13 +2118,33 @@ struct folder_redirect
     WCHAR                   *path;      /* the components, with backslashes between them */
     unsigned int             path_len;
     char                    *unix_dir;  /* without a trailing slash; "" is the root */
+    char                    *place;     /* the Unix folder under unix_dir, or NULL */
+    char                    *real_place; /* both without links in them, as a descriptor's path is */
+    char                    *real_dir;
 };
+
+/* a path without links in it, of a folder that can be missing in a directory that exists */
+static char *get_real_path( const char *path )
+{
+    char *real = realpath( path, NULL ), *copy, *slash, *ret = NULL;
+
+    if (real || !(copy = strdup( path ))) return real;
+    if ((slash = strrchr( copy, '/' )) && slash > copy)
+    {
+        *slash = 0;
+        if ((real = realpath( copy, NULL )) && asprintf( &ret, "%s/%s", real, slash + 1 ) == -1) ret = NULL;
+        free( real );
+    }
+    free( copy );
+    return ret ? ret : strdup( path );
+}
 
 static struct folder_redirect folder_redirects[MAX_FOLDER_REDIRECTS];
 static unsigned int folder_redirect_count;
 static pthread_once_t folder_redirects_once = PTHREAD_ONCE_INIT;
 
-static void add_folder_redirect( const char *windows, size_t windows_len, const char *unix_dir, size_t unix_len )
+static void add_folder_redirect( const char *windows, size_t windows_len, const char *unix_dir, size_t unix_len,
+                                 const char *place, size_t place_len )
 {
     struct folder_redirect *redirect = &folder_redirects[folder_redirect_count];
     WCHAR *path, *p, *end;
@@ -2156,6 +2183,13 @@ static void add_folder_redirect( const char *windows, size_t windows_len, const 
     if (!(redirect->unix_dir = malloc( unix_len + 1 ))) goto failed;
     memcpy( redirect->unix_dir, unix_dir, unix_len );
     redirect->unix_dir[unix_len] = 0;
+    while (place_len > 1 && place[place_len - 1] == '/') place_len--;
+    if (place_len > 1 && place[0] == '/' && (redirect->place = strndup( place, place_len )))
+    {
+        redirect->real_place = get_real_path( redirect->place );
+        redirect->real_dir = get_real_path( redirect->unix_dir );
+        if (!redirect->real_place || !redirect->real_dir) redirect->place = NULL;
+    }
     redirect->count = count + 1;
     redirect->path = path;
     redirect->path_len = len;
@@ -2172,14 +2206,18 @@ failed:
 
 static void init_folder_redirects(void)
 {
-    const char *env = getenv( "WINESKIN_FOLDERS" ), *line, *end, *bar;
+    const char *env = getenv( "WINESKIN_FOLDERS" ), *line, *end, *bar, *tab;
 
     if (!env) return;
     for (line = env; *line; line = *end ? end + 1 : end)
     {
         if (!(end = strchr( line, '\n' ))) end = line + strlen( line );
-        if ((bar = memchr( line, '|', end - line )))
-            add_folder_redirect( line, bar - line, bar + 1, end - bar - 1 );
+        if (!(bar = memchr( line, '|', end - line ))) continue;
+        bar++;
+        if ((tab = memchr( bar, '\t', end - bar )))
+            add_folder_redirect( line, bar - 1 - line, bar, tab - bar, tab + 1, end - tab - 1 );
+        else
+            add_folder_redirect( line, bar - 1 - line, bar, end - bar, NULL, 0 );
     }
 }
 
@@ -2245,6 +2283,143 @@ static NTSTATUS lookup_folder_redirect( const char *unix_dir, UINT disposition )
     parent_exists = !stat( parent[0] ? parent : "/", &st ) && S_ISDIR( st.st_mode );
     free( parent );
     return parent_exists ? STATUS_NO_SUCH_FILE : STATUS_OBJECT_PATH_NOT_FOUND;
+}
+
+
+static BOOL is_directory( const char *path )
+{
+    struct stat st;
+    return !lstat( path, &st ) && S_ISDIR( st.st_mode );
+}
+
+/* the part of a Unix path below a folder ("" for the folder itself), NULL when it isn't in it */
+static const char *path_below( const char *path, const char *folder )
+{
+    size_t len = strlen( folder );
+
+    if (strncasecmp( path, folder, len ) || (path[len] && path[len] != '/')) return NULL;
+    while (path[len] == '/') len++;
+    return path + len;
+}
+
+/* Makes the directories that hold a file which is about to be made in a folder that is laid over a
+ * place: lookup_folder_place() gives such a name where the place has them. */
+static void make_place_parents( const char *unix_name )
+{
+    unsigned int i, count = get_folder_redirect_count();
+    char *path, *p, c;
+
+    for (i = 0; i < count; i++)
+        if (folder_redirects[i].place && path_below( unix_name, folder_redirects[i].unix_dir )) break;
+    if (i == count || !(path = strdup( unix_name ))) return;
+    if ((p = strrchr( path, '/' )) && p >= path + strlen( folder_redirects[i].unix_dir ))
+    {
+        *p = 0;
+        if (access( path, F_OK ))
+        {
+            for (p = path + strlen( folder_redirects[i].unix_dir );; )
+            {
+                c = *p;
+                *p = 0;
+                if (!mkdir( path, 0777 )) TRACE( "made %s\n", debugstr_a(path) );
+                *p = c;
+                if (!c) break;
+                if (!(p = strchr( p + 1, '/' ))) p = path + strlen( path );
+            }
+        }
+    }
+    free( path );
+}
+
+/* The directory of a place that a directory is laid over or is itself, by the descriptor of either; NULL
+ * for none. *is_place is whether it is the place's directory itself. Free the result. */
+static char *get_place_dir( int fd, BOOL *is_place )
+{
+#ifdef F_GETPATH
+    unsigned int i, count = get_folder_redirect_count();
+    char path[MAXPATHLEN], *ret = NULL;
+    const char *below;
+
+    for (i = 0; i < count; i++) if (folder_redirects[i].place) break;
+    if (i == count || fcntl( fd, F_GETPATH, path ) == -1) return NULL;
+    for (; i < count; i++)
+    {
+        const struct folder_redirect *redirect = &folder_redirects[i];
+
+        if (!redirect->place) continue;
+        if ((below = path_below( path, redirect->real_place ))) *is_place = TRUE;
+        else if ((below = path_below( path, redirect->real_dir ))) *is_place = FALSE;
+        else continue;
+        if (asprintf( &ret, *below ? "%s/%s" : "%s", redirect->place, below ) == -1) return NULL;
+        if (is_directory( ret )) return ret;
+        free( ret );
+        return NULL;
+    }
+#endif
+    return NULL;
+}
+
+/* Whether a place's directory has directories in it: the directory laid over it isn't empty then. */
+static BOOL place_has_entries( const char *place )
+{
+    struct dirent *de;
+    BOOL ret = FALSE;
+    DIR *dir = opendir( place );
+
+    if (!dir) return FALSE;
+    while (!ret && (de = readdir( dir )))
+    {
+        char *path;
+
+        if (de->d_name[0] == '.') continue;
+        if (asprintf( &path, "%s/%s", place, de->d_name ) == -1) break;
+        ret = is_directory( path );
+        free( path );
+    }
+    closedir( dir );
+    return ret;
+}
+
+/* Removes a place's directory and the empty ones in it, after the directory laid over it has been
+ * renamed or deleted. rmdir() leaves any that holds something. */
+static void remove_place_dir( const char *place )
+{
+    struct dirent *de;
+    DIR *dir = opendir( place );
+
+    if (dir)
+    {
+        while ((de = readdir( dir )))
+        {
+            char *path;
+
+            if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+            if (asprintf( &path, "%s/%s", place, de->d_name ) == -1) break;
+            if (is_directory( path )) remove_place_dir( path );
+            free( path );
+        }
+        closedir( dir );
+    }
+    rmdir( place );
+}
+
+/* get_place_dir() of the place's directory that a handle's directory is laid over, not of a handle of the
+ * place's own directory */
+static char *get_place_dir_under_handle( HANDLE handle )
+{
+    int fd, needs_close;
+    char *place = NULL;
+    BOOL is_place;
+    struct stat st;
+
+    if (!get_folder_redirect_count() || server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return NULL;
+    if (!fstat( fd, &st ) && S_ISDIR( st.st_mode ) && (place = get_place_dir( fd, &is_place )) && is_place)
+    {
+        free( place );
+        place = NULL;
+    }
+    if (needs_close) close( fd );
+    return place;
 }
 
 
@@ -2717,6 +2892,39 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
 }
 
 
+/* WINESKIN: adds the directories of the place that a directory is laid over and that it doesn't have
+ * itself ("folders that are other Unix folders") */
+static void append_place_entries( struct dir_data *data, int fd, const UNICODE_STRING *mask )
+{
+    struct dirent *de;
+    BOOL is_place;
+    char *place, *path;
+    DIR *dir;
+
+    if (!(place = get_place_dir( fd, &is_place ))) return;
+    if (!is_place && (dir = opendir( place )))
+    {
+        while ((de = readdir( dir )))
+        {
+            unsigned int i, count = data->count;
+
+            if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+            if (asprintf( &path, "%s/%s", place, de->d_name ) == -1) break;
+            if (is_directory( path ) && append_entry( data, de->d_name, NULL, mask ) && data->count > count)
+            {
+                for (i = 0; i < count; i++)
+                    if (!wcsicmp( data->names[i].long_name, data->names[count].long_name )) break;
+                if (i < count) data->count = count;
+                else data->names[count].unix_name = add_dir_data_nameA( data, path );
+            }
+            free( path );
+        }
+        closedir( dir );
+    }
+    free( place );
+}
+
+
 /* compare file names for directory sorting */
 static int name_compare( const void *a, const void *b )
 {
@@ -2747,6 +2955,7 @@ static NTSTATUS init_cached_dir_data( struct dir_data **data_ret, int fd, const 
         free_dir_data( data );
         return status;
     }
+    append_place_entries( data, fd, mask ); /* WINESKIN */
 
     if (mask)
     {
@@ -3714,6 +3923,87 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
 }
 
 
+/* WINESKIN: the rest of a lookup in a folder that is laid over a place ("folders that are other Unix
+ * folders"), from what the lookup in the folder gave: a name that isn't there can be a directory of the
+ * place, and its last element can be made where the place has the directories it is in. */
+static NTSTATUS lookup_folder_place( const struct folder_redirect *redirect, OBJECT_ATTRIBUTES *attr,
+                                     unsigned int nt_pos, char **unix_name, UINT disposition, NTSTATUS status )
+{
+    OBJECT_ATTRIBUTES place_attr = *attr;
+    UNICODE_STRING name = *attr->ObjectName, nt_name = { 0 };
+    unsigned int total = name.Length / sizeof(WCHAR), last;
+    int place_len = strlen( redirect->place ), len = place_len + (total - nt_pos) * 3 + MAX_DIR_ENTRY_LEN + 3, ret;
+    char *path, *made;
+    NTSTATUS found;
+
+    if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND &&
+        status != STATUS_NO_SUCH_FILE) return status;
+
+    place_attr.ObjectName = &name;
+    if (!(path = malloc( len ))) return STATUS_NO_MEMORY;
+    strcpy( path, redirect->place );
+    if (nt_pos == total) found = STATUS_SUCCESS;
+    else found = lookup_unix_name( AT_FDCWD, &place_attr, &nt_name, nt_pos, &path, len, place_len,
+                                   FILE_OPEN, FALSE, FALSE, 0 );
+    if (!found && is_directory( path ))
+    {
+        free( *unix_name );
+        *unix_name = path;
+        return disposition == FILE_CREATE ? STATUS_OBJECT_NAME_COLLISION : STATUS_SUCCESS;
+    }
+    free( path );
+    if (found != STATUS_SUCCESS && found != STATUS_OBJECT_NAME_NOT_FOUND && found != STATUS_OBJECT_PATH_NOT_FOUND)
+        return found;  /* the name is invalid */
+    if (status != STATUS_OBJECT_PATH_NOT_FOUND) return status;
+
+    /* the directories that hold the last element */
+    while (total > nt_pos && name.Buffer[total - 1] == '\\') total--;
+    for (last = total; last > nt_pos && name.Buffer[last - 1] != '\\'; last--) /* nothing */;
+    if (!(path = malloc( len ))) return STATUS_NO_MEMORY;
+    strcpy( path, redirect->place );
+    if (last > nt_pos)
+    {
+        name.Length = (last - 1) * sizeof(WCHAR);
+        if (lookup_unix_name( AT_FDCWD, &place_attr, &nt_name, nt_pos, &path, len, place_len,
+                              FILE_OPEN, FALSE, FALSE, 0 )) goto done;
+    }
+    if (!is_directory( path )) goto done;
+#ifdef F_GETPATH
+    {
+        /* the names as the place spells them, whatever case the program uses */
+        char real[MAXPATHLEN];
+        size_t below = strlen( path ) - place_len, real_len;
+        int fd = open( path, O_RDONLY );
+
+        if (fd != -1 && fcntl( fd, F_GETPATH, real ) != -1 && (real_len = strlen( real )) > below
+                && !strcasecmp( real + real_len - below, path + place_len ))
+            strcpy( path + place_len, real + real_len - below );
+        if (fd != -1) close( fd );
+    }
+#endif
+    status = STATUS_OBJECT_NAME_NOT_FOUND;
+    if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) goto done;
+
+    len = strlen( redirect->unix_dir ) + strlen( path ) - place_len + (total - last) * 3 + 2;
+    if (!(made = malloc( len ))) status = STATUS_NO_MEMORY;
+    else
+    {
+        strcpy( made, redirect->unix_dir );
+        strcat( made, path + place_len );
+        strcat( made, "/" );
+        ret = strlen( made );
+        ret += ntdll_wcstoumbs( name.Buffer + last, total - last, made + ret, len - ret - 1, FALSE );
+        made[ret] = 0;
+        free( *unix_name );
+        *unix_name = made;
+        status = STATUS_NO_SUCH_FILE;
+    }
+done:
+    free( path );
+    return status;
+}
+
+
 /******************************************************************************
  *           nt_to_unix_file_name_no_root
  */
@@ -3733,6 +4023,7 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     WCHAR prefix[MAX_DIR_ENTRY_LEN + 1];
     BOOLEAN is_unix = FALSE;
     int drive = -1; /* WINESKIN */
+    const struct folder_redirect *redirect = NULL; /* WINESKIN */
 
     name     = attr->ObjectName->Buffer;
     name_len = attr->ObjectName->Length / sizeof(WCHAR);
@@ -3827,7 +4118,6 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
     if (drive != -1)
     {
         unsigned int skip, total = attr->ObjectName->Length / sizeof(WCHAR);
-        const struct folder_redirect *redirect;
 
         if ((redirect = find_folder_redirect( drive, attr->ObjectName->Buffer + nt_pos, total - nt_pos, &skip )))
         {
@@ -3843,6 +4133,8 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
             if (nt_pos == total)  /* the folder itself */
             {
                 status = lookup_folder_redirect( unix_name, disposition );
+                if (redirect->place)
+                    status = lookup_folder_place( redirect, attr, nt_pos, &unix_name, disposition, status );
                 if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
                 {
                     if (!pos) strcpy( unix_name, "/" );
@@ -3854,8 +4146,13 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
         }
     }
 
+    /* WINESKIN: without the folder, only its place can have the name */
+    if (redirect && redirect->place && stat( redirect->unix_dir, &st )) status = STATUS_OBJECT_PATH_NOT_FOUND;
+    else
     status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos, &unix_name, unix_len,
                                pos, disposition, open_reparse, is_unix, reparse_count );
+    if (redirect && redirect->place) /* WINESKIN */
+        status = lookup_folder_place( redirect, attr, nt_pos, &unix_name, disposition, status );
     if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
     {
         *unix_name_ret = unix_name;
@@ -4920,25 +5217,32 @@ static unsigned int get_folder_redirect_ancestors( struct file_identity ids[MAX_
     return ret;
 }
 
-/* WINESKIN: a name relative to a directory that holds a folder of find_folder_redirect() becomes the
- * full name below the directory's Windows path, so that it reaches the folder, as the WOW64
- * redirection (get_redirect()) makes names full. */
+/* WINESKIN: a name relative to a directory that holds a folder of find_folder_redirect(), or that is in a
+ * place or laid over a directory of one, becomes the full name below the directory's Windows path, so
+ * that it reaches the folder, as the WOW64 redirection (get_redirect()) makes names full. */
 static void get_folder_redirect_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name )
 {
     struct file_identity ancestors[MAX_FOLDER_ANCESTORS];
     unsigned int i, count;
     int fd, needs_close, ret;
     struct stat st;
+    BOOL is_place;
+    char *place = NULL;
     WCHAR *name;
 
     if (!attr->RootDirectory || !get_folder_redirect_count()) return;
     if (server_get_unix_fd( attr->RootDirectory, 0, &fd, &needs_close, NULL, NULL )) return;
     ret = fstat( fd, &st );
+    if (!ret && S_ISDIR( st.st_mode )) place = get_place_dir( fd, &is_place );
     if (needs_close) close( fd );
     if (ret || !S_ISDIR( st.st_mode )) return;
-    count = get_folder_redirect_ancestors( ancestors );
-    for (i = 0; i < count; i++) if (is_same_file( &ancestors[i], &st )) break;
-    if (i == count) return;
+    free( place );
+    if (!place)
+    {
+        count = get_folder_redirect_ancestors( ancestors );
+        for (i = 0; i < count; i++) if (is_same_file( &ancestors[i], &st )) break;
+        if (i == count) return;
+    }
     if (!(name = get_rooted_nt_name( attr->RootDirectory, attr->ObjectName ))) return;
     TRACE( "%s below %p is %s\n", debugstr_us(attr->ObjectName), attr->RootDirectory, debugstr_w(name) );
     if (attr->ObjectName == nt_name) free( nt_name->Buffer );
@@ -4956,7 +5260,14 @@ static BOOL is_folder_redirect_root( const struct stat *st )
 
     if (!count || !S_ISDIR( st->st_mode )) return FALSE;
     get_drives_info( drives, folders );
-    for (i = 0; i < count; i++) if (is_same_file( &folders[i], st )) return TRUE;
+    for (i = 0; i < count; i++)
+    {
+        struct stat place_st;
+
+        if (is_same_file( &folders[i], st )) return TRUE;
+        if (folder_redirects[i].place && !stat( folder_redirects[i].place, &place_st )
+                && place_st.st_dev == st->st_dev && place_st.st_ino == st->st_ino) return TRUE;
+    }
     return FALSE;
 }
 
@@ -5408,6 +5719,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     {
         created = TRUE;
         status = STATUS_SUCCESS;
+        if (!new_attr.RootDirectory) make_place_parents( unix_name ); /* WINESKIN */
     }
 
     if (status == STATUS_SUCCESS)
@@ -5465,6 +5777,15 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
                                      sharing, disposition, options, ea_buffer, ea_length );
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+
+    /* WINESKIN: the place's directory goes with the one laid over it */
+    if (status == STATUS_SUCCESS && (options & FILE_DELETE_ON_CLOSE))
+    {
+        char *place = get_place_dir_under_handle( *handle );
+
+        if (place && !place_has_entries( place )) remove_place_dir( place );
+        free( place );
+    }
 
     if (status == STATUS_SUCCESS)
     {
@@ -6192,11 +6513,18 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         if (len >= sizeof(FILE_DISPOSITION_INFORMATION))
         {
             FILE_DISPOSITION_INFORMATION *info = ptr;
+            char *place = NULL; /* WINESKIN */
 
             /* WINESKIN: see is_folder_redirect_root() */
             if (info->DoDeleteFile && is_folder_redirect_root_handle( handle ))
             {
                 status = STATUS_ACCESS_DENIED;
+                break;
+            }
+            if (info->DoDeleteFile && (place = get_place_dir_under_handle( handle )) && place_has_entries( place )) /* WINESKIN */
+            {
+                free( place );
+                status = STATUS_DIRECTORY_NOT_EMPTY;
                 break;
             }
             SERVER_START_REQ( set_fd_disp_info )
@@ -6206,6 +6534,8 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = wine_server_call( req );
             }
             SERVER_END_REQ;
+            if (place && !status) remove_place_dir( place ); /* WINESKIN */
+            free( place ); /* WINESKIN */
         }
         else status = STATUS_INVALID_PARAMETER_3;
         break;
@@ -6214,6 +6544,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         if (len >= sizeof(FILE_DISPOSITION_INFORMATION_EX))
         {
             FILE_DISPOSITION_INFORMATION_EX *info = ptr;
+            char *place = NULL; /* WINESKIN */
 
             if (info->Flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK)
                 FIXME( "FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK not supported\n" );
@@ -6225,6 +6556,13 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 break;
             }
 
+            if ((info->Flags & FILE_DISPOSITION_DELETE) && (place = get_place_dir_under_handle( handle ))
+                    && place_has_entries( place )) /* WINESKIN */
+            {
+                free( place );
+                status = STATUS_DIRECTORY_NOT_EMPTY;
+                break;
+            }
             SERVER_START_REQ( set_fd_disp_info )
             {
                 req->handle   = wine_server_obj_handle( handle );
@@ -6232,6 +6570,8 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = wine_server_call( req );
             }
             SERVER_END_REQ;
+            if (place && !status) remove_place_dir( place ); /* WINESKIN */
+            free( place ); /* WINESKIN */
         }
         else status = STATUS_INVALID_PARAMETER_3;
         break;
@@ -6244,7 +6584,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             unsigned int flags;
             UNICODE_STRING name_str, nt_name;
             OBJECT_ATTRIBUTES attr;
-            char *unix_name;
+            char *unix_name, *place; /* WINESKIN: place */
 
             if (class == FileRenameInformation)
                 flags = info->ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
@@ -6266,8 +6606,10 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             name_str.MaximumLength = info->FileNameLength + sizeof(WCHAR);
             InitializeObjectAttributes( &attr, &name_str, OBJ_CASE_INSENSITIVE, info->RootDirectory, NULL );
             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
+            if (status == STATUS_NO_SUCH_FILE && !attr.RootDirectory) make_place_parents( unix_name ); /* WINESKIN */
             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
             {
+                place = get_place_dir_under_handle( handle ); /* WINESKIN */
                 SERVER_START_REQ( set_fd_name_info )
                 {
                     req->handle   = wine_server_obj_handle( handle );
@@ -6280,7 +6622,8 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                     status = wine_server_call( req );
                 }
                 SERVER_END_REQ;
-
+                if (place && !status) remove_place_dir( place ); /* WINESKIN */
+                free( place ); /* WINESKIN */
             }
             free( unix_name );
             free( nt_name.Buffer );
@@ -6311,6 +6654,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             name_str.MaximumLength = info->FileNameLength + sizeof(WCHAR);
             InitializeObjectAttributes( &attr, &name_str, OBJ_CASE_INSENSITIVE, info->RootDirectory, NULL );
             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
+            if (status == STATUS_NO_SUCH_FILE && !attr.RootDirectory) make_place_parents( unix_name ); /* WINESKIN */
             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
             {
                 SERVER_START_REQ( set_fd_name_info )
