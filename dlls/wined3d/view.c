@@ -259,8 +259,7 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
         layer_count = 1;
     }
 
-    /* gl_info->gl_ops.gl.p_glGenTextures(1, &view->name); */
-    view->name = wined3d_context_gl_gen_texture(context_gl); /* WINESKIN */
+    gl_info->gl_ops.gl.p_glGenTextures(1, &view->name);
     GL_EXTCALL(glTextureView(view->name, view->target, texture_name, view_format_gl->internal,
             level_idx, desc->u.texture.level_count, layer_idx, layer_count));
     checkGLcall("create texture view");
@@ -388,8 +387,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
     view->target = GL_TEXTURE_BUFFER;
     if (!view->name)
     {
-        /* gl_info->gl_ops.gl.p_glGenTextures(1, &view->name); */
-        view->name = wined3d_context_gl_gen_buffer_texture(context_gl); /* WINESKIN */
+        gl_info->gl_ops.gl.p_glGenTextures(1, &view->name);
     }
 
     wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view->name);
@@ -403,7 +401,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
         GLsizeiptr converted_size = (GLsizeiptr)(size / view_format_gl->f.byte_count) * 4 * sizeof(float);
 
         if (!view->range_bo)
-            view->range_bo = wined3d_context_gl_gen_buffer(context_gl);
+            GL_EXTCALL(glGenBuffers(1, &view->range_bo));
         wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, view->range_bo);
         if (view->range_size != size || view->range_convert != view_format_gl)
             GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, converted_size, NULL, GL_STREAM_COPY));
@@ -418,7 +416,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
     else if (size && (offset || size != bo_gl->size) && offset + size <= bo_gl->size)
     {
         if (!view->range_bo)
-            view->range_bo = wined3d_context_gl_gen_buffer(context_gl);
+            GL_EXTCALL(glGenBuffers(1, &view->range_bo));
         wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, view->range_bo);
         if (view->range_size != size)
             GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, size, NULL, GL_STREAM_COPY));
@@ -444,7 +442,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
     if (words4 && words4_bo && view_format_gl->internal == GL_R32UI)
     {
         if (!view->words4_name)
-            view->words4_name = wined3d_context_gl_gen_buffer_texture(context_gl);
+            gl_info->gl_ops.gl.p_glGenTextures(1, &view->words4_name);
         wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view->words4_name);
         GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, words4_bo));
         checkGLcall("Create buffer texture of four words a texel");
@@ -452,7 +450,7 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
     else if (view->words4_name)
     {
         context_gl_resource_released(context_gl->c.device, view->words4_name, FALSE);
-        wined3d_context_gl_release_buffer_texture(context_gl, view->words4_name);
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &view->words4_name);
         view->words4_name = 0;
     }
 

@@ -1167,12 +1167,6 @@ struct wined3d_device_gl
 
     /* WINESKIN: texture names made ahead, see wined3d_context_gl_gen_texture() */
     GLuint texture_names[64];
-    /* WINESKIN: see wined3d_context_gl_gen_buffer() */
-    struct wined3d_gl_name_list
-    {
-        GLuint *names;
-        SIZE_T count, capacity;
-    } free_buffers, free_buffer_textures;
     unsigned int texture_name_count;
 
     /* Textures for when no other textures are bound. */
@@ -1877,11 +1871,5 @@ bool wined3d_glsl_build_cl_clear_kernel(uint8_t kind, const unsigned int *group_
 
 /* WINESKIN: see wined3d_context_gl_gen_texture() in context_gl.c */
 GLuint wined3d_context_gl_gen_texture(struct wined3d_context_gl *context_gl);
-GLuint wined3d_context_gl_gen_buffer(struct wined3d_context_gl *context_gl);
-void wined3d_context_gl_release_buffer(struct wined3d_context_gl *context_gl, GLuint name);
-GLuint wined3d_context_gl_gen_buffer_texture(struct wined3d_context_gl *context_gl);
-void wined3d_context_gl_release_buffer_texture(struct wined3d_context_gl *context_gl, GLuint name);
-struct wined3d_device_gl;
-void wined3d_device_gl_delete_names(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
 
 #endif /* __WINE_WINED3D_GL_H */

@@ -4754,20 +4754,14 @@ static void wined3d_view_gl_destroy_object(void *object)
             context_gl_resource_released(device, ctx->gl_view->name, FALSE);
             /* WINESKIN: kernels read a view's stencil in its own texture (cl_compute.c); OpenCL deletes it later */
             if (!wined3d_cl_forget_gl_object(true, ctx->gl_view->name))
-            {
-                /* WINESKIN: names of buffer textures are kept, see wined3d_context_gl_gen_buffer() */
-                if (ctx->gl_view->target == GL_TEXTURE_BUFFER)
-                    wined3d_context_gl_release_buffer_texture(wined3d_context_gl(context), ctx->gl_view->name);
-                else
-                    gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->name);
-            }
+                gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->name);
             if (ctx->gl_view->words4_name) /* WINESKIN: see struct wined3d_gl_view */
             {
                 context_gl_resource_released(device, ctx->gl_view->words4_name, FALSE);
-                wined3d_context_gl_release_buffer_texture(wined3d_context_gl(context), ctx->gl_view->words4_name);
+                gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->words4_name);
             }
             if (ctx->gl_view->range_bo) /* WINESKIN: see struct wined3d_gl_view */
-                wined3d_context_gl_release_buffer(wined3d_context_gl(context), ctx->gl_view->range_bo);
+                GL_EXTCALL(glDeleteBuffers(1, &ctx->gl_view->range_bo));
             wined3d_gl_view_destroy_copy(ctx->gl_view); /* WINESKIN: see struct wined3d_gl_view */
         }
         if (counter_id)

@@ -733,7 +733,6 @@ static void wined3d_device_gl_destroy_dummy_textures(struct wined3d_device_gl *d
     if (device_gl->texture_name_count)
         gl_info->gl_ops.gl.p_glDeleteTextures(device_gl->texture_name_count, device_gl->texture_names);
     device_gl->texture_name_count = 0;
-    wined3d_device_gl_delete_names(device_gl, context_gl);
 
     if (gl_info->supported[ARB_TEXTURE_MULTISAMPLE])
     {
@@ -1449,8 +1448,7 @@ bool wined3d_device_gl_create_bo(struct wined3d_device_gl *device_gl, struct win
         if ((id = wined3d_device_gl_take_pooled_bo(device_gl, size, usage, coherent)))
             goto pooled;
 
-        /* GL_EXTCALL(glGenBuffers(1, &id)); */
-        id = wined3d_context_gl_gen_buffer(context_gl); /* WINESKIN */
+        GL_EXTCALL(glGenBuffers(1, &id));
         if (!id)
         {
             checkGLcall("buffer object creation");
@@ -1459,13 +1457,10 @@ bool wined3d_device_gl_create_bo(struct wined3d_device_gl *device_gl, struct win
         TRACE("Created buffer object %u.\n", id);
         wined3d_context_gl_bind_bo(context_gl, binding, id);
 
-        /* WINESKIN: for coherent buffers too, the name can be a used one (wined3d_context_gl_gen_buffer()) */
-        if (gl_info->supported[APPLE_FLUSH_BUFFER_RANGE])
+        if (!coherent && gl_info->supported[APPLE_FLUSH_BUFFER_RANGE])
         {
-            GLint value = coherent ? GL_TRUE : GL_FALSE;
-
-            GL_EXTCALL(glBufferParameteriAPPLE(binding, GL_BUFFER_FLUSHING_UNMAP_APPLE, value));
-            GL_EXTCALL(glBufferParameteriAPPLE(binding, GL_BUFFER_SERIALIZED_MODIFY_APPLE, value));
+            GL_EXTCALL(glBufferParameteriAPPLE(binding, GL_BUFFER_FLUSHING_UNMAP_APPLE, GL_FALSE));
+            GL_EXTCALL(glBufferParameteriAPPLE(binding, GL_BUFFER_SERIALIZED_MODIFY_APPLE, GL_FALSE));
         }
 
         GL_EXTCALL(glBufferData(binding, size, NULL, usage));

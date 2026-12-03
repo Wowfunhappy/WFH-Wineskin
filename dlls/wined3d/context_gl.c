@@ -2592,100 +2592,6 @@ GLuint wined3d_context_gl_gen_texture(struct wined3d_context_gl *context_gl)
     return device_gl->texture_names[--device_gl->texture_name_count];
 }
 
-/* WINESKIN: OpenGL names that wined3d no longer needs, kept for the next object.
- *
- * macOS's multithreaded OpenGL engine answers glGen*() and glDelete*() with one round trip to its thread, behind every
- * command queued before: 2 ms with 3,000 draws queued, and again for each call that has draws between it and the last
- * one (~/WineskinTests/perf/tools/mtupload/mtdelete.c). A buffer that goes away therefore gives its storage back with a
- * glBufferData() of one byte, which is queued, and its name goes to the next buffer; a binding to it stays one to the
- * same name. A buffer texture has no state but the buffer it is attached to, and a new view attaches it again.
- * Names come 64 at a time. The caller is the command stream thread, with the context current. */
-static bool name_list_push(struct wined3d_gl_name_list *list, GLuint name)
-{
-    if (!wined3d_array_reserve((void **)&list->names, &list->capacity, list->count + 1, sizeof(*list->names)))
-        return false;
-    list->names[list->count++] = name;
-    return true;
-}
-
-GLuint wined3d_context_gl_gen_buffer(struct wined3d_context_gl *context_gl)
-{
-    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    GLuint names[64];
-    unsigned int i;
-
-    if (!device_gl->free_buffers.count)
-    {
-        GL_EXTCALL(glGenBuffers(ARRAY_SIZE(names), names));
-        checkGLcall("glGenBuffers");
-        for (i = ARRAY_SIZE(names); i; --i)
-        {
-            if (names[i - 1] && !name_list_push(&device_gl->free_buffers, names[i - 1]))
-                GL_EXTCALL(glDeleteBuffers(1, &names[i - 1]));
-        }
-        if (!device_gl->free_buffers.count)
-            return 0;
-    }
-    return device_gl->free_buffers.names[--device_gl->free_buffers.count];
-}
-
-/* Takes a buffer's storage away and keeps its name. No OpenCL object, mapping or buffer object of wined3d's refers to it. */
-void wined3d_context_gl_release_buffer(struct wined3d_context_gl *context_gl, GLuint name)
-{
-    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-
-    if (!name)
-        return;
-    /* a buffer of fixed storage (ARB_buffer_storage) can't have other storage */
-    if (gl_info->supported[ARB_BUFFER_STORAGE] || !gl_info->supported[ARB_COPY_BUFFER])
-    {
-        wined3d_context_gl_unbind_buffer_textures(context_gl);
-        GL_EXTCALL(glDeleteBuffers(1, &name));
-        return;
-    }
-    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, name));
-    GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, 1, NULL, GL_STREAM_DRAW));
-    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, 0));
-    if (!name_list_push(&device_gl->free_buffers, name))
-        GL_EXTCALL(glDeleteBuffers(1, &name));
-}
-
-GLuint wined3d_context_gl_gen_buffer_texture(struct wined3d_context_gl *context_gl)
-{
-    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
-
-    if (device_gl->free_buffer_textures.count)
-        return device_gl->free_buffer_textures.names[--device_gl->free_buffer_textures.count];
-    return wined3d_context_gl_gen_texture(context_gl);
-}
-
-void wined3d_context_gl_release_buffer_texture(struct wined3d_context_gl *context_gl, GLuint name)
-{
-    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
-
-    if (name && !name_list_push(&device_gl->free_buffer_textures, name))
-        context_gl->gl_info->gl_ops.gl.p_glDeleteTextures(1, &name);
-}
-
-/* At the device's end, after its other objects. */
-void wined3d_device_gl_delete_names(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl)
-{
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-
-    if (device_gl->free_buffer_textures.count)
-        gl_info->gl_ops.gl.p_glDeleteTextures(device_gl->free_buffer_textures.count, device_gl->free_buffer_textures.names);
-    wined3d_context_gl_unbind_buffer_textures(context_gl);
-    if (device_gl->free_buffers.count)
-        GL_EXTCALL(glDeleteBuffers(device_gl->free_buffers.count, device_gl->free_buffers.names));
-    checkGLcall("delete names");
-    free(device_gl->free_buffers.names);
-    free(device_gl->free_buffer_textures.names);
-    memset(&device_gl->free_buffers, 0, sizeof(device_gl->free_buffers));
-    memset(&device_gl->free_buffer_textures, 0, sizeof(device_gl->free_buffer_textures));
-}
-
 void wined3d_context_gl_bind_texture(struct wined3d_context_gl *context_gl, GLenum target, GLuint name)
 {
     const struct wined3d_dummy_textures *textures = &wined3d_device_gl(context_gl->c.device)->dummy_textures;
@@ -3486,9 +3392,10 @@ void wined3d_context_gl_destroy_bo(struct wined3d_context_gl *context_gl, struct
 
     TRACE("Destroying GL buffer %u.\n", bo->id);
 
+    wined3d_context_gl_unbind_buffer_textures(context_gl); /* WINESKIN */
     /* GL_EXTCALL(glDeleteBuffers(1, &bo->id)); */
     if (!wined3d_cl_forget_gl_object(false, bo->id)) /* WINESKIN: or OpenCL deletes it later */
-        wined3d_context_gl_release_buffer(context_gl, bo->id);
+        GL_EXTCALL(glDeleteBuffers(1, &bo->id));
     checkGLcall("buffer object destruction");
     bo->id = 0;
 }
