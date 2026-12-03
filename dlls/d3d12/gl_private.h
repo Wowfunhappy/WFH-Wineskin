@@ -53,6 +53,8 @@ struct d3d12_gl_device
     /* The stages other than the pixel stage whose UAV stores take effect, as a mask of
      * 1u << D3D12_SHADER_VISIBILITY_* (wined3d_device_get_uav_shader_stages()). */
     UINT uav_shader_stages;
+    BOOL cpu_timestamps; /* Timestamps are the CPU clock in nanoseconds, 1 GHz (wined3d_device_has_cpu_timestamps()). */
+    UINT64 timestamp_frequency; /* Of timestamps of another clock, once asked for. */
     CRITICAL_SECTION mutex;
     HRESULT removed_reason;
     LUID adapter_luid;

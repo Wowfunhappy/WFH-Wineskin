@@ -5128,6 +5128,7 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
     d3d_info->min_max_filtering = !!gl_info->supported[ARB_TEXTURE_FILTER_MINMAX];
     d3d_info->logic_op = TRUE; /* WINESKIN: glLogicOp, see blend_logic_op() */
     d3d_info->forced_sample_count_one = !!gl_info->supported[ARB_MULTISAMPLE]; /* WINESKIN: see state_multisample() */
+    d3d_info->cpu_timestamps = !gl_info->supported[ARB_TIMER_QUERY]; /* WINESKIN */
     /* WINESKIN: images store from every stage; without them, the NVIDIA fast
      * path's translator (nv_fastpath.c, nvfp_shader.c) carries a vertex, hull,
      * domain or geometry shader's stores. */

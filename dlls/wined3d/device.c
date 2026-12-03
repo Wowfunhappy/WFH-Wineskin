@@ -3888,6 +3888,15 @@ unsigned int CDECL wined3d_device_get_uav_shader_stages(const struct wined3d_dev
     return device->adapter->d3d_info.uav_shader_stages;
 }
 
+/* WINESKIN: whether timestamp queries read the CPU clock, in nanoseconds (QueryPerformanceCounter()), when the command stream
+ * gets to them, so that a timestamp and the CPU's time are known together without asking the GPU. */
+BOOL CDECL wined3d_device_has_cpu_timestamps(const struct wined3d_device *device)
+{
+    TRACE("device %p.\n", device);
+
+    return device->adapter->d3d_info.cpu_timestamps;
+}
+
 HRESULT CDECL wined3d_device_get_display_mode(const struct wined3d_device *device, UINT swapchain_idx,
         struct wined3d_display_mode *mode, enum wined3d_display_rotation *rotation)
 {

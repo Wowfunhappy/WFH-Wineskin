@@ -1071,6 +1071,7 @@ void d3d12_gl_device_objects_init(struct d3d12_gl_device *device)
 {
     device->depth_bounds_supported = depth_bounds_supported(device);
     device->uav_shader_stages = uav_shader_stages(device);
+    device->cpu_timestamps = wined3d_device_has_cpu_timestamps(device->wined3d_device);
     wine_rb_init(&device->samplers, gl_sampler_compare);
     wine_rb_init(&device->states, gl_state_compare);
 }

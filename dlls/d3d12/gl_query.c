@@ -444,7 +444,26 @@ static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE ty
     return hr;
 }
 
-/* The GPU timestamp frequency. Timestamps count in the units a disjoint query reports. */
+/* The wait is for the command stream and the GPU, which come to the query behind everything queued before it: an engine asks while it
+ * renders, so the device lock, which its submissions need, isn't held meanwhile. */
+static HRESULT query_issue_and_wait(struct d3d12_gl_device *device, struct wined3d_query *query, BOOL begin, void *data, UINT size)
+{
+    d3d12_gl_device_lock(device);
+    if (begin) d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_BEGIN);
+    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
+    d3d12_gl_device_unlock(device);
+    return query_wait(query, data, size);
+}
+
+/* The CPU clock in the units of timestamps: what wined3d's timestamp queries read, in nanoseconds. */
+static UINT64 cpu_timestamp(LONGLONG counter)
+{
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    return (counter / frequency.QuadPart) * 1000000000 + (counter % frequency.QuadPart) * 1000000000 / frequency.QuadPart;
+}
+
+/* The GPU timestamp frequency, constant for the device's life. Timestamps count in the units a disjoint query reports. */
 HRESULT d3d12_gl_timestamp_frequency(struct d3d12_gl_device *device, UINT64 *frequency)
 {
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data;
@@ -452,17 +471,21 @@ HRESULT d3d12_gl_timestamp_frequency(struct d3d12_gl_device *device, UINT64 *fre
     HRESULT hr;
 
     if (!frequency) return E_INVALIDARG;
+    if (device->cpu_timestamps)
+    {
+        *frequency = 1000000000;
+        return S_OK;
+    }
+    if ((*frequency = device->timestamp_frequency)) return S_OK;
     if (FAILED(hr = d3d12_gl_wined3d_query_create(device, WINED3D_QUERY_TYPE_TIMESTAMP_DISJOINT, &query))) return hr;
-    d3d12_gl_device_lock(device);
-    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_BEGIN);
-    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
-    hr = query_wait(query, &data, sizeof(data));
-    d3d12_gl_device_unlock(device);
+    hr = query_issue_and_wait(device, query, TRUE, &data, sizeof(data));
     wined3d_query_decref(query);
-    if (SUCCEEDED(hr)) *frequency = data.Frequency;
+    if (SUCCEEDED(hr)) *frequency = device->timestamp_frequency = data.Frequency;
     return hr;
 }
 
+/* A GPU timestamp and the CPU clock of the same moment. Timestamps of the CPU clock are both at once; others take a query,
+ * whose time on the GPU is behind the moment the result is seen by the time the poll takes. */
 HRESULT d3d12_gl_clock_calibration(struct d3d12_gl_device *device, UINT64 *gpu, UINT64 *cpu)
 {
     LARGE_INTEGER counter;
@@ -470,11 +493,15 @@ HRESULT d3d12_gl_clock_calibration(struct d3d12_gl_device *device, UINT64 *gpu, 
     HRESULT hr;
 
     if (!gpu || !cpu) return E_INVALIDARG;
+    if (device->cpu_timestamps)
+    {
+        QueryPerformanceCounter(&counter);
+        *cpu = counter.QuadPart;
+        *gpu = cpu_timestamp(counter.QuadPart);
+        return S_OK;
+    }
     if (FAILED(hr = d3d12_gl_wined3d_query_create(device, WINED3D_QUERY_TYPE_TIMESTAMP, &query))) return hr;
-    d3d12_gl_device_lock(device);
-    d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
-    hr = query_wait(query, gpu, sizeof(*gpu));
-    d3d12_gl_device_unlock(device);
+    hr = query_issue_and_wait(device, query, FALSE, gpu, sizeof(*gpu));
     QueryPerformanceCounter(&counter);
     *cpu = counter.QuadPart;
     wined3d_query_decref(query);

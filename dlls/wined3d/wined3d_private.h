@@ -239,6 +239,8 @@ struct wined3d_d3d_info
     /* WINESKIN: the graphics stages other than the pixel stage whose shaders' stores and atomics on unordered
      * access views take effect, as a mask of shader types (wined3d_device_get_uav_shader_stages()). */
     uint32_t uav_shader_stages : 5;
+    /* WINESKIN: timestamp queries read the CPU clock (wined3d_timestamp_query_cpu_ops_issue()). */
+    uint32_t cpu_timestamps : 1;
     uint32_t stencil_export : 1;
     /* If zero, only conditional NPOT textures are supported, via
      * WINED3D_GL_NORMALIZED_TEXRECT. */
