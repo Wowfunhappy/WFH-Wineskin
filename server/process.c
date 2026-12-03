@@ -1599,7 +1599,13 @@ DECL_HANDLER(terminate_process)
 
     /* WINESKIN: another process terminating one with GPU work lets it finish that work first (start_drain) */
     if (process == current->process || !start_drain( process, exit_code ))
-    terminate_process( process, current, exit_code );
+        terminate_process( process, current, exit_code );
+    /* WINESKIN: the termination can end the calling thread too (kill_thread() clears "current"); it gets no reply */
+    if (!current)
+    {
+        release_object( process );
+        return;
+    }
     reply->self = (current->process == process);
     if (reply->self) reply->exit_code = current->exit_code;
     release_object( process );

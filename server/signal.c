@@ -28,6 +28,17 @@
 #include <sys/resource.h>
 #endif
 #include <unistd.h>
+#ifdef __APPLE__  /* WINESKIN: the fault report */
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/ucontext.h>
+#endif
 
 #include "file.h"
 #include "object.h"
@@ -199,12 +210,83 @@ static void do_sigchld( int signum )
     do_signal( handler_sigchld );
 }
 
+#ifdef __APPLE__  /* WINESKIN */
+/* Where a fault report goes besides stderr: a file that a later run doesn't replace, as the wrapper's
+ * log of the last run is. */
+static char fault_log_path[1024];
+
+static void fault_report_line( int fd, const char *format, ... ) __attribute__((format(printf, 2, 3)));
+static void fault_report_line( int fd, const char *format, ... )
+{
+    char buffer[512];
+    va_list args;
+    int len;
+
+    va_start( args, format );
+    len = vsnprintf( buffer, sizeof(buffer), format, args );
+    va_end( args );
+    if (len > 0) write( fd, buffer, len < sizeof(buffer) ? len : sizeof(buffer) - 1 );
+}
+
+/* The signal, the address, the thread, the faulting instruction and the stack, with the image and
+ * its load address for each frame, so that atos can name the functions afterwards. */
+static void fault_report( int fd, int signum, siginfo_t *info, void *context, void **frames, int count )
+{
+    ucontext_t *uc = context;
+    time_t now = time( NULL );
+    char date[64];
+    Dl_info dl;
+    int i;
+
+    strftime( date, sizeof(date), "%Y-%m-%d %H:%M:%S", localtime( &now ) );
+    fault_report_line( fd, "%s wineserver %d: signal %d (code %d) at address %p, %s thread\n", date, getpid(), signum,
+                       info ? info->si_code : 0, info ? info->si_addr : NULL, pthread_main_np() ? "main" : "another" );
+#ifdef __x86_64__
+    if (uc && uc->uc_mcontext)
+        fault_report_line( fd, "rip %#llx rsp %#llx rbp %#llx rax %#llx rbx %#llx rcx %#llx rdx %#llx rdi %#llx rsi %#llx\n",
+                           uc->uc_mcontext->__ss.__rip, uc->uc_mcontext->__ss.__rsp, uc->uc_mcontext->__ss.__rbp,
+                           uc->uc_mcontext->__ss.__rax, uc->uc_mcontext->__ss.__rbx, uc->uc_mcontext->__ss.__rcx,
+                           uc->uc_mcontext->__ss.__rdx, uc->uc_mcontext->__ss.__rdi, uc->uc_mcontext->__ss.__rsi );
+    if (uc && uc->uc_mcontext && dladdr( (void *)uc->uc_mcontext->__ss.__rip, &dl ))
+        fault_report_line( fd, "faulting instruction in %s (loaded at %p), near %s\n", dl.dli_fname, dl.dli_fbase,
+                           dl.dli_sname ? dl.dli_sname : "?" );
+#endif
+    for (i = 0; i < count; i++)
+    {
+        if (dladdr( frames[i], &dl ))
+            fault_report_line( fd, "%2d %p %s (loaded at %p) %s + %ld\n", i, frames[i], dl.dli_fname, dl.dli_fbase,
+                               dl.dli_sname ? dl.dli_sname : "?",
+                               dl.dli_saddr ? (long)((char *)frames[i] - (char *)dl.dli_saddr) : 0L );
+        else
+            fault_report_line( fd, "%2d %p\n", i, frames[i] );
+    }
+}
+
+/* SIGSEGV, SIGBUS, SIGILL and SIGFPE handler */
+static void do_sigsegv( int signum, siginfo_t *info, void *context )
+{
+    void *frames[64];
+    int count = backtrace( frames, 64 ), fd;
+
+    fprintf( stderr, "wineserver crashed, please enable coredumps (ulimit -c unlimited) and restart.\n");
+    fault_report( 2, signum, info, context, frames, count );
+    if (fault_log_path[0] && (fd = open( fault_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644 )) != -1)
+    {
+        fault_report( fd, signum, info, context, frames, count );
+        write( fd, "\n", 1 );
+        close( fd );
+    }
+    signal( SIGABRT, SIG_DFL );
+    abort();
+}
+#else
 /* SIGSEGV handler */
 static void do_sigsegv( int signum )
 {
     fprintf( stderr, "wineserver crashed, please enable coredumps (ulimit -c unlimited) and restart.\n");
     abort();
 }
+#endif
 
 /* SIGIO handler */
 #ifdef HAVE_SIGINFO_T_SI_FD
@@ -284,8 +366,22 @@ void init_signals(void)
     sigaction( SIGTERM, &action, NULL );
     if (core_dump_disabled())
     {
+#ifdef __APPLE__  /* WINESKIN: a report of the fault, also in ~/Library/Logs/wineserver-faults.log */
+        const char *home = getenv( "HOME" );
+
+        if (home && strlen( home ) + sizeof("/Library/Logs/wineserver-faults.log") <= sizeof(fault_log_path))
+            snprintf( fault_log_path, sizeof(fault_log_path), "%s/Library/Logs/wineserver-faults.log", home );
+        action.sa_sigaction = do_sigsegv;
+        action.sa_flags = SA_SIGINFO;
+        sigaction( SIGSEGV, &action, NULL );
+        sigaction( SIGBUS, &action, NULL );
+        sigaction( SIGILL, &action, NULL );
+        sigaction( SIGFPE, &action, NULL );
+        action.sa_flags = 0;
+#else
         action.sa_handler = do_sigsegv;
         sigaction( SIGSEGV, &action, NULL );
+#endif
     }
     action.sa_handler = SIG_IGN;
     sigaction( SIGXFSZ, &action, NULL );
