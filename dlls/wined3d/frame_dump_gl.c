@@ -36,11 +36,12 @@
  * lists them for every draw with the byte code of its shaders (gs-<pointer>.dxbc
  * too), and writes for each pass's first draw the pixel shader's constant
  * buffers (dNNNN-ps-cbK.bin). WINESKIN_D3D_FRAME_DUMP_DETAILS=2 also writes the
- * pixel shader's textures (ps-tNNN, and each level and layer of a view that is a
- * texture of its own), each pass's depth/stencil buffer (pNNNN-depth), and each
- * copy's destination and source as the copy left them (copyNNNN-dst,
- * copyNNNN-src, with the locations and OpenGL formats in frame.txt). A target of
- * at most 65536 texels is also written with its values ("name"-WxHxC.f32).
+ * pixel shader's first 16 textures (ps-tNNN, for a 3D texture ps-tNNN-zK too, its
+ * other slices, and each level and layer of a view that is a texture of its own),
+ * each pass's depth/stencil buffer (pNNNN-depth), and each copy's destination and
+ * source as the copy left them (copyNNNN-dst, copyNNNN-src, with the locations and
+ * OpenGL formats in frame.txt). A target of at most 65536 texels is also written with
+ * its values ("name"-WxHxC.f32).
  * Reading the targets back waits for the GPU; nothing runs when the variable
  * is not set.
  *
@@ -496,9 +497,9 @@ static void dump_buffer_words(struct wined3d_context_gl *context_gl, struct wine
     fprintf(dump.log, "\n");
 }
 
-/* Writes up to 1 MB of a buffer's OpenGL buffer object to "name".bin. */
-static void dump_buffer_file(struct wined3d_context_gl *context_gl, struct wined3d_buffer *buffer,
-        unsigned int offset, const char *name)
+/* Writes up to "max_size" bytes of a buffer's OpenGL buffer object to "name".bin. */
+static void dump_buffer_file_max(struct wined3d_context_gl *context_gl, struct wined3d_buffer *buffer,
+        unsigned int offset, const char *name, unsigned int max_size)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct wined3d_bo_gl *bo_gl;
@@ -509,7 +510,7 @@ static void dump_buffer_file(struct wined3d_context_gl *context_gl, struct wined
 
     if (!buffer->buffer_object || offset >= buffer->resource.size)
         return;
-    size = min(buffer->resource.size - offset, 0x100000);
+    size = min(buffer->resource.size - offset, max_size);
     if (!(data = malloc(size)))
         return;
     bo_gl = wined3d_bo_gl(buffer->buffer_object);
@@ -525,6 +526,43 @@ static void dump_buffer_file(struct wined3d_context_gl *context_gl, struct wined
         fclose(f);
     }
     free(data);
+}
+
+static void dump_buffer_file(struct wined3d_context_gl *context_gl, struct wined3d_buffer *buffer,
+        unsigned int offset, const char *name)
+{
+    dump_buffer_file_max(context_gl, buffer, offset, name, 0x100000);
+}
+
+/* Writes the stored blocks of level 0 of a compressed texture (up to 128 MB) to "name".blocks; the texture's other
+ * levels are not written. */
+static void dump_compressed_blocks(struct wined3d_context_gl *context_gl, const struct dump_target *target,
+        const struct wined3d_format *format, const char *name)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    char path[MAX_PATH + 64];
+    GLint size = 0;
+    void *data;
+    FILE *f;
+
+    if (!(format->attrs & WINED3D_FORMAT_ATTR_COMPRESSED) || target->target != GL_TEXTURE_2D || target->level)
+        return;
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, target->name);
+    gl_info->gl_ops.gl.p_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_COMPRESSED_IMAGE_SIZE, &size);
+    if (size > 0 && size <= 0x8000000 && (data = malloc(size)))
+    {
+        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+        GL_EXTCALL(glGetCompressedTexImage(GL_TEXTURE_2D, 0, data));
+        sprintf(path, "%s\\%s.blocks", dump.dir, name);
+        if ((f = fopen(path, "wb")))
+        {
+            fwrite(data, 1, size, f);
+            fclose(f);
+        }
+        free(data);
+    }
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, 0);
+    while (gl_info->gl_ops.gl.p_glGetError());
 }
 
 static void dump_end_pass(struct wined3d_context_gl *context_gl)
@@ -1002,7 +1040,7 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
      * that is a texture of its own (view_copy_gl.c) has each of its levels and layers written, and the
      * texture's level and layer it is copied from beside it (ps-v<view>-L<level>-F<layer> and
      * ps-t<texture>-L<level>-F<layer>). */
-    for (i = 0; dump.ps_textures && i < 8; ++i)
+    for (i = 0; dump.ps_textures && i < 16; ++i)
     {
         const struct wined3d_shader_resource_view *view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][i];
         const struct wined3d_gl_view *gl_view;
@@ -1010,6 +1048,16 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
         unsigned int level, layer;
         char name[48];
 
+        /* A buffer, once a capture for each OpenGL buffer object (ps-buf<name>.bin, up to 8 MB). */
+        if (view && view->resource->type == WINED3D_RTYPE_BUFFER && buffer_from_resource(view->resource)->buffer_object)
+        {
+            sprintf(name, "ps-buf%u", wined3d_bo_gl(buffer_from_resource(view->resource)->buffer_object)->id);
+            sprintf(path, "%s\\%s.bin", dump.dir, name);
+            if ((f = fopen(path, "rb")))
+                fclose(f);
+            else
+                dump_buffer_file_max(context_gl, buffer_from_resource(view->resource), 0, name, 0x800000);
+        }
         if (!view || view->resource->type == WINED3D_RTYPE_BUFFER)
             continue;
         dump_get_target(&target, view->resource, view->desc.u.texture.level_idx, view->desc.u.texture.layer_idx, view->format);
@@ -1021,6 +1069,16 @@ static void dump_draw_details(struct wined3d_context_gl *context_gl, const struc
             continue;
         }
         dump_write(context_gl, &target, name);
+        dump_compressed_blocks(context_gl, &target, view->format, name);
+        /* The other slices of a 3D texture (ps-t<name>-z<slice>, at most 63 of them). */
+        for (layer = 1; view->resource->type == WINED3D_RTYPE_TEXTURE_3D && layer
+                < min(64, wined3d_texture_get_level_depth(texture_from_resource(view->resource),
+                view->desc.u.texture.level_idx)); ++layer)
+        {
+            target.layer = layer;
+            sprintf(name, "ps-t%u-z%u", target.name, layer);
+            dump_write(context_gl, &target, name);
+        }
         /* With WINESKIN_D3D_FRAME_DUMP_FETCH, the view's further levels too (ps-t<name>-m<level>). */
         for (level = 1; getenv("WINESKIN_D3D_FRAME_DUMP_FETCH") && level < view->desc.u.texture.level_count; ++level)
         {
@@ -1257,14 +1315,16 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
         for (u = 0; u < count; ++u)
         {
-            GLint size = 0, unit = -1, texture = 0, array = 0, sampler = 0, location;
+            GLint size = 0, unit = -1, texture = 0, array = 0, volume = 0, cube = 0, sampler = 0, filter[2] = {0}, max_level = 0, location;
             GLenum type = 0;
             char name[64];
 
             name[0] = 0;
             GL_EXTCALL(glGetActiveUniform(program, u, sizeof(name), NULL, &size, &type, name));
             if (type != GL_SAMPLER_2D && type != GL_SAMPLER_2D_ARRAY && type != GL_SAMPLER_CUBE && type != GL_SAMPLER_3D
-                    && type != GL_SAMPLER_2D_SHADOW)
+                    && type != GL_SAMPLER_2D_SHADOW && type != GL_INT_SAMPLER_2D && type != GL_INT_SAMPLER_3D
+                    && type != GL_INT_SAMPLER_2D_ARRAY && type != GL_UNSIGNED_INT_SAMPLER_2D && type != GL_UNSIGNED_INT_SAMPLER_3D
+                    && type != GL_UNSIGNED_INT_SAMPLER_2D_ARRAY)
                 continue;
             if ((location = GL_EXTCALL(glGetUniformLocation(program, name))) == -1)
                 continue;
@@ -1272,9 +1332,19 @@ void wined3d_gl_frame_dump_draw_done(struct wined3d_context_gl *context_gl, cons
             GL_EXTCALL(glActiveTexture(GL_TEXTURE0 + unit));
             gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
             gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &array);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_3D, &volume);
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &cube);
             gl_info->gl_ops.gl.p_glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
-            fprintf(dump.log, "\n      GL %s (type %#x): unit %d, 2D texture %d, 2D array %d, sampler %d", name, type, unit,
-                    texture, array, sampler);
+            if (sampler)
+            {
+                GL_EXTCALL(glGetSamplerParameteriv(sampler, GL_TEXTURE_MIN_FILTER, &filter[0]));
+                GL_EXTCALL(glGetSamplerParameteriv(sampler, GL_TEXTURE_MAG_FILTER, &filter[1]));
+            }
+            if (volume)
+                gl_info->gl_ops.gl.p_glGetTexParameteriv(GL_TEXTURE_3D, GL_TEXTURE_MAX_LEVEL, &max_level);
+            fprintf(dump.log, "\n      GL %s (type %#x): unit %d, 2D texture %d, 2D array %d, 3D texture %d (max level %d), cube %d,"
+                    " sampler %d (min %#x mag %#x)", name, type, unit, texture, array, volume, max_level, cube, sampler,
+                    filter[0], filter[1]);
         }
         GL_EXTCALL(glActiveTexture(active));
     }
