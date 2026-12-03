@@ -63,11 +63,6 @@
  * seen, and is compiled ahead from then on. Nothing is given up for its age
  * or number alone.
  *
- * With WINESKIN_SHADER_PROGRESS in the environment (the wrapper's option "Compile cached shaders before
- * startup"), the command stream thread of a process's first such device waits for the worker's pass before
- * its first shader (precompile_wait()), and the file of that Unix path holds how far the pass is, which the
- * wrapper's launcher shows.
- *
  * HKCU\Software\Wine\Direct3D\ShaderPrecompile "n" (or WINE_D3D_CONFIG
  * "ShaderPrecompile=n") turns it off. WINEDEBUG=+d3d_perf reports what the
  * worker compiled and what was taken.
@@ -196,8 +191,6 @@ static struct
     HANDLE file;                /* open for appending, or INVALID_HANDLE_VALUE */
     DWORD file_size;
     HANDLE thread, progress;    /* progress is set each time the worker finishes a shader */
-    HANDLE passed;              /* set when the worker's pass is over */
-    LONG steps;                 /* programs and sources the pass is done with */
     BOOL stop;
     HGLRC share_ctx;
     int pixel_format;
@@ -943,7 +936,6 @@ static DWORD WINAPI precompile_thread(void *arg)
         program_samples = precompile.programs[i].data.samples;
         used = precompile.programs[i].used;
         LeaveCriticalSection(&precompile_cs);
-        InterlockedExchange(&precompile.steps, i + compiled);
         if (used)
         {
             ++skipped;
@@ -1001,7 +993,6 @@ static DWORD WINAPI precompile_thread(void *arg)
         LeaveCriticalSection(&precompile_cs);
         if (!pending)
             continue;
-        InterlockedExchange(&precompile.steps, precompile.programs_loaded + compiled + failed);
         if (!(locked = precompile_gl_lock()))
             break;
 #ifndef _WIN64
@@ -1077,7 +1068,6 @@ done:
     SetEvent(precompile.progress);
     LeaveCriticalSection(&precompile_cs);
     InterlockedDecrement(&wined3d_gl_workers);
-    SetEvent(precompile.passed);
 
 #ifndef _WIN64
     for (i = 1; ctx && !precompile.stop; ++i)
@@ -1130,7 +1120,6 @@ static void precompile_start(const struct wined3d_gl_info *gl_info)
 
     precompile.gl_info = gl_info;
     precompile.stop = FALSE;
-    precompile.steps = 0;
     load_cache(gl_info);
     if (!precompile.loaded)
         return;
@@ -1147,7 +1136,6 @@ static void precompile_start(const struct wined3d_gl_info *gl_info)
         wined3d_cs_begin_gl_worker(context_gl->c.device->cs);
     if (!precompile.share_ctx || !precompile.pixel_format
             || !(precompile.progress = CreateEventW(NULL, TRUE, FALSE, NULL))
-            || !(precompile.passed = CreateEventW(NULL, TRUE, FALSE, NULL))
             || !(precompile.thread = CreateThread(NULL, 0, precompile_thread, NULL, 0, NULL)))
     {
         unsigned int i;
@@ -1160,58 +1148,6 @@ static void precompile_start(const struct wined3d_gl_info *gl_info)
                 precompile.share_ctx, precompile.pixel_format, GetLastError());
         for (i = 0; i < precompile.loaded; ++i)
             precompile.entries[i].state = PRECOMPILE_DONE;
-    }
-}
-
-/* Waits for the worker's pass where the wrapper asks for it: see the top of the file. Called on the command
- * stream thread with precompile_cs held once, and wined3d_command_cs as wined3d_cs_begin_gl_worker() left
- * it; both are free while it waits, for the worker. A later device of the process doesn't wait: the
- * driver keeps the code of what the first one's pass compiled. */
-static void precompile_wait(const struct wined3d_gl_info *gl_info)
-{
-    static BOOL waited;
-    const struct wined3d_context_gl *context_gl = wined3d_context_gl_get_current();
-    WCHAR path[MAX_PATH + 8];
-    unsigned int len, total;
-    struct wined3d_cs *cs;
-    HANDLE file;
-    char text[32];
-    DWORD written;
-
-    if (waited || !precompile.thread || !context_gl)
-        return;
-    len = GetEnvironmentVariableW(L"WINESKIN_SHADER_PROGRESS", path + 8, MAX_PATH);
-    if (!len || len >= MAX_PATH || path[8] != '/')
-        return;
-    waited = TRUE;
-    memcpy(path, L"\\\\?\\unix", 8 * sizeof(*path));
-    for (len = 8; path[len]; ++len)
-        if (path[len] == '/') path[len] = '\\';
-    file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL, NULL);
-
-    cs = context_gl->c.device->cs;
-    total = precompile.programs_loaded + precompile.loaded;
-    LeaveCriticalSection(&precompile_cs);
-    gl_info->gl_ops.gl.p_glFlush();
-    if (cs->command_lock_depth)
-        LeaveCriticalSection(&wined3d_command_cs);
-    do
-    {
-        if (file == INVALID_HANDLE_VALUE)
-            continue;
-        sprintf(text, "%10u %10u\n", (unsigned int)ReadNoFence(&precompile.steps), total);
-        SetFilePointer(file, 0, NULL, FILE_BEGIN);
-        WriteFile(file, text, strlen(text), &written, NULL);
-    } while (WaitForSingleObject(precompile.passed, 100) == WAIT_TIMEOUT);
-    if (cs->command_lock_depth)
-        EnterCriticalSection(&wined3d_command_cs);
-    EnterCriticalSection(&precompile_cs);
-
-    if (file != INVALID_HANDLE_VALUE)
-    {
-        CloseHandle(file);
-        DeleteFileW(path);
     }
 }
 
@@ -1230,10 +1166,7 @@ static GLuint wined3d_shader_precompile_take(const struct wined3d_gl_info *gl_in
 
     EnterCriticalSection(&precompile_cs);
     if (!precompile.started)
-    {
         precompile_start(gl_info);
-        precompile_wait(gl_info);
-    }
 
     while ((entry = find_entry(hash)) && entry->state == PRECOMPILE_BUSY)
     {
@@ -1368,9 +1301,6 @@ static void wined3d_shader_precompile_stop(void)
     if (precompile.progress)
         CloseHandle(precompile.progress);
     precompile.progress = NULL;
-    if (precompile.passed)
-        CloseHandle(precompile.passed);
-    precompile.passed = NULL;
     precompile.started = precompile.disabled = FALSE;
     LeaveCriticalSection(&precompile_cs);
 }

@@ -93,7 +93,6 @@ static BOOL Msync(NSDictionary *config)
    looking up in the same place for the paths programs stored. */
 static NSString *const kProfileAliasKey = @"ProfileAlias";
 static NSString *const kWindowsUser = @"Wineskin";
-static NSString *const kCompileShadersKey = @"CompileShadersFirst";
 static NSString *const kDocumentsInSupportKey = @"DocumentsInApplicationSupport";
 static NSString *const kDataFolderKey = @"DataFolder";
 /* Whether the prefix's text smoothing is set to ClearType (subpixel), as last matched to the Mac's. */
@@ -469,7 +468,6 @@ static NSString *UnpackedLibraries(NSString *lib)
     [env removeObjectForKey:@"WINESKIN_FOLDERS"];
     NSString *folders = FolderRedirects(self, NO);
     if (folders.length) env[@"WINESKIN_FOLDERS"] = folders;
-    [env removeObjectForKey:@"WINESKIN_SHADER_PROGRESS"];
     [env removeObjectForKey:@"WINESKIN_CACHE_FOLDER"];
     if (!keepUserFolderInPrefix) env[@"WINESKIN_CACHE_FOLDER"] = CacheFolderPath(self);
     env[@"CFProcessPath"] = [[NSBundle mainBundle] executablePath];
@@ -1562,25 +1560,6 @@ static void StartSessionWatcher(void)
     }
 }
 
-/* Starts the window of the option "Compile cached shaders before startup" (src/progress.m) for this process, which
-   is about to become the program; the path is the file of WINESKIN_SHADER_PROGRESS. */
-static void StartShaderProgress(Wrapper *w, NSString *path)
-{
-    NSString *bundle = [[NSBundle mainBundle] bundlePath];
-    NSString *exe = [bundle stringByAppendingPathComponent:@"Contents/Helpers/Shader Progress.app/Contents/MacOS/Shader Progress"];
-    char pid[16];
-
-    unlink(path.fileSystemRepresentation);
-    snprintf(pid, sizeof(pid), "%d", getpid());
-    if (fork() == 0)
-    {
-        setsid();
-        execl(exe.fileSystemRepresentation, exe.fileSystemRepresentation, pid, path.fileSystemRepresentation,
-              bundle.fileSystemRepresentation, [w name].UTF8String, (char *)NULL);
-        _exit(1);
-    }
-}
-
 /* Replace this process with Wine running the configured program. */
 static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 {
@@ -1594,12 +1573,6 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     MatchBundleIcon(w);
     /* after the user folders are in place: the environment tells Wine where they are */
     NSMutableDictionary *env = [[w environment] mutableCopy];
-    if ([w.config[kCompileShadersKey] boolValue])
-    {
-        NSString *folder = CacheFolderPath(w);
-        [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
-        env[@"WINESKIN_SHADER_PROGRESS"] = [folder stringByAppendingPathComponent:@"shader-progress"];
-    }
     NSMutableArray *args = [LoaderCommandForProgram(w, program, env) mutableCopy];
     [args addObject:program];
     NSString *argString = w.config[kArgumentsKey];
@@ -1624,7 +1597,6 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     char **argv = calloc(args.count + 1, sizeof(char *));
     for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup([args[i] fileSystemRepresentation]);
     StartSessionWatcher();
-    if (env[@"WINESKIN_SHADER_PROGRESS"]) StartShaderProgress(w, env[@"WINESKIN_SHADER_PROGRESS"]);
     execv(argv[0], argv);
     int error = errno;
     perror("execv");
@@ -1643,7 +1615,6 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 @property (strong) NSButton *debugLogBox;
 @property (strong) NSButton *optionAltBox;
 @property (strong) NSButton *commandCtrlBox;
-@property (strong) NSButton *compileShadersBox;
 @property (strong) NSButton *documentsBox;
 @property (strong) NSButton *fullScreenSpaceBox;
 @property (strong) NSButton *msyncBox;
@@ -1745,10 +1716,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.commandCtrlBox = [self checkbox:@"Command keys act as Control" key:kCommandAsControlKey frame:NSMakeRect(290, y, 250, 20)];
     self.commandCtrlBox.state = CommandAsControl(self.wrapper.config) ? NSOnState : NSOffState;
     y -= 24;
-    self.compileShadersBox = [self checkbox:@"Compile cached shaders before startup" key:kCompileShadersKey frame:NSMakeRect(20, y, 260, 20)];
-    self.compileShadersBox.toolTip = @"The program waits, with a progress bar, until the shaders it used in earlier runs are compiled, instead of "
-        @"compiling them while it runs.";
-    self.documentsBox = [self checkbox:@"Documents in Application Support" key:kDocumentsInSupportKey frame:NSMakeRect(290, y, 250, 20)];
+    self.documentsBox = [self checkbox:@"Documents in Application Support" key:kDocumentsInSupportKey frame:NSMakeRect(20, y, 250, 20)];
     self.documentsBox.toolTip = @"Keep what the program saves to Documents in ~/Library/Application Support instead of your Documents folder.";
     y -= 24;
     self.fullScreenSpaceBox = [self checkbox:@"Full screen in its own Space" key:kFullScreenSpaceKey frame:NSMakeRect(20, y, 250, 20)];
@@ -2228,7 +2196,6 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     c[kMsyncKey] = @(self.msyncBox.state == NSOnState);
     c[kMaxDirectXKey] = @((int)self.directXPopUp.selectedTag);
     BOOL foldersChanged = [c[kDocumentsInSupportKey] boolValue] != (self.documentsBox.state == NSOnState);
-    c[kCompileShadersKey] = @(self.compileShadersBox.state == NSOnState);
     c[kDocumentsInSupportKey] = @(self.documentsBox.state == NSOnState);
     [self.wrapper save];
     if (foldersChanged && [self.wrapper prefixExists]) ApplyDataFolders(self.wrapper);
