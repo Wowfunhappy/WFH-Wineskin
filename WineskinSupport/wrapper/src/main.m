@@ -1255,44 +1255,9 @@ static NSData *ProgramIconData(NSString *program)
 #undef RD32
 }
 
-/* Appends a 64-pixel image to a .icns file as an icp6 entry (a PNG); the table of contents (TOC) that
-   ImageIO writes goes, as it would not list the entry. */
-static BOOL AddIcnsTile(NSString *path, CGImageRef image)
-{
-    NSData *icns = [NSData dataWithContentsOfFile:path];
-    NSMutableData *png = [NSMutableData data], *out = [NSMutableData dataWithBytes:"icns\0\0\0\0" length:8];
-    const uint8_t *bytes = icns.bytes;
-    NSUInteger at = 8;
-    uint32_t length;
-
-    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png, CFSTR("public.png"), 1, NULL);
-    if (!dest) return NO;
-    CGImageDestinationAddImage(dest, image, NULL);
-    BOOL ok = CGImageDestinationFinalize(dest);
-    CFRelease(dest);
-    if (!ok || icns.length < 8 || memcmp(bytes, "icns", 4)) return NO;
-
-    while (at + 8 <= icns.length)
-    {
-        memcpy(&length, bytes + at + 4, 4);
-        length = OSSwapBigToHostInt32(length);
-        if (length < 8 || at + length > icns.length) return NO;
-        if (memcmp(bytes + at, "TOC ", 4)) [out appendBytes:bytes + at length:length];
-        at += length;
-    }
-    length = OSSwapHostToBigInt32((uint32_t)(png.length + 8));
-    [out appendBytes:"icp6" length:4];
-    [out appendBytes:&length length:4];
-    [out appendData:png];
-    length = OSSwapHostToBigInt32((uint32_t)out.length);
-    [out replaceBytesInRange:NSMakeRange(4, 4) withBytes:&length];
-    return [out writeToFile:path atomically:YES];
-}
-
 /* Writes an icon file's images as a .icns file with the sizes Finder and the Dock use, each drawn
-   from the smallest image at least that large. The Dock draws a 64-pixel tile from the nearest size it
-   finds (from 32 pixels, enlarged and blurred, without 48 or 64), and ImageIO writes no 64-pixel
-   image, so that one is added as an icp6 entry (a PNG), after the others. */
+   from the smallest image at least that large. ImageIO writes the 16-, 32- and 48-pixel images as
+   is32, il32 and ih32 elements, which IconServices draws; it draws 64 pixels from the 128-pixel image. */
 static BOOL WriteIcns(NSData *ico, NSString *path)
 {
     NSArray *reps = [NSBitmapImageRep imageRepsWithData:ico];
@@ -1303,8 +1268,7 @@ static BOOL WriteIcns(NSData *ico, NSString *path)
 
     NSMutableArray *images = [NSMutableArray array];
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGImageRef tile = NULL;
-    for (NSNumber *n in @[ @16, @32, @48, @64, @128, @256, @512 ])
+    for (NSNumber *n in @[ @16, @32, @48, @128, @256, @512 ])
     {
         NSInteger size = n.integerValue;
         NSBitmapImageRep *best = nil;
@@ -1324,21 +1288,18 @@ static BOOL WriteIcns(NSData *ico, NSString *path)
         if (!ctx || !best.CGImage) { if (ctx) CGContextRelease(ctx); continue; }
         CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         CGContextDrawImage(ctx, CGRectMake(0, 0, size, size), best.CGImage);
-        if (size == 64) tile = CGBitmapContextCreateImage(ctx);
-        else [images addObject:CFBridgingRelease(CGBitmapContextCreateImage(ctx))];
+        [images addObject:CFBridgingRelease(CGBitmapContextCreateImage(ctx))];
         CGContextRelease(ctx);
     }
     CGColorSpaceRelease(space);
-    if (!images.count) { if (tile) CGImageRelease(tile); return NO; }
+    if (!images.count) return NO;
 
     CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path],
                                                                  CFSTR("com.apple.icns"), images.count, NULL);
-    if (!dest) { if (tile) CGImageRelease(tile); return NO; }
+    if (!dest) return NO;
     for (id image in images) CGImageDestinationAddImage(dest, (__bridge CGImageRef)image, NULL);
     BOOL ok = CGImageDestinationFinalize(dest);
     CFRelease(dest);
-    if (ok && tile) ok = AddIcnsTile(path, tile);
-    if (tile) CGImageRelease(tile);
     return ok;
 }
 
