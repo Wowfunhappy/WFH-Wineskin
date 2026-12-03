@@ -48,9 +48,11 @@
  *
  * A 32-bit process can run out of address space, and a compiled shader
  * object that waits to be taken holds about 120 KB of it. There the worker
- * stays after its pass and looks once a second at what is left to the Mac's
- * side of the process (ProcessWineskinHostFreeSpace); under
- * PRECOMPILE_LOW_SPACE it deletes waiting shader objects, those of the
+ * stays after its pass, without its OpenGL context (while a worker has one, the
+ * command stream thread locks each operation and flushes when it goes idle), and
+ * looks once a second at what is left to the Mac's side of the process
+ * (ProcessWineskinHostFreeSpace); under PRECOMPILE_LOW_SPACE the command stream
+ * thread deletes waiting shader objects at its next present, those of the
  * sources used least recently first, and those sources are not compiled
  * ahead at later launches either, so that the set that is settles on one
  * that fits. Which launch last used a source, and whether it was given up,
@@ -192,6 +194,7 @@ static struct
     int pixel_format;
     DWORD launch;               /* this launch's number in the .use file */
     BOOL use_changed;           /* since the .use file was written */
+    LONG evict_wanted;          /* little address space is left: the command stream thread gives shaders up */
     WCHAR use_path[MAX_PATH + 72];
 }
 precompile = { .file = INVALID_HANDLE_VALUE };
@@ -456,8 +459,8 @@ static BOOL precompile_space_low(void)
 }
 
 /* Deletes up to PRECOMPILE_EVICT_BATCH shader objects that wait to be taken, those of the sources used least
- * recently first (of equally recent ones, those recorded first), and gives those sources up. On the worker
- * thread, with its context current. Returns how many. */
+ * recently first (of equally recent ones, those recorded first), and gives those sources up. With an OpenGL context of
+ * the share group current. Returns how many. */
 static unsigned int precompile_evict(const struct wined3d_gl_info *gl_info)
 {
     unsigned int i, count = 0;
@@ -1025,43 +1028,6 @@ static DWORD WINAPI precompile_thread(void *arg)
     TRACE_(d3d_perf)("Precompiled %u shaders in %u ms, %u failed.\n", compiled,
             (unsigned int)((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart), failed);
 
-#ifndef _WIN64
-    /* The pass is over: nothing is busy, whoever waits for an entry looks again. The thread stays to give
-     * waiting shader objects back when address space runs short; see the top of the file. */
-    EnterCriticalSection(&precompile_cs);
-    for (i = 0; i < precompile.loaded; ++i)
-    {
-        if (precompile.entries[i].state == PRECOMPILE_PENDING || precompile.entries[i].state == PRECOMPILE_BUSY)
-            precompile.entries[i].state = PRECOMPILE_DONE;
-    }
-    save_use_file();
-    SetEvent(precompile.progress);
-    LeaveCriticalSection(&precompile_cs);
-    for (i = 1; !precompile.stop; ++i)
-    {
-        unsigned int count;
-
-        Sleep(250);
-        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
-            DispatchMessageW(&msg);
-        if (i & 3)
-            continue;
-        /* the program may end without stopping the device: what it used is written every 10 s */
-        if (!(i % 40) && precompile.use_changed)
-        {
-            EnterCriticalSection(&precompile_cs);
-            save_use_file();
-            LeaveCriticalSection(&precompile_cs);
-        }
-        if (precompile_space_low() && precompile_gl_lock())
-        {
-            if ((count = precompile_evict(gl_info)))
-                TRACE_(d3d_perf)("Little address space is left: gave up %u compiled shaders.\n", count);
-            precompile_gl_unlock();
-        }
-    }
-#endif
-
 done:
     /* without the lock when the device stops: its thread waits for this one meanwhile */
     if (!locked)
@@ -1080,10 +1046,48 @@ done:
         if (precompile.entries[i].state == PRECOMPILE_PENDING || precompile.entries[i].state == PRECOMPILE_BUSY)
             precompile.entries[i].state = PRECOMPILE_DONE;
     }
+#ifndef _WIN64
+    if (ctx)
+        save_use_file();
+#endif
     SetEvent(precompile.progress);
     LeaveCriticalSection(&precompile_cs);
     InterlockedDecrement(&wined3d_gl_workers);
+
+#ifndef _WIN64
+    for (i = 1; ctx && !precompile.stop; ++i)
+    {
+        Sleep(250);
+        if (i & 3)
+            continue;
+        /* the program may end without stopping the device: what it used is written every 10 s */
+        if (!(i % 40) && precompile.use_changed)
+        {
+            EnterCriticalSection(&precompile_cs);
+            save_use_file();
+            LeaveCriticalSection(&precompile_cs);
+        }
+        if (precompile_space_low())
+            InterlockedExchange(&precompile.evict_wanted, 1);
+    }
+#endif
     return 0;
+}
+
+/* After a present, on the command stream thread: gives waiting shader objects up if the worker asked for it. */
+void wined3d_shader_precompile_presented(void)
+{
+#ifndef _WIN64
+    const struct wined3d_context_gl *context_gl;
+    unsigned int count;
+
+    if (!ReadNoFence(&precompile.evict_wanted) || precompile.owner != GetCurrentThreadId()
+            || !(context_gl = wined3d_context_gl_get_current()))
+        return;
+    InterlockedExchange(&precompile.evict_wanted, 0);
+    if ((count = precompile_evict(context_gl->gl_info)))
+        TRACE_(d3d_perf)("Little address space is left: gave up %u compiled shaders.\n", count);
+#endif
 }
 
 /* Called with the device's OpenGL context current, on the thread that compiles its shaders. */

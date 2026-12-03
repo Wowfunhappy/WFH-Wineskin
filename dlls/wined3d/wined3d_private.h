@@ -5496,6 +5496,7 @@ static inline bool wined3d_map_persistent(void)
 
 extern CRITICAL_SECTION wined3d_command_cs;
 /* WINESKIN: see wined3d_cs_command_lock() */
+void wined3d_shader_precompile_presented(void); /* WINESKIN: see shader_precompile.h */
 extern LONG wined3d_gl_workers;
 extern LONG wined3d_gl_worker_waiting;
 void wined3d_cs_begin_gl_worker(struct wined3d_cs *cs);

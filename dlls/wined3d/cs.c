@@ -738,7 +738,16 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
                     &src_rect, WINED3D_BLT_ALPHA_TEST, NULL, WINED3D_TEXF_POINT);
     }
 
-    swapchain->swapchain_ops->swapchain_present(swapchain, &op->src_rect, &op->dst_rect, op->swap_interval, op->flags);
+    if (wined3d_hitch_log_on) /* WINESKIN: see hitch_log.c */
+    {
+        LONGLONG start = wined3d_hitch_begin();
+
+        swapchain->swapchain_ops->swapchain_present(swapchain, &op->src_rect, &op->dst_rect, op->swap_interval, op->flags);
+        wined3d_hitch_end(WINED3D_HITCH_SWAP, start, 0);
+    }
+    else
+        swapchain->swapchain_ops->swapchain_present(swapchain, &op->src_rect, &op->dst_rect, op->swap_interval, op->flags);
+    wined3d_shader_precompile_presented(); /* WINESKIN */
 
     /* Discard buffers if the swap effect allows it. */
     back_buffer = swapchain->back_buffers[desc->backbuffer_count - 1];
@@ -4256,15 +4265,6 @@ static void cs_stat(unsigned int bucket)
     cs_stat_frames = 0;
 }
 
-static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d_cs_queue *queue)
-{
-    struct wined3d_cs_packet *packet;
-    enum wined3d_cs_op opcode;
-    SIZE_T tail;
-
-    tail = queue->tail;
-    packet = wined3d_next_cs_packet(queue->data, &tail, WINED3D_CS_QUEUE_MASK);
-
 /* WINESKIN: the name of an operation for hitch_log.c, "DRAW". */
 const char *wined3d_cs_op_name(unsigned int op)
 {
@@ -4308,9 +4308,18 @@ static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULO
     }
 }
 
+static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d_cs_queue *queue)
+{
+    ULONGLONG hitch_start = 0, hitch_locked = 0; /* WINESKIN */
+    struct wined3d_cs_packet *packet;
+    enum wined3d_cs_op opcode;
+    SIZE_T tail;
+
+    tail = queue->tail;
+    packet = wined3d_next_cs_packet(queue->data, &tail, WINED3D_CS_QUEUE_MASK);
+
     if (packet->size)
     {
-    ULONGLONG hitch_start = 0, hitch_locked = 0; /* WINESKIN */
         opcode = *(const enum wined3d_cs_op *)packet->data;
 
         TRACE("Executing %s.\n", debug_cs_packet(packet));
@@ -4321,7 +4330,11 @@ static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULO
             return false;
         }
 
+        if (wined3d_hitch_log_on) /* WINESKIN */
+            hitch_start = wined3d_hitch_ticks();
         wined3d_cs_command_lock(cs);
+        if (hitch_start) /* WINESKIN: the lock is taken in some programs only */
+            hitch_locked = cs->command_lock_depth ? wined3d_hitch_ticks() : hitch_start;
         if (cs_stats > 0) /* WINESKIN */
             cs_stat(CS_STAT_IDLE);
         if (cs->c.device->cl_batch) /* WINESKIN */
@@ -4330,11 +4343,7 @@ static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULO
             if (cs_stats > 0)
                 cs_stat(CS_STAT_BATCH);
         }
-        if (wined3d_hitch_log_on) /* WINESKIN */
-            hitch_start = wined3d_hitch_ticks();
         if (cs_stats > 0) /* WINESKIN */
-        if (hitch_start) /* WINESKIN: the lock is taken in some programs only */
-            hitch_locked = cs->command_lock_depth ? wined3d_hitch_ticks() : hitch_start;
             cs_stat_slow_op = packet->data;
         wined3d_cs_op_handlers[opcode](cs, packet->data);
         if (cs_stats > 0) /* WINESKIN */
@@ -4342,6 +4351,8 @@ static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULO
             cs_stat(opcode);
             cs_stat_slow_op = NULL;
         }
+        if (hitch_start) /* WINESKIN */
+            wined3d_cs_hitch_op(opcode, packet->data, wined3d_hitch_ticks() - hitch_locked, hitch_locked - hitch_start);
         wined3d_cs_command_unlock(cs);
         TRACE("%s executed.\n", debug_cs_packet(packet));
     }
@@ -4351,8 +4362,6 @@ static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULO
 }
 
 static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const void *data)
-        if (hitch_start) /* WINESKIN */
-            wined3d_cs_hitch_op(opcode, packet->data, wined3d_hitch_ticks() - hitch_locked, hitch_locked - hitch_start);
 {
     const struct wined3d_cs_execute_command_list *op = data;
     SIZE_T start = 0, end = op->list->data_size;
@@ -4408,6 +4417,7 @@ static void wined3d_cs_flush_for_queries(struct wined3d_cs *cs, LONGLONG *idle_f
 static DWORD WINAPI wined3d_cs_run(void *ctx)
 {
     struct wined3d_cs_queue *queue;
+    LONGLONG hitch_idle = 0; /* WINESKIN: see hitch_log.c */
     unsigned int spin_count = 0;
     struct wined3d_cs *cs = ctx;
     HMODULE wined3d_module;
@@ -4417,7 +4427,6 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     LONGLONG long_flush_delay = 0, short_flush_delay = 0, idle_flush = 0; /* WINESKIN */
     LONGLONG short_flush_limit = 0; /* WINESKIN */
     unsigned int flushes_helped = 0; /* WINESKIN */
-    LONGLONG hitch_idle = 0; /* WINESKIN: see hitch_log.c */
     BOOL idle_poll = FALSE; /* WINESKIN */
     bool run = true;
 
@@ -4509,6 +4518,8 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
                     wined3d_cs_gl_worker_flush();
                     wined3d_cs_command_unlock(cs);
                 }
+                if (!spin_count && wined3d_hitch_log_on) /* WINESKIN: see hitch_log.c */
+                    hitch_idle = wined3d_hitch_begin();
                 YieldProcessor();
                 if (++spin_count >= WINED3D_CS_SPIN_COUNT)
                 {
@@ -4518,8 +4529,6 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
 
                         if (!idle_start)
                             idle_start = now;
-                if (!spin_count && wined3d_hitch_log_on) /* WINESKIN: see hitch_log.c */
-                    hitch_idle = wined3d_hitch_begin();
                         if (list_empty(&cs->query_poll_list) || now - query_progress < flush_delay)
                             goto no_flush;
                         if (now - idle_start < flush_delay && (flush_delay == long_flush_delay
@@ -4541,6 +4550,11 @@ no_flush: /* WINESKIN */
                 continue;
             }
         }
+        if (hitch_idle) /* WINESKIN */
+        {
+            wined3d_hitch_end(WINED3D_HITCH_IDLE, hitch_idle, 0);
+            hitch_idle = 0;
+        }
         spin_count = 0;
         idle_poll = FALSE; /* WINESKIN */
         idle_start = 0; /* WINESKIN */
@@ -4550,11 +4564,6 @@ no_flush: /* WINESKIN */
 
     cs->queue[WINED3D_CS_QUEUE_MAP].tail = cs->queue[WINED3D_CS_QUEUE_MAP].head;
     cs->queue[WINED3D_CS_QUEUE_DEFAULT].tail = cs->queue[WINED3D_CS_QUEUE_DEFAULT].head;
-        if (hitch_idle) /* WINESKIN */
-        {
-            wined3d_hitch_end(WINED3D_HITCH_IDLE, hitch_idle, 0);
-            hitch_idle = 0;
-        }
     TRACE("Stopped.\n");
     FreeLibraryAndExitThread(wined3d_module, 0);
 }
