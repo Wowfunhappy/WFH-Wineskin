@@ -291,6 +291,37 @@ static bool clear_view_is_partial_3d(const struct wined3d_rendertarget_view *vie
             view->desc.u.texture.level_idx));
 }
 
+/* WINESKIN: whether a clear with "flags" has a view of more than one layer. */
+static bool clear_targets_are_layered(unsigned int rt_count, const struct wined3d_fb_state *fb, uint32_t flags)
+{
+    unsigned int i;
+
+    if ((flags & (WINED3DCLEAR_ZBUFFER | WINED3DCLEAR_STENCIL)) && fb->depth_stencil
+            && fb->depth_stencil->layer_count > 1)
+        return true;
+    for (i = 0; (flags & WINED3DCLEAR_TARGET) && i < rt_count; ++i)
+        if (fb->render_targets[i] && fb->render_targets[i]->layer_count > 1)
+            return true;
+    return false;
+}
+
+/* WINESKIN: the values of the clears that follow. */
+static void clear_set_values(const struct wined3d_gl_info *gl_info, uint32_t flags,
+        const struct wined3d_color *colour, float depth, unsigned int stencil)
+{
+    if (flags & WINED3DCLEAR_TARGET)
+        gl_info->gl_ops.gl.p_glClearColor(colour->r, colour->g, colour->b, colour->a);
+    if (flags & WINED3DCLEAR_ZBUFFER)
+    {
+        if (gl_info->supported[ARB_ES2_COMPATIBILITY])
+            GL_EXTCALL(glClearDepthf(depth));
+        else
+            gl_info->gl_ops.gl.p_glClearDepth(depth);
+    }
+    if (flags & WINED3DCLEAR_STENCIL)
+        gl_info->gl_ops.gl.p_glClearStencil(stencil);
+}
+
 static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsigned int rt_count,
         const struct wined3d_fb_state *fb, unsigned int rect_count, const RECT *clear_rect, const RECT *draw_rect,
         uint32_t flags, const struct wined3d_color *colour, float depth, unsigned int stencil)
@@ -306,8 +337,10 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
     struct wined3d_color colour_srgb;
     struct wined3d_context *context;
     GLbitfield clear_mask = 0;
-    bool render_offscreen, per_buffer = false;
-    unsigned int i;
+    bool render_offscreen, per_buffer = false, twice;
+    const struct wined3d_color *pass_colour;
+    struct wined3d_color other;
+    unsigned int i, pass;
 
     if (rtv && rtv->resource->type != WINED3D_RTYPE_BUFFER)
     {
@@ -473,56 +506,74 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
             clear_mask = clear_mask | GL_COLOR_BUFFER_BIT;
     }
 
-    if (!rect_count)
+    /* WINESKIN: with the quirk, a clear of several layers comes after one of the same area to other values,
+     * which no remembered value can match. */
+    twice = (gl_info->quirks & WINED3D_QUIRK_LAYERED_CLEAR_DROPPED) && clear_targets_are_layered(rt_count, fb, flags);
+    if (twice && (flags & WINED3DCLEAR_TARGET))
     {
-        if (render_offscreen)
-        {
-            gl_info->gl_ops.gl.p_glScissor(draw_rect->left, draw_rect->top,
-                    draw_rect->right - draw_rect->left, draw_rect->bottom - draw_rect->top);
-        }
-        else
-        {
-            gl_info->gl_ops.gl.p_glScissor(draw_rect->left, drawable_height - draw_rect->bottom,
-                        draw_rect->right - draw_rect->left, draw_rect->bottom - draw_rect->top);
-        }
-        if (clear_mask) gl_info->gl_ops.gl.p_glClear(clear_mask);
-        if (per_buffer) clear_targets_per_buffer(gl_info, rt_count, fb, colour);
+        other.r = colour->r < 0.5f ? 1.0f : 0.0f;
+        other.g = colour->g < 0.5f ? 1.0f : 0.0f;
+        other.b = colour->b < 0.5f ? 1.0f : 0.0f;
+        other.a = colour->a < 0.5f ? 1.0f : 0.0f;
     }
-    else
+    for (pass = !twice; pass < 2; ++pass)
     {
-        RECT current_rect;
+        pass_colour = pass ? colour : &other;
+        if (twice)
+            clear_set_values(gl_info, flags, pass_colour, pass ? depth : depth < 0.5f ? 1.0f : 0.0f,
+                    pass ? stencil : ~stencil & 0xff);
 
-        /* Now process each rect in turn. */
-        for (i = 0; i < rect_count; ++i)
+        if (!rect_count)
         {
-            /* Note that GL uses lower left, width/height. */
-            IntersectRect(&current_rect, draw_rect, &clear_rect[i]);
-
-            TRACE("clear_rect[%u] %s, current_rect %s.\n", i,
-                    wine_dbgstr_rect(&clear_rect[i]),
-                    wine_dbgstr_rect(&current_rect));
-
-            /* Tests show that rectangles where x1 > x2 or y1 > y2 are ignored
-             * silently. The rectangle is not cleared, no error is returned,
-             * but further rectangles are still cleared if they are valid. */
-            if (current_rect.left > current_rect.right || current_rect.top > current_rect.bottom)
-            {
-                TRACE("Rectangle with negative dimensions, ignoring.\n");
-                continue;
-            }
-
             if (render_offscreen)
             {
-                gl_info->gl_ops.gl.p_glScissor(current_rect.left, current_rect.top,
-                        current_rect.right - current_rect.left, current_rect.bottom - current_rect.top);
+                gl_info->gl_ops.gl.p_glScissor(draw_rect->left, draw_rect->top,
+                        draw_rect->right - draw_rect->left, draw_rect->bottom - draw_rect->top);
             }
             else
             {
-                gl_info->gl_ops.gl.p_glScissor(current_rect.left, drawable_height - current_rect.bottom,
-                          current_rect.right - current_rect.left, current_rect.bottom - current_rect.top);
+                gl_info->gl_ops.gl.p_glScissor(draw_rect->left, drawable_height - draw_rect->bottom,
+                            draw_rect->right - draw_rect->left, draw_rect->bottom - draw_rect->top);
             }
             if (clear_mask) gl_info->gl_ops.gl.p_glClear(clear_mask);
-            if (per_buffer) clear_targets_per_buffer(gl_info, rt_count, fb, colour);
+            if (per_buffer) clear_targets_per_buffer(gl_info, rt_count, fb, pass_colour);
+        }
+        else
+        {
+            RECT current_rect;
+
+            /* Now process each rect in turn. */
+            for (i = 0; i < rect_count; ++i)
+            {
+                /* Note that GL uses lower left, width/height. */
+                IntersectRect(&current_rect, draw_rect, &clear_rect[i]);
+
+                TRACE("clear_rect[%u] %s, current_rect %s.\n", i,
+                        wine_dbgstr_rect(&clear_rect[i]),
+                        wine_dbgstr_rect(&current_rect));
+
+                /* Tests show that rectangles where x1 > x2 or y1 > y2 are ignored
+                 * silently. The rectangle is not cleared, no error is returned,
+                 * but further rectangles are still cleared if they are valid. */
+                if (current_rect.left > current_rect.right || current_rect.top > current_rect.bottom)
+                {
+                    TRACE("Rectangle with negative dimensions, ignoring.\n");
+                    continue;
+                }
+
+                if (render_offscreen)
+                {
+                    gl_info->gl_ops.gl.p_glScissor(current_rect.left, current_rect.top,
+                            current_rect.right - current_rect.left, current_rect.bottom - current_rect.top);
+                }
+                else
+                {
+                    gl_info->gl_ops.gl.p_glScissor(current_rect.left, drawable_height - current_rect.bottom,
+                              current_rect.right - current_rect.left, current_rect.bottom - current_rect.top);
+                }
+                if (clear_mask) gl_info->gl_ops.gl.p_glClear(clear_mask);
+                if (per_buffer) clear_targets_per_buffer(gl_info, rt_count, fb, pass_colour);
+            }
         }
     }
     context->scissor_rect_count = WINED3D_MAX_VIEWPORTS;

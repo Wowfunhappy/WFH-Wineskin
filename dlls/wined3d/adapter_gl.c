@@ -1037,6 +1037,21 @@ static void quirk_no_tess_io_blocks(struct wined3d_gl_info *gl_info)
     gl_info->quirks |= WINED3D_QUIRK_NO_TESS_IO_BLOCKS;
 }
 
+/* WINESKIN: NVIDIA's macOS driver keeps the value a surface was last cleared to by the surface's address, which a
+ * layered framebuffer shares with its first layer (~/WineskinTests/vlm/layerclear2.c and rtvclear.c). */
+static BOOL match_apple_nvidia(const struct wined3d_gl_info *gl_info, struct wined3d_caps_gl_ctx *ctx,
+        const char *gl_renderer, enum wined3d_gl_vendor gl_vendor,
+        enum wined3d_pci_vendor card_vendor, enum wined3d_pci_device device)
+{
+    return card_vendor == HW_VENDOR_NVIDIA
+            && match_apple_renderer(gl_info, ctx, gl_renderer, gl_vendor, card_vendor, device);
+}
+
+static void quirk_layered_clear_dropped(struct wined3d_gl_info *gl_info)
+{
+    gl_info->quirks |= WINED3D_QUIRK_LAYERED_CLEAR_DROPPED;
+}
+
 static const struct wined3d_gpu_description *query_gpu_description(const struct wined3d_gl_info *gl_info,
         UINT64 *vram_bytes)
 {
@@ -1179,6 +1194,11 @@ static void fixup_extensions(struct wined3d_gl_info *gl_info, struct wined3d_cap
             match_apple_renderer,
             quirk_no_tess_io_blocks,
             "Tessellation control to evaluation interface blocks crash the GLSL linker"
+        },
+        {
+            match_apple_nvidia,
+            quirk_layered_clear_dropped,
+            "Layered clears after a clear of the first layer to the same value are dropped"
         },
     };
 

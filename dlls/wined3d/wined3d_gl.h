@@ -341,6 +341,9 @@ void wined3d_gl_limits_get_uniform_block_range(const struct wined3d_gl_limits *g
 /* WINESKIN: the GLSL linker crashes on a tessellation evaluation shader that reads some elements of an input block's
  * array; the control points go from the hull to the domain shader in plain arrays (shader_glsl_generate_hull_shader()). */
 #define WINED3D_QUIRK_NO_TESS_IO_BLOCKS         0x00002000
+/* WINESKIN: a clear of every layer is dropped when the first layer was last cleared to the same value
+ * (ffp_blitter_clear_rendertargets()). */
+#define WINED3D_QUIRK_LAYERED_CLEAR_DROPPED     0x00004000
 
 typedef void (WINE_GLAPI *wined3d_generic_attrib_func)(GLuint idx, const void *data);
 
