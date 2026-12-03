@@ -39,9 +39,12 @@
  * first draw. Of the draw state only the sample count matters. So the file
  * also records each program wined3d links, as the hashes of its shaders'
  * sources, the sample count of its first draw's framebuffer and its kind of
- * primitive; after compiling the sources, the worker links each recorded
- * program from its own copies of them and draws once with it into a tiny
- * framebuffer of that sample count.
+ * primitive; the worker compiles what it needs of the sources, links each recorded
+ * program and draws once with it into a tiny framebuffer of that sample count. It leaves out the
+ * programs the command stream thread has linked for a draw of its own in this run: the driver
+ * has their code. (Unity draws with all the shaders of a game while it loads.) Each step
+ * (a shader, or linking and drawing) takes the OpenGL calls for itself, so that the command stream
+ * thread can go on between them.
  *
  * A 32-bit process can run out of address space, and a compiled shader
  * object that waits to be taken holds about 120 KB of it. There the worker
@@ -115,6 +118,7 @@ struct precompile_program
 {
     UINT64 hash;
     struct precompile_program_data data;
+    BOOL used;                  /* the command stream thread has linked it for a draw in this run */
 };
 
 enum precompile_state
@@ -254,13 +258,13 @@ static struct precompile_entry *add_entry(UINT64 hash, GLenum type, enum precomp
     return entry;
 }
 
-static BOOL find_program(UINT64 hash)
+static struct precompile_program *find_program(UINT64 hash)
 {
     unsigned int i;
 
     for (i = 0; i < precompile.program_count; ++i)
-        if (precompile.programs[i].hash == hash) return TRUE;
-    return FALSE;
+        if (precompile.programs[i].hash == hash) return &precompile.programs[i];
+    return NULL;
 }
 
 static BOOL add_program(UINT64 hash, const struct precompile_program_data *data)
@@ -276,7 +280,8 @@ static BOOL add_program(UINT64 hash, const struct precompile_program_data *data)
         precompile.program_capacity = capacity;
     }
     precompile.programs[precompile.program_count].hash = hash;
-    precompile.programs[precompile.program_count++].data = *data;
+    precompile.programs[precompile.program_count].data = *data;
+    precompile.programs[precompile.program_count++].used = FALSE;
     return TRUE;
 }
 
@@ -634,75 +639,120 @@ static GLuint precompile_compile(const struct wined3d_gl_info *gl_info, GLenum t
     return id;
 }
 
-/* The worker's draw with a recorded program: link it and draw once into a
- * framebuffer of its sample count. Its shaders are the entries' objects: one
- * the worker has not compiled yet it compiles now, and holds (busy) while it
- * links, so that the command stream thread takes it only afterwards; for one
- * the command stream thread has taken or compiled itself, the worker compiles
- * a copy of its own. Returns whether the draw was made. */
-static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, const struct precompile_program_data *data,
+static BOOL precompile_gl_lock(void);
+static void precompile_gl_unlock(void);
+
+/* The worker's draw with recorded program "idx": link it and draw once into a
+ * framebuffer of its sample count. First its shaders, each while this thread
+ * has the OpenGL calls: an entry the worker has not compiled yet it compiles
+ * now; for one the command stream thread has taken or compiled itself, the
+ * worker compiles a copy of its own. Then the link and the draw, for which the
+ * entries' objects are held (busy) while they are linked, so that the command
+ * stream thread takes them only afterwards. No entry is busy while this
+ * thread waits for the OpenGL calls: the command stream thread may wait for a
+ * busy one while it has them. Returns whether the draw was made; "compiled" counts the shaders. */
+static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, unsigned int idx,
         GLuint fbo[2], GLuint vao, unsigned int *compiled)
 {
     GLuint ids[4] = {0}, own[4] = {0}, program;
+    struct precompile_program_data data;
     int held[4] = {-1, -1, -1, -1};
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, used, locked;
     GLint status = 0;
     unsigned int i;
 
-    for (i = 0; i < 4; ++i)
-    {
-        struct precompile_entry *entry;
-        const char *source;
-        GLenum type;
-        int idx;
+    EnterCriticalSection(&precompile_cs);
+    data = precompile.programs[idx].data;
+    LeaveCriticalSection(&precompile_cs);
 
-        if (!data->shaders[i])
+    for (i = 0; i <= 4; ++i)
+    {
+        unsigned int first = i, last = i, k;
+
+        if (i < 4 && !data.shaders[i])
             continue;
+        if (!(locked = precompile_gl_lock()))
+            goto done;
         EnterCriticalSection(&precompile_cs);
-        if ((idx = find_entry_index(data->shaders[i])) < 0 || !precompile.entries[idx].source
-                || precompile.entries[idx].dropped)
-        {
-            LeaveCriticalSection(&precompile_cs);
-            goto done;
-        }
-        entry = &precompile.entries[idx];
-        source = entry->source; /* freed only when the device stops, which waits for this thread */
-        type = entry->type;
-        if (entry->state == PRECOMPILE_READY)
-        {
-            entry->state = PRECOMPILE_BUSY;
-            ids[i] = entry->id;
-            held[i] = idx;
-            LeaveCriticalSection(&precompile_cs);
-            continue;
-        }
-        if (entry->state == PRECOMPILE_PENDING)
-        {
-            entry->state = PRECOMPILE_BUSY;
-            LeaveCriticalSection(&precompile_cs);
-            ids[i] = precompile_compile(gl_info, type, source);
-            /* other contexts of the share group see the object once this one has flushed */
-            gl_info->gl_ops.gl.p_glFlush();
-            EnterCriticalSection(&precompile_cs);
-            entry = &precompile.entries[idx];
-            if ((entry->id = ids[i]))
-            {
-                held[i] = idx;
-                ++*compiled;
-            }
-            else
-            {
-                entry->state = PRECOMPILE_DONE;
-                SetEvent(precompile.progress);
-            }
-            LeaveCriticalSection(&precompile_cs);
-            if (!ids[i])
-                goto done;
-            continue;
-        }
+        used = precompile.programs[idx].used;
         LeaveCriticalSection(&precompile_cs);
-        if (!(ids[i] = own[i] = precompile_compile(gl_info, type, source)))
+        if (used)
             goto done;
+        if (i == 4)
+        {
+            first = 0;
+            last = 3;
+        }
+        /* one shader, or before the link each that is still missing */
+        for (k = first; k <= last; ++k)
+        {
+            struct precompile_entry *entry;
+            const char *source;
+            GLenum type;
+            int e;
+
+            if (!data.shaders[k])
+                continue;
+            EnterCriticalSection(&precompile_cs);
+            if ((e = find_entry_index(data.shaders[k])) < 0 || !precompile.entries[e].source
+                    || precompile.entries[e].dropped)
+            {
+                LeaveCriticalSection(&precompile_cs);
+                goto done;
+            }
+            entry = &precompile.entries[e];
+            source = entry->source; /* freed only when the device stops, which waits for this thread */
+            type = entry->type;
+            if (entry->state == PRECOMPILE_READY)
+            {
+                if (i == 4)
+                {
+                    entry->state = PRECOMPILE_BUSY;
+                    ids[k] = entry->id;
+                    held[k] = e;
+                }
+                LeaveCriticalSection(&precompile_cs);
+                continue;
+            }
+            if (entry->state == PRECOMPILE_PENDING)
+            {
+                GLuint id;
+
+                entry->state = PRECOMPILE_BUSY;
+                LeaveCriticalSection(&precompile_cs);
+                id = precompile_compile(gl_info, type, source);
+                /* other contexts of the share group see the object once this one has flushed */
+                gl_info->gl_ops.gl.p_glFlush();
+                EnterCriticalSection(&precompile_cs);
+                entry = &precompile.entries[e];
+                if ((entry->id = id))
+                    ++*compiled;
+                if (id && i == 4)
+                {
+                    ids[k] = id;
+                    held[k] = e;
+                }
+                else
+                {
+                    entry->state = id ? PRECOMPILE_READY : PRECOMPILE_DONE;
+                    SetEvent(precompile.progress);
+                }
+                LeaveCriticalSection(&precompile_cs);
+                if (!id)
+                    goto done;
+                continue;
+            }
+            LeaveCriticalSection(&precompile_cs);
+            if (!own[k] && !(own[k] = precompile_compile(gl_info, type, source)))
+                goto done;
+            if (i == 4)
+                ids[k] = own[k];
+        }
+        if (i < 4)
+        {
+            precompile_gl_unlock();
+            locked = FALSE;
+        }
     }
 
     if (!(program = GL_EXTCALL(glCreateProgram())))
@@ -727,11 +777,11 @@ static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, const
 
     if (status)
     {
-        GL_EXTCALL(glBindFramebuffer(GL_FRAMEBUFFER, fbo[data->samples > 1]));
+        GL_EXTCALL(glBindFramebuffer(GL_FRAMEBUFFER, fbo[data.samples > 1]));
         GL_EXTCALL(glBindVertexArray(vao));
         GL_EXTCALL(glUseProgram(program));
-        gl_info->gl_ops.gl.p_glDrawArrays(data->primitive, 0, data->primitive == GL_TRIANGLES_ADJACENCY ? 6
-                : data->primitive == GL_LINES_ADJACENCY ? 4 : 3);
+        gl_info->gl_ops.gl.p_glDrawArrays(data.primitive, 0, data.primitive == GL_TRIANGLES_ADJACENCY ? 6
+                : data.primitive == GL_LINES_ADJACENCY ? 4 : 3);
         GL_EXTCALL(glUseProgram(0));
         gl_info->gl_ops.gl.p_glFinish();
         ok = gl_info->gl_ops.gl.p_glGetError() == GL_NO_ERROR;
@@ -744,9 +794,13 @@ done:
         if (held[i] >= 0) precompile.entries[held[i]].state = PRECOMPILE_READY;
     SetEvent(precompile.progress);
     LeaveCriticalSection(&precompile_cs);
-    while (gl_info->gl_ops.gl.p_glGetError() != GL_NO_ERROR);
-    for (i = 0; i < 4; ++i)
-        if (own[i]) GL_EXTCALL(glDeleteShader(own[i]));
+    if (locked)
+    {
+        while (gl_info->gl_ops.gl.p_glGetError() != GL_NO_ERROR);
+        for (i = 0; i < 4; ++i)
+            if (own[i]) GL_EXTCALL(glDeleteShader(own[i]));
+        precompile_gl_unlock();
+    }
     return ok;
 }
 
@@ -802,7 +856,7 @@ static void precompile_gl_unlock(void)
 static DWORD WINAPI precompile_thread(void *arg)
 {
     const struct wined3d_gl_info *gl_info = precompile.gl_info;
-    unsigned int i, compiled = 0, failed = 0, warmed = 0, samples = 0;
+    unsigned int i, compiled = 0, failed = 0, warmed = 0, skipped = 0, samples = 0;
     LARGE_INTEGER start, now, frequency;
     GLuint fbo[2] = {0}, vao = 0;
     PIXELFORMATDESCRIPTOR pfd;
@@ -857,26 +911,39 @@ static DWORD WINAPI precompile_thread(void *arg)
     locked = FALSE;
     for (i = 0; i < precompile.programs_loaded && !precompile.stop; ++i)
     {
-        struct precompile_program_data data;
+        DWORD program_samples;
+        BOOL used;
 
         EnterCriticalSection(&precompile_cs);
-        data = precompile.programs[i].data;
+        program_samples = precompile.programs[i].data.samples;
+        used = precompile.programs[i].used;
         LeaveCriticalSection(&precompile_cs);
-        if (data.samples > 1 && data.samples != samples)
-            continue;
-        if (!(locked = precompile_gl_lock()))
-            break;
-#ifndef _WIN64
-        if (!(i & 31) && precompile_space_low() && !precompile_evict(gl_info))
+        if (used)
         {
-            TRACE_(d3d_perf)("Little address space is left: no more programs are drawn with.\n");
-            break;
+            ++skipped;
+            continue;
+        }
+        if (program_samples > 1 && program_samples != samples)
+            continue;
+#ifndef _WIN64
+        if (!(i & 31) && precompile_space_low())
+        {
+            unsigned int count;
+
+            if (!(locked = precompile_gl_lock()))
+                break;
+            count = precompile_evict(gl_info);
+            precompile_gl_unlock();
+            locked = FALSE;
+            if (!count)
+            {
+                TRACE_(d3d_perf)("Little address space is left: no more programs are drawn with.\n");
+                break;
+            }
         }
 #endif
-        if (precompile_warm_program(gl_info, &data, fbo, vao, &compiled))
+        if (precompile_warm_program(gl_info, i, fbo, vao, &compiled))
             ++warmed;
-        precompile_gl_unlock();
-        locked = FALSE;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
             DispatchMessageW(&msg);
     }
@@ -891,7 +958,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         locked = FALSE;
     }
     QueryPerformanceCounter(&now);
-    TRACE_(d3d_perf)("Drew with %u of %u programs in %u ms.\n", warmed, precompile.programs_loaded,
+    TRACE_(d3d_perf)("Drew with %u of %u programs (%u left out, in use already) in %u ms.\n", warmed,
+            precompile.programs_loaded, skipped,
             (unsigned int)((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart));
 
     for (i = 0; i < precompile.loaded && !precompile.stop; ++i)
@@ -899,8 +967,14 @@ static DWORD WINAPI precompile_thread(void *arg)
         struct precompile_entry *entry;
         const char *source;
         GLenum type;
+        BOOL pending;
         GLuint id;
 
+        EnterCriticalSection(&precompile_cs);
+        pending = precompile.entries[i].state == PRECOMPILE_PENDING;
+        LeaveCriticalSection(&precompile_cs);
+        if (!pending)
+            continue;
         if (!(locked = precompile_gl_lock()))
             break;
 #ifndef _WIN64
@@ -1131,6 +1205,7 @@ static void wined3d_shader_precompile_program(GLuint vs, GLuint gs, GLuint ps, G
         enum wined3d_primitive_type primitive)
 {
     struct precompile_program_data data;
+    struct precompile_program *program;
     UINT64 hash;
 
     if (precompile.disabled || !precompile.started || precompile.owner != GetCurrentThreadId())
@@ -1154,9 +1229,13 @@ static void wined3d_shader_precompile_program(GLuint vs, GLuint gs, GLuint ps, G
     data.shaders[2] = get_object_hash(ps);
     data.shaders[3] = get_object_hash(vs2);
     hash = hash_bytes(HASH_INIT, &data, sizeof(data));
-    if ((!vs || data.shaders[0]) && (!gs || data.shaders[1]) && (!ps || data.shaders[2]) && (!vs2 || data.shaders[3])
-            && !find_program(hash) && add_program(hash, &data))
-        append_record_data(0, hash, &data, sizeof(data));
+    if ((!vs || data.shaders[0]) && (!gs || data.shaders[1]) && (!ps || data.shaders[2]) && (!vs2 || data.shaders[3]))
+    {
+        if ((program = find_program(hash)))
+            program->used = TRUE;
+        else if (add_program(hash, &data))
+            append_record_data(0, hash, &data, sizeof(data));
+    }
     LeaveCriticalSection(&precompile_cs);
 }
 
