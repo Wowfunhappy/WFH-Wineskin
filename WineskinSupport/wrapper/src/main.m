@@ -82,9 +82,8 @@ static BOOL Msync(NSDictionary *config)
    folder (C:\users\Wineskin) is the wrapper's own folder in ~/Library/Application Support, named by
    kDataFolderKey: what a program saves for its user outlasts the wrapper, and the wrapper holds
    nothing of the person who runs it. In that folder, Documents is the Mac's Documents unless
-   kDocumentsInSupportKey is on, and Downloads, Music, Pictures and Videos are the Mac's. With
-   kAppDataInSupportKey off, AppData is kept in the wrapper instead. There are no links: Wine looks
-   each of those folders up where WINESKIN_FOLDERS says ("folders that are other Unix folders" in
+   kDocumentsInSupportKey is on, and Downloads, Music, Pictures and Videos are the Mac's. There are no
+   links: Wine looks each of those folders up where WINESKIN_FOLDERS says ("folders that are other Unix folders" in
    dlls/ntdll/unix/file.c; FolderRedirects()). Application Support is laid over the user's folder in the
    prefix, which has the empty folders Windows programs expect, so that it only gets the folders a
    program puts something into. See ApplyProfile().
@@ -94,7 +93,7 @@ static BOOL Msync(NSDictionary *config)
    looking up in the same place for the paths programs stored. */
 static NSString *const kProfileAliasKey = @"ProfileAlias";
 static NSString *const kWindowsUser = @"Wineskin";
-static NSString *const kAppDataInSupportKey = @"AppDataInApplicationSupport";
+static NSString *const kCompileShadersKey = @"CompileShadersFirst";
 static NSString *const kDocumentsInSupportKey = @"DocumentsInApplicationSupport";
 static NSString *const kDataFolderKey = @"DataFolder";
 /* Whether the prefix's text smoothing is set to ClearType (subpixel), as last matched to the Mac's. */
@@ -111,11 +110,6 @@ static NSString *CacheFolderPath(Wrapper *w);
 /* While the build makes a wrapper's prefix, the Windows user's folder stays in it: nothing of the person
    who builds it is in the prefix, and nothing of the prefix in that person's Application Support. */
 static BOOL keepUserFolderInPrefix;
-
-static BOOL AppDataInSupport(NSDictionary *config)
-{
-    return config[kAppDataInSupportKey] ? [config[kAppDataInSupportKey] boolValue] : YES;
-}
 
 static NSString *const kBundleIdentifierBase = @"com.wowfunhappy.wfhwineskin";
 static NSString *const kConfigureArgument = @"--configure";
@@ -475,6 +469,7 @@ static NSString *UnpackedLibraries(NSString *lib)
     [env removeObjectForKey:@"WINESKIN_FOLDERS"];
     NSString *folders = FolderRedirects(self, NO);
     if (folders.length) env[@"WINESKIN_FOLDERS"] = folders;
+    [env removeObjectForKey:@"WINESKIN_SHADER_PROGRESS"];
     [env removeObjectForKey:@"WINESKIN_CACHE_FOLDER"];
     if (!keepUserFolderInPrefix) env[@"WINESKIN_CACHE_FOLDER"] = CacheFolderPath(self);
     env[@"CFProcessPath"] = [[NSBundle mainBundle] executablePath];
@@ -940,8 +935,7 @@ static BOOL ReadyProfileFolder(Wrapper *w, NSString *name, NSString *target, BOO
 }
 
 /* The folders of a Windows user's folder "home" that are other folders (by their names in it), as
-   FolderRedirects() gives them: AppData in Application Support or in the wrapper, as kAppDataInSupportKey
-   says; Documents the Mac's or in Application Support, as kDocumentsInSupportKey says; Downloads,
+   FolderRedirects() gives them: AppData in Application Support; Documents the Mac's or in Application Support, as kDocumentsInSupportKey says; Downloads,
    Music, Pictures and Videos the Mac's. The Wineskin user's folder (profile) is the wrapper's folder in
    Application Support itself, laid over the one in the prefix; another user's is in the prefix. */
 static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profile, BOOL ready)
@@ -956,14 +950,14 @@ static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profil
         return ReadyFolderRedirect([home stringByAppendingPathComponent:name], target, anyLink, ready);
     };
 
-    if (profile && !AppDataInSupport(w.config))
-        appData = [ProfilePlace(w) stringByAppendingPathComponent:@"AppData"];
-    else if (!profile && AppDataInSupport(w.config))
+    if (!profile)
+    {
         appData = [data stringByAppendingPathComponent:@"AppData"];
-    if (appData && ready)
-        [[NSFileManager defaultManager] createDirectoryAtPath:appData withIntermediateDirectories:YES attributes:nil error:NULL];
-    if (readied(@"AppData", appData, NO))
-        redirects[@"AppData"] = appData;
+        if (ready)
+            [[NSFileManager defaultManager] createDirectoryAtPath:appData withIntermediateDirectories:YES attributes:nil error:NULL];
+        if (readied(@"AppData", appData, NO))
+            redirects[@"AppData"] = appData;
+    }
 
     if (!documentsInSupport) documents = MacFolder(NSDocumentDirectory);
     else if (!profile) documents = [data stringByAppendingPathComponent:@"Documents"];
@@ -1144,7 +1138,6 @@ static void ApplyProfile(Wrapper *w)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *profile = ProfilePlace(w), *data = DataFolderPath(w);
-    BOOL appDataInSupport = AppDataInSupport(w.config);
 
     KeepFolder(profile);
     for (NSString *item in [fm contentsOfDirectoryAtPath:profile error:NULL])
@@ -1152,8 +1145,7 @@ static void ApplyProfile(Wrapper *w)
         NSString *src = [profile stringByAppendingPathComponent:item], *dst = [data stringByAppendingPathComponent:item];
         NSDictionary *attrs = [fm attributesOfItemAtPath:dst error:NULL];
 
-        /* AppData is kept here with the option off */
-        if (IsFinderItem(item) || ([item isEqual:@"AppData"] && !appDataInSupport)) continue;
+        if (IsFinderItem(item)) continue;
         /* a link that Wine made there names a Mac folder */
         if (IsLink(src))
         {
@@ -1180,34 +1172,14 @@ static void ApplyProfile(Wrapper *w)
 /* Puts the user folders where the options say: ApplyProfile() for the Wineskin user, after
    MigrateUser() for a prefix with a user folder of another name. Such a prefix that could not be
    brought over now (a program of the wrapper is running) gets each user's folders readied where they
-   are (FolderRedirects()); an AppData folder that is a link to Application Support from before is a
-   directory again with the option off, and its items come back. */
+   are (FolderRedirects()). */
 static void ApplyDataFolders(Wrapper *w)
 {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *users = [[w driveCPath] stringByAppendingPathComponent:@"users"];
-
     if ([w hasOtherUserFolder]) MigrateUser(w);
     if ([w usesWineskinUser])
     {
         ApplyProfile(w);
         return;
-    }
-    if (!AppDataInSupport(w.config) && w.config[kDataFolderKey])
-    {
-        NSString *appData = [DataFolderPath(w) stringByAppendingPathComponent:@"AppData"];
-        struct stat st, target_st;
-
-        for (NSString *user in [fm contentsOfDirectoryAtPath:users error:NULL])
-        {
-            NSString *place = [[users stringByAppendingPathComponent:user] stringByAppendingPathComponent:@"AppData"];
-
-            if (!IsLink(place) || stat(place.fileSystemRepresentation, &st) ||
-                stat(appData.fileSystemRepresentation, &target_st) ||
-                st.st_dev != target_st.st_dev || st.st_ino != target_st.st_ino) continue;
-            KeepFolder(place);
-            MoveItemsInto(appData, place);
-        }
     }
     FolderRedirects(w, YES);
 }
@@ -1590,6 +1562,122 @@ static void StartSessionWatcher(void)
     }
 }
 
+/* The window of the option "Compile cached shaders before startup": a process of the bundle of its own, which
+   the launcher starts before it becomes the program. wined3d (precompile_wait() in
+   dlls/wined3d/shader_precompile.h) writes how far it is, "<done> <of>", to a file about ten times a second
+   and removes it at the end; the window is there while the file is, and goes when nothing has written to it for
+   a few seconds. The process ends with the session. */
+static const char *const kShaderProgressArgument = "--shader-progress";
+
+@interface ShaderProgress : NSObject
+@property (strong) NSString *path, *name;
+@property (strong) NSWindow *window;
+@property (strong) NSProgressIndicator *bar;
+@property (assign) pid_t app;
+@property (assign) int ticks;
+@end
+
+@implementation ShaderProgress
+
+- (void)makeWindow
+{
+    NSRect frame = NSMakeRect(0, 0, 400, 84);
+    self.window = [[NSWindow alloc] initWithContentRect:frame styleMask:NSTitledWindowMask backing:NSBackingStoreBuffered defer:NO];
+    self.window.title = self.name;
+    self.window.releasedWhenClosed = NO;
+    self.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(20, 18, 48, 48)];
+    NSString *iconFile = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIconFile"];
+    if (iconFile.length && !iconFile.pathExtension.length) iconFile = [iconFile stringByAppendingPathExtension:@"icns"];
+    icon.image = [[NSImage alloc] initWithContentsOfFile:[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:iconFile ?: @""]];
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [self.window.contentView addSubview:icon];
+
+    NSTextField *label = [[NSTextField alloc] initWithFrame:NSMakeRect(82, 44, 298, 20)];
+    label.stringValue = @"Compiling shaders...";
+    label.editable = label.selectable = label.bezeled = label.drawsBackground = NO;
+    [self.window.contentView addSubview:label];
+
+    self.bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(84, 20, 296, 20)];
+    self.bar.indeterminate = NO;
+    self.bar.minValue = 0.0;
+    self.bar.maxValue = 1.0;
+    [self.window.contentView addSubview:self.bar];
+    [self.window center];
+}
+
+/* Whether the application in front is one of this bundle. */
+- (BOOL)inFront
+{
+    NSString *bundle = [[NSBundle mainBundle] bundlePath];
+    NSString *front = [[NSWorkspace sharedWorkspace] frontmostApplication].executableURL.path;
+    return [front hasPrefix:[bundle stringByAppendingString:@"/"]];
+}
+
+- (void)tick:(NSTimer *)timer
+{
+    unsigned int done = 0, total = 0;
+    struct stat st;
+    FILE *file = fopen(self.path.fileSystemRepresentation, "r");
+    BOOL fresh = NO;
+
+    if (file)
+    {
+        fresh = fscanf(file, "%u %u", &done, &total) == 2 && total && !fstat(fileno(file), &st) && time(NULL) - st.st_mtime < 4;
+        fclose(file);
+    }
+    if (fresh)
+    {
+        if (!self.window) [self makeWindow];
+        self.bar.doubleValue = MIN(1.0, (double)done / total);
+        /* over a full-screen program's window, and not over other applications */
+        self.window.level = [self inFront] ? CGShieldingWindowLevel() + 2 : NSNormalWindowLevel;
+        if (!self.window.isVisible) [self.window orderFrontRegardless];
+    }
+    else if (self.window.isVisible) [self.window orderOut:nil];
+
+    if (++self.ticks % 20 || !kill(self.app, 0)) return;
+    BOOL server;
+    EngineProcesses(&server);
+    if (server) return;
+    unlink(self.path.fileSystemRepresentation);
+    exit(0);
+}
+
+@end
+
+static int ShowShaderProgress(pid_t app, NSString *path)
+{
+    ShaderProgress *progress = [[ShaderProgress alloc] init];
+
+    progress.app = app;
+    progress.path = path;
+    progress.name = [[[Wrapper alloc] init] name];
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSTimer scheduledTimerWithTimeInterval:0.1 target:progress selector:@selector(tick:) userInfo:nil repeats:YES];
+    [NSApp run];
+    return 0;
+}
+
+/* Starts the process for this one, which is about to become the program; the path is the file of WINESKIN_SHADER_PROGRESS. */
+static void StartShaderProgress(NSString *path)
+{
+    char pid[16];
+    const char *exe = [[[NSBundle mainBundle] executablePath] fileSystemRepresentation];
+    const char *file = path.fileSystemRepresentation;
+
+    unlink(file);
+    snprintf(pid, sizeof(pid), "%d", getpid());
+    if (fork() == 0)
+    {
+        setsid();
+        execl(exe, exe, kShaderProgressArgument, pid, file, (char *)NULL);
+        _exit(1);
+    }
+}
+
 /* Replace this process with Wine running the configured program. */
 static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 {
@@ -1603,6 +1691,12 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     MatchBundleIcon(w);
     /* after the user folders are in place: the environment tells Wine where they are */
     NSMutableDictionary *env = [[w environment] mutableCopy];
+    if ([w.config[kCompileShadersKey] boolValue])
+    {
+        NSString *folder = CacheFolderPath(w);
+        [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+        env[@"WINESKIN_SHADER_PROGRESS"] = [folder stringByAppendingPathComponent:@"shader-progress"];
+    }
     NSMutableArray *args = [LoaderCommandForProgram(w, program, env) mutableCopy];
     [args addObject:program];
     NSString *argString = w.config[kArgumentsKey];
@@ -1627,6 +1721,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     char **argv = calloc(args.count + 1, sizeof(char *));
     for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup([args[i] fileSystemRepresentation]);
     StartSessionWatcher();
+    if (env[@"WINESKIN_SHADER_PROGRESS"]) StartShaderProgress(env[@"WINESKIN_SHADER_PROGRESS"]);
     execv(argv[0], argv);
     int error = errno;
     perror("execv");
@@ -1645,7 +1740,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 @property (strong) NSButton *debugLogBox;
 @property (strong) NSButton *optionAltBox;
 @property (strong) NSButton *commandCtrlBox;
-@property (strong) NSButton *appDataBox;
+@property (strong) NSButton *compileShadersBox;
 @property (strong) NSButton *documentsBox;
 @property (strong) NSButton *fullScreenSpaceBox;
 @property (strong) NSButton *msyncBox;
@@ -1747,9 +1842,9 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.commandCtrlBox = [self checkbox:@"Command keys act as Control" key:kCommandAsControlKey frame:NSMakeRect(290, y, 250, 20)];
     self.commandCtrlBox.state = CommandAsControl(self.wrapper.config) ? NSOnState : NSOffState;
     y -= 24;
-    self.appDataBox = [self checkbox:@"AppData in Application Support" key:kAppDataInSupportKey frame:NSMakeRect(20, y, 250, 20)];
-    self.appDataBox.state = AppDataInSupport(self.wrapper.config) ? NSOnState : NSOffState;
-    self.appDataBox.toolTip = @"Keep the program's settings and saved games in ~/Library/Application Support, where they outlast this app.";
+    self.compileShadersBox = [self checkbox:@"Compile cached shaders before startup" key:kCompileShadersKey frame:NSMakeRect(20, y, 260, 20)];
+    self.compileShadersBox.toolTip = @"The program waits, with a progress bar, until the shaders it used in earlier runs are compiled, instead of "
+        @"compiling them while it runs.";
     self.documentsBox = [self checkbox:@"Documents in Application Support" key:kDocumentsInSupportKey frame:NSMakeRect(290, y, 250, 20)];
     self.documentsBox.toolTip = @"Keep what the program saves to Documents in ~/Library/Application Support instead of your Documents folder.";
     y -= 24;
@@ -2229,9 +2324,8 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     c[kFullScreenSpaceKey] = @(self.fullScreenSpaceBox.state == NSOnState);
     c[kMsyncKey] = @(self.msyncBox.state == NSOnState);
     c[kMaxDirectXKey] = @((int)self.directXPopUp.selectedTag);
-    BOOL foldersChanged = AppDataInSupport(c) != (self.appDataBox.state == NSOnState) ||
-                          [c[kDocumentsInSupportKey] boolValue] != (self.documentsBox.state == NSOnState);
-    c[kAppDataInSupportKey] = @(self.appDataBox.state == NSOnState);
+    BOOL foldersChanged = [c[kDocumentsInSupportKey] boolValue] != (self.documentsBox.state == NSOnState);
+    c[kCompileShadersKey] = @(self.compileShadersBox.state == NSOnState);
     c[kDocumentsInSupportKey] = @(self.documentsBox.state == NSOnState);
     [self.wrapper save];
     if (foldersChanged && [self.wrapper prefixExists]) ApplyDataFolders(self.wrapper);
@@ -2373,6 +2467,7 @@ int main(int argc, const char *argv[])
 {
     @autoreleasepool {
         if (argc == 3 && !strcmp(argv[1], kSessionWatchArgument)) return WatchSession(atoi(argv[2]));
+        if (argc == 4 && !strcmp(argv[1], kShaderProgressArgument)) return ShowShaderProgress(atoi(argv[2]), @(argv[3]));
         /* Command-line use: Wineskin --run <program args...> runs a program in this wrapper's prefix. */
         if (argc > 2 && !strcmp(argv[1], "--run")) {
             Wrapper *w = [[Wrapper alloc] init];

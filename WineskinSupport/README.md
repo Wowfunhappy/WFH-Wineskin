@@ -875,8 +875,12 @@ after the wrapper the first time, kept in `Wineskin.plist` as `DataFolder`), whe
 outlast the wrapper. It is laid over the folder in the prefix: the empty folders that Windows programs expect (`Saved Games`,
 `AppData\Local\Temp`, ...) are in the prefix, and one appears in Application Support when a program puts something into it
 ("folders that are other Unix folders" in `dlls/ntdll/unix/file.c`). Documents, Downloads, Music, Pictures and Videos are the
-Mac's. "AppData in Application Support" (on) and "Documents in Application Support" (off) in the configuration window choose;
-turning AppData off moves it into the prefix, and turning Documents off uses the Mac's Documents again.
+Mac's, but for Documents with "Documents in Application Support" (off by default) in the configuration window; turning that off moves
+what is there to the Mac's Documents.
+
+With "Compile cached shaders before startup" (off by default) the program's first Direct3D device waits until the shaders of its cache are
+compiled, and a small window with the app's icon and a progress bar shows how far that is (`ShowShaderProgress()` in `wrapper/src/main.m`, `precompile_wait()` in
+`dlls/wined3d/shader_precompile.h`). Without it they are compiled while the program runs.
 
 A wrapper's shader cache (`dlls/wined3d/shader_precompile.h`) is in `~/Library/Caches/<DataFolder>/Shaders`, in a folder of
 the same name as the one in Application Support. The launcher names the folder to Wine in `WINESKIN_CACHE_FOLDER`;
