@@ -11,11 +11,14 @@
  * loads changes sampler objects back and forth; in Ori and the Will of the Wisps
  * Unity's default textures do so some 400 times a frame.
  *
- * Those reads depend on a sampler object only through its sRGB decode setting
- * and, on a depth texture, its comparison mode. So where the default sampler is
+ * Those reads depend on a sampler object only through its sRGB decode setting,
+ * on a depth texture its comparison mode, and on a texture of an integer
+ * format its filters: a sampler that filters makes such a texture incomplete,
+ * and texelFetch() gives zeroes. So where the default sampler is
  * to be bound with a texture, wined3d_sampler_gl_pair() returns the sampler
  * object the texture was last bound with when that one decodes sRGB the same
- * way, has the same base level and does no comparison. The table is kept by
+ * way, has the same base level and does no comparison, and not at all for an
+ * integer format. The table is kept by
  * OpenGL texture name for one device, the first that binds a texture; a sampler
  * leaves it when it is destroyed, all of them when the device's contexts are.
  *
@@ -58,12 +61,12 @@ static bool sampler_pair_enabled(void)
 }
 
 struct wined3d_sampler_gl *wined3d_sampler_gl_pair(struct wined3d_sampler_gl *sampler_gl, GLuint name,
-        const struct wined3d_context_gl *context_gl)
+        bool integer, const struct wined3d_context_gl *context_gl)
 {
     const struct wined3d_device *device = context_gl->c.device;
     struct wined3d_sampler_gl *last;
 
-    if (!name || name >= PAIR_NAMES || !sampler_gl || !sampler_pair_enabled())
+    if (!name || name >= PAIR_NAMES || integer || !sampler_gl || !sampler_pair_enabled())
         return sampler_gl;
     if (pair_owner != device)
     {
