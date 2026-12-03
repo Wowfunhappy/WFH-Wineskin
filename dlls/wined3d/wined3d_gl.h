@@ -837,6 +837,7 @@ struct wined3d_context_gl
     /* WINESKIN: the pixel buffer a texture upload from client memory goes through
      * (wined3d_texture_gl_upload_data()) */
     GLuint upload_pbo;
+    GLuint upload_staging; /* WINESKIN: see wined3d_context_gl_buffer_sub_data() */
     /* WINESKIN: texture_pool_gl.c: the pixel shader's sampler map entries that read texture copies with
      * the bindings applied last, wined3d_texture_pool_generation then, and whether the shader's uniforms
      * for them are to be loaded. */
@@ -1018,6 +1019,12 @@ void wined3d_context_gl_bind_bo(struct wined3d_context_gl *context_gl, GLenum bi
 void wined3d_context_gl_bind_dummy_textures(const struct wined3d_context_gl *context_gl);
 void wined3d_context_gl_bind_texture(struct wined3d_context_gl *context_gl, GLenum target, GLuint name);
 void wined3d_context_gl_check_fbo_status(const struct wined3d_context_gl *context_gl, GLenum target);
+/* WINESKIN: the size of a piece of a larger upload, and of the uploads that go through a staging buffer; see
+ * wined3d_context_gl_buffer_sub_data() */
+#define WINED3D_GL_UPLOAD_PIECE 0x2000
+#define WINED3D_GL_UPLOAD_STAGING 0x10000
+void wined3d_context_gl_buffer_sub_data(struct wined3d_context_gl *context_gl, GLenum target, GLintptr offset,
+        GLsizeiptr size, const void *data);
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_bo_address *dst, const struct wined3d_bo_address *src,
         unsigned int range_count, const struct wined3d_range *ranges, uint32_t map_flags);

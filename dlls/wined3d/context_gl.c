@@ -1454,6 +1454,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
         GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_read_bo));
         if (context_gl->upload_pbo) /* WINESKIN */
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbo));
+        if (context_gl->upload_staging) /* WINESKIN */
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_staging));
         wined3d_context_gl_so_emu_cleanup(context_gl); /* WINESKIN */
 
         for (i = 0; i < context_gl->free_pipeline_statistics_query_count; ++i)
@@ -3162,6 +3164,38 @@ static void wined3d_context_gl_read_nvfp_bo(struct wined3d_context_gl *context_g
     checkGLcall("fast path buffer read");
 }
 
+/* WINESKIN: glBufferSubData(). macOS's multithreaded OpenGL engine copies an upload into its queue, but it waits for its thread to run
+ * everything queued before (as long as a frame's draws take) where one upload is "large" (64 KB or more) or the uploads
+ * queued come to 1-2 MB: 28 % of the command stream thread's time in Ori and the Blind Forest while a scene streams in. Pieces of
+ * 8 KB use the queue best. From 64 KB on, the data goes into a staging buffer with one glBufferData() call, which copies it
+ * without waiting whatever its size, and is copied on the GPU, in order with the draws.
+ * ~/WineskinTests/perf/tools/mtupload: mtlarge (by size and piece), mtlarge4 (2-8 MB), mtinflight (a buffer the GPU still reads). */
+void wined3d_context_gl_buffer_sub_data(struct wined3d_context_gl *context_gl, GLenum target, GLintptr offset,
+        GLsizeiptr size, const void *data)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const BYTE *src = data;
+
+    if (size >= WINED3D_GL_UPLOAD_STAGING && gl_info->supported[ARB_COPY_BUFFER])
+    {
+        if (!context_gl->upload_staging)
+            GL_EXTCALL(glGenBuffers(1, &context_gl->upload_staging));
+        GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, context_gl->upload_staging));
+        GL_EXTCALL(glBufferData(GL_COPY_READ_BUFFER, size, data, GL_STREAM_COPY));
+        GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, target, 0, offset, size));
+        return;
+    }
+
+    while (size > WINED3D_GL_UPLOAD_PIECE)
+    {
+        GL_EXTCALL(glBufferSubData(target, offset, WINED3D_GL_UPLOAD_PIECE, src));
+        offset += WINED3D_GL_UPLOAD_PIECE;
+        src += WINED3D_GL_UPLOAD_PIECE;
+        size -= WINED3D_GL_UPLOAD_PIECE;
+    }
+    GL_EXTCALL(glBufferSubData(target, offset, size, src));
+}
+
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_bo_address *dst, const struct wined3d_bo_address *src,
         unsigned int range_count, const struct wined3d_range *ranges, uint32_t map_flags)
@@ -3259,9 +3293,9 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         {
             wined3d_context_gl_bind_bo(context_gl, dst_bo->binding, dst_bo->id);
             for (i = 0; i < range_count; ++i)
-                GL_EXTCALL(glBufferSubData(dst_bo->binding,
+                wined3d_context_gl_buffer_sub_data(context_gl, dst_bo->binding, /* WINESKIN */
                         dst_bo->b.buffer_offset + (GLintptr)dst->addr + ranges[i].offset,
-                        ranges[i].size, src->addr + ranges[i].offset));
+                        ranges[i].size, src->addr + ranges[i].offset);
             checkGLcall("buffer upload");
 
             wined3d_context_gl_reference_bo(context_gl, dst_bo);

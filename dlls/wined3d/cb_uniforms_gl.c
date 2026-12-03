@@ -407,7 +407,7 @@ void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wi
         bo_gl->nvfp_resident = false; /* WINESKIN: new storage, see wined3d_bo_gl.nvfp_resident */
     }
     else
-        GL_EXTCALL(glBufferSubData(bo_gl->binding, bo_gl->b.buffer_offset, bo_gl->size, bo_gl->b.cl_mirror));
+        wined3d_context_gl_buffer_sub_data(context_gl, bo_gl->binding, bo_gl->b.buffer_offset, bo_gl->size, bo_gl->b.cl_mirror);
     checkGLcall("stale constant buffer load");
     wined3d_context_gl_reference_bo(context_gl, bo_gl);
 }

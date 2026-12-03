@@ -1966,8 +1966,8 @@ static bool wined3d_texture_gl_stage_upload(struct wined3d_context_gl *context_g
     if (!context_gl->upload_pbo)
         GL_EXTCALL(glGenBuffers(1, &context_gl->upload_pbo));
     GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, context_gl->upload_pbo));
-    GL_EXTCALL(glBufferData(GL_PIXEL_UNPACK_BUFFER, size, NULL, GL_STREAM_DRAW));
-    GL_EXTCALL(glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, size, data));
+    /* new storage with the data in one call, which doesn't wait for the engine's thread (see wined3d_context_gl_buffer_sub_data()) */
+    GL_EXTCALL(glBufferData(GL_PIXEL_UNPACK_BUFFER, size, data, GL_STREAM_DRAW));
     checkGLcall("stage texture upload");
     return true;
 }
