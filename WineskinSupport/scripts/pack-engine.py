@@ -18,8 +18,10 @@ alone. -u unpacks instead. A file argument is packed with the dictionary the pac
 (or unpacked), for a module that replaces one in a packed engine. An engine packed by an earlier version of
 this script (zlib, "packed file 1") is unpacked first.
 
-A Windows module is packed with its link time (the COFF header's TimeDateStamp) set to zero, so that a
-module built twice from the same source has the same contents, and the same entry in the store.
+A Windows module is packed with its link time (the COFF header's TimeDateStamp) replaced by a hash of its
+contents, so that a module built twice from the same source has the same contents, and the same entry in the
+store, and one that differs has another link time: wined3d starts its shader cache anew by it
+(dlls/wined3d/shader_precompile.h).
 
 Needs the zstd program that deps/build_deps.sh builds (deps/build/bin/zstd, or $WS_ZSTD). Runs under the
 system's Python 2.7 as well as Python 3.
@@ -83,13 +85,14 @@ def replace(path, data):
     os.utime(temporary, (status.st_atime, status.st_mtime))
     os.rename(temporary, path)
 
-def without_link_time(data):
+def with_contents_as_link_time(data):
     if len(data) < 0x40 or data[:2] != b'MZ':
         return data
     pe = struct.unpack_from('<I', data, 0x3c)[0]
     if pe + 12 > len(data) or data[pe:pe + 4] != b'PE\0\0':
         return data
-    return data[:pe + 8] + b'\0\0\0\0' + data[pe + 12:]
+    data = data[:pe + 8] + b'\0\0\0\0' + data[pe + 12:]
+    return data[:pe + 8] + hashlib.sha256(data).digest()[:4] + data[pe + 12:]
 
 def zstd(arguments, data):
     """Runs zstd on the data, through files: it reads and writes large inputs at its own pace."""
@@ -172,7 +175,7 @@ def pack_directory(directory, work):
         elif data[:24] == MAGIC:
             continue
         if data:
-            plain[path] = without_link_time(data)
+            plain[path] = with_contents_as_link_time(data)
     if not plain:
         return 0, 0, 0
     # zstd works on files: the contents under numbered names, in the order of the paths
@@ -219,7 +222,7 @@ def pack_file(path):
     data = read(path)
     if data[:24] == MAGIC:
         return 0, 0, 0
-    data = without_link_time(contents(path, data))
+    data = with_contents_as_link_time(contents(path, data))
     dictionary = NO_DICTIONARY
     for name in sorted(os.listdir(os.path.dirname(os.path.abspath(path)))):
         other = os.path.join(os.path.dirname(os.path.abspath(path)), name)
