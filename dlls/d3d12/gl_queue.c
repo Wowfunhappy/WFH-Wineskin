@@ -106,11 +106,12 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
                 TRACE_(d3d12_perf)("  general command type %u: %u commands, %.1f ms.\n", k,
                         p->general_command_counts[k], perf_ms(p->general_command_ticks[k]));
     }
-    TRACE_(d3d12_perf)("  array indices: %u draws in %u pieces (%u split, %u by instance, %u regrouped), %u slots set again, worst %u pieces of"
-            " %u primitives; runs: %u cached, %u built (%u stale), %u not cacheable, %.1f ms; %u waits, %u draws and dispatches by elements.\n",
-            p->index_draws, p->index_pieces, p->index_split_draws, p->index_instance_loops, p->index_regrouped, p->index_rebinds,
-            p->index_worst_pieces, p->index_worst_primitives, p->index_hits, p->index_misses, p->index_stale,
-            p->index_uncacheable, perf_ms(p->index_build_ticks), p->index_waits, p->index_elements_draws);
+    TRACE_(d3d12_perf)("  array indices: %u draws in %u pieces (%u with one value, %u split, %u by instance, %u regrouped), %u slots set again, worst %u pieces of"
+            " %u primitives; %u key updates; runs: %u cached, %u built (%u stale), %u not cacheable, %.1f ms, %u partitions; %u waits, %u draws and"
+            " dispatches by elements.\n",
+            p->index_draws, p->index_pieces, p->index_narrow_draws, p->index_split_draws, p->index_instance_loops, p->index_regrouped, p->index_rebinds,
+            p->index_worst_pieces, p->index_worst_primitives, p->index_key_updates, p->index_hits, p->index_misses, p->index_stale,
+            p->index_uncacheable, perf_ms(p->index_build_ticks), p->index_partitions, p->index_waits, p->index_elements_draws);
     TRACE_(d3d12_perf)("  fences: %u signals, %u completed, latency avg %.2f max %.2f ms, pending max %u, blocking waits %u.\n",
             p->signals, p->signals_completed, perf_ms(p->signal_latency_ticks) / max(p->signals_completed, 1),
             perf_ms(p->signal_latency_max), p->pending_max, p->fence_waits);
@@ -2262,8 +2263,8 @@ static HRESULT general_select(struct general_exec *e, BOOL compute, struct d3d12
         }
         else hr = d3d12_gl_index_prepare(e->device, pipeline, root, &e->arguments[compute], draw, TRUE);
     }
+    if (hr == S_OK) general_set_pipeline(e, draw && draw->narrow && pipeline->narrow ? pipeline->narrow : pipeline);
     *selected = pipeline;
-    if (hr == S_OK) general_set_pipeline(e, pipeline);
     return hr;
 }
 
@@ -2318,15 +2319,15 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
         d3d12_gl_index_draw_cleanup(&draw);
         return hr;
     }
-    if (!pipeline->drawn)
+    if (!e->set->drawn)
     {
-        pipeline->drawn = TRUE;
+        e->set->drawn = TRUE;
         ++e->device->new_pipelines;
     }
     if (d3d12_gl_index_varies(pipeline->index) && !indirect)
     {
-        hr = d3d12_gl_index_draw(e->device, pipeline, d3d12_gl_root_general(e->roots[0]), &e->arguments[0], &draw, rtvs,
-                rtv_count, e->dsv);
+        hr = (draw.narrow && pipeline->narrow ? d3d12_gl_index_draw_narrow : d3d12_gl_index_draw)(e->device, pipeline,
+                d3d12_gl_root_general(e->roots[0]), &e->arguments[0], &draw, rtvs, rtv_count, e->dsv);
         d3d12_gl_index_draw_cleanup(&draw);
         if (FAILED(hr)) WARN("Drawing by descriptor array indices failed, hr %#lx.\n", hr);
         return hr;

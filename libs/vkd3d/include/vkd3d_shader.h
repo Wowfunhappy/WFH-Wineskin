@@ -2514,6 +2514,13 @@ enum vkd3d_shader_descriptor_index_slot_flag
      * Returned only with VKD3D_SHADER_DESCRIPTOR_INDEX_ALIASING_UAVS.
      */
     VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_MAY_ALIAS = 0x00000001,
+    /**
+     * The slot can have a window of registers: its index is not a literal, the
+     * array is not of unordered access views, and all accesses are in
+     * instructions that have one result or read the constant buffer of the
+     * array. Returned by vkd3d_shader_scan().
+     */
+    VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_WINDOW    = 0x00000002,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG),
 };
@@ -2541,6 +2548,20 @@ struct vkd3d_shader_descriptor_index_slot
     unsigned int node;
     /** Bitwise combination of members of \ref vkd3d_shader_descriptor_index_slot_flag. */
     unsigned int flags;
+    /**
+     * Input of vkd3d_shader_compile(): the number of registers, from \a slot
+     * on, of which the shader uses one for each access. 0 and 1 are a single
+     * register, which the caller binds to the descriptor of the index. More
+     * need VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_WINDOW: the shader then
+     * compares the value of the index with one word for each register, in the
+     * constant buffer vkd3d_shader_descriptor_index_info.window_constant_buffer
+     * from word \a key on, and uses the first register whose word is equal.
+     * Without one the access reads zeros. Slots with the same \a node need the
+     * same window and key.
+     */
+    unsigned int window;
+    /** With \a window above 1, a multiple of 4. */
+    unsigned int key;
 };
 
 /** WINESKIN: The value of an output component of a vertex shader. */
@@ -2638,6 +2659,13 @@ struct vkd3d_shader_descriptor_index_info
      */
     struct vkd3d_shader_index_output *outputs;
     unsigned int output_count;
+
+    /**
+     * Input of vkd3d_shader_compile(); the constant buffer register of the
+     * target with the words of the slots' windows. No binding or slot uses it.
+     * It can be that of struct vkd3d_shader_system_value_offset_info.
+     */
+    unsigned int window_constant_buffer;
 };
 
 /**

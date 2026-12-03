@@ -17706,9 +17706,11 @@ enum vkd3d_result vsir_program_transform(struct vsir_program *program, uint64_t 
     return ctx.result;
 }
 
-/* WINESKIN: the register space of the single-register ranges that vsir_program_resolve_descriptor_indices()
- * declares; Direct3D 12 reserves spaces from 0xfffffff0 on, so that no shader has it. */
+/* WINESKIN: the register space of the ranges that vsir_program_resolve_descriptor_indices() declares;
+ * Direct3D 12 reserves spaces from 0xfffffff0 on, so that no shader has it. */
 #define SM5_INDEX_SLOT_SPACE (~0u)
+/* The registers of an index slot's window: the keys of two vectors. */
+#define SM5_INDEX_WINDOW_MAX 8
 
 /* WINESKIN: a shader model 5.1 (or 4.x/5.0) program written back as 4.x/5.0 bytecode for a Direct3D 11
  * device: each descriptor range of the program moves to the flat register its binding in the interface
@@ -17719,6 +17721,8 @@ struct sm5_descriptor_remap
 {
     enum vsir_register_type type;
     unsigned int range_id, first, base, count;
+    /* Of an index slot with a window, the first word of the keys in the constant buffer; ~0u otherwise. */
+    unsigned int key;
 };
 
 static enum vkd3d_shader_descriptor_type sm5_remap_descriptor_type(enum vsir_register_type type)
@@ -17797,20 +17801,243 @@ static void sm5_remap_operand(struct vsir_operand *reg, const struct sm5_descrip
     }
 }
 
-/* The first operand of an instruction that names a descriptor through a register index. */
-static struct vsir_operand *sm5_indexed_descriptor(struct vkd3d_shader_instruction *ins)
+static bool sm5_is_indexed_descriptor(const struct vsir_operand *reg)
 {
-    struct vsir_operand *reg;
+    return sm5_remap_descriptor_type(reg->type) != VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT
+            && reg->idx_count >= 2 && reg->idx[1].rel_addr;
+}
+
+/* The first operand of an instruction that names a descriptor through a register index, and the number of them. */
+static struct vsir_operand *sm5_indexed_descriptor(struct vkd3d_shader_instruction *ins, unsigned int *count)
+{
+    struct vsir_operand *reg, *first = NULL;
     size_t i;
 
+    *count = 0;
     for (i = 0; i < ins->dst_count + ins->src_count; ++i)
     {
         reg = i < ins->dst_count ? &ins->dst[i].reg : &ins->src[i - ins->dst_count].reg;
-        if (sm5_remap_descriptor_type(reg->type) != VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT
-                && reg->idx_count >= 2 && reg->idx[1].rel_addr)
-            return reg;
+        if (!sm5_is_indexed_descriptor(reg))
+            continue;
+        if (!first)
+            first = reg;
+        ++*count;
+    }
+    return first;
+}
+
+static const struct sm5_descriptor_remap *sm5_find_remap(const struct vsir_operand *reg,
+        const struct sm5_descriptor_remap *remaps, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; ++i)
+    {
+        if (remaps[i].type == reg->type && remaps[i].range_id == reg->idx[0].offset)
+            return &remaps[i];
     }
     return NULL;
+}
+
+/* Temps for the index and the tests of an instruction's operand. The copies of an instruction that indexes several
+ * descriptors are lowered inside the tests of the first one, whose temps they leave alone: they have fewer such
+ * operands left, and the temps go by that number. No instruction has more than SM5_INDEXING_DEPTH. */
+#define SM5_INDEXING_DEPTH 8
+struct sm5_indexing_temps
+{
+    unsigned int index[SM5_INDEXING_DEPTH], condition[SM5_INDEXING_DEPTH][2];
+};
+
+static unsigned int sm5_get_indexing_temp(struct vsir_program *program, unsigned int *temp)
+{
+    if (*temp == ~0u)
+        *temp = program->temp_count++;
+    return *temp;
+}
+
+static void sm5_init_temp_src(struct vsir_src_operand *src, unsigned int temp, enum vsir_data_type data_type,
+        uint32_t swizzle)
+{
+    vsir_src_operand_init(src, VSIR_REGISTER_TEMP, data_type, 1);
+    src->reg.idx[0].offset = temp;
+    src->reg.dimension = VSIR_DIMENSION_VEC4;
+    src->swizzle = swizzle;
+}
+
+static void sm5_init_temp_dst(struct vsir_dst_operand *dst, unsigned int temp, enum vsir_data_type data_type,
+        uint32_t write_mask)
+{
+    vsir_dst_operand_init_temp_u32(dst, temp);
+    dst->reg.data_type = data_type;
+    dst->reg.dimension = VSIR_DIMENSION_VEC4;
+    dst->write_mask = write_mask;
+}
+
+static bool sm5_init_if(struct vsir_program *program, struct vkd3d_shader_instruction *ins,
+        const struct vkd3d_shader_location *location, unsigned int temp, unsigned int component)
+{
+    if (!vsir_instruction_init_with_params(program, ins, location, VSIR_OP_IF, 0, 1))
+        return false;
+    ins->flags = VKD3D_SHADER_CONDITIONAL_OP_NZ;
+    sm5_init_temp_src(&ins->src[0], temp, VSIR_DATA_U32,
+            vkd3d_shader_create_swizzle(component, component, component, component));
+    return true;
+}
+
+static bool sm5_init_zero_mov(struct vsir_program *program, struct vkd3d_shader_instruction *ins,
+        const struct vkd3d_shader_location *location, const struct vsir_dst_operand *dst)
+{
+    if (!vsir_instruction_init_with_params(program, ins, location, VSIR_OP_MOV, 1, 1))
+        return false;
+    ins->dst[0] = *dst;
+    ins->dst[0].modifiers = 0;
+    ins->dst[0].shift = 0;
+    vsir_src_operand_init(&ins->src[0], VSIR_REGISTER_IMMCONST, dst->reg.data_type, 0);
+    ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+    memset(ins->src[0].reg.u.immconst_u32, 0, sizeof(ins->src[0].reg.u.immconst_u32));
+    return true;
+}
+
+/* An access to an index slot with a window (struct vkd3d_shader_descriptor_index_slot). The value of the index is
+ * compared with the keys, and the instruction runs with the register of the first equal one:
+ *     mov t.x, index; ieq c.xyzw, t.xxxx, cb[key / 4].xyzw; ...
+ *     if_nz c.x; <instruction on register 0>; else; if_nz c.y; ... else; mov <result>, l(0, 0, 0, 0); endif; ... endif
+ * All textures, buffers and samplers of the instruction with these keys have the same index and change together. A
+ * constant buffer operand is read into a temp that way, and the instruction follows. */
+static enum vkd3d_result sm5_lower_index_window(struct vsir_program *program, struct vsir_program_iterator *it,
+        const struct sm5_descriptor_remap *remaps, size_t remap_count, struct vsir_operand *reg, unsigned int depth,
+        unsigned int key_id, unsigned int key_register, struct sm5_indexing_temps *temps)
+{
+    struct vkd3d_shader_instruction *ins = vsir_program_iterator_current(it), original = *ins, access;
+    unsigned int index_temp, condition[2], value_temp = 0, i, j, n, vectors, results, total;
+    const struct sm5_descriptor_remap *remap, *r;
+    struct vsir_src_operand index;
+    bool cb;
+
+    /* The chain of a constant buffer ends before the instruction, that of a texture has copies of it. */
+    for (i = 0; i < ins->src_count; ++i)
+    {
+        if (ins->src[i].reg.type != VSIR_REGISTER_CONSTBUFFER || !sm5_is_indexed_descriptor(&ins->src[i].reg)
+                || !(remap = sm5_find_remap(&ins->src[i].reg, remaps, remap_count)) || remap->key == ~0u)
+            continue;
+        reg = &ins->src[i].reg;
+        break;
+    }
+    remap = sm5_find_remap(reg, remaps, remap_count);
+    n = remap->count;
+    vectors = (n + 3) / 4;
+    VKD3D_ASSERT(vectors <= ARRAY_SIZE(condition));
+    depth = min(depth, SM5_INDEXING_DEPTH) - 1;
+    index_temp = sm5_get_indexing_temp(program, &temps->index[depth]);
+    for (i = 0; i < vectors; ++i)
+        condition[i] = sm5_get_indexing_temp(program, &temps->condition[depth][i]);
+    index = *reg->idx[1].rel_addr;
+
+    if ((cb = reg->type == VSIR_REGISTER_CONSTBUFFER))
+    {
+        value_temp = program->temp_count++;
+        if (!vsir_instruction_init_with_params(program, &access, &original.location, VSIR_OP_MOV, 1, 1))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        sm5_init_temp_dst(&access.dst[0], value_temp, reg->data_type, VKD3DSP_WRITEMASK_ALL);
+        vsir_src_operand_init(&access.src[0], VSIR_REGISTER_CONSTBUFFER, reg->data_type, 0);
+        access.src[0].reg = *reg;
+        access.src[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        access.src[0].swizzle = VKD3D_SHADER_NO_SWIZZLE;
+    }
+    else
+    {
+        access = original;
+    }
+    for (i = 0, results = 0; i < access.dst_count; ++i)
+        results += access.dst[i].reg.type != VSIR_REGISTER_NULL;
+
+    total = 1 + !!reg->idx[1].offset + vectors + 4 * n + results + cb;
+    if (!vsir_program_iterator_insert_after(it, total - 1))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    ins = vsir_program_iterator_current(it);
+
+    if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_MOV, 1, 1))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    sm5_init_temp_dst(&ins->dst[0], index_temp, VSIR_DATA_U32, VKD3DSP_WRITEMASK_0);
+    ins->src[0] = index;
+    ins->src[0].reg.data_type = VSIR_DATA_U32;
+    if (reg->idx[1].offset)
+    {
+        ins = vsir_program_iterator_next(it);
+        if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_IADD, 1, 2))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        sm5_init_temp_dst(&ins->dst[0], index_temp, VSIR_DATA_I32, VKD3DSP_WRITEMASK_0);
+        sm5_init_temp_src(&ins->src[0], index_temp, VSIR_DATA_I32, VKD3D_SHADER_SWIZZLE(X, X, X, X));
+        vsir_src_operand_init_const_u32(&ins->src[1], reg->idx[1].offset);
+        ins->src[1].reg.data_type = VSIR_DATA_I32;
+    }
+    for (i = 0; i < vectors; ++i)
+    {
+        ins = vsir_program_iterator_next(it);
+        if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_IEQ, 1, 2))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        sm5_init_temp_dst(&ins->dst[0], condition[i], VSIR_DATA_U32,
+                n - 4 * i >= 4 ? VKD3DSP_WRITEMASK_ALL : (1u << (n - 4 * i)) - 1);
+        sm5_init_temp_src(&ins->src[0], index_temp, VSIR_DATA_U32, VKD3D_SHADER_SWIZZLE(X, X, X, X));
+        vsir_src_operand_init(&ins->src[1], VSIR_REGISTER_CONSTBUFFER, VSIR_DATA_U32, 3);
+        ins->src[1].reg.dimension = VSIR_DIMENSION_VEC4;
+        ins->src[1].reg.idx[0].offset = key_id;
+        ins->src[1].reg.idx[1].offset = key_register;
+        ins->src[1].reg.idx[2].offset = remap->key / 4 + i;
+        ins->src[1].swizzle = VKD3D_SHADER_NO_SWIZZLE;
+    }
+
+    for (j = 0; j < n; ++j)
+    {
+        ins = vsir_program_iterator_next(it);
+        if (!sm5_init_if(program, ins, &original.location, condition[j / 4], j % 4))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+
+        ins = vsir_program_iterator_next(it);
+        if (!vsir_program_iterator_clone_instruction(program, it, &access))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        ins = vsir_program_iterator_current(it);
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            struct vsir_operand *operand = &ins->src[i].reg;
+
+            if (!sm5_is_indexed_descriptor(operand) || (operand->type == VSIR_REGISTER_CONSTBUFFER) != cb
+                    || !(r = sm5_find_remap(operand, remaps, remap_count)) || r->key != remap->key)
+                continue;
+            operand->idx[1].offset = r->base + j;
+            operand->idx[1].rel_addr = NULL;
+        }
+
+        ins = vsir_program_iterator_next(it);
+        vsir_instruction_init(ins, &original.location, VSIR_OP_ELSE);
+    }
+    for (i = 0; i < access.dst_count; ++i)
+    {
+        if (access.dst[i].reg.type == VSIR_REGISTER_NULL)
+            continue;
+        ins = vsir_program_iterator_next(it);
+        if (!sm5_init_zero_mov(program, ins, &original.location, &access.dst[i]))
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+    for (j = 0; j < n; ++j)
+    {
+        ins = vsir_program_iterator_next(it);
+        vsir_instruction_init(ins, &original.location, VSIR_OP_ENDIF);
+    }
+
+    if (cb)
+    {
+        /* "reg" is an operand of the instruction, which moves as a whole. */
+        ins = vsir_program_iterator_next(it);
+        *ins = original;
+        vsir_operand_init(reg, VSIR_REGISTER_TEMP, reg->data_type, 1);
+        reg->idx[0].offset = value_temp;
+        reg->dimension = VSIR_DIMENSION_VEC4;
+    }
+    /* What follows comes next and is lowered in turn if it indexes another descriptor. */
+    for (j = 1; j < total; ++j)
+        vsir_program_iterator_prev(it);
+    return VKD3D_OK;
 }
 
 /* Shader model 5.0 names descriptors only by constant registers. An instruction that indexes a descriptor
@@ -17820,41 +18047,40 @@ static struct vsir_operand *sm5_indexed_descriptor(struct vkd3d_shader_instructi
  * counts from the constant part of the operand's register index, which can be below the range's first
  * register: DXIL has the whole index in the register. */
 static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *program,
-        const struct sm5_descriptor_remap *remaps, size_t remap_count,
+        const struct sm5_descriptor_remap *remaps, size_t remap_count, unsigned int key_id, unsigned int key_register,
         struct vkd3d_shader_message_context *message_context)
 {
     struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    unsigned int index_temp, condition, j, n, offset, element, depth, remaining;
     struct vkd3d_shader_instruction *ins, original;
-    unsigned int index_temp = ~0u, condition_temp = ~0u, j, n, offset, element;
     const struct sm5_descriptor_remap *remap;
+    struct sm5_indexing_temps temps;
     struct vsir_src_operand index;
     struct vsir_operand *reg;
-    size_t i;
+    enum vkd3d_result ret;
 
+    memset(&temps, 0xff, sizeof(temps));
     for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
     {
-        if (!(reg = sm5_indexed_descriptor(ins)))
+        if (!(reg = sm5_indexed_descriptor(ins, &depth)))
             continue;
-        for (i = 0, remap = NULL; i < remap_count; ++i)
-        {
-            if (remaps[i].type == reg->type && remaps[i].range_id == reg->idx[0].offset)
-            {
-                remap = &remaps[i];
-                break;
-            }
-        }
-        if (!remap)
+        if (!(remap = sm5_find_remap(reg, remaps, remap_count)))
         {
             vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
                     "Indexed descriptor of type %#x is in range %u, which is not declared.",
                     reg->type, reg->idx[0].offset);
             return VKD3D_ERROR_INVALID_SHADER;
         }
-        if (index_temp == ~0u)
+        if (remap->key != ~0u)
         {
-            index_temp = program->temp_count++;
-            condition_temp = program->temp_count++;
+            if ((ret = sm5_lower_index_window(program, &it, remaps, remap_count, reg, depth,
+                    key_id, key_register, &temps)) < 0)
+                return ret;
+            continue;
         }
+        depth = min(depth, SM5_INDEXING_DEPTH) - 1;
+        index_temp = sm5_get_indexing_temp(program, &temps.index[depth]);
+        condition = sm5_get_indexing_temp(program, &temps.condition[depth][0]);
         original = *ins;
         index = *reg->idx[1].rel_addr;
         offset = reg->idx[1].offset;
@@ -17866,9 +18092,7 @@ static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *prog
 
         if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_MOV, 1, 1))
             return VKD3D_ERROR_OUT_OF_MEMORY;
-        vsir_dst_operand_init_temp_u32(&ins->dst[0], index_temp);
-        ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
-        ins->dst[0].write_mask = VKD3DSP_WRITEMASK_0;
+        sm5_init_temp_dst(&ins->dst[0], index_temp, VSIR_DATA_U32, VKD3DSP_WRITEMASK_0);
         ins->src[0] = index;
         ins->src[0].reg.data_type = VSIR_DATA_U32;
 
@@ -17879,28 +18103,20 @@ static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *prog
             ins = vsir_program_iterator_next(&it);
             if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_IEQ, 1, 2))
                 return VKD3D_ERROR_OUT_OF_MEMORY;
-            vsir_dst_operand_init_temp_u32(&ins->dst[0], condition_temp);
-            ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
-            ins->dst[0].write_mask = VKD3DSP_WRITEMASK_0;
-            vsir_src_operand_init_temp_u32(&ins->src[0], index_temp);
-            ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
-            ins->src[0].swizzle = VKD3D_SHADER_SWIZZLE(X, X, X, X);
+            sm5_init_temp_dst(&ins->dst[0], condition, VSIR_DATA_U32, VKD3DSP_WRITEMASK_0);
+            sm5_init_temp_src(&ins->src[0], index_temp, VSIR_DATA_U32, VKD3D_SHADER_SWIZZLE(X, X, X, X));
             vsir_src_operand_init_const_u32(&ins->src[1], element - offset);
 
             ins = vsir_program_iterator_next(&it);
-            if (!vsir_instruction_init_with_params(program, ins, &original.location, VSIR_OP_IF, 0, 1))
+            if (!sm5_init_if(program, ins, &original.location, condition, 0))
                 return VKD3D_ERROR_OUT_OF_MEMORY;
-            ins->flags = VKD3D_SHADER_CONDITIONAL_OP_NZ;
-            vsir_src_operand_init_temp_u32(&ins->src[0], condition_temp);
-            ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
-            ins->src[0].swizzle = VKD3D_SHADER_SWIZZLE(X, X, X, X);
 
             /* The instruction itself, on its own copy of the operands. */
             ins = vsir_program_iterator_next(&it);
             if (!vsir_program_iterator_clone_instruction(program, &it, &original))
                 return VKD3D_ERROR_OUT_OF_MEMORY;
             ins = vsir_program_iterator_current(&it);
-            reg = sm5_indexed_descriptor(ins);
+            reg = sm5_indexed_descriptor(ins, &remaining);
             reg->idx[1].offset = element;
             reg->idx[1].rel_addr = NULL;
 
@@ -17911,6 +18127,53 @@ static enum vkd3d_result sm5_lower_descriptor_indexing(struct vsir_program *prog
         for (j = 0; j < 4 * n; ++j)
             vsir_program_iterator_prev(&it);
     }
+    return VKD3D_OK;
+}
+
+/* A constant buffer of "size" vectors that the translation adds, at register "cb" of space 0; "*id" gets its range ID. A
+ * declaration that is there becomes as large. */
+static enum vkd3d_result sm5_declare_constant_buffer(struct vsir_program *program, unsigned int cb, unsigned int size,
+        unsigned int *id)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_location location = {0};
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_register_range *range;
+    struct vsir_operand *reg;
+
+    size *= VKD3D_VEC4_SIZE * sizeof(float);
+    *id = 0;
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (!(range = sm5_remap_declaration(ins, &reg)))
+            continue;
+        if (ins->opcode == VSIR_OP_DCL_CONSTANT_BUFFER && range->first == cb && !range->space)
+        {
+            ins->declaration.cb.size = max(ins->declaration.cb.size, size);
+            *id = reg->idx[0].offset;
+            return VKD3D_OK;
+        }
+        *id = max(*id, reg->idx[0].offset + 1);
+    }
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (ins->opcode != VSIR_OP_NOP && !vsir_instruction_is_dcl(ins))
+            break;
+    }
+    if (ins)
+        location = ins->location;
+    if (!(ins = vsir_program_iterator_insert_before_and_move(&it, 1)))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    vsir_instruction_init(ins, &location, VSIR_OP_DCL_CONSTANT_BUFFER);
+    vsir_src_operand_init(&ins->declaration.cb.src, VSIR_REGISTER_CONSTBUFFER, VSIR_DATA_F32, 3);
+    ins->declaration.cb.src.swizzle = VKD3D_SHADER_NO_SWIZZLE;
+    ins->declaration.cb.src.reg.dimension = VSIR_DIMENSION_VEC4;
+    ins->declaration.cb.src.reg.idx[0].offset = *id;
+    ins->declaration.cb.src.reg.idx[1].offset = cb;
+    ins->declaration.cb.src.reg.idx[2].offset = cb;
+    ins->declaration.cb.range.first = ins->declaration.cb.range.last = cb;
+    ins->declaration.cb.size = size;
     return VKD3D_OK;
 }
 
@@ -17944,11 +18207,10 @@ static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *progra
     bool vertex = program->shader_version.type == VKD3D_SHADER_TYPE_VERTEX, used = false;
     enum vkd3d_shader_sysval_semantic sysval = vertex ? VKD3D_SHADER_SV_INSTANCE_ID : VKD3D_SHADER_SV_PRIMITIVE_ID;
     const struct vsir_signature_element *e = NULL;
-    unsigned int i, j, input, component, count = 0, id = 0, temp;
+    unsigned int i, j, input, component, count = 0, id, temp;
     struct vkd3d_shader_location location = {0};
     struct vkd3d_shader_instruction *ins;
-    struct vsir_register_range *range;
-    struct vsir_operand *reg;
+    enum vkd3d_result ret;
 
     if (!(info = vkd3d_find_struct(compile_info->next, SYSTEM_VALUE_OFFSET_INFO))
             || (!vertex && program->shader_version.type != VKD3D_SHADER_TYPE_PIXEL))
@@ -17974,8 +18236,6 @@ static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *progra
     {
         for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
         {
-            if ((range = sm5_remap_declaration(ins, &reg)))
-                id = max(id, reg->idx[0].offset + 1);
             /* Interpolated components of the register. */
             if (vsir_instruction_is_dcl(ins) || ins->opcode == VSIR_OP_EVAL_CENTROID
                     || ins->opcode == VSIR_OP_EVAL_SAMPLE_INDEX || ins->opcode == VSIR_OP_EVAL_SNAPPED)
@@ -17990,6 +18250,8 @@ static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *progra
     }
     ++program->temp_count;
 
+    if ((ret = sm5_declare_constant_buffer(program, info->constant_buffer, 1, &id)) < 0)
+        return ret;
     for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
     {
         if (ins->opcode != VSIR_OP_NOP && !vsir_instruction_is_dcl(ins))
@@ -17997,18 +18259,8 @@ static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *progra
     }
     if (ins)
         location = ins->location;
-    if (!(ins = vsir_program_iterator_insert_before_and_move(&it, 2 + count)))
+    if (!(ins = vsir_program_iterator_insert_before_and_move(&it, 1 + count)))
         return VKD3D_ERROR_OUT_OF_MEMORY;
-
-    vsir_instruction_init(ins, &location, VSIR_OP_DCL_CONSTANT_BUFFER);
-    vsir_src_operand_init(&ins->declaration.cb.src, VSIR_REGISTER_CONSTBUFFER, VSIR_DATA_F32, 3);
-    ins->declaration.cb.src.swizzle = VKD3D_SHADER_NO_SWIZZLE;
-    ins->declaration.cb.src.reg.dimension = VSIR_DIMENSION_VEC4;
-    ins->declaration.cb.src.reg.idx[0].offset = id;
-    ins->declaration.cb.src.reg.idx[1].offset = info->constant_buffer;
-    ins->declaration.cb.src.reg.idx[2].offset = info->constant_buffer;
-    ins->declaration.cb.range.first = ins->declaration.cb.range.last = info->constant_buffer;
-    ins->declaration.cb.size = VKD3D_VEC4_SIZE * sizeof(float);
 
     /* Each element of the register. */
     for (i = 0; i < program->input_signature.element_count; ++i)
@@ -18017,7 +18269,6 @@ static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *progra
 
         if (program->input_signature.elements[i].register_index != input)
             continue;
-        ins = vsir_program_iterator_next(&it);
         if (!vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_MOV, 1, 1))
             return VKD3D_ERROR_OUT_OF_MEMORY;
         vsir_dst_operand_init_temp_u32(&ins->dst[0], temp);
@@ -18030,9 +18281,9 @@ static enum vkd3d_result sm5_add_system_value_offset(struct vsir_program *progra
         first = vsir_write_mask_get_component_idx(mask);
         for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
             vsir_swizzle_set_component(&ins->src[0].swizzle, j, mask & (1u << j) ? j : first);
+        ins = vsir_program_iterator_next(&it);
     }
 
-    ins = vsir_program_iterator_next(&it);
     if (!vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_IADD, 1, 2))
         return VKD3D_ERROR_OUT_OF_MEMORY;
     vsir_dst_operand_init_temp_u32(&ins->dst[0], temp);
@@ -18057,7 +18308,9 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
 {
     const struct vkd3d_shader_interface_info *interface = vkd3d_find_struct(compile_info->next, INTERFACE_INFO);
     enum vkd3d_shader_visibility visibility = sm5_remap_visibility(program->shader_version.type);
-    bool index_slots = !!vkd3d_find_struct(compile_info->next, DESCRIPTOR_INDEX_INFO);
+    const struct vkd3d_shader_descriptor_index_info *index_info = vkd3d_find_struct(compile_info->next,
+            DESCRIPTOR_INDEX_INFO);
+    unsigned int key_id = 0, key_register = 0, key_size = 0;
     struct sm5_descriptor_remap *remaps = NULL;
     struct vkd3d_shader_instruction *ins;
     struct vsir_program_iterator it;
@@ -18076,12 +18329,13 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
         const struct vkd3d_shader_resource_binding *binding = NULL;
         enum vkd3d_shader_descriptor_type type;
         unsigned int first, count, base, k;
-        bool bound;
+        bool bound, slot;
 
         if (!(range = sm5_remap_declaration(ins, &reg)))
             continue;
         /* The range of an index slot is at its register. */
-        bound = interface && !(index_slots && range->space == SM5_INDEX_SLOT_SPACE);
+        slot = index_info && range->space == SM5_INDEX_SLOT_SPACE;
+        bound = interface && !slot;
         type = sm5_remap_descriptor_type(reg->type);
         first = range->first;
         count = range->last == ~0u ? 1 : range->last - range->first + 1;
@@ -18123,6 +18377,15 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
         remaps[remap_count].first = first;
         remaps[remap_count].base = base;
         remaps[remap_count].count = count;
+        remaps[remap_count].key = ~0u;
+        for (i = 0; slot && count > 1 && i < index_info->slot_count; ++i)
+        {
+            if (index_info->slots[i].descriptor.type != type || index_info->slots[i].slot != first)
+                continue;
+            remaps[remap_count].key = index_info->slots[i].key;
+            key_size = max(key_size, (index_info->slots[i].key + count + 3) / 4);
+            break;
+        }
         ++remap_count;
 
         range->first = range->last = base;
@@ -18179,8 +18442,13 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
             sm5_remap_operand(&ins->src[i].reg, remaps, remap_count);
     }
 
-    if ((ret = sm5_add_system_value_offset(program, compile_info)) >= 0)
-        ret = sm5_lower_descriptor_indexing(program, remaps, remap_count, message_context);
+    if ((ret = sm5_add_system_value_offset(program, compile_info)) >= 0 && key_size)
+    {
+        key_register = index_info->window_constant_buffer;
+        ret = sm5_declare_constant_buffer(program, key_register, key_size, &key_id);
+    }
+    if (ret >= 0)
+        ret = sm5_lower_descriptor_indexing(program, remaps, remap_count, key_id, key_register, message_context);
     vkd3d_free(remaps);
     return ret;
 }
@@ -18227,6 +18495,8 @@ struct sm5_index_access
     unsigned int value;
     /* Index of the slot plus one, or 0. */
     unsigned int slot;
+    /* sm5_lower_index_window() can lower it. */
+    bool window;
 };
 
 struct sm5_index_slot
@@ -18884,9 +19154,10 @@ static bool sm5_index_is_uav_read(const struct vkd3d_shader_instruction *ins)
     }
 }
 
-/* Records the accesses to descriptor arrays in an operand and in its relative addresses. */
+/* Records the accesses to descriptor arrays in an operand and in its relative addresses. "operand": it is a source
+ * operand of the instruction. */
 static bool sm5_index_add_accesses(struct sm5_index_analysis *a, const struct vkd3d_shader_instruction *ins,
-        struct vsir_operand *reg)
+        struct vsir_operand *reg, bool operand)
 {
     struct sm5_index_access *access;
     struct sm5_index_range *range;
@@ -18894,7 +19165,7 @@ static bool sm5_index_add_accesses(struct sm5_index_analysis *a, const struct vk
 
     for (i = 0; i < reg->idx_count; ++i)
     {
-        if (reg->idx[i].rel_addr && !sm5_index_add_accesses(a, ins, &reg->idx[i].rel_addr->reg))
+        if (reg->idx[i].rel_addr && !sm5_index_add_accesses(a, ins, &reg->idx[i].rel_addr->reg, false))
             return false;
     }
     if (sm5_remap_descriptor_type(reg->type) == VKD3D_SHADER_DESCRIPTOR_TYPE_FORCE_32BIT || reg->idx_count < 2
@@ -18910,6 +19181,8 @@ static bool sm5_index_add_accesses(struct sm5_index_analysis *a, const struct vk
     access->range = range - a->ranges;
     access->value = value;
     access->slot = 0;
+    access->window = operand && reg->idx[1].rel_addr && reg->type != VSIR_REGISTER_UAV
+            && (reg->type == VSIR_REGISTER_CONSTBUFFER || ins->dst_count == 1);
 
     if (!value)
         range->elements = true;
@@ -19315,12 +19588,12 @@ static enum vkd3d_result sm5_index_analysis_init(struct sm5_index_analysis *a, s
 
         for (i = 0; i < ins->dst_count; ++i)
         {
-            if (!sm5_index_add_accesses(a, ins, &ins->dst[i].reg))
+            if (!sm5_index_add_accesses(a, ins, &ins->dst[i].reg, false))
                 goto out_of_memory;
         }
         for (i = 0; i < ins->src_count; ++i)
         {
-            if (!sm5_index_add_accesses(a, ins, &ins->src[i].reg))
+            if (!sm5_index_add_accesses(a, ins, &ins->src[i].reg, true))
                 goto out_of_memory;
         }
 
@@ -19378,6 +19651,20 @@ static void sm5_index_mark_nodes(const struct sm5_index_analysis *a, unsigned in
     }
 }
 
+static bool sm5_index_slot_has_window(const struct sm5_index_analysis *a, unsigned int slot)
+{
+    size_t i;
+
+    if (sm5_index_is_literal(a, a->slots[slot].value))
+        return false;
+    for (i = 0; i < a->access_count; ++i)
+    {
+        if (a->accesses[i].slot == slot + 1 && !a->accesses[i].window)
+            return false;
+    }
+    return true;
+}
+
 /* Fills the output members of struct vkd3d_shader_descriptor_index_info, which are zero, after a scan for
  * descriptors. */
 enum vkd3d_result vsir_program_scan_descriptor_indices(struct vsir_program *program,
@@ -19433,6 +19720,9 @@ enum vkd3d_result vsir_program_scan_descriptor_indices(struct vsir_program *prog
 
     for (i = 0; i < a.slot_count; ++i)
     {
+        if (sm5_index_slot_has_window(&a, i))
+            info->slots[i].flags |= VKD3D_SHADER_DESCRIPTOR_INDEX_SLOT_FLAG_WINDOW;
+        info->slots[i].window = 1;
         for (j = 0; j < i; ++j)
             info->slots[i].slot += info->slots[j].descriptor.type == info->slots[i].descriptor.type;
         info->slots[i].node = a.slots[i].value;
@@ -19493,8 +19783,9 @@ done:
     return ret;
 }
 
-/* Moves the accesses with slots of struct vkd3d_shader_descriptor_index_info to single-register ranges of their
- * own, in SM5_INDEX_SLOT_SPACE at the slot's register, and drops the arrays that no other access needs. */
+/* Moves the accesses with slots of struct vkd3d_shader_descriptor_index_info to ranges of their own, in
+ * SM5_INDEX_SLOT_SPACE at the slot's register, and drops the arrays that no other access needs. An access to a slot
+ * with a window keeps its index; sm5_lower_index_window() replaces it. */
 enum vkd3d_result vsir_program_resolve_descriptor_indices(struct vsir_program *program,
         const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context)
 {
@@ -19521,6 +19812,19 @@ enum vkd3d_result vsir_program_resolve_descriptor_indices(struct vsir_program *p
                 || info->slots[i].descriptor.register_space != a.ranges[a.slots[i].range].range.space
                 || info->slots[i].descriptor.register_index != a.ranges[a.slots[i].range].range.first)
             break;
+    }
+    for (j = 0; i == a.slot_count && i == info->slot_count && j < a.slot_count; ++j)
+    {
+        const struct vkd3d_shader_descriptor_index_slot *slot = &info->slots[j];
+
+        if (slot->window <= 1 || (slot->window <= SM5_INDEX_WINDOW_MAX && !(slot->key & 3)
+                && sm5_index_slot_has_window(&a, j)))
+            continue;
+        vkd3d_shader_error(message_context, &location, VKD3D_SHADER_ERROR_TPF_INVALID_REGISTER_RANGE,
+                "Slot %u of the descriptor index information can't have a window of %u registers with key %u.",
+                j, slot->window, slot->key);
+        ret = VKD3D_ERROR_INVALID_ARGUMENT;
+        goto done;
     }
     if (i < a.slot_count || i < info->slot_count)
     {
@@ -19559,10 +19863,11 @@ enum vkd3d_result vsir_program_resolve_descriptor_indices(struct vsir_program *p
             *ins = declaration;
             range = sm5_remap_declaration(ins, &reg);
             range->space = SM5_INDEX_SLOT_SPACE;
-            range->first = range->last = info->slots[i].slot;
+            range->first = info->slots[i].slot;
+            range->last = range->first + max(info->slots[i].window, 1) - 1;
             reg->idx[0].offset = first_id + i;
             for (j = 1; j < reg->idx_count; ++j)
-                reg->idx[j].offset = info->slots[i].slot;
+                reg->idx[j].offset = j == 1 ? range->first : range->last;
 
             if (!program->normalisation_flags.has_descriptor_info
                     || !(array = vkd3d_shader_find_descriptor(&program->descriptors,
@@ -19587,9 +19892,11 @@ enum vkd3d_result vsir_program_resolve_descriptor_indices(struct vsir_program *p
             continue;
         reg = a.accesses[i].reg;
         reg->idx[0].offset = first_id + a.accesses[i].slot - 1;
+        reg->non_uniform = false;
+        if (info->slots[a.accesses[i].slot - 1].window > 1)
+            continue;
         reg->idx[1].offset = info->slots[a.accesses[i].slot - 1].slot;
         reg->idx[1].rel_addr = NULL;
-        reg->non_uniform = false;
     }
     ret = VKD3D_OK;
 

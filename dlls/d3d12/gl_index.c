@@ -9,13 +9,16 @@
  * and the draw program the rest from the selectors and the constant buffer words.
  *
  * A draw whose indices don't vary binds their elements and is one draw. Otherwise the vertex selectors split its primitives, and the
- * instance selectors its instances, into runs of equal values. Runs are drawn in the API's order, adjacent ones together where the
- * elements come out equal. A draw of several instances and several runs of primitives draws the runs of each instance in turn,
- * unless the order of its primitives has no effect (order_free()): those draw each group of primitives with equal selectors
- * once, for all instances.
+ * instance selectors its instances, into runs of equal values. All slots with one expression in a stage are a group, which has a
+ * window of registers (struct d3d12_gl_general_binding): so many values of the index can be in one native draw. The runs are
+ * drawn in the API's order, in pieces that are as long as the windows allow. Between pieces a window keeps the elements that are
+ * in use again and replaces those used longest ago. A draw of several instances whose values don't all fit draws the pieces of
+ * each instance in turn, unless the order of its primitives has no effect (order_free()): those draw the runs with equal
+ * selectors together, and each piece for all instances.
  *
  * The runs of primitives depend on the index buffer and on the vertex buffers the selectors read. They are cached by where those
- * bytes are in GPU buffers, and valid until the bytes are written again. Primitive strips are drawn as lists, so that a part that
+ * bytes are in GPU buffers, and valid until the bytes are written again. With them are the pieces they were last drawn in, which
+ * depend on the constant buffer words and instance data of the indices too. Primitive strips are drawn as lists, so that a part that
  * starts at an odd triangle keeps its orientation. A part's SV_VertexID is its index, for which draws without an index buffer get
  * one (0, 1, 2...), and the shaders add the part's first instance and primitive to SV_InstanceID and SV_PrimitiveID
  * (struct vkd3d_shader_system_value_offset_info).
@@ -168,16 +171,30 @@ struct d3d12_gl_index_plan
     struct index_constant *constants;
     UINT source_count;
     struct d3d12_gl_general_binding *sources;
-    /* The bindings whose elements are the same for a whole draw, and those that vary in it, with their elements in the part
-     * being looked at, in the part to draw next and in what is bound. */
+    /* The bindings whose elements are the same for a whole draw, and those that vary in it, a group's together. */
     UINT fixed_count, varying_count;
     struct index_binding { enum d3d12_gl_stage stage; UINT binding; } *fixed, *varying;
-    UINT *elements, *pending, *bound;
-    /* One of them is a constant buffer or an unordered access view: each part binds all resources. */
+    /* The expressions of the varying bindings by stage: each has a window of "window" registers, "first_register" on in the
+     * arrays below. "whole": the vertex shader's; every vertex of a primitive has a value then, not the leading one alone. */
+    UINT group_count, register_count;
+    struct index_group
+    {
+        enum d3d12_gl_stage stage;
+        UINT node, window, key, first_register, first_binding, binding_count;
+        BOOL whole;
+    } *groups;
+    /* The values of the registers, and when a piece last used each, in the draw that is being made. */
+    UINT *registers, *used;
+    /* Two sets of values for the groups, and their counts. */
+    UINT *set_values;
+    BYTE *set_counts;
+    /* The group indices depend on instance data. */
+    BOOL instanced;
+    /* A binding is an unordered access view: each piece binds all resources. */
     BOOL bind_all;
 };
 
-static UINT node_operands(enum vkd3d_shader_index_op op)
+UINT d3d12_gl_index_operand_count(UINT op)
 {
     switch (op)
     {
@@ -289,9 +306,11 @@ void d3d12_gl_index_plan_destroy(struct d3d12_gl_index_plan *plan)
     free(plan->sources);
     free(plan->fixed);
     free(plan->varying);
-    free(plan->elements);
-    free(plan->pending);
-    free(plan->bound);
+    free(plan->groups);
+    free(plan->registers);
+    free(plan->used);
+    free(plan->set_values);
+    free(plan->set_counts);
     free(plan);
 }
 
@@ -323,7 +342,7 @@ static HRESULT program_create(const struct merged_node *nodes, UINT count, UINT 
     {
         if (selector[i] && nodes[i].depends == depends) used[i] = 1;
         if (!used[i]) continue;
-        for (j = 0; j < node_operands(nodes[i].node.op); ++j) used[nodes[i].node.u.operands[j]] = 1;
+        for (j = 0; j < d3d12_gl_index_operand_count(nodes[i].node.op); ++j) used[nodes[i].node.u.operands[j]] = 1;
     }
     for (i = 0; i < count; ++i)
     {
@@ -331,8 +350,8 @@ static HRESULT program_create(const struct merged_node *nodes, UINT count, UINT 
 
         if (!used[i]) continue;
         *node = nodes[i].node;
-        for (j = 0; j < node_operands(node->op); ++j) node->u.operands[j] = map[node->u.operands[j]];
-        if (nodes[i].depends && !node_operands(node->op))
+        for (j = 0; j < d3d12_gl_index_operand_count(node->op); ++j) node->u.operands[j] = map[node->u.operands[j]];
+        if (nodes[i].depends && !d3d12_gl_index_operand_count(node->op))
         {
             program->leaves[program->leaf_count] = nodes[i].leaf;
             program->leaves[program->leaf_count++].node = program->node_count;
@@ -445,7 +464,7 @@ HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *root, con
                     break;
                 }
                 default:
-                    for (j = 0; j < node_operands(node->node.op); ++j)
+                    for (j = 0; j < d3d12_gl_index_operand_count(node->node.op); ++j)
                     {
                         node->node.u.operands[j] = maps[stage][node->node.u.operands[j]];
                         node->depends |= nodes[node->node.u.operands[j]].depends;
@@ -476,7 +495,7 @@ HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *root, con
     for (i = count; i--;)
     {
         if (!used[i]) continue;
-        for (j = 0; j < node_operands(nodes[i].node.op); ++j)
+        for (j = 0; j < d3d12_gl_index_operand_count(nodes[i].node.op); ++j)
         {
             n = nodes[i].node.u.operands[j];
             used[n] = 1;
@@ -493,11 +512,13 @@ HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *root, con
     plan->sources = calloc(count + 1, sizeof(*plan->sources));
     plan->fixed = calloc(binding_count, sizeof(*plan->fixed));
     plan->varying = calloc(binding_count, sizeof(*plan->varying));
-    plan->elements = calloc(binding_count, sizeof(*plan->elements));
-    plan->pending = calloc(binding_count, sizeof(*plan->pending));
-    plan->bound = calloc(binding_count, sizeof(*plan->bound));
-    if (!plan->nodes || !plan->values || !plan->constants || !plan->sources || !plan->fixed || !plan->varying || !plan->elements
-            || !plan->pending || !plan->bound) goto done;
+    plan->groups = calloc(binding_count, sizeof(*plan->groups));
+    plan->registers = calloc(binding_count, D3D12_GL_INDEX_WINDOW * sizeof(*plan->registers));
+    plan->used = calloc(binding_count, D3D12_GL_INDEX_WINDOW * sizeof(*plan->used));
+    plan->set_values = calloc(binding_count, 2 * D3D12_GL_INDEX_WINDOW * sizeof(*plan->set_values));
+    plan->set_counts = calloc(binding_count, 2);
+    if (!plan->nodes || !plan->values || !plan->constants || !plan->sources || !plan->fixed || !plan->varying || !plan->groups
+            || !plan->registers || !plan->used || !plan->set_values || !plan->set_counts) goto done;
     for (i = 0; i < count; ++i)
     {
         struct vkd3d_shader_index_node *node = &plan->nodes[plan->node_count];
@@ -517,7 +538,7 @@ HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *root, con
         }
         else
         {
-            for (j = 0; j < node_operands(node->op); ++j) node->u.operands[j] = draw_map[node->u.operands[j]];
+            for (j = 0; j < d3d12_gl_index_operand_count(node->op); ++j) node->u.operands[j] = draw_map[node->u.operands[j]];
         }
         draw_map[i] = plan->node_count++;
     }
@@ -535,25 +556,49 @@ HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *root, con
 
             if (!binding->segments) continue;
             binding->node = draw_map[binding->node];
-            if (!(plan->nodes[binding->node].flags & VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS))
+            if (!(plan->nodes[binding->node].flags & VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS) && binding->window == 1)
             {
                 plan->fixed[plan->fixed_count].stage = stage;
                 plan->fixed[plan->fixed_count++].binding = i;
                 continue;
             }
-            plan->varying[plan->varying_count].stage = stage;
-            plan->varying[plan->varying_count++].binding = i;
-            if (binding->type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV || binding->type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
-                plan->bind_all = TRUE;
+            if (binding->type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) plan->bind_all = TRUE;
+            for (j = 0; j < plan->group_count; ++j)
+                if (plan->groups[j].stage == stage && plan->groups[j].node == binding->node) break;
+            if (j < plan->group_count) continue;
+            plan->groups[j].stage = stage;
+            plan->groups[j].node = binding->node;
+            plan->groups[j].window = binding->window;
+            plan->groups[j].key = binding->key;
+            plan->groups[j].whole = stage == D3D12_GL_STAGE_VS;
+            plan->groups[j].first_register = plan->register_count;
+            plan->register_count += binding->window;
+            ++plan->group_count;
         }
     }
+    for (j = 0; j < plan->group_count; ++j)
+    {
+        struct index_group *group = &plan->groups[j];
+        const struct d3d12_gl_general_stage *s = &pipeline->stages[group->stage];
+
+        group->first_binding = plan->varying_count;
+        for (i = 0; i < s->binding_count; ++i)
+        {
+            if (!s->bindings[i].segments || s->bindings[i].node != group->node) continue;
+            plan->varying[plan->varying_count].stage = group->stage;
+            plan->varying[plan->varying_count++].binding = i;
+        }
+        group->binding_count = plan->varying_count - group->first_binding;
+    }
+    plan->instanced = plan->instance.selector_count;
     /* Literals keep their values. */
     vkd3d_shader_evaluate_index_nodes(plan->nodes, plan->node_count, plan->values, 0);
     plan->id = InterlockedIncrement64(&next_id);
     pipeline->index = plan;
-    TRACE("Index plan %s: %u nodes, %u constant buffer words, %u bindings, %u of them vary; %u vertex and %u instance selectors.\n",
-            wine_dbgstr_longlong(plan->id), plan->node_count, plan->constant_count, binding_count, plan->varying_count,
-            plan->vertex.selector_count, plan->instance.selector_count);
+    TRACE("Index plan %s: %u nodes, %u constant buffer words, %u bindings, %u of them vary, in %u groups with %u registers; %u vertex and "
+            "%u instance selectors.\n", wine_dbgstr_longlong(plan->id), plan->node_count, plan->constant_count, binding_count,
+            plan->varying_count, plan->group_count, plan->register_count, plan->vertex.selector_count,
+            plan->instance.selector_count);
     plan = NULL;
     hr = S_OK;
 done:
@@ -567,14 +612,14 @@ done:
     return hr;
 }
 
-UINT d3d12_gl_index_value(const struct d3d12_gl_index_plan *plan, UINT node)
-{
-    return plan->values[node];
-}
-
 BOOL d3d12_gl_index_varies(const struct d3d12_gl_index_plan *plan)
 {
     return plan && plan->varying_count;
+}
+
+BOOL d3d12_gl_index_has_windows(const struct d3d12_gl_index_plan *plan)
+{
+    return plan && plan->register_count > plan->group_count;
 }
 
 BOOL d3d12_gl_index_reads_constants(const struct d3d12_gl_index_plan *plan)
@@ -650,10 +695,31 @@ static HRESULT read_constants(struct d3d12_gl_device *device, struct d3d12_gl_in
 
 /* Primitives. */
 
-/* A run of primitives, or of instances, whose selectors have the same values. */
+/* A run of primitives, or of instances, with the same tuple of selector values ("member_count" is 1). The vertices of a primitive can
+ * have other values where a vertex shader's index needs them; the tuples of all its vertices are members then, the leading one's
+ * first. */
 struct index_run
 {
-    UINT first, count;
+    UINT first, count, member, member_count;
+};
+
+/* Runs that a native draw covers: "counts" has the number of values that each group needs, "values" them, each group's at
+ * its first_register. An index outside the array has the value INDEX_NULL in a group with one register, where it needs
+ * the null descriptor, and needs nothing in a window. */
+#define INDEX_NULL (~0u)
+struct index_partition
+{
+    /* The constant buffer words and instance selectors the pieces come from. */
+    UINT *key;
+    UINT piece_count, piece_capacity;
+    struct { UINT first, count; } *pieces;
+    UINT *values;
+    BYTE *counts;
+    /* A primitive's vertices have more values for a vertex shader's index than its window. */
+    BOOL mixed;
+    /* Every group has one value, that or INDEX_NULL. */
+    BOOL narrow;
+    UINT *narrow_values;
 };
 
 struct index_dependency
@@ -678,14 +744,20 @@ struct gl_index_runs
     struct index_dependency dependencies[1 + INDEX_STREAMS];
     UINT run_count, run_capacity, selector_count;
     struct index_run *runs;
-    UINT *tuples; /* selector_count values for each run */
-    UINT primitive_count, primitive_vertices;
-    /* A vertex shader's access has different selectors at the vertices of one primitive. */
-    BOOL mixed;
+    /* Indices into the tuples. */
+    UINT member_count, member_capacity;
+    UINT *members;
+    /* The different tuples, selector_count values for each, and a hash table of them while the runs are made. */
+    UINT tuple_count, tuple_capacity, hash_size;
+    UINT *tuples, *hash;
+    /* "primitive_vertices" is for the draw's own order, 0 for strips, "list_vertices" for "indices". */
+    UINT primitive_count, primitive_vertices, list_vertices;
+    /* "indices" has the primitives in another order. */
+    BOOL reordered;
+    struct index_partition partition;
     /* Strips as lists, or lists in the order of their runs; NULL for the draw's own order. */
     ID3D11Buffer *indices;
-    DXGI_FORMAT index_format;
-    /* What the cache counts: these arrays and "indices". */
+    /* What the cache counts: these arrays, the partition's and "indices". */
     SIZE_T bytes;
 };
 
@@ -699,12 +771,25 @@ struct gl_index_cache
     UINT identity_count;
 };
 
+static void partition_cleanup(struct index_partition *partition)
+{
+    free(partition->key);
+    free(partition->pieces);
+    free(partition->values);
+    free(partition->counts);
+    free(partition->narrow_values);
+    memset(partition, 0, sizeof(*partition));
+}
+
 static void runs_destroy(struct gl_index_runs *runs)
 {
     if (!runs) return;
     if (runs->indices) ID3D11Buffer_Release(runs->indices);
     free(runs->runs);
+    free(runs->members);
     free(runs->tuples);
+    free(runs->hash);
+    partition_cleanup(&runs->partition);
     free(runs);
 }
 
@@ -747,32 +832,76 @@ static UINT key_bucket(const struct index_key *key)
     return (hash ^ (hash >> 15)) % INDEX_CACHE_BUCKETS;
 }
 
-/* Adds an element to the runs: the next primitive or instance. */
-static BOOL runs_append(struct gl_index_runs *runs, const UINT *tuple)
+static BOOL array_reserve(void **elements, UINT *capacity, UINT count, UINT size)
 {
-    UINT size = runs->selector_count * sizeof(*tuple);
-    struct index_run *new_runs;
-    UINT *new_tuples, capacity;
+    UINT new_capacity = max(*capacity, 8);
+    void *new_elements;
 
-    if (runs->run_count && !memcmp(&runs->tuples[(SIZE_T)(runs->run_count - 1) * runs->selector_count], tuple, size))
+    if (count <= *capacity) return TRUE;
+    while (new_capacity < count) new_capacity *= 2;
+    if ((SIZE_T)new_capacity > ~(SIZE_T)0 / size || !(new_elements = realloc(*elements, (SIZE_T)new_capacity * size)))
+        return FALSE;
+    *elements = new_elements;
+    *capacity = new_capacity;
+    return TRUE;
+}
+
+static UINT tuple_hash(const UINT *tuple, UINT count)
+{
+    UINT hash = 2166136261u, i;
+
+    for (i = 0; i < count; ++i) hash = (hash ^ tuple[i]) * 16777619u;
+    return hash ^ (hash >> 15);
+}
+
+/* The number of a tuple among the different ones, ~0u without memory. */
+static UINT runs_tuple(struct gl_index_runs *runs, const UINT *tuple)
+{
+    UINT size = runs->selector_count, i, j, *hash, new_size;
+
+    if (runs->tuple_count * 2 >= runs->hash_size)
     {
-        ++runs->runs[runs->run_count - 1].count;
+        new_size = max(64, runs->hash_size * 2);
+        if (!(hash = malloc((SIZE_T)new_size * sizeof(*hash)))) return ~0u;
+        memset(hash, 0xff, (SIZE_T)new_size * sizeof(*hash));
+        for (i = 0; i < runs->tuple_count; ++i)
+        {
+            for (j = tuple_hash(&runs->tuples[(SIZE_T)i * size], size) & (new_size - 1); hash[j] != ~0u;) j = (j + 1) & (new_size - 1);
+            hash[j] = i;
+        }
+        free(runs->hash);
+        runs->hash = hash;
+        runs->hash_size = new_size;
+    }
+    for (j = tuple_hash(tuple, size) & (runs->hash_size - 1); runs->hash[j] != ~0u; j = (j + 1) & (runs->hash_size - 1))
+        if (!memcmp(&runs->tuples[(SIZE_T)runs->hash[j] * size], tuple, size * sizeof(*tuple))) return runs->hash[j];
+    if (!array_reserve((void **)&runs->tuples, &runs->tuple_capacity, runs->tuple_count + 1, size * sizeof(*tuple))) return ~0u;
+    memcpy(&runs->tuples[(SIZE_T)runs->tuple_count * size], tuple, size * sizeof(*tuple));
+    runs->hash[j] = runs->tuple_count;
+    return runs->tuple_count++;
+}
+
+/* Adds an element to the runs: the next primitive or instance, with its tuples. */
+static BOOL runs_append(struct gl_index_runs *runs, const UINT *members, UINT member_count)
+{
+    struct index_run *run = runs->run_count ? &runs->runs[runs->run_count - 1] : NULL;
+
+    if (run && run->member_count == member_count
+            && !memcmp(&runs->members[run->member], members, member_count * sizeof(*members)))
+    {
+        ++run->count;
         return TRUE;
     }
-    if (runs->run_count == runs->run_capacity)
-    {
-        capacity = max(8, runs->run_capacity * 2);
-        if (!(new_runs = realloc(runs->runs, capacity * sizeof(*new_runs)))) return FALSE;
-        runs->runs = new_runs;
-        if (!(new_tuples = realloc(runs->tuples, (SIZE_T)capacity * size))) return FALSE;
-        runs->tuples = new_tuples;
-        runs->run_capacity = capacity;
-    }
-    runs->runs[runs->run_count].first = runs->run_count
-            ? runs->runs[runs->run_count - 1].first + runs->runs[runs->run_count - 1].count : 0;
-    runs->runs[runs->run_count].count = 1;
-    memcpy(&runs->tuples[(SIZE_T)runs->run_count * runs->selector_count], tuple, size);
-    ++runs->run_count;
+    if (!array_reserve((void **)&runs->runs, &runs->run_capacity, runs->run_count + 1, sizeof(*runs->runs))
+            || !array_reserve((void **)&runs->members, &runs->member_capacity, runs->member_count + member_count,
+            sizeof(*runs->members))) return FALSE;
+    run = &runs->runs[runs->run_count++];
+    run->first = runs->run_count > 1 ? run[-1].first + run[-1].count : 0;
+    run->count = 1;
+    run->member = runs->member_count;
+    run->member_count = member_count;
+    memcpy(&runs->members[run->member], members, member_count * sizeof(*members));
+    runs->member_count += member_count;
     return TRUE;
 }
 
@@ -916,51 +1045,48 @@ static void assembler_init(struct assembler *a, const struct d3d12_gl_index_draw
     a->cut_value = index_size == 2 ? 0xffff : 0xffffffff;
 }
 
-static UINT *sort_tuples;
-static UINT sort_selectors;
+static const struct gl_index_runs *sort_runs;
 
-/* Runs by their values, those with equal values in their order. The device lock guards the context. */
+/* Runs by their tuples, those with the same ones in their order. The device lock guards the context. */
 static int __cdecl run_compare(const void *a, const void *b)
 {
-    UINT x = *(const UINT *)a, y = *(const UINT *)b;
-    int order = memcmp(&sort_tuples[(SIZE_T)x * sort_selectors], &sort_tuples[(SIZE_T)y * sort_selectors],
-            sort_selectors * sizeof(UINT));
+    const struct index_run *x = &sort_runs->runs[*(const UINT *)a], *y = &sort_runs->runs[*(const UINT *)b];
+    UINT i;
 
-    if (order) return order;
+    for (i = 0; i < x->member_count && i < y->member_count; ++i)
+        if (sort_runs->members[x->member + i] != sort_runs->members[y->member + i])
+            return sort_runs->members[x->member + i] < sort_runs->members[y->member + i] ? -1 : 1;
+    if (x->member_count != y->member_count) return x->member_count < y->member_count ? -1 : 1;
     return x < y ? -1 : x > y;
 }
 
-/* Joins the runs with equal values and orders the primitives ("primitives", "size" vertices each) accordingly. */
+/* Joins the runs with the same tuples and orders the primitives ("primitives", "size" vertices each) accordingly. */
 static HRESULT runs_regroup(struct gl_index_runs *runs, UINT **primitives, UINT size)
 {
-    UINT *order, *sorted, *tuples, i, j, n = 0, first = 0;
+    UINT *order, *sorted, i, n = 0, first = 0;
     struct index_run *new_runs;
     HRESULT hr = S_OK;
 
     order = malloc(runs->run_count * sizeof(*order));
     sorted = malloc((SIZE_T)runs->primitive_count * size * sizeof(*sorted));
-    tuples = malloc((SIZE_T)runs->run_count * runs->selector_count * sizeof(*tuples));
     new_runs = malloc(runs->run_count * sizeof(*new_runs));
-    if (!order || !sorted || !tuples || !new_runs) { hr = E_OUTOFMEMORY; goto done; }
+    if (!order || !sorted || !new_runs) { hr = E_OUTOFMEMORY; goto done; }
     for (i = 0; i < runs->run_count; ++i) order[i] = i;
-    sort_tuples = runs->tuples;
-    sort_selectors = runs->selector_count;
+    sort_runs = runs;
     qsort(order, runs->run_count, sizeof(*order), run_compare);
     for (i = 0; i < runs->run_count; ++i)
     {
         const struct index_run *run = &runs->runs[order[i]];
-        const UINT *tuple = &runs->tuples[(SIZE_T)order[i] * runs->selector_count];
 
         memcpy(&sorted[(SIZE_T)first * size], &(*primitives)[(SIZE_T)run->first * size],
                 (SIZE_T)run->count * size * sizeof(*sorted));
-        if (n && !memcmp(&tuples[(SIZE_T)(n - 1) * runs->selector_count], tuple, runs->selector_count * sizeof(*tuple)))
+        if (n && new_runs[n - 1].member_count == run->member_count && !memcmp(&runs->members[new_runs[n - 1].member],
+                &runs->members[run->member], run->member_count * sizeof(*runs->members)))
             new_runs[n - 1].count += run->count;
         else
         {
-            new_runs[n].first = first;
-            new_runs[n].count = run->count;
-            for (j = 0; j < runs->selector_count; ++j) tuples[(SIZE_T)n * runs->selector_count + j] = tuple[j];
-            ++n;
+            new_runs[n] = *run;
+            new_runs[n++].first = first;
         }
         first += run->count;
     }
@@ -968,16 +1094,13 @@ static HRESULT runs_regroup(struct gl_index_runs *runs, UINT **primitives, UINT 
     *primitives = sorted;
     sorted = NULL;
     free(runs->runs);
-    free(runs->tuples);
     runs->runs = new_runs;
-    runs->tuples = tuples;
     runs->run_count = runs->run_capacity = n;
+    runs->reordered = TRUE;
     new_runs = NULL;
-    tuples = NULL;
 done:
     free(order);
     free(sorted);
-    free(tuples);
     free(new_runs);
     return hr;
 }
@@ -1037,7 +1160,7 @@ static HRESULT vertex_runs_build(struct d3d12_gl_device *device, const struct d3
     struct stream_data streams[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
     struct index_dependency dependencies[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {{0}};
     UINT stream_count = 0, index_size = 0, count = draw->count, i, k, n, position, vertices[3];
-    UINT *tuple = NULL, *other, *primitives = NULL, primitive_capacity = 0, size = 0;
+    UINT *tuple = NULL, *other, *primitives = NULL, primitive_capacity = 0, size = 0, members[3], member_count, member;
     BOOL whole = FALSE, keep = regroup || !topology_list_size(draw->topology);
     INT64 vertex, first = 0, last = -1;
     struct assembler assembler;
@@ -1099,17 +1222,21 @@ static HRESULT vertex_runs_build(struct d3d12_gl_device *device, const struct d3
     other = tuple + program->selector_count;
     while ((n = assembler_next(&assembler, vertices)))
     {
-        for (k = 0; k < (whole ? n : 1); ++k)
+        for (k = 0, member_count = 0; k < (whole ? n : 1); ++k)
         {
             UINT index = index_at(indices, index_size, vertices[k]);
 
             vertex = draw->indexed ? (INT64)index + draw->base_vertex : (INT64)draw->start + index;
             /* A vertex outside the buffers has zeros. */
             program_evaluate(program, streams, vertex < 0 ? 0 : stream_count, vertex, 0, index, k ? other : tuple);
-            for (i = 0; k && i < program->selector_count; ++i)
-                if (program->vertex_stage[i] && tuple[i] != other[i]) runs->mixed = TRUE;
+            /* The pixel shader has the leading vertex's selectors. */
+            for (i = 0; k && i < program->selector_count; ++i) if (!program->vertex_stage[i]) other[i] = tuple[i];
+            if (k && !memcmp(tuple, other, program->selector_count * sizeof(*tuple))) continue;
+            if ((member = runs_tuple(runs, k ? other : tuple)) == ~0u) { hr = E_OUTOFMEMORY; goto done; }
+            for (i = 1; i < member_count; ++i) if (members[i] == member) break;
+            if (!member_count || i == member_count) members[member_count++] = member;
         }
-        if (!runs_append(runs, tuple)) { hr = E_OUTOFMEMORY; goto done; }
+        if (!runs_append(runs, members, member_count)) { hr = E_OUTOFMEMORY; goto done; }
         if (keep)
         {
             size = n;
@@ -1130,8 +1257,7 @@ static HRESULT vertex_runs_build(struct d3d12_gl_device *device, const struct d3
     if (keep && runs->run_count > 1)
     {
         if (regroup && FAILED(hr = runs_regroup(runs, &primitives, size))) goto done;
-        runs->primitive_vertices = size;
-        runs->index_format = DXGI_FORMAT_R32_UINT;
+        runs->list_vertices = size;
         desc.ByteWidth = runs->primitive_count * size * sizeof(*primitives);
         desc.Usage = D3D11_USAGE_IMMUTABLE;
         desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
@@ -1139,7 +1265,12 @@ static HRESULT vertex_runs_build(struct d3d12_gl_device *device, const struct d3
         hr = ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, &runs->indices);
         if (SUCCEEDED(hr)) runs->bytes = desc.ByteWidth;
     }
-    runs->bytes += sizeof(*runs) + (SIZE_T)runs->run_capacity * (sizeof(*runs->runs) + runs->selector_count * sizeof(*runs->tuples));
+    runs->bytes += sizeof(*runs) + (SIZE_T)runs->run_capacity * sizeof(*runs->runs)
+            + (SIZE_T)runs->member_capacity * sizeof(*runs->members)
+            + (SIZE_T)runs->tuple_capacity * runs->selector_count * sizeof(*runs->tuples);
+    free(runs->hash);
+    runs->hash = NULL;
+    runs->hash_size = 0;
 done:
     for (i = 0; i < stream_count; ++i) free(streams[i].data);
     free(primitives);
@@ -1283,7 +1414,7 @@ static HRESULT instance_runs_get(struct d3d12_gl_device *device, const struct d3
 {
     const struct index_program *program = &pipeline->index->instance;
     struct stream_data streams[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-    UINT stream_count = 0, i, *tuple = NULL;
+    UINT stream_count = 0, i, member, *tuple = NULL;
     struct gl_index_runs *runs;
     HRESULT hr;
 
@@ -1295,7 +1426,7 @@ static HRESULT instance_runs_get(struct d3d12_gl_device *device, const struct d3
     for (i = 0; i < draw->instances; ++i)
     {
         program_evaluate(program, streams, stream_count, draw->start_instance, i, i, tuple);
-        if (!runs_append(runs, tuple)) { hr = E_OUTOFMEMORY; goto done; }
+        if ((member = runs_tuple(runs, tuple)) == ~0u || !runs_append(runs, &member, 1)) { hr = E_OUTOFMEMORY; goto done; }
     }
     draw->instance_runs = runs;
     runs = NULL;
@@ -1320,9 +1451,12 @@ static BOOL regroup_unblended(void)
 static BOOL order_free(const struct d3d12_gl_general_pipeline *pipeline, const struct d3d12_gl_index_draw *draw)
 {
     /* Primitives in another order have other IDs. */
-    if (draw->counted || pipeline->stages[D3D12_GL_STAGE_PS].offset_buffer) return FALSE;
+    if (draw->counted || pipeline->stages[D3D12_GL_STAGE_PS].offsets_system_value) return FALSE;
     return pipeline->order_free || (pipeline->unblended && regroup_unblended());
 }
+
+static HRESULT partition_get(struct d3d12_gl_device *device, const struct d3d12_gl_general_pipeline *pipeline,
+        const struct d3d12_gl_index_draw *draw, struct gl_index_runs *runs, const UINT *instance_tuple);
 
 HRESULT d3d12_gl_index_prepare(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline,
         const struct d3d12_gl_general_root *root, const struct d3d12_gl_general_arguments *arguments,
@@ -1338,12 +1472,20 @@ HRESULT d3d12_gl_index_prepare(struct d3d12_gl_device *device, struct d3d12_gl_g
     for (i = 0; i < plan->fixed_count; ++i)
     {
         binding = &pipeline->stages[plan->fixed[i].stage].bindings[plan->fixed[i].binding];
-        binding->element = d3d12_gl_general_element(pipeline, binding);
+        binding->elements[0] = d3d12_gl_general_element(binding, plan->values[binding->node]);
     }
     if (!draw || !plan->varying_count || !draw->count || !draw->instances) return S_OK;
     if (plan->vertex.selector_count
             && (hr = vertex_runs_get(device, pipeline, draw, order_free(pipeline, draw), wait)) != S_OK) return hr;
-    return plan->instance.selector_count ? instance_runs_get(device, pipeline, draw, wait) : S_OK;
+    if (plan->instance.selector_count && (hr = instance_runs_get(device, pipeline, draw, wait)) != S_OK) return hr;
+    if (pipeline->narrow && plan->vertex.selector_count && draw->vertex_runs->run_count
+            && (!draw->instance_runs || draw->instance_runs->run_count == 1))
+    {
+        if (FAILED(hr = partition_get(device, pipeline, draw, draw->vertex_runs, draw->instance_runs ? draw->instance_runs->tuples : NULL)))
+            return hr;
+        draw->narrow = draw->vertex_runs->partition.narrow;
+    }
+    return S_OK;
 }
 
 void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *draw)
@@ -1351,7 +1493,7 @@ void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *draw)
     if (!draw->vertex_runs_cached) runs_destroy(draw->vertex_runs);
     runs_destroy(draw->instance_runs);
     draw->vertex_runs = draw->instance_runs = NULL;
-    draw->vertex_runs_cached = FALSE;
+    draw->vertex_runs_cached = draw->narrow = FALSE;
 }
 
 /* Drawing. */
@@ -1387,11 +1529,202 @@ static HRESULT identity_indices(struct d3d12_gl_device *device, UINT count, ID3D
     return S_OK;
 }
 
-/* A part of a draw: primitives of instances. */
-struct index_piece
+/* The runs of a draw without vertex selectors: all primitives as one. */
+static const struct gl_index_runs *single_run(void)
 {
-    UINT first, count, first_instance, instances;
-};
+    static struct index_run run = {0, 1, 0, 1};
+    static UINT member;
+    static struct gl_index_runs runs;
+
+    runs.run_count = runs.member_count = runs.tuple_count = runs.primitive_count = 1;
+    runs.runs = &run;
+    runs.members = &member;
+    return &runs;
+}
+
+/* What a group's index needs for the value it has in the draw program: INDEX_NULL for no descriptor. */
+static UINT group_value(const struct d3d12_gl_general_pipeline *pipeline, const struct index_group *group)
+{
+    const struct d3d12_gl_index_plan *plan = pipeline->index;
+    UINT value = plan->values[group->node], i;
+
+    for (i = group->first_binding; i < group->first_binding + group->binding_count; ++i)
+        if (d3d12_gl_general_element(&pipeline->stages[plan->varying[i].stage].bindings[plan->varying[i].binding], value) != ~0u)
+            return value;
+    return INDEX_NULL;
+}
+
+/* Adds a value to the set of a group's values. FALSE if the window is full. */
+static BOOL values_add(const struct index_group *group, UINT value, UINT *values, BYTE *count)
+{
+    UINT i;
+
+    if (value == INDEX_NULL && group->window > 1) return TRUE;
+    for (i = 0; i < *count; ++i) if (values[i] == value) return TRUE;
+    if (*count == group->window) return FALSE;
+    values[(*count)++] = value;
+    return TRUE;
+}
+
+/* Adds what a run needs to the sets. FALSE if it doesn't fit; the sets are undefined then. With "leading" the vertices
+ * other than a primitive's first one need nothing. */
+static BOOL run_add(const struct d3d12_gl_index_plan *plan, const struct gl_index_runs *runs, const struct index_run *run,
+        const UINT *tuple_values, BOOL leading, UINT *values, BYTE *counts)
+{
+    UINT g, m;
+
+    for (m = 0; m < (leading ? 1 : run->member_count); ++m)
+        for (g = 0; g < plan->group_count; ++g)
+        {
+            const struct index_group *group = &plan->groups[g];
+
+            if (m && !group->whole) continue;
+            if (!values_add(group, tuple_values[(SIZE_T)runs->members[run->member + m] * plan->group_count + g],
+                    &values[group->first_register], &counts[g])) return FALSE;
+        }
+    return TRUE;
+}
+
+static void set_selectors(struct d3d12_gl_index_plan *plan, const struct index_program *program, const UINT *tuple)
+{
+    UINT i;
+
+    for (i = 0; i < program->selector_count; ++i) plan->values[program->targets[i]] = tuple[i];
+}
+
+/* The pieces of the runs for the constant buffer words, and the instance selectors, that the plan's values hold: each is as many
+ * runs as the windows have room for. */
+static HRESULT partition_build(const struct d3d12_gl_general_pipeline *pipeline, const struct gl_index_runs *runs,
+        struct index_partition *partition)
+{
+    struct d3d12_gl_index_plan *plan = pipeline->index;
+    UINT registers = plan->register_count, groups = plan->group_count, *tuple_values, *values, *new_values, i, g, capacity;
+    BYTE *counts, *new_counts;
+    HRESULT hr = E_OUTOFMEMORY;
+    BOOL leading;
+
+    tuple_values = malloc((SIZE_T)runs->tuple_count * groups * sizeof(*tuple_values));
+    values = malloc(registers * sizeof(*values));
+    counts = malloc(groups);
+    if (!tuple_values || !values || !counts || !(partition->narrow_values = realloc(partition->narrow_values,
+            max(groups, 1) * sizeof(*partition->narrow_values)))) goto done;
+    for (i = 0; i < runs->tuple_count; ++i)
+    {
+        if (runs->selector_count) set_selectors(plan, &plan->vertex, &runs->tuples[(SIZE_T)i * runs->selector_count]);
+        vkd3d_shader_evaluate_index_nodes(plan->nodes, plan->node_count, plan->values, VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS);
+        for (g = 0; g < groups; ++g) tuple_values[(SIZE_T)i * groups + g] = group_value(pipeline, &plan->groups[g]);
+    }
+
+    partition->piece_count = 0;
+    partition->mixed = FALSE;
+    partition->narrow = TRUE;
+    for (i = 0; i < runs->run_count && partition->narrow; ++i)
+    {
+        const struct index_run *run = &runs->runs[i];
+        UINT m;
+
+        for (m = 0; m < run->member_count; ++m)
+            for (g = 0; g < groups; ++g)
+            {
+                UINT value = tuple_values[(SIZE_T)runs->members[run->member + m] * groups + g];
+
+                if (m && !plan->groups[g].whole) continue;
+                if (!i && !m) partition->narrow_values[g] = value;
+                else if (partition->narrow_values[g] != value) partition->narrow = FALSE;
+            }
+    }
+    for (i = 0; i < runs->run_count; ++i)
+    {
+        const struct index_run *run = &runs->runs[i];
+        UINT last = partition->piece_count - 1;
+
+        if (partition->piece_count)
+        {
+            memcpy(values, &partition->values[(SIZE_T)last * registers], registers * sizeof(*values));
+            memcpy(counts, &partition->counts[(SIZE_T)last * groups], groups);
+            if (run_add(plan, runs, run, tuple_values, FALSE, values, counts))
+            {
+                memcpy(&partition->values[(SIZE_T)last * registers], values, registers * sizeof(*values));
+                memcpy(&partition->counts[(SIZE_T)last * groups], counts, groups);
+                partition->pieces[last].count += run->count;
+                continue;
+            }
+        }
+        memset(values, 0, registers * sizeof(*values));
+        memset(counts, 0, groups);
+        if ((leading = !run_add(plan, runs, run, tuple_values, FALSE, values, counts)))
+        {
+            partition->mixed = TRUE;
+            memset(counts, 0, groups);
+            run_add(plan, runs, run, tuple_values, TRUE, values, counts);
+        }
+        if (partition->piece_count == partition->piece_capacity)
+        {
+            capacity = max(1, partition->piece_capacity * 2);
+            if (!(new_values = realloc(partition->values, (SIZE_T)capacity * registers * sizeof(*values)))) goto done;
+            partition->values = new_values;
+            if (!(new_counts = realloc(partition->counts, (SIZE_T)capacity * groups))) goto done;
+            partition->counts = new_counts;
+            if (!array_reserve((void **)&partition->pieces, &partition->piece_capacity, capacity, sizeof(*partition->pieces)))
+                goto done;
+            partition->piece_capacity = capacity;
+        }
+        last = partition->piece_count++;
+        partition->pieces[last].first = run->first;
+        partition->pieces[last].count = run->count;
+        memcpy(&partition->values[(SIZE_T)last * registers], values, registers * sizeof(*values));
+        memcpy(&partition->counts[(SIZE_T)last * groups], counts, groups);
+    }
+    ++d3d12_gl_perf.index_partitions;
+    hr = S_OK;
+done:
+    free(tuple_values);
+    free(values);
+    free(counts);
+    return hr;
+}
+
+static SIZE_T partition_bytes(const struct d3d12_gl_index_plan *plan, const struct index_partition *partition)
+{
+    return (SIZE_T)partition->piece_capacity * (sizeof(*partition->pieces) + plan->register_count * sizeof(*partition->values)
+            + plan->group_count) + (plan->constant_count + plan->instance.selector_count) * sizeof(*partition->key);
+}
+
+/* The partition that the runs have, or a new one if the words it comes from have changed. */
+static HRESULT partition_get(struct d3d12_gl_device *device, const struct d3d12_gl_general_pipeline *pipeline,
+        const struct d3d12_gl_index_draw *draw, struct gl_index_runs *runs, const UINT *instance_tuple)
+{
+    struct d3d12_gl_index_plan *plan = pipeline->index;
+    struct index_partition *partition = &runs->partition;
+    UINT count = plan->constant_count + plan->instance.selector_count, i;
+    SIZE_T bytes = partition_bytes(plan, partition);
+    BOOL valid = !!partition->key;
+    HRESULT hr;
+
+    if (!partition->key && !(partition->key = malloc(max(count, 1) * sizeof(*partition->key)))) return E_OUTOFMEMORY;
+    for (i = 0; i < count; ++i)
+    {
+        UINT value = i < plan->constant_count ? plan->values[plan->constants[i].node] : instance_tuple[i - plan->constant_count];
+
+        if (valid && partition->key[i] == value) continue;
+        valid = FALSE;
+        partition->key[i] = value;
+    }
+    if (valid) return S_OK;
+    if (instance_tuple) set_selectors(plan, &plan->instance, instance_tuple);
+    if (FAILED(hr = partition_build(pipeline, runs, partition)))
+    {
+        partition_cleanup(partition);
+        return hr;
+    }
+    if (draw->vertex_runs_cached && runs == draw->vertex_runs)
+    {
+        if (runs->bytes == 0) runs->bytes = sizeof(*runs);
+        runs->bytes += partition_bytes(plan, partition) - bytes;
+        device->index_cache->bytes += partition_bytes(plan, partition) - bytes;
+    }
+    return S_OK;
+}
 
 struct emission
 {
@@ -1402,222 +1735,272 @@ struct emission
     struct d3d12_gl_index_draw *draw;
     struct gl_view *const *rtvs, *dsv;
     UINT rtv_count;
-    /* The primitives of the whole draw, the vertices of each, and whether the draw's indices are made here. */
-    UINT primitives, vertices;
-    BOOL indexed, own_indices;
-    struct index_piece pending;
-    BOOL have_pending, have_bound;
+    const struct gl_index_runs *runs;
+    BOOL have_bound;
+    /* An index buffer made here is set, with "vertices" for each primitive: the runs' one ("list") or 0, 1, 2... */
+    BOOL own_indices, list;
+    UINT vertices;
+    enum wined3d_format_id saved_format;
+    struct wined3d_buffer *saved_indices;
+    UINT saved_offset;
     UINT pieces;
 };
 
-static HRESULT emit_flush(struct emission *e)
+/* Sets the index buffer that parts of the draw need, if they need one. */
+static HRESULT emission_split(struct emission *e)
+{
+    static const D3D12_PRIMITIVE_TOPOLOGY lists[] = {D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+    ID3D11Buffer *indices = e->runs->indices;
+    HRESULT hr;
+
+    if (e->own_indices) return S_OK;
+    if (!indices && (e->draw->indexed || !e->pipeline->vertex_id)) return S_OK;
+    if (!indices && FAILED(hr = identity_indices(e->device, e->draw->count, &indices))) return hr;
+    if ((e->saved_indices = wined3d_device_context_get_index_buffer(e->device->wined3d_context, &e->saved_format,
+            &e->saved_offset)))
+        wined3d_buffer_incref(e->saved_indices);
+    d3d12_gl_set_index_buffer(e->device, indices, DXGI_FORMAT_R32_UINT, 0);
+    e->own_indices = TRUE;
+    if ((e->list = !!e->runs->indices))
+    {
+        e->vertices = e->runs->list_vertices;
+        d3d12_gl_set_topology(e->device, lists[e->runs->list_vertices - 1]);
+        d3d12_gl_set_strip_cut(e->device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED);
+    }
+    return S_OK;
+}
+
+static void emission_end(struct emission *e)
+{
+    if (!e->own_indices) return;
+    wined3d_device_context_set_index_buffer(e->device->wined3d_context, e->saved_indices, e->saved_format, e->saved_offset);
+    if (e->saved_indices) wined3d_buffer_decref(e->saved_indices);
+    if (!e->list) return;
+    d3d12_gl_set_topology(e->device, e->draw->topology);
+    d3d12_gl_set_strip_cut(e->device, e->pipeline->strip_cut);
+}
+
+/* Puts the values that a piece needs into the registers: those that are there stay, and the others replace the ones used
+ * longest ago. The registers a draw hasn't used are the last of a window, so that a key left there comes after the right one. */
+static HRESULT registers_set(struct emission *e, const UINT *values, const BYTE *counts)
+{
+    struct d3d12_gl_index_plan *plan = e->pipeline->index;
+    UINT g, i, j, b, best;
+    HRESULT hr;
+
+    for (g = 0; g < plan->group_count; ++g)
+    {
+        const struct index_group *group = &plan->groups[g];
+        UINT *registers = &plan->registers[group->first_register], *used = &plan->used[group->first_register];
+        UINT missing = 0;
+
+        for (i = 0; i < counts[g]; ++i)
+        {
+            for (j = 0; j < group->window; ++j) if (used[j] && registers[j] == values[group->first_register + i]) break;
+            if (j < group->window) used[j] = e->pieces;
+            else missing |= 1u << i;
+        }
+        for (i = 0; i < counts[g]; ++i)
+        {
+            UINT value = values[group->first_register + i];
+
+            if (!(missing & (1u << i))) continue;
+            for (j = 1, best = 0; j < group->window; ++j) if (used[j] < used[best]) best = j;
+            registers[best] = value;
+            used[best] = e->pieces;
+            if (group->window > 1) d3d12_gl_general_set_key(e->pipeline, group->stage, group->key + best, value);
+            for (b = group->first_binding; b < group->first_binding + group->binding_count; ++b)
+            {
+                struct d3d12_gl_general_binding *binding
+                        = &e->pipeline->stages[plan->varying[b].stage].bindings[plan->varying[b].binding];
+
+                binding->elements[best] = value == INDEX_NULL ? ~0u : d3d12_gl_general_element(binding, value);
+                if (!e->have_bound || plan->bind_all) continue;
+                ++d3d12_gl_perf.index_rebinds;
+                if (FAILED(hr = d3d12_gl_general_bind_element(e->device, e->root, e->arguments, e->pipeline, group->stage,
+                        binding, best))) return hr;
+            }
+        }
+    }
+    return S_OK;
+}
+
+/* Draws primitives "first" to "first + count - 1" of some instances. */
+static HRESULT emit_piece(struct emission *e, UINT first, UINT count, UINT first_instance, UINT instances, const UINT *values,
+        const BYTE *counts)
 {
     const struct d3d12_gl_index_draw *draw = e->draw;
     struct d3d12_gl_index_plan *plan = e->pipeline->index;
     struct d3d12_gl_general_writes writes;
-    UINT i, start, count, start_instance;
+    UINT start, vertex_count, start_instance = draw->start_instance + first_instance;
     HRESULT hr;
 
-    if (!e->have_pending) return S_OK;
-    e->have_pending = FALSE;
+    if ((count != e->runs->primitive_count || e->runs->reordered) && FAILED(hr = emission_split(e))) return hr;
     ++e->pieces;
+    if (FAILED(hr = registers_set(e, values, counts))) return hr;
+    memset(&writes, 0, sizeof(writes));
     if (!e->have_bound || plan->bind_all)
     {
-        for (i = 0; i < plan->varying_count; ++i)
-            e->pipeline->stages[plan->varying[i].stage].bindings[plan->varying[i].binding].element
-                    = plan->bound[i] = plan->pending[i];
         if (FAILED(hr = d3d12_gl_general_bind_resources(e->device, e->pipeline, e->root, e->arguments, e->rtvs, e->rtv_count,
                 e->dsv, &writes))) return hr;
         e->have_bound = TRUE;
     }
-    else
-    {
-        memset(&writes, 0, sizeof(writes));
-        for (i = 0; i < plan->varying_count; ++i)
-        {
-            if (plan->bound[i] == plan->pending[i]) continue;
-            plan->bound[i] = plan->pending[i];
-            ++d3d12_gl_perf.index_rebinds;
-            d3d12_gl_general_bind_element(e->device, e->root, e->arguments, plan->varying[i].stage,
-                    &e->pipeline->stages[plan->varying[i].stage].bindings[plan->varying[i].binding], plan->bound[i]);
-        }
-    }
-    d3d12_gl_general_set_offsets(e->device, e->pipeline, e->pending.first_instance, e->pending.first);
-    start = e->pending.first * e->vertices;
-    count = e->pending.count * e->vertices;
-    start_instance = draw->start_instance + e->pending.first_instance;
-    if (e->pending.count == e->primitives && !e->own_indices)
+    d3d12_gl_general_set_offsets(e->device, e->pipeline, first_instance, first);
+    start = first * e->vertices;
+    vertex_count = count * e->vertices;
+    if (count == e->runs->primitive_count && !e->list)
     {
         /* All of it, with the vertices a partial primitive has at its end, and strips as they are. */
         start = 0;
-        count = draw->count;
+        vertex_count = draw->count;
     }
     ++d3d12_gl_perf.native_draws;
-    d3d12_gl_perf.native_elements += (UINT64)count * e->pending.instances;
+    d3d12_gl_perf.native_elements += (UINT64)vertex_count * instances;
     if (e->own_indices)
-        d3d12_gl_draw_indexed(e->device, count, e->pending.instances, start,
+        d3d12_gl_draw_indexed(e->device, vertex_count, instances, start,
                 draw->indexed ? draw->base_vertex : (INT)draw->start, start_instance);
     else if (draw->indexed)
-        d3d12_gl_draw_indexed(e->device, count, e->pending.instances, draw->start + start,
+        d3d12_gl_draw_indexed(e->device, vertex_count, instances, draw->start + start,
                 draw->base_vertex, start_instance);
     else
-        d3d12_gl_draw(e->device, count, e->pending.instances, draw->start + start, start_instance);
+        d3d12_gl_draw(e->device, vertex_count, instances, draw->start + start, start_instance);
     d3d12_gl_general_writes_finish(e->device, &writes);
     return S_OK;
 }
 
-/* The next part in the draw's order, with the selectors' values in the plan. */
-static HRESULT emit_piece(struct emission *e, const struct index_piece *piece)
+HRESULT d3d12_gl_index_draw_narrow(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline,
+        const struct d3d12_gl_general_root *root, const struct d3d12_gl_general_arguments *arguments,
+        struct d3d12_gl_index_draw *draw, struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv)
 {
-    struct d3d12_gl_index_plan *plan = e->pipeline->index;
+    const struct index_partition *partition = &draw->vertex_runs->partition;
+    struct d3d12_gl_general_pipeline *narrow = pipeline->narrow;
+    const struct d3d12_gl_index_plan *plan = pipeline->index;
+    struct d3d12_gl_general_writes writes;
+    struct d3d12_gl_general_binding *binding;
+    UINT g, b, i;
     HRESULT hr;
-    UINT i;
 
-    vkd3d_shader_evaluate_index_nodes(plan->nodes, plan->node_count, plan->values, VKD3D_SHADER_INDEX_NODE_FLAG_INPUTS);
-    for (i = 0; i < plan->varying_count; ++i)
-        plan->elements[i] = d3d12_gl_general_element(e->pipeline,
-                &e->pipeline->stages[plan->varying[i].stage].bindings[plan->varying[i].binding]);
-    if (e->have_pending && !memcmp(plan->elements, plan->pending, plan->varying_count * sizeof(*plan->elements)))
+    /* The plans of both forms are made from the same scans: their nodes have the same numbers, and the varying bindings of a
+     * node are the group's there too. */
+    for (i = 0; i < narrow->index->fixed_count; ++i)
     {
-        struct index_piece *pending = &e->pending;
-
-        if (pending->first_instance == piece->first_instance && pending->instances == piece->instances
-                && pending->first + pending->count == piece->first)
-        {
-            pending->count += piece->count;
-            return S_OK;
-        }
-        if (!pending->first && !piece->first && pending->count == e->primitives && piece->count == e->primitives
-                && pending->first_instance + pending->instances == piece->first_instance)
-        {
-            pending->instances += piece->instances;
-            return S_OK;
-        }
+        binding = &narrow->stages[narrow->index->fixed[i].stage].bindings[narrow->index->fixed[i].binding];
+        binding->elements[0] = d3d12_gl_general_element(binding, plan->values[binding->node]);
     }
-    if (FAILED(hr = emit_flush(e))) return hr;
-    memcpy(plan->pending, plan->elements, plan->varying_count * sizeof(*plan->elements));
-    e->pending = *piece;
-    e->have_pending = TRUE;
+    for (b = 0; b < narrow->index->varying_count; ++b)
+    {
+        binding = &narrow->stages[narrow->index->varying[b].stage].bindings[narrow->index->varying[b].binding];
+        for (g = 0; g < plan->group_count; ++g)
+            if (plan->groups[g].stage == narrow->index->varying[b].stage && plan->groups[g].node == binding->node) break;
+        binding->elements[0] = g == plan->group_count || partition->narrow_values[g] == INDEX_NULL ? ~0u
+                : d3d12_gl_general_element(binding, partition->narrow_values[g]);
+    }
+    if (FAILED(hr = d3d12_gl_general_bind_resources(device, narrow, root, arguments, rtvs, rtv_count, dsv, &writes))) return hr;
+    d3d12_gl_general_set_offsets(device, narrow, 0, 0);
+    ++d3d12_gl_perf.index_draws;
+    ++d3d12_gl_perf.index_pieces;
+    ++d3d12_gl_perf.index_narrow_draws;
+    ++d3d12_gl_perf.native_draws;
+    d3d12_gl_perf.native_elements += (UINT64)draw->count * draw->instances;
+    if (draw->indexed) d3d12_gl_draw_indexed(device, draw->count, draw->instances, draw->start,
+            draw->base_vertex, draw->start_instance);
+    else d3d12_gl_draw(device, draw->count, draw->instances, draw->start, draw->start_instance);
+    d3d12_gl_general_writes_finish(device, &writes);
     return S_OK;
-}
-
-static void set_selectors(struct d3d12_gl_index_plan *plan, const struct index_program *program, const struct gl_index_runs *runs,
-        UINT run)
-{
-    UINT i;
-
-    for (i = 0; i < program->selector_count; ++i)
-        plan->values[program->targets[i]] = runs->tuples[(SIZE_T)run * program->selector_count + i];
 }
 
 HRESULT d3d12_gl_index_draw(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline,
         const struct d3d12_gl_general_root *root, const struct d3d12_gl_general_arguments *arguments,
         struct d3d12_gl_index_draw *draw, struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv)
 {
-    const struct gl_index_runs *vertex_runs = draw->vertex_runs, *instance_runs = draw->instance_runs;
-    UINT vertex_count = vertex_runs ? vertex_runs->run_count : 1, instance_count = instance_runs ? instance_runs->run_count : 1;
-    struct d3d12_gl_index_plan *plan = pipeline->index;
-    enum wined3d_format_id saved_format = WINED3DFMT_UNKNOWN;
-    struct wined3d_buffer *saved_indices = NULL;
-    UINT saved_offset = 0, i, v, instance, n;
+    struct gl_index_runs *instance_runs = draw->instance_runs, *runs = draw->vertex_runs, single;
     struct emission e = {device, pipeline, root, arguments, draw, rtvs, dsv, rtv_count};
-    ID3D11Buffer *indices = NULL;
-    BOOL restore = FALSE;
+    struct d3d12_gl_index_plan *plan = pipeline->index;
+    UINT i, g, p, first_instance = 0, instance, n, pending_first = 0, pending_count = 0, *pending = plan->set_values;
+    BOOL free_order = order_free(pipeline, draw);
+    const struct index_partition *partition;
+    BYTE *pending_counts = plan->set_counts, *counts = plan->set_counts + plan->group_count;
     static BOOL warned;
     HRESULT hr = S_OK;
 
     ++d3d12_gl_perf.index_draws;
-    if (!draw->count || !draw->instances || !vertex_count) return S_OK;
-    if (vertex_runs && vertex_runs->mixed && !warned)
+    if (!draw->count || !draw->instances || (runs && !runs->run_count)) return S_OK;
+    if (!runs)
     {
-        warned = TRUE;
-        FIXME("A vertex shader's descriptor index differs inside a primitive; its first vertex gives it.\n");
+        single = *single_run();
+        runs = &single;
     }
-    e.primitives = vertex_runs ? vertex_runs->primitive_count : 1;
-    e.vertices = vertex_runs ? vertex_runs->primitive_vertices : draw->count;
+    e.runs = runs;
+    e.vertices = runs == &single ? draw->count : runs->primitive_vertices;
+    memset(plan->used, 0, plan->register_count * sizeof(*plan->used));
+    for (g = 0; g < plan->group_count; ++g)
+        for (p = plan->groups[g].first_binding; p < plan->groups[g].first_binding + plan->groups[g].binding_count; ++p)
+            memset(pipeline->stages[plan->varying[p].stage].bindings[plan->varying[p].binding].elements, 0xff,
+                    sizeof(pipeline->stages[0].bindings[0].elements));
 
-    if (vertex_count > 1)
+    for (i = 0; i < (instance_runs ? instance_runs->run_count : 1) && SUCCEEDED(hr); ++i, first_instance += n)
     {
-        if (vertex_runs->indices) indices = vertex_runs->indices;
-        else if (!draw->indexed && pipeline->vertex_id && FAILED(hr = identity_indices(device, draw->count, &indices))) return hr;
-        if (indices)
-        {
-            static const D3D12_PRIMITIVE_TOPOLOGY lists[] = {D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_LINELIST,
-                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+        const UINT *tuple = instance_runs
+                ? &instance_runs->tuples[(SIZE_T)instance_runs->members[instance_runs->runs[i].member] * instance_runs->selector_count]
+                : NULL;
 
-            if ((saved_indices = wined3d_device_context_get_index_buffer(device->wined3d_context, &saved_format, &saved_offset)))
-                wined3d_buffer_incref(saved_indices);
-            d3d12_gl_set_index_buffer(device, indices, DXGI_FORMAT_R32_UINT, 0);
-            if (vertex_runs->indices)
+        n = instance_runs ? instance_runs->runs[i].count : draw->instances;
+        if (FAILED(hr = partition_get(device, pipeline, draw, runs, tuple))) break;
+        partition = &runs->partition;
+        if (partition->mixed && !warned)
+        {
+            warned = TRUE;
+            FIXME("A vertex shader's descriptor index has more values inside a primitive than its window of registers; "
+                    "the first vertex gives it.\n");
+        }
+        /* The instances whose values fit into the windows together are one draw. */
+        if (partition->piece_count == 1)
+        {
+            UINT *values = pending + plan->register_count;
+            BOOL fits = TRUE;
+
+            memcpy(values, pending, plan->register_count * sizeof(*values));
+            memcpy(counts, pending_counts, plan->group_count);
+            for (g = 0; g < plan->group_count && pending_count && fits; ++g)
+                for (p = 0; p < partition->counts[g] && fits; ++p)
+                    fits = values_add(&plan->groups[g], partition->values[plan->groups[g].first_register + p],
+                            &values[plan->groups[g].first_register], &counts[g]);
+            if (pending_count && fits)
             {
-                d3d12_gl_set_topology(device, lists[vertex_runs->primitive_vertices - 1]);
-                d3d12_gl_set_strip_cut(device, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED);
+                memcpy(pending, values, plan->register_count * sizeof(*values));
+                memcpy(pending_counts, counts, plan->group_count);
+                pending_count += n;
+                continue;
             }
-            e.own_indices = restore = TRUE;
+            if (pending_count) hr = emit_piece(&e, 0, runs->primitive_count, pending_first, pending_count, pending, pending_counts);
+            memcpy(pending, partition->values, plan->register_count * sizeof(*pending));
+            memcpy(pending_counts, partition->counts, plan->group_count);
+            pending_first = first_instance;
+            pending_count = n;
+            continue;
         }
+        if (pending_count) hr = emit_piece(&e, 0, runs->primitive_count, pending_first, pending_count, pending, pending_counts);
+        pending_count = 0;
+        if (n > 1 && !free_order) ++d3d12_gl_perf.index_instance_loops;
+        for (instance = 0; instance < n && SUCCEEDED(hr); instance += free_order ? n : 1)
+            for (p = 0; p < partition->piece_count && SUCCEEDED(hr); ++p)
+                hr = emit_piece(&e, partition->pieces[p].first, partition->pieces[p].count, first_instance + instance,
+                        free_order ? n : 1, &partition->values[(SIZE_T)p * plan->register_count],
+                        &partition->counts[(SIZE_T)p * plan->group_count]);
     }
+    if (pending_count && SUCCEEDED(hr))
+        hr = emit_piece(&e, 0, runs->primitive_count, pending_first, pending_count, pending, pending_counts);
+    emission_end(&e);
+    if (runs == &single) partition_cleanup(&single.partition);
 
-    if (vertex_count > 1 && draw->instances > 1 && !order_free(pipeline, draw))
-    {
-        /* Each instance in turn, all of its primitives in order. */
-        ++d3d12_gl_perf.index_instance_loops;
-        for (i = 0, instance = 0; i < instance_count && SUCCEEDED(hr); ++i)
-        {
-            n = instance_runs ? instance_runs->runs[i].count : draw->instances;
-            for (; n && SUCCEEDED(hr); --n, ++instance)
-                for (v = 0; v < vertex_count && SUCCEEDED(hr); ++v)
-                {
-                    struct index_piece piece = {vertex_runs->runs[v].first, vertex_runs->runs[v].count, instance, 1};
-
-                    if (instance_runs) set_selectors(plan, &plan->instance, instance_runs, i);
-                    set_selectors(plan, &plan->vertex, vertex_runs, v);
-                    hr = emit_piece(&e, &piece);
-                }
-        }
-    }
-    else
-    {
-        for (i = 0; i < instance_count && SUCCEEDED(hr); ++i)
-        {
-            if (instance_runs) set_selectors(plan, &plan->instance, instance_runs, i);
-            for (v = 0; v < vertex_count && SUCCEEDED(hr); ++v)
-            {
-                struct index_piece piece = {0, e.primitives, 0, draw->instances};
-
-                if (instance_runs)
-                {
-                    piece.first_instance = instance_runs->runs[i].first;
-                    piece.instances = instance_runs->runs[i].count;
-                }
-                if (vertex_runs)
-                {
-                    set_selectors(plan, &plan->vertex, vertex_runs, v);
-                    piece.first = vertex_runs->runs[v].first;
-                    piece.count = vertex_runs->runs[v].count;
-                }
-                hr = emit_piece(&e, &piece);
-            }
-        }
-    }
-    if (SUCCEEDED(hr)) hr = emit_flush(&e);
-
-    if (restore)
-    {
-        wined3d_device_context_set_index_buffer(device->wined3d_context, saved_indices, saved_format, saved_offset);
-        if (saved_indices) wined3d_buffer_decref(saved_indices);
-        if (vertex_runs->indices)
-        {
-            d3d12_gl_set_topology(device, draw->topology);
-            d3d12_gl_set_strip_cut(device, pipeline->strip_cut);
-        }
-    }
-    if (vertex_count > 1 && order_free(pipeline, draw)) ++d3d12_gl_perf.index_regrouped;
+    if (runs->reordered) ++d3d12_gl_perf.index_regrouped;
     d3d12_gl_perf.index_pieces += e.pieces;
     if (e.pieces > 1) ++d3d12_gl_perf.index_split_draws;
     if (e.pieces > d3d12_gl_perf.index_worst_pieces)
     {
         d3d12_gl_perf.index_worst_pieces = e.pieces;
-        d3d12_gl_perf.index_worst_primitives = e.primitives;
+        d3d12_gl_perf.index_worst_primitives = runs->primitive_count;
     }
     return hr;
 }
