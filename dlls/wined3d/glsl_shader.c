@@ -1277,6 +1277,17 @@ static void shader_glsl_init_uniform_block_bindings(const struct wined3d_gl_info
         block_idx = GL_EXTCALL(glGetUniformBlockIndex(program_id, name->buffer));
         GL_EXTCALL(glUniformBlockBinding(program_id, block_idx, base + i));
     }
+    /* WINESKIN: see wined3d_nvfp_anchor_slot(). */
+    for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL; ++i)
+    {
+        unsigned int slot;
+
+        if (!(reg_maps->uav_mask & ((uint64_t)1 << i)) || (slot = wined3d_nvfp_anchor_slot(gl_info, reg_maps, i)) == ~0u)
+            continue;
+        string_buffer_sprintf(name, "block_nvfp_anchor%u", i);
+        if ((block_idx = GL_EXTCALL(glGetUniformBlockIndex(program_id, name->buffer))) != GL_INVALID_INDEX)
+            GL_EXTCALL(glUniformBlockBinding(program_id, block_idx, base + slot));
+    }
     checkGLcall("glUniformBlockBinding");
     string_buffer_release(&priv->string_buffers, name);
 }
@@ -7199,14 +7210,54 @@ static unsigned int shader_glsl_find_sampler(const struct wined3d_shader_sampler
     return ~0u;
 }
 
+/* WINESKIN: the entry of ps_compile_args.nvfp_typed for a buffer view with typed stores. */
+static unsigned int shader_glsl_nvfp_typed_format(const struct wined3d_shader_reg_maps *reg_maps,
+        const struct ps_compile_args *args, unsigned int uav_idx)
+{
+    uint64_t mask = reg_maps->nvfp_typed_store_mask;
+    unsigned int rank = 0;
+
+    if (uav_idx >= MAX_UNORDERED_ACCESS_VIEWS || !(mask & ((uint64_t)1 << uav_idx)))
+        return 0xff;
+    for (mask &= ((uint64_t)1 << uav_idx) - 1; mask; mask &= mask - 1)
+        ++rank;
+    return rank < ARRAY_SIZE(args->nvfp_typed) ? args->nvfp_typed[rank] : 0xff;
+}
+
+/* The bytes of an element of such a format. */
+static unsigned int shader_glsl_nvfp_typed_bytes(unsigned int format)
+{
+    if (format & 7)
+        return 4 * (format & 7);
+    return (format >> 3) <= 9 ? 4 : (format >> 3) <= 13 ? 2 : 1;
+}
+
+static void shader_glsl_find_nvfp_typed_formats(const struct wined3d_state *state,
+        const struct wined3d_shader *shader, struct ps_compile_args *args)
+{
+    uint64_t mask = shader->reg_maps.nvfp_typed_store_mask;
+    const struct wined3d_unordered_access_view *view;
+    unsigned int i, format;
+
+    for (i = 0; mask && i < ARRAY_SIZE(args->nvfp_typed); ++i)
+    {
+        if (!(view = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][wined3d_bit_scan64(&mask)])
+                || view->resource->type != WINED3D_RTYPE_BUFFER)
+            continue;
+        format = wined3d_nvfp_typed_format(view->format);
+        args->nvfp_typed[i] = format ? format : 0xff;
+    }
+}
+
 /* WINESKIN: the number of sentinel outputs a pixel shader's buffer
  * unordered-access-view writes need on the NVIDIA fast path (one per stored
  * word or returnless atomic, two for a compare-and-store), or -1 when the
- * shader has a buffer write the fast path does not carry (a typed store, an
- * atomic that returns its result, a counter). The fast path applies to a
+ * shader has a buffer write the fast path does not carry (a typed store to a
+ * view of a format it doesn't know, an atomic that returns its result, a
+ * counter). The fast path applies to a
  * shader only when it carries all of them, so a shader never has some of its
  * writes done and others not. */
-static int shader_glsl_nvfp_count_ops(const struct wined3d_shader *shader)
+static int shader_glsl_nvfp_count_ops(const struct wined3d_shader *shader, const struct ps_compile_args *args)
 {
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
     const struct wined3d_shader_frontend *fe = shader->frontend;
@@ -7245,8 +7296,15 @@ static int shader_glsl_nvfp_count_ops(const struct wined3d_shader *shader)
         }
         else if (h == WINED3DSIH_STORE_UAV_TYPED)
         {
+            unsigned int format = shader_glsl_nvfp_typed_format(reg_maps, args, ins.dst[0].reg.idx[0].offset);
+
+            /* A word for each 32-bit channel or a packed element of four bytes, and for a smaller
+             * element an AND that clears its bits and an OR that sets them. A store without a view is none. */
             uav = &ins.dst[0].reg;
-            need = -1;
+            if (uav->idx[0].rel_addr || format == 0xff)
+                need = -1;
+            else if (format)
+                need = format & 7 ? format & 7 : shader_glsl_nvfp_typed_bytes(format) == 4 ? 1 : 2;
         }
         else if (h == WINED3DSIH_IMM_ATOMIC_ALLOC || h == WINED3DSIH_IMM_ATOMIC_CONSUME)
         {
@@ -7279,7 +7337,9 @@ static int shader_glsl_nvfp_count_ops(const struct wined3d_shader *shader)
  * WINESKIN_NV_FASTPATH_SALT=<0-15> replaces the default (a development build
  * bypasses the cache with it). */
 #define NVFP_GLSL_MAGIC 0x4e560000u
-#define NVFP_GLSL_DEFAULT_SALT 13u
+#define NVFP_GLSL_DEFAULT_SALT 15u
+/* The shader tests depth and stencil before it runs (nv_fastpath.c, NVFP_EARLY_TESTS). */
+#define NVFP_GLSL_EARLY_TESTS 0x80u
 
 static unsigned int shader_glsl_nvfp_salt(void)
 {
@@ -7326,12 +7386,17 @@ static bool shader_glsl_nvfp_buffer_uav(const struct wined3d_shader_instruction 
  * nvfp_base.w is zero (wined3d_glsl_set_nvfp_base), so this is zero at run
  * time but not a constant. */
 static void shader_glsl_nvfp_view_keep(char *out, size_t size, const struct wined3d_shader_reg_maps *reg_maps,
-        const char *prefix, unsigned int uav_idx)
+        const char *prefix, unsigned int uav_idx, bool anchored)
 {
     const char *coord = reg_maps->uav_resource_info[uav_idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D
             ? "ivec2(0)" : "0";
     const char *nvfp_prefix = shader_glsl_nvfp_prefix(reg_maps->shader_version.type);
 
+    if (anchored) /* see wined3d_nvfp_anchor_slot() */
+    {
+        snprintf(out, size, "(nvfp_anchor%u.x & (%snvfp_base[%u].w >> 31u))", uav_idx, nvfp_prefix, uav_idx);
+        return;
+    }
     switch (reg_maps->uav_resource_info[uav_idx].data_type)
     {
         case WINED3D_DATA_FLOAT:
@@ -7376,26 +7441,110 @@ static bool shader_glsl_nvfp_emit(const struct wined3d_shader_instruction *ins, 
     /* The low byte is the kind, bits 8-11 the output location carrying the
      * operation, bits 12-15 the salt (see nv_fastpath.c). */
     marker = NVFP_GLSL_MAGIC | (unsigned int)kind | (partner << 4) | (loc << 8) | ((priv->nvfp_salt & 0xfu) << 12);
+    if (ins->ctx->shader->u.ps.force_early_depth_stencil)
+        marker |= NVFP_GLSL_EARLY_TESTS;
 
-    shader_glsl_nvfp_view_keep(keep, sizeof(keep), reg_maps, prefix, uav_idx);
+    shader_glsl_nvfp_view_keep(keep, sizeof(keep), reg_maps, prefix, uav_idx,
+            wined3d_nvfp_anchor_slot(priv->gl_info, reg_maps, uav_idx) != ~0u);
 
-    /* The element index as a word index. An index outside the view gives the
-     * operation a zero high address word, which the hook skips, as D3D drops an
+    /* The element index as a word index. An index outside the view, or a view
+     * whose address is not known (its size is zero), gives the operation no
+     * marker, so the hook skips it, as D3D drops an
      * out-of-bounds unordered-access-view write; the byte offset is formed only
-     * for an in-bounds index, so it cannot overflow. */
+     * for an in-bounds index, so it cannot overflow. An address is a 64-bit
+     * number whose high word is zero below 4 GB. */
     shader_addline(buffer, "{\n");
     shader_addline(buffer, "    uint nvfp_word = (%s);\n", word_expr);
     shader_addline(buffer, "    bool nvfp_in = nvfp_word < nvfp_base[%u].z / 4u;\n", uav_idx);
     shader_addline(buffer, "    uint nvfp_lo = nvfp_base[%u].x + (nvfp_in ? nvfp_word * 4u : 0u);\n", uav_idx);
     shader_addline(buffer, "    uint nvfp_hi = nvfp_in ? nvfp_base[%u].y"
             " + (nvfp_lo < nvfp_base[%u].x ? 1u : 0u) : 0u;\n", uav_idx, uav_idx);
-    shader_addline(buffer, "    nvfp_s%u = uvec4(nvfp_lo, nvfp_hi, (%s) + %s, 0x%08xu);\n",
+    shader_addline(buffer, "    nvfp_s%u = uvec4(nvfp_lo, nvfp_hi, (%s) + %s, nvfp_in ? 0x%08xu : 0u);\n",
             loc, data_uint_expr, keep, marker);
     if (value_uint_expr)
         shader_addline(buffer, "    nvfp_s%u = uvec4(%s, 0u, 0u, 0x%08xu);\n", partner, value_uint_expr,
                 NVFP_GLSL_MAGIC | NVFP_GLSL_CSWAP_VALUE | (partner << 8) | ((priv->nvfp_salt & 0xfu) << 12));
     shader_addline(buffer, "}\n");
     return true;
+}
+
+/* WINESKIN: a typed store to a buffer view, of the format the variant is
+ * made for (ps_compile_args.nvfp_typed), as marked outputs: one for each
+ * 32-bit channel, one for a packed element of four bytes, and for a smaller
+ * element an AND that clears its bits in their word and an OR that sets them.
+ * The conversions are the translator's (nvfp_shader.c, nvfp_packed_formats[]).
+ * "index" is the element, "data" a vector of "type". An element outside the
+ * view is not stored. */
+static void shader_glsl_nvfp_emit_typed_store(const struct wined3d_shader_instruction *ins, unsigned int uav_idx,
+        const char *index, const char *data, enum wined3d_data_type data_type)
+{
+    static const char *const pack[] =
+    {
+        NULL,
+        "nvfp_pack(uvec4(clamp(nvfp_f, 0.0, 1.0) * 255.0 + 0.5), 8)",                  /* R8G8B8A8_UNORM */
+        "nvfp_pack(uvec4(ivec4(round(clamp(nvfp_f, -1.0, 1.0) * 127.0))), 8)",         /* R8G8B8A8_SNORM */
+        "nvfp_pack(nvfp_d, 8)",                                                        /* R8G8B8A8_[US]INT */
+        "packHalf2x16(nvfp_f.xy)",                                                     /* R16G16_FLOAT */
+        "nvfp_pack(uvec4(uvec2(clamp(nvfp_f.xy, 0.0, 1.0) * 65535.0 + 0.5), 0u, 0u), 16)", /* R16G16_UNORM */
+        "nvfp_pack(uvec4(uvec2(ivec2(round(clamp(nvfp_f.xy, -1.0, 1.0) * 32767.0))), 0u, 0u), 16)", /* R16G16_SNORM */
+        "nvfp_pack(uvec4(nvfp_d.xy, 0u, 0u), 16)",                                     /* R16G16_[US]INT */
+        "nvfp_pack(uvec4(clamp(nvfp_f, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5), 10)", /* R10G10B10A2_UNORM */
+        "nvfp_pack(nvfp_d, 10)",                                                       /* R10G10B10A2_UINT */
+        "packHalf2x16(vec2(nvfp_f.x, 0.0)) & 0xffffu",                                 /* R16_FLOAT */
+        "uint(clamp(nvfp_f.x, 0.0, 1.0) * 65535.0 + 0.5)",                             /* R16_UNORM */
+        "uint(int(round(clamp(nvfp_f.x, -1.0, 1.0) * 32767.0))) & 0xffffu",            /* R16_SNORM */
+        "nvfp_d.x & 0xffffu",                                                          /* R16_[US]INT */
+        "uint(clamp(nvfp_f.x, 0.0, 1.0) * 255.0 + 0.5)",                               /* R8_UNORM */
+        "uint(int(round(clamp(nvfp_f.x, -1.0, 1.0) * 127.0))) & 0xffu",                /* R8_SNORM */
+        "nvfp_d.x & 0xffu",                                                            /* R8_[US]INT */
+    };
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    unsigned int format, bytes, class, i;
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    bool real = data_type != WINED3D_DATA_INT && data_type != WINED3D_DATA_UINT;
+    char word[128], value[64];
+
+    format = shader_glsl_nvfp_typed_format(ins->ctx->reg_maps, priv->cur_ps_args, uav_idx);
+    if (!format || format == 0xff)
+        return;
+    bytes = shader_glsl_nvfp_typed_bytes(format);
+    class = format >> 3;
+
+    shader_addline(buffer, "{\n");
+    shader_addline(buffer, "    %s nvfp_v = %s(%s);\n", real ? "vec4" : data_type == WINED3D_DATA_INT ? "ivec4" : "uvec4",
+            real ? "vec4" : data_type == WINED3D_DATA_INT ? "ivec4" : "uvec4", data);
+    shader_addline(buffer, "    vec4 nvfp_f = %s;\n", real ? "nvfp_v" : data_type == WINED3D_DATA_INT
+            ? "intBitsToFloat(nvfp_v)" : "uintBitsToFloat(nvfp_v)");
+    shader_addline(buffer, "    uvec4 nvfp_d = %s;\n", real ? "floatBitsToUint(nvfp_v)" : "uvec4(nvfp_v)");
+    shader_addline(buffer, "    uint nvfp_e = uint(%s);\n", index);
+    shader_addline(buffer, "    bool nvfp_ok = nvfp_e < nvfp_base[%u].z / %uu;\n", uav_idx, bytes);
+    if (format & 7)
+    {
+        for (i = 0; i < (format & 7); ++i)
+        {
+            snprintf(word, sizeof(word), "nvfp_ok ? nvfp_e * %uu + %uu : 0xffffffffu", format & 7, i);
+            snprintf(value, sizeof(value), "nvfp_d[%u]", i);
+            shader_glsl_nvfp_emit(ins, uav_idx, word, value, NULL, NVFP_GLSL_STORE);
+        }
+    }
+    else
+    {
+        shader_addline(buffer, "    uint nvfp_p = %s;\n", pack[class]);
+        if (bytes == 4)
+        {
+            shader_glsl_nvfp_emit(ins, uav_idx, "nvfp_ok ? nvfp_e : 0xffffffffu", "nvfp_p", NULL, NVFP_GLSL_STORE);
+        }
+        else
+        {
+            shader_addline(buffer, "    uint nvfp_byte = nvfp_ok ? nvfp_e * %uu : 0u;\n", bytes);
+            shader_addline(buffer, "    uint nvfp_shift = (nvfp_byte & 3u) * 8u;\n");
+            shader_glsl_nvfp_emit(ins, uav_idx, "nvfp_ok ? nvfp_byte / 4u : 0xffffffffu",
+                    bytes == 2 ? "~(0xffffu << nvfp_shift)" : "~(0xffu << nvfp_shift)", NULL, NVFP_GLSL_AND);
+            shader_glsl_nvfp_emit(ins, uav_idx, "nvfp_ok ? nvfp_byte / 4u : 0xffffffffu",
+                    "nvfp_p << nvfp_shift", NULL, NVFP_GLSL_OR);
+        }
+    }
+    shader_addline(buffer, "}\n");
 }
 
 /* WINESKIN: a pixel shader the sentinel splice can't carry (an operation that
@@ -7679,7 +7828,7 @@ static void shader_glsl_nvfp_keep_resources(struct wined3d_string_buffer *keep,
     while (mask)
     {
         i = wined3d_bit_scan64(&mask);
-        shader_glsl_nvfp_view_keep(keep_view, sizeof(keep_view), reg_maps, prefix, i);
+        shader_glsl_nvfp_view_keep(keep_view, sizeof(keep_view), reg_maps, prefix, i, false);
         shader_addline(keep, "nvfp_keep ^= %snvfp_base[%u];\n", nvfp_prefix, i);
         shader_addline(keep, "nvfp_keep.x ^= %s;\n", keep_view);
         if (!(program->uses.texture_mask & ((uint64_t)1 << i)))
@@ -7940,7 +8089,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
         shader_addline(keep, "nvfp_keep ^= nvfp_query;\n");
         shader_addline(&prologue, "LONG TEMP NVTA;\n");
         shader_addline(&body, "BTC.U NVTK.y, NVTM.xxxx;\nADD.U NVTK.y, NVTK.yyyy, {0xffffffff, 0, 0, 0}.x;\n"
-                "SNE.U NVTK.z, @NVFPUNI:nvfp_query@.yyyy, {0, 0, 0, 0}.x;\nAND.U NVTK.z, NVTK.zzzz, NVTL.xxxx;\n"
+                "SNE.U NVTK.z, @NVFPUNI:nvfp_query@.zzzz, {0, 0, 0, 0}.x;\nAND.U NVTK.z, NVTK.zzzz, NVTL.xxxx;\n"
                 "PK64.U NVTA.x, @NVFPUNI:nvfp_query@;\nMOV.U.CC NVTK.w, NVTK.zzzz;\nIF NE.w;\n"
                 "ATOM.ADD.U32 NVTK.x, NVTK.yyyy, NVTA.x;\nENDIF;\n");
     }
@@ -9424,11 +9573,14 @@ static void shader_glsl_store_uav(const struct wined3d_shader_instruction *ins)
                 image_coord_param.param_str, image_data_param.param_str);
         return;
     }
-    /* WINESKIN: a typed store's element is a texel of the view's format, whose
-     * size is not known when the shader is built, so the fast path (which
-     * addresses 32-bit words) is not taken for it; a raw or structured store,
-     * whose address is a byte offset, is (shader_glsl_store_raw_structured).
-     * The data goes in as a vector of the view's type: the shader bytecode
+    /* WINESKIN */
+    if (shader_glsl_nvfp_buffer_uav(ins, uav_idx))
+    {
+        shader_glsl_nvfp_emit_typed_store(ins, uav_idx, image_coord_param.param_str,
+                image_data_param.param_str, data_type);
+        return;
+    }
+    /* The data goes in as a vector of the view's type: the shader bytecode
      * may give a typed store a scalar immediate, which the vector constructor
      * replicates. */
     data_vector = data_type == WINED3D_DATA_INT ? "ivec4" : data_type == WINED3D_DATA_UINT ? "uvec4" : "vec4";
@@ -11984,7 +12136,8 @@ static void shader_glsl_generate_ps_epilogue(const struct wined3d_gl_info *gl_in
     if (args->forced_samples && priv && priv->nvfp_query)
         shader_addline(buffer, "nvfp_s%u = uvec4(nvfp_query.x, nvfp_query.y, (wined3d_tir_mask != 0u ? "
                 "uint(bitCount(wined3d_tir_mask)) - 1u : 0u) + (texelFetch(nvfp_query_counter, 0).x "
-                "& (nvfp_query.w >> 31u)), 0x%08xu);\n", priv->nvfp_query_loc, priv->nvfp_query_marker);
+                "& (nvfp_query.w >> 31u)), nvfp_query.z != 0u ? 0x%08xu : 0u);\n",
+                priv->nvfp_query_loc, priv->nvfp_query_marker);
 
     /* WINESKIN: see shader_glsl_generate_tir_coverage(). */
     if (args->forced_samples)
@@ -12289,6 +12442,7 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         {
             const struct wined3d_shader_signature *os = &shader->output_signature;
             uint32_t used_mask = 0;
+            bool unbound_view = false; /* a buffer view that nothing keeps in the draw's submission */
             unsigned int count;
             int ops;
 
@@ -12309,6 +12463,19 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
              * (cb_uniforms_gl.c, wined3d_shader_cb_is_uniform()). */
             if (reg_maps->uav_mask)
                 shader_addline(buffer, "uniform uvec4 nvfp_base[%u];\n", wined3d_bit_span64(reg_maps->uav_mask));
+            for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
+            {
+                if (!(reg_maps->uav_mask & ((uint64_t)1 << i)) || reg_maps->uav_resource_info[i].type != WINED3D_SHADER_RESOURCE_BUFFER)
+                    continue;
+                if (wined3d_nvfp_anchor_slot(gl_info, reg_maps, i) != ~0u)
+                    shader_addline(buffer, "layout(std140) uniform block_nvfp_anchor%u { uvec4 nvfp_anchor%u; };\n", i, i);
+                else if (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, i) == ~0u)
+                    unbound_view = true;
+            }
+            if (reg_maps->nvfp_typed_store_mask) /* see shader_glsl_nvfp_emit_typed_store() */
+                shader_addline(buffer, "uint nvfp_pack(uvec4 v, uint bits)\n{\n"
+                        "    v &= (1u << bits) - 1u;\n"
+                        "    return v.x | v.y << bits | (bits == 16u ? 0u : v.z << (2u * bits) | v.w << (3u * bits));\n}\n");
             for (i = 0; i < count; ++i)
             {
                 if (used_mask & (1u << i))
@@ -12328,13 +12495,13 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
                         | (shader_glsl_nvfp_salt() << 12);
                 shader_addline(buffer, "uniform uvec4 nvfp_query;\nuniform usamplerBuffer nvfp_query_counter;\n");
             }
-            ops = shader_glsl_nvfp_count_ops(shader);
+            ops = shader_glsl_nvfp_count_ops(shader, args);
             /* At a forced sample count the splice's accesses would happen in
              * pixels without coverage too, which the shader discards only at
              * its end (shader_glsl_generate_ps_epilogue()); there the
              * translator carries them, or nothing does. */
             priv_ctx.nvfp = !reg_maps->nvfp_flow_unsafe && ops > 0 && (unsigned int)ops <= priv_ctx.nvfp_loc_count
-                    && !args->forced_samples;
+                    && !args->forced_samples && !unbound_view;
             TRACE_(d3d_nvfp)("pixel shader %p: %d buffer write(s) for %u output(s), fast path %s.\n",
                     shader, ops, priv_ctx.nvfp_loc_count, priv_ctx.nvfp ? "on" : "off");
             if (has_fastpath_uav && !priv_ctx.nvfp && priv_ctx.nvfp_loc_count && wined3d_glsl_nvfp_translate_enabled()
@@ -16191,6 +16358,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         ps_compile_args.pool_mask = context_gl->ps_pool_mask; /* WINESKIN: texture_pool_gl.c */
         ps_compile_args.nvfp_shadow_mask = context_gl->ps_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
         ps_compile_args.nvfp_query = context_gl->nvfp_query; /* WINESKIN */
+        if (gl_info->nv_fastpath) /* WINESKIN */
+            shader_glsl_find_nvfp_typed_formats(state, pshader, &ps_compile_args);
         ps_id = find_glsl_fragment_shader(context_gl, priv, pshader, &ps_compile_args);
         ps_list = &pshader->linked_programs;
     }
@@ -16768,9 +16937,8 @@ void wined3d_glsl_set_layer_pass(struct wined3d_context_gl *context_gl, int laye
  * of the draw's pixel shader, for the address arithmetic of its stores and
  * atomics (shader_glsl_nvfp_emit(), nvfp_shader.c). All of a draw's bases are
  * cleared before the views are bound, so a view that is not bound or whose
- * address does not resolve has size zero and a zero high word: a translated
- * shader accesses nothing outside a view's size, and the splice skips a zero
- * high word. */
+ * address does not resolve has size zero: neither a translated shader nor the
+ * splice's GLSL (shader_glsl_nvfp_emit()) accesses anything outside a view's size. */
 void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl)
 {
     unsigned int i, k;
@@ -16907,7 +17075,7 @@ void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const
             && gl_info->gl_ops.ext.p_glProgramUniform4uiv)
     {
         UINT64 va = context_gl->active_occlusion_query->nvfp_counter.va;
-        GLuint value[4] = {(GLuint)va, (GLuint)(va >> 32), 0, 0};
+        GLuint value[4] = {(GLuint)va, (GLuint)(va >> 32), !!va, 0};
 
         GL_EXTCALL(glProgramUniform4uiv(program->id, program->nvfp_query_location, 1, value));
         wined3d_context_gl_bind_nvfp_query(context_gl, state->shader[WINED3D_SHADER_TYPE_PIXEL]);

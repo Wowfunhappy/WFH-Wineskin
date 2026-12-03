@@ -1183,7 +1183,8 @@ static const struct
 nvfp_packed_formats[] =
 {
     {1, 4, "PK4UB NVT5.x, NVT4;\n"},                                        /* R8G8B8A8_UNORM */
-    {2, 4, "PK4B NVT5.x, NVT4;\n"},                                         /* R8G8B8A8_SNORM */
+    /* PK4B packs -1 to 1 as 1 to 255 (the two's complement number plus 128). */
+    {2, 4, "PK4B NVT5.x, NVT4;\nXOR.U NVT5.x, NVT5.x, {2155905152, 0, 0, 0}.x;\n"}, /* R8G8B8A8_SNORM */
     {3, 4, "AND.U NVT8, NVT4, {255, 255, 255, 255};\nSHL.U NVT8.y, NVT8.y, {8, 0, 0, 0}.x;\n"
            "SHL.U NVT8.z, NVT8.z, {16, 0, 0, 0}.x;\nSHL.U NVT8.w, NVT8.w, {24, 0, 0, 0}.x;\n"
            "OR.U NVT5.x, NVT8.x, NVT8.y;\nOR.U NVT5.x, NVT5.x, NVT8.z;\nOR.U NVT5.x, NVT5.x, NVT8.w;\n"}, /* R8G8B8A8_[US]INT */
@@ -1208,7 +1209,7 @@ nvfp_packed_formats[] =
             "MUL.F NVT8.x, NVT8.x, {32767, 0, 0, 0}.x;\nROUND.F NVT8.x, NVT8.x;\nTRUNC.S NVT5.x, NVT8.x;\n"}, /* R16_SNORM */
     {13, 2, "MOV.U NVT5.x, NVT4.x;\n"},                                     /* R16_[US]INT */
     {14, 1, "PK4UB NVT5.x, NVT4;\n"},                                       /* R8_UNORM */
-    {15, 1, "PK4B NVT5.x, NVT4;\n"},                                        /* R8_SNORM */
+    {15, 1, "PK4B NVT5.x, NVT4;\nXOR.U NVT5.x, NVT5.x, {128, 0, 0, 0}.x;\n"}, /* R8_SNORM */
     {16, 1, "MOV.U NVT5.x, NVT4.x;\n"},                                     /* R8_[US]INT */
 };
 

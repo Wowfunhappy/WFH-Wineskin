@@ -1224,6 +1224,8 @@ struct wined3d_shader_reg_maps
      * stores and atomics, which the NVIDIA fast path's translator reaches
      * through linear shadows (view.c, nvfp_prepare_texture_shadow()). */
     uint64_t nvfp_texture_uav_mask;
+    /* WINESKIN: the buffer views the shader has typed stores to (ps_compile_args.nvfp_typed). */
+    uint64_t nvfp_typed_store_mask;
     uint32_t uav_store_layers;
 
     DWORD clip_distance_mask : 8;                   /* WINED3D_MAX_CLIP_DISTANCES, 8 */
@@ -1577,6 +1579,8 @@ enum wined3d_shader_tex_types
 /* WINESKIN: see wined3d_shader_get_sampler_aliases(). */
 #define WINED3D_MAX_SAMPLER_ALIASES 32
 
+#define WINED3D_MAX_NVFP_TYPED 8 /* WINESKIN: see ps_compile_args.nvfp_typed */
+
 struct ps_compile_args
 {
     struct color_fixup_desc     color_fixup[WINED3D_MAX_FRAGMENT_SAMPLERS];
@@ -1625,6 +1629,10 @@ struct ps_compile_args
      * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). At an offset of 88 bytes, so that the
      * structure has no padding: variants are compared whole (memcmp()). */
     uint64_t nvfp_shadow_mask;
+    /* WINESKIN: the formats of the buffer views in reg_maps.nvfp_typed_store_mask, in its order, as
+     * wined3d_nvfp_typed_format() gives them; 0 where no view is bound and 0xff for another format. The
+     * NVIDIA fast path's splice carries the typed stores by them (shader_glsl_nvfp_count_ops()). */
+    uint8_t nvfp_typed[WINED3D_MAX_NVFP_TYPED];
 };
 
 enum fog_src_type
@@ -4956,6 +4964,7 @@ struct wined3d_format
 };
 
 bool wined3d_format_id_is_srgb(enum wined3d_format_id format_id); /* WINESKIN */
+unsigned int wined3d_nvfp_typed_format(const struct wined3d_format *format); /* WINESKIN */
 const struct wined3d_format *wined3d_get_format(const struct wined3d_adapter *adapter,
         enum wined3d_format_id format_id, unsigned int bind_flags);
 /* WINESKIN: see typeless_unorm_formats in utils.c. */

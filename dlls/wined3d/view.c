@@ -1755,6 +1755,17 @@ static unsigned int nvfp_packed_format_class(enum wined3d_format_id id)
     }
 }
 
+/* WINESKIN: the format of a typed buffer view for the NVIDIA fast path: the number of its channels in bits
+ * 0-2 when they have 32 bits, the class of a packed format in bits 3-7 (nvfp_packed_format_class()); 0 for
+ * any other format. */
+unsigned int wined3d_nvfp_typed_format(const struct wined3d_format *format)
+{
+    if (format->component_count >= 1 && format->component_count <= 4
+            && format->byte_count == 4 * format->component_count && format->red_size == 32)
+        return format->component_count;
+    return nvfp_packed_format_class(format->id) << 3;
+}
+
 /* WINESKIN: only a translated shader reads view counters, so their
  * buffers are bound for the draw only while the translator is on. */
 static bool nvfp_counters_enabled(void)
@@ -2080,9 +2091,7 @@ static bool nvfp_make_resident(struct wined3d_context_gl *context_gl, struct win
  * (wined3d_occlusion_query_ops_poll()). The counter is a word of a small
  * buffer, which the pixel shader reads as a buffer texture so that it is
  * resident for the draw; a freed query's counter goes to the next query of the
- * context. Returns whether the query has a counter, with an address above
- * 4 GB (the splice skips an operation with a zero high address word,
- * nv_fastpath.c). Context activation is done by the caller. */
+ * context. Returns whether the query has a counter. Context activation is done by the caller. */
 bool wined3d_context_gl_prepare_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq)
 {
     static const uint32_t zero[4];
@@ -2114,7 +2123,7 @@ bool wined3d_context_gl_prepare_nvfp_query(struct wined3d_context_gl *context_gl
     GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 4));
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
     gl_info->gl_ops.gl.p_glFinish();
-    if (!wined3d_nv_fastpath_buffer_va(&counter->va, &size) || !(counter->va >> 32) || size < 4)
+    if (!wined3d_nv_fastpath_buffer_va(&counter->va, &size) || !counter->va || size < 4)
     {
         TRACE_(d3d_nvfp)("query %p: counter bo %u has address %#llx size %#llx.\n", oq, counter->bo,
                 (unsigned long long)counter->va, (unsigned long long)size);
@@ -2202,6 +2211,107 @@ void wined3d_context_gl_bind_nvfp_query(struct wined3d_context_gl *context_gl, c
     checkGLcall("bind NVIDIA fast-path query counter");
 }
 
+/* WINESKIN: the NVIDIA fast path's base of buffer view "i" of a graphics stage, if "base_mask" has it
+ * (wined3d_glsl_set_nvfp_base()). Returns the buffer's OpenGL buffer object, or NULL if the buffer has none. */
+static struct wined3d_bo_gl *nvfp_set_buffer_view_base(struct wined3d_context_gl *context_gl,
+        struct wined3d_unordered_access_view_gl *view_gl, unsigned int i, uint64_t base_mask)
+{
+    struct wined3d_buffer *buffer = buffer_from_resource(view_gl->v.resource);
+    struct wined3d_bo_gl *bo_gl;
+    unsigned int view_offset, view_size, total_offset;
+    UINT64 va = 0, size = 0;
+
+    /* The address a store or atomic targets is the OpenGL buffer's own
+     * address plus where the view starts in it: the suballocation offset
+     * plus the view's byte offset, matching the buffer texture's range
+     * (create_buffer_texture). The size bounds the address to the view. */
+    if (!buffer->buffer_object)
+        return NULL;
+    bo_gl = wined3d_bo_gl(buffer->buffer_object);
+    get_buffer_view_range(buffer, &view_gl->v.desc, view_gl->v.format, &view_offset, &view_size);
+    total_offset = view_offset + bo_gl->b.buffer_offset;
+    if ((base_mask & ((uint64_t)1 << i)) && !bo_gl->nvfp_resident)
+        nvfp_make_resident(context_gl, bo_gl);
+    wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, bo_gl->id);
+    if ((base_mask & ((uint64_t)1 << i)) && wined3d_nv_fastpath_buffer_va(&va, &size) && total_offset < size)
+    {
+        wined3d_glsl_set_nvfp_base(context_gl, i, va + total_offset,
+                min((UINT64)view_size, size - total_offset), wined3d_nvfp_typed_format(view_gl->v.format));
+        wined3d_context_gl_reference_nvfp_bo(context_gl, bo_gl);
+    }
+    TRACE_(d3d_nvfp)("uav %u: bo %u offset %#x size %#x -> va %#llx resource size %#llx.\n",
+            i, bo_gl->id, total_offset, view_size, (unsigned long long)va, (unsigned long long)size);
+
+    return bo_gl;
+}
+
+/* WINESKIN: the uniform block slot of the pixel stage that keeps buffer view "idx" in a draw's submission
+ * for the NVIDIA fast path, when the shader's samplers leave no texture unit for the view. A buffer that a
+ * shader reads as a uniform block is part of the submission as one it reads as a buffer texture is. The
+ * views take the highest slots the shader has no constant buffer block in (a constant buffer whose
+ * values are uniforms, wined3d_shader_cb_is_uniform(), has none). ~0u when the view has a texture unit, isn't
+ * a pixel shader's buffer view, or no slot is left. */
+unsigned int wined3d_nvfp_anchor_slot(const struct wined3d_gl_info *gl_info,
+        const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    unsigned int base, count, slot, rank = 0, i;
+
+    if (!gl_info->nv_fastpath || reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL
+            || idx >= MAX_UNORDERED_ACCESS_VIEWS || !(reg_maps->uav_mask & ((uint64_t)1 << idx))
+            || reg_maps->uav_resource_info[idx].type != WINED3D_SHADER_RESOURCE_BUFFER
+            || wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, idx) != ~0u)
+        return ~0u;
+
+    for (i = 0; i < idx; ++i)
+    {
+        if ((reg_maps->uav_mask & ((uint64_t)1 << i))
+                && reg_maps->uav_resource_info[i].type == WINED3D_SHADER_RESOURCE_BUFFER
+                && wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, i) == ~0u)
+            ++rank;
+    }
+    wined3d_gl_limits_get_uniform_block_range(&gl_info->limits, WINED3D_SHADER_TYPE_PIXEL, &base, &count);
+    for (slot = min(count, WINED3D_MAX_CBS); slot--;)
+    {
+        if (reg_maps->cb_sizes[slot] && !wined3d_shader_cb_is_uniform(gl_info, reg_maps, slot))
+            continue;
+        if (!rank--)
+            return slot;
+    }
+    return ~0u;
+}
+
+/* WINESKIN: the constant buffers of the slots that held a view's buffer for an earlier draw and not for
+ * this one. Context activation is done by the caller. */
+void wined3d_context_gl_restore_nvfp_anchors(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    uint32_t mask = context_gl->nvfp_anchor_slots & ~context_gl->nvfp_anchor_draw;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int base, count, slot;
+
+    wined3d_gl_limits_get_uniform_block_range(&gl_info->limits, WINED3D_SHADER_TYPE_PIXEL, &base, &count);
+    context_gl->nvfp_anchor_slots &= context_gl->nvfp_anchor_draw;
+    while (mask)
+    {
+        const struct wined3d_constant_buffer_state *buffer_state;
+
+        slot = wined3d_bit_scan(&mask);
+        buffer_state = &state->cb[WINED3D_SHADER_TYPE_PIXEL][slot];
+        if (buffer_state->buffer && buffer_state->buffer->buffer_object)
+        {
+            struct wined3d_bo_gl *bo_gl = wined3d_bo_gl(buffer_state->buffer->buffer_object);
+
+            GL_EXTCALL(glBindBufferRange(GL_UNIFORM_BUFFER, base + slot, bo_gl->id,
+                    bo_gl->b.buffer_offset + buffer_state->offset,
+                    min(buffer_state->size, buffer_state->buffer->resource.size - buffer_state->offset)));
+        }
+        else
+        {
+            GL_EXTCALL(glBindBufferBase(GL_UNIFORM_BUFFER, base + slot, 0));
+        }
+    }
+    checkGLcall("restore constant buffers");
+}
+
 /* WINESKIN: binds the unordered access views a shader reads to their texture
  * units (shader_glsl_declare_image_emulation). A view of the first level and
  * all layers of a texture is that texture; another view has a texture of its
@@ -2226,7 +2336,22 @@ static void wined3d_context_gl_bind_shader_uav_textures(struct wined3d_context_g
             continue;
         if ((unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, &shader->reg_maps, i)) == ~0u)
         {
-            WARN("No texture unit for unordered access view %u.\n", i);
+            unsigned int slot = wined3d_nvfp_anchor_slot(gl_info, &shader->reg_maps, i), base, count;
+            struct wined3d_bo_gl *bo_gl;
+
+            if (slot == ~0u || views[i]->resource->type != WINED3D_RTYPE_BUFFER)
+            {
+                WARN("No texture unit for unordered access view %u.\n", i);
+                continue;
+            }
+            if (!(bo_gl = nvfp_set_buffer_view_base(context_gl, wined3d_unordered_access_view_gl(views[i]), i, base_mask)))
+                continue;
+            wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, 0);
+            wined3d_gl_limits_get_uniform_block_range(&gl_info->limits, WINED3D_SHADER_TYPE_PIXEL, &base, &count);
+            GL_EXTCALL(glBindBufferRange(GL_UNIFORM_BUFFER, base + slot, bo_gl->id, 0, min(bo_gl->size, 16)));
+            checkGLcall("bind a view's buffer as a uniform block");
+            context_gl->nvfp_anchor_slots |= 1u << slot;
+            context_gl->nvfp_anchor_draw |= 1u << slot;
             continue;
         }
 
@@ -2252,42 +2377,10 @@ static void wined3d_context_gl_bind_shader_uav_textures(struct wined3d_context_g
         if (gl_info->nv_fastpath && shader->reg_maps.shader_version.type != WINED3D_SHADER_TYPE_COMPUTE
                 && view_gl->v.resource->type == WINED3D_RTYPE_BUFFER)
         {
-            struct wined3d_buffer *buffer = buffer_from_resource(view_gl->v.resource);
-            struct wined3d_bo_gl *bo_gl;
-            unsigned int view_offset, view_size, total_offset;
             UINT64 va = 0, size = 0;
 
-            /* The address a store or atomic targets is the OpenGL buffer's own
-             * address plus where the view starts in it: the suballocation offset
-             * plus the view's byte offset, matching the buffer texture's range
-             * (create_buffer_texture). The size bounds the address to the view. */
-            if (!buffer->buffer_object)
+            if (!nvfp_set_buffer_view_base(context_gl, view_gl, i, base_mask))
                 continue;
-            bo_gl = wined3d_bo_gl(buffer->buffer_object);
-            get_buffer_view_range(buffer, &view_gl->v.desc, view_gl->v.format, &view_offset, &view_size);
-            total_offset = view_offset + bo_gl->b.buffer_offset;
-            if ((base_mask & ((uint64_t)1 << i)) && !bo_gl->nvfp_resident)
-                nvfp_make_resident(context_gl, bo_gl);
-            wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, bo_gl->id);
-            if ((base_mask & ((uint64_t)1 << i)) && wined3d_nv_fastpath_buffer_va(&va, &size) && total_offset < size)
-            {
-                const struct wined3d_format *format = view_gl->v.format;
-                unsigned int channels = 0;
-
-                /* A typed view's format: the number of its channels if they
-                 * are 32-bit, or the class of a packed format in bits 3-7
-                 * (nvfp_shader.c, nvfp_packed_formats[]). */
-                if (format->component_count >= 1 && format->component_count <= 4
-                        && format->byte_count == 4 * format->component_count && format->red_size == 32)
-                    channels = format->component_count;
-                else
-                    channels = nvfp_packed_format_class(format->id) << 3;
-                wined3d_glsl_set_nvfp_base(context_gl, i, va + total_offset,
-                        min((UINT64)view_size, size - total_offset), channels);
-                wined3d_context_gl_reference_nvfp_bo(context_gl, bo_gl);
-            }
-            TRACE_(d3d_nvfp)("uav %u: bo %u offset %#x size %#x -> va %#llx resource size %#llx.\n",
-                    i, bo_gl->id, total_offset, view_size, (unsigned long long)va, (unsigned long long)size);
 
             /* The view's counter, for a translated shader's
              * imm_atomic_alloc/consume: its 32-bit word in the counter buffer,
@@ -2305,7 +2398,6 @@ static void wined3d_context_gl_bind_shader_uav_textures(struct wined3d_context_g
                 if ((base_mask & ((uint64_t)1 << i)) && !view_gl->counter_bo.nvfp_resident)
                     nvfp_make_resident(context_gl, &view_gl->counter_bo);
                 wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->counter_bo.id);
-                va = size = 0;
                 if ((base_mask & ((uint64_t)1 << i)) && wined3d_nv_fastpath_buffer_va(&va, &size) && va
                         && view_gl->counter_bo.b.buffer_offset + 4 <= size)
                 {
@@ -2337,8 +2429,8 @@ void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_conte
  * stage shares, to the texture units of each stage that reads them
  * (wined3d_context_gl_bind_shader_uav_textures()). The NVIDIA fast path's
  * base of a view (and of its counter) is resolved only where every stage that
- * declares the view has a unit for it, so each stage that reaches the view's
- * memory keeps it resident. */
+ * declares the view has a unit or a uniform block slot (wined3d_nvfp_anchor_slot())
+ * for it, so each stage that reaches the view's memory keeps it resident. */
 void wined3d_context_gl_bind_graphics_uav_textures(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state)
 {
@@ -2357,7 +2449,8 @@ void wined3d_context_gl_bind_graphics_uav_textures(struct wined3d_context_gl *co
         while (mask)
         {
             i = wined3d_bit_scan64(&mask);
-            if (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, &state->shader[type]->reg_maps, i) == ~0u)
+            if (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, &state->shader[type]->reg_maps, i) == ~0u
+                    && wined3d_nvfp_anchor_slot(gl_info, &state->shader[type]->reg_maps, i) == ~0u)
                 base_mask &= ~((uint64_t)1 << i);
         }
     }

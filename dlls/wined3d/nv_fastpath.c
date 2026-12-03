@@ -26,7 +26,7 @@
  *
  * The target GPU address is the unordered access view's buffer base (a uniform
  * wined3d sets per draw, nv_fastpath_buffer_va()) plus a byte offset the shader
- * computes. The shader gives the operation a zero high address word, which
+ * computes. The shader gives the operation no marker, which
  * skips it, unless the offset lies inside the view, so an operation never
  * addresses memory outside a buffer wined3d owns.
  *
@@ -102,7 +102,8 @@ static const uint64_t *(*p_IOAccelResourceGetClientSharedPrivate)(void *resource
 
 /* The marker in a sentinel output's .w component: the high 16 bits identify the
  * fast path; bits 0-3 are the operation kind, bits 4-7 a partner output's
- * location (for an operation with two data values), bits 8-11 the output
+ * location (for an operation with two data values), bit 7 (no location needs
+ * it) says that the shader tests depth and stencil before it runs, bits 8-11 the output
  * location that carries the operation, and bits 12-15 a salt the hook ignores
  * (it only changes the driver-generated text so a development build can miss
  * the driver's program cache). The location is in the marker because the
@@ -111,6 +112,8 @@ static const uint64_t *(*p_IOAccelResourceGetClientSharedPrivate)(void *resource
 #define NVFP_MAGIC_MASK    0xffff0000u
 #define NVFP_KIND_MASK     0x0000000fu
 #define NVFP_PARTNER_SHIFT 4
+#define NVFP_PARTNER_MASK  0x7u
+#define NVFP_EARLY_TESTS   0x80u
 #define NVFP_LOC_SHIFT     8
 #define NVFP_LOC_MASK      0xfu
 
@@ -636,8 +639,8 @@ static int nvfp_is_declaration(const char *line, int *depth)
 {
     static const char *const keywords[] =
     {
-        "!!", "#", "OPTION", "PARAM", "ATTRIB", "TEMP", "LONG TEMP", "SHORT TEMP",
-        "OUTPUT", "TEXTURE", "ALIAS", "IMAGE", "STORAGE", "BUFFER",
+        "!!", "#", "OPTION", "PARAM", "ATTRIB", "TEMP", "LONG ", "SHORT ", "ADDRESS ",
+        "OUTPUT", "TEXTURE", "ALIAS", "IMAGE", "STORAGE", "BUFFER", "CBUFFER", "SHARED", "SUBROUTINE",
     };
     const char *c;
     int decl = *depth > 0;
@@ -714,7 +717,7 @@ static int nvfp_find_ops(const char *text, struct nvfp_op *ops)
                 return -1;
             ops[count].loc = loc;
             ops[count].kind = kind;
-            ops[count].partner = (v >> NVFP_PARTNER_SHIFT) & NVFP_LOC_MASK;
+            ops[count].partner = (v >> NVFP_PARTNER_SHIFT) & NVFP_PARTNER_MASK;
             ops[count].marker = (unsigned int)v;
             ops[count].have = 0;
             ++count;
@@ -745,13 +748,14 @@ static int nvfp_find_ops(const char *text, struct nvfp_op *ops)
  * temporary NVO<n> instead, so the address (x, y), data (z) and marker (w)
  * are captured however the compiler builds the output. The temporaries start
  * zeroed. At the end, an operation runs only if its captured marker is exactly
- * its own and its high address word is not zero: an operation the program does
+ * its own: an operation the program does
  * not reach (an untaken branch) keeps a zero marker and is skipped, and the
- * shader gives an operation outside its view a zero high word. */
+ * shader gives an operation outside its view a zero marker. */
 static char *nvfp_splice(const char *text)
 {
     struct nvfp_op ops[NVFP_MAX_OPS];
     int op_count, i, injected = 0, zeroed = 0, depth = 0;
+    unsigned int early = 0;
     const char *p;
     char *out;
     size_t cap, len = 0;
@@ -760,6 +764,20 @@ static char *nvfp_splice(const char *text)
         return NULL;
     if ((op_count = nvfp_find_ops(text, ops)) <= 0)
         return NULL;
+    /* wined3d gives a shader's operations ascending locations in their order. */
+    for (i = 1; i < op_count; ++i)
+    {
+        struct nvfp_op op = ops[i];
+        int j;
+
+        for (j = i; j && ops[j - 1].loc > op.loc; --j)
+            ops[j] = ops[j - 1];
+        ops[j] = op;
+    }
+    for (i = 0; i < op_count; ++i)
+        early |= ops[i].marker & NVFP_EARLY_TESTS;
+    if (strstr(text, "NV_early_fragment_tests"))
+        early = 0;
 
     cap = strlen(text) + 4096 + (size_t)op_count * 640;
     if (!(out = malloc(cap)))
@@ -780,6 +798,15 @@ static char *nvfp_splice(const char *text)
         }
         memcpy(line, p, linelen);
         line[linelen] = 0;
+
+        if (early && p == text)
+        {
+            len += snprintf(out + len, cap - len, "%s%sOPTION NV_early_fragment_tests;\n", line, nl ? "" : "\n");
+            p += linelen;
+            if (!nl)
+                break;
+            continue;
+        }
 
         /* Before the first instruction, declare and zero what captures each
          * operation. */
@@ -813,7 +840,6 @@ static char *nvfp_splice(const char *text)
                 len += snprintf(out + len, cap - len, "PK64.U NVU%d.x, NVO%d;\n", l, l);
                 len += snprintf(out + len, cap - len, "SEQ.U NVC%d.x, NVO%d.w, {%u, 0, 0, 0}.x;\n",
                         l, l, ops[i].marker);
-                len += snprintf(out + len, cap - len, "AND.U NVC%d.x, NVC%d.x, NVO%d.y;\n", l, l, l);
                 if (ops[i].kind == NVFP_ATOM_CSWAP)
                 {
                     int k, pl = ops[i].partner;
@@ -2381,20 +2407,29 @@ static int nvfp_buffer_va_for_host_name(unsigned int host_name, uint64_t *va, ui
 
     if (!ctx || !host_name)
         return 0;
-    if (!(shared = CGLGetShareGroup(ctx)))
+    if (!(shared = CGLGetShareGroup(ctx)) || !(gfxbuf = p_gfxFindGFXBufferForName(shared, host_name)))
+    {
+        TRACE("buffer %u: no entry in the share group.\n", host_name);
         return 0;
-    if (!(gfxbuf = p_gfxFindGFXBufferForName(shared, host_name)))
-        return 0;
+    }
     gld = *(void **)gfxbuf;
     if (!NVFP_PTR_OK(gld))
+    {
+        TRACE("buffer %u: no driver object.\n", host_name);
         return 0;
+    }
     pbd = *(void **)((char *)gld + 0x10);
-    if (!NVFP_PTR_OK(pbd))
+    if (!NVFP_PTR_OK(pbd) || !NVFP_PTR_OK(res = *(void **)pbd))
+    {
+        TRACE("buffer %u: no GPU resource.\n", host_name);
         return 0;
-    res = *(void **)pbd;
-    if (!NVFP_PTR_OK(res))
+    }
+    if (!nvfp_res_lookup(res, va, size))
+    {
+        TRACE("buffer %u: resource %p is not a recorded one.\n", host_name, res);
         return 0;
-    return nvfp_res_lookup(res, va, size);
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */

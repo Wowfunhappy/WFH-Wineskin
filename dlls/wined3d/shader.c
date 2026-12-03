@@ -1198,9 +1198,13 @@ static void shader_track_nvfp_texture_uav(struct wined3d_shader_reg_maps *reg_ma
     else if (ins->handler_idx == WINED3DSIH_STORE_UAV_TYPED)
     {
         idx = ins->dst[0].reg.idx[0].offset;
-        if (!ins->dst[0].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS
-                && reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
-            reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
+        if (!ins->dst[0].reg.idx[0].rel_addr && idx < MAX_UNORDERED_ACCESS_VIEWS)
+        {
+            if (reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_TEXTURE_2D)
+                reg_maps->nvfp_texture_uav_mask |= (uint64_t)1 << idx;
+            else if (reg_maps->uav_resource_info[idx].type == WINED3D_SHADER_RESOURCE_BUFFER)
+                reg_maps->nvfp_typed_store_mask |= (uint64_t)1 << idx;
+        }
     }
     else if (ins->handler_idx == WINED3DSIH_LD_UAV_TYPED)
     {

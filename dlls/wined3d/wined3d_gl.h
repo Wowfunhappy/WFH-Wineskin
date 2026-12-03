@@ -882,14 +882,16 @@ struct wined3d_context_gl
      * view is bound, or for a texture view's shadow after the draw's program
      * is chosen, and uploaded to that program's nvfp_base[]
      * (wined3d_glsl_upload_nvfp_bases). An unresolved view has size zero,
-     * outside which a translated shader accesses nothing, and a high word of
-     * zero, for which the splice skips its stores. Entries
+     * outside which nothing is accessed. Entries
      * MAX_UNORDERED_ACCESS_VIEWS + i hold view i's counter buffer the same
      * way, for the program's nvfp_ctr[]. Bit i of nvfp_base_set[k] is set
      * for entry k * MAX_UNORDERED_ACCESS_VIEWS + i while it may hold other
      * than zero (wined3d_glsl_clear_nvfp_bases). */
     GLuint nvfp_base[2 * MAX_UNORDERED_ACCESS_VIEWS][4];
     uint64_t nvfp_base_set[2];
+    /* WINESKIN: the pixel stage's uniform block slots that hold the buffer of a view instead of a constant
+     * buffer, and those of the current draw (wined3d_nvfp_anchor_slot()). */
+    uint32_t nvfp_anchor_slots, nvfp_anchor_draw;
     /* WINESKIN: buffer textures, one per view slot, over the counter buffer of
      * the view bound there, which a translated shader's carrier reads so the
      * counter is resident for its draws (shader_glsl_nvfp_translate). */
@@ -1836,6 +1838,9 @@ bool wined3d_glsl_nvfp_program_active(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, enum wined3d_shader_type type,
         uint64_t *mask, uint64_t *write_mask);
 bool wined3d_glsl_nvfp_translate_enabled(void);
+unsigned int wined3d_nvfp_anchor_slot(const struct wined3d_gl_info *gl_info,
+        const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx);
+void wined3d_context_gl_restore_nvfp_anchors(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
 void wined3d_context_gl_bind_unordered_access_view_textures(struct wined3d_context_gl *context_gl,
         const struct wined3d_shader *shader, struct wined3d_unordered_access_view * const *views);
 void wined3d_context_gl_bind_graphics_uav_textures(struct wined3d_context_gl *context_gl,
