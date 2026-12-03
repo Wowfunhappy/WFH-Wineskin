@@ -1389,17 +1389,6 @@ static const struct wined3d_sm4_opcode_info *get_opcode_info(enum wined3d_sm4_op
     return NULL;
 }
 
-BOOL __cdecl wined3d_sm4_get_instruction_operand_count(unsigned int opcode, unsigned int *dst, unsigned int *src)
-{
-    const struct wined3d_sm4_opcode_info *info = get_opcode_info(opcode);
-
-    if (!dst || !src || !info || info->read_opcode_func)
-        return FALSE;
-    *dst = strlen(info->dst_info);
-    *src = strlen(info->src_info);
-    return TRUE;
-}
-
 static void map_register(const struct wined3d_sm4_data *priv, struct wined3d_shader_register *reg)
 {
     switch (priv->shader_version.type)
@@ -1732,8 +1721,8 @@ static BOOL shader_sm4_read_param(struct wined3d_sm4_data *priv, const DWORD **p
     {
         unsigned int id, binding;
 
-        /* Descriptor arrays remain unsupported. The D3D12 frontend may only
-         * hand us a proven specialization with an immediate single binding. */
+        /* Only single bindings with an immediate register are supported,
+         * not descriptor arrays. */
         if (order != 2 || (token & 0x7fc00000u) || end - *ptr < 2)
             return FALSE;
         id = *(*ptr)++;

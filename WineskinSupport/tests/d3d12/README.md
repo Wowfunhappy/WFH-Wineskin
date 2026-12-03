@@ -4,11 +4,9 @@ A D3D12 frontend draws through the existing D3D11/WineD3D OpenGL and OpenCL
 implementation. It is selected by `WINESKIN_D3D12_GL=1`, which the test scripts
 use, or by WineD3D's `MaxDirectXVersion` set to 12 or more, which a wrapper's
 "Maximum supported DirectX: DirectX 12" writes. Otherwise D3D12 uses
-vkd3d/Vulkan, which this host cannot provide. Pipelines and command lists
-that the tailored paths written for Penny's Big Breakaway accept run there;
-everything else runs on the general path (gl_general.c and the general
-executor in gl_queue.c), which translates shaders with vkd3d-shader to
-shader model 5.0 and binds descriptors per draw.
+vkd3d/Vulkan, which this host cannot provide. vkd3d-shader translates every
+shader to shader model 5.0 (gl_general.c), and command lists are recorded and
+executed in gl_queue.c, which binds descriptors per draw.
 
 ## Build and test isolation
 
@@ -17,7 +15,6 @@ An existing configured Wine build and staged engine are required:
 ```sh
 bash WineskinSupport/tests/d3d12/run-queue.sh --experimental queue
 bash WineskinSupport/tests/d3d12/run-sm51-parser.sh
-bash WineskinSupport/tests/d3d12/run-flat-specialize.sh
 ```
 
 `run-queue.sh --experimental <probe>` builds D3D12, D3D11 and WineD3D, copies the
@@ -69,37 +66,20 @@ use x86_64. `nonuniform`, `arrays`, `sdffont`, `multisample`, `vertex-fetch`,
 by fingerprint; no proprietary shader bytes are stored in this repository.
 `WINESKIN_PENNY_EXE` selects another extracted executable path.
 
-`run-sm51-parser.sh` and `run-flat-specialize.sh` are CPU-only: they exercise the
-SM5.1 parser and the shader specialization on accepted, malformed and
-unsupported shaders, including every pairing of the executable's 22 vertex and
-22 pixel shaders.
+`run-sm51-parser.sh` is CPU-only: it exercises wined3d's SM5.1 parser, which
+Direct3D 11 programs reach, on accepted, malformed and unsupported shaders.
 
 ## How descriptor arrays are drawn
 
-The host's OpenGL has no bindless textures, so an SM5.1 shader that indexes a
-descriptor array is rewritten to singleton bindings, and the frontend binds the
-descriptors each draw selects. An index must be a literal, a constant-buffer
-word, or an integer vertex attribute:
-
-- A pixel shader's index may be a flat input that the vertex shader copies from
-  a vertex attribute, optionally masked or shifted right by a literal. Up to
-  four such selectors are supported per pipeline.
-- A vertex shader may load or sample (`sample_l`) 2D textures and 2D arrays
-  indexed by a constant-buffer word, a literal, or a vertex attribute.
-- A selector attribute may be per-vertex or per-instance.
-
-Other index forms, more than 16 texture bindings in one shader, and comparison
-samplers reject the pipeline.
-
-Per-vertex selectors are read from the vertex buffers on the CPU. A draw whose
-triangles use several selector tuples is drawn as runs. Where blending makes
-primitive order matter, runs follow the draw's own triangle order. Otherwise
-the triangles are regrouped by tuple into a second index buffer, so the draw
-costs one native draw per tuple. The runs and regrouped indices of a draw are
-cached for GPU buffers until a write touches the byte ranges they were read
-from; draws from CPU-visible memory are recomputed. Per-instance selectors
-split a draw into runs of consecutive instances. A draw that needs both kinds of
-split fails.
+The host's OpenGL has no bindless textures. vkd3d-shader reports the index of
+each access to a descriptor array as an expression (struct
+vkd3d_shader_descriptor_index_info), the CPU evaluates it before each draw
+(gl_index.c), and the frontend binds the descriptors the draw selects. Where an
+index varies inside a draw, its accesses have a window of up to eight
+registers, and the draw is drawn in pieces, in the API's order, that each need
+no more elements than their windows hold. The comments at the top of
+gl_general.c and gl_index.c describe which indices this covers, the cache of a
+mesh's runs, and what happens to the others.
 
 GPU buffer reads go through a sparse cache shared by a physical backing and its
 placed aliases (512 MiB per device by default; `WINESKIN_D3D12_BUFFER_CACHE_MB=0`
@@ -130,13 +110,11 @@ writes invalidate it, and missing data is read back through a staging buffer.
 - `ID3D12CommandQueue::Signal` returns at once; a worker thread signals the
   fence when the GPU has finished the work submitted before it. Command list
   execution itself is synchronous with the calling thread.
-- CPU-visible memory bound as a vertex or index buffer is mirrored in a native
-  buffer kept for that address; each executed list uploads the byte range its
-  draws read.
-- A draw that binds the same constants or the same textures as the one before
-  uploads and binds nothing.
-- A root constant buffer the application leaves unbound keeps the pipeline's
-  previous contents; unset root constants read as zero.
+- CPU-visible memory bound as a vertex or index buffer is copied to a Direct3D 11
+  buffer of that memory, each byte at most once per `ExecuteCommandLists()`.
+- A pipeline's constant buffer is filled only when its contents change.
+- A root constant buffer the application leaves unbound and unset root constants
+  read as zero.
 - Unimplemented command-list methods: `ClearState`, `CopyTiles`,
   `ResolveSubresource`, `OMSetBlendFactor`, `ExecuteBundle`, compute root
   constants/CBV/SRV, graphics root SRV/UAV, `SOSetTargets`,
@@ -186,33 +164,26 @@ python WineskinSupport/tests/d3d12/frame-stats.py timestamped-penny.log --start 
 ## Diagnostics
 
 - `WINEDEBUG=warn+d3d12` reports every rejected pipeline (with shader hashes and
-  input layout), failed resource or view creation, rejected draw (with the
-  validation stage), failed command, and the function that first marks the
-  device removed.
-- `WINEDEBUG=+d3d12_cmd` traces executed commands: pipelines with their state,
-  render targets and bound textures by native texture, draws, selector runs,
-  buffer binds, copies and presents.
+  input layout), failed resource or view creation, failed command, and the
+  function that first marks the device removed.
+- `WINEDEBUG=+d3d12_cmd` traces the creation of pipelines with their shader hashes
+  and state, and executed lists, pipeline changes, draws and presents.
 - `WINEDEBUG=+d3d12_perf` prints a report about once a second: frame rate and
   frame times, time spent executing command lists, application draws against
-  native draws, selector runs and the worst draw, run-cache hits and rebuilds,
-  buffer reads and staging readbacks, texture and constant-buffer traffic,
-  resources created, and fence latency. A submission that takes more than 12 ms
+  native draws, descriptor array indices (pieces, cached and built runs), buffer
+  reads and staging readbacks, texture and constant-buffer traffic, resources
+  created, and fence latency. A submission that takes more than 12 ms
   gets a line of its own. Each report starts with the seconds since the first
   present, so it lines up with `+frametime` and with what was on screen.
 - `WINESKIN_D3D12_DUMP_SHADERS` names an existing Windows-path directory that
   receives each pipeline's shaders as `<stage>-<fnv1a64>.dxbc`, matching the
   hashes in the logs.
-- `WINESKIN_D3D12_DUMP_TARGETS` names an existing Windows-path directory. While
-  a file named `trigger` exists there, the first RGBA8 color target is written
-  as a BMP after every draw and clear of one frame, and the trigger is removed.
 
 ## Remaining work
 
 Only startup through the first level of one game has been exercised. Known gaps:
 the unimplemented methods above; resize, exclusive fullscreen and other
 backbuffer formats; views in a format other than the resource's (including sRGB views of
-typeless or UNORM storage); comparison samplers; index forms outside the proven
-set; draws that vary both per-vertex and per-instance selectors; blended draws
-with many selector runs, which stay split in draw order; i386 has build coverage
-only. The game-specific probes and scripts name the bring-up game; the
+typeless or UNORM storage); descriptor array indices that the CPU can't evaluate,
+of arrays with more elements than a stage has registers. The game-specific probes and scripts name the bring-up game; the
 implementation under `dlls/d3d12` does not.

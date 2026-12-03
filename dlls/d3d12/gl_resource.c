@@ -925,7 +925,6 @@ struct gl_buffer_slot
     UINT64 offset, size;
     BOOL unordered_access;
     ID3D11Buffer *buffer;
-    struct gl_view *uav;
     struct gl_buffer_storage *storage;
     UINT users; /* Live placed resources; protected by the device mutex. */
 };
@@ -974,7 +973,6 @@ struct gl_resource
     BYTE *cpu;
     ID3D11Buffer *buffer;
     UINT64 buffer_offset;
-    struct gl_view *uav;
     UINT64 gpu_address;
     struct gl_resource *next;
     struct gl_buffer_storage *storage;
@@ -1124,7 +1122,6 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
             buffer_storage_destroy(resource->storage);
             compressed_texture_destroy(resource->compressed);
         }
-        d3d12_gl_view_release(resource->uav);
         if (resource->buffer)
         {
             if (!resource->buffer_slot) view_cache_purge(device, (ID3D11Resource *)resource->buffer);
@@ -1850,19 +1847,6 @@ static HRESULT create_gpu_buffer(struct d3d12_gl_device *device, UINT64 size, BO
     return hr;
 }
 
-static HRESULT create_buffer_uav(struct d3d12_gl_device *device, ID3D11Buffer *buffer, UINT64 offset, UINT64 size,
-        struct gl_view **out)
-{
-    D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {0};
-    desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    desc.Buffer.FirstElement = offset / 4;
-    desc.Buffer.NumElements = max(1, size / 4);
-    desc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    return d3d12_gl_view_create(device, D3D12_GL_VIEW_UAV, (ID3D11Resource *)buffer, &desc, sizeof(desc), NULL, 0.0f,
-            out);
-}
-
 static HRESULT allocate_gpu_address(struct d3d12_gl_device *device, UINT64 size, UINT64 *address)
 {
     UINT64 allocation;
@@ -1939,8 +1923,6 @@ static HRESULT resource_init_storage(struct d3d12_gl_device *device, struct gl_r
         if (FAILED(hr = create_gpu_buffer(device, desc->Width,
                 !!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), &resource->buffer))) return hr;
         resource->storage = buffer_storage_create(device, desc->Width);
-        if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                && FAILED(hr = create_buffer_uav(device, resource->buffer, 0, desc->Width, &resource->uav))) return hr;
     }
     return allocate_gpu_address(device, desc->Width, &resource->gpu_address);
 }
@@ -2482,7 +2464,7 @@ static HRESULT buffer_read(struct d3d12_gl_device *device, struct gl_resource *b
     reference.buffer = buffer->buffer;
     reference.offset = buffer->buffer_offset;
     reference.size = buffer->desc.Width;
-    return d3d12_gl_buffer_reference_read(device, &reference, offset, size, out);
+    return d3d12_gl_buffer_read(device, &reference, offset, size, out);
 }
 
 static HRESULT buffer_write(struct d3d12_gl_device *device, struct gl_resource *buffer, UINT64 offset, UINT64 size,
@@ -4035,53 +4017,12 @@ HRESULT d3d12_gl_descriptor_heap_validate(struct d3d12_gl_device *device, ID3D12
         return E_INVALIDARG;
     return S_OK;
 }
-HRESULT d3d12_gl_descriptor_handle_validate(struct d3d12_gl_device *device, ID3D12DescriptorHeap *iface,
-        D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_GPU_DESCRIPTOR_HANDLE handle)
-{
-    struct d3d12_gl_heap *heap;
-    UINT64 offset;
-    HRESULT hr;
-    if (FAILED(hr = d3d12_gl_descriptor_heap_validate(device, iface, type))) return hr;
-    heap = heap_from_iface(iface);
-    if (handle.ptr < heap->gpu_address) return E_INVALIDARG;
-    offset = handle.ptr - heap->gpu_address;
-    return offset % sizeof(*heap->entries) || offset / sizeof(*heap->entries) >= heap->desc.NumDescriptors
-            ? E_INVALIDARG : S_OK;
-}
 /* Uploads what a descriptor's view reads of CPU-visible memory. Caller holds the device mutex. */
 static void descriptor_prepare(struct d3d12_gl_device *device, struct gl_descriptor *entry)
 {
     if (entry->memory && cpu_memory_listed(device, entry->memory, entry->memory_id))
         cpu_memory_prepare(device, entry->memory, entry->memory_offset, entry->memory_size);
 }
-
-static HRESULT acquire_gpu_descriptor(struct d3d12_gl_device *device, ID3D12DescriptorHeap *iface,
-        D3D12_GPU_DESCRIPTOR_HANDLE handle, D3D12_DESCRIPTOR_HEAP_TYPE type, enum gl_descriptor_kind kind, IUnknown **out)
-{
-    struct d3d12_gl_heap *heap;
-    struct gl_descriptor *entry;
-    HRESULT hr;
-    *out = NULL;
-    if (FAILED(hr = d3d12_gl_descriptor_handle_validate(device, iface, type, handle))) return hr;
-    heap = heap_from_iface(iface);
-    d3d12_gl_device_lock(device);
-    entry = &heap->entries[(handle.ptr - heap->gpu_address) / sizeof(*heap->entries)];
-    descriptor_prepare(device, entry);
-    if (entry->kind != kind) hr = E_INVALIDARG;
-    else
-    {
-        *out = entry->object;
-        if (*out) IUnknown_AddRef(*out);
-    }
-    d3d12_gl_device_unlock(device);
-    return hr;
-}
-HRESULT d3d12_gl_srv_acquire(struct d3d12_gl_device *device, ID3D12DescriptorHeap *heap,
-        D3D12_GPU_DESCRIPTOR_HANDLE handle, struct gl_view **out)
-{ return acquire_gpu_descriptor(device, heap, handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, GL_DESCRIPTOR_SRV, (IUnknown **)out); }
-HRESULT d3d12_gl_sampler_acquire(struct d3d12_gl_device *device, ID3D12DescriptorHeap *heap,
-        D3D12_GPU_DESCRIPTOR_HANDLE handle, struct gl_sampler **out)
-{ return acquire_gpu_descriptor(device, heap, handle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, GL_DESCRIPTOR_SAMPLER, (IUnknown **)out); }
 
 static struct d3d12_gl_heap *find_gpu_heap(struct d3d12_gl_device *device, D3D12_GPU_DESCRIPTOR_HANDLE handle,
         D3D12_DESCRIPTOR_HEAP_TYPE type, UINT *index)
@@ -4962,30 +4903,6 @@ HRESULT d3d12_gl_copy_descriptors(struct d3d12_gl_device *device, UINT dst_count
 }
 
 
-HRESULT d3d12_gl_uav_acquire(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
-        struct gl_view **out)
-{
-    struct gl_resource *resource;
-    D3D11_BUFFER_DESC buffer_desc;
-    HRESULT hr = E_INVALIDARG;
-    *out = NULL;
-    d3d12_gl_device_lock(device);
-    for (resource = device->buffers; resource; resource = resource->next)
-    {
-        if (resource->gpu_address != address || !resource->uav) continue;
-        /* A root UAV carries an address, not the bounds of a particular
-         * resource wrapper. Aliases with this same address may have different
-         * widths. Resolve to the shared storage suffix, independent of which
-         * wrapper happens to be first in the address registry. */
-        ID3D11Buffer_GetDesc(resource->buffer, &buffer_desc);
-        hr = create_buffer_uav(device, resource->buffer, resource->buffer_offset,
-                buffer_desc.ByteWidth - resource->buffer_offset, out);
-        break;
-    }
-    d3d12_gl_device_unlock(device);
-    return hr;
-}
-
 HRESULT d3d12_gl_create_dsv(struct d3d12_gl_device *device, ID3D12Resource *iface,
         const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
@@ -5136,7 +5053,6 @@ static void buffer_slot_destroy(struct d3d12_gl_device *device, struct gl_buffer
         d3d12_gl_device_unlock(device);
     }
     buffer_storage_destroy(slot->storage);
-    d3d12_gl_view_release(slot->uav);
     if (slot->buffer) ID3D11Buffer_Release(slot->buffer);
     free(slot);
 }
@@ -5400,8 +5316,7 @@ static HRESULT create_placed_buffer(struct d3d12_gl_device *device, struct gl_me
         ++d3d12_gl_perf.placed_buffers_reused;
     }
     else if (!(slot = calloc(1, sizeof(*slot)))) hr = E_OUTOFMEMORY;
-    else if (FAILED(hr = create_gpu_buffer(device, size, unordered_access, &slot->buffer))
-            || (unordered_access && FAILED(hr = create_buffer_uav(device, slot->buffer, 0, size, &slot->uav))))
+    else if (FAILED(hr = create_gpu_buffer(device, size, unordered_access, &slot->buffer)))
     {
         buffer_slot_destroy(device, slot);
         slot = NULL;
@@ -5426,7 +5341,6 @@ static HRESULT create_placed_buffer(struct d3d12_gl_device *device, struct gl_me
         resource->storage = slot->storage;
         resource->buffer = slot->buffer;
         ID3D11Buffer_AddRef(resource->buffer);
-        d3d12_gl_view_addref(resource->uav = slot->uav);
         while (heap->unused_buffer_bytes > heap->desc.SizeInBytes)
         {
             for (oldest = NULL, previous = &heap->buffers; *previous; previous = &(*previous)->next)
@@ -5708,38 +5622,8 @@ BOOL d3d12_gl_buffer_reference_unchanged(struct d3d12_gl_device *device,
     return ret;
 }
 
-HRESULT d3d12_gl_buffer_materialize(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
-        UINT size, UINT bind_flags, ID3D11Buffer **out, UINT *offset)
-{
-    D3D11_BUFFER_DESC desc = {0};
-    D3D11_SUBRESOURCE_DATA data = {0};
-    *out = NULL;
-    *offset = 0;
-    if (!reference || !reference->owner || !size || size > reference->size) return E_INVALIDARG;
-    if (bind_flags != D3D11_BIND_VERTEX_BUFFER && bind_flags != D3D11_BIND_INDEX_BUFFER) return E_NOTIMPL;
-    if (reference->cpu_data)
-    {
-        /* Called only while executing a draw, after application writes made
-         * following command-list recording. The new object snapshots exactly
-         * the view's bytes; recording retains only the backing allocation. */
-        desc.ByteWidth = size;
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
-        desc.BindFlags = bind_flags;
-        data.pSysMem = reference->cpu_data;
-        return ID3D11Device_CreateBuffer(device->d3d11_device, &desc, &data, out);
-    }
-    if (!reference->buffer) return E_INVALIDARG;
-    ID3D11Buffer_GetDesc(reference->buffer, &desc);
-    if (reference->offset > desc.ByteWidth || size > desc.ByteWidth - reference->offset) return E_INVALIDARG;
-    if (!(desc.BindFlags & bind_flags)) return E_NOTIMPL;
-    ID3D11Buffer_AddRef(reference->buffer);
-    *out = reference->buffer;
-    *offset = reference->offset;
-    return S_OK;
-}
-
-HRESULT d3d12_gl_buffer_reference_read(struct d3d12_gl_device *device,
-        const struct d3d12_gl_buffer_reference *reference, UINT64 offset, UINT64 size, void *out)
+HRESULT d3d12_gl_buffer_read(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
+        UINT64 offset, UINT64 size, void *out)
 {
     D3D11_BUFFER_DESC desc = {0}, source_desc;
     D3D11_MAPPED_SUBRESOURCE mapped;
@@ -5827,47 +5711,6 @@ HRESULT d3d12_gl_buffer_read_known(struct d3d12_gl_device *device, const struct 
     known = buffer_cache_read(reference->storage, reference->offset + offset, size, out);
     d3d12_gl_device_unlock(device);
     return known ? S_OK : S_FALSE;
-}
-
-HRESULT d3d12_gl_buffer_read(struct d3d12_gl_device *device, const struct d3d12_gl_buffer_reference *reference,
-        UINT64 offset, UINT64 size, void *out)
-{
-    return d3d12_gl_buffer_reference_read(device, reference, offset, size, out);
-}
-
-HRESULT d3d12_gl_uav_acquire_with_reference(struct d3d12_gl_device *device, D3D12_GPU_VIRTUAL_ADDRESS address,
-        struct gl_view **out, struct d3d12_gl_buffer_reference *reference)
-{
-    HRESULT hr;
-    *out = NULL;
-    memset(reference, 0, sizeof(*reference));
-    d3d12_gl_device_lock(device);
-    hr = d3d12_gl_uav_acquire(device, address, out);
-    if (SUCCEEDED(hr)) hr = d3d12_gl_buffer_reference_acquire_aligned(device, address, 4, reference);
-    if (FAILED(hr) && *out)
-    {
-        d3d12_gl_view_release(*out);
-        *out = NULL;
-    }
-    d3d12_gl_device_unlock(device);
-    return hr;
-}
-
-void d3d12_gl_buffer_reference_invalidate(struct d3d12_gl_device *device,
-        const struct d3d12_gl_buffer_reference *reference, UINT64 offset, UINT64 size)
-{
-    if (!reference || !reference->storage || reference->storage->device != device) return;
-    d3d12_gl_device_lock(device);
-    /* Required before every GPU writer: current compute dispatches use this
-     * hook. Future UAV clears, pixel UAVs and stream-output APIs must also
-     * invalidate their written backing ranges. Binding alone writes nothing. */
-    if (offset > reference->size || size > reference->size - offset
-            || reference->offset > reference->storage->size
-            || offset > reference->storage->size - reference->offset)
-        buffer_cache_invalidate(reference->storage, 0, reference->storage->size);
-    else
-        buffer_cache_invalidate(reference->storage, reference->offset + offset, size);
-    d3d12_gl_device_unlock(device);
 }
 
 /* Writes bytes at a GPU virtual address in command order: CPU-visible memory

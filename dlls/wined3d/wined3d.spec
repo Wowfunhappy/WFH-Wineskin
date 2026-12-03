@@ -417,4 +417,3 @@
 @ cdecl vkd3d_shader_scan(ptr ptr)
 @ cdecl vkd3d_shader_serialize_dxbc(long ptr ptr ptr)
 @ cdecl vkd3d_shader_serialize_root_signature(ptr ptr ptr)
-@ cdecl wined3d_sm4_get_instruction_operand_count(long ptr ptr)

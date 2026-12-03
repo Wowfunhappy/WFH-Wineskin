@@ -162,11 +162,6 @@ HRESULT d3d12_gl_sampler_create(struct d3d12_gl_device *device, const D3D11_SAMP
     return hr;
 }
 
-const D3D11_SAMPLER_DESC *d3d12_gl_sampler_desc(const struct gl_sampler *sampler)
-{
-    return &sampler->desc;
-}
-
 static enum wined3d_shader_type wined3d_stage_type(enum d3d12_gl_stage stage)
 {
     static const enum wined3d_shader_type types[] =

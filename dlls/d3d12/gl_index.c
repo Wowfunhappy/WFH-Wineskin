@@ -1437,8 +1437,8 @@ done:
     return hr;
 }
 
-/* WINESKIN_D3D12_REGROUP=1 takes every draw without blending as one whose primitives' order has no effect, as the tailored
- * path does: for telling what the order costs. */
+/* WINESKIN_D3D12_REGROUP=1 takes every draw without blending as one whose primitives' order has no effect: for telling what
+ * the order costs. */
 static BOOL regroup_unblended(void)
 {
     static LONG state; /* 1 no, 2 yes */

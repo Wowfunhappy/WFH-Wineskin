@@ -1,4 +1,4 @@
-/* General D3D12 root signatures, pipelines and resource binding for the D3D12 frontend.
+/* D3D12 root signatures, pipelines and resource binding for the D3D12 frontend.
  * Licensed under the GNU LGPL version 2.1 or (at your option) any later version.
  *
  * Every shader stage is translated by vkd3d-shader into shader model 5.0 bytecode for the Direct3D 11
@@ -1044,7 +1044,7 @@ static BOOL fits_texture_units(const struct vkd3d_shader_code *code)
 /* Pipelines. */
 
 /* What a pipeline is made from, for making it with a register for each array element. The root signature belongs to the
- * pipeline object, which outlives the general form. */
+ * pipeline object, which outlives the struct d3d12_gl_general_pipeline. */
 struct gl_general_source
 {
     const struct d3d12_gl_general_root *root;
@@ -1392,9 +1392,6 @@ static HRESULT graphics_create(struct d3d12_gl_device *device, const D3D12_GRAPH
 
     if (!(pipeline = calloc(1, sizeof(*pipeline)))) return E_OUTOFMEMORY;
     pipeline->sample_mask = desc->SampleMask;
-    pipeline->rt_count = rt_count;
-    pipeline->dsv_format = desc->DSVFormat;
-    pipeline->topology_type = desc->PrimitiveTopologyType;
     pipeline->strip_cut = desc->IBStripCutValue;
     pipeline->rasterized_stream = desc->StreamOutput.NumEntries ? desc->StreamOutput.RasterizedStream : 0;
 

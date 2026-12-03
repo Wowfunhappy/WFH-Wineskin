@@ -18,9 +18,7 @@ struct gl_readback;
 struct gl_buffer_storage;
 struct gl_buffer_cache_entry;
 struct gl_index_cache;
-struct gl_run_cache;
 struct gl_signal_worker;
-struct gl_upload_mirrors;
 struct gl_cpu_memory;
 struct gl_wrapped;
 struct gl_resolve;
@@ -82,18 +80,12 @@ struct d3d12_gl_device
     UINT64 buffer_cache_hits, buffer_cache_reads;
     BOOL buffer_cache_initialized;
     UINT64 next_storage_id;
-    struct gl_run_cache *run_cache;
     struct gl_index_cache *index_cache; /* gl_index.c */
     struct gl_signal_worker *signal_worker;
     /* Pipelines drawn with for the first time: by the submission that executes, and by earlier ones that "new_query"
      * has not seen the end of (new_pipelines_wait()). */
     UINT new_pipelines, new_pending;
     struct wined3d_query *new_query;
-    struct gl_upload_mirrors *upload_mirrors;
-    /* What the executing command list has bound natively, so that binding the
-     * same views again is skipped. Not references: a bound view stays alive. */
-    BOOL vertex_resources_bound, pixel_resources_known;
-    void *pixel_views[16], *pixel_samplers[16];
     /* CPU-visible memories that have a Direct3D 11 copy (gl_resource.c). */
     struct gl_cpu_memory *cpu_memories;
     /* Counts executions: CPU-visible memory is uploaded once per execution (gl_resource.c). */
@@ -139,7 +131,6 @@ static inline void d3d12_gl_device_unlock(struct d3d12_gl_device *device)
 
 void d3d12_gl_device_mark_removed_at(struct d3d12_gl_device *, HRESULT, const char *, unsigned int);
 #define d3d12_gl_device_mark_removed(device, reason) d3d12_gl_device_mark_removed_at(device, reason, __func__, __LINE__)
-void d3d12_gl_target_dump_present(void);
 HRESULT d3d12_gl_cache_session_create(struct d3d12_gl_device *,
         const D3D12_SHADER_CACHE_SESSION_DESC *, REFIID, void **);
 HRESULT d3d12_gl_cache_control(struct d3d12_gl_device *,
@@ -155,26 +146,17 @@ struct d3d12_gl_perf
     LONGLONG last_present, frame_ticks, frame_max, present_ticks, present_max;
     /* command submission */
     UINT submissions, lists, commands, slow_submissions;
-    LONGLONG execute_ticks, execute_max, lock_wait_ticks, scan_ticks;
+    LONGLONG execute_ticks, execute_max, lock_wait_ticks;
     /* draws */
-    UINT draws, native_draws, selector_draws, runs, instance_run_draws, instance_runs;
-    UINT ordered_multirun_draws, ordered_runs, regrouped_draws;
+    UINT draws, native_draws;
     UINT64 native_elements;
-    UINT worst_runs, worst_triangles, worst_regrouped;
-    void *worst_pipeline;
-    /* run cache */
-    UINT run_hits, run_misses, run_stale, run_uncacheable, run_clears, run_entries, regroup_buffers;
-    UINT64 regroup_bytes;
-    LONGLONG run_build_ticks, run_build_max;
-    /* buffer reads for selectors and descriptor indices */
+    /* buffer reads */
     UINT buffer_reads, buffer_cache_hits, staging_reads;
     UINT64 buffer_read_bytes, staging_bytes;
     LONGLONG staging_ticks, staging_max;
     /* per-draw state */
-    UINT resource_binds, srv_binds, vertex_srv_binds, pipeline_binds, pipeline_first_uses;
-    UINT constant_updates, constant_gpu_copies, constant_skips, texture_bind_skips;
-    UINT64 constant_bytes;
-    UINT upload_copies, upload_mirrors_created;
+    UINT pipeline_binds, pipeline_first_uses;
+    UINT upload_copies;
     UINT64 upload_copy_bytes;
     UINT64 upload_unchanged_bytes; /* read by the GPU and not uploaded again */
     /* resource traffic */
@@ -185,9 +167,9 @@ struct d3d12_gl_perf
     LONGLONG pipeline_create_ticks, pipeline_create_max;
     /* fences */
     UINT signals, signals_completed, pending_max, fence_waits;
-    /* general path */
+    /* bindings and commands */
     UINT general_cb_skips;
-    /* descriptor array indices on the general path */
+    /* descriptor array indices */
     UINT index_draws, index_pieces, index_split_draws, index_hits, index_misses, index_stale, index_uncacheable, index_waits;
     UINT index_elements_draws, index_rebinds, index_regrouped, index_instance_loops;
     UINT index_worst_pieces, index_worst_primitives, index_key_updates, index_partitions, index_narrow_draws;
@@ -219,10 +201,6 @@ HRESULT d3d12_gl_buffer_reference_acquire(struct d3d12_gl_device *, D3D12_GPU_VI
         struct d3d12_gl_buffer_reference *);
 HRESULT d3d12_gl_buffer_reference_acquire_aligned(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS,
         UINT, struct d3d12_gl_buffer_reference *);
-HRESULT d3d12_gl_buffer_materialize(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *,
-        UINT, UINT, ID3D11Buffer **, UINT *);
-HRESULT d3d12_gl_buffer_reference_read(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *,
-        UINT64, UINT64, void *);
 HRESULT d3d12_gl_buffer_read(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64, UINT64, void *);
 /* Reads bytes that the CPU has, and returns S_FALSE for bytes that only the GPU has (a read waits for it). */
 HRESULT d3d12_gl_buffer_read_known(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64, UINT64, void *);
@@ -242,117 +220,14 @@ struct gl_index_binding
     D3D12_INDEX_BUFFER_VIEW view;
     struct d3d12_gl_buffer_reference reference;
 };
-void d3d12_gl_run_cache_destroy(struct d3d12_gl_device *);
 void d3d12_gl_signal_worker_drain(struct d3d12_gl_device *);
 void d3d12_gl_signal_worker_stop(struct d3d12_gl_device *);
-void d3d12_gl_upload_mirrors_destroy(struct d3d12_gl_device *);
-BOOL d3d12_gl_pipeline_order_dependent(struct d3d12_gl_device *, ID3D12PipelineState *);
-void d3d12_gl_pipeline_hashes(ID3D12PipelineState *, UINT64 *, UINT64 *);
 BOOL d3d12_gl_vertex_format_supported(DXGI_FORMAT);
 BOOL d3d12_gl_texture_format_info(DXGI_FORMAT, BOOL *, BOOL *, BOOL *);
 UINT d3d12_gl_wined3d_format(DXGI_FORMAT);
-HRESULT d3d12_gl_uav_acquire_with_reference(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS,
-        struct gl_view **, struct d3d12_gl_buffer_reference *);
-void d3d12_gl_buffer_reference_invalidate(struct d3d12_gl_device *, const struct d3d12_gl_buffer_reference *, UINT64, UINT64);
 
+/* Root signatures, pipelines and binding (gl_general.c). */
 #define D3D12_GL_MAX_ROOT_PARAMETERS 64
-struct d3d12_gl_root_argument
-{
-    UINT constants[64];
-    UINT64 constants_defined;
-    struct d3d12_gl_buffer_reference cbv;
-};
-
-struct d3d12_gl_vertex_input
-{
-    UINT slot_mask;
-    UINT extent[32];
-    UINT step[32];
-    BOOL per_instance[32];
-};
-HRESULT d3d12_gl_vertex_input_get(struct d3d12_gl_device *, ID3D12PipelineState *, struct d3d12_gl_vertex_input *);
-
-#define D3D12_GL_MAX_SHADER_BINDINGS 16
-#define D3D12_GL_MAX_FLAT_SELECTORS 4
-enum d3d12_gl_descriptor_index_kind
-{
-    D3D12_GL_INDEX_FLAT,
-    D3D12_GL_INDEX_CBV,
-    D3D12_GL_INDEX_LITERAL,
-};
-struct d3d12_gl_shader_binding
-{
-    enum d3d12_gl_descriptor_index_kind index_kind;
-    UINT cb_register, cb_space, cb_vec, cb_component;
-    UINT literal;
-    UINT flat_selector;
-    INT addend;
-    UINT srv_register_space, sampler_register_space, srv_base_register, sampler_base_register;
-    UINT descriptor_count;
-    D3D_SRV_DIMENSION srv_dimension;
-    BOOL zero_is_null;
-    BOOL samplerless;
-};
-
-/* One integer vertex attribute component that selects descriptors. A selector
- * the vertex stage consumes has the same value at every vertex of a primitive. */
-struct d3d12_gl_flat_input
-{
-    UINT slot, offset, width, shift, mask;
-    BOOL per_instance, vertex_stage;
-    UINT step;
-};
-
-struct d3d12_gl_shader_specialization
-{
-    BOOL enabled;
-    UINT input_slot, input_offset, input_width;
-    UINT srv_register_space, sampler_register_space, srv_base_register, sampler_base_register;
-    UINT descriptor_count;
-    D3D_SRV_DIMENSION srv_dimension;
-    BOOL zero_is_null;
-    BOOL has_flat;
-    /* Each flat selector is one integer vertex attribute component, shifted
-     * right and masked as the vertex shader does; a binding of kind
-     * D3D12_GL_INDEX_FLAT names its selector. input_slot, input_offset and
-     * input_width describe selector zero. */
-    UINT flat_count;
-    struct d3d12_gl_flat_input flat_inputs[D3D12_GL_MAX_FLAT_SELECTORS];
-    UINT binding_count;
-    struct d3d12_gl_shader_binding bindings[D3D12_GL_MAX_SHADER_BINDINGS];
-};
-struct d3d12_gl_shader_guard
-{
-    UINT cb_register, cb_space, cb_vec, cb_component, mask;
-};
-struct d3d12_gl_vertex_shader_binding
-{
-    struct d3d12_gl_shader_binding resource;
-    UINT guard_count;
-    struct d3d12_gl_shader_guard guards[4];
-};
-struct d3d12_gl_vertex_specialization
-{
-    BOOL enabled;
-    UINT binding_count;
-    struct d3d12_gl_vertex_shader_binding bindings[D3D12_GL_MAX_SHADER_BINDINGS];
-    UINT flat_count;
-    struct d3d12_gl_flat_input flat_inputs[D3D12_GL_MAX_FLAT_SELECTORS];
-};
-struct vkd3d_shader_code;
-HRESULT d3d12_gl_shader_specialize_vertex_fetch(const D3D12_SHADER_BYTECODE *, const D3D12_INPUT_LAYOUT_DESC *,
-        struct d3d12_gl_vertex_specialization *, struct vkd3d_shader_code *);
-HRESULT d3d12_gl_shader_specialize_flat_texture(const D3D12_SHADER_BYTECODE *, const D3D12_SHADER_BYTECODE *,
-        const D3D12_INPUT_LAYOUT_DESC *, struct d3d12_gl_shader_specialization *, struct vkd3d_shader_code *);
-HRESULT d3d12_gl_specialization_get(struct d3d12_gl_device *, ID3D12PipelineState *, struct d3d12_gl_shader_specialization *);
-HRESULT d3d12_gl_graphics_table_binding_index(struct d3d12_gl_device *, ID3D12PipelineState *,
-        ID3D12RootSignature *, BOOL, UINT, UINT *, UINT *);
-HRESULT d3d12_gl_graphics_table_binding_slot(struct d3d12_gl_device *, ID3D12PipelineState *,
-        ID3D12RootSignature *, UINT, BOOL, UINT, UINT *, UINT *);
-HRESULT d3d12_gl_descriptor_index_evaluate(struct d3d12_gl_device *, ID3D12PipelineState *,
-        ID3D12RootSignature *, const struct d3d12_gl_root_argument *, UINT, const UINT *, UINT *);
-
-/* General root signatures, pipelines and binding (gl_general.c). */
 enum d3d12_gl_stage
 {
     D3D12_GL_STAGE_VS, D3D12_GL_STAGE_HS, D3D12_GL_STAGE_DS, D3D12_GL_STAGE_GS, D3D12_GL_STAGE_PS, D3D12_GL_STAGE_CS,
@@ -460,12 +335,10 @@ struct d3d12_gl_general_pipeline
     struct wined3d_shader *stream_output;
     struct wined3d_vertex_declaration *input_layout;
     struct gl_state *rasterizer, *blend, *depth;
-    UINT sample_mask, rt_count, rasterized_stream;
+    UINT sample_mask, rasterized_stream;
     /* Stream output: each buffer's stride and stream, and the vertices of each primitive written (0 when
      * the draw's topology decides). */
     UINT so_strides[D3D12_SO_BUFFER_SLOT_COUNT], so_streams[D3D12_SO_BUFFER_SLOT_COUNT], so_vertices;
-    DXGI_FORMAT dsv_format;
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type;
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
     /* The descriptor array indices that the CPU evaluates, or NULL. */
     struct d3d12_gl_index_plan *index;
@@ -594,15 +467,9 @@ void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *);
 void d3d12_gl_index_cache_destroy(struct d3d12_gl_device *);
 BOOL d3d12_gl_vertex_format_size(DXGI_FORMAT, UINT *size, UINT *alignment);
 
-BOOL d3d12_gl_pipeline_tailored(ID3D12PipelineState *);
-/* WINESKIN_D3D12_TAILORED=0 sends every command list to the general path. */
-BOOL d3d12_gl_tailored_enabled(void);
-BOOL d3d12_gl_root_tailored(ID3D12RootSignature *);
-
 /* What the frontend creates and binds through wined3d directly (gl_wined3d.c). */
 void d3d12_gl_device_objects_init(struct d3d12_gl_device *);
 HRESULT d3d12_gl_sampler_create(struct d3d12_gl_device *, const D3D11_SAMPLER_DESC *, struct gl_sampler **);
-const D3D11_SAMPLER_DESC *d3d12_gl_sampler_desc(const struct gl_sampler *);
 void d3d12_gl_set_samplers(struct d3d12_gl_device *, enum d3d12_gl_stage, UINT, UINT, struct gl_sampler *const *);
 static inline void d3d12_gl_sampler_release(struct gl_sampler *sampler) { if (sampler) IUnknown_Release((IUnknown *)sampler); }
 
@@ -765,8 +632,6 @@ HRESULT d3d12_gl_rtv_acquire(struct d3d12_gl_device *, D3D12_CPU_DESCRIPTOR_HAND
 HRESULT d3d12_gl_dsv_acquire(struct d3d12_gl_device *, D3D12_CPU_DESCRIPTOR_HANDLE, struct gl_view **);
 HRESULT d3d12_gl_create_dsv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_DEPTH_STENCIL_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
-HRESULT d3d12_gl_validate_depth_attachment(struct d3d12_gl_device *, ID3D12PipelineState *, const struct gl_view *);
-HRESULT d3d12_gl_pipeline_bind_depth(struct d3d12_gl_device *, ID3D12PipelineState *, UINT);
 HRESULT d3d12_gl_validate_copy_texture(struct d3d12_gl_device *, const D3D12_TEXTURE_COPY_LOCATION *,
         UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION *, const D3D12_BOX *);
 HRESULT d3d12_gl_copy_texture(struct d3d12_gl_device *, const D3D12_TEXTURE_COPY_LOCATION *,
@@ -778,18 +643,10 @@ HRESULT d3d12_gl_root_create(struct d3d12_gl_device *, UINT, const void *, SIZE_
 HRESULT d3d12_gl_pipeline_create(struct d3d12_gl_device *, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *, REFIID, void **);
 HRESULT d3d12_gl_root_validate(struct d3d12_gl_device *, ID3D12RootSignature *);
 HRESULT d3d12_gl_pipeline_validate(struct d3d12_gl_device *, ID3D12PipelineState *);
-HRESULT d3d12_gl_pipeline_bind(struct d3d12_gl_device *, ID3D12PipelineState *);
 BOOL d3d12_gl_pipeline_depth_bounds_enabled(ID3D12PipelineState *);
-HRESULT d3d12_gl_validate_draw(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
-        D3D12_PRIMITIVE_TOPOLOGY);
 HRESULT d3d12_gl_pipeline_stream_create(struct d3d12_gl_device *, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID, void **);
 HRESULT d3d12_gl_pipeline_library_create(struct d3d12_gl_device *, const void *, SIZE_T, REFIID, void **);
 HRESULT d3d12_gl_compute_pipeline_create(struct d3d12_gl_device *, const D3D12_COMPUTE_PIPELINE_STATE_DESC *, REFIID, void **);
-HRESULT d3d12_gl_compute_root_validate(struct d3d12_gl_device *, ID3D12RootSignature *, UINT);
-HRESULT d3d12_gl_validate_dispatch(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
-        const struct gl_view *);
-HRESULT d3d12_gl_compute_bind(struct d3d12_gl_device *, ID3D12PipelineState *, struct gl_view *);
-HRESULT d3d12_gl_uav_acquire(struct d3d12_gl_device *, D3D12_GPU_VIRTUAL_ADDRESS, struct gl_view **);
 HRESULT d3d12_gl_validate_copy_buffer(struct d3d12_gl_device *, ID3D12Resource *, UINT64,
         ID3D12Resource *, UINT64, UINT64);
 HRESULT d3d12_gl_copy_buffer(struct d3d12_gl_device *, ID3D12Resource *, UINT64,
@@ -825,12 +682,6 @@ void d3d12_gl_allocation_info(UINT, UINT, const D3D12_RESOURCE_DESC *,
         D3D12_RESOURCE_ALLOCATION_INFO *, D3D12_RESOURCE_ALLOCATION_INFO1 *);
 HRESULT d3d12_gl_texture_acquire(struct d3d12_gl_device *, ID3D12Resource *, ID3D11Texture2D **);
 HRESULT d3d12_gl_descriptor_heap_validate(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_DESCRIPTOR_HEAP_TYPE);
-HRESULT d3d12_gl_descriptor_handle_validate(struct d3d12_gl_device *, ID3D12DescriptorHeap *,
-        D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_GPU_DESCRIPTOR_HANDLE);
-HRESULT d3d12_gl_srv_acquire(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE,
-        struct gl_view **);
-HRESULT d3d12_gl_sampler_acquire(struct d3d12_gl_device *, ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE,
-        struct gl_sampler **);
 HRESULT d3d12_gl_create_srv(struct d3d12_gl_device *, ID3D12Resource *, const D3D12_SHADER_RESOURCE_VIEW_DESC *,
         D3D12_CPU_DESCRIPTOR_HANDLE);
 HRESULT d3d12_gl_create_uav(struct d3d12_gl_device *, ID3D12Resource *, ID3D12Resource *,
@@ -885,19 +736,6 @@ HRESULT d3d12_gl_reserved_resource_create(struct d3d12_gl_device *, const D3D12_
 void d3d12_gl_resource_tiling(struct d3d12_gl_device *, ID3D12Resource *, UINT *, D3D12_PACKED_MIP_INFO *,
         D3D12_TILE_SHAPE *, UINT *, UINT, D3D12_SUBRESOURCE_TILING *);
 void d3d12_gl_custom_heap_properties(struct d3d12_gl_device *, D3D12_HEAP_TYPE, D3D12_HEAP_PROPERTIES *);
-HRESULT d3d12_gl_graphics_table_validate(struct d3d12_gl_device *, ID3D12RootSignature *, UINT, D3D12_DESCRIPTOR_HEAP_TYPE *);
-BOOL d3d12_gl_graphics_uses_tables(struct d3d12_gl_device *, ID3D12RootSignature *);
-HRESULT d3d12_gl_root_constants_validate(struct d3d12_gl_device *, ID3D12RootSignature *, UINT, UINT, UINT);
-HRESULT d3d12_gl_root_cbv_validate(struct d3d12_gl_device *, ID3D12RootSignature *, UINT);
-HRESULT d3d12_gl_graphics_arguments_validate(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
-        const struct d3d12_gl_root_argument *);
-HRESULT d3d12_gl_graphics_bind_constants(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
-        const struct d3d12_gl_root_argument *);
-HRESULT d3d12_gl_graphics_bind_vertex_resources(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *,
-        const struct d3d12_gl_root_argument *, ID3D12DescriptorHeap *, ID3D12DescriptorHeap *,
-        const D3D12_GPU_DESCRIPTOR_HANDLE *, const BOOL *, const UINT *);
-BOOL d3d12_gl_pipeline_uses_tables(struct d3d12_gl_device *, ID3D12PipelineState *);
-HRESULT d3d12_gl_graphics_table_binding(struct d3d12_gl_device *, ID3D12PipelineState *, ID3D12RootSignature *, BOOL, UINT *, UINT *);
 HRESULT d3d12_gl_fences_set_event(struct d3d12_gl_device *, ID3D12Fence *const *, const UINT64 *, UINT,
         D3D12_MULTIPLE_FENCE_WAIT_FLAGS, HANDLE);
 HRESULT d3d12_gl_queue_present(ID3D12CommandQueue *, HRESULT (*)(IUnknown *, UINT, UINT), IUnknown *, UINT, UINT);

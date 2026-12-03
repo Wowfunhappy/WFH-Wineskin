@@ -148,7 +148,6 @@ static HRESULT swapchain_present_now(IUnknown *iface, UINT interval, UINT flags)
     BOOL fullscreen;
     TRACE("chain %p, interval %u, flags %#x.\n", chain, interval, flags);
     TRACE_(d3d12_cmd)("present.\n");
-    d3d12_gl_target_dump_present();
     if (interval > 4) return DXGI_ERROR_INVALID_CALL;
     /* Allowing tearing is permission to present without synchronization, not
      * a guarantee about the window server's scanout. DO_NOT_WAIT is separate. */

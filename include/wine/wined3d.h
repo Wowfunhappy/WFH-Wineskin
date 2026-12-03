@@ -2861,7 +2861,6 @@ void * __cdecl wined3d_shader_get_parent(const struct wined3d_shader *shader);
 ULONG __cdecl wined3d_shader_incref(struct wined3d_shader *shader);
 HRESULT __cdecl wined3d_shader_set_local_constants_float(struct wined3d_shader *shader,
         UINT start_idx, const float *src_data, UINT vector4f_count);
-BOOL __cdecl wined3d_sm4_get_instruction_operand_count(unsigned int opcode, unsigned int *dst, unsigned int *src);
 
 HRESULT __cdecl wined3d_shader_resource_view_create(const struct wined3d_view_desc *desc,
         struct wined3d_resource *resource, void *parent, const struct wined3d_parent_ops *parent_ops,
