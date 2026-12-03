@@ -2264,6 +2264,7 @@ HRESULT CDECL wined3d_swapchain_state_resize_target(struct wined3d_swapchain_sta
     struct wined3d_output_desc output_desc;
     RECT original_window_rect, window_rect;
     int x, y, width, height;
+    BOOL windowed; /* WINESKIN */
     HWND window;
     HRESULT hr;
 
@@ -2273,7 +2274,7 @@ HRESULT CDECL wined3d_swapchain_state_resize_target(struct wined3d_swapchain_sta
 
     window = state->device_window;
 
-    if (state->desc.windowed)
+    if ((windowed = state->desc.windowed))
     {
         SetRect(&window_rect, 0, 0, mode->width, mode->height);
         AdjustWindowRectEx(&window_rect,
@@ -2330,6 +2331,10 @@ HRESULT CDECL wined3d_swapchain_state_resize_target(struct wined3d_swapchain_sta
 
     wined3d_mutex_unlock();
 
+    /* WINESKIN: win32u clips a full-screen window and sizes what is presented to it by its present rectangle, which
+     * wined3d_swapchain_state_set_fullscreen() sets to the mode: a new mode is a new rectangle. */
+    if (!windowed)
+        set_window_present_rect(window, x, y, width, height);
     MoveWindow(window, x, y, width, height, TRUE);
 
     return WINED3D_OK;
