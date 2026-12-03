@@ -2859,12 +2859,14 @@ static bool use_ffp_clear(const struct wined3d_texture *texture, unsigned int lo
 }
 
 /* WINESKIN: clears every slice of a level of a 3D texture. A level is one sub-resource, and the
- * framebuffer wined3d_texture_gl_clear() clears has its first slice only; the others would keep
+ * framebuffer wined3d_texture_gl_clear() clears other textures through has its first slice only; the others would keep
  * what the driver's memory held (OS X does not hand out zeroed texture memory), where Direct3D
  * programs find zeroes. Nex Machina's voxel volumes (512x512x512, written a brick at a time by
  * compute shaders) showed that memory as the level's ground. The level is attached as a layered
- * framebuffer, which a clear fills in all its layers. */
-static void wined3d_texture_gl_clear_3d_level(struct wined3d_texture *texture, unsigned int sub_resource_idx,
+ * framebuffer, which a clear fills in all its layers; where that can't be, each slice on its own. NVIDIA's driver
+ * drops a layered clear that follows a clear of the first slice to the same colour (~/WineskinTests/vlm/layerclear2.c),
+ * so nothing clears the first slice before. Returns false if the texture can't be cleared this way. */
+static bool wined3d_texture_gl_clear_3d_level(struct wined3d_texture *texture, unsigned int sub_resource_idx,
         struct wined3d_context_gl *context_gl, unsigned int location)
 {
     static const GLfloat zero_f[4];
@@ -2872,22 +2874,43 @@ static void wined3d_texture_gl_clear_3d_level(struct wined3d_texture *texture, u
     static const GLint zero_i[4];
     const struct wined3d_format_gl *format_gl = wined3d_format_gl(texture->resource.format);
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    unsigned int level = sub_resource_idx % texture->level_count;
+    unsigned int level = sub_resource_idx % texture->level_count, layer, layer_count;
+    bool layered = true, ret = true;
     GLint old_fbo = 0;
     GLuint fbo, name;
 
     if (!gl_info->fbo_ops.glFramebufferTexture || !gl_info->gl_ops.ext.p_glClearBufferfv)
-        return;
+        return false;
 
     name = wined3d_texture_gl_get_texture_name(wined3d_texture_gl(texture), &context_gl->c,
             location == WINED3D_LOCATION_TEXTURE_SRGB);
+    gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
+    context_invalidate_state(&context_gl->c, STATE_RASTERIZER);
+    gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    context_invalidate_state(&context_gl->c, STATE_BLEND);
     gl_info->gl_ops.gl.p_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_fbo);
     gl_info->fbo_ops.glGenFramebuffers(1, &fbo);
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-    gl_info->fbo_ops.glFramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, name, level);
-    gl_info->gl_ops.gl.p_glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+    layer_count = wined3d_texture_get_level_depth(texture, level);
+    for (layer = 0; layer < (layered ? 1 : layer_count); ++layer)
     {
+        if (layered)
+            gl_info->fbo_ops.glFramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, name, level);
+        else
+            gl_info->fbo_ops.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, name, level, layer);
+        gl_info->gl_ops.gl.p_glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        if (gl_info->fbo_ops.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            if (!layered)
+            {
+                WARN("The framebuffer of slice %u of level %u of 3D texture %p is incomplete.\n", layer, level, texture);
+                ret = false;
+                break;
+            }
+            layered = false;
+            --layer;
+            continue;
+        }
         if (!(format_gl->f.attrs & WINED3D_FORMAT_ATTR_INTEGER))
             GL_EXTCALL(glClearBufferfv(GL_COLOR, 0, zero_f));
         else if (format_gl->type == GL_BYTE || format_gl->type == GL_SHORT || format_gl->type == GL_INT)
@@ -2895,13 +2918,10 @@ static void wined3d_texture_gl_clear_3d_level(struct wined3d_texture *texture, u
         else
             GL_EXTCALL(glClearBufferuiv(GL_COLOR, 0, zero_u));
     }
-    else
-    {
-        WARN("The layered framebuffer of level %u of 3D texture %p is incomplete.\n", level, texture);
-    }
     gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_fbo);
     gl_info->fbo_ops.glDeleteFramebuffers(1, &fbo);
     checkGLcall("clear the slices of a 3D texture");
+    return ret;
 }
 
 static bool wined3d_texture_gl_clear(struct wined3d_texture *texture,
@@ -2931,6 +2951,16 @@ static bool wined3d_texture_gl_clear(struct wined3d_texture *texture,
             ERR("Unexpected depth clear value %08e.\n", sub_resource->clear_value.depth);
         if (format->stencil_size && sub_resource->clear_value.stencil)
             ERR("Unexpected stencil clear value %x.\n", sub_resource->clear_value.stencil);
+    }
+
+    /* WINESKIN: see wined3d_texture_gl_clear_3d_level() */
+    if (texture->resource.type == WINED3D_RTYPE_TEXTURE_3D && !format->depth_size && !format->stencil_size
+            && (location == WINED3D_LOCATION_TEXTURE_RGB || location == WINED3D_LOCATION_TEXTURE_SRGB)
+            && use_ffp_clear(texture, location)
+            && wined3d_texture_gl_clear_3d_level(texture, sub_resource_idx, context_gl, location))
+    {
+        wined3d_texture_validate_location(texture, sub_resource_idx, location);
+        return true;
     }
 
     if (use_ffp_clear(texture, location))
@@ -2974,11 +3004,6 @@ static bool wined3d_texture_gl_clear(struct wined3d_texture *texture,
 
         gl_info->gl_ops.gl.p_glClear(clear_mask);
         checkGLcall("clear texture");
-
-        /* WINESKIN: the other slices of a 3D texture's level */
-        if (texture->resource.type == WINED3D_RTYPE_TEXTURE_3D && !format->depth_size && !format->stencil_size
-                && (location == WINED3D_LOCATION_TEXTURE_RGB || location == WINED3D_LOCATION_TEXTURE_SRGB))
-            wined3d_texture_gl_clear_3d_level(texture, sub_resource_idx, context_gl, location);
 
         wined3d_texture_validate_location(texture, sub_resource_idx, location);
         return true;
