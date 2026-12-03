@@ -150,7 +150,9 @@ update_wrapper()
 		exclude_options+=("--exclude=/$item")
 	done
 
-	rsync -a --delete "${exclude_options[@]}" "$template_contents/" "$app_contents/"
+	# By contents (-c): a packed file keeps the modification time of what it holds, and packed against
+	# another dictionary it can have the same size too.
+	rsync -a -c --delete "${exclude_options[@]}" "$template_contents/" "$app_contents/"
 
 	# Info.plist is the template's with the wrapper's own name and identifier (a wrapper with no
 	# program has none; the wrapper sets it from its program at its next launch).
