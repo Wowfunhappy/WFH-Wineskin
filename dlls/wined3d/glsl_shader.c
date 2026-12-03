@@ -4691,6 +4691,9 @@ static void shader_glsl_add_instruction_modifiers(const struct wined3d_shader_in
     {
         if ((dst = &ins->dst[i])->reg.type == WINED3DSPR_NULL)
             continue;
+        /* WINESKIN: the memory that an atomic instruction or a store changes is a destination too, and not a register. */
+        if (dst->reg.type == WINED3DSPR_UAV || dst->reg.type == WINED3DSPR_GROUPSHAREDMEM)
+            continue;
 
         if (ins->flags & WINED3DSI_PRECISE_XYZW)
         {
