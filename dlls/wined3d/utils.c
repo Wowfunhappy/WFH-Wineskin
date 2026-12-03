@@ -1848,6 +1848,19 @@ static const struct wined3d_format_srgb_info format_srgb_info[] =
     {WINED3DFMT_BC7_UNORM_SRGB,      WINED3DFMT_BC7_UNORM},
 };
 
+/* WINESKIN: a view of such a format decodes what it reads. */
+bool wined3d_format_id_is_srgb(enum wined3d_format_id format_id)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(format_srgb_info); ++i)
+    {
+        if (format_srgb_info[i].srgb_format_id == format_id)
+            return true;
+    }
+    return false;
+}
+
 static inline int get_format_idx(enum wined3d_format_id format_id)
 {
     if ((unsigned int)format_id < WINED3D_FORMAT_FOURCC_BASE)

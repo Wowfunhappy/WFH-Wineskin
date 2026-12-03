@@ -562,6 +562,7 @@ struct cl_shadow
     unsigned int texel_size;
     struct wined3d_gl_texel_format texel, source_texel;
     bool no_draw[2]; /* copies from and to the shadow that can't be draws */
+    bool srgb; /* for views of an sRGB format: the shadow has the decoded values, which filtering needs */
     uint32_t serial; /* the texture's content_serial the shadow is in step with */
     bool loaded;
     struct wined3d_device *device; /* whose names "source" and "name" are */
@@ -655,7 +656,7 @@ static void cl_shadow_destroy(struct wined3d_context_gl *context_gl, struct cl_s
 
 /* The shadow of a level of "texture_gl"; "image_target" is a cube face's target. */
 static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, struct wined3d_texture_gl *texture_gl,
-        GLuint source, GLenum image_target, unsigned int level, GLenum target)
+        GLuint source, GLenum image_target, unsigned int level, GLenum target, bool srgb)
 {
     const struct wined3d_format *format = texture_gl->t.resource.format;
     const struct wined3d_format_gl *format_gl = wined3d_format_gl(format);
@@ -678,7 +679,8 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     LIST_FOR_EACH_ENTRY(shadow, &cl_shadows, struct cl_shadow, entry)
     {
         if (shadow->device == context_gl->c.device && shadow->source == source
-                && shadow->image_target == image_target && shadow->level == level && shadow->target == target)
+                && shadow->image_target == image_target && shadow->level == level && shadow->target == target
+                && shadow->srgb == srgb)
         {
             if (shadow->width == width && shadow->height == height && shadow->depth == depth)
             {
@@ -694,7 +696,8 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     if (!(shadow = calloc(1, sizeof(*shadow))))
         return NULL;
     shadow->device = context_gl->c.device;
-    shadow->no_draw[1] = !!getenv("WINESKIN_CL_SHADOW_PBO");
+    /* A pixel buffer has the stored values, not the decoded ones. */
+    shadow->no_draw[1] = !srgb && getenv("WINESKIN_CL_SHADOW_PBO");
     shadow->source = source;
     shadow->source_target = texture_gl->target;
     shadow->image_target = image_target;
@@ -703,8 +706,9 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     shadow->height = height;
     shadow->depth = depth;
     shadow->target = target;
+    shadow->srgb = srgb;
 
-    if (cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false)))
+    if (!srgb && cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false)))
     {
         /* A shadow of another target than the texture's keeps its format. */
         shadow->internal = wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false);
@@ -745,7 +749,8 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     }
 
     wined3d_gl_texel_format_from_format(&shadow->source_texel, format);
-    if (shadow->internal == wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false))
+    shadow->source_texel.srgb = srgb;
+    if (!srgb && shadow->internal == wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false))
         shadow->texel = shadow->source_texel;
     else
         wined3d_gl_texel_format_from_internal(&shadow->texel, shadow->internal);
@@ -1214,7 +1219,7 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     struct wined3d_texture *texture = &texture_gl->t;
     unsigned int level = desc->u.texture.level_idx, layers;
     enum wined3d_cl_image_dim dim;
-    bool volume, layered, shareable;
+    bool volume, layered, shareable, srgb;
 
     memset(view, 0, sizeof(*view));
     view->texture_gl = texture_gl;
@@ -1257,6 +1262,15 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     view->kind = WINED3D_CL_IMAGE_KIND(dim, cl_texture_channel(texture));
     shareable = cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture->resource,
             wined3d_format_gl(texture->resource.format), false));
+    srgb = !uav && wined3d_format_id_is_srgb(desc->format_id);
+    if (srgb && (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA))
+    {
+        /* These have no shadows. */
+        FIXME("A kernel reads the stored values of a multisample sRGB texture.\n");
+        srgb = false;
+    }
+    if (srgb)
+        shareable = false;
     if (layered || !shareable)
     {
         if (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
@@ -1265,7 +1279,7 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
             return false;
         }
         if (!(view->shadow = cl_get_shadow(context_gl, texture_gl, view->name, view->target, level,
-                layered ? GL_TEXTURE_2D_ARRAY : 0)))
+                layered ? GL_TEXTURE_2D_ARRAY : 0, srgb)))
             return false;
         view->name = view->shadow->name;
         view->target = view->shadow->target;

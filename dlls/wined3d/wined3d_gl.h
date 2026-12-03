@@ -694,6 +694,8 @@ struct wined3d_gl_texel_format
 {
     enum wined3d_gl_texel_type type;
     uint8_t bits[4];
+    /* The stored values are sRGB encoded: a copy to a format without it decodes them. */
+    bool srgb;
 };
 
 /* One image of a texture: a level of a layer, cube face or 3D slice.

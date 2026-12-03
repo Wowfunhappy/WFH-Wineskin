@@ -248,6 +248,9 @@ static bool copy_shader_add_main(struct wined3d_string_buffer *buffer, const str
     }
     if (!program->reinterpret)
     {
+        if (program->src_format.srgb && !program->dst_format.srgb)
+            shader_addline(buffer, "    t.rgb = mix(pow(max(t.rgb + 0.055, 0.0) / 1.055, vec3(2.4)), t.rgb / 12.92,"
+                    " lessThanEqual(t.rgb, vec3(0.04045)));\n");
         shader_addline(buffer, "    dst = %s(t);\n}\n", copy_output_type(dst));
         return true;
     }
@@ -377,6 +380,7 @@ static struct wined3d_gl_copy_program *copy_get_program(struct wined3d_context_g
     {
         if (program->src_target == src_target && program->reinterpret == reinterpret
                 && program->src_format.type == src_format->type && program->dst_format.type == dst_format->type
+                && program->src_format.srgb == src_format->srgb && program->dst_format.srgb == dst_format->srgb
                 && (!reinterpret || !memcmp(program->src_format.bits, src_format->bits, sizeof(src_format->bits))))
             return program->id ? program : NULL;
     }

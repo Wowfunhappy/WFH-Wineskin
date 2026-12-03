@@ -4955,6 +4955,7 @@ struct wined3d_format
     enum wined3d_format_id typeless_id;
 };
 
+bool wined3d_format_id_is_srgb(enum wined3d_format_id format_id); /* WINESKIN */
 const struct wined3d_format *wined3d_get_format(const struct wined3d_adapter *adapter,
         enum wined3d_format_id format_id, unsigned int bind_flags);
 /* WINESKIN: see typeless_unorm_formats in utils.c. */
