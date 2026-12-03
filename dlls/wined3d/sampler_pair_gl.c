@@ -40,8 +40,6 @@
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(d3d);
-
 #define PAIR_NAMES 16384
 
 /* written and read on the owner device's command stream thread only */

@@ -4265,8 +4265,52 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
     tail = queue->tail;
     packet = wined3d_next_cs_packet(queue->data, &tail, WINED3D_CS_QUEUE_MASK);
 
+/* WINESKIN: the name of an operation for hitch_log.c, "DRAW". */
+const char *wined3d_cs_op_name(unsigned int op)
+{
+    return debug_cs_op(op) + strlen("WINED3D_CS_OP_");
+}
+
+/* WINESKIN: the longest operation of a frame, for hitch_log.c; "ticks" is what it took, "lock_ticks" the
+ * wait for the OpenGL commands of another thread before it. */
+static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULONGLONG ticks, ULONGLONG lock_ticks)
+{
+    C_ASSERT(WINED3D_CS_OP_STOP < WINED3D_HITCH_OPS);
+
+    wined3d_hitch_op_ticks[opcode] += ticks;
+    ++wined3d_hitch_op_count[opcode];
+    if (lock_ticks > wined3d_hitch_longest_op && lock_ticks > ticks)
+    {
+        wined3d_hitch_op(lock_ticks, "waiting for another thread's OpenGL commands before %s", debug_cs_op(opcode));
+        return;
+    }
+    if (ticks <= wined3d_hitch_longest_op)
+        return;
+
+    if (opcode == WINED3D_CS_OP_UPDATE_SUB_RESOURCE)
+    {
+        const struct wined3d_cs_update_sub_resource *op = data;
+
+        wined3d_hitch_op(ticks, "%s, %s %s %ux%ux%u sub-resource %u", debug_cs_op(opcode),
+                debug_d3dresourcetype(op->resource->type), debug_d3dformat(op->resource->format->id), op->resource->width,
+                op->resource->height, op->resource->depth, op->sub_resource_idx);
+    }
+    else if (opcode == WINED3D_CS_OP_CALLBACK)
+    {
+        const struct wined3d_cs_callback *op = data;
+
+        wined3d_hitch_op(ticks, "%s, wined3d.dll+%#Ix", debug_cs_op(opcode),
+                (const char *)op->callback - (const char *)GetModuleHandleW(L"wined3d.dll"));
+    }
+    else
+    {
+        wined3d_hitch_op(ticks, "%s", debug_cs_op(opcode));
+    }
+}
+
     if (packet->size)
     {
+    ULONGLONG hitch_start = 0, hitch_locked = 0; /* WINESKIN */
         opcode = *(const enum wined3d_cs_op *)packet->data;
 
         TRACE("Executing %s.\n", debug_cs_packet(packet));
@@ -4286,7 +4330,11 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
             if (cs_stats > 0)
                 cs_stat(CS_STAT_BATCH);
         }
+        if (wined3d_hitch_log_on) /* WINESKIN */
+            hitch_start = wined3d_hitch_ticks();
         if (cs_stats > 0) /* WINESKIN */
+        if (hitch_start) /* WINESKIN: the lock is taken in some programs only */
+            hitch_locked = cs->command_lock_depth ? wined3d_hitch_ticks() : hitch_start;
             cs_stat_slow_op = packet->data;
         wined3d_cs_op_handlers[opcode](cs, packet->data);
         if (cs_stats > 0) /* WINESKIN */
@@ -4303,6 +4351,8 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
 }
 
 static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const void *data)
+        if (hitch_start) /* WINESKIN */
+            wined3d_cs_hitch_op(opcode, packet->data, wined3d_hitch_ticks() - hitch_locked, hitch_locked - hitch_start);
 {
     const struct wined3d_cs_execute_command_list *op = data;
     SIZE_T start = 0, end = op->list->data_size;
@@ -4367,6 +4417,7 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     LONGLONG long_flush_delay = 0, short_flush_delay = 0, idle_flush = 0; /* WINESKIN */
     LONGLONG short_flush_limit = 0; /* WINESKIN */
     unsigned int flushes_helped = 0; /* WINESKIN */
+    LONGLONG hitch_idle = 0; /* WINESKIN: see hitch_log.c */
     BOOL idle_poll = FALSE; /* WINESKIN */
     bool run = true;
 
@@ -4467,6 +4518,8 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
 
                         if (!idle_start)
                             idle_start = now;
+                if (!spin_count && wined3d_hitch_log_on) /* WINESKIN: see hitch_log.c */
+                    hitch_idle = wined3d_hitch_begin();
                         if (list_empty(&cs->query_poll_list) || now - query_progress < flush_delay)
                             goto no_flush;
                         if (now - idle_start < flush_delay && (flush_delay == long_flush_delay
@@ -4497,6 +4550,11 @@ no_flush: /* WINESKIN */
 
     cs->queue[WINED3D_CS_QUEUE_MAP].tail = cs->queue[WINED3D_CS_QUEUE_MAP].head;
     cs->queue[WINED3D_CS_QUEUE_DEFAULT].tail = cs->queue[WINED3D_CS_QUEUE_DEFAULT].head;
+        if (hitch_idle) /* WINESKIN */
+        {
+            wined3d_hitch_end(WINED3D_HITCH_IDLE, hitch_idle, 0);
+            hitch_idle = 0;
+        }
     TRACE("Stopped.\n");
     FreeLibraryAndExitThread(wined3d_module, 0);
 }

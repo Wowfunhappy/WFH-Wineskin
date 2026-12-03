@@ -3315,12 +3315,26 @@ enum wined3d_hitch_kind
 {
     WINED3D_HITCH_PROGRAM,
     WINED3D_HITCH_KERNEL,
+    WINED3D_HITCH_IDLE,         /* the command stream thread waits for commands */
+    WINED3D_HITCH_SWAP,         /* the buffer swap */
     WINED3D_HITCH_KIND_COUNT
 };
 extern bool wined3d_hitch_log_on;
 LONGLONG wined3d_hitch_begin(void);
 void wined3d_hitch_end(enum wined3d_hitch_kind kind, LONGLONG start, unsigned int id);
 void wined3d_hitch_frame(void);
+void wined3d_hitch_op(ULONGLONG ticks, const char *format, ...) __WINE_PRINTF_ATTR(2, 3);
+/* The time-stamp counter: operations are timed by it, a call each takes a few nanoseconds. */
+static inline ULONGLONG wined3d_hitch_ticks(void)
+{
+    return __builtin_ia32_rdtsc();
+}
+extern ULONGLONG wined3d_hitch_longest_op; /* in ticks; wined3d_hitch_op() wants only longer ones */
+/* The kinds of operations, by enum wined3d_cs_op, since the last frame: their time in ticks and their number. */
+#define WINED3D_HITCH_OPS 64
+extern ULONGLONG wined3d_hitch_op_ticks[WINED3D_HITCH_OPS];
+extern unsigned int wined3d_hitch_op_count[WINED3D_HITCH_OPS];
+const char *wined3d_cs_op_name(unsigned int op);
 extern LONGLONG wined3d_cs_stat_copy_texels; /* WINESKIN: see cs_stat() in cs.c */
 extern unsigned int wined3d_cs_stat_copy_count; /* WINESKIN: see cs_stat() in cs.c */
 bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, const struct wined3d_state *state,
