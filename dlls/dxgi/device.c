@@ -434,20 +434,29 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
     struct dxgi_device *device = impl_from_IWineDXGISwapChainFactory(iface);
     struct wined3d_swapchain_desc wined3d_desc;
     struct IDXGIOutput *containing_output;
-    struct dxgi_factory *dxgi_factory;
+    IWineDXGIFactory *device_factory;
     struct d3d11_swapchain *object;
     HRESULT hr;
 
     TRACE("iface %p, factory %p, window %p, desc %p, fullscreen_desc %p, output %p, swapchain %p.\n",
             iface, factory, window, desc, fullscreen_desc, output, swapchain);
 
-    if (!(dxgi_factory = unsafe_impl_from_IDXGIFactory(factory)))
+    if (!unsafe_impl_from_IDXGIFactory(factory))
     {
         WARN("Factory %p is not a valid dxgi factory.\n", factory);
         return E_FAIL;
     }
 
-    if (FAILED(hr = dxgi_get_output_from_window(&dxgi_factory->IWineDXGIFactory_iface, window, &containing_output)))
+    /* WINESKIN: the wined3d swapchain refers to the output's wined3d output until it is destroyed. The outputs of the
+     * device's own factory live as long as the wined3d device; "factory" can go earlier. It can also know a monitor that
+     * the device's factory is too old for. */
+    if (FAILED(hr = IWineDXGIAdapter_GetParent(device->adapter, &IID_IWineDXGIFactory, (void **)&device_factory)))
+        return hr;
+    hr = dxgi_get_output_from_window(device_factory, window, &containing_output);
+    IWineDXGIFactory_Release(device_factory);
+    if (hr == DXGI_ERROR_NOT_FOUND)
+        hr = dxgi_get_output_from_window((IWineDXGIFactory *)factory, window, &containing_output);
+    if (FAILED(hr))
     {
         WARN("Failed to get output from window %p, hr %#lx.\n", window, hr);
         return hr;
