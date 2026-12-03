@@ -21,10 +21,12 @@
  * and the work moves from the frame that first needs a shader to the next
  * launch's loading time.
  *
- * The file is ~/Library/Caches/Wineskin/Shaders/<hash of the program's
- * path and the device's feature level>.glsl-cache (a game's Direct3D 9 and
- * Direct3D 11 renderers need different shaders, and each would compile the
- * other's): a header naming this build of wined3d and the OpenGL
+ * The file is <folder>/Shaders/<hash of the program's path and the device's
+ * feature level>.glsl-cache, where the folder is the wrapper's own in
+ * ~/Library/Caches (WINESKIN_CACHE_FOLDER, which the wrapper's launcher sets)
+ * or, for a program run without a launcher, ~/Library/Caches/Wineskin. (A
+ * game's Direct3D 9 and Direct3D 11 renderers need different shaders, and each
+ * would compile the other's.) It has a header naming this build of wined3d and the OpenGL
  * renderer (a different one starts an empty file), then one record per
  * source. Shaders are keyed by their GLSL text, so the generator runs as it
  * always does and whatever selects a variant is part of the key. Programs are
@@ -342,12 +344,25 @@ static BOOL get_cache_path(WCHAR *path, unsigned int size)
         hash = hash_bytes(hash, &level, sizeof(level));
     }
 
+    /* WINESKIN_CACHE_FOLDER is a Unix path. */
+    len = GetEnvironmentVariableW(L"WINESKIN_CACHE_FOLDER", dir + 8, ARRAY_SIZE(dir) - 8);
+    if (len && len < ARRAY_SIZE(dir) - 64 && dir[8] == '/')
+    {
+        memcpy(dir, L"\\\\?\\unix", 8 * sizeof(*dir));
+        for (i = 8; dir[i]; ++i)
+            if (dir[i] == '/') dir[i] = '\\';
+    }
     /* WINEHOMEDIR is the Mac home folder as an NT path, \??\Z:\Users\<name> */
-    if (!(len = GetEnvironmentVariableW(L"WINEHOMEDIR", dir, ARRAY_SIZE(dir))) || len > ARRAY_SIZE(dir) - 64
-            || len < 5 || wcsncmp(dir, L"\\??\\", 4))
+    else if ((len = GetEnvironmentVariableW(L"WINEHOMEDIR", dir, ARRAY_SIZE(dir))) && len <= ARRAY_SIZE(dir) - 64
+            && len >= 5 && !wcsncmp(dir, L"\\??\\", 4))
+    {
+        memmove(dir, dir + 4, (len - 3) * sizeof(*dir));
+        wcscat(dir, L"\\Library\\Caches\\Wineskin");
+    }
+    else
+    {
         return FALSE;
-    memmove(dir, dir + 4, (len - 3) * sizeof(*dir));
-    wcscat(dir, L"\\Library\\Caches\\Wineskin");
+    }
     CreateDirectoryW(dir, NULL);
     wcscat(dir, L"\\Shaders");
     CreateDirectoryW(dir, NULL);

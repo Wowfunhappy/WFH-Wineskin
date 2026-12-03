@@ -877,6 +877,11 @@ Wine's link to the Mac's Documents. "AppData in Application Support" (on) and "D
 Support" (off) in the configuration window choose; turning AppData off moves it back into the prefix, and
 turning Documents off links the Mac's Documents again, leaving what the program saved where it is.
 
+A wrapper's shader cache (`dlls/wined3d/shader_precompile.h`) is in `~/Library/Caches/<DataFolder>/Shaders`, in a folder of
+the same name as the one in Application Support. The launcher names the folder to Wine in `WINESKIN_CACHE_FOLDER`;
+a program run without a launcher uses `~/Library/Caches/Wineskin/Shaders`. What every wrapper with the same engine shares (unpacked
+engine files) is in `~/Library/Caches/Wineskin/Files` and `Libraries`. All of it can be deleted while no wrapper runs and is made again.
+
 Each wrapper carries its own engine and is independent of every other. `wrapper/Update Existing
 Wrappers.command` brings wrappers up to this build: it replaces a wrapper's engine and launcher with
 those of `build/WFH Wineskin.app`, keeps its Windows environment, settings, name and icon, and has Wine

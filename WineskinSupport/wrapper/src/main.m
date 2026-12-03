@@ -106,6 +106,7 @@ static NSString *const kIdentifierPathKey = @"IdentifierPath";
 @class Wrapper;
 static NSString *DataFolderPath(Wrapper *w);
 static NSString *FolderRedirects(Wrapper *w, BOOL ready);
+static NSString *CacheFolderPath(Wrapper *w);
 /* Set by --create-prefix: the user folder stays in the prefix as Wine makes it, for the build to make
    users\Default of. */
 static BOOL keepUserFolderInPrefix;
@@ -473,6 +474,8 @@ static NSString *UnpackedLibraries(NSString *lib)
     [env removeObjectForKey:@"WINESKIN_FOLDERS"];
     NSString *folders = FolderRedirects(self, NO);
     if (folders.length) env[@"WINESKIN_FOLDERS"] = folders;
+    [env removeObjectForKey:@"WINESKIN_CACHE_FOLDER"];
+    if (!keepUserFolderInPrefix) env[@"WINESKIN_CACHE_FOLDER"] = CacheFolderPath(self);
     env[@"CFProcessPath"] = [[NSBundle mainBundle] executablePath];
     /* Every Wine process takes this bundle as its own. The process this one becomes (ExecProgram) is
        the bundle's application; winemac starts the others as agents, which become applications when
@@ -705,6 +708,15 @@ static NSString *DataFolderPath(Wrapper *w)
         [w save];
     }
     return [dirs.firstObject stringByAppendingPathComponent:name];
+}
+
+/* The wrapper's folder in ~/Library/Caches, with the name of the one in Application Support. What is in
+   it can be made again: wined3d keeps the program's shaders there (dlls/wined3d/shader_precompile.h). */
+static NSString *CacheFolderPath(Wrapper *w)
+{
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+
+    return [dirs.firstObject stringByAppendingPathComponent:DataFolderPath(w).lastPathComponent];
 }
 
 static BOOL IsLink(NSString *path)
