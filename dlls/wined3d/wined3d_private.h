@@ -2782,6 +2782,7 @@ HRESULT wined3d_output_get_gamma_ramp(struct wined3d_output *output, struct wine
 struct wined3d_adapter
 {
     unsigned int ordinal;
+    struct wined3d *wined3d; /* WINESKIN: which the adapter lives as long as. */
 
     struct wined3d_d3d_info d3d_info;
     struct wined3d_driver_info driver_info;
@@ -4392,6 +4393,9 @@ struct wined3d_swapchain_state
     struct wined3d *wined3d;
     struct wined3d_swapchain_desc desc;
     struct wined3d_swapchain_state_parent *parent;
+    /* WINESKIN: the wined3d that desc.output belongs to, with a reference: an output can come from a factory other than the
+     * device's, which a program can release first. See wined3d_swapchain_state_set_output_owner(). */
+    struct wined3d *output_owner;
 
     struct wined3d_display_mode original_mode, d3d_mode;
     RECT original_window_rect;
@@ -4403,6 +4407,7 @@ struct wined3d_swapchain_state
 };
 
 void wined3d_swapchain_state_cleanup(struct wined3d_swapchain_state *state);
+void wined3d_swapchain_state_set_output_owner(struct wined3d_swapchain_state *state, struct wined3d_output *output);
 void wined3d_swapchain_state_register(struct wined3d_swapchain_state *state);
 void wined3d_swapchain_state_restore_from_fullscreen(struct wined3d_swapchain_state *state,
         HWND window, const RECT *window_rect);

@@ -99,6 +99,7 @@ void wined3d_swapchain_cleanup(struct wined3d_swapchain *swapchain)
             wined3d_swapchain_state_restore_from_fullscreen(&swapchain->state, swapchain->state.device_window, NULL);
         }
     }
+    wined3d_swapchain_state_set_output_owner(&swapchain->state, NULL); /* WINESKIN */
 }
 
 void wined3d_swapchain_gl_cleanup(struct wined3d_swapchain_gl *swapchain_gl)
@@ -1545,6 +1546,20 @@ static enum wined3d_format_id adapter_format_from_backbuffer_format(const struct
     return pixelformat_for_depth(backbuffer_format->byte_count * CHAR_BIT);
 }
 
+/* WINESKIN: state->desc.output is read until the swapchain's end. NULL lets go of the owner, after the last read. */
+void wined3d_swapchain_state_set_output_owner(struct wined3d_swapchain_state *state, struct wined3d_output *output)
+{
+    struct wined3d *owner = output ? output->adapter->wined3d : NULL, *old = state->output_owner;
+
+    if (owner == old)
+        return;
+    if (owner)
+        wined3d_incref(owner);
+    state->output_owner = owner;
+    if (old)
+        wined3d_decref(old);
+}
+
 static HRESULT wined3d_swapchain_state_init(struct wined3d_swapchain_state *state,
         const struct wined3d_swapchain_desc *desc, HWND window, struct wined3d *wined3d,
         struct wined3d_swapchain_state_parent *parent)
@@ -1605,6 +1620,7 @@ static HRESULT wined3d_swapchain_state_init(struct wined3d_swapchain_state *stat
     state->device_window = window;
     state->desc.device_window = window;
     state->parent = parent;
+    wined3d_swapchain_state_set_output_owner(state, desc->output); /* WINESKIN */
 
     if (desc->flags & WINED3D_SWAPCHAIN_REGISTER_STATE)
         wined3d_swapchain_state_register(state);
@@ -1861,6 +1877,7 @@ err:
     CloseHandle(swapchain->frame_latency_semaphore);
 
     wined3d_swapchain_state_cleanup(&swapchain->state);
+    wined3d_swapchain_state_set_output_owner(&swapchain->state, NULL); /* WINESKIN */
     wined3d_mutex_unlock();
 
     return hr;
@@ -2662,6 +2679,7 @@ HRESULT CDECL wined3d_swapchain_state_set_fullscreen(struct wined3d_swapchain_st
     }
 
     state->desc.output = swapchain_desc->output;
+    wined3d_swapchain_state_set_output_owner(state, swapchain_desc->output); /* WINESKIN */
     state->desc.windowed = swapchain_desc->windowed;
 
     if (windowed != state->desc.windowed)
@@ -2689,6 +2707,7 @@ void CDECL wined3d_swapchain_state_get_size(const struct wined3d_swapchain_state
 void CDECL wined3d_swapchain_state_destroy(struct wined3d_swapchain_state *state)
 {
     wined3d_swapchain_state_cleanup(state);
+    wined3d_swapchain_state_set_output_owner(state, NULL); /* WINESKIN */
     free(state);
 }
 

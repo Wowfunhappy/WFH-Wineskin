@@ -3563,6 +3563,7 @@ HRESULT wined3d_init(struct wined3d *wined3d, uint32_t flags)
         WARN("Failed to create adapter.\n");
         return E_FAIL;
     }
+    wined3d->adapters[0]->wined3d = wined3d; /* WINESKIN */
     wined3d->adapter_count = 1;
 
     return WINED3D_OK;
