@@ -872,9 +872,11 @@ creates the prefix and before each run.
 
 The Windows user's folder (`C:\users\Wineskin`) is the wrapper's own folder in `~/Library/Application Support` (named
 after the wrapper the first time, kept in `Wineskin.plist` as `DataFolder`), where settings and saved games
-outlast the wrapper. It is laid over the folder in the prefix: the empty folders that Windows programs expect (`Saved Games`,
-`AppData\Local\Temp`, ...) are in the prefix, and one appears in Application Support when a program puts something into it
-("folders that are other Unix folders" in `dlls/ntdll/unix/file.c`). Documents, Downloads, Music, Pictures and Videos are the
+outlast the wrapper. It is laid over the folder in the prefix ("folders that are other Unix folders" in `dlls/ntdll/unix/file.c`): the prefix's has
+the empty folders that Windows programs expect (`Saved Games`, `AppData\Local\Temp`, ...) and what installers put there, since a program run with
+"Install Software…" or "Run Other Program…" (or `Wineskin --install`) has the prefix's folder alone, so that a per-user install is part of the wrapper. When
+the program runs, it sees both: what it makes goes to Application Support, a file of the prefix's that it changes is copied there first, and what it
+deletes is deleted in both. Documents, Downloads, Music, Pictures and Videos are the
 Mac's, but for Documents with "Documents in Application Support" (off by default) in the configuration window; turning that off moves
 what is there to the Mac's Documents.
 

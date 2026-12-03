@@ -104,6 +104,7 @@
 #include <sys/extattr.h>
 #endif
 #ifdef __APPLE__
+# include <copyfile.h> /* WINESKIN: copy_up_place_file() */
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 #include <time.h>
@@ -2086,10 +2087,12 @@ static char *get_drive_root_path( int drive )
  *
  * After a tab, a line can name the folder's place, a Unix folder that the Unix folder is laid over
  * ("C:\users\Wineskin|/Users/name/Library/Application Support/Game<tab><prefix>/drive_c/users/Wineskin"):
- * a directory that is missing in the Unix folder but is there in the place is that one
- * (lookup_folder_place()), a listing shows those of both (append_place_entries()), and what a program
- * makes is made in the Unix folder, after the directories it is in (make_place_parents()). The place
- * holds directories only; the Unix folder itself can be missing until something is put into it.
+ * a file or directory that is missing in the Unix folder but is there in the place is that one
+ * (lookup_folder_place()), and a listing shows those of both (append_place_entries()). What a program
+ * makes is made in the Unix folder, after the directories it is in (make_place_parents()), and a file of
+ * the place that it opens to change is copied there first (copy_up_place_file()). Deleting or renaming a
+ * file or directory takes the place's of that name with it, and a directory of the place is deleted
+ * there. The Unix folder itself can be missing until something is put into it.
  *
  * A path in such a folder is looked up in its Unix folder. The folder's components match a path's as
  * names in a directory do, whatever their case or by their short names; of the folders that hold a
@@ -2302,6 +2305,12 @@ static const char *path_below( const char *path, const char *folder )
     return path + len;
 }
 
+static BOOL exists( const char *path )
+{
+    struct stat st;
+    return !lstat( path, &st );
+}
+
 /* Makes the directories that hold a file which is about to be made in a folder that is laid over a
  * place: lookup_folder_place() gives such a name where the place has them. */
 static void make_place_parents( const char *unix_name )
@@ -2331,8 +2340,8 @@ static void make_place_parents( const char *unix_name )
     free( path );
 }
 
-/* The directory of a place that a directory is laid over or is itself, by the descriptor of either; NULL
- * for none. *is_place is whether it is the place's directory itself. Free the result. */
+/* The file or directory of a place that a file or directory is laid over or is itself, by the descriptor of
+ * either; NULL for none. *is_place is whether it is the place's own. Free the result. */
 static char *get_place_dir( int fd, BOOL *is_place )
 {
 #ifdef F_GETPATH
@@ -2351,7 +2360,7 @@ static char *get_place_dir( int fd, BOOL *is_place )
         else if ((below = path_below( path, redirect->real_dir ))) *is_place = FALSE;
         else continue;
         if (asprintf( &ret, *below ? "%s/%s" : "%s", redirect->place, below ) == -1) return NULL;
-        if (is_directory( ret )) return ret;
+        if (exists( ret )) return ret;
         free( ret );
         return NULL;
     }
@@ -2359,7 +2368,7 @@ static char *get_place_dir( int fd, BOOL *is_place )
     return NULL;
 }
 
-/* Whether a place's directory has directories in it: the directory laid over it isn't empty then. */
+/* Whether a place's directory has anything in it: the directory laid over it isn't empty then. */
 static BOOL place_has_entries( const char *place )
 {
     struct dirent *de;
@@ -2368,26 +2377,24 @@ static BOOL place_has_entries( const char *place )
 
     if (!dir) return FALSE;
     while (!ret && (de = readdir( dir )))
-    {
-        char *path;
-
-        if (de->d_name[0] == '.') continue;
-        if (asprintf( &path, "%s/%s", place, de->d_name ) == -1) break;
-        ret = is_directory( path );
-        free( path );
-    }
+        ret = strcmp( de->d_name, "." ) && strcmp( de->d_name, ".." );
     closedir( dir );
     return ret;
 }
 
-/* Removes a place's directory and the empty ones in it, after the directory laid over it has been
+/* Removes a place's file, or its directory and the empty ones in it, after the one laid over it has been
  * renamed or deleted. rmdir() leaves any that holds something. */
 static void remove_place_dir( const char *place )
 {
     struct dirent *de;
-    DIR *dir = opendir( place );
+    DIR *dir;
 
-    if (dir)
+    if (!is_directory( place ))
+    {
+        unlink( place );
+        return;
+    }
+    if ((dir = opendir( place )))
     {
         while ((de = readdir( dir )))
         {
@@ -2403,23 +2410,119 @@ static void remove_place_dir( const char *place )
     rmdir( place );
 }
 
-/* get_place_dir() of the place's directory that a handle's directory is laid over, not of a handle of the
- * place's own directory */
+/* Copies what a place's directory holds into the directory laid over it, before that one is renamed; what
+ * the directory has of the same name stays. Then the place's directory can go (remove_place_tree()). */
+static void copy_up_place_tree( const char *place, const char *upper )
+{
+    struct dirent *de;
+    DIR *dir;
+
+    if (!(dir = opendir( place ))) return;
+    while ((de = readdir( dir )))
+    {
+        char *from, *to;
+
+        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+        if (asprintf( &from, "%s/%s", place, de->d_name ) == -1) break;
+        if (asprintf( &to, "%s/%s", upper, de->d_name ) == -1)
+        {
+            free( from );
+            break;
+        }
+        if (is_directory( from ))
+        {
+            mkdir( to, 0777 );
+            if (is_directory( to )) copy_up_place_tree( from, to );
+        }
+#ifdef __APPLE__
+        else if (!exists( to )) copyfile( from, to, NULL, COPYFILE_ALL | COPYFILE_EXCL );
+#endif
+        free( from );
+        free( to );
+    }
+    closedir( dir );
+}
+
+/* Removes a place's directory with everything in it. */
+static void remove_place_tree( const char *place )
+{
+    struct dirent *de;
+    DIR *dir;
+
+    if (!is_directory( place ))
+    {
+        unlink( place );
+        return;
+    }
+    if ((dir = opendir( place )))
+    {
+        while ((de = readdir( dir )))
+        {
+            char *path;
+
+            if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+            if (asprintf( &path, "%s/%s", place, de->d_name ) == -1) break;
+            remove_place_tree( path );
+            free( path );
+        }
+        closedir( dir );
+    }
+    rmdir( place );
+}
+
+/* get_place_dir() of the place's file or directory that a handle's is laid over, not of a handle of the
+ * place's own */
 static char *get_place_dir_under_handle( HANDLE handle )
 {
     int fd, needs_close;
     char *place = NULL;
     BOOL is_place;
-    struct stat st;
 
     if (!get_folder_redirect_count() || server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return NULL;
-    if (!fstat( fd, &st ) && S_ISDIR( st.st_mode ) && (place = get_place_dir( fd, &is_place )) && is_place)
+    if ((place = get_place_dir( fd, &is_place )) && is_place)
     {
         free( place );
         place = NULL;
     }
     if (needs_close) close( fd );
     return place;
+}
+
+
+/* A file of a place that is about to be changed: it is copied, with its attributes, to the folder laid over
+ * the place, and the copy's name is returned (to be freed); NULL when the name (as given, or without links in
+ * it) is no such file. */
+static char *copy_up_place_file( const char *unix_name )
+{
+    unsigned int i, count = get_folder_redirect_count();
+    const char *below;
+    struct stat st;
+    char *upper;
+
+    if (lstat( unix_name, &st ) || !S_ISREG( st.st_mode )) return NULL;
+    for (i = 0; i < count; i++)
+    {
+        const struct folder_redirect *redirect = &folder_redirects[i];
+
+        if (!redirect->place) continue;
+        if (!(below = path_below( unix_name, redirect->place ))) below = path_below( unix_name, redirect->real_place );
+        if (!below || !*below) continue;
+        if (asprintf( &upper, "%s/%s", redirect->unix_dir, below ) == -1) return NULL;
+        make_place_parents( upper );
+#ifdef __APPLE__
+        if (copyfile( unix_name, upper, NULL, COPYFILE_ALL | COPYFILE_EXCL ) && errno != EEXIST)
+#else
+        if (TRUE)
+#endif
+        {
+            WARN( "could not copy %s to %s\n", debugstr_a(unix_name), debugstr_a(upper) );
+            free( upper );
+            return NULL;
+        }
+        TRACE( "%s is changed as %s\n", debugstr_a(unix_name), debugstr_a(upper) );
+        return upper;
+    }
+    return NULL;
 }
 
 
@@ -2892,8 +2995,8 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
 }
 
 
-/* WINESKIN: adds the directories of the place that a directory is laid over and that it doesn't have
- * itself ("folders that are other Unix folders") */
+/* WINESKIN: adds what the place that a directory is laid over has and the directory doesn't have itself
+ * ("folders that are other Unix folders") */
 static void append_place_entries( struct dir_data *data, int fd, const UNICODE_STRING *mask )
 {
     struct dirent *de;
@@ -2910,7 +3013,7 @@ static void append_place_entries( struct dir_data *data, int fd, const UNICODE_S
 
             if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
             if (asprintf( &path, "%s/%s", place, de->d_name ) == -1) break;
-            if (is_directory( path ) && append_entry( data, de->d_name, NULL, mask ) && data->count > count)
+            if (exists( path ) && append_entry( data, de->d_name, NULL, mask ) && data->count > count)
             {
                 for (i = 0; i < count; i++)
                     if (!wcsicmp( data->names[i].long_name, data->names[count].long_name )) break;
@@ -3945,7 +4048,7 @@ static NTSTATUS lookup_folder_place( const struct folder_redirect *redirect, OBJ
     if (nt_pos == total) found = STATUS_SUCCESS;
     else found = lookup_unix_name( AT_FDCWD, &place_attr, &nt_name, nt_pos, &path, len, place_len,
                                    FILE_OPEN, FALSE, FALSE, 0 );
-    if (!found && is_directory( path ))
+    if (!found && exists( path ))
     {
         free( *unix_name );
         *unix_name = path;
@@ -5770,6 +5873,20 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
                 || disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE
                 || disposition == FILE_OVERWRITE_IF))
             unshare_engine_file( unix_name );
+        /* WINESKIN: a file of a place is changed as a copy; see "folders that are other Unix folders" */
+        if (!created && get_folder_redirect_count() && !new_attr.RootDirectory
+                && ((access & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | GENERIC_WRITE
+                               | GENERIC_ALL | MAXIMUM_ALLOWED))
+                    || disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF))
+        {
+            char *upper = copy_up_place_file( unix_name );
+
+            if (upper)
+            {
+                free( unix_name );
+                unix_name = upper;
+            }
+        }
         /* status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
                                  sharing, disposition, options, ea_buffer, ea_length ); */
         if (!status) /* WINESKIN */
@@ -5778,12 +5895,12 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 
-    /* WINESKIN: the place's directory goes with the one laid over it */
+    /* WINESKIN: the place's file or directory goes with the one laid over it */
     if (status == STATUS_SUCCESS && (options & FILE_DELETE_ON_CLOSE))
     {
         char *place = get_place_dir_under_handle( *handle );
 
-        if (place && !place_has_entries( place )) remove_place_dir( place );
+        if (place && !(is_directory( place ) && place_has_entries( place ))) remove_place_dir( place );
         free( place );
     }
 
@@ -6317,6 +6434,25 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
 
             if (server_get_unix_name( handle, &unix_name )) unix_name = NULL;
 
+#ifdef F_GETPATH
+            /* WINESKIN: a file of a place is changed as a copy; see "folders that are other Unix folders" */
+            if (get_folder_redirect_count())
+            {
+                char path[MAXPATHLEN], *upper;
+                int upper_fd;
+
+                if (fcntl( fd, F_GETPATH, path ) != -1 && (upper = copy_up_place_file( path )))
+                {
+                    if ((upper_fd = open( upper, O_RDONLY )) != -1)
+                    {
+                        if (needs_close) close( fd );
+                        fd = upper_fd;
+                        needs_close = TRUE;
+                    }
+                    free( upper );
+                }
+            }
+#endif
             mtime.QuadPart = info->LastWriteTime.QuadPart == -1 ? 0 : info->LastWriteTime.QuadPart;
             atime.QuadPart = info->LastAccessTime.QuadPart == -1 ? 0 : info->LastAccessTime.QuadPart;
 
@@ -6521,7 +6657,8 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 status = STATUS_ACCESS_DENIED;
                 break;
             }
-            if (info->DoDeleteFile && (place = get_place_dir_under_handle( handle )) && place_has_entries( place )) /* WINESKIN */
+            if (info->DoDeleteFile && (place = get_place_dir_under_handle( handle )) && is_directory( place )
+                    && place_has_entries( place )) /* WINESKIN */
             {
                 free( place );
                 status = STATUS_DIRECTORY_NOT_EMPTY;
@@ -6557,7 +6694,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             }
 
             if ((info->Flags & FILE_DISPOSITION_DELETE) && (place = get_place_dir_under_handle( handle ))
-                    && place_has_entries( place )) /* WINESKIN */
+                    && is_directory( place ) && place_has_entries( place )) /* WINESKIN */
             {
                 free( place );
                 status = STATUS_DIRECTORY_NOT_EMPTY;
@@ -6609,7 +6746,20 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             if (status == STATUS_NO_SUCH_FILE && !attr.RootDirectory) make_place_parents( unix_name ); /* WINESKIN */
             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
             {
-                place = get_place_dir_under_handle( handle ); /* WINESKIN */
+                /* WINESKIN: a directory takes what its place holds along */
+                if ((place = get_place_dir_under_handle( handle )) && is_directory( place ) && place_has_entries( place ))
+                {
+                    int fd, needs_close;
+                    char path[MAXPATHLEN];
+
+                    if (!server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL ))
+                    {
+#ifdef F_GETPATH
+                        if (fcntl( fd, F_GETPATH, path ) != -1) copy_up_place_tree( place, path );
+#endif
+                        if (needs_close) close( fd );
+                    }
+                }
                 SERVER_START_REQ( set_fd_name_info )
                 {
                     req->handle   = wine_server_obj_handle( handle );
@@ -6622,7 +6772,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                     status = wine_server_call( req );
                 }
                 SERVER_END_REQ;
-                if (place && !status) remove_place_dir( place ); /* WINESKIN */
+                if (place && !status) remove_place_tree( place ); /* WINESKIN */
                 free( place ); /* WINESKIN */
             }
             free( unix_name );

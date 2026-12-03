@@ -260,6 +260,9 @@ static void ShowLaunchFailure(NSString *message, NSString *information)
 - (NSString *)programUnixPath;
 - (NSString *)storedPathForUnixPath:(NSString *)path;
 - (NSString *)driveCPath;
+/* Programs run to install something (Install Software…, Run Other Program…): the Windows user's folder is the
+   prefix's, without Application Support, so that what they put there is part of the wrapper. */
+@property (assign) BOOL installing;
 @end
 
 /* The Zstandard decoder (zstddeclib.c, compiled with this file). */
@@ -1001,8 +1004,9 @@ static NSString *FolderRedirects(Wrapper *w, BOOL ready)
         NSDictionary *folders = UserFolderRedirects(w, data, YES, ready);
 
         if (alias.length && ![alias isEqual:kWindowsUser]) [names addObject:alias];
-        for (NSString *name in names)
-            [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@|%@\t%@", name, data, ProfilePlace(w)]];
+        if (!w.installing)
+            for (NSString *name in names)
+                [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@|%@\t%@", name, data, ProfilePlace(w)]];
         for (NSString *name in names)
             for (NSString *folder in folders)
                 [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@\\%@|%@", name, folder, folders[folder]]];
@@ -1127,40 +1131,22 @@ static NSString *const kUserFolders[] =
 
 /* Readies the "Wineskin" user's folder for the person running the wrapper now. The wrapper's folder in
    Application Support is laid over users\Wineskin in the prefix ("folders that are other Unix folders" in
-   dlls/ntdll/unix/file.c): the prefix's has the folders that Windows programs expect (kUserFolders)
-   and nothing in them, and Application Support gets a folder when a
-   program puts something into it. What else Wine put into the prefix's while the folders were not
-   elsewhere goes to Application Support (MoveItemsInto()), and a link Wine made there, such as Desktop's,
-   becomes a directory. Then the folders that are other folders are readied (FolderRedirects()). */
+   dlls/ntdll/unix/file.c): the prefix's has the folders that Windows programs expect (kUserFolders) and what
+   installers put there (Wrapper.installing), and Application Support gets what a program makes or changes. A link
+   Wine made there, such as Desktop's, becomes a directory. Then the folders that are other folders are readied
+   (FolderRedirects()). */
 static void ApplyProfile(Wrapper *w)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *profile = ProfilePlace(w), *data = DataFolderPath(w);
+    NSString *profile = ProfilePlace(w);
 
     KeepFolder(profile);
     for (NSString *item in [fm contentsOfDirectoryAtPath:profile error:NULL])
     {
-        NSString *src = [profile stringByAppendingPathComponent:item], *dst = [data stringByAppendingPathComponent:item];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:dst error:NULL];
+        NSString *src = [profile stringByAppendingPathComponent:item];
 
-        if (IsFinderItem(item)) continue;
         /* a link that Wine made there names a Mac folder */
-        if (IsLink(src))
-        {
-            [fm removeItemAtPath:src error:NULL];
-            continue;
-        }
-        if (IsEmptyTree(src)) continue;
-        [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
-        if (!attrs && [[fm attributesOfItemAtPath:src error:NULL][NSFileType] isEqual:NSFileTypeDirectory])
-        {
-            /* without the empty folders in it */
-            [fm createDirectoryAtPath:dst withIntermediateDirectories:NO attributes:nil error:NULL];
-            attrs = [fm attributesOfItemAtPath:dst error:NULL];
-        }
-        if (!attrs) [fm moveItemAtPath:src toPath:dst error:NULL];
-        else if ([attrs[NSFileType] isEqual:NSFileTypeDirectory]) MoveItemsInto(src, dst);
-        else [fm moveItemAtPath:src toPath:[data stringByAppendingPathComponent:FreeName(data, item, NO)] error:NULL];
+        if (IsLink(src)) [fm removeItemAtPath:src error:NULL];
     }
     for (size_t i = 0; i < sizeof(kUserFolders) / sizeof(*kUserFolders); i++)
         KeepFolder([profile stringByAppendingPathComponent:kUserFolders[i]]);
@@ -1893,9 +1879,11 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
     NSString *installer = panel.URL.path;
     NSSet *before = [NSSet setWithArray:[self programs]];
+    self.wrapper.installing = YES;
     [self runWine:[self argsForFile:installer] directory:[installer stringByDeletingLastPathComponent]
               log:@"Install" message:@"Installing… (the installer runs in its own windows)" waitServer:YES
        completion:^(int status) {
+        self.wrapper.installing = NO;
         [self offerProgramsNotIn:before];
     }];
 }
@@ -1906,9 +1894,10 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     panel.directoryURL = [NSURL fileURLWithPath:[self.wrapper driveCPath]];
     if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
     NSString *path = panel.URL.path;
+    self.wrapper.installing = YES;
     [self runWine:[self argsForFile:path] directory:[path stringByDeletingLastPathComponent]
               log:@"Other Program" message:[NSString stringWithFormat:@"Running %@…", path.lastPathComponent]
-       waitServer:NO completion:nil];
+       waitServer:YES completion:^(int status) { self.wrapper.installing = NO; }];
 }
 
 /* The programs in the C: drive. Uninstallers and setup programs are left out, as are Windows' own folders
@@ -1924,7 +1913,16 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     for (NSURL *url in e) {
         NSString *rel = [url.path substringFromIndex:root.length];
         NSString *lower = rel.lowercaseString;
-        if ([lower isEqualToString:@"/windows"] || [lower isEqualToString:@"/users"] ||
+        /* of the users' folders, the per-user install places of the Wineskin user (AppData\Local, but its Temp and
+           Microsoft) */
+        if (([lower isEqualToString:@"/users"] || [lower hasPrefix:@"/users/"]) &&
+            ![@[ @"/users", @"/users/wineskin", @"/users/wineskin/appdata", @"/users/wineskin/appdata/local" ] containsObject:lower] &&
+            (![lower hasPrefix:@"/users/wineskin/appdata/local/"] || [lower hasSuffix:@"/appdata/local/temp"] ||
+             [lower hasSuffix:@"/appdata/local/microsoft"])) {
+            [e skipDescendants];
+            continue;
+        }
+        if ([lower isEqualToString:@"/windows"] ||
             [lower isEqualToString:@"/programdata"] || [lower hasSuffix:@"/common files"] ||
             [lower hasSuffix:@"/internet explorer"] || [lower hasSuffix:@"/windows media player"] ||
             [lower hasSuffix:@"/windows nt"]) {
@@ -2337,9 +2335,11 @@ int main(int argc, const char *argv[])
 {
     @autoreleasepool {
         if (argc == 3 && !strcmp(argv[1], kSessionWatchArgument)) return WatchSession(atoi(argv[2]));
-        /* Command-line use: Wineskin --run <program args...> runs a program in this wrapper's prefix. */
-        if (argc > 2 && !strcmp(argv[1], "--run")) {
+        /* Command-line use: Wineskin --run <program args...> runs a program in this wrapper's prefix; --install
+           runs it as Install Software… does, with the Windows user's folder in the wrapper (Wrapper.installing). */
+        if (argc > 2 && (!strcmp(argv[1], "--run") || !strcmp(argv[1], "--install"))) {
             Wrapper *w = [[Wrapper alloc] init];
+            w.installing = !strcmp(argv[1], "--install");
             NSMutableArray *args = [NSMutableArray array];
             for (int i = 2; i < argc; i++) [args addObject:@(argv[i])];
             if ([w prefixExists]) ApplyDataFolders(w);
