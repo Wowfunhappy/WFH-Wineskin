@@ -15,14 +15,22 @@ mkdir -p "$HERE/build"
 "$WS_HOST_CC" $(ws_host_cflags x86_64) $(ws_host_ldflags x86_64) -fobjc-arc -O2 -Wall -Wno-deprecated-declarations \
     "$HERE/src/main.m" "$HERE/src/profiles.m" "$WS_REPO/dlls/ntdll/unix/zstddeclib.c" -framework Cocoa -framework ApplicationServices \
     -o "$HERE/build/Wineskin"
+# The window of "Compile cached shaders before startup" (src/progress.m), an agent application of its own.
+"$WS_HOST_CC" $(ws_host_cflags x86_64) $(ws_host_ldflags x86_64) -fobjc-arc -O2 -Wall -Wno-deprecated-declarations \
+    "$HERE/src/progress.m" -framework Cocoa -o "$HERE/build/Shader Progress"
 # Nothing in the launcher names the tree it was built in or the person who built it.
 /usr/bin/python "$HERE/../scripts/scrub-paths.py" "$HERE/build/Wineskin" > /dev/null
+/usr/bin/python "$HERE/../scripts/scrub-paths.py" "$HERE/build/Shader Progress" > /dev/null
 
 rm -rf "$APP"
 ditto "$ENGINE" "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/SharedSupport"
 cp "$HERE/build/Wineskin" "$APP/Contents/MacOS/Wineskin"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
+HELPER="$APP/Contents/Helpers/Shader Progress.app/Contents"
+mkdir -p "$HELPER/MacOS"
+cp "$HERE/build/Shader Progress" "$HELPER/MacOS/Shader Progress"
+cp "$HERE/Shader Progress-Info.plist" "$HELPER/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(cat "$WS_REPO/VERSION" | awk '{print $3}')" "$APP/Contents/Info.plist"
 cp "$HERE/Wineskin.icns" "$APP/Contents/Resources/Wineskin.icns"
 # The blank wrapper's icon, kept for a program that has none of its own.

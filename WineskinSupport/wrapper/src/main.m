@@ -1562,118 +1562,21 @@ static void StartSessionWatcher(void)
     }
 }
 
-/* The window of the option "Compile cached shaders before startup": a process of the bundle of its own, which
-   the launcher starts before it becomes the program. wined3d (precompile_wait() in
-   dlls/wined3d/shader_precompile.h) writes how far it is, "<done> <of>", to a file about ten times a second
-   and removes it at the end; the window is there while the file is, and goes when nothing has written to it for
-   a few seconds. The process ends with the session. */
-static const char *const kShaderProgressArgument = "--shader-progress";
-
-@interface ShaderProgress : NSObject
-@property (strong) NSString *path, *name;
-@property (strong) NSWindow *window;
-@property (strong) NSProgressIndicator *bar;
-@property (assign) pid_t app;
-@property (assign) int ticks;
-@end
-
-@implementation ShaderProgress
-
-- (void)makeWindow
-{
-    NSRect frame = NSMakeRect(0, 0, 400, 84);
-    self.window = [[NSWindow alloc] initWithContentRect:frame styleMask:NSTitledWindowMask backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = self.name;
-    self.window.releasedWhenClosed = NO;
-    self.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-
-    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(20, 18, 48, 48)];
-    NSString *iconFile = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIconFile"];
-    if (iconFile.length && !iconFile.pathExtension.length) iconFile = [iconFile stringByAppendingPathExtension:@"icns"];
-    icon.image = [[NSImage alloc] initWithContentsOfFile:[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:iconFile ?: @""]];
-    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
-    [self.window.contentView addSubview:icon];
-
-    NSTextField *label = [[NSTextField alloc] initWithFrame:NSMakeRect(82, 44, 298, 20)];
-    label.stringValue = @"Compiling shaders...";
-    label.editable = label.selectable = label.bezeled = label.drawsBackground = NO;
-    [self.window.contentView addSubview:label];
-
-    self.bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(84, 20, 296, 20)];
-    self.bar.indeterminate = NO;
-    self.bar.minValue = 0.0;
-    self.bar.maxValue = 1.0;
-    [self.window.contentView addSubview:self.bar];
-    [self.window center];
-}
-
-/* Whether the application in front is one of this bundle. */
-- (BOOL)inFront
+/* Starts the window of the option "Compile cached shaders before startup" (src/progress.m) for this process, which
+   is about to become the program; the path is the file of WINESKIN_SHADER_PROGRESS. */
+static void StartShaderProgress(Wrapper *w, NSString *path)
 {
     NSString *bundle = [[NSBundle mainBundle] bundlePath];
-    NSString *front = [[NSWorkspace sharedWorkspace] frontmostApplication].executableURL.path;
-    return [front hasPrefix:[bundle stringByAppendingString:@"/"]];
-}
-
-- (void)tick:(NSTimer *)timer
-{
-    unsigned int done = 0, total = 0;
-    struct stat st;
-    FILE *file = fopen(self.path.fileSystemRepresentation, "r");
-    BOOL fresh = NO;
-
-    if (file)
-    {
-        fresh = fscanf(file, "%u %u", &done, &total) == 2 && total && !fstat(fileno(file), &st) && time(NULL) - st.st_mtime < 4;
-        fclose(file);
-    }
-    if (fresh)
-    {
-        if (!self.window) [self makeWindow];
-        self.bar.doubleValue = MIN(1.0, (double)done / total);
-        /* over a full-screen program's window, and not over other applications */
-        self.window.level = [self inFront] ? CGShieldingWindowLevel() + 2 : NSNormalWindowLevel;
-        if (!self.window.isVisible) [self.window orderFrontRegardless];
-    }
-    else if (self.window.isVisible) [self.window orderOut:nil];
-
-    if (++self.ticks % 20 || !kill(self.app, 0)) return;
-    BOOL server;
-    EngineProcesses(&server);
-    if (server) return;
-    unlink(self.path.fileSystemRepresentation);
-    exit(0);
-}
-
-@end
-
-static int ShowShaderProgress(pid_t app, NSString *path)
-{
-    ShaderProgress *progress = [[ShaderProgress alloc] init];
-
-    progress.app = app;
-    progress.path = path;
-    progress.name = [[[Wrapper alloc] init] name];
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    [NSTimer scheduledTimerWithTimeInterval:0.1 target:progress selector:@selector(tick:) userInfo:nil repeats:YES];
-    [NSApp run];
-    return 0;
-}
-
-/* Starts the process for this one, which is about to become the program; the path is the file of WINESKIN_SHADER_PROGRESS. */
-static void StartShaderProgress(NSString *path)
-{
+    NSString *exe = [bundle stringByAppendingPathComponent:@"Contents/Helpers/Shader Progress.app/Contents/MacOS/Shader Progress"];
     char pid[16];
-    const char *exe = [[[NSBundle mainBundle] executablePath] fileSystemRepresentation];
-    const char *file = path.fileSystemRepresentation;
 
-    unlink(file);
+    unlink(path.fileSystemRepresentation);
     snprintf(pid, sizeof(pid), "%d", getpid());
     if (fork() == 0)
     {
         setsid();
-        execl(exe, exe, kShaderProgressArgument, pid, file, (char *)NULL);
+        execl(exe.fileSystemRepresentation, exe.fileSystemRepresentation, pid, path.fileSystemRepresentation,
+              bundle.fileSystemRepresentation, [w name].UTF8String, (char *)NULL);
         _exit(1);
     }
 }
@@ -1721,7 +1624,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     char **argv = calloc(args.count + 1, sizeof(char *));
     for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup([args[i] fileSystemRepresentation]);
     StartSessionWatcher();
-    if (env[@"WINESKIN_SHADER_PROGRESS"]) StartShaderProgress(env[@"WINESKIN_SHADER_PROGRESS"]);
+    if (env[@"WINESKIN_SHADER_PROGRESS"]) StartShaderProgress(w, env[@"WINESKIN_SHADER_PROGRESS"]);
     execv(argv[0], argv);
     int error = errno;
     perror("execv");
@@ -2467,7 +2370,6 @@ int main(int argc, const char *argv[])
 {
     @autoreleasepool {
         if (argc == 3 && !strcmp(argv[1], kSessionWatchArgument)) return WatchSession(atoi(argv[2]));
-        if (argc == 4 && !strcmp(argv[1], kShaderProgressArgument)) return ShowShaderProgress(atoi(argv[2]), @(argv[3]));
         /* Command-line use: Wineskin --run <program args...> runs a program in this wrapper's prefix. */
         if (argc > 2 && !strcmp(argv[1], "--run")) {
             Wrapper *w = [[Wrapper alloc] init];

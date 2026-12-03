@@ -879,8 +879,8 @@ Mac's, but for Documents with "Documents in Application Support" (off by default
 what is there to the Mac's Documents.
 
 With "Compile cached shaders before startup" (off by default) the program's first Direct3D device waits until the shaders of its cache are
-compiled, and a small window with the app's icon and a progress bar shows how far that is (`ShowShaderProgress()` in `wrapper/src/main.m`, `precompile_wait()` in
-`dlls/wined3d/shader_precompile.h`). Without it they are compiled while the program runs.
+compiled, and a small window with the app's icon and a progress bar shows how far that is (`Contents/Helpers/Shader Progress.app`, an agent application without a Dock icon, from `wrapper/src/progress.m`;
+`precompile_wait()` in `dlls/wined3d/shader_precompile.h`). Without it they are compiled while the program runs.
 
 A wrapper's shader cache (`dlls/wined3d/shader_precompile.h`) is in `~/Library/Caches/<DataFolder>/Shaders`, in a folder of
 the same name as the one in Application Support. The launcher names the folder to Wine in `WINESKIN_CACHE_FOLDER`;
