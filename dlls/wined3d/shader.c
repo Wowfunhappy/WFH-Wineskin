@@ -1108,6 +1108,126 @@ static void uav_store_tracker_source(const struct uav_store_tracker *tracker,
     }
 }
 
+/* WINESKIN: typed temporaries. A temporary register of a shader of model 4 or later (except hull shaders,
+ * whose phases declare their own) gets the GLSL type its instructions use most, float, int or uint
+ * (wined3d_shader_reg_maps.temp_types), so that they read and write it without bit casts. Signed operands of
+ * instructions that don't depend on the sign count as unsigned (wined3d_shader_instruction_sign_agnostic()). Copies (mov, movc,
+ * swapc) take the type of the register they write, so they don't count. A register that an instruction with a
+ * destination modifier writes, or one of another data type, stays a float. Apple's GLSL compiler
+ * spends time quadratic in a program's operations, and each cast is one: an emulator's shaders of 26,000
+ * integer statements took minutes to link. Off with WINESKIN_NO_INT_TEMPS=1. */
+enum temp_vote {TEMP_VOTE_FLOAT, TEMP_VOTE_INT, TEMP_VOTE_UINT};
+
+static bool shader_int_temps_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv("WINESKIN_NO_INT_TEMPS");
+
+        enabled = !(e && *e && *e != '0');
+    }
+    return enabled;
+}
+
+static void shader_vote_temp_type(struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_shader_register *reg, bool force_float, bool sign_agnostic)
+{
+    int *votes;
+    unsigned int idx;
+
+    if (reg->type != WINED3DSPR_TEMP || reg->idx[0].rel_addr || (idx = reg->idx[0].offset) >= reg_maps->temp_vote_count)
+        return;
+    votes = &reg_maps->temp_votes[idx * 3];
+    if (votes[TEMP_VOTE_FLOAT] == INT_MAX)
+        return;
+    if (force_float)
+    {
+        votes[TEMP_VOTE_FLOAT] = INT_MAX;
+        return;
+    }
+    switch (reg->data_type)
+    {
+        case WINED3D_DATA_INT:
+            ++votes[sign_agnostic ? TEMP_VOTE_UINT : TEMP_VOTE_INT];
+            break;
+        case WINED3D_DATA_UINT:
+            ++votes[TEMP_VOTE_UINT];
+            break;
+        case WINED3D_DATA_FLOAT:
+        case WINED3D_DATA_UNORM:
+        case WINED3D_DATA_SNORM:
+            ++votes[TEMP_VOTE_FLOAT];
+            break;
+        default:
+            votes[TEMP_VOTE_FLOAT] = INT_MAX;
+            break;
+    }
+}
+
+static void shader_track_temp_types(struct wined3d_shader_reg_maps *reg_maps, const struct wined3d_shader_instruction *ins)
+{
+    bool sign_agnostic = wined3d_shader_instruction_sign_agnostic(ins->handler_idx);
+    unsigned int i;
+
+    if (ins->handler_idx == WINED3DSIH_DCL_TEMPS)
+    {
+        if (!reg_maps->temp_votes && ins->declaration.count
+                && (reg_maps->temp_votes = calloc(ins->declaration.count * 3, sizeof(*reg_maps->temp_votes))))
+            reg_maps->temp_vote_count = ins->declaration.count;
+        return;
+    }
+    if (!reg_maps->temp_votes)
+        return;
+
+    for (i = 0; i < ins->src_count; ++i)
+    {
+        /* The values a copy moves take the type of its destination; a movc's condition is read as it is. */
+        if ((ins->handler_idx == WINED3DSIH_MOV || ins->handler_idx == WINED3DSIH_SWAPC
+                || (ins->handler_idx == WINED3DSIH_MOVC && i)))
+            continue;
+        shader_vote_temp_type(reg_maps, &ins->src[i].reg, false, sign_agnostic);
+    }
+    if (ins->handler_idx == WINED3DSIH_MOV || ins->handler_idx == WINED3DSIH_MOVC || ins->handler_idx == WINED3DSIH_SWAPC)
+    {
+        /* A copy with a modifier is float arithmetic. */
+        for (i = 0; i < ins->dst_count; ++i)
+            if (ins->dst[i].modifiers)
+                shader_vote_temp_type(reg_maps, &ins->dst[i].reg, true, false);
+        return;
+    }
+    /* A "precise" result goes through a float temporary whose bits the register takes in its type
+     * (shader_glsl_add_instruction_modifiers()); a destination modifier keeps the register a float. */
+    for (i = 0; i < ins->dst_count; ++i)
+        shader_vote_temp_type(reg_maps, &ins->dst[i].reg, !!ins->dst[i].modifiers, sign_agnostic);
+}
+
+/* WINESKIN: turns the votes into wined3d_shader_reg_maps.temp_types. */
+static void shader_finish_temp_types(struct wined3d_shader_reg_maps *reg_maps)
+{
+    unsigned int i;
+
+    if (!reg_maps->temp_votes)
+        return;
+    for (i = 0; i < reg_maps->temp_vote_count; ++i)
+    {
+        const int *votes = &reg_maps->temp_votes[i * 3];
+        enum wined3d_data_type type;
+
+        if (votes[TEMP_VOTE_FLOAT] == INT_MAX
+                || (votes[TEMP_VOTE_FLOAT] >= votes[TEMP_VOTE_INT] && votes[TEMP_VOTE_FLOAT] >= votes[TEMP_VOTE_UINT]))
+            continue;
+        type = votes[TEMP_VOTE_INT] >= votes[TEMP_VOTE_UINT] ? WINED3D_DATA_INT : WINED3D_DATA_UINT;
+        if (!reg_maps->temp_types && !(reg_maps->temp_types = calloc(reg_maps->temp_vote_count,
+                sizeof(*reg_maps->temp_types))))
+            break;
+        reg_maps->temp_types[i] = type;
+    }
+    free(reg_maps->temp_votes);
+    reg_maps->temp_votes = NULL;
+}
+
 /* WINESKIN: the control flow an instruction is in, innermost last, for the switches the GLSL backend
  * writes as a loop (wined3d_shader_reg_maps.written_switches): those that a break inside an if, or a
  * conditional break, leaves. */
@@ -1375,6 +1495,9 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             shader_track_nvfp_texture_uav(reg_maps, &ins);
         if (shader_version.major >= 4) /* WINESKIN */
             shader_track_switch_breaks(&switch_breaks, reg_maps, &ins);
+        if (shader_version.major >= 4 && shader_version.type != WINED3D_SHADER_TYPE_HULL
+                && shader_int_temps_enabled()) /* WINESKIN */
+            shader_track_temp_types(reg_maps, &ins);
 
         /* Handle declarations. */
         if (ins.handler_idx == WINED3DSIH_DCL
@@ -2248,6 +2371,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
         }
     }
 
+    shader_finish_temp_types(reg_maps); /* WINESKIN */
     return WINED3D_OK;
 }
 
@@ -2257,6 +2381,8 @@ static void shader_cleanup_reg_maps(struct wined3d_shader_reg_maps *reg_maps)
 
     free(reg_maps->constf);
     free(reg_maps->sampler_map.entries);
+    free(reg_maps->temp_types); /* WINESKIN */
+    free(reg_maps->temp_votes);
 
     LIST_FOR_EACH_ENTRY_SAFE(reg, reg_next, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
         free(reg);

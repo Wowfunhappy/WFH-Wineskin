@@ -21,7 +21,9 @@
  *   gamma-encoded. frame.txt has each image's range, mean and count of
  *   values that are not finite.
  * WINESKIN_D3D_FRAME_DUMP_PROBE=<x>,<y> prints the colour targets' values at
- * that pixel after each draw that changed them ("PROBE").
+ * that pixel after each draw that changed them ("PROBE"), and each image the
+ * dump reads (the textures of DETAILS=2) gets its texel at that position,
+ * scaled from the pass's target to the image ("at probe").
  * WINESKIN_D3D_FRAME_DUMP_NEAR=<depth> finds the draws that flood a shadow map:
  * a draw into a depth-only target reports how many texels of each quarter of
  * the target hold at least that depth when the counts change ("NEAR"). The
@@ -406,6 +408,18 @@ static void dump_write(struct wined3d_context_gl *context_gl, const struct dump_
         for (c = 0; c < channels; ++c)
             fprintf(dump.log, " [%g %g mean %g]", min[c], max[c],
                     sum[c] / ((double)target->width * target->height));
+        /* The texel under the PROBE pixel, its position scaled from the pass's target to this image (integer
+         * texels as integers). */
+        if (dump.probe && dump.target.width && dump.target.height && target != &dump.target)
+        {
+            unsigned int px = min((unsigned int)((uint64_t)dump.probe_x * target->width / dump.target.width), target->width - 1);
+            unsigned int py = min((unsigned int)((uint64_t)dump.probe_y * target->height / dump.target.height), target->height - 1);
+
+            p = data + ((size_t)py * target->width + px) * channels;
+            fprintf(dump.log, " at probe %u,%u:", px, py);
+            for (c = 0; c < channels; ++c)
+                fprintf(dump.log, target->integer ? " %.0f" : " %.9g", target->integer ? p[c] * 255.0f : p[c]);
+        }
         fprintf(dump.log, "\n");
 
         /* A small image is also written with its values: "name".f32, floats, the channels of a texel in

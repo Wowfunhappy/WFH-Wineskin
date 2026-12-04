@@ -11914,6 +11914,10 @@ static bool vsir_src_is_masked(enum vkd3d_shader_opcode opcode, unsigned int src
     vkd3d_unreachable();
 }
 
+/* WINESKIN: the kinds of value a register holds, see temp_allocator_open_register(). */
+#define TEMP_CLASS_FLOAT 0x1
+#define TEMP_CLASS_INTEGER 0x2
+
 struct liveness_tracker
 {
     struct liveness_tracker_reg
@@ -11921,10 +11925,21 @@ struct liveness_tracker
         bool written;
         bool fixed_mask;
         uint8_t mask;
+        uint8_t classes; /* WINESKIN: TEMP_CLASS_* of its accesses */
         unsigned int interior_loop_start, interior_loop_depth;
         unsigned int first_write, last_access, last_read;
     } *ssa_regs, *temp_regs;
 };
+
+/* WINESKIN */
+static uint8_t temp_class_from_data_type(enum vsir_data_type data_type)
+{
+    if (data_type_is_integer(data_type) || data_type_is_bool(data_type))
+        return TEMP_CLASS_INTEGER;
+    if (data_type_is_floating_point(data_type) || data_type == VSIR_DATA_SNORM || data_type == VSIR_DATA_UNORM)
+        return TEMP_CLASS_FLOAT;
+    return 0;
+}
 
 static void liveness_track_src(struct liveness_tracker *tracker, struct vsir_src_operand *src, unsigned int index)
 {
@@ -11945,6 +11960,7 @@ static void liveness_track_src(struct liveness_tracker *tracker, struct vsir_src
 
     reg->last_read = index;
     reg->last_access = index;
+    reg->classes |= temp_class_from_data_type(src->reg.data_type);
     if (!reg->written)
     {
         WARN("Register %s%u used uninitialised in instruction %u. Recording implicit write.\n",
@@ -11978,6 +11994,7 @@ static void liveness_track_dst(struct liveness_tracker *tracker, struct vsir_dst
     reg->last_access = index;
     reg->written = true;
     reg->mask |= dst->write_mask;
+    reg->classes |= temp_class_from_data_type(dst->reg.data_type);
 
     switch (opcode)
     {
@@ -12171,6 +12188,9 @@ struct temp_allocator
     unsigned int new_temp_count;
     enum vkd3d_result result;
     uint8_t *current_allocation;
+    /* WINESKIN: the TEMP_CLASS_* each register holds, when values are kept apart by kind */
+    uint8_t *register_class;
+    bool separate_classes; /* WINESKIN */
     bool ps_1_x;
 };
 
@@ -12355,19 +12375,29 @@ static const char *debug_temp_allocator_reg(const struct temp_allocator_reg *reg
     return vkd3d_dbg_sprintf("%s%u", reg->type == VSIR_REGISTER_SSA ? "sr" : "r", reg->idx);
 }
 
+/* WINESKIN: with "register_class", values used only as integers get registers of their own, and all other values
+ * the rest. A register then holds one kind of value, which a backend can declare with that type (wined3d's GLSL
+ * declares integer registers as ivec4 or uvec4): bit casts are left only where a value really changes its kind. Apple's
+ * GLSL compiler spends time quadratic in a program's operations, and every cast is one. */
 static void temp_allocator_open_register(struct temp_allocator *allocator, struct temp_allocator_reg *reg)
 {
     const size_t reg_count = allocator->ssa_count + allocator->temp_count;
     const struct liveness_tracker_reg *liveness_reg = reg->liveness_reg;
     uint8_t *current_allocation = allocator->current_allocation;
+    uint8_t *register_class = allocator->register_class;
+    uint8_t value_class;
     size_t i;
 
     if (!liveness_reg->written)
         return;
 
+    value_class = liveness_reg->classes == TEMP_CLASS_INTEGER ? TEMP_CLASS_INTEGER : TEMP_CLASS_FLOAT;
     for (i = 0; i < reg_count; ++i)
     {
         const uint8_t available_mask = ~current_allocation[i] & 0xf;
+
+        if (register_class && register_class[i] && register_class[i] != value_class)
+            continue;
 
         if (liveness_reg->fixed_mask)
         {
@@ -12377,6 +12407,8 @@ static void temp_allocator_open_register(struct temp_allocator *allocator, struc
                 reg->allocated_mask = liveness_reg->mask;
                 reg->fixed_mask = true;
                 current_allocation[i] |= reg->allocated_mask;
+                if (register_class)
+                    register_class[i] = value_class;
                 allocator->new_temp_count = max(allocator->new_temp_count, i + 1);
                 TRACE("Allocated r%u%s for %s (liveness %u-%u).\n",
                         reg->temp_id, debug_vsir_writemask(reg->allocated_mask),
@@ -12406,6 +12438,8 @@ static void temp_allocator_open_register(struct temp_allocator *allocator, struc
                 reg->allocated_mask = vsir_combine_write_masks(available_mask, mask);
                 reg->fixed_mask = false;
                 current_allocation[i] |= reg->allocated_mask;
+                if (register_class)
+                    register_class[i] = value_class;
                 allocator->new_temp_count = max(allocator->new_temp_count, i + 1);
                 TRACE("Allocated r%u%s for %s (liveness %u-%u).\n",
                         reg->temp_id, debug_vsir_writemask(reg->allocated_mask),
@@ -12487,7 +12521,9 @@ static enum vkd3d_result temp_allocator_compute_allocation_map(struct temp_alloc
      * amount. */
     if (!(allocator->current_allocation = vkd3d_calloc(reg_count, sizeof(*allocator->current_allocation)))
             || !(open_order = vkd3d_calloc(reg_count, sizeof(*open_order)))
-            || !(close_order = vkd3d_calloc(reg_count, sizeof(*close_order))))
+            || !(close_order = vkd3d_calloc(reg_count, sizeof(*close_order)))
+            || (allocator->separate_classes
+            && !(allocator->register_class = vkd3d_calloc(reg_count, sizeof(*allocator->register_class)))))
     {
         vkd3d_free(close_order);
         vkd3d_free(open_order);
@@ -12579,6 +12615,8 @@ static enum vkd3d_result temp_allocator_compute_allocation_map(struct temp_alloc
     vkd3d_free(close_order);
     vkd3d_free(open_order);
     vkd3d_free(allocator->current_allocation);
+    vkd3d_free(allocator->register_class);
+    allocator->register_class = NULL;
     return VKD3D_OK;
 }
 
@@ -12599,7 +12637,7 @@ static enum vkd3d_result temp_allocator_compute_allocation_map(struct temp_alloc
  * The intent for temp contraction is that HLSL will output each distinct
  * variable to a unique temp ID. */
 static enum vkd3d_result vsir_allocate_temp_registers(struct vsir_program *program,
-        struct vkd3d_shader_message_context *message_context)
+        struct vkd3d_shader_message_context *message_context, bool separate_classes)
 {
     struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
     struct temp_allocator allocator = {0};
@@ -12628,6 +12666,8 @@ static enum vkd3d_result vsir_allocate_temp_registers(struct vsir_program *progr
 
     if (program->shader_version.type == VKD3D_SHADER_TYPE_PIXEL && program->shader_version.major < 2)
         allocator.ps_1_x = true;
+    /* WINESKIN: see temp_allocator_open_register(). */
+    allocator.separate_classes = separate_classes;
 
     if ((ret = temp_allocator_compute_allocation_map(&allocator, &tracker)) < 0)
     {
@@ -17561,7 +17601,9 @@ static enum vkd3d_result vsir_allocate_temp_registers_transform(struct vsir_prog
 {
     enum vkd3d_result ret;
 
-    if ((ret = vsir_allocate_temp_registers(program, ctx->message_context)) < 0)
+    /* WINESKIN: DXIL programs, whose values carry their kind (the program says shader model 5 by now). */
+    if ((ret = vsir_allocate_temp_registers(program, ctx->message_context,
+            ctx->compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)) < 0)
         return ret;
     if (ctx->compile_info->target_type == VKD3D_SHADER_TARGET_DXBC_TPF)
         ret = vsir_update_dcl_temps(program, ctx->message_context);

@@ -1169,6 +1169,27 @@ enum wined3d_uav_store_mode
     WINED3D_UAV_STORE_ANY,
 };
 
+/* WINESKIN: instructions whose signed integer operands give the same bits read as unsigned: their operands are
+ * unsigned where temporaries are typed (shader_track_temp_types(), shader_glsl_handle_instruction()), so that
+ * integer registers need no conversions between ivec4 and uvec4. The offset and width of bfi, ubfe and ibfe are
+ * not among them: GLSL's bitfieldInsert() and bitfieldExtract() take them as int. */
+static inline bool wined3d_shader_instruction_sign_agnostic(enum WINED3D_SHADER_INSTRUCTION_HANDLER handler)
+{
+    switch (handler)
+    {
+        case WINED3DSIH_IADD:
+        case WINED3DSIH_IEQ:
+        case WINED3DSIH_INE:
+        case WINED3DSIH_INEG:
+        case WINED3DSIH_ISHL:
+        case WINED3DSIH_IMUL: /* the low half; the GLSL backend writes no high half */
+        case WINED3DSIH_IMAD:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct wined3d_shader_reg_maps
 {
     struct wined3d_shader_version shader_version;
@@ -1177,6 +1198,12 @@ struct wined3d_shader_reg_maps
     WORD labels;                                    /* MAX_LABELS, 16 */
     DWORD temporary;                                /* 32 */
     unsigned int temporary_count;
+    /* WINESKIN: the type the GLSL backend declares each temporary with, one enum wined3d_data_type (FLOAT,
+     * INT or UINT) of temporary_count each, NULL for all float (shader_track_temp_types()); and the votes that
+     * decide it while the registers are recorded, three per temporary. */
+    uint8_t *temp_types;
+    int *temp_votes;
+    unsigned int temp_vote_count;
     uint32_t *constf;                               /* pixel, vertex */
     struct list indexable_temps;
     const struct wined3d_shader_immediate_constant_buffer *icb;

@@ -763,6 +763,22 @@ static const char *shader_glsl_dump_directory(void)
     return directory;
 }
 
+/* WINESKIN: the hash of a shader's source as it is compiled (FNV-1a), which names its replacement
+ * (shader_glsl_replacement()). */
+static uint32_t shader_glsl_source_hash(const char **strings, const GLint *lengths, unsigned int count)
+{
+    uint32_t hash = 0x811c9dc5;
+    unsigned int i;
+    GLint j;
+
+    for (i = 0; i < count; ++i)
+    {
+        for (j = 0; j < lengths[i]; ++j)
+            hash = (hash ^ (unsigned char)strings[i][j]) * 0x01000193;
+    }
+    return hash;
+}
+
 static void shader_glsl_dump_source(GLuint shader, const char **strings, const GLint *lengths, unsigned int count)
 {
     const char *directory = shader_glsl_dump_directory();
@@ -778,6 +794,51 @@ static void shader_glsl_dump_source(GLuint shader, const char **strings, const G
     for (i = 0; i < count; ++i)
         fwrite(strings[i], 1, lengths[i], f);
     fclose(f);
+    sprintf(path, "%s\\hashes.txt", directory);
+    if (!(f = fopen(path, "a")))
+        return;
+    fprintf(f, "glsl-%u.glsl %08x\n", shader, shader_glsl_source_hash(strings, lengths, count));
+    fclose(f);
+}
+
+/* WINESKIN: for debugging, WINESKIN_D3D_GLSL_REPLACE=<directory> compiles <directory>\<hash>.glsl in place
+ * of a shader whose source has that hash (eight hex digits; WINESKIN_D3D_GLSL_DUMP lists the hash of each
+ * shader it writes in hashes.txt), so that a shader's intermediate values can be drawn. Shaders compiled
+ * ahead of their use are found by the generated source: run with WINE_D3D_CONFIG=ShaderPrecompile=n. */
+static char *shader_glsl_replacement(const char **strings, const GLint *lengths, unsigned int count)
+{
+    static const char *directory;
+    static bool read;
+    char path[MAX_PATH + 32], *text;
+    long size;
+    FILE *f;
+
+    if (!read)
+    {
+        directory = getenv("WINESKIN_D3D_GLSL_REPLACE");
+        read = true;
+    }
+    if (!directory || strlen(directory) >= MAX_PATH)
+        return NULL;
+    sprintf(path, "%s\\%08x.glsl", directory, shader_glsl_source_hash(strings, lengths, count));
+    if (!(f = fopen(path, "rb")))
+        return NULL;
+    text = NULL;
+    if (!fseek(f, 0, SEEK_END) && (size = ftell(f)) > 0 && !fseek(f, 0, SEEK_SET) && (text = malloc(size + 1)))
+    {
+        if (fread(text, 1, size, f) == size)
+        {
+            text[size] = 0;
+            ERR("Compiling %s in place of the generated source.\n", debugstr_a(path));
+        }
+        else
+        {
+            free(text);
+            text = NULL;
+        }
+    }
+    fclose(f);
+    return text;
 }
 
 static void shader_glsl_dump_program(GLuint program, GLuint vs, GLuint hs, GLuint ds, GLuint gs, GLuint ps)
@@ -802,6 +863,7 @@ static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint sh
     const char *strings[3];
     unsigned int count, i;
     GLint lengths[3];
+    char *replacement;
 
     TRACE("Compiling shader object %u.\n", shader);
 
@@ -830,7 +892,13 @@ static void shader_glsl_compile(const struct wined3d_gl_info *gl_info, GLuint sh
 
     /* WINESKIN: see shader_glsl_used_source() */
     // GL_EXTCALL(glShaderSource(shader, 1, &src, NULL));
-    GL_EXTCALL(glShaderSource(shader, count, strings, lengths));
+    if ((replacement = shader_glsl_replacement(strings, lengths, count))) /* WINESKIN */
+    {
+        GL_EXTCALL(glShaderSource(shader, 1, (const char **)&replacement, NULL));
+        free(replacement);
+    }
+    else
+        GL_EXTCALL(glShaderSource(shader, count, strings, lengths));
     checkGLcall("glShaderSource");
     GL_EXTCALL(glCompileShader(shader));
     checkGLcall("glCompileShader");
@@ -3638,8 +3706,14 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
     /* Declare temporary variables */
     if (reg_maps->temporary_count)
     {
+        /* WINESKIN: typed temporaries, see shader_glsl_temp_data_type() */
+        bool typed = reg_maps->temp_types && !ctx_priv->cl_key;
+
         for (i = 0; i < reg_maps->temporary_count; ++i)
-            shader_addline(buffer, "vec4 R%u;\n", i);
+            shader_addline(buffer, "%svec4 R%u;\n", !typed ? "" : reg_maps->temp_types[i] == WINED3D_DATA_INT ? "i"
+                    : reg_maps->temp_types[i] == WINED3D_DATA_UINT ? "u" : "", i);
+        if (typed)
+            shader_addline(buffer, "ivec4 itmp0, itmp1;\nuvec4 utmp0, utmp1;\nvec4 tmp_fixup;\n");
     }
     else if (version->major < 4)
     {
@@ -4459,6 +4533,9 @@ static void shader_glsl_sprintf_cast(struct wined3d_string_buffer *dst_param, co
         dst_data_type = WINED3D_DATA_FLOAT;
     if (src_data_type == WINED3D_DATA_UNORM || src_data_type == WINED3D_DATA_SNORM)
         src_data_type = WINED3D_DATA_FLOAT;
+    /* WINESKIN: a resource or sampler index is read as unsigned. */
+    if (dst_data_type == WINED3D_DATA_RESOURCE || dst_data_type == WINED3D_DATA_SAMPLER)
+        dst_data_type = WINED3D_DATA_UINT;
 
     if (dst_data_type == src_data_type)
     {
@@ -4489,6 +4566,16 @@ static void shader_glsl_sprintf_cast(struct wined3d_string_buffer *dst_param, co
         return;
     }
 
+    /* WINESKIN: an unsigned temporary read as signed (shader_glsl_temp_data_type()); the conversion keeps the bits. */
+    if (src_data_type == WINED3D_DATA_UINT && dst_data_type == WINED3D_DATA_INT)
+    {
+        if (size == 1)
+            string_buffer_sprintf(dst_param, "int(%s)", src_param);
+        else
+            string_buffer_sprintf(dst_param, "ivec%u(%s)", size, src_param);
+        return;
+    }
+
     if (src_data_type == WINED3D_DATA_INT)
     {
         switch (dst_data_type)
@@ -4514,6 +4601,23 @@ static void shader_glsl_sprintf_cast(struct wined3d_string_buffer *dst_param, co
 /* From a given parameter token, generate the corresponding GLSL string.
  * Also, return the actual register name and swizzle in case the
  * caller needs this information as well. */
+/* WINESKIN: the type a temporary register is declared with (shader_track_temp_types(), shader.c): FLOAT (a
+ * vec4, as every other register), INT (an ivec4) or UINT (a uvec4). Its value is converted to the type an
+ * instruction reads (shader_glsl_sprintf_cast()) and from the type an instruction writes
+ * (shader_glsl_append_dst_ext()). Not in the OpenCL kernels written through this backend. */
+static enum wined3d_data_type shader_glsl_temp_data_type(const struct wined3d_shader_context *ctx,
+        const struct wined3d_shader_register *reg)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = ctx->reg_maps;
+    const struct shader_glsl_ctx_priv *priv = ctx->backend_data;
+    unsigned int idx;
+
+    if (reg->type != WINED3DSPR_TEMP || !reg_maps->temp_types || priv->cl_key || reg->idx[0].rel_addr)
+        return WINED3D_DATA_FLOAT;
+    idx = reg->idx[0].offset;
+    return idx < reg_maps->temporary_count ? reg_maps->temp_types[idx] : WINED3D_DATA_FLOAT;
+}
+
 static void shader_glsl_add_src_param_ext(const struct wined3d_shader_context *ctx,
         const struct wined3d_shader_src_param *wined3d_src, DWORD mask, struct glsl_src_param *glsl_src,
         enum wined3d_data_type data_type)
@@ -4565,7 +4669,7 @@ static void shader_glsl_add_src_param_ext(const struct wined3d_shader_context *c
             size = 3;
             break;
         default:
-            param_data_type = WINED3D_DATA_FLOAT;
+            param_data_type = shader_glsl_temp_data_type(ctx, &wined3d_src->reg); /* WINESKIN */
             size = 4;
             break;
     }
@@ -4617,6 +4721,7 @@ static DWORD shader_glsl_append_dst_ext(struct wined3d_string_buffer *buffer,
         unsigned int dst_idx, enum wined3d_data_type data_type)
 {
     struct glsl_dst_param glsl_dst;
+    enum wined3d_data_type reg_type;
     DWORD mask;
 
     if ((mask = shader_glsl_add_dst_param(ins, dst, &glsl_dst)))
@@ -4628,6 +4733,43 @@ static DWORD shader_glsl_append_dst_ext(struct wined3d_string_buffer *buffer,
              * value goes through the vec4 temporary's x */
             if (!glsl_dst.mask_str[0])
                 strcpy(glsl_dst.mask_str, ".x");
+        }
+
+        /* WINESKIN: a typed temporary (shader_glsl_temp_data_type()) takes the bits of a result of another
+         * kind, and an integer converted to its signedness. */
+        reg_type = (ins->flags & WINED3DSI_PRECISE_XYZW) ? WINED3D_DATA_FLOAT
+                : shader_glsl_temp_data_type(ins->ctx, &dst->reg);
+        if (reg_type != WINED3D_DATA_FLOAT)
+        {
+            unsigned int size = shader_glsl_get_write_mask_size(mask);
+            bool to_int = reg_type == WINED3D_DATA_INT;
+
+            switch (data_type)
+            {
+                case WINED3D_DATA_FLOAT:
+                case WINED3D_DATA_UNORM:
+                case WINED3D_DATA_SNORM:
+                    shader_addline(buffer, "%s%s = %s(", glsl_dst.reg_name, glsl_dst.mask_str,
+                            to_int ? "floatBitsToInt" : "floatBitsToUint");
+                    break;
+                case WINED3D_DATA_INT:
+                case WINED3D_DATA_RESOURCE:
+                case WINED3D_DATA_SAMPLER:
+                case WINED3D_DATA_UINT:
+                    if ((data_type == WINED3D_DATA_INT) == to_int)
+                        shader_addline(buffer, "%s%s = (", glsl_dst.reg_name, glsl_dst.mask_str);
+                    else if (size == 1)
+                        shader_addline(buffer, "%s%s = %s(", glsl_dst.reg_name, glsl_dst.mask_str, to_int ? "int" : "uint");
+                    else
+                        shader_addline(buffer, "%s%s = %svec%u(", glsl_dst.reg_name, glsl_dst.mask_str,
+                                to_int ? "i" : "u", size);
+                    break;
+                default:
+                    FIXME("Unhandled data type %#x.\n", data_type);
+                    shader_addline(buffer, "%s%s = (", glsl_dst.reg_name, glsl_dst.mask_str);
+                    break;
+            }
+            return mask;
         }
 
         switch (data_type)
@@ -4714,8 +4856,12 @@ static void shader_glsl_add_instruction_modifiers(const struct wined3d_shader_in
 
         if (ins->flags & WINED3DSI_PRECISE_XYZW)
         {
+            /* WINESKIN: a typed temporary (shader_glsl_temp_data_type()) takes the bits in its type. */
+            enum wined3d_data_type type = shader_glsl_temp_data_type(ins->ctx, &dst->reg);
+
             shader_glsl_add_dst_param(ins, dst, &dst_param);
-            shader_addline(ins->ctx->buffer, "%s%s = tmp_precise[%u]%s;\n", dst_param.reg_name, dst_param.mask_str, i,
+            shader_addline(ins->ctx->buffer, "%s%s = %s(tmp_precise[%u]%s);\n", dst_param.reg_name, dst_param.mask_str,
+                    type == WINED3D_DATA_INT ? "floatBitsToInt" : type == WINED3D_DATA_UINT ? "floatBitsToUint" : "", i,
                     dst_param.mask_str[0] ? dst_param.mask_str : ".x" /* WINESKIN: a scalar register, see shader_glsl_append_dst_ext() */);
         }
 
@@ -4943,10 +5089,21 @@ static void shader_glsl_color_correction(const struct wined3d_shader_instruction
 {
     struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
     struct wined3d_string_buffer *reg_name;
+    enum wined3d_data_type type;
 
     reg_name = string_buffer_get(priv->string_buffers);
     shader_glsl_get_register_name(&ins->dst[0].reg, ins->dst[0].reg.data_type, reg_name, NULL, ins->ctx);
-    shader_glsl_color_correction_ext(ins->ctx->buffer, reg_name->buffer, ins->dst[0].write_mask, fixup);
+    /* WINESKIN: a typed temporary (shader_glsl_temp_data_type()) is corrected as float in tmp_fixup. */
+    if ((type = shader_glsl_temp_data_type(ins->ctx, &ins->dst[0].reg)) != WINED3D_DATA_FLOAT)
+    {
+        shader_addline(ins->ctx->buffer, "tmp_fixup = %sBitsToFloat(%s);\n",
+                type == WINED3D_DATA_INT ? "int" : "uint", reg_name->buffer);
+        shader_glsl_color_correction_ext(ins->ctx->buffer, "tmp_fixup", ins->dst[0].write_mask, fixup);
+        shader_addline(ins->ctx->buffer, "%s = floatBitsTo%s(tmp_fixup);\n", reg_name->buffer,
+                type == WINED3D_DATA_INT ? "Int" : "Uint");
+    }
+    else
+        shader_glsl_color_correction_ext(ins->ctx->buffer, reg_name->buffer, ins->dst[0].write_mask, fixup);
     string_buffer_release(priv->string_buffers, reg_name);
 }
 
@@ -5365,6 +5522,20 @@ static void shader_glsl_mov(const struct wined3d_shader_instruction *ins)
     const struct wined3d_gl_info *gl_info = priv->gl_info;
     struct glsl_src_param src0_param;
     DWORD write_mask;
+
+    /* WINESKIN: a copy into a typed temporary (shader_glsl_temp_data_type()) copies the bits in its type. */
+    if (ins->handler_idx == WINED3DSIH_MOV)
+    {
+        enum wined3d_data_type type = shader_glsl_temp_data_type(ins->ctx, &ins->dst[0].reg);
+
+        if (type != WINED3D_DATA_FLOAT)
+        {
+            write_mask = shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, type);
+            shader_glsl_add_src_param_ext(ins->ctx, &ins->src[0], write_mask, &src0_param, type);
+            shader_addline(buffer, "%s);\n", src0_param.param_str);
+            return;
+        }
+    }
 
     write_mask = shader_glsl_append_dst(buffer, ins);
     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
@@ -6018,6 +6189,13 @@ static void shader_glsl_compare(const struct wined3d_shader_instruction *ins)
     }
 }
 
+/* WINESKIN: the temporaries a copy into a typed temporary goes through when its destination is one of its sources:
+ * itmp0/itmp1 or utmp0/utmp1 (shader_generate_glsl_declarations()), tmp0/tmp1 for floats. */
+static const char *shader_glsl_copy_tmp_prefix(enum wined3d_data_type type)
+{
+    return type == WINED3D_DATA_INT ? "i" : type == WINED3D_DATA_UINT ? "u" : "";
+}
+
 static void shader_glsl_swapc(const struct wined3d_shader_instruction *ins)
 {
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
@@ -6027,9 +6205,11 @@ static void shader_glsl_swapc(const struct wined3d_shader_instruction *ins)
     char mask_char[6];
     DWORD write_mask;
     BOOL tmp_dst[2];
+    enum wined3d_data_type copy_type[2]; /* WINESKIN: see shader_glsl_conditional_move() */
 
     for (i = 0; i < ins->dst_count; ++i)
     {
+        copy_type[i] = shader_glsl_temp_data_type(ins->ctx, &ins->dst[i].reg);
         tmp_dst[i] = FALSE;
         for (j = 0; j < ins->src_count; ++j)
         {
@@ -6047,12 +6227,14 @@ static void shader_glsl_swapc(const struct wined3d_shader_instruction *ins)
         {
             dst[j].write_mask = ins->dst[j].write_mask & (WINED3DSP_WRITEMASK_0 << i);
             if (tmp_dst[j] && (write_mask = shader_glsl_get_write_mask(&dst[j], mask_char)))
-                shader_addline(buffer, "tmp%u%s = (", j, mask_char);
-            else if (!(write_mask = shader_glsl_append_dst_ext(buffer, ins, &dst[j], j, dst[j].reg.data_type)))
+                shader_addline(buffer, "%stmp%u%s = (", shader_glsl_copy_tmp_prefix(copy_type[j]), j, mask_char);
+            else if (!(write_mask = shader_glsl_append_dst_ext(buffer, ins, &dst[j], j,
+                    copy_type[j] != WINED3D_DATA_FLOAT ? copy_type[j] : dst[j].reg.data_type)))
                 continue;
 
             for (k = 0; k < ARRAY_SIZE(src); ++k)
-                shader_glsl_add_src_param(ins, &ins->src[k], write_mask, &src[k]);
+                shader_glsl_add_src_param_ext(ins->ctx, &ins->src[k], write_mask, &src[k],
+                        k && copy_type[j] != WINED3D_DATA_FLOAT ? copy_type[j] : ins->src[k].reg.data_type);
 
             shader_addline(buffer, "%sbool(%s) ? %s : %s);\n", !j ? "!" : "",
                     src[0].param_str, src[1].param_str, src[2].param_str);
@@ -6064,8 +6246,9 @@ static void shader_glsl_swapc(const struct wined3d_shader_instruction *ins)
         if (tmp_dst[i])
         {
             shader_glsl_get_write_mask(&ins->dst[i], mask_char);
-            shader_glsl_append_dst_ext(buffer, ins, &ins->dst[i], i, ins->dst[i].reg.data_type);
-            shader_addline(buffer, "tmp%u%s);\n", i, mask_char);
+            shader_glsl_append_dst_ext(buffer, ins, &ins->dst[i], i,
+                    copy_type[i] != WINED3D_DATA_FLOAT ? copy_type[i] : ins->dst[i].reg.data_type);
+            shader_addline(buffer, "%stmp%u%s);\n", shader_glsl_copy_tmp_prefix(copy_type[i]), i, mask_char);
         }
     }
 }
@@ -6079,6 +6262,7 @@ static void shader_glsl_conditional_move(const struct wined3d_shader_instruction
     struct glsl_src_param src2_param;
     BOOL temp_destination = FALSE;
     DWORD cmp_channel = 0;
+    enum wined3d_data_type copy_type; /* WINESKIN */
     unsigned int i, j;
     char mask_char[6];
     DWORD write_mask;
@@ -6107,12 +6291,19 @@ static void shader_glsl_conditional_move(const struct wined3d_shader_instruction
             break;
     }
 
+    /* WINESKIN: a movc into a typed temporary (shader_glsl_temp_data_type()) moves its values in that type. */
+    copy_type = ins->handler_idx == WINED3DSIH_MOVC ? shader_glsl_temp_data_type(ins->ctx, &ins->dst[0].reg)
+            : WINED3D_DATA_FLOAT;
+
     if (shader_is_scalar(&ins->dst[0].reg) || shader_is_scalar(&ins->src[0].reg))
     {
-        write_mask = shader_glsl_append_dst(ins->ctx->buffer, ins);
+        write_mask = shader_glsl_append_dst_ext(ins->ctx->buffer, ins, &ins->dst[0], 0,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : ins->dst[0].reg.data_type);
         shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
-        shader_glsl_add_src_param(ins, &ins->src[1], write_mask, &src1_param);
-        shader_glsl_add_src_param(ins, &ins->src[2], write_mask, &src2_param);
+        shader_glsl_add_src_param_ext(ins->ctx, &ins->src[1], write_mask, &src1_param,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : ins->src[1].reg.data_type);
+        shader_glsl_add_src_param_ext(ins->ctx, &ins->src[2], write_mask, &src2_param,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : ins->src[2].reg.data_type);
 
         shader_addline(ins->ctx->buffer, "%s%s%s ? %s : %s);\n",
                 condition_prefix, src0_param.param_str, condition_suffix,
@@ -6124,13 +6315,26 @@ static void shader_glsl_conditional_move(const struct wined3d_shader_instruction
 
     /* Splitting the instruction up in multiple lines imposes a problem:
      * The first lines may overwrite source parameters of the following lines.
-     * Deal with that by using a temporary destination register if needed. */
-    if ((ins->src[0].reg.idx[0].offset == dst.reg.idx[0].offset
+     * Deal with that by using a temporary destination register if needed.
+     * WINESKIN: only when there is more than one line, one for each channel of
+     * the condition that a written component reads; a single line reads its
+     * sources before it writes. */
+    for (i = 0, j = 0; i < 4; ++i)
+    {
+        DWORD channel_mask = 0, k;
+
+        for (k = 0; k < 4; ++k)
+            if (shader_glsl_swizzle_get_component(ins->src[0].swizzle, k) == i)
+                channel_mask |= WINED3DSP_WRITEMASK_0 << k;
+        if (ins->dst[0].write_mask & channel_mask)
+            ++j;
+    }
+    if (j > 1 && ((ins->src[0].reg.idx[0].offset == dst.reg.idx[0].offset
                 && ins->src[0].reg.type == dst.reg.type)
             || (ins->src[1].reg.idx[0].offset == dst.reg.idx[0].offset
                 && ins->src[1].reg.type == dst.reg.type)
             || (ins->src[2].reg.idx[0].offset == dst.reg.idx[0].offset
-                && ins->src[2].reg.type == dst.reg.type))
+                && ins->src[2].reg.type == dst.reg.type)))
         temp_destination = TRUE;
 
     /* Cycle through all source0 channels. */
@@ -6152,14 +6356,17 @@ static void shader_glsl_conditional_move(const struct wined3d_shader_instruction
         {
             if (!(write_mask = shader_glsl_get_write_mask(&dst, mask_char)))
                 continue;
-            shader_addline(ins->ctx->buffer, "tmp0%s = (", mask_char);
+            shader_addline(ins->ctx->buffer, "%stmp0%s = (", shader_glsl_copy_tmp_prefix(copy_type), mask_char);
         }
-        else if (!(write_mask = shader_glsl_append_dst_ext(ins->ctx->buffer, ins, &dst, 0, dst.reg.data_type)))
+        else if (!(write_mask = shader_glsl_append_dst_ext(ins->ctx->buffer, ins, &dst, 0,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : dst.reg.data_type)))
             continue;
 
         shader_glsl_add_src_param(ins, &ins->src[0], cmp_channel, &src0_param);
-        shader_glsl_add_src_param(ins, &ins->src[1], write_mask, &src1_param);
-        shader_glsl_add_src_param(ins, &ins->src[2], write_mask, &src2_param);
+        shader_glsl_add_src_param_ext(ins->ctx, &ins->src[1], write_mask, &src1_param,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : ins->src[1].reg.data_type);
+        shader_glsl_add_src_param_ext(ins->ctx, &ins->src[2], write_mask, &src2_param,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : ins->src[2].reg.data_type);
 
         shader_addline(ins->ctx->buffer, "%s%s%s ? %s : %s);\n",
                 condition_prefix, src0_param.param_str, condition_suffix,
@@ -6169,8 +6376,9 @@ static void shader_glsl_conditional_move(const struct wined3d_shader_instruction
     if (temp_destination)
     {
         shader_glsl_get_write_mask(&ins->dst[0], mask_char);
-        shader_glsl_append_dst(ins->ctx->buffer, ins);
-        shader_addline(ins->ctx->buffer, "tmp0%s);\n", mask_char);
+        shader_glsl_append_dst_ext(ins->ctx->buffer, ins, &ins->dst[0], 0,
+                copy_type != WINED3D_DATA_FLOAT ? copy_type : ins->dst[0].reg.data_type);
+        shader_addline(ins->ctx->buffer, "%stmp0%s);\n", shader_glsl_copy_tmp_prefix(copy_type), mask_char);
     }
 }
 
@@ -18157,7 +18365,35 @@ static void shader_glsl_handle_instruction(const struct wined3d_shader_instructi
         FIXME("Backend can't handle opcode %s.\n", debug_d3dshaderinstructionhandler(ins->handler_idx));
         return;
     }
-    hw_fct(ins);
+    /* WINESKIN: with typed temporaries, an instruction that doesn't depend on the sign works on unsigned values
+     * (wined3d_shader_instruction_sign_agnostic()). */
+    if (ins->ctx->reg_maps->temp_types && !((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cl_key
+            && wined3d_shader_instruction_sign_agnostic(ins->handler_idx)
+            && ins->dst_count <= 2 && ins->src_count <= 4)
+    {
+        struct wined3d_shader_instruction unsigned_ins = *ins;
+        struct wined3d_shader_dst_param dst[2];
+        struct wined3d_shader_src_param src[4];
+        unsigned int i;
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            dst[i] = ins->dst[i];
+            if (dst[i].reg.data_type == WINED3D_DATA_INT)
+                dst[i].reg.data_type = WINED3D_DATA_UINT;
+        }
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            src[i] = ins->src[i];
+            if (src[i].reg.data_type == WINED3D_DATA_INT)
+                src[i].reg.data_type = WINED3D_DATA_UINT;
+        }
+        unsigned_ins.dst = dst;
+        unsigned_ins.src = src;
+        hw_fct(&unsigned_ins);
+    }
+    else
+        hw_fct(ins);
 
     shader_glsl_add_instruction_modifiers(ins);
 
