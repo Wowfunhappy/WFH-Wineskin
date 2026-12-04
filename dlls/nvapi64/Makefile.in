@@ -1,6 +1,0 @@
-MODULE    = nvapi64.dll
-IMPORTS   = dxgi dxguid uuid
-PARENTSRC = ../nvapi
-
-SOURCES = \
-	nvapi.c

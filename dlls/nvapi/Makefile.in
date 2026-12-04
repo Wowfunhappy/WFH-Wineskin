@@ -1,5 +1,0 @@
-MODULE    = nvapi.dll
-IMPORTS   = dxgi dxguid uuid
-
-SOURCES = \
-	nvapi.c

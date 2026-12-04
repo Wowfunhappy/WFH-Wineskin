@@ -37,7 +37,6 @@
 #endif
 #include "wine/wined3d.h"
 #include "wine/d3d12_gl.h"
-#include "wine/d3d11_ext.h"
 #include "wine/winedxgi.h"
 #include "wine/rbtree.h"
 
@@ -560,7 +559,6 @@ struct d3d11_device_context
     ID3D11Multithread ID3D11Multithread_iface;
     ID3D11VideoContext ID3D11VideoContext_iface;
     ID3DUserDefinedAnnotation ID3DUserDefinedAnnotation_iface;
-    IWineD3D11ContextExt IWineD3D11ContextExt_iface;
     LONG refcount;
 
     D3D11_DEVICE_CONTEXT_TYPE type;

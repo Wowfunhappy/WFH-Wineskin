@@ -2392,16 +2392,6 @@ then
     enable_compiler_rt=${enable_compiler_rt:-no}
 fi
 
-dnl NVIDIA's driver has nvapi64.dll for 64-bit programs and nvapi.dll for 32-bit ones
-case " $PE_ARCHS " in
-  *" x86_64 "*) ;;
-  *) enable_nvapi64=${enable_nvapi64:-no} ;;
-esac
-case " $PE_ARCHS " in
-  *" i386 "*) ;;
-  *) enable_nvapi=${enable_nvapi:-no} ;;
-esac
-
 dnl Disable winetest too if tests are disabled
 enable_winetest=${enable_winetest:-$enable_tests}
 
@@ -3026,8 +3016,6 @@ WINE_CONFIG_MAKEFILE(dlls/ntoskrnl.exe)
 WINE_CONFIG_MAKEFILE(dlls/ntoskrnl.exe/tests)
 WINE_CONFIG_MAKEFILE(dlls/ntprint)
 WINE_CONFIG_MAKEFILE(dlls/ntprint/tests)
-WINE_CONFIG_MAKEFILE(dlls/nvapi)
-WINE_CONFIG_MAKEFILE(dlls/nvapi64)
 WINE_CONFIG_MAKEFILE(dlls/objsel)
 WINE_CONFIG_MAKEFILE(dlls/odbc32)
 WINE_CONFIG_MAKEFILE(dlls/odbc32/tests)
