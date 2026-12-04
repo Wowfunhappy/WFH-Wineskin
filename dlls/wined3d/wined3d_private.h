@@ -4756,6 +4756,8 @@ bool wined3d_state_clamps_depth_bias(const struct wined3d_state *state, const st
 bool wined3d_state_depth_bias_gs(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struct wined3d_d3d_info *d3d_info);
 /* WINESKIN */
+/* WINESKIN: a name for a shader that is the same in every run (frame_dump_gl.c). */
+unsigned int wined3d_shader_byte_code_hash(const struct wined3d_shader *shader);
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias);
 unsigned int wined3d_sampler_alias_unit(const uint8_t *alias, unsigned int idx);

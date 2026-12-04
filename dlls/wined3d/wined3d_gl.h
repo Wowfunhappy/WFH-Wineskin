@@ -1799,7 +1799,6 @@ void wined3d_cl_update_mirror(struct wined3d_bo *bo, size_t bo_size, uint32_t ol
         const void *data, unsigned int range_count, const struct wined3d_range *ranges, bool whole);
 
 /* WINESKIN: a frame capture for debugging (frame_dump_gl.c). */
-unsigned int wined3d_shader_byte_code_hash(const struct wined3d_shader *shader);
 extern bool wined3d_gl_frame_dump_active;
 extern bool wined3d_gl_gpu_times_active;
 void wined3d_gl_gpu_times_draw(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);

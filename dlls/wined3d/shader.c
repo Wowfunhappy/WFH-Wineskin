@@ -3427,6 +3427,39 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.gs_nvfp_shadow_mask */
 }
 
+/* WINESKIN: reports, once a shader, the (resource, sampler) pairs that read another pair's texture for lack
+ * of texture units. */
+static void shader_report_wrong_aliases(const struct wined3d_shader *shader, unsigned int count,
+        unsigned int unit_count, uint64_t wrong, const uint8_t *alias)
+{
+    static const struct wined3d_shader *reported[256];
+    static unsigned int reported_count;
+    const struct wined3d_shader_sampler_map_entry *e;
+    char text[512];
+    unsigned int i, len = 0;
+
+    if (!wrong || !FIXME_ON(d3d_shader))
+        return;
+    for (i = 0; i < reported_count; ++i)
+    {
+        if (reported[i] == shader)
+            return;
+    }
+    if (reported_count < ARRAY_SIZE(reported))
+        reported[reported_count++] = shader;
+    for (i = 0; i < count && len < sizeof(text) - 32; ++i)
+    {
+        if (!(wrong & (1ull << i)))
+            continue;
+        e = &shader->reg_maps.sampler_map.entries[i];
+        len += snprintf(text + len, sizeof(text) - len, " t%u/s%d->t%u", e->resource_idx,
+                e->sampler_idx == WINED3D_SAMPLER_DEFAULT ? -1 : (int)e->sampler_idx,
+                shader->reg_maps.sampler_map.entries[alias[i]].resource_idx);
+    }
+    FIXME("Shader %p (%08x) samples %u (texture, sampler) pairs with %u texture units; these read another texture:%s.\n",
+            shader, wined3d_shader_byte_code_hash(shader), count, unit_count, text);
+}
+
 /* WINESKIN: a shader model 4+ shader may sample more (resource, sampler)
  * pairs than a stage has texture units (16 on macOS). Pairs that are bound to
  * the same view and sampler, or that have no view, read the same thing, so
@@ -3448,6 +3481,7 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
     unsigned int count = reg_maps->sampler_map.count;
     unsigned int i, j, fallback, owner_count = 0;
     bool same_type, e_shadow, o_shadow;
+    uint64_t wrong = 0;
 
     if (count <= unit_count || count > WINED3D_MAX_SAMPLER_ALIASES || reg_maps->shader_version.major < 4)
         return false;
@@ -3507,11 +3541,7 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
         }
         else if (owner_count >= unit_count && fallback != ~0u)
         {
-            static unsigned int once;
-
-            if (!once++)
-                FIXME("Shader %p samples more than %u distinct textures; sampler %u reads sampler %u's texture.\n",
-                        shader, unit_count, i, fallback);
+            wrong |= 1ull << i;
             alias[i] = fallback;
         }
         else
@@ -3548,10 +3578,14 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
         for (fallback = i; fallback < count; ++fallback)
         {
             if (alias[fallback] == i)
+            {
                 alias[fallback] = j;
+                wrong |= 1ull << fallback;
+            }
         }
         --owner_count;
     }
+    shader_report_wrong_aliases(shader, count, unit_count, wrong, alias);
     if (owner_count > unit_count)
     {
         static unsigned int once;

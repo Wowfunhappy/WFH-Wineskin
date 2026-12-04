@@ -1940,7 +1940,11 @@ static void wined3d_fixup_alpha(const struct wined3d_format *format, const uint8
 
 /* WINESKIN: copies the bytes an upload of update_w x update_h x update_d texels
  * with these pitches reads from "data" to the start of the context's upload
- * pixel buffer, and leaves that buffer bound to GL_PIXEL_UNPACK_BUFFER. */
+ * pixel buffer, and leaves that buffer bound to GL_PIXEL_UNPACK_BUFFER. Not for
+ * compressed formats, which upload from client memory: NVIDIA's driver of OS X
+ * 10.9 faults inside glCompressedTexSubImage2D() reading a pixel buffer (Super
+ * Meat Boy 3D's world map, GeForceGLDriverWeb +0x1f85c4), and has read wrong
+ * blocks from one (BC2/BC3/BC4/BC5 in Direct3D 11's test_texture). */
 static bool wined3d_texture_gl_stage_upload(struct wined3d_context_gl *context_gl,
         const struct wined3d_format *format, unsigned int row_pitch, unsigned int slice_pitch,
         unsigned int update_w, unsigned int update_h, unsigned int update_d, const uint8_t *data)
@@ -1948,6 +1952,9 @@ static bool wined3d_texture_gl_stage_upload(struct wined3d_context_gl *context_g
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     unsigned int row_bytes, row_count;
     size_t size;
+
+    if (format->attrs & WINED3D_FORMAT_ATTR_COMPRESSED)
+        return false;
 
     if (format->attrs & WINED3D_FORMAT_ATTR_BLOCKS)
     {
