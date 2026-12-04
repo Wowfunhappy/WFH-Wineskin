@@ -1122,6 +1122,7 @@ SOURCES = \
 	wine/atsvc.idl \
 	wine/condrv.h \
 	wine/dcetypes.idl \
+	wine/d3d11_ext.h \
 	wine/d3d12_gl.h \
 	wine/debug.h \
 	wine/dplaysp.h \

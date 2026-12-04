@@ -1398,6 +1398,8 @@ enable_ntdll
 enable_ntdsapi
 enable_ntoskrnl_exe
 enable_ntprint
+enable_nvapi
+enable_nvapi64
 enable_objsel
 enable_odbc32
 enable_odbcbcp
@@ -21891,6 +21893,15 @@ then
     enable_compiler_rt=${enable_compiler_rt:-no}
 fi
 
+case " $PE_ARCHS " in
+  *" x86_64 "*) ;;
+  *) enable_nvapi64=${enable_nvapi64:-no} ;;
+esac
+case " $PE_ARCHS " in
+  *" i386 "*) ;;
+  *) enable_nvapi=${enable_nvapi:-no} ;;
+esac
+
 enable_winetest=${enable_winetest:-$enable_tests}
 
 
@@ -22512,6 +22523,8 @@ wine_fn_config_makefile dlls/ntoskrnl.exe enable_ntoskrnl_exe
 wine_fn_config_makefile dlls/ntoskrnl.exe/tests enable_tests
 wine_fn_config_makefile dlls/ntprint enable_ntprint
 wine_fn_config_makefile dlls/ntprint/tests enable_tests
+wine_fn_config_makefile dlls/nvapi enable_nvapi
+wine_fn_config_makefile dlls/nvapi64 enable_nvapi64
 wine_fn_config_makefile dlls/objsel enable_objsel
 wine_fn_config_makefile dlls/odbc32 enable_odbc32
 wine_fn_config_makefile dlls/odbc32/tests enable_tests

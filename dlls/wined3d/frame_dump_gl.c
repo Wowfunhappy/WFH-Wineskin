@@ -7,8 +7,8 @@
  * file named "go-indirect" the frame after the next one that dispatches a
  * compute shader with indirect arguments):
  * - frame.txt lists the frame's draws and compute dispatches in order, with
- *   their shaders, the render target, and the textures the pixel or compute
- *   shader reads; draws to one render target in a row are a pass. After each
+ *   their shaders (an indirect one with the arguments its buffer holds), the
+ *   render target, and the textures the pixel or compute shader reads; draws to one render target in a row are a pass. After each
  *   draw come the samples it passed, the OpenGL draw buffers, color masks,
  *   depth state and program it ran with, and its OpenGL errors. Copies
  *   between textures and clears are listed where they happen ("copy:",
@@ -876,7 +876,12 @@ void wined3d_gl_frame_dump_draw(struct wined3d_context_gl *context_gl, const str
             state->shader[WINED3D_SHADER_TYPE_HULL], state->shader[WINED3D_SHADER_TYPE_GEOMETRY],
             state->shader[WINED3D_SHADER_TYPE_PIXEL]);
     if (parameters->indirect)
-        fprintf(dump.log, " indirect\n");
+    {
+        fprintf(dump.log, " %sindirect, buffer %p", parameters->indexed ? "indexed " : "", parameters->u.indirect.buffer);
+        wined3d_cl_finish();
+        dump_buffer_words(context_gl, parameters->u.indirect.buffer, parameters->u.indirect.offset,
+                parameters->indexed ? 5 : 4);
+    }
     else
         fprintf(dump.log, " %s%u x%u\n", parameters->indexed ? "indexed " : "",
                 parameters->u.direct.index_count, parameters->u.direct.instance_count);

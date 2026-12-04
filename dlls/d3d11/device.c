@@ -510,6 +510,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_context_QueryInterface(ID3D11Devic
     {
         *out = &context->ID3DUserDefinedAnnotation_iface;
     }
+    else if (IsEqualGUID(iid, &IID_IWineD3D11ContextExt))
+    {
+        *out = &context->IWineD3D11ContextExt_iface;
+    }
     else
     {
         WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
@@ -4102,6 +4106,78 @@ static const struct ID3DUserDefinedAnnotationVtbl d3d11_user_defined_annotation_
     d3d11_user_defined_annotation_GetStatus,
 };
 
+/* IWineD3D11ContextExt methods */
+
+static inline struct d3d11_device_context *impl_from_IWineD3D11ContextExt(IWineD3D11ContextExt *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d11_device_context, IWineD3D11ContextExt_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_context_ext_QueryInterface(IWineD3D11ContextExt *iface,
+        REFIID iid, void **out)
+{
+    struct d3d11_device_context *context = impl_from_IWineD3D11ContextExt(iface);
+
+    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+
+    return d3d11_device_context_QueryInterface(&context->ID3D11DeviceContext4_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_context_ext_AddRef(IWineD3D11ContextExt *iface)
+{
+    struct d3d11_device_context *context = impl_from_IWineD3D11ContextExt(iface);
+
+    TRACE("iface %p.\n", iface);
+
+    return d3d11_device_context_AddRef(&context->ID3D11DeviceContext4_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_context_ext_Release(IWineD3D11ContextExt *iface)
+{
+    struct d3d11_device_context *context = impl_from_IWineD3D11ContextExt(iface);
+
+    TRACE("iface %p.\n", iface);
+
+    return d3d11_device_context_Release(&context->ID3D11DeviceContext4_iface);
+}
+
+/* wined3d tests depth bounds where it reports the NVDB format, as Direct3D 9 drivers do. */
+static BOOL d3d_device_depth_bounds_supported(struct d3d_device *device)
+{
+    struct wined3d_device_creation_parameters params;
+    struct wined3d *wined3d;
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    wined3d = wined3d_device_get_wined3d(device->wined3d_device);
+    wined3d_device_get_creation_parameters(device->wined3d_device, &params);
+    hr = wined3d_check_device_format(wined3d, wined3d_get_adapter(wined3d, params.adapter_idx), params.device_type,
+            WINED3DFMT_B8G8R8X8_UNORM, 0, 0, WINED3D_RTYPE_TEXTURE_2D, WINED3DFMT_NVDB);
+    wined3d_mutex_unlock();
+    return hr == WINED3D_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_context_ext_SetDepthBounds(IWineD3D11ContextExt *iface,
+        BOOL enable, float min, float max)
+{
+    struct d3d11_device_context *context = impl_from_IWineD3D11ContextExt(iface);
+
+    TRACE("iface %p, enable %#x, min %.8e, max %.8e.\n", iface, enable, min, max);
+
+    if (!d3d_device_depth_bounds_supported(context->device))
+        return E_NOTIMPL;
+    wined3d_device_context_apply_depth_bounds(context->wined3d_context, enable, min, max);
+    return S_OK;
+}
+
+static const struct IWineD3D11ContextExtVtbl d3d11_context_ext_vtbl =
+{
+    d3d11_context_ext_QueryInterface,
+    d3d11_context_ext_AddRef,
+    d3d11_context_ext_Release,
+    d3d11_context_ext_SetDepthBounds,
+};
+
 static void d3d11_device_context_init(struct d3d11_device_context *context, struct d3d_device *device,
         D3D11_DEVICE_CONTEXT_TYPE type)
 {
@@ -4109,6 +4185,7 @@ static void d3d11_device_context_init(struct d3d11_device_context *context, stru
     context->ID3D11Multithread_iface.lpVtbl = &d3d11_multithread_vtbl;
     context->ID3D11VideoContext_iface.lpVtbl = &d3d11_video_context_vtbl;
     context->ID3DUserDefinedAnnotation_iface.lpVtbl = &d3d11_user_defined_annotation_vtbl;
+    context->IWineD3D11ContextExt_iface.lpVtbl = &d3d11_context_ext_vtbl;
     context->refcount = 1;
     context->type = type;
 
