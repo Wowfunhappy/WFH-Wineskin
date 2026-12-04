@@ -4008,20 +4008,38 @@ struct wined3d_cs
     BOOL query_awaited; /* WINESKIN: see cs_query_poll_due() */
     BOOL flush_deferred; /* WINESKIN: see wined3d_cs_exec_flush() */
     LONGLONG flush_deferred_time; /* WINESKIN: when it was set */
+    /* WINESKIN: the state of the immediate or shared context whose operations the command stream follows: what it has
+     * bound and set is that state's (wined3d_device_context_lock()). */
+    struct wined3d_state *mirrored_state;
 
     HANDLE event;
     LONG waiting_for_event;
 };
 
+/* WINESKIN: a shared context (wined3d_shared_context_create()) is an immediate context with a state of its own. */
+extern const struct wined3d_device_context_ops wined3d_shared_context_ops;
+
+static inline bool wined3d_device_context_is_immediate(const struct wined3d_device_context *context)
+{
+    return context == &context->device->cs->c || context->ops == &wined3d_shared_context_ops;
+}
+
+void wined3d_device_context_mirror_state(struct wined3d_device_context *context);
+
+/* WINESKIN: an immediate context's operations go to the command stream after the command stream follows its state. */
 static inline void wined3d_device_context_lock(struct wined3d_device_context *context)
 {
-    if (context == &context->device->cs->c)
+    if (wined3d_device_context_is_immediate(context))
+    {
         wined3d_mutex_lock();
+        if (context->device->cs->mirrored_state != context->state)
+            wined3d_device_context_mirror_state(context);
+    }
 }
 
 static inline void wined3d_device_context_unlock(struct wined3d_device_context *context)
 {
-    if (context == &context->device->cs->c)
+    if (wined3d_device_context_is_immediate(context))
         wined3d_mutex_unlock();
 }
 

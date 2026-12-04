@@ -249,6 +249,9 @@
 @ cdecl wined3d_shader_resource_view_set_component_mapping(ptr ptr)
 @ cdecl wined3d_shader_resource_view_set_min_lod(ptr float)
 
+@ cdecl wined3d_shared_context_create(ptr ptr ptr)
+@ cdecl wined3d_shared_context_destroy(ptr)
+
 @ cdecl wined3d_state_create(ptr ptr long ptr)
 @ cdecl wined3d_state_destroy(ptr)
 @ cdecl wined3d_state_get_feature_level(ptr)

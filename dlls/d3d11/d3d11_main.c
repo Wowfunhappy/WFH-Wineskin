@@ -398,13 +398,25 @@ cleanup:
     return hr;
 }
 
-/* The Direct3D 11 device is on the wined3d device of "owner", the Direct3D 12 frontend's DXGI device. The immediate
- * context's state is one the frontend made for it. */
-static HRESULT on12_device_create(IWineDXGIDeviceFactory *factory, IUnknown *owner, IUnknown **device)
+static HRESULT WINAPI on12_layer_create(enum dxgi_device_layer_id id, void **layer_base, DWORD unknown0,
+        void *device_object, REFIID riid, void **device_layer)
+{
+    HRESULT hr;
+
+    if (SUCCEEDED(hr = layer_create(id, layer_base, unknown0, device_object, riid, device_layer)))
+        ((struct d3d_device *)*layer_base)->on12 = TRUE;
+    return hr;
+}
+
+/* A Direct3D 11 device on the wined3d device of "owner", the Direct3D 12 frontend's DXGI device, with an immediate
+ * context of its own (d3d_device_init_on12()). */
+static HRESULT on12_device_create(IWineDXGIDeviceFactory *factory, IUnknown *owner, D3D_FEATURE_LEVEL feature_level,
+        IUnknown **device)
 {
     static const struct dxgi_device_layer layer =
-            {DXGI_DEVICE_LAYER_D3D10_DEVICE, layer_init, layer_get_size, layer_create};
+            {DXGI_DEVICE_LAYER_D3D10_DEVICE, layer_init, layer_get_size, on12_layer_create};
     ID3D11Device *d3d11_device;
+    struct d3d_device *impl;
     HRESULT hr;
 
     if (FAILED(hr = factory->lpVtbl->CreateDevice(factory, &layer, 0, NULL, 0, owner, device)))
@@ -415,14 +427,21 @@ static HRESULT on12_device_create(IWineDXGIDeviceFactory *factory, IUnknown *own
         *device = NULL;
         return hr;
     }
-    impl_from_ID3D11Device(d3d11_device)->d3d11_only = TRUE;
+    impl = impl_from_ID3D11Device(d3d11_device);
     ID3D11Device_Release(d3d11_device);
-    return S_OK;
+    impl->d3d11_only = TRUE;
+    if (FAILED(hr = d3d_device_init_on12(impl, feature_level)))
+    {
+        WARN("Failed to give the device its context, hr %#lx.\n", hr);
+        IUnknown_Release(*device);
+        *device = NULL;
+    }
+    return hr;
 }
 
-/* D3D11On12 over the Direct3D 12 GL frontend: the Direct3D 11 device is on the wined3d device the frontend replays its
- * queues on, so that both share every resource; the frontend keeps Direct3D 11 work in order with the
- * work of the queues given here. */
+/* D3D11On12 over the Direct3D 12 GL frontend: each call makes a Direct3D 11 device, on the wined3d device the frontend
+ * replays its queues on, so that all share every resource. A device has a context and state of its own, refers to the
+ * Direct3D 12 device and to the queues given here, and the frontend keeps its work in order with theirs. */
 HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
         const D3D_FEATURE_LEVEL *feature_levels, UINT feature_level_count,
         IUnknown * const *queues, UINT queue_count, UINT node_mask,
@@ -441,8 +460,10 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
     };
     D3D12_FEATURE_DATA_FEATURE_LEVELS levels = {ARRAY_SIZE(d3d12_levels), d3d12_levels};
     D3D_FEATURE_LEVEL selected_level = 0;
+    ID3D12CommandQueue **command_queues;
     ID3D11Device *native_device;
     IWineD3D12GLOn12 *bridge;
+    struct d3d_device *impl;
     ID3D12Device *d3d12;
     UINT i;
     HRESULT hr;
@@ -471,10 +492,10 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
 
     /* The first requested level the Direct3D 12 device has, or the device's own. */
     hr = ID3D12Device_CheckFeatureSupport(d3d12, D3D12_FEATURE_FEATURE_LEVELS, &levels, sizeof(levels));
-    ID3D12Device_Release(d3d12);
     if (FAILED(hr) || !levels.MaxSupportedFeatureLevel)
     {
         bridge->lpVtbl->Release(bridge);
+        ID3D12Device_Release(d3d12);
         return FAILED(hr) ? hr : E_FAIL;
     }
     if (!feature_level_count) selected_level = levels.MaxSupportedFeatureLevel;
@@ -484,12 +505,31 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
     {
         WARN("None of the requested feature levels is supported.\n");
         bridge->lpVtbl->Release(bridge);
+        ID3D12Device_Release(d3d12);
         return E_INVALIDARG;
     }
 
-    hr = bridge->lpVtbl->Attach(bridge, queues, queue_count, on12_device_create, &native_device);
+    if (!(command_queues = calloc(queue_count, sizeof(*command_queues))))
+    {
+        bridge->lpVtbl->Release(bridge);
+        ID3D12Device_Release(d3d12);
+        return E_OUTOFMEMORY;
+    }
+    hr = bridge->lpVtbl->Attach(bridge, queues, queue_count, selected_level, on12_device_create, &native_device);
     bridge->lpVtbl->Release(bridge);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr))
+    {
+        free(command_queues);
+        ID3D12Device_Release(d3d12);
+        return hr;
+    }
+    /* Attach() checked the queues. */
+    for (i = 0; i < queue_count; ++i)
+        IUnknown_QueryInterface(queues[i], &IID_ID3D12CommandQueue, (void **)&command_queues[i]);
+    impl = impl_from_ID3D11Device(native_device);
+    impl->d3d12_queues = command_queues;
+    impl->d3d12_queue_count = queue_count;
+    impl->d3d12_device = d3d12;
     if (selected_level != ID3D11Device_GetFeatureLevel(native_device))
         FIXME("Feature level %#x; the device validates at %#x.\n", selected_level,
                 ID3D11Device_GetFeatureLevel(native_device));

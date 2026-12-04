@@ -583,7 +583,12 @@ struct d3d_device
     LONG refcount;
 
     BOOL d3d11_only;
-    IUnknown *d3d12_device;
+    /* D3D11On12: the immediate context is a wined3d shared context on the Direct3D 12 frontend's wined3d device
+     * (d3d_device_init_on12()). The device refers to the Direct3D 12 device and to the queues it was made for. */
+    BOOL on12;
+    ID3D12Device *d3d12_device;
+    ID3D12CommandQueue **d3d12_queues;
+    UINT d3d12_queue_count;
 
     struct d3d_device_context_state *state;
     struct d3d11_device_context immediate_context;
@@ -627,6 +632,7 @@ static inline struct d3d_device *impl_from_ID3D10Device(ID3D10Device1 *iface)
 }
 
 void d3d_device_init(struct d3d_device *device, void *outer_unknown);
+HRESULT d3d_device_init_on12(struct d3d_device *device, D3D_FEATURE_LEVEL feature_level);
 
 struct d3d_video_decoder
 {

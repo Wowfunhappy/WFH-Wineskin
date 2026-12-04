@@ -2777,7 +2777,7 @@ HRESULT wined3d_device_context_emit_map(struct wined3d_device_context *context,
     }
 
     /* WINESKIN: see map_shadow.c. A texture's first map through the command stream fills its first shadow. */
-    texture_shadow = context == &context->device->cs->c && wined3d_texture_uses_map_shadow(resource, sub_resource_idx);
+    texture_shadow = wined3d_device_context_is_immediate(context) && wined3d_texture_uses_map_shadow(resource, sub_resource_idx);
     if (texture_shadow && wined3d_client_map_texture_shadow(resource, sub_resource_idx, map_desc, box, flags, NULL))
         return WINED3D_OK;
 
@@ -4003,6 +4003,134 @@ static const struct wined3d_device_context_ops wined3d_cs_mt_ops =
     wined3d_cs_reference_command_list,
 };
 
+/* WINESKIN: shared contexts. A shared context is an immediate context with a state of its own: its operations are the
+ * immediate context's, and the command stream follows its state before it takes them (wined3d_device_context_lock()).
+ * D3D11On12 gives each Direct3D 11 device one, beside the Direct3D 12 frontend on the same wined3d device. */
+
+static struct wined3d_device_context *shared_context_target(struct wined3d_device_context *context)
+{
+    return &context->device->cs->c;
+}
+
+static void *wined3d_shared_context_require_space(struct wined3d_device_context *context,
+        size_t size, enum wined3d_cs_queue_id queue_id)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    return target->ops->require_space(target, size, queue_id);
+}
+
+static void wined3d_shared_context_submit(struct wined3d_device_context *context, enum wined3d_cs_queue_id queue_id)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    target->ops->submit(target, queue_id);
+}
+
+static void wined3d_shared_context_finish(struct wined3d_device_context *context, enum wined3d_cs_queue_id queue_id)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    target->ops->finish(target, queue_id);
+}
+
+static bool wined3d_shared_context_map_upload_bo(struct wined3d_device_context *context,
+        struct wined3d_resource *resource, unsigned int sub_resource_idx, struct wined3d_map_desc *map_desc,
+        const struct wined3d_box *box, uint32_t flags)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    return target->ops->map_upload_bo(target, resource, sub_resource_idx, map_desc, box, flags);
+}
+
+static bool wined3d_shared_context_unmap_upload_bo(struct wined3d_device_context *context,
+        struct wined3d_resource *resource, unsigned int sub_resource_idx, struct wined3d_box *box,
+        struct upload_bo *upload_bo)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    return target->ops->unmap_upload_bo(target, resource, sub_resource_idx, box, upload_bo);
+}
+
+static void wined3d_shared_context_issue_query(struct wined3d_device_context *context,
+        struct wined3d_query *query, unsigned int flags)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    target->ops->issue_query(target, query, flags);
+}
+
+static void wined3d_shared_context_flush(struct wined3d_device_context *context)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    target->ops->flush(target);
+}
+
+static void wined3d_shared_context_reference_resource(struct wined3d_device_context *context,
+        struct wined3d_resource *resource)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    target->ops->reference_resource(target, resource);
+}
+
+static void wined3d_shared_context_reference_command_list(struct wined3d_device_context *context,
+        struct wined3d_command_list *list)
+{
+    struct wined3d_device_context *target = shared_context_target(context);
+
+    target->ops->reference_command_list(target, list);
+}
+
+const struct wined3d_device_context_ops wined3d_shared_context_ops =
+{
+    wined3d_shared_context_require_space,
+    wined3d_shared_context_submit,
+    wined3d_shared_context_finish,
+    wined3d_shared_context_map_upload_bo,
+    wined3d_shared_context_unmap_upload_bo,
+    wined3d_shared_context_issue_query,
+    wined3d_shared_context_flush,
+    wined3d_shared_context_reference_resource,
+    wined3d_shared_context_reference_command_list,
+};
+
+/* A shared context of "state", which stays the caller's: it is destroyed after the context, or after
+ * wined3d_device_context_set_state() gives the context another. */
+HRESULT CDECL wined3d_shared_context_create(struct wined3d_device *device, struct wined3d_state *state,
+        struct wined3d_device_context **context)
+{
+    struct wined3d_device_context *object;
+
+    TRACE("device %p, state %p, context %p.\n", device, state, context);
+
+    if (!(object = calloc(1, sizeof(*object))))
+        return E_OUTOFMEMORY;
+    object->ops = &wined3d_shared_context_ops;
+    object->device = device;
+    object->state = state;
+
+    TRACE("Created shared context %p.\n", object);
+    *context = object;
+    return S_OK;
+}
+
+/* The command stream stops following the context's state, which the caller can then destroy: it follows the immediate
+ * context's again. */
+void CDECL wined3d_shared_context_destroy(struct wined3d_device_context *context)
+{
+    struct wined3d_cs *cs = context->device->cs;
+
+    TRACE("context %p.\n", context);
+
+    wined3d_mutex_lock();
+    if (cs->mirrored_state == context->state)
+        wined3d_device_context_set_state(&cs->c, cs->c.state);
+    wined3d_mutex_unlock();
+    free(context);
+}
+
 /* WINESKIN: returns whether a query completed, see wined3d_cs_flush_deferred() */
 static BOOL poll_queries(struct wined3d_cs *cs)
 // static void poll_queries(struct wined3d_cs *cs)
@@ -4628,6 +4756,7 @@ struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
 
     cs->c.ops = &wined3d_cs_st_ops;
     cs->c.device = device;
+    cs->mirrored_state = cs->c.state;
     cs->serialize_commands = TRACE_ON(d3d_sync) || wined3d_settings.cs_multithreaded & WINED3D_CSMT_SERIALIZE;
 
     if (cs->serialize_commands)

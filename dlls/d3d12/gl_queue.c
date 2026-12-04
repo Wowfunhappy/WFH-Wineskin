@@ -179,8 +179,6 @@ struct gl_queue
     struct gl_queue *next;
     struct gl_queue_op *ops, **ops_tail;
     BOOL resuming;
-    /* A queue passed to D3D11On12CreateDevice(): Direct3D 11 work follows the work it holds back. */
-    BOOL on12;
 };
 struct gl_fence
 {
@@ -1938,7 +1936,6 @@ static void new_pipelines_wait(struct d3d12_gl_device *device)
 static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
         ID3D12CommandList *const *command_lists)
 {
-    struct wined3d_state *application_state = NULL;
     struct gl_list *list;
     LONGLONG wait_start = d3d12_gl_perf_ticks(), execute_start, elapsed;
     UINT i, draws_before, native_before, runs_before;
@@ -1979,7 +1976,6 @@ static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
     else if (SUCCEEDED(device_removed_reason(object->device)))
     {
         HRESULT hr;
-        application_state = d3d12_gl_on12_enter(object->device);
         d3d12_gl_sync_upload_heaps(object->device);
         for (i = 0; i < command_list_count; ++i)
         {
@@ -1993,7 +1989,7 @@ static void queue_execute_now(struct gl_queue *object, UINT command_list_count,
             }
         }
         new_pipelines_mark(object->device);
-        d3d12_gl_on12_leave(object->device, application_state);
+        d3d12_gl_on12_leave(object->device);
     }
     elapsed = d3d12_gl_perf_ticks() - execute_start;
     ++d3d12_gl_perf.submissions;
@@ -2049,6 +2045,8 @@ struct gl_pending_signal
     LONGLONG issued;
     struct gl_readback *readbacks;
 };
+/* The worker thread holds a reference on the library, which it lets go as it ends: a program may let the library
+ * go right after the device. */
 struct gl_signal_worker
 {
     CRITICAL_SECTION lock;
@@ -2057,6 +2055,7 @@ struct gl_signal_worker
     DWORD thread_id;
     UINT pending;
     BOOL stop;
+    HMODULE module;
 };
 
 static DWORD WINAPI signal_worker_proc(void *argument)
@@ -2064,6 +2063,7 @@ static DWORD WINAPI signal_worker_proc(void *argument)
     struct gl_signal_worker *worker = argument;
     struct gl_pending_signal *signal;
     BOOL complete;
+    HMODULE module;
     HRESULT hr;
 
     worker->thread_id = GetCurrentThreadId();
@@ -2123,9 +2123,10 @@ static DWORD WINAPI signal_worker_proc(void *argument)
         WakeAllConditionVariable(&worker->wake);
         LeaveCriticalSection(&worker->lock);
     }
+    module = worker->module;
     DeleteCriticalSection(&worker->lock);
     free(worker);
-    return 0;
+    FreeLibraryAndExitThread(module, 0);
 }
 
 static struct gl_signal_worker *signal_worker_get(struct d3d12_gl_device *device)
@@ -2137,8 +2138,10 @@ static struct gl_signal_worker *signal_worker_get(struct d3d12_gl_device *device
     InitializeCriticalSection(&worker->lock);
     InitializeConditionVariable(&worker->wake);
     worker->tail = &worker->head;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)signal_worker_proc, &worker->module);
     if (!(thread = CreateThread(NULL, 0, signal_worker_proc, worker, 0, NULL)))
     {
+        FreeLibrary(worker->module);
         DeleteCriticalSection(&worker->lock);
         free(worker);
         return NULL;
@@ -2284,8 +2287,8 @@ static void device_resume_queues(struct d3d12_gl_device *device)
     d3d12_gl_device_unlock(device);
 }
 
-/* Marks a direct queue of the device as one D3D11On12 orders its work with. Caller holds the device lock. */
-HRESULT d3d12_gl_queue_attach_on12(struct d3d12_gl_device *device, IUnknown *iface)
+/* Whether a queue given to D3D11On12CreateDevice() is a direct queue of the device. */
+HRESULT d3d12_gl_queue_check_on12(struct d3d12_gl_device *device, IUnknown *iface)
 {
     ID3D12CommandQueue *queue_iface;
     struct gl_queue *queue;
@@ -2295,24 +2298,23 @@ HRESULT d3d12_gl_queue_attach_on12(struct d3d12_gl_device *device, IUnknown *ifa
     queue = (struct gl_queue *)queue_iface;
     if (queue_iface->lpVtbl == &queue_vtbl && queue->device == device
             && queue->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
-    {
-        queue->on12 = TRUE;
         hr = S_OK;
-    }
     ID3D12CommandQueue_Release(queue_iface);
     return hr;
 }
 
-/* Runs what the D3D11On12 queues hold back up to their unreached Waits; whether any work stays held. Caller
- * holds the device lock. */
-BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *device)
+/* Runs what "queues", those of a Direct3D 11 device of D3D11On12, hold back up to their unreached Waits; whether
+ * any work stays held. Caller holds the device lock. */
+BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *device, ID3D12CommandQueue *const *queues, UINT count)
 {
     struct gl_queue *queue;
     BOOL held = FALSE;
+    UINT i;
 
-    for (queue = device->queues; queue; queue = queue->next)
+    for (i = 0; i < count; ++i)
     {
-        if (!queue->on12 || !queue->ops) continue;
+        queue = (struct gl_queue *)queues[i];
+        if (queues[i]->lpVtbl != &queue_vtbl || queue->device != device || !queue->ops) continue;
         queue_resume(queue);
         if (queue->ops) held = TRUE;
     }

@@ -2873,6 +2873,10 @@ void __cdecl wined3d_shader_resource_view_set_component_mapping(struct wined3d_s
         const uint8_t *mapping);
 void __cdecl wined3d_shader_resource_view_set_min_lod(struct wined3d_shader_resource_view *view, float min_lod);
 
+HRESULT __cdecl wined3d_shared_context_create(struct wined3d_device *device, struct wined3d_state *state,
+        struct wined3d_device_context **context);
+void __cdecl wined3d_shared_context_destroy(struct wined3d_device_context *context);
+
 HRESULT __cdecl wined3d_state_create(struct wined3d_device *device,
         const enum wined3d_feature_level *levels, unsigned int level_count, struct wined3d_state **state);
 void __cdecl wined3d_state_destroy(struct wined3d_state *state);

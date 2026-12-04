@@ -1992,14 +1992,11 @@ void CDECL wined3d_device_context_reset_state(struct wined3d_device_context *con
     wined3d_device_context_unlock(context);
 }
 
-void CDECL wined3d_device_context_set_state(struct wined3d_device_context *context, struct wined3d_state *state)
+/* Everything "state" binds and sets, as operations of "context". */
+static void wined3d_device_context_emit_state(struct wined3d_device_context *context, struct wined3d_state *state)
 {
     unsigned int i;
 
-    TRACE("context %p, state %p.\n", context, state);
-
-    wined3d_device_context_lock(context);
-    context->state = state;
     wined3d_device_context_emit_set_feature_level(context, state->feature_level);
 
     wined3d_device_context_emit_set_rendertarget_views(context, 0,
@@ -2036,7 +2033,32 @@ void CDECL wined3d_device_context_set_state(struct wined3d_device_context *conte
     wined3d_device_context_emit_set_blend_state(context, state->blend_state, &state->blend_factor, state->sample_mask);
     wined3d_device_context_emit_set_depth_stencil_state(context, state->depth_stencil_state, state->stencil_ref);
     wined3d_device_context_emit_set_rasterizer_state(context, state->rasterizer_state);
-    wined3d_device_context_unlock(context);
+}
+
+/* WINESKIN: the command stream follows the state of "context", an immediate context. Caller holds the wined3d lock. */
+void wined3d_device_context_mirror_state(struct wined3d_device_context *context)
+{
+    TRACE_(d3d_perf)("Command stream follows state %p of context %p.\n", context->state, context);
+
+    context->device->cs->mirrored_state = context->state;
+    wined3d_device_context_emit_state(context, context->state);
+}
+
+void CDECL wined3d_device_context_set_state(struct wined3d_device_context *context, struct wined3d_state *state)
+{
+    bool immediate = wined3d_device_context_is_immediate(context);
+
+    TRACE("context %p, state %p.\n", context, state);
+
+    if (immediate)
+    {
+        wined3d_mutex_lock();
+        context->device->cs->mirrored_state = state;
+    }
+    context->state = state;
+    wined3d_device_context_emit_state(context, state);
+    if (immediate)
+        wined3d_mutex_unlock();
 }
 
 struct wined3d_state * CDECL wined3d_device_get_state(struct wined3d_device *device)

@@ -1049,6 +1049,17 @@ static BOOL cpu_visible_properties(const D3D12_HEAP_PROPERTIES *properties)
             || properties->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
 }
 
+/* Whether "size" bytes of memory of "properties" can exist at all. */
+static BOOL memory_fits(const struct d3d12_gl_device *device, const D3D12_HEAP_PROPERTIES *properties, UINT64 size)
+{
+    UINT64 limit = cpu_visible_properties(properties) ? device->cpu_memory_limit : device->gpu_memory_limit;
+
+    if (!limit || size <= limit) return TRUE;
+    WARN("%s bytes of heap type %u don't fit in %s.\n", wine_dbgstr_longlong(size), properties->Type,
+            wine_dbgstr_longlong(limit));
+    return FALSE;
+}
+
 static BOOL resource_cpu_visible(const struct gl_resource *resource)
 {
     return !resource->reserved && cpu_visible_properties(&resource->properties);
@@ -1875,6 +1886,7 @@ HRESULT d3d12_gl_resource_create(struct d3d12_gl_device *device, const D3D12_HEA
         const D3D12_CLEAR_VALUE *clear, REFIID iid, void **out)
 {
     struct gl_resource *resource;
+    UINT64 size, alignment;
     HRESULT hr;
     TRACE("device %p, properties %p, desc %p, state %#x.\n", device, properties, desc, state);
     if (out) *out = NULL;
@@ -1896,6 +1908,8 @@ HRESULT d3d12_gl_resource_create(struct d3d12_gl_device *device, const D3D12_HEA
         if (properties->Type == D3D12_HEAP_TYPE_READBACK && state != D3D12_RESOURCE_STATE_COPY_DEST
                 && state != D3D12_RESOURCE_STATE_COMMON) return E_INVALIDARG;
     }
+    if (resource_allocation(device, desc, &size, &alignment) && !memory_fits(device, properties, size))
+        return E_OUTOFMEMORY;
     if (!(resource = resource_alloc(device, desc))) return E_OUTOFMEMORY;
     resource->properties = *properties;
     if (!resource->properties.CreationNodeMask) resource->properties.CreationNodeMask = 1;
@@ -1910,13 +1924,18 @@ HRESULT d3d12_gl_resource_create(struct d3d12_gl_device *device, const D3D12_HEA
 HRESULT d3d12_gl_reserved_resource_create(struct d3d12_gl_device *device, const D3D12_RESOURCE_DESC *desc,
         D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear, REFIID iid, void **out)
 {
+    static const D3D12_HEAP_PROPERTIES properties = {D3D12_HEAP_TYPE_DEFAULT};
     struct gl_resource *resource;
+    UINT64 size, alignment;
     HRESULT hr;
     if (out) *out = NULL;
     if (FAILED(hr = validate_resource_desc(device, desc, TRUE))) return hr;
     if (!valid_resource_state(state)) return E_INVALIDARG;
     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && clear) return E_INVALIDARG;
     if (desc->SampleDesc.Count > 1) return E_INVALIDARG;
+    /* Every tile has storage. */
+    if (resource_allocation(device, desc, &size, &alignment) && !memory_fits(device, &properties, size))
+        return E_OUTOFMEMORY;
     if (!(resource = resource_alloc(device, desc))) return E_OUTOFMEMORY;
     resource->reserved = TRUE;
     resource->properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3578,7 +3597,7 @@ static UINT wrapped_buffer_misc_flags(const struct wined3d_resource_desc *desc)
             | (desc->bind_flags & WINED3D_BIND_INDIRECT_BUFFER ? D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS : 0);
 }
 
-static HRESULT wrapped_buffer_create(struct d3d12_gl_device *device, struct gl_resource *resource,
+static HRESULT wrapped_buffer_create(IWineD3D11Frontend *d3d11, struct gl_resource *resource,
         const struct wined3d_resource_desc *wined3d_desc, ID3D11Resource **out)
 {
     D3D11_BUFFER_DESC desc = {0};
@@ -3587,10 +3606,10 @@ static HRESULT wrapped_buffer_create(struct d3d12_gl_device *device, struct gl_r
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = wined3d_desc->bind_flags & ~WINED3D_BIND_INDIRECT_BUFFER;
     desc.MiscFlags = wrapped_buffer_misc_flags(wined3d_desc);
-    return device->d3d11_frontend->lpVtbl->WrapBuffer(device->d3d11_frontend, &desc, resource->buffer, out);
+    return d3d11->lpVtbl->WrapBuffer(d3d11, &desc, resource->buffer, out);
 }
 
-static HRESULT wrapped_texture_create(struct d3d12_gl_device *device, struct gl_resource *resource,
+static HRESULT wrapped_texture_create(IWineD3D11Frontend *d3d11, struct gl_resource *resource,
         const struct wined3d_resource_desc *wined3d_desc, UINT misc_flags, ID3D11Resource **out)
 {
     const D3D12_RESOURCE_DESC *desc = &resource->desc;
@@ -3612,8 +3631,7 @@ static HRESULT wrapped_texture_create(struct d3d12_gl_device *device, struct gl_
             d.t1.Usage = D3D11_USAGE_DEFAULT;
             d.t1.BindFlags = wined3d_desc->bind_flags;
             d.t1.MiscFlags = misc_flags;
-            return device->d3d11_frontend->lpVtbl->WrapTexture(device->d3d11_frontend,
-                    D3D11_RESOURCE_DIMENSION_TEXTURE1D, &d, resource->texture, out);
+            return d3d11->lpVtbl->WrapTexture(d3d11, D3D11_RESOURCE_DIMENSION_TEXTURE1D, &d, resource->texture, out);
         case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
             d.t3.Width = desc->Width;
             d.t3.Height = desc->Height;
@@ -3623,8 +3641,7 @@ static HRESULT wrapped_texture_create(struct d3d12_gl_device *device, struct gl_
             d.t3.Usage = D3D11_USAGE_DEFAULT;
             d.t3.BindFlags = wined3d_desc->bind_flags;
             d.t3.MiscFlags = misc_flags;
-            return device->d3d11_frontend->lpVtbl->WrapTexture(device->d3d11_frontend,
-                    D3D11_RESOURCE_DIMENSION_TEXTURE3D, &d, resource->texture, out);
+            return d3d11->lpVtbl->WrapTexture(d3d11, D3D11_RESOURCE_DIMENSION_TEXTURE3D, &d, resource->texture, out);
         default:
             d.t2.Width = desc->Width;
             d.t2.Height = desc->Height;
@@ -3635,16 +3652,15 @@ static HRESULT wrapped_texture_create(struct d3d12_gl_device *device, struct gl_
             d.t2.Usage = D3D11_USAGE_DEFAULT;
             d.t2.BindFlags = wined3d_desc->bind_flags;
             d.t2.MiscFlags = misc_flags;
-            return device->d3d11_frontend->lpVtbl->WrapTexture(device->d3d11_frontend,
-                    D3D11_RESOURCE_DIMENSION_TEXTURE2D, &d, resource->texture, out);
+            return d3d11->lpVtbl->WrapTexture(d3d11, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &d, resource->texture, out);
     }
 }
 
-/* What D3D11On12CreateWrappedResource() gives: a Direct3D 11 object of the resource's own wined3d resource, for the
- * Direct3D 11 bindings and misc flags it has. Buffers of CPU-visible memory, whose bytes live on the CPU, and
+/* What D3D11On12CreateWrappedResource() of "d3d11" gives: a Direct3D 11 object of the resource's own wined3d resource,
+ * for the Direct3D 11 bindings and misc flags it has. Buffers of CPU-visible memory, whose bytes live on the CPU, and
  * buffers placed at an offset in a heap are not wrapped. */
-HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *device, IUnknown *iface, const D3D11_RESOURCE_FLAGS *flags,
-        REFIID iid, void **out)
+HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *device, IWineD3D11Frontend *d3d11, IUnknown *iface,
+        const D3D11_RESOURCE_FLAGS *flags, REFIID iid, void **out)
 {
     struct wined3d_resource_desc desc;
     UINT bind_flags, misc_flags, allowed_misc;
@@ -3699,8 +3715,8 @@ HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *device, IUnknown *iface, 
                 flags->BindFlags, flags->MiscFlags, bind_flags, misc_flags);
         return E_INVALIDARG;
     }
-    if (FAILED(hr = is_buffer(resource) ? wrapped_buffer_create(device, resource, &desc, &native)
-            : wrapped_texture_create(device, resource, &desc, misc_flags, &native))) return hr;
+    if (FAILED(hr = is_buffer(resource) ? wrapped_buffer_create(d3d11, resource, &desc, &native)
+            : wrapped_texture_create(d3d11, resource, &desc, misc_flags, &native))) return hr;
     hr = ID3D11Resource_QueryInterface(native, iid, out);
     /* The wined3d resource, which "resource" keeps, keeps "native" in memory. */
     ID3D11Resource_Release(native);
@@ -3710,11 +3726,11 @@ HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *device, IUnknown *iface, 
         if (entry->resource == resource) break;
     if (!entry && (entry = calloc(1, sizeof(*entry))))
     {
-        entry->native = native;
         entry->resource = resource;
         entry->next = device->wrapped;
         device->wrapped = entry;
     }
+    if (entry) entry->native = native;
     d3d12_gl_device_unlock(device);
     return S_OK;
 }
@@ -5049,6 +5065,7 @@ HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *device, const D3D12_
     if (desc->SizeInBytes > ~(UINT64)0 - (alignment - 1)) return E_OUTOFMEMORY;
     allocation_size = (desc->SizeInBytes + alignment - 1) & ~(alignment - 1);
     if ((UINT64)(SIZE_T)allocation_size != allocation_size) return E_OUTOFMEMORY;
+    if (!memory_fits(device, &desc->Properties, allocation_size)) return E_OUTOFMEMORY;
     if (!(heap = calloc(1, sizeof(*heap)))) return E_OUTOFMEMORY;
     heap->cpu_visible = cpu_visible_properties(&desc->Properties);
     if (heap->cpu_visible && FAILED(hr = cpu_memory_init(&heap->memory, desc->SizeInBytes,

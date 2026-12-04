@@ -60,6 +60,9 @@ struct d3d12_gl_device
     LUID adapter_luid;
     D3D_FEATURE_LEVEL feature_level;
     BOOL uma; /* The graphics card shares the system's memory. */
+    /* The most one resource or heap can take: of the graphics card's memory and the system memory it shares, and of the
+     * system's memory for CPU-visible heaps. Larger ones are refused, as on Windows. Zero for no limit. */
+    UINT64 gpu_memory_limit, cpu_memory_limit;
     struct d3d12_gl_heap *descriptor_heaps;
     struct gl_resource *buffers;
     /* The address ranges d3d12_gl_buffer_reference_acquire_aligned() found last, and the buffer each is
@@ -95,14 +98,11 @@ struct d3d12_gl_device
     BOOL depth_bounds_supported, depth_bounds_known, depth_bounds_enable;
     FLOAT depth_bounds_min, depth_bounds_max;
     BOOL strip_cut_known, primitive_restart;
-    /* D3D11On12: once a D3D11On12 device exists, "on12" is set for good, the device lock also holds the
-     * wined3d lock, taken first, and the frontend replays queue work in "on12_state", its own context
-     * state, leaving the application's to the application. "wrapped" lists the resources
-     * D3D11On12 wrapped. */
+    /* D3D11On12: once a Direct3D 11 device of D3D11On12 exists, "on12" is set for good and the device lock also holds
+     * the wined3d lock, taken first. Each Direct3D 11 device has a wined3d shared context of its own beside the
+     * frontend's immediate context. "wrapped" lists the resources D3D11On12 wrapped. */
     IWineD3D12GLOn12 IWineD3D12GLOn12_iface;
     LONG on12;
-    IWineD3D11Frontend *d3d11_frontend; /* The Direct3D 11 device; NULL without D3D11On12. */
-    struct wined3d_state *on12_state;
     struct gl_wrapped *wrapped;
     /* Shaders, states and scratch textures of ResolveSubresourceRegion() (gl_resource.c). */
     struct gl_resolve *resolve;
@@ -694,11 +694,11 @@ HRESULT d3d12_gl_dxgi_device_factory(IUnknown *dxgi_device, IWineDXGIDeviceFacto
 /* The wined3d texture of buffer 0 of a swapchain of the DXGI device, referenced for the caller. */
 HRESULT d3d12_gl_dxgi_back_buffer(IDXGISwapChain3 *, struct wined3d_texture **);
 /* D3D11On12 (gl_device.c, gl_queue.c, gl_resource.c). */
-struct wined3d_state *d3d12_gl_on12_enter(struct d3d12_gl_device *);
-void d3d12_gl_on12_leave(struct d3d12_gl_device *, struct wined3d_state *);
-HRESULT d3d12_gl_queue_attach_on12(struct d3d12_gl_device *, IUnknown *);
-BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *);
-HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *, IUnknown *, const D3D11_RESOURCE_FLAGS *, REFIID, void **);
+void d3d12_gl_on12_leave(struct d3d12_gl_device *);
+HRESULT d3d12_gl_queue_check_on12(struct d3d12_gl_device *, IUnknown *);
+BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *, ID3D12CommandQueue *const *, UINT);
+HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *, IWineD3D11Frontend *, IUnknown *, const D3D11_RESOURCE_FLAGS *,
+        REFIID, void **);
 void d3d12_gl_wrapped_written(struct d3d12_gl_device *, ID3D11Resource *const *, UINT);
 void d3d12_gl_wrapped_destroy(struct d3d12_gl_device *);
 HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *, ID3D12Resource *, ID3D12Resource *, BOOL);

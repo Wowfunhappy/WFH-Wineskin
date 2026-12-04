@@ -4123,17 +4123,12 @@ static inline struct d3d_device *impl_from_ID3D11On12Device2(ID3D11On12Device2 *
     return CONTAINING_RECORD(iface, struct d3d_device, ID3D11On12Device2_iface);
 }
 
-/* The frontend's D3D11On12 bridge of the device's Direct3D 12 device, referenced, or NULL once that device
- * is gone. d3d12_device holds no reference; the frontend clears it under the wined3d lock as the device's
- * last reference goes, so a reference taken under the lock is safe. */
+/* The frontend's D3D11On12 bridge of the device's Direct3D 12 device, referenced. */
 static IWineD3D12GLOn12 *d3d11_on12_get_bridge(struct d3d_device *device)
 {
     IWineD3D12GLOn12 *bridge = NULL;
 
-    wined3d_mutex_lock();
-    if (device->d3d12_device)
-        IUnknown_QueryInterface(device->d3d12_device, &IID_IWineD3D12GLOn12, (void **)&bridge);
-    wined3d_mutex_unlock();
+    ID3D12Device_QueryInterface(device->d3d12_device, &IID_IWineD3D12GLOn12, (void **)&bridge);
     return bridge;
 }
 
@@ -4167,7 +4162,8 @@ static HRESULT STDMETHODCALLTYPE d3d11_on12_CreateWrappedResource(ID3D11On12Devi
     *d3d11_resource = NULL;
     if (!d3d12_resource || !flags) return E_INVALIDARG;
     if (!(bridge = d3d11_on12_get_bridge(device))) return DXGI_ERROR_DEVICE_REMOVED;
-    hr = bridge->lpVtbl->WrapResource(bridge, d3d12_resource, flags, iid, d3d11_resource);
+    hr = bridge->lpVtbl->WrapResource(bridge, &device->IWineD3D11Frontend_iface, d3d12_resource, flags, iid,
+            d3d11_resource);
     bridge->lpVtbl->Release(bridge);
     return hr;
 }
@@ -4192,7 +4188,7 @@ static void STDMETHODCALLTYPE d3d11_on12_AcquireWrappedResources(ID3D11On12Devic
 
     TRACE("iface %p, resources %p, count %u.\n", iface, resources, count);
     if (!resources || !count || !(bridge = d3d11_on12_get_bridge(device))) return;
-    bridge->lpVtbl->AcquireResources(bridge, resources, count);
+    bridge->lpVtbl->AcquireResources(bridge, device->d3d12_queues, device->d3d12_queue_count, resources, count);
     bridge->lpVtbl->Release(bridge);
 }
 
@@ -4200,16 +4196,10 @@ static HRESULT STDMETHODCALLTYPE d3d11_on12_GetD3D12Device(ID3D11On12Device2 *if
         REFIID iid, ID3D12Device **d3d12_device)
 {
     struct d3d_device *device = impl_from_ID3D11On12Device2(iface);
-    HRESULT hr = DXGI_ERROR_DEVICE_REMOVED;
 
     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), d3d12_device);
     if (!d3d12_device) return E_POINTER;
-    *d3d12_device = NULL;
-    wined3d_mutex_lock();
-    if (device->d3d12_device)
-        hr = IUnknown_QueryInterface(device->d3d12_device, iid, (void **)d3d12_device);
-    wined3d_mutex_unlock();
-    return hr;
+    return ID3D12Device_QueryInterface(device->d3d12_device, iid, (void **)d3d12_device);
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_on12_UnwrapUnderlyingResource(ID3D11On12Device2 *iface,
@@ -4264,48 +4254,63 @@ static ULONG STDMETHODCALLTYPE d3d11_frontend_Release(IWineD3D11Frontend *iface)
     return IUnknown_Release(impl_from_IWineD3D11Frontend(iface)->outer_unk);
 }
 
-static void STDMETHODCALLTYPE d3d11_frontend_SetOn12Device(IWineD3D11Frontend *iface, IUnknown *d3d12_device)
+/* The frontend's wined3d buffers and textures have no parent until D3D11On12 wraps them. A Direct3D 11 object that
+ * nothing references stays the parent, and the device that wraps it next takes it over: it becomes the object's device
+ * and that of a new DXGI resource of it. Caller holds the wined3d lock. */
+static HRESULT d3d11_frontend_take_over(struct d3d_device *device, LONG refcount, ID3D11Device5 **object_device,
+        IUnknown **dxgi_resource, struct wined3d_resource *wined3d_resource, IUnknown *outer, BOOL needs_surface)
 {
-    struct d3d_device *device = impl_from_IWineD3D11Frontend(iface);
+    IUnknown *object;
+    HRESULT hr;
 
-    TRACE("iface %p, device %p.\n", iface, d3d12_device);
-
-    wined3d_mutex_lock();
-    device->d3d12_device = d3d12_device;
-    wined3d_mutex_unlock();
+    if (*object_device == &device->ID3D11Device5_iface || refcount) return S_OK;
+    if (FAILED(hr = d3d_device_create_dxgi_resource((IUnknown *)&device->ID3D10Device1_iface, wined3d_resource,
+            outer, needs_surface, &object)))
+        return hr;
+    if (*dxgi_resource) IUnknown_Release(*dxgi_resource);
+    *dxgi_resource = object;
+    *object_device = &device->ID3D11Device5_iface;
+    return S_FALSE;
 }
 
-/* The frontend's wined3d buffers and textures have no parent until D3D11On12 wraps them. */
 static HRESULT STDMETHODCALLTYPE d3d11_frontend_WrapBuffer(IWineD3D11Frontend *iface, const D3D11_BUFFER_DESC *desc,
         struct wined3d_buffer *wined3d_buffer, ID3D11Resource **resource)
 {
     struct d3d_device *device = impl_from_IWineD3D11Frontend(iface);
     struct d3d_buffer *buffer;
-    HRESULT hr = S_OK;
+    HRESULT hr;
 
     TRACE("iface %p, desc %p, wined3d_buffer %p, resource %p.\n", iface, desc, wined3d_buffer, resource);
 
     *resource = NULL;
     wined3d_mutex_lock();
     if ((buffer = wined3d_buffer_get_parent(wined3d_buffer)))
-        ID3D11Buffer_AddRef(&buffer->ID3D11Buffer_iface);
+    {
+        if (SUCCEEDED(hr = d3d11_frontend_take_over(device, buffer->refcount, &buffer->device, &buffer->dxgi_resource,
+                wined3d_buffer_get_resource(wined3d_buffer), (IUnknown *)&buffer->ID3D10Buffer_iface, FALSE)))
+            ID3D11Buffer_AddRef(&buffer->ID3D11Buffer_iface);
+    }
     else
+    {
         hr = d3d_buffer_create(device, desc, wined3d_buffer, NULL, &buffer);
+    }
     wined3d_mutex_unlock();
-    if (SUCCEEDED(hr))
-        *resource = (ID3D11Resource *)&buffer->ID3D11Buffer_iface;
-    return hr;
+    if (FAILED(hr)) return hr;
+    *resource = (ID3D11Resource *)&buffer->ID3D11Buffer_iface;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d11_frontend_WrapTexture(IWineD3D11Frontend *iface,
         D3D11_RESOURCE_DIMENSION dimension, const void *desc, struct wined3d_texture *wined3d_texture,
         ID3D11Resource **resource)
 {
+    struct wined3d_resource *wined3d_resource = wined3d_texture_get_resource(wined3d_texture);
     struct d3d_device *device = impl_from_IWineD3D11Frontend(iface);
     const BOOL allow_view_casting = TRUE;
     struct d3d_texture1d *texture1d;
     struct d3d_texture2d *texture2d;
     struct d3d_texture3d *texture3d;
+    BOOL new_store = TRUE;
     HRESULT hr = S_OK;
     void *parent;
 
@@ -4318,35 +4323,51 @@ static HRESULT STDMETHODCALLTYPE d3d11_frontend_WrapTexture(IWineD3D11Frontend *
     switch (dimension)
     {
         case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
-            texture1d = parent;
-            if (parent || SUCCEEDED(hr = d3d_texture1d_create(device, desc, wined3d_texture, NULL, &texture1d)))
+            if ((texture1d = parent))
+                hr = d3d11_frontend_take_over(device, texture1d->refcount, &texture1d->device, &texture1d->dxgi_resource,
+                        wined3d_resource, (IUnknown *)&texture1d->ID3D10Texture1D_iface,
+                        texture1d->desc.MipLevels == 1 && texture1d->desc.ArraySize == 1);
+            else
+                hr = d3d_texture1d_create(device, desc, wined3d_texture, NULL, &texture1d);
+            if (SUCCEEDED(hr))
                 *resource = (ID3D11Resource *)&texture1d->ID3D11Texture1D_iface;
             break;
         case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-            texture2d = parent;
-            if (parent || SUCCEEDED(hr = d3d_texture2d_create(device, desc, wined3d_texture, NULL, &texture2d)))
+            if ((texture2d = parent))
+                hr = d3d11_frontend_take_over(device, texture2d->refcount, &texture2d->device, &texture2d->dxgi_resource,
+                        wined3d_resource, (IUnknown *)&texture2d->ID3D10Texture2D_iface,
+                        texture2d->desc.MipLevels == 1 && texture2d->desc.ArraySize == 1);
+            else
+                hr = d3d_texture2d_create(device, desc, wined3d_texture, NULL, &texture2d);
+            if (SUCCEEDED(hr))
                 *resource = (ID3D11Resource *)&texture2d->ID3D11Texture2D_iface;
             break;
         case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-            texture3d = parent;
-            if (parent || SUCCEEDED(hr = d3d_texture3d_create(device, desc, wined3d_texture, NULL, &texture3d)))
+            if ((texture3d = parent))
+                hr = d3d11_frontend_take_over(device, texture3d->refcount, &texture3d->device, &texture3d->dxgi_resource,
+                        wined3d_resource, (IUnknown *)&texture3d->ID3D10Texture3D_iface, FALSE);
+            else
+                hr = d3d_texture3d_create(device, desc, wined3d_texture, NULL, &texture3d);
+            if (SUCCEEDED(hr))
                 *resource = (ID3D11Resource *)&texture3d->ID3D11Texture3D_iface;
             break;
         default:
             hr = E_INVALIDARG;
             break;
     }
+    if (parent && hr == S_OK) new_store = FALSE;
     if (parent && *resource)
         ID3D11Resource_AddRef(*resource);
-    /* Views of it can be of its format's sRGB counterpart, as Direct3D 12's are. */
-    else if (*resource && FAILED(hr = ID3D11Resource_SetPrivateData(*resource, &GUID_WineD3D12GLViewCasting,
+    /* Views of it can be of its format's sRGB counterpart, as Direct3D 12's are: private data, which the DXGI resource
+     * holds, so a new DXGI resource gets it too. */
+    if (*resource && new_store && FAILED(hr = ID3D11Resource_SetPrivateData(*resource, &GUID_WineD3D12GLViewCasting,
             sizeof(allow_view_casting), &allow_view_casting)))
     {
         ID3D11Resource_Release(*resource);
         *resource = NULL;
     }
     wined3d_mutex_unlock();
-    return hr;
+    return FAILED(hr) ? hr : S_OK;
 }
 
 static const IWineD3D11FrontendVtbl d3d11_frontend_vtbl =
@@ -4354,7 +4375,6 @@ static const IWineD3D11FrontendVtbl d3d11_frontend_vtbl =
     d3d11_frontend_QueryInterface,
     d3d11_frontend_AddRef,
     d3d11_frontend_Release,
-    d3d11_frontend_SetOn12Device,
     d3d11_frontend_WrapBuffer,
     d3d11_frontend_WrapTexture,
 };
@@ -5997,6 +6017,9 @@ static ULONG STDMETHODCALLTYPE d3d_device_inner_Release(IUnknown *iface)
 
     if (!refcount)
     {
+        /* The command stream stops following the state of a shared context before the state goes. */
+        if (device->on12 && device->immediate_context.wined3d_context)
+            wined3d_shared_context_destroy(device->immediate_context.wined3d_context);
         if (device->state)
             d3d_device_context_state_private_release(device->state);
         for (i = 0; i < device->context_state_count; ++i)
@@ -6013,6 +6036,12 @@ static ULONG STDMETHODCALLTYPE d3d_device_inner_Release(IUnknown *iface)
         wine_rb_destroy(&device->rasterizer_states, NULL, NULL);
         wine_rb_destroy(&device->depthstencil_states, NULL, NULL);
         wine_rb_destroy(&device->blend_states, NULL, NULL);
+        for (i = 0; i < device->d3d12_queue_count; ++i)
+            ID3D12CommandQueue_Release(device->d3d12_queues[i]);
+        free(device->d3d12_queues);
+        /* The Direct3D 12 device goes last: the wined3d device is the frontend's. */
+        if (device->d3d12_device)
+            ID3D12Device_Release(device->d3d12_device);
     }
 
     return refcount;
@@ -8497,6 +8526,9 @@ static void CDECL device_parent_wined3d_device_created(struct wined3d_device_par
 
     wined3d_device_incref(wined3d_device);
     device->wined3d_device = wined3d_device;
+    /* d3d_device_init_on12() gives a device of D3D11On12 its context. */
+    if (device->on12)
+        return;
     device->immediate_context.wined3d_context = wined3d_device_get_immediate_context(wined3d_device);
 
     wined3d_state = wined3d_device_get_state(device->wined3d_device);
@@ -8517,6 +8549,53 @@ static void CDECL device_parent_wined3d_device_created(struct wined3d_device_par
 
     d3d_device_context_state_private_addref(state);
     ID3DDeviceContextState_Release(&state->ID3DDeviceContextState_iface);
+}
+
+/* The immediate context of a device of D3D11On12: a wined3d shared context of a state of its own, at "feature_level",
+ * on the wined3d device of the Direct3D 12 frontend, which the frontend's immediate context and the other devices of
+ * D3D11On12 use too. */
+HRESULT d3d_device_init_on12(struct d3d_device *device, D3D_FEATURE_LEVEL feature_level)
+{
+    struct wined3d_device_context *context;
+    struct d3d_device_context_state *state;
+    enum wined3d_feature_level levels[2];
+    struct wined3d_state *wined3d_state;
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    /* Otherwise that of the frontend's state. */
+    levels[0] = (enum wined3d_feature_level)feature_level;
+    levels[1] = wined3d_state_get_feature_level(wined3d_device_get_state(device->wined3d_device));
+    if (FAILED(hr = wined3d_state_create(device->wined3d_device, levels, ARRAY_SIZE(levels), &wined3d_state)))
+        goto done;
+    if (!(state = calloc(1, sizeof(*state))))
+    {
+        wined3d_state_destroy(wined3d_state);
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    d3d_device_context_state_init(state, device,
+            d3d_feature_level_from_wined3d(wined3d_state_get_feature_level(wined3d_state)), &IID_ID3D11Device5);
+    if (!d3d_device_context_state_add_entry(state, device, wined3d_state))
+    {
+        wined3d_state_destroy(wined3d_state);
+        ID3DDeviceContextState_Release(&state->ID3DDeviceContextState_iface);
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    /* The entry destroys "wined3d_state" as "state" goes. */
+    if (FAILED(hr = wined3d_shared_context_create(device->wined3d_device, wined3d_state, &context)))
+    {
+        ID3DDeviceContextState_Release(&state->ID3DDeviceContextState_iface);
+        goto done;
+    }
+    device->immediate_context.wined3d_context = context;
+    device->state = state;
+    d3d_device_context_state_private_addref(state);
+    ID3DDeviceContextState_Release(&state->ID3DDeviceContextState_iface);
+done:
+    wined3d_mutex_unlock();
+    return hr;
 }
 
 static void CDECL device_parent_mode_changed(struct wined3d_device_parent *device_parent)
@@ -8598,7 +8677,10 @@ void d3d_device_init(struct d3d_device *device, void *outer_unknown)
     /* COM aggregation always takes place */
     device->outer_unk = outer_unknown;
     device->d3d11_only = FALSE;
+    device->on12 = FALSE;
     device->d3d12_device = NULL;
+    device->d3d12_queues = NULL;
+    device->d3d12_queue_count = 0;
     device->state = NULL;
 
     d3d11_device_context_init(&device->immediate_context, device, D3D11_DEVICE_CONTEXT_IMMEDIATE);
