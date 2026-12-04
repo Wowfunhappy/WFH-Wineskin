@@ -1601,6 +1601,140 @@ static GLuint wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_r
 }
 
 /* WINESKIN: "words4": the shader reads the resource as texels of four words; see struct wined3d_gl_view. */
+/* WINESKIN: whether every read of the view gives one value, and that value, as the bits of its four
+ * components read as "data_type": a view of one level and one layer (or of a cube's six faces, all holding
+ * one value) of 1x1x1 texels, in a format read as it is stored (no sRGB, depth or stencil, colour fixup or
+ * component mapping), of a texture that is only ever a shader resource. A shader with more samplers than
+ * its stage has texture units reads such a view as a constant (wined3d_shader_get_sampler_aliases()). The
+ * texel is read back (glGetTexImage(), which waits for the GPU) once for each content_serial of the
+ * texture; a texture the GPU draws or stores to, which may change every frame, isn't one. The caller has
+ * a context current. */
+bool wined3d_shader_resource_view_gl_constant(struct wined3d_shader_resource_view *view,
+        enum wined3d_data_type data_type, uint32_t value[4])
+{
+    struct wined3d_shader_resource_view_gl *view_gl = wined3d_shader_resource_view_gl(view);
+    struct wined3d_context_gl *context_gl = wined3d_context_gl_get_current();
+    unsigned int level, layer, level_count, layer_count, faces, read_level, read_layer, texels, i;
+    const struct wined3d_format *format = view->format;
+    const struct wined3d_gl_info *gl_info;
+    struct wined3d_texture_gl *texture_gl;
+    struct wined3d_texture *texture;
+    GLenum target, binding, gl_format, gl_type;
+    uint32_t *data;
+    GLint bound = 0;
+    GLuint name;
+    bool integer;
+
+    if (view->resource->type == WINED3D_RTYPE_BUFFER || !context_gl)
+        return false;
+    texture = wined3d_texture_from_resource(view->resource);
+    texture_gl = wined3d_texture_gl(texture);
+    if (view->const_state && view->const_serial == texture->content_serial && view->const_type == data_type)
+    {
+        memcpy(value, view->const_value, sizeof(view->const_value));
+        return view->const_state == 1;
+    }
+    view->const_state = 2;
+    view->const_serial = texture->content_serial;
+    view->const_type = data_type;
+    memset(view->const_value, 0, sizeof(view->const_value));
+    memset(value, 0, 4 * sizeof(*value));
+
+    integer = data_type == WINED3D_DATA_INT || data_type == WINED3D_DATA_UINT;
+    level = view->desc.u.texture.level_idx;
+    layer = view->desc.u.texture.layer_idx;
+    if (level >= texture->level_count || layer >= texture->layer_count)
+        return false;
+    level_count = min(view->desc.u.texture.level_count, texture->level_count - level);
+    layer_count = min(view->desc.u.texture.layer_count, texture->layer_count - layer);
+    if (texture->resource.multisample_type || level_count != 1
+            || (texture->resource.bind_flags & (WINED3D_BIND_RENDER_TARGET | WINED3D_BIND_DEPTH_STENCIL
+            | WINED3D_BIND_UNORDERED_ACCESS))
+            || wined3d_texture_get_level_width(texture, level) != 1
+            || wined3d_texture_get_level_height(texture, level) != 1
+            || wined3d_texture_get_level_depth(texture, level) != 1)
+        return false;
+    if (format->depth_size || format->stencil_size || wined3d_format_id_is_srgb(format->id)
+            || !is_identity_fixup(format->color_fixup) || !!(format->attrs & WINED3D_FORMAT_ATTR_INTEGER) != integer)
+        return false;
+    if (view->component_mapping_set)
+    {
+        for (i = 0; i < 4; ++i)
+        {
+            if (view->component_mapping[i] != i)
+                return false;
+        }
+    }
+    if (view_gl->gl_view.name && !view_gl->gl_view.copy)
+        return false;
+    target = view_gl->gl_view.name ? view_gl->gl_view.target : texture_gl->target;
+    faces = target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
+    if (layer_count != faces)
+        return false;
+    switch (target)
+    {
+        case GL_TEXTURE_1D: binding = GL_TEXTURE_BINDING_1D; break;
+        case GL_TEXTURE_1D_ARRAY: binding = GL_TEXTURE_BINDING_1D_ARRAY; break;
+        case GL_TEXTURE_2D: binding = GL_TEXTURE_BINDING_2D; break;
+        case GL_TEXTURE_2D_ARRAY: binding = GL_TEXTURE_BINDING_2D_ARRAY; break;
+        case GL_TEXTURE_3D: binding = GL_TEXTURE_BINDING_3D; break;
+        case GL_TEXTURE_CUBE_MAP: binding = GL_TEXTURE_BINDING_CUBE_MAP; break;
+        default:
+            return false;
+    }
+
+    gl_info = context_gl->gl_info;
+    wined3d_texture_load(texture, &context_gl->c, FALSE);
+    if (view_gl->gl_view.name)
+    {
+        wined3d_gl_view_load_copy(&view_gl->gl_view, context_gl);
+        name = view_gl->gl_view.name;
+        read_level = read_layer = 0;
+        texels = faces;
+    }
+    else
+    {
+        name = wined3d_texture_gl_get_gl_texture(texture_gl, FALSE)->name;
+        read_level = level;
+        read_layer = layer;
+        /* glGetTexImage() reads every layer of the level of an array. */
+        texels = target == GL_TEXTURE_1D_ARRAY || target == GL_TEXTURE_2D_ARRAY ? texture->layer_count : faces;
+    }
+    if (!(data = calloc(texels, 4 * sizeof(*data))))
+        return false;
+    gl_format = integer ? GL_RGBA_INTEGER : GL_RGBA;
+    gl_type = data_type == WINED3D_DATA_INT ? GL_INT : data_type == WINED3D_DATA_UINT ? GL_UNSIGNED_INT : GL_FLOAT;
+
+    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+    gl_info->gl_ops.gl.p_glGetIntegerv(binding, &bound);
+    gl_info->gl_ops.gl.p_glBindTexture(target, name);
+    if (faces == 6)
+    {
+        for (i = 0; i < 6; ++i)
+            gl_info->gl_ops.gl.p_glGetTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, read_level, gl_format, gl_type, &data[i * 4]);
+    }
+    else
+    {
+        gl_info->gl_ops.gl.p_glGetTexImage(target, read_level, gl_format, gl_type, data);
+    }
+    gl_info->gl_ops.gl.p_glBindTexture(target, bound);
+    checkGLcall("read a single-texel view");
+
+    for (i = 1; i < faces; ++i)
+    {
+        if (memcmp(&data[i * 4], data, 4 * sizeof(*data)))
+        {
+            free(data);
+            return false;
+        }
+    }
+    memcpy(view->const_value, &data[read_layer * 4], sizeof(view->const_value));
+    free(data);
+    view->const_state = 1;
+    memcpy(value, view->const_value, sizeof(view->const_value));
+    return true;
+}
+
 void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl *view_gl,
         unsigned int unit, struct wined3d_sampler_gl *sampler_gl, struct wined3d_context_gl *context_gl, bool words4)
 // void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl *view_gl,

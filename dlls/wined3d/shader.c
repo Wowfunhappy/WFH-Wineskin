@@ -3460,6 +3460,47 @@ static void shader_report_wrong_aliases(const struct wined3d_shader *shader, uns
             shader, wined3d_shader_byte_code_hash(shader), count, unit_count, text);
 }
 
+/* WINESKIN: a (resource, sampler) pair of a pixel shader that reads one value whatever its coordinates:
+ * one with a view of a single texel read as it is stored (wined3d_shader_resource_view_gl_constant()), or
+ * without a view (Direct3D reads zeroes), and a sampler that neither compares nor has a border colour. */
+static bool shader_sampler_entry_constant(const struct wined3d_shader *shader, const struct wined3d_state *state,
+        const struct wined3d_shader_sampler_map_entry *e)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    struct wined3d_shader_resource_view *view;
+    const struct wined3d_sampler *sampler;
+    uint32_t value[4];
+
+    if (reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL
+            || e->resource_idx >= ARRAY_SIZE(reg_maps->resource_info))
+        return false;
+    switch (reg_maps->resource_info[e->resource_idx].type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBE:
+            break;
+        default:
+            return false;
+    }
+    if (e->sampler_idx != WINED3D_SAMPLER_DEFAULT)
+    {
+        if (reg_maps->sampler_comparison_mode & (1u << e->sampler_idx))
+            return false;
+        if ((sampler = state->sampler[WINED3D_SHADER_TYPE_PIXEL][e->sampler_idx])
+                && (sampler->desc.address_u == WINED3D_TADDRESS_BORDER
+                || sampler->desc.address_v == WINED3D_TADDRESS_BORDER
+                || sampler->desc.address_w == WINED3D_TADDRESS_BORDER))
+            return false;
+    }
+    if (!(view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][e->resource_idx]))
+        return true;
+    return wined3d_shader_resource_view_gl_constant(view, reg_maps->resource_info[e->resource_idx].data_type, value);
+}
+
 /* WINESKIN: a shader model 4+ shader may sample more (resource, sampler)
  * pairs than a stage has texture units (16 on macOS). Pairs that are bound to
  * the same view and sampler, or that have no view, read the same thing, so
@@ -3468,9 +3509,12 @@ static void shader_report_wrong_aliases(const struct wined3d_shader *shader, uns
  * For such a shader, alias[i] receives the sampler map entry that entry i
  * shares its unit with (i itself for the first of its kind), and the function
  * returns true. Entries that own a unit take the stage's units in order
- * (wined3d_sampler_alias_unit()). When more than "unit_count" entries are
- * left, the last of them that have an earlier entry of their sampler type
- * share that entry's unit and read its texture. */
+ * (wined3d_sampler_alias_unit()). Entries that read one value
+ * (shader_sampler_entry_constant()) take none: their alias is
+ * WINED3D_SAMPLER_ALIAS_CONSTANT, and the shader reads their value from a
+ * uniform. When more than "unit_count" entries are left, the last of them
+ * that have an earlier entry of their sampler type share that entry's unit
+ * and read its texture. */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias)
 {
@@ -3493,6 +3537,11 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
         if (e->resource_idx >= ARRAY_SIZE(reg_maps->resource_info))
         {
             ++owner_count;
+            continue;
+        }
+        if (shader_sampler_entry_constant(shader, state, e))
+        {
+            alias[i] = WINED3D_SAMPLER_ALIAS_CONSTANT;
             continue;
         }
         view = state->shader_resource_view[type][e->resource_idx];

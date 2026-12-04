@@ -1839,6 +1839,7 @@ void wined3d_glsl_clear_nvfp_bases(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
         unsigned int idx, UINT64 va, UINT64 size, unsigned int w);
 void wined3d_glsl_copy_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int dst, unsigned int src);
+void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, const struct wined3d_state *state); /* WINESKIN */
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
 bool wined3d_glsl_nvfp_program_active(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, enum wined3d_shader_type type,

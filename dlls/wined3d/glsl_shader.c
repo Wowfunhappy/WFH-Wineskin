@@ -242,6 +242,10 @@ struct glsl_ps_program
 {
     struct list shader_entry;
     GLuint id;
+    /* WINESKIN: the uniforms of the sampler map entries read as constants (wined3d_glsl_upload_ps_constants()),
+     * by entry; const_mask has a bit for each. */
+    GLint const_location[WINED3D_MAX_SAMPLER_ALIASES];
+    uint32_t const_mask;
     GLint uniform_f_locations[WINED3D_MAX_PS_CONSTS_F];
     GLint uniform_i_locations[WINED3D_MAX_CONSTS_I];
     GLint uniform_b_locations[WINED3D_MAX_CONSTS_B];
@@ -1589,6 +1593,32 @@ static void shader_glsl_load_aliased_samplers(const struct wined3d_context_gl *c
         GL_EXTCALL(glUniform1i(location, base + unit));
     }
     checkGLcall("Load aliased sampler bindings");
+    string_buffer_release(&priv->string_buffers, name);
+}
+
+/* WINESKIN: the uniforms of the program's sampler map entries read as constants
+ * (wined3d_shader_get_sampler_aliases()); "state" selected the program. */
+static void shader_glsl_init_ps_constant_locations(const struct wined3d_context_gl *context_gl,
+        struct shader_glsl_priv *priv, struct glsl_shader_prog_link *entry, const struct wined3d_state *state,
+        const struct wined3d_shader *shader)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    uint8_t alias[WINED3D_MAX_SAMPLER_ALIASES];
+    struct wined3d_string_buffer *name;
+    unsigned int i;
+
+    entry->ps.const_mask = 0;
+    if (!wined3d_shader_get_sampler_aliases(shader, state, gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL], alias))
+        return;
+    name = string_buffer_get(&priv->string_buffers);
+    for (i = 0; i < shader->reg_maps.sampler_map.count; ++i)
+    {
+        if (alias[i] != WINED3D_SAMPLER_ALIAS_CONSTANT)
+            continue;
+        string_buffer_sprintf(name, "ps_const%u", shader->reg_maps.sampler_map.entries[i].bind_idx);
+        if ((entry->ps.const_location[i] = GL_EXTCALL(glGetUniformLocation(entry->id, name->buffer))) != -1)
+            entry->ps.const_mask |= 1u << i;
+    }
     string_buffer_release(&priv->string_buffers, name);
 }
 
@@ -3455,6 +3485,15 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
         if (entry->resource_idx >= ARRAY_SIZE(reg_maps->resource_info))
         {
             ERR("Invalid resource index %u.\n", entry->resource_idx);
+            continue;
+        }
+
+        /* WINESKIN: a pair read as a constant (wined3d_shader_get_sampler_aliases()) has its value and size
+         * in a uniform (shader_glsl_constant_view()). */
+        if (version->type == WINED3D_SHADER_TYPE_PIXEL && i < WINED3D_MAX_SAMPLER_ALIASES
+                && ps_args->sampler_alias[i] == 1 + WINED3D_SAMPLER_ALIAS_CONSTANT)
+        {
+            shader_addline(buffer, "uniform uvec4 %s_const%u[2];\n", prefix, entry->bind_idx);
             continue;
         }
 
@@ -9981,6 +10020,63 @@ static BOOL is_mipmapped(enum wined3d_shader_resource_type resource_type)
     return resource_type != WINED3D_SHADER_RESOURCE_BUFFER && !is_multisampled(resource_type);
 }
 
+/* WINESKIN: the uniform of a pixel shader's (resource, sampler) pair read as a constant
+ * (wined3d_shader_get_sampler_aliases()), "ps_const<n>": [0] holds the bits of the value every read gives,
+ * [1] the view's width, height, depth or layers and levels (1, 1, 1, 1; zeroes without a view; see
+ * wined3d_glsl_upload_ps_constants()). NULL for a pair with a texture unit. */
+static const char *shader_glsl_constant_view(const struct wined3d_shader_context *ctx, unsigned int resource_idx,
+        unsigned int sampler_idx, char *name, size_t size)
+{
+    const struct wined3d_shader_sampler_map *map = &ctx->reg_maps->sampler_map;
+    const struct shader_glsl_ctx_priv *priv = ctx->backend_data;
+    unsigned int i;
+
+    if (ctx->reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL || !priv->cur_ps_args || priv->cl_key)
+        return NULL;
+    for (i = 0; i < map->count && i < WINED3D_MAX_SAMPLER_ALIASES; ++i)
+    {
+        if (map->entries[i].resource_idx != resource_idx || map->entries[i].sampler_idx != sampler_idx)
+            continue;
+        if (priv->cur_ps_args->sampler_alias[i] != 1 + WINED3D_SAMPLER_ALIAS_CONSTANT)
+            return NULL;
+        snprintf(name, size, "ps_const%u", map->entries[i].bind_idx);
+        return name;
+    }
+    return NULL;
+}
+
+/* WINESKIN: the value of a pair read as a constant, as a vector of its data type. */
+static void shader_glsl_append_constant_value(struct wined3d_string_buffer *buffer, const char *name,
+        enum wined3d_data_type data_type)
+{
+    if (data_type == WINED3D_DATA_UINT)
+        shader_addline(buffer, "%s[0]", name);
+    else if (data_type == WINED3D_DATA_INT)
+        shader_addline(buffer, "ivec4(%s[0])", name);
+    else
+        shader_addline(buffer, "uintBitsToFloat(%s[0])", name);
+}
+
+/* WINESKIN: a read of a pair read as a constant: its value, with the resource swizzle, or zero where the
+ * GLSL expression "condition" is false. */
+static void shader_glsl_write_constant_read(const struct wined3d_shader_instruction *ins, const char *name,
+        enum wined3d_data_type data_type, DWORD swizzle, const char *condition)
+{
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    char dst_swizzle[6];
+
+    shader_glsl_swizzle_to_str(swizzle, FALSE, shader_is_scalar(&ins->dst[0].reg)
+            ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
+    shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, data_type);
+    if (condition)
+        shader_addline(buffer, "(%s ? ", condition);
+    shader_glsl_append_constant_value(buffer, name, data_type);
+    if (condition)
+        shader_addline(buffer, " : %s(0))", data_type == WINED3D_DATA_UINT ? "uvec4"
+                : data_type == WINED3D_DATA_INT ? "ivec4" : "vec4");
+    shader_addline(buffer, "%s);\n", dst_swizzle);
+}
+
 static void shader_glsl_resinfo(const struct wined3d_shader_instruction *ins)
 {
     const struct wined3d_shader_version *version = &ins->ctx->reg_maps->shader_version;
@@ -9992,6 +10088,8 @@ static void shader_glsl_resinfo(const struct wined3d_shader_instruction *ins)
     unsigned int resource_idx, bind_idx, i;
     enum wined3d_data_type dst_data_type;
     struct glsl_src_param lod_param;
+    char const_buffer[32]; /* WINESKIN */
+    const char *const_name;
     BOOL supports_mipmaps;
     char dst_swizzle[6];
     DWORD write_mask;
@@ -10020,6 +10118,21 @@ static void shader_glsl_resinfo(const struct wined3d_shader_instruction *ins)
     if (resource_type >= ARRAY_SIZE(resource_type_info))
     {
         ERR("Unexpected resource type %#x.\n", resource_type);
+        return;
+    }
+
+    /* WINESKIN: a pair read as a constant has its sizes and level count in its uniform. */
+    if (reg_type == WINED3DSPR_RESOURCE && (const_name = shader_glsl_constant_view(ins->ctx, resource_idx,
+            WINED3D_SAMPLER_DEFAULT, const_buffer, sizeof(const_buffer))))
+    {
+        write_mask = shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, dst_data_type);
+        shader_glsl_get_swizzle(&ins->src[1], FALSE, write_mask, dst_swizzle);
+        shader_addline(buffer, "%s(", dst_data_type == WINED3D_DATA_UINT ? "uvec4" : "vec4");
+        for (i = 0; i < resource_type_info[resource_type].resinfo_size; ++i)
+            shader_addline(buffer, "uint(%s) == 0u ? %s[1].%c : 0u, ", lod_param.param_str, const_name, "xyz"[i]);
+        for (; i < 3; ++i)
+            shader_addline(buffer, "0u, ");
+        shader_addline(buffer, "%s[1].w)%s);\n", const_name, dst_swizzle);
         return;
     }
 
@@ -10269,6 +10382,8 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
     struct glsl_sample_function sample_function;
     BOOL has_lod_param, just_add_offset = false;
     DWORD flags = WINED3D_GLSL_SAMPLE_LOAD;
+    char const_buffer[32]; /* WINESKIN */
+    const char *const_name;
 
     resource_idx = ins->src[1].reg.idx[0].offset;
     sampler_idx = WINED3D_SAMPLER_DEFAULT;
@@ -10279,6 +10394,38 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
         return;
     }
     has_lod_param = is_mipmapped(reg_maps->resource_info[resource_idx].type);
+
+    /* WINESKIN: a pair read as a constant gives its value at texel 0 of level 0 and of the first layer,
+     * zero elsewhere (and without a view). */
+    if ((const_name = shader_glsl_constant_view(ins->ctx, resource_idx, sampler_idx, const_buffer, sizeof(const_buffer))))
+    {
+        struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+        struct wined3d_string_buffer *condition = string_buffer_get(priv->string_buffers);
+        int offset_immdata[4] = {ins->texel_offset.u, ins->texel_offset.v, ins->texel_offset.w};
+        unsigned int coord_size, offset_size, i;
+
+        shader_glsl_get_coord_size(reg_maps->resource_info[resource_idx].type, &coord_size, &offset_size);
+        shader_glsl_add_src_param(ins, &ins->src[0], wined3d_mask_from_size(coord_size), &coord_param);
+        shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_3, &lod_param);
+        for (i = offset_size; i < 4; ++i)
+            offset_immdata[i] = 0;
+        if (coord_size == 1)
+        {
+            string_buffer_sprintf(condition, "int(%s) + %d == 0", coord_param.param_str, offset_immdata[0]);
+        }
+        else
+        {
+            string_buffer_sprintf(condition, "all(equal(ivec%u(%s) + ivec%u(", coord_size, coord_param.param_str, coord_size);
+            for (i = 0; i < coord_size; ++i)
+                shader_addline(condition, i ? ", %d" : "%d", offset_immdata[i]);
+            shader_addline(condition, "), ivec%u(0)))", coord_size);
+        }
+        shader_addline(condition, " && int(%s) == 0 && %s[1].w != 0u", lod_param.param_str, const_name);
+        shader_glsl_write_constant_read(ins, const_name, reg_maps->resource_info[resource_idx].data_type,
+                ins->src[1].swizzle, condition->buffer);
+        string_buffer_release(priv->string_buffers, condition);
+        return;
+    }
 
     /* texelFetchOffset() is not defined for BUFFER, TEXTURE_2DMS, and
      * TEXTURE_2DMSARRAY, so for these we just add the texel offset to the
@@ -10341,6 +10488,8 @@ static void shader_glsl_sample(const struct wined3d_shader_instruction *ins)
     struct glsl_src_param coord_param, lod_param, dx_param, dy_param;
     unsigned int resource_idx, sampler_idx, sampler_bind_idx;
     struct glsl_sample_function sample_function;
+    char const_buffer[32]; /* WINESKIN */
+    const char *const_name;
     DWORD flags = 0;
 
     if (ins->handler_idx == WINED3DSIH_SAMPLE_GRAD)
@@ -10352,6 +10501,15 @@ static void shader_glsl_sample(const struct wined3d_shader_instruction *ins)
 
     resource_idx = ins->src[1].reg.idx[0].offset;
     sampler_idx = ins->src[2].reg.idx[0].offset;
+
+    /* WINESKIN: a pair read as a constant gives its value wherever it is sampled. */
+    if (resource_idx < ARRAY_SIZE(ins->ctx->reg_maps->resource_info) && (const_name = shader_glsl_constant_view(ins->ctx,
+            resource_idx, sampler_idx, const_buffer, sizeof(const_buffer))))
+    {
+        shader_glsl_write_constant_read(ins, const_name, ins->ctx->reg_maps->resource_info[resource_idx].data_type,
+                ins->src[1].swizzle, NULL);
+        return;
+    }
 
     shader_glsl_get_sample_function(ins->ctx, resource_idx, sampler_idx, flags, &sample_function);
     shader_glsl_add_src_param(ins, &ins->src[0], sample_function.coord_mask, &coord_param);
@@ -10514,6 +10672,8 @@ static void shader_glsl_gather4(const struct wined3d_shader_instruction *ins)
     const struct wined3d_shader_resource_info *resource_info;
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     unsigned int coord_size, offset_size;
+    char const_buffer[32]; /* WINESKIN */
+    const char *const_name;
     char dst_swizzle[6];
     BOOL has_offset;
 
@@ -10550,6 +10710,17 @@ static void shader_glsl_gather4(const struct wined3d_shader_instruction *ins)
 
     shader_glsl_swizzle_to_str(ins->src[resource_param_idx].swizzle, FALSE, shader_is_scalar(&ins->dst[0].reg) /* WINESKIN */
             ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
+    /* WINESKIN: a pair read as a constant gathers four copies of its value's component. */
+    if (ins->handler_idx != WINED3DSIH_GATHER4_C && ins->handler_idx != WINED3DSIH_GATHER4_PO_C
+            && (const_name = shader_glsl_constant_view(ins->ctx, resource_idx, sampler_idx, const_buffer, sizeof(const_buffer))))
+    {
+        shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, resource_info->data_type);
+        shader_addline(buffer, "%s(", resource_info->data_type == WINED3D_DATA_UINT ? "uvec4"
+                : resource_info->data_type == WINED3D_DATA_INT ? "ivec4" : "vec4");
+        shader_glsl_append_constant_value(buffer, const_name, resource_info->data_type);
+        shader_addline(buffer, ".%c)%s);\n", "xyzw"[component_idx & 3], dst_swizzle);
+        return;
+    }
     shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, resource_info->data_type);
 
     shader_glsl_add_src_param(ins, &ins->src[0], wined3d_mask_from_size(coord_size), &coord_param);
@@ -10617,6 +10788,8 @@ static void shader_glsl_lod(const struct wined3d_shader_instruction *ins)
     const struct wined3d_shader_resource_info *resource_info;
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     struct glsl_src_param coord_param;
+    char const_buffer[32]; /* WINESKIN */
+    const char *const_name;
     char dst_swizzle[6];
     DWORD write_mask;
 
@@ -10655,6 +10828,14 @@ static void shader_glsl_lod(const struct wined3d_shader_instruction *ins)
     write_mask = shader_glsl_append_dst(buffer, ins);
     shader_glsl_swizzle_to_str(ins->src[1].swizzle, FALSE, write_mask, dst_swizzle);
     shader_glsl_add_src_param(ins, &ins->src[0], wined3d_mask_from_size(coord_size), &coord_param);
+    /* WINESKIN: a pair read as a constant is one texel of one level: level 0, and the level the coordinates'
+     * derivatives give a texture of one texel. */
+    if ((const_name = shader_glsl_constant_view(ins->ctx, resource_idx, sampler_idx, const_buffer, sizeof(const_buffer))))
+    {
+        shader_addline(buffer, "vec4(0.0, log2(max(length(dFdx(%s)), length(dFdy(%s)))), 0.0, 0.0)%s);\n",
+                coord_param.param_str, coord_param.param_str, dst_swizzle);
+        return;
+    }
     shader_addline(buffer, "vec4(textureQueryLOD(%s_sampler%u, %s), 0.0, 0.0)%s);\n",
             prefix, sampler_bind_idx, coord_param.param_str, dst_swizzle);
 }
@@ -16993,6 +17174,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
 
             shader_glsl_load_program_resources(context_gl, priv, program_id, pshader);
             shader_glsl_load_aliased_samplers(context_gl, priv, program_id, state, pshader); /* WINESKIN */
+            shader_glsl_init_ps_constant_locations(context_gl, priv, entry, state, pshader); /* WINESKIN */
             shader_glsl_load_images(gl_info, priv, program_id, &pshader->reg_maps);
             /* WINESKIN: with its sampler uniforms set, a program whose
              * samplers of different types share a unit fails validation,
@@ -17228,6 +17410,40 @@ static bool wined3d_glsl_nvfp_bases_zero(const struct wined3d_context_gl *contex
  * whose bases are all zero: a program keeps its uniforms between draws, and
  * the views of an earlier draw may have been freed since. Zeros are not
  * uploaded again to a stage that holds them. */
+/* WINESKIN: the values and sizes of the draw's pixel shader's sampler map entries read as constants
+ * (shader_glsl_constant_view()), into the program selected for the draw. */
+void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_shader_sampler_map_entry *e;
+    struct wined3d_shader_resource_view *view;
+    struct glsl_shader_prog_link *program;
+    uint32_t mask, data[8];
+    unsigned int i;
+
+    if (context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data
+            || !(program = ctx_data->glsl_program) || !(mask = program->ps.const_mask) || !shader
+            || !gl_info->gl_ops.ext.p_glProgramUniform4uiv)
+        return;
+    while (mask)
+    {
+        i = wined3d_bit_scan(&mask);
+        if (i >= shader->reg_maps.sampler_map.count)
+            continue;
+        e = &shader->reg_maps.sampler_map.entries[i];
+        memset(data, 0, sizeof(data));
+        if (e->resource_idx < ARRAY_SIZE(shader->reg_maps.resource_info)
+                && (view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][e->resource_idx])
+                && wined3d_shader_resource_view_gl_constant(view,
+                shader->reg_maps.resource_info[e->resource_idx].data_type, data))
+            data[4] = data[5] = data[6] = data[7] = 1;
+        GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.const_location[i], 2, data));
+    }
+    checkGLcall("upload ps constants");
+}
+
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
 {
     const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;

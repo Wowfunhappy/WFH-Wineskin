@@ -1607,6 +1607,8 @@ enum wined3d_shader_tex_types
 
 /* WINESKIN: see wined3d_shader_get_sampler_aliases(). */
 #define WINED3D_MAX_SAMPLER_ALIASES 32
+/* WINESKIN: the alias of an entry that takes no texture unit: a constant (wined3d_shader_get_sampler_aliases()). */
+#define WINED3D_SAMPLER_ALIAS_CONSTANT 0xfe
 
 #define WINED3D_MAX_NVFP_TYPED 8 /* WINESKIN: see ps_compile_args.nvfp_typed */
 
@@ -1649,7 +1651,8 @@ struct ps_compile_args
     DWORD padding : 4;
     /* WINESKIN: for a shader with more samplers than the stage has texture
      * units, 1 + the sampler map entry each entry shares a unit with (itself
-     * when it has its own); zeroes otherwise. */
+     * when it has its own; 1 + WINED3D_SAMPLER_ALIAS_CONSTANT for one read as
+     * a constant); zeroes otherwise. */
     uint8_t sampler_alias[WINED3D_MAX_SAMPLER_ALIASES];
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
@@ -4383,6 +4386,13 @@ struct wined3d_shader_resource_view
     /* WINESKIN: the lowest level of detail sampling reads, a level of the resource; see
      * wined3d_shader_resource_view_set_min_lod(). */
     float min_lod;
+    /* WINESKIN: see wined3d_shader_resource_view_gl_constant(): the value every read of the view gives
+     * (the bits of its components), read as const_type at the texture's content_serial const_serial;
+     * const_state is 1 for a view that is such a constant, 2 for one that isn't, 0 before it was looked at. */
+    uint32_t const_value[4];
+    uint32_t const_serial;
+    uint8_t const_state;
+    uint8_t const_type;
 };
 
 void wined3d_shader_resource_view_cleanup(struct wined3d_shader_resource_view *view);
@@ -4758,6 +4768,8 @@ bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struc
 /* WINESKIN */
 /* WINESKIN: a name for a shader that is the same in every run (frame_dump_gl.c). */
 unsigned int wined3d_shader_byte_code_hash(const struct wined3d_shader *shader);
+bool wined3d_shader_resource_view_gl_constant(struct wined3d_shader_resource_view *view,
+        enum wined3d_data_type data_type, uint32_t value[4]); /* WINESKIN */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias);
 unsigned int wined3d_sampler_alias_unit(const uint8_t *alias, unsigned int idx);

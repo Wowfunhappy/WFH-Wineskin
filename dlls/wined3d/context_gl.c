@@ -4958,6 +4958,7 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     }
     if (context_gl->nvfp_anchor_slots & ~context_gl->nvfp_anchor_draw)
         wined3d_context_gl_restore_nvfp_anchors(context_gl, state);
+    wined3d_glsl_upload_ps_constants(context_gl, state); /* WINESKIN */
     context->shader_update_mask &= 1u << WINED3D_SHADER_TYPE_COMPUTE;
     context->constant_update_mask = 0;
 
