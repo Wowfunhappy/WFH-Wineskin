@@ -6235,7 +6235,7 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     GLuint current_bo, bo;
     unsigned int i;
-    bool r11g11b10, r11g11b10_constant; /* WINESKIN: see wined3d_stream_info.r11g11b10_map. */
+    bool r11g11b10, constant; /* WINESKIN: see wined3d_stream_info.r11g11b10_map, and "constant" below. */
     /* WINESKIN: the stream element loaded into each attribute location
      * (wined3d_vs_attrib_location). */
     unsigned int element_idx[MAX_ATTRIBS] = {0};
@@ -6293,10 +6293,13 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
         format_gl = wined3d_format_gl(element->format);
         stream = &state->streams[element->stream_idx];
         r11g11b10 = stream_info->r11g11b10_map & (1u << element_idx[i]); /* WINESKIN */
-        /* WINESKIN: a constant R11G11B10_FLOAT element in a buffer object is
-         * read from the buffer by every vertex and instance: an array whose
-         * one element every instance reads. */
-        r11g11b10_constant = r11g11b10 && !element->stride && element->data.buffer_object
+        /* WINESKIN: an element of stride 0 in a buffer object, one value for every vertex and instance, is
+         * read from the buffer object by the GPU: an array whose one element every instance reads (a
+         * divisor that no instance count reaches). Read on the CPU, it would need the whole buffer in
+         * system memory, read back from the GPU after each write there: a wait for the GPU at the draw,
+         * ~1400 draws a frame in Life is Strange: Double Exposure, whose draws read a per-instance
+         * R32_UINT of stride 0 from 64 KB buffers it writes during the frame. */
+        constant = !element->stride && element->data.buffer_object && (format_gl->vtx_type || r11g11b10)
                 && gl_info->supported[ARB_INSTANCED_ARRAYS];
 
         /* WINESKIN: a format without an OpenGL vertex type (init_format_vertex_info). */
@@ -6319,7 +6322,7 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
 
             if (element->instanced)
                 divisor = element->divisor ? element->divisor : UINT_MAX;
-            if (r11g11b10_constant) /* WINESKIN */
+            if (constant) /* WINESKIN */
                 divisor = UINT_MAX;
             GL_EXTCALL(glVertexAttribDivisor(i, divisor));
         }
@@ -6337,7 +6340,7 @@ static void wined3d_context_gl_load_numbered_arrays(struct wined3d_context_gl *c
 
         /* WINESKIN: upstream's condition:
         if (element->stride) */
-        if (element->stride || r11g11b10_constant)
+        if (element->stride || constant)
         {
             const void *offset = get_vertex_attrib_pointer(element, state);
             unsigned int format_attrs = format_gl->f.attrs;

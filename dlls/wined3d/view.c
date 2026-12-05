@@ -1822,7 +1822,9 @@ void wined3d_shader_resource_view_gl_bind(struct wined3d_shader_resource_view_gl
         wined3d_sampler_gl_bind(sampler_gl, unit, NULL, context_gl);
         return;
     }
-    if (words4)
+    /* A view of format R32G32B32A32_UINT is one of four words a texel itself (the Direct3D 12 frontend
+     * makes structured views of 16-byte structures so). */
+    if (words4 && view_gl->v.format->id != WINED3DFMT_R32G32B32A32_UINT)
         FIXME("View %p has no texture of four words a texel.\n", view_gl);
 
     if (view_gl->gl_view.name)

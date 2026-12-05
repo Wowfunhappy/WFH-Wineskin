@@ -263,6 +263,10 @@ void wined3d_cb_uniforms_init(struct wined3d_cb_uniforms *u, const struct wined3
 
 void wined3d_cb_uniforms_cleanup(struct wined3d_cb_uniforms *u)
 {
+    unsigned int i;
+
+    for (i = 0; i < u->count; ++i)
+        free(u->uniforms[i].values);
     free(u->uniforms);
     u->uniforms = NULL;
     u->count = 0;
@@ -291,6 +295,25 @@ static const BYTE *cb_bo_contents(struct wined3d_context_gl *context_gl, struct 
     return bo->cl_mirror;
 }
 
+/* Loads "count" vectors into the uniform array, unless the program holds those values already: a buffer
+ * written again with the same contents, or the same contents at another offset (Direct3D 12 programs put
+ * each draw's constants in a new part of an upload buffer). The NVIDIA driver of OS X 10.9 spends as long
+ * on the same values as on new ones (~1 us at the next draw, perf/tools/drawcost modes 41-46). Returns
+ * whether it loaded them: a draw that loads nothing counts towards shader_glsl_count_program_draw(). The
+ * copy starts as zeroes, as a program's uniforms do. */
+static bool cb_uniform_upload(const struct wined3d_gl_info *gl_info, struct wined3d_cb_uniform *uniform,
+        GLuint program, const void *data, unsigned int count)
+{
+    size_t size = count * sizeof(struct wined3d_vec4);
+
+    if (uniform->values && !memcmp(uniform->values, data, size))
+        return false;
+    GL_EXTCALL(glProgramUniform4uiv(program, uniform->location, count, data));
+    if (uniform->values || (uniform->values = calloc(uniform->count, sizeof(struct wined3d_vec4))))
+        memcpy(uniform->values, data, size);
+    return true;
+}
+
 /* Load the constant buffers bound for a draw into the uniform arrays of
  * "program" that hold other contents. Returns whether any were loaded. */
 bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
@@ -316,11 +339,10 @@ bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
             if (uniform->loaded && !uniform->bo)
                 continue;
             memset(padded, 0, min(uniform->count, ARRAY_SIZE(padded)) * sizeof(*padded));
-            GL_EXTCALL(glProgramUniform4uiv(program, uniform->location,
-                    min(uniform->count, ARRAY_SIZE(padded)), (const GLuint *)padded));
+            if (cb_uniform_upload(gl_info, uniform, program, padded, min(uniform->count, ARRAY_SIZE(padded))))
+                loaded = true;
             uniform->bo = NULL;
             uniform->loaded = true;
-            loaded = true;
             continue;
         }
 
@@ -341,11 +363,11 @@ bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
             continue;
         }
         data += offset;
-        loaded = true;
 
         if (size >= uniform->count * sizeof(struct wined3d_vec4))
         {
-            GL_EXTCALL(glProgramUniform4uiv(program, uniform->location, uniform->count, (const GLuint *)data));
+            if (cb_uniform_upload(gl_info, uniform, program, data, uniform->count))
+                loaded = true;
         }
         else
         {
@@ -353,7 +375,8 @@ bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_cont
 
             memcpy(padded, data, min(size, count * sizeof(*padded)));
             memset((BYTE *)padded + size, 0, count * sizeof(*padded) - min(size, count * sizeof(*padded)));
-            GL_EXTCALL(glProgramUniform4uiv(program, uniform->location, count, (const GLuint *)padded));
+            if (cb_uniform_upload(gl_info, uniform, program, padded, count))
+                loaded = true;
         }
 
         uniform->bo = &bo_gl->b;

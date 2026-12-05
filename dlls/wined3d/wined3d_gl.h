@@ -1233,6 +1233,7 @@ struct wined3d_cb_uniform
     const struct wined3d_bo *bo;
     uint32_t cl_serial, content_serial, mirror_serial;
     unsigned int offset, size;
+    uint32_t *values; /* the "count" vectors the program holds, see cb_uniform_upload() */
 };
 
 struct wined3d_cb_uniforms
