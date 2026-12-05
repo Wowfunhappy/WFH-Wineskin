@@ -141,6 +141,7 @@ struct wined3d_settings wined3d_settings =
     .gl_state_filter = TRUE, /* WINESKIN */
     .stream_output_emulation = TRUE, /* WINESKIN */
     .cb_uniforms = TRUE, /* WINESKIN */
+    .shared_buffers = TRUE, /* WINESKIN */
 };
 
 enum wined3d_renderer CDECL wined3d_get_renderer(void)
@@ -545,6 +546,15 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
         {
             ERR_(winediag)("Constant buffers are uniform blocks.\n");
             wined3d_settings.cb_uniforms = FALSE;
+        }
+        /* WINESKIN: vertex and index buffers sharing OpenGL buffers (wined3d_buffer_gl_shares_bo()), on unless "n",
+         * "0" or "disabled". */
+        if (!get_config_key(hkey, appkey, env, "SharedBuffers", buffer, size)
+                && (!strcmp(buffer, "n") || !strcmp(buffer, "N") || !strcmp(buffer, "0")
+                || !strcmp(buffer, "disabled")))
+        {
+            ERR_(winediag)("Vertex and index buffers have OpenGL buffers of their own.\n");
+            wined3d_settings.shared_buffers = FALSE;
         }
     }
 

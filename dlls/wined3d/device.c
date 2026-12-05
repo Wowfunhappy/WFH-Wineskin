@@ -1391,13 +1391,16 @@ bool wined3d_device_gl_create_bo(struct wined3d_device_gl *device_gl, struct win
         GLsizeiptr size, GLenum binding, GLenum usage, bool coherent, GLbitfield flags, struct wined3d_bo_gl *bo)
 {
     const struct wined3d_gl_info *gl_info = &wined3d_adapter_gl(device_gl->d.adapter)->gl_info;
-    unsigned int memory_type_idx = wined3d_device_gl_find_memory_type(flags, binding);
+    bool shared = flags & WINED3D_BO_GL_SHARED; /* WINESKIN: see wined3d_buffer_gl_shares_bo() */
+    unsigned int memory_type_idx = wined3d_device_gl_find_memory_type(flags & ~WINED3D_BO_GL_SHARED, binding);
     struct wined3d_allocator_block *memory = NULL;
     GLsizeiptr buffer_offset = 0;
     GLuint id = 0;
 
     TRACE("device_gl %p, context_gl %p, size %Iu, binding %#x, usage %#x, coherent %#x, flags %#x, bo %p.\n",
             device_gl, context_gl, size, binding, usage, coherent, flags, bo);
+
+    flags &= ~WINED3D_BO_GL_SHARED; /* WINESKIN */
 
     if (gl_info->supported[ARB_BUFFER_STORAGE])
     {
@@ -1443,6 +1446,14 @@ bool wined3d_device_gl_create_bo(struct wined3d_device_gl *device_gl, struct win
     {
         if (!context_gl)
             return false;
+
+        /* WINESKIN: a part of an OpenGL buffer that others share, see wined3d_buffer_gl_shares_bo() */
+        if (shared && size <= WINED3D_BO_GL_SHARED_MAX_SIZE
+                && (memory = wined3d_device_gl_allocate_memory(device_gl, context_gl, memory_type_idx, size, &id)))
+        {
+            buffer_offset = memory->offset;
+            goto pooled;
+        }
 
         /* WINESKIN: see bo_pool_gl.c. */
         if ((id = wined3d_device_gl_take_pooled_bo(device_gl, size, usage, coherent)))

@@ -207,6 +207,27 @@ static void wined3d_buffer_gl_destroy_buffer_object(struct wined3d_buffer_gl *bu
     buffer_gl->b.buffer_object = NULL;
 }
 
+/* WINESKIN: OpenGL without ARB_buffer_storage gives each buffer object an OpenGL buffer of its own, and the
+ * NVIDIA driver of macOS 10.9 takes longer over a draw that reads another vertex or index buffer than over one
+ * that reads the same buffer at another offset: ~/WineskinTests/perf/tools/drawcost modes 38 and 39, 0.94 against
+ * 0.59 us a draw that changes both. Vertex and index buffers that the CPU doesn't map, and that nothing else
+ * binds, take a part of a 64 MiB OpenGL buffer that others share (wined3d_device_gl_allocate_memory()), and draws
+ * read them at its offset (struct wined3d_bo's buffer_offset). The Witness binds ~380 vertex and ~380 index
+ * buffers a frame and changes both for half its ~3000 draws. A buffer object that is to be mapped all the same,
+ * or an index buffer that an indirect draw reads, moves to an OpenGL buffer of its own first
+ * (wined3d_context_gl_unshare_bo()). Off with HKCU\Software\Wine\Direct3D\SharedBuffers "n" (or
+ * WINE_D3D_CONFIG "SharedBuffers=n"). */
+static bool wined3d_buffer_gl_shares_bo(const struct wined3d_buffer_gl *buffer_gl, const struct wined3d_gl_info *gl_info)
+{
+    const struct wined3d_resource *resource = &buffer_gl->b.resource;
+
+    return wined3d_settings.shared_buffers && !gl_info->supported[ARB_BUFFER_STORAGE]
+            && gl_info->supported[ARB_COPY_BUFFER] && !(resource->usage & WINED3DUSAGE_DYNAMIC) && resource->bind_flags
+            && !(resource->bind_flags & ~(WINED3D_BIND_VERTEX_BUFFER | WINED3D_BIND_INDEX_BUFFER))
+            && !(resource->access & (WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W))
+            && resource->size <= WINED3D_BO_GL_SHARED_MAX_SIZE;
+}
+
 /* Context activation is done by the caller. */
 static BOOL wined3d_buffer_gl_create_buffer_object(struct wined3d_buffer_gl *buffer_gl,
         struct wined3d_context_gl *context_gl)
@@ -234,6 +255,8 @@ static BOOL wined3d_buffer_gl_create_buffer_object(struct wined3d_buffer_gl *buf
         coherent = false;
     }
     gl_storage_flags = wined3d_resource_gl_storage_flags(&buffer_gl->b.resource);
+    if (wined3d_buffer_gl_shares_bo(buffer_gl, gl_info)) /* WINESKIN */
+        gl_storage_flags |= WINED3D_BO_GL_SHARED;
     if (!wined3d_device_gl_create_bo(device_gl, context_gl, size, binding, usage, coherent, gl_storage_flags, bo))
     {
         ERR("Failed to create OpenGL buffer object.\n");

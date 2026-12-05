@@ -2791,7 +2791,8 @@ static void wined3d_context_gl_destroy_allocator_block(struct wined3d_context_gl
     r->fence_id = fence_id;
 }
 
-/* We always have buffer storage here. */
+/* WINESKIN: without ARB_buffer_storage, a chunk holds the buffer objects that share an OpenGL buffer
+ * (wined3d_buffer_gl_shares_bo()), which are never mapped. */
 GLuint wined3d_context_gl_allocate_vram_chunk_buffer(struct wined3d_context_gl *context_gl,
         unsigned int pool, size_t size)
 {
@@ -2810,6 +2811,14 @@ GLuint wined3d_context_gl_allocate_vram_chunk_buffer(struct wined3d_context_gl *
     }
     binding = wined3d_device_gl_get_memory_type_binding(pool);
     wined3d_context_gl_bind_bo(context_gl, binding, id);
+
+    if (!gl_info->supported[ARB_BUFFER_STORAGE]) /* WINESKIN */
+    {
+        GL_EXTCALL(glBufferData(binding, size, NULL, GL_STATIC_DRAW));
+        checkGLcall("buffer object creation");
+        TRACE("Created buffer object %u.\n", id);
+        return id;
+    }
 
     flags = wined3d_device_gl_get_memory_type_flags(pool) | GL_DYNAMIC_STORAGE_BIT;
     if (flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))
@@ -2886,6 +2895,46 @@ static void wined3d_allocator_chunk_gl_unmap(struct wined3d_allocator_chunk_gl *
     wined3d_allocator_chunk_gl_unlock(chunk_gl);
 }
 
+/* WINESKIN: moves a buffer object that shares an OpenGL buffer with others (wined3d_buffer_gl_shares_bo()) into an
+ * OpenGL buffer of its own, for a mapping or an indirect draw that reads it as its index buffer. The contents are
+ * copied on the GPU; the part of the shared buffer is freed once the GPU is done with it. */
+void wined3d_context_gl_unshare_bo(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_bo_user *bo_user;
+    GLuint id = 0;
+
+    if (!bo->memory || gl_info->supported[ARB_BUFFER_STORAGE])
+        return;
+
+    TRACE("bo %p, GL buffer %u, offset %#Ix, size %#Ix.\n", bo, bo->id, bo->b.buffer_offset, bo->size);
+
+    GL_EXTCALL(glGenBuffers(1, &id));
+    if (!id)
+    {
+        ERR("Failed to create a buffer object.\n");
+        return;
+    }
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, id));
+    GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, bo->size, NULL, bo->usage));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, bo->id));
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, bo->b.buffer_offset, 0, bo->size));
+    checkGLcall("unshare buffer object");
+    wined3d_context_gl_reference_bo(context_gl, bo);
+    wined3d_context_gl_destroy_allocator_block(context_gl, bo->memory, bo->command_fence_id);
+
+    bo->memory = NULL;
+    bo->id = id;
+    bo->b.buffer_offset = 0;
+    bo->b.memory_offset = 0;
+    LIST_FOR_EACH_ENTRY(bo_user, &bo->b.users, struct wined3d_bo_user, entry)
+        bo_user->valid = false;
+    list_init(&bo->b.users);
+    /* the vertex and index buffer bindings name the shared buffer */
+    device_invalidate_state(context_gl->c.device, STATE_STREAMSRC);
+    device_invalidate_state(context_gl->c.device, STATE_INDEXBUFFER);
+}
+
 static void *wined3d_bo_gl_map(struct wined3d_bo_gl *bo, struct wined3d_context_gl *context_gl, uint32_t flags)
 {
     struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
@@ -2926,6 +2975,8 @@ static void *wined3d_bo_gl_map(struct wined3d_bo_gl *bo, struct wined3d_context_
 map:
     if (bo->b.map_ptr)
         return bo->b.map_ptr;
+
+    wined3d_context_gl_unshare_bo(context_gl, bo); /* WINESKIN */
 
     if (bo->memory)
     {
@@ -5556,6 +5607,19 @@ static void wined3d_context_gl_draw_indirect(struct wined3d_context_gl *context_
                         args[2], args[0], args[3], args[1]);
             return;
         }
+    }
+
+    /* WINESKIN: an indirect draw reads its indices from the start of the OpenGL buffer: an index buffer that shares one
+     * moves to its own (wined3d_context_gl_unshare_bo()). */
+    if (idx_size && state->index_buffer->buffer_object && !gl_info->supported[ARB_BUFFER_STORAGE]
+            && wined3d_bo_gl(state->index_buffer->buffer_object)->memory)
+    {
+        struct wined3d_bo_gl *idx_bo_gl = wined3d_bo_gl(state->index_buffer->buffer_object);
+
+        wined3d_context_gl_unshare_bo(context_gl, idx_bo_gl);
+        GL_EXTCALL(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, idx_bo_gl->id));
+        if (state->index_buffer->resource.bind_flags & WINED3D_BIND_VERTEX_BUFFER)
+            wined3d_context_gl_update_stream_sources(context_gl, state);
     }
 
     GL_EXTCALL(glBindBuffer(GL_DRAW_INDIRECT_BUFFER, bo_gl->id));

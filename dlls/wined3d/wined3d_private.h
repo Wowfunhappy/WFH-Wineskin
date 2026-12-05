@@ -540,6 +540,7 @@ struct wined3d_settings
     bool gl_state_filter; /* WINESKIN: redundant OpenGL state call filter (gl_filter.c) */
     bool stream_output_emulation; /* WINESKIN: stream output without transform feedback (so_emu_gl.c) */
     bool cb_uniforms; /* WINESKIN: constant buffers as uniform arrays (cb_uniforms_gl.c) */
+    bool shared_buffers; /* WINESKIN: see wined3d_buffer_gl_shares_bo() */
 };
 
 extern struct wined3d_settings wined3d_settings;

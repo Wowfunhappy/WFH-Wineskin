@@ -479,6 +479,10 @@ struct wined3d_bo_gl
     bool nvfp_resident;
 };
 
+/* WINESKIN: a flag of wined3d_device_gl_create_bo(), see wined3d_buffer_gl_shares_bo(); no OpenGL storage flag. */
+#define WINED3D_BO_GL_SHARED            0x80000000u
+#define WINED3D_BO_GL_SHARED_MAX_SIZE   (4 * 1024 * 1024)
+
 static inline struct wined3d_bo_gl *wined3d_bo_gl(struct wined3d_bo *bo)
 {
     return CONTAINING_RECORD(bo, struct wined3d_bo_gl, b);
@@ -1019,6 +1023,7 @@ void wined3d_context_gl_alloc_so_statistics_query(struct wined3d_context_gl *con
         struct wined3d_so_statistics_query *query);
 void wined3d_context_gl_alloc_timestamp_query(struct wined3d_context_gl *context_gl,
         struct wined3d_timestamp_query *query);
+void wined3d_context_gl_unshare_bo(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo); /* WINESKIN */
 GLuint wined3d_context_gl_allocate_vram_chunk_buffer(struct wined3d_context_gl *context_gl,
         unsigned int pool, size_t size);
 void wined3d_context_gl_apply_blit_state(struct wined3d_context_gl *context_gl, const struct wined3d_device *device);
