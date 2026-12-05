@@ -1113,7 +1113,7 @@ static void uav_store_tracker_source(const struct uav_store_tracker *tracker,
  * (wined3d_shader_reg_maps.temp_types), so that they read and write it without bit casts. Signed operands of
  * instructions that don't depend on the sign count as unsigned (wined3d_shader_instruction_sign_agnostic()). Copies (mov, movc,
  * swapc) take the type of the register they write, so they don't count. A register that an instruction with a
- * destination modifier writes, or one of another data type, stays a float. Apple's GLSL compiler
+ * destination modifier writes, or a copy with a source modifier, or one of another data type, stays a float. Apple's GLSL compiler
  * spends time quadratic in a program's operations, and each cast is one: an emulator's shaders of 26,000
  * integer statements took minutes to link. Off with WINESKIN_NO_INT_TEMPS=1. */
 enum temp_vote {TEMP_VOTE_FLOAT, TEMP_VOTE_INT, TEMP_VOTE_UINT};
@@ -1191,9 +1191,17 @@ static void shader_track_temp_types(struct wined3d_shader_reg_maps *reg_maps, co
     }
     if (ins->handler_idx == WINED3DSIH_MOV || ins->handler_idx == WINED3DSIH_MOVC || ins->handler_idx == WINED3DSIH_SWAPC)
     {
-        /* A copy with a modifier is float arithmetic. */
+        bool float_copy = false;
+
+        /* A copy with a modifier is float arithmetic: a destination modifier saturates a float, and a source
+         * modifier negates a float or takes its absolute value, which the integer value of the register's bits
+         * would not give (Sable's "mov r3.xyw, -cb0[0].xyy" into a register its comparisons made unsigned
+         * negated the bits as an integer, and its start room drew white). */
+        for (i = 0; i < ins->src_count; ++i)
+            if (ins->src[i].modifiers && (ins->handler_idx == WINED3DSIH_MOV || i))
+                float_copy = true;
         for (i = 0; i < ins->dst_count; ++i)
-            if (ins->dst[i].modifiers)
+            if (ins->dst[i].modifiers || float_copy)
                 shader_vote_temp_type(reg_maps, &ins->dst[i].reg, true, false);
         return;
     }
