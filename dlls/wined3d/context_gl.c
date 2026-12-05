@@ -4905,6 +4905,24 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         context_gl->pool_dirty = ps_pool_mask || vs_pool_mask;
     }
 
+    /* WINESKIN: the lengths of the uniform arrays of dynamically indexed constant buffers, and with them the
+     * vertex and pixel shader variants, follow the shaders and the ranges bound (cb_uniforms_gl.c). */
+    {
+        static const enum wined3d_shader_type cb_types[] = {WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_PIXEL};
+        uint16_t lengths[WINED3D_MAX_CBS + 1];
+        unsigned int t;
+
+        for (t = 0; t < ARRAY_SIZE(cb_types); ++t)
+        {
+            wined3d_shader_cb_dynamic_lengths(gl_info, state->shader[cb_types[t]], state, cb_types[t], lengths);
+            if (memcmp(lengths, context_gl->cb_dynamic[cb_types[t]], sizeof(lengths)))
+            {
+                memcpy(context_gl->cb_dynamic[cb_types[t]], lengths, sizeof(lengths));
+                context->shader_update_mask |= 1u << cb_types[t];
+            }
+        }
+    }
+
     if (context->update_shader_resource_bindings)
     {
         /* WINESKIN: which samplers share a unit, and with it the pixel shader

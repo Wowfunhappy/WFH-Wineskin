@@ -1665,6 +1665,9 @@ struct ps_compile_args
      * wined3d_nvfp_typed_format() gives them; 0 where no view is bound and 0xff for another format. The
      * NVIDIA fast path's splice carries the typed stores by them (shader_glsl_nvfp_count_ops()). */
     uint8_t nvfp_typed[WINED3D_MAX_NVFP_TYPED];
+    /* WINESKIN: by slot, the length of the uniform array a constant buffer the shader indexes dynamically is read
+     * from, 0 for a block (cb_uniforms_gl.c, wined3d_shader_cb_dynamic_lengths()). */
+    uint16_t cb_dynamic[WINED3D_MAX_CBS + 1];
 };
 
 enum fog_src_type
@@ -1691,6 +1694,8 @@ struct vs_compile_args
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.vs_nvfp_shadow_mask). */
     uint64_t nvfp_shadow_mask;
+    /* WINESKIN: as ps_compile_args.cb_dynamic. */
+    uint16_t cb_dynamic[WINED3D_MAX_CBS + 1];
 };
 
 struct ds_compile_args

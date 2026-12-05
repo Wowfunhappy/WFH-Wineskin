@@ -842,6 +842,9 @@ struct wined3d_context_gl
      * copies with the bindings applied last, wined3d_texture_pool_generation then, and whether the shaders'
      * uniforms for them are to be loaded. */
     uint32_t ps_pool_mask, vs_pool_mask, pool_generation;
+    /* WINESKIN: the vertex and pixel shader variants' lengths of the uniform arrays of dynamically indexed
+     * constant buffers, by shader type (wined3d_shader_cb_dynamic_lengths()). */
+    uint16_t cb_dynamic[WINED3D_SHADER_TYPE_GRAPHICS_COUNT][WINED3D_MAX_CBS + 1];
     unsigned int program_draw_serial; /* WINESKIN: see shader_glsl_count_program_draw() */
     bool pool_dirty;
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
@@ -1219,8 +1222,10 @@ struct wined3d_cb_uniforms
 
 bool wined3d_shader_cb_is_uniform(const struct wined3d_gl_info *gl_info,
         const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx);
+void wined3d_shader_cb_dynamic_lengths(const struct wined3d_gl_info *gl_info, const struct wined3d_shader *shader,
+        const struct wined3d_state *state, enum wined3d_shader_type type, uint16_t *lengths);
 void wined3d_cb_uniforms_init(struct wined3d_cb_uniforms *u, const struct wined3d_gl_info *gl_info,
-        GLuint program, const struct wined3d_shader * const *shaders);
+        GLuint program, const struct wined3d_shader * const *shaders, const uint16_t (*dynamic)[WINED3D_MAX_CBS + 1]);
 bool wined3d_cb_uniforms_load(struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
         GLuint program, const struct wined3d_state *state);
 void wined3d_cb_uniforms_cleanup(struct wined3d_cb_uniforms *u);

@@ -568,6 +568,26 @@ static uint32_t shader_glsl_pool_mask(const struct shader_glsl_ctx_priv *priv, e
     return 0;
 }
 
+/* WINESKIN: the length of the uniform array constant buffer "idx" of the shader being generated is read from, 0
+ * for a block (cb_uniforms_gl.c). */
+static unsigned int shader_glsl_cb_uniform_length(const struct shader_glsl_ctx_priv *priv,
+        const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    enum wined3d_shader_type type = reg_maps->shader_version.type;
+
+    if (idx >= WINED3D_MAX_CBS)
+        return 0;
+    if (wined3d_shader_cb_is_uniform(priv->gl_info, reg_maps, idx))
+        return reg_maps->cb_sizes[idx];
+    if (!(reg_maps->cb_dynamic_map & (1u << idx)))
+        return 0;
+    if (type == WINED3D_SHADER_TYPE_PIXEL && priv->cur_ps_args)
+        return priv->cur_ps_args->cb_dynamic[idx];
+    if (type == WINED3D_SHADER_TYPE_VERTEX && priv->cur_vs_args)
+        return priv->cur_vs_args->cb_dynamic[idx];
+    return 0;
+}
+
 /* WINESKIN: the prefix of a stage's NVIDIA fast-path uniform names
  * (nv_fastpath.c): nvfp_base[], nvfp_ctr[], nvfp_counter<i> and
  * nvfp_shadow<i> are the pixel stage's; another stage's names start with its
@@ -1359,9 +1379,12 @@ static void shader_glsl_init_uniform_block_bindings(const struct wined3d_gl_info
         if (wined3d_shader_cb_is_uniform(gl_info, reg_maps, i)) /* WINESKIN */
             continue;
 
+        /* WINESKIN: a variant reads a dynamically indexed buffer from a uniform array where it fits
+         * (wined3d_shader_cb_dynamic_lengths()), and has no block for it */
         string_buffer_sprintf(name, "block_%s_cb%u", prefix, i);
         block_idx = GL_EXTCALL(glGetUniformBlockIndex(program_id, name->buffer));
-        GL_EXTCALL(glUniformBlockBinding(program_id, block_idx, base + i));
+        if (block_idx != GL_INVALID_INDEX)
+            GL_EXTCALL(glUniformBlockBinding(program_id, block_idx, base + i));
     }
     /* WINESKIN: see wined3d_nvfp_anchor_slot(). */
     for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL; ++i)
@@ -3473,9 +3496,11 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
             ctx_priv->cs_ps ? WINED3D_SHADER_TYPE_PIXEL : version->type, &uniform_block_base, &uniform_block_count);
     for (i = 0; i < min(uniform_block_count, WINED3D_MAX_CBS); ++i)
     {
+        unsigned int length; /* WINESKIN */
+
         /* WINESKIN: see cb_uniforms_gl.c. */
-        if (wined3d_shader_cb_is_uniform(gl_info, reg_maps, i))
-            shader_addline(buffer, "uniform uvec4 %s_cb%u[%u];\n", prefix, i, reg_maps->cb_sizes[i]);
+        if ((length = shader_glsl_cb_uniform_length(ctx_priv, reg_maps, i)))
+            shader_addline(buffer, "uniform uvec4 %s_cb%u[%u];\n", prefix, i, length);
         else
         if (reg_maps->cb_sizes[i])
         {
@@ -3964,6 +3989,7 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
     const char *prefix = shader_glsl_get_prefix(version->type);
     const struct wined3d_gl_info *gl_info = priv->gl_info;
     struct glsl_src_param rel_param0, rel_param1;
+    unsigned int length; /* WINESKIN */
 
     if (reg->idx[0].offset != ~0u && reg->idx[0].rel_addr)
         shader_glsl_add_src_param_ext(ctx, reg->idx[0].rel_addr, WINED3DSP_WRITEMASK_0,
@@ -4347,10 +4373,13 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
 
         case WINED3DSPR_CONSTBUFFER:
             /* WINESKIN: an unsigned uniform array keeps the bits; see cb_uniforms_gl.c. */
-            if (wined3d_shader_cb_is_uniform(gl_info, reg_maps, reg->idx[0].offset))
+            if ((length = shader_glsl_cb_uniform_length(priv, reg_maps, reg->idx[0].offset)))
             {
+                /* past the array is past the range bound, which reads zero */
                 if (reg->idx[1].rel_addr)
-                    string_buffer_sprintf(register_name, "uintBitsToFloat(%s_cb%u[%s + %u])",
+                    string_buffer_sprintf(register_name,
+                            "uintBitsToFloat(uint(%s + %u) < %uu ? %s_cb%u[%s + %u] : uvec4(0u))",
+                            rel_param1.param_str, reg->idx[1].offset, length,
                             prefix, reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
                 else
                 string_buffer_sprintf(register_name, "uintBitsToFloat(%s_cb%u[%u])",
@@ -14888,6 +14917,8 @@ static BOOL vs_args_equal(const struct vs_compile_args *stored, const struct vs_
         return FALSE;
     if (stored->pool_mask != new->pool_mask) /* WINESKIN */
         return FALSE;
+    if (memcmp(stored->cb_dynamic, new->cb_dynamic, sizeof(new->cb_dynamic))) /* WINESKIN */
+        return FALSE;
     return !memcmp(stored->interpolation_mode, new->interpolation_mode, sizeof(new->interpolation_mode));
 }
 
@@ -16711,6 +16742,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         find_vs_compile_args(state, vshader, &vs_compile_args, &context_gl->c);
         vs_compile_args.nvfp_shadow_mask = context_gl->vs_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
         vs_compile_args.pool_mask = context_gl->vs_pool_mask; /* WINESKIN: texture_pool_gl.c */
+        memcpy(vs_compile_args.cb_dynamic, context_gl->cb_dynamic[WINED3D_SHADER_TYPE_VERTEX],
+                sizeof(vs_compile_args.cb_dynamic)); /* WINESKIN: cb_uniforms_gl.c */
         vs_id = find_glsl_vertex_shader(context_gl, priv, vshader, &vs_compile_args);
         vs_list = &vshader->linked_programs;
     }
@@ -16782,6 +16815,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
                 &ps_compile_args, &context_gl->c);
         shader_glsl_find_ps_sampler_aliases(context_gl, state, pshader, &ps_compile_args); /* WINESKIN */
         ps_compile_args.pool_mask = context_gl->ps_pool_mask; /* WINESKIN: texture_pool_gl.c */
+        memcpy(ps_compile_args.cb_dynamic, context_gl->cb_dynamic[WINED3D_SHADER_TYPE_PIXEL],
+                sizeof(ps_compile_args.cb_dynamic)); /* WINESKIN: cb_uniforms_gl.c */
         ps_compile_args.nvfp_shadow_mask = context_gl->ps_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
         ps_compile_args.nvfp_query = context_gl->nvfp_query; /* WINESKIN */
         if (gl_info->nv_fastpath) /* WINESKIN */
@@ -17056,7 +17091,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         cb_shaders[WINED3D_SHADER_TYPE_DOMAIN] = dshader;
         cb_shaders[WINED3D_SHADER_TYPE_GEOMETRY] = gshader;
         cb_shaders[WINED3D_SHADER_TYPE_PIXEL] = pshader;
-        wined3d_cb_uniforms_init(&entry->cb_uniforms, gl_info, program_id, cb_shaders);
+        wined3d_cb_uniforms_init(&entry->cb_uniforms, gl_info, program_id, cb_shaders,
+                (const uint16_t (*)[WINED3D_MAX_CBS + 1])context_gl->cb_dynamic);
     }
 
     shader_glsl_init_vs_uniform_locations(gl_info, priv, program_id, &entry->vs,
@@ -18217,7 +18253,8 @@ GLuint wined3d_glsl_so_emu_program(struct wined3d_context_gl *context_gl, const 
             const struct wined3d_shader *cb_shaders[WINED3D_SHADER_TYPE_GRAPHICS_COUNT] = {NULL};
 
             cb_shaders[WINED3D_SHADER_TYPE_VERTEX] = vshader;
-            wined3d_cb_uniforms_init(&entry->so_emu_cb_uniforms, gl_info, id, cb_shaders);
+            wined3d_cb_uniforms_init(&entry->so_emu_cb_uniforms, gl_info, id, cb_shaders,
+                    (const uint16_t (*)[WINED3D_MAX_CBS + 1])context_gl->cb_dynamic);
         }
         entry->so_emu_id = id;
         entry->so_emu_state = 1;
