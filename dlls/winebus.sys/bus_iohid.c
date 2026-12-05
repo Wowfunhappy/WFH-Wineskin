@@ -137,8 +137,11 @@ static const struct bus_options *options;
 struct iohid_device
 {
     struct unix_device unix_device;
-    IOHIDDeviceRef device;
+    IOHIDDeviceRef device; /* WINESKIN: a reference of its own, released with the device */
     uint8_t *buffer;
+    /* WINESKIN: the HID manager reported the device removed: its input callback is unregistered and the device
+       closed (handle_RemovalCallback()) */
+    BOOL removed;
     /* WINESKIN: rumble through macOS's force feedback interface (see iohid_haptics_descriptor()): the device and
        its one effect, the kind of effect it plays, the report ID of the haptics reports added to the descriptor (0
        for none), whether the device's own reports got report ID 1, and the input report with that ID */
@@ -368,6 +371,7 @@ static void iohid_device_destroy(struct unix_device *iface)
     impl->ff_effect = NULL;
     impl->ff_device = NULL;
     free(impl->id_buffer);
+    CFRelease(impl->device); /* WINESKIN */
 }
 
 static NTSTATUS iohid_device_start(struct unix_device *iface)
@@ -389,7 +393,8 @@ static void iohid_device_stop(struct unix_device *iface)
 {
     struct iohid_device *impl = impl_from_unix_device(iface);
 
-    IOHIDDeviceRegisterInputReportCallback(impl->device, NULL, 0, NULL, NULL);
+    /* WINESKIN: a removed device's callback is unregistered already, and the HID manager no longer has it */
+    if (!impl->removed) IOHIDDeviceRegisterInputReportCallback(impl->device, NULL, 0, NULL, NULL);
 
     pthread_mutex_lock(&iohid_cs);
     list_remove(&impl->unix_device.entry);
@@ -847,7 +852,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
 
     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
     list_add_tail(&device_list, &impl->unix_device.entry);
-    impl->device = IOHIDDevice;
+    impl->device = (IOHIDDeviceRef)CFRetain(IOHIDDevice); /* WINESKIN: the HID manager releases its own on removal */
     impl->buffer = NULL;
     iohid_open_force_feedback(impl); /* WINESKIN: see iohid_rumble() */
 
@@ -866,6 +871,7 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
     IOHIDDeviceClose(IOHIDDevice, 0);
 
     impl = find_device_from_iohid(IOHIDDevice);
+    if (impl) impl->removed = TRUE; /* WINESKIN */
     if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
     else WARN("failed to find device for iohid device %p\n", IOHIDDevice);
 }
