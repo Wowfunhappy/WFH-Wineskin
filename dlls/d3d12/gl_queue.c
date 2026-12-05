@@ -103,7 +103,7 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
             p->signals, p->signals_completed, perf_ms(p->signal_latency_ticks) / max(p->signals_completed, 1),
             perf_ms(p->signal_latency_max), p->pending_max, p->fence_waits);
     TRACE_(d3d12_perf)("  ExecuteIndirect: %u commands with arguments on the GPU; read on the CPU: %u for the signature or a count"
-            " buffer, %u for the pipeline, %u without an index buffer, %u for the argument buffer.\n", p->indirect_gpu,
+            " buffer, %u for the pipeline (stream output, a varying index), %u without an index buffer, %u for the argument buffer.\n", p->indirect_gpu,
             p->indirect_cpu[D3D12_GL_INDIRECT_CPU_SIGNATURE], p->indirect_cpu[D3D12_GL_INDIRECT_CPU_PIPELINE],
             p->indirect_cpu[D3D12_GL_INDIRECT_CPU_NO_INDEX], p->indirect_cpu[D3D12_GL_INDIRECT_CPU_BUFFER]);
 reset:
@@ -1146,21 +1146,12 @@ static HRESULT general_vertex_buffers(struct general_exec *e, const struct gl_co
 static HRESULT general_index_buffer(struct general_exec *e, const struct gl_command *command);
 
 /* Whether a graphics pipeline's draws can take their arguments from a GPU buffer: WineD3D emulates stream
- * output and pixel shader stores to unordered access views per draw, from arguments it knows. */
+ * output from arguments it knows (so_emu_gl.c), and splitting a draw by descriptor array index takes them on the
+ * CPU too. Draws with unordered access views take them from the buffer: WineD3D passes an indirect draw on to
+ * each pass it replays for pixel shader stores into a texture (wined3d_context_gl_draw_uav_store_layers()). */
 static BOOL general_pipeline_draws_indirect(const struct d3d12_gl_general_pipeline *pipeline)
 {
-    UINT stage, i;
-
-    /* Splitting a draw takes its arguments on the CPU too. */
-    if (!pipeline || pipeline->compute || pipeline->stream_output || d3d12_gl_index_varies(pipeline->index)) return FALSE;
-    for (stage = D3D12_GL_STAGE_VS; stage <= D3D12_GL_STAGE_PS; ++stage)
-    {
-        const struct d3d12_gl_general_stage *s = &pipeline->stages[stage];
-        for (i = 0; i < s->binding_count; ++i)
-            if (s->bindings[i].type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && s->bindings[i].source != D3D12_GL_SOURCE_NONE)
-                return FALSE;
-    }
-    return TRUE;
+    return pipeline && !pipeline->compute && !pipeline->stream_output && !d3d12_gl_index_varies(pipeline->index);
 }
 
 /* Binds a copy of the bound index buffer's view at offset 0: an indirect draw doesn't apply the offset an

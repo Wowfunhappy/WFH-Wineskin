@@ -141,7 +141,7 @@ HRESULT d3d12_gl_cache_control(struct d3d12_gl_device *,
 enum d3d12_gl_indirect_cpu
 {
     D3D12_GL_INDIRECT_CPU_SIGNATURE, /* more than one argument, or a count buffer */
-    D3D12_GL_INDIRECT_CPU_PIPELINE, /* stream output, an unordered access view in a graphics stage, a varying index */
+    D3D12_GL_INDIRECT_CPU_PIPELINE, /* stream output or a varying descriptor index */
     D3D12_GL_INDIRECT_CPU_NO_INDEX, /* an indexed draw without an index buffer */
     D3D12_GL_INDIRECT_CPU_BUFFER, /* arguments in CPU memory, out of range, or a buffer not made for indirect arguments */
     D3D12_GL_INDIRECT_CPU_COUNT
