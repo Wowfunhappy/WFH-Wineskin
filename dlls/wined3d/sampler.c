@@ -80,6 +80,7 @@ static void wined3d_sampler_init(struct wined3d_sampler *sampler, struct wined3d
     sampler->parent = parent;
     sampler->parent_ops = parent_ops;
     sampler->desc = *desc;
+    sampler->serial = wined3d_object_serial(); /* WINESKIN */
 }
 
 static void wined3d_sampler_gl_cs_init(void *object)

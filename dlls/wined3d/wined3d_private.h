@@ -3936,6 +3936,7 @@ struct wined3d_sampler
     void *parent;
     const struct wined3d_parent_ops *parent_ops;
     struct wined3d_sampler_desc desc;
+    unsigned int serial; /* WINESKIN: see wined3d_object_serial() */
 };
 
 struct wined3d_vertex_declaration_element
@@ -4372,6 +4373,15 @@ HRESULT wined3d_rendertarget_view_no3d_init(struct wined3d_rendertarget_view *vi
         const struct wined3d_view_desc *desc, struct wined3d_resource *resource,
         void *parent, const struct wined3d_parent_ops *parent_ops);
 
+/* WINESKIN: a number no other view or sampler of the process has had, which tells one created where an
+ * earlier one was freed from it (wined3d_context_gl_bind_shader_resources()). */
+static inline unsigned int wined3d_object_serial(void)
+{
+    static LONG serial;
+
+    return InterlockedIncrement(&serial);
+}
+
 struct wined3d_shader_resource_view
 {
     LONG refcount;
@@ -4390,6 +4400,8 @@ struct wined3d_shader_resource_view
     bool component_mapping_set;
     /* WINESKIN: the mapping is set on the view's own OpenGL texture (gl_view.name), which only it uses. */
     bool component_mapping_applied;
+    /* WINESKIN: see wined3d_object_serial(); a new one whenever what the view reads changes */
+    unsigned int serial;
     uint8_t component_mapping[4];
     /* WINESKIN: the lowest level of detail sampling reads, a level of the resource; see
      * wined3d_shader_resource_view_set_min_lod(). */

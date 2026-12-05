@@ -63,6 +63,8 @@ struct gl_filter
     unsigned int gl_unit; /* the unit OpenGL has active, or ~0u when not known; see sync_unit() */
     GLuint textures[FILTER_UNITS][FILTER_TEXTURE_TARGETS];
     GLuint samplers[FILTER_UNITS];
+    /* a value of unit_serials, taken whenever the unit's textures or sampler may have changed; 0 when not known */
+    unsigned int unit_serial[FILTER_UNITS];
     struct { GLuint buffer; GLintptr offset; GLsizeiptr size; } ubos[FILTER_UBO_BINDINGS];
     GLuint divisors[FILTER_ATTRIBS];
     GLenum front_face, cull_face, depth_func, polygon_mode_face, polygon_mode;
@@ -303,6 +305,34 @@ static void WINAPI filter_glDisablei(GLenum cap, GLuint index)
 
 /* Textures and samplers */
 
+/* WINESKIN: what lets wined3d_context_gl_bind_shader_resources() leave a unit as it is
+ * (wined3d_gl_filter_unit_serial()): every change of a unit's bindings takes the next unit serial, one count
+ * for all contexts, and every texture parameter set (the levels, swizzle and sRGB decoding that views and
+ * samplers set on their textures) the next parameter serial. */
+static LONG unit_serials, texture_param_serial;
+
+static void unit_changed(struct gl_filter *filter, unsigned int unit)
+{
+    if (unit < FILTER_UNITS)
+        filter->unit_serial[unit] = InterlockedIncrement(&unit_serials);
+}
+
+const struct gl_filter *wined3d_gl_filter_current(void)
+{
+    return get_filter();
+}
+
+/* The serial of the unit's bindings in the filter's context, 0 when not known. */
+unsigned int wined3d_gl_filter_unit_serial(const struct gl_filter *filter, unsigned int unit)
+{
+    return filter && unit < FILTER_UNITS ? filter->unit_serial[unit] : 0;
+}
+
+unsigned int wined3d_gl_filter_texture_param_serial(void)
+{
+    return ReadNoFence(&texture_param_serial);
+}
+
 static unsigned int texture_target_index(GLenum target)
 {
     switch (target)
@@ -357,7 +387,10 @@ static void WINAPI filter_glBindTexture(GLenum target, GLuint texture)
         filter->textures[filter->active_unit][idx] = texture + 1;
     }
     if (filter)
+    {
+        unit_changed(filter, filter->active_unit);
         sync_unit(filter);
+    }
     gl.glBindTexture(target, texture);
 }
 
@@ -370,10 +403,6 @@ static void WINAPI filter_##name params \
         sync_unit(filter); \
     gl.name args; \
 }
-UNIT_CALL(glTexParameteri, (GLenum t, GLenum p, GLint v), (t, p, v))
-UNIT_CALL(glTexParameterf, (GLenum t, GLenum p, GLfloat v), (t, p, v))
-UNIT_CALL(glTexParameteriv, (GLenum t, GLenum p, const GLint *v), (t, p, v))
-UNIT_CALL(glTexParameterfv, (GLenum t, GLenum p, const GLfloat *v), (t, p, v))
 UNIT_CALL(glTexImage1D, (GLenum t, GLint l, GLint i, GLsizei w, GLint b, GLenum f, GLenum ty, const void *d), (t, l, i, w, b, f, ty, d))
 UNIT_CALL(glTexImage2D, (GLenum t, GLint l, GLint i, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum ty, const void *d),
         (t, l, i, w, h, b, f, ty, d))
@@ -415,6 +444,22 @@ UNIT_CALL(glTexStorage2D, (GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h),
 UNIT_CALL(glTexStorage3D, (GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h, GLsizei d), (t, l, i, w, h, d))
 #undef UNIT_CALL
 
+/* Parameters of the texture bound to the active unit. */
+#define PARAM_CALL(name, params, args) \
+static void WINAPI filter_##name params \
+{ \
+    struct gl_filter *filter = get_filter(); \
+    InterlockedIncrement(&texture_param_serial); \
+    if (filter) \
+        sync_unit(filter); \
+    gl.name args; \
+}
+PARAM_CALL(glTexParameteri, (GLenum t, GLenum p, GLint v), (t, p, v))
+PARAM_CALL(glTexParameterf, (GLenum t, GLenum p, GLfloat v), (t, p, v))
+PARAM_CALL(glTexParameteriv, (GLenum t, GLenum p, const GLint *v), (t, p, v))
+PARAM_CALL(glTexParameterfv, (GLenum t, GLenum p, const GLfloat *v), (t, p, v))
+#undef PARAM_CALL
+
 /* A deleted object's name can be given to a new object, and a context that shares the objects keeps
  * the deleted one bound: every context forgets its bindings of the name. */
 static void WINAPI filter_glDeleteTextures(GLsizei count, const GLuint *textures)
@@ -437,7 +482,10 @@ static void WINAPI filter_glDeleteTextures(GLsizei count, const GLuint *textures
                 for (i = 0; i < count; ++i)
                 {
                     if (filter->textures[unit][idx] == textures[i] + 1)
+                    {
                         filter->textures[unit][idx] = 0;
+                        unit_changed(filter, unit);
+                    }
                 }
             }
         }
@@ -455,6 +503,7 @@ static void WINAPI filter_glBindSampler(GLuint unit, GLuint sampler)
         if (filter->samplers[unit] == sampler + 1)
             return;
         filter->samplers[unit] = sampler + 1;
+        unit_changed(filter, unit);
     }
     gl.glBindSampler(unit, sampler);
 }
@@ -475,7 +524,10 @@ static void WINAPI filter_glDeleteSamplers(GLsizei count, const GLuint *samplers
             for (i = 0; i < count; ++i)
             {
                 if (filter->samplers[unit] == samplers[i] + 1)
+                {
                     filter->samplers[unit] = 0;
+                    unit_changed(filter, unit);
+                }
             }
         }
     }

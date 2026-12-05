@@ -4062,6 +4062,7 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
     uint8_t alias[WINED3D_MAX_SAMPLER_ALIASES]; /* WINESKIN */
     unsigned int unit_count; /* WINESKIN */
     bool aliased; /* WINESKIN */
+    const struct gl_filter *filter; /* WINESKIN: see struct wined3d_unit_binding */
 
     if (!(shader = state->shader[shader_type]))
     {
@@ -4112,6 +4113,14 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
     unit_count = count; /* WINESKIN */
     count = aliased ? shader_sampler_count : min(shader_sampler_count, count); /* WINESKIN */
 
+    /* WINESKIN: a unit keeps a binding when the same view and sampler were bound to it last, with the same
+     * copy of the texture (texture_pool_gl.c), and neither its bindings in OpenGL nor any texture's
+     * parameters changed since: the GL state filter says so (wined3d_gl_filter_unit_serial()). The filter
+     * leaves out the OpenGL calls of a binding that stays anyway, but not the work of finding them. Views and
+     * samplers are told apart by serial (wined3d_object_serial()), as a new one can take a freed one's
+     * address. In The Witness's harbour a draw visits 5.1 units and keeps 4.8 of them. */
+    filter = wined3d_gl_filter_current();
+
     for (i = 0; i < count; ++i)
     {
         entry = &shader->reg_maps.sampler_map.entries[i];
@@ -4131,17 +4140,48 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 sampler = device->default_sampler;
             else if (!(sampler = state->sampler[shader_type][entry->sampler_idx]))
                 sampler = device->null_sampler;
-            /* WINESKIN: the texture's copy in an array, see texture_pool_gl.c */
-            if (i < WINED3D_MAX_POOL_SAMPLERS && (wined3d_context_gl_pool_mask(context_gl, shader_type) & (1u << i)))
+            /* WINESKIN: see struct wined3d_unit_binding */
             {
-                wined3d_context_gl_bind_pool_texture(context_gl, state, shader_type, i, bind_idx,
-                        wined3d_sampler_gl(sampler));
-                continue;
+                /* WINESKIN: the texture's copy in an array, see texture_pool_gl.c */
+                bool pool = i < WINED3D_MAX_POOL_SAMPLERS
+                        && (wined3d_context_gl_pool_mask(context_gl, shader_type) & (1u << i));
+                bool words4 = !pool && wined3d_shader_resource_words4(&shader->reg_maps, entry->resource_idx);
+                struct wined3d_unit_binding *b = bind_idx < ARRAY_SIZE(context_gl->unit_bindings)
+                        ? &context_gl->unit_bindings[bind_idx] : NULL;
+                unsigned int unit_serial;
+
+                if (b && b->view == view && b->view_serial == view->serial && b->sampler == sampler
+                        && b->sampler_serial == sampler->serial && b->words4 == words4 && b->pool == pool
+                        && (!pool || b->pool_generation == wined3d_texture_pool_generation)
+                        && b->param_serial == wined3d_gl_filter_texture_param_serial()
+                        && (unit_serial = wined3d_gl_filter_unit_serial(filter, bind_idx)) && unit_serial == b->unit_serial)
+                    continue;
+                if (pool)
+                    wined3d_context_gl_bind_pool_texture(context_gl, state, shader_type, i, bind_idx,
+                            wined3d_sampler_gl(sampler));
+                else /* WINESKIN: the last argument; see struct wined3d_gl_view. */
+                    wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
+                            bind_idx, wined3d_sampler_gl(sampler), context_gl, words4);
+                /* A texture with a separate sRGB texture records which one a draw bound last
+                 * (WINED3D_TEXTURE_IS_SRGB, wined3d_texture_gl_bind()): it is bound for each draw. */
+                if (b && (b->unit_serial = wined3d_gl_filter_unit_serial(filter, bind_idx))
+                        && (view->resource->type == WINED3D_RTYPE_BUFFER
+                        || !needs_separate_srgb_gl_texture(&context_gl->c, texture_from_resource(view->resource))))
+                {
+                    b->view = view;
+                    b->view_serial = view->serial;
+                    b->sampler = sampler;
+                    b->sampler_serial = sampler->serial;
+                    b->words4 = words4;
+                    b->pool = pool;
+                    b->pool_generation = wined3d_texture_pool_generation;
+                    b->param_serial = wined3d_gl_filter_texture_param_serial();
+                }
+                else if (b)
+                {
+                    b->view = NULL;
+                }
             }
-            /* WINESKIN: the last argument; see struct wined3d_gl_view. */
-            wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
-                    bind_idx, wined3d_sampler_gl(sampler), context_gl,
-                    wined3d_shader_resource_words4(&shader->reg_maps, entry->resource_idx));
             // wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
             //         bind_idx, wined3d_sampler_gl(sampler), context_gl);
         }

@@ -846,6 +846,15 @@ struct wined3d_context_gl
      * constant buffers, by shader type (wined3d_shader_cb_dynamic_lengths()). */
     uint16_t cb_dynamic[WINED3D_SHADER_TYPE_GRAPHICS_COUNT][WINED3D_MAX_CBS + 1];
     unsigned int program_draw_serial; /* WINESKIN: see shader_glsl_count_program_draw() */
+    /* WINESKIN: what wined3d_context_gl_bind_shader_resources() bound on each texture unit: the view's
+     * texture, or with "pool" its copy, which the pool generation then names (texture_pool_gl.c) */
+    struct wined3d_unit_binding
+    {
+        const struct wined3d_shader_resource_view *view;
+        const struct wined3d_sampler *sampler;
+        unsigned int view_serial, sampler_serial, unit_serial, param_serial, pool_generation;
+        bool words4, pool;
+    } unit_bindings[96];
     bool pool_dirty;
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
      * ps_compile_args). */
@@ -1250,6 +1259,10 @@ void wined3d_cb_uniforms_update_blocks(const struct wined3d_cb_uniforms *u, stru
 
 /* WINESKIN: gl_filter.c */
 void wined3d_gl_filter_install(struct wined3d_gl_info *gl_info);
+struct gl_filter;
+const struct gl_filter *wined3d_gl_filter_current(void);
+unsigned int wined3d_gl_filter_unit_serial(const struct gl_filter *filter, unsigned int unit);
+unsigned int wined3d_gl_filter_texture_param_serial(void);
 void wined3d_gl_filter_add_context(HGLRC rc);
 void wined3d_gl_filter_remove_context(HGLRC rc);
 

@@ -1301,6 +1301,7 @@ static HRESULT wined3d_shader_resource_view_init(struct wined3d_shader_resource_
     if (!(view->format = validate_resource_view(desc, resource, FALSE, allow_srgb_toggle)))
         return E_INVALIDARG;
     view->desc = *desc;
+    view->serial = wined3d_object_serial(); /* WINESKIN */
 
     /* If WINED3D_VIEW_FORWARD_REFERENCE, the view shouldn't take a reference
      * to the resource. However, the reference to the view returned by this
@@ -1474,6 +1475,7 @@ void CDECL wined3d_shader_resource_view_set_component_mapping(struct wined3d_sha
 
     memcpy(view->component_mapping, mapping, sizeof(view->component_mapping));
     view->component_mapping_set = true;
+    view->serial = wined3d_object_serial(); /* WINESKIN */
 }
 
 /* WINESKIN: makes sampling through the view read no level of detail below "min_lod", a level of the
@@ -1485,6 +1487,7 @@ void CDECL wined3d_shader_resource_view_set_min_lod(struct wined3d_shader_resour
     TRACE("view %p, min_lod %.8e.\n", view, min_lod);
 
     view->min_lod = min_lod;
+    view->serial = wined3d_object_serial(); /* WINESKIN */
 }
 
 /* WINESKIN: binds the sampler object of "sampler_gl" with the view's minimum level of detail to the unit,
