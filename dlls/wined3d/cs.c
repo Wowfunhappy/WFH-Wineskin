@@ -3891,7 +3891,17 @@ static void wined3d_cs_queue_submit(struct wined3d_cs_queue *queue, struct wined
     packet_size = FIELD_OFFSET(struct wined3d_cs_packet, data[packet->size]);
     WriteRelease((LONG *)&queue->head, queue->head + packet_size);
 
-    if (InterlockedCompareExchange(&cs->waiting_for_event, FALSE, TRUE))
+    /* WINESKIN: the command stream thread sets "waiting_for_event" before it looks at the queues one last
+     * time (wined3d_cs_wait_event()). A locked instruction on a variable of this thread's own orders the
+     * store of the head before the read of the flag, so either the read sees the flag set or that last
+     * look sees the command; only a set flag makes this thread take the cache line the command stream
+     * thread writes. */
+    {
+        LONG fence = 0;
+
+        InterlockedOr(&fence, 0);
+    }
+    if (ReadNoFence(&cs->waiting_for_event) && InterlockedCompareExchange(&cs->waiting_for_event, FALSE, TRUE))
     {
         if (pNtAlertThreadByThreadId)
             pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)cs->thread_id);
