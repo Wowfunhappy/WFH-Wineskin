@@ -67,7 +67,8 @@ struct xinput_controller
     BOOL eightbitdo_layout;
     /* WINESKIN: Microsoft's pad as macOS presents it (the 360Controller driver's layout, which other drivers and
        mappers of 045e devices follow): A, B, X, Y, LB, RB, LS, RS, Start, Back, Guide, the D-pad as buttons 12 to
-       15 (up, down, left, right), no hat switch; triggers on Z/Rz as in the default layout */
+       15 (up, down, left, right), no hat switch; triggers on Z/Rz as in the default layout; stick Y growing
+       downward, HID's convention and 360Controller's default */
     BOOL mac360_layout;
 
     struct
@@ -782,7 +783,8 @@ static void read_controller_state(struct xinput_controller *controller)
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Y, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_Y returned %#lx\n", status);
     else state.Gamepad.sThumbLY = scale_value(value, &controller->hid.ly_caps, -32768, 32767);
-    if (controller->sony_layout) state.Gamepad.sThumbLY = -1 - state.Gamepad.sThumbLY; /* WINESKIN: Sony Y grows down */
+    /* WINESKIN: Sony's Y and the macOS layout's grow down */
+    if (controller->sony_layout || controller->mac360_layout) state.Gamepad.sThumbLY = -1 - state.Gamepad.sThumbLY;
 
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_Z : HID_USAGE_GENERIC_RX, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_RX returned %#lx\n", status);
@@ -791,7 +793,8 @@ static void read_controller_state(struct xinput_controller *controller)
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_RZ : HID_USAGE_GENERIC_RY, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_RY returned %#lx\n", status);
     else state.Gamepad.sThumbRY = scale_value(value, &controller->hid.ry_caps, -32768, 32767);
-    if (controller->sony_layout) state.Gamepad.sThumbRY = -1 - state.Gamepad.sThumbRY; /* WINESKIN: Sony Y grows down */
+    /* WINESKIN: Sony's Y and the macOS layout's grow down */
+    if (controller->sony_layout || controller->mac360_layout) state.Gamepad.sThumbRY = -1 - state.Gamepad.sThumbRY;
 
     status = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, controller->sony_layout ? HID_USAGE_GENERIC_RY : HID_USAGE_GENERIC_RZ, &value, controller->hid.preparsed, report_buf, report_len);
     if (status != HIDP_STATUS_SUCCESS) WARN("HidP_GetUsageValue HID_USAGE_PAGE_GENERIC / HID_USAGE_GENERIC_RZ returned %#lx\n", status);

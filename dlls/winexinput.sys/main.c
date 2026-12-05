@@ -166,7 +166,7 @@ struct func_device
     BOOL eightbitdo_layout;
     /* WINESKIN: Microsoft's pad as macOS presents it (the 360Controller driver's layout, which other drivers and
        mappers of 045e devices follow): A, B, X, Y, LB, RB, LS, RS, Start, Back, Guide, the D-pad as buttons 12 to
-       15 (up, down, left, right), no hat switch */
+       15 (up, down, left, right), no hat switch; stick Y growing downward, as every HID pad's here */
     BOOL mac360_layout;
 
     /* everything below requires holding the cs */
