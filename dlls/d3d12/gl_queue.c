@@ -102,6 +102,10 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
     TRACE_(d3d12_perf)("  fences: %u signals, %u completed, latency avg %.2f max %.2f ms, pending max %u, blocking waits %u.\n",
             p->signals, p->signals_completed, perf_ms(p->signal_latency_ticks) / max(p->signals_completed, 1),
             perf_ms(p->signal_latency_max), p->pending_max, p->fence_waits);
+    TRACE_(d3d12_perf)("  ExecuteIndirect: %u commands with arguments on the GPU; read on the CPU: %u for the signature or a count"
+            " buffer, %u for the pipeline, %u without an index buffer, %u for the argument buffer.\n", p->indirect_gpu,
+            p->indirect_cpu[D3D12_GL_INDIRECT_CPU_SIGNATURE], p->indirect_cpu[D3D12_GL_INDIRECT_CPU_PIPELINE],
+            p->indirect_cpu[D3D12_GL_INDIRECT_CPU_NO_INDEX], p->indirect_cpu[D3D12_GL_INDIRECT_CPU_BUFFER]);
 reset:
     memset(p, 0, sizeof(*p));
     p->last_present = now;
@@ -1199,38 +1203,45 @@ static BOOL general_indirect_gpu(struct general_exec *e, const struct gl_command
     struct wined3d_resource_desc desc;
     UINT64 extent;
 
-    if (signature->NumArgumentDescs != 1 || command->u.indirect.count) return FALSE;
+    if (signature->NumArgumentDescs != 1 || command->u.indirect.count)
+        return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_SIGNATURE], FALSE;
     switch (argument->Type)
     {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
             size = sizeof(D3D12_DISPATCH_ARGUMENTS);
             break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
-            if (!general_pipeline_draws_indirect(e->general)) return FALSE;
+            if (!general_pipeline_draws_indirect(e->general))
+                return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_PIPELINE], FALSE;
             size = sizeof(D3D12_DRAW_ARGUMENTS);
             break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
-            if (!general_pipeline_draws_indirect(e->general) || !e->index_bound) return FALSE;
+            if (!general_pipeline_draws_indirect(e->general))
+                return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_PIPELINE], FALSE;
+            if (!e->index_bound)
+                return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_NO_INDEX], FALSE;
             size = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
             scratch = !!e->index_bound_offset;
             break;
         default:
-            return FALSE;
+            return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_SIGNATURE], FALSE;
     }
     if (FAILED(d3d12_gl_buffer_reference_acquire(e->device, ID3D12Resource_GetGPUVirtualAddress(
-            command->u.indirect.arguments) + command->u.indirect.argument_offset, &reference))) return FALSE;
+            command->u.indirect.arguments) + command->u.indirect.argument_offset, &reference)))
+        return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_BUFFER], FALSE;
     extent = (UINT64)(count - 1) * signature->ByteStride + size;
     if (reference.cpu_data || !reference.buffer || extent > reference.size || reference.offset + extent > 0xffffffffu)
     {
         d3d12_gl_buffer_reference_release(&reference);
-        return FALSE;
+        return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_BUFFER], FALSE;
     }
     d3d12_gl_buffer_desc(reference.buffer, &desc);
     if (!(desc.bind_flags & WINED3D_BIND_INDIRECT_BUFFER) || (scratch && FAILED(general_index_scratch_bind(e))))
     {
         d3d12_gl_buffer_reference_release(&reference);
-        return FALSE;
+        return ++d3d12_gl_perf.indirect_cpu[D3D12_GL_INDIRECT_CPU_BUFFER], FALSE;
     }
+    d3d12_gl_perf.indirect_gpu += count;
     *hr = S_OK;
     for (i = 0; i < count && SUCCEEDED(*hr); ++i)
     {

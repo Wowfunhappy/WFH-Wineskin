@@ -137,6 +137,16 @@ HRESULT d3d12_gl_cache_control(struct d3d12_gl_device *,
 /* Counters for the "d3d12_perf" debug channel, summed over one report interval
  * and printed by d3d12_gl_perf_present(). Times are QueryPerformanceCounter
  * ticks. They are written without locking: a report is a diagnostic estimate. */
+/* Why an ExecuteIndirect reads its arguments on the CPU (general_indirect_gpu()). */
+enum d3d12_gl_indirect_cpu
+{
+    D3D12_GL_INDIRECT_CPU_SIGNATURE, /* more than one argument, or a count buffer */
+    D3D12_GL_INDIRECT_CPU_PIPELINE, /* stream output, an unordered access view in a graphics stage, a varying index */
+    D3D12_GL_INDIRECT_CPU_NO_INDEX, /* an indexed draw without an index buffer */
+    D3D12_GL_INDIRECT_CPU_BUFFER, /* arguments in CPU memory, out of range, or a buffer not made for indirect arguments */
+    D3D12_GL_INDIRECT_CPU_COUNT
+};
+
 struct d3d12_gl_perf
 {
     /* presentation */
@@ -178,6 +188,8 @@ struct d3d12_gl_perf
     LONGLONG general_command_ticks[64];
     UINT general_command_counts[64];
     LONGLONG signal_latency_ticks, signal_latency_max;
+    /* ExecuteIndirect: commands the GPU took its arguments for, and why the others were read on the CPU */
+    UINT indirect_gpu, indirect_cpu[D3D12_GL_INDIRECT_CPU_COUNT];
 };
 extern struct d3d12_gl_perf d3d12_gl_perf;
 LONGLONG d3d12_gl_perf_ticks(void);
