@@ -1207,6 +1207,13 @@ struct wined3d_device_gl
     HDC backup_dc;
 
     struct wined3d_bo_pool_gl *bo_pool; /* WINESKIN: see bo_pool_gl.c */
+    /* WINESKIN: see wined3d_device_gl_keep_buffer_texture() */
+    struct wined3d_spare_buffer_texture
+    {
+        GLuint name, range_bo;
+        unsigned int range_size;
+    } *spare_buffer_textures;
+    SIZE_T spare_buffer_textures_size, spare_buffer_texture_count;
     struct wined3d_gl_copy_state *copy_state; /* WINESKIN: see texture_copy_gl.c */
     struct wined3d_gl_resolve_state *resolve_state; /* WINESKIN: see resolve_gl.c */
     struct wined3d_gl_buffer_convert_state *buffer_convert_state; /* WINESKIN: see buffer_convert_gl.c */
@@ -1276,6 +1283,10 @@ GLuint wined3d_device_gl_take_pooled_bo(struct wined3d_device_gl *device_gl,
         GLsizeiptr size, GLenum usage, bool coherent);
 bool wined3d_context_gl_pool_bo(struct wined3d_context_gl *context_gl, const struct wined3d_bo_gl *bo);
 void wined3d_device_gl_destroy_bo_pool(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
+bool wined3d_device_gl_keep_buffer_texture(struct wined3d_device_gl *device_gl,
+        const struct wined3d_gl_view *view); /* WINESKIN: view.c */
+void wined3d_device_gl_destroy_spare_buffer_textures(struct wined3d_device_gl *device_gl,
+        struct wined3d_context_gl *context_gl); /* WINESKIN: view.c */
 /* WINESKIN: texture_copy_gl.c */
 void wined3d_device_gl_destroy_copy_state(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
 /* WINESKIN: resolve_gl.c */

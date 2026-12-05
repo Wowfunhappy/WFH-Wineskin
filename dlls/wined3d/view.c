@@ -344,6 +344,51 @@ static bool gl_buffer_texture_format_supported(GLenum internal)
 }
 
 /* WINESKIN: "words4": the view is of a structured buffer; see struct wined3d_gl_view. */
+#define WINED3D_SPARE_BUFFER_TEXTURES 512
+
+/* WINESKIN: a destroyed buffer view leaves its buffer texture, and the range buffer it is attached to, for the next
+ * buffer view (create_buffer_texture()): glGenTextures(), glDeleteTextures() and glDeleteBuffers() each wait for
+ * Apple's multithreaded OpenGL engine to run everything queued before them. Direct3D 12 programs make views of new
+ * parts of their upload buffers every frame (BIT.TRIP Rerunner: 6 % of the command stream thread in glGenTextures()).
+ * A kept texture stays attached to its storage; units holding a buffer texture are unbound before a buffer goes
+ * away (wined3d_context_gl_unbind_buffer_textures()). Returns whether the view's texture is kept. */
+bool wined3d_device_gl_keep_buffer_texture(struct wined3d_device_gl *device_gl, const struct wined3d_gl_view *view)
+{
+    struct wined3d_spare_buffer_texture *spare;
+
+    if (view->target != GL_TEXTURE_BUFFER || !view->name || view->copy
+            || device_gl->spare_buffer_texture_count >= WINED3D_SPARE_BUFFER_TEXTURES
+            || !wined3d_array_reserve((void **)&device_gl->spare_buffer_textures, &device_gl->spare_buffer_textures_size,
+            device_gl->spare_buffer_texture_count + 1, sizeof(*device_gl->spare_buffer_textures)))
+        return false;
+    spare = &device_gl->spare_buffer_textures[device_gl->spare_buffer_texture_count++];
+    spare->name = view->name;
+    spare->range_bo = view->range_bo;
+    /* the storage of a converted view's range buffer is another size */
+    spare->range_size = view->range_convert ? 0 : view->range_size;
+    return true;
+}
+
+void wined3d_device_gl_destroy_spare_buffer_textures(struct wined3d_device_gl *device_gl,
+        struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    SIZE_T i;
+
+    for (i = 0; i < device_gl->spare_buffer_texture_count; ++i)
+    {
+        context_gl_resource_released(&device_gl->d, device_gl->spare_buffer_textures[i].name, FALSE);
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &device_gl->spare_buffer_textures[i].name);
+        if (device_gl->spare_buffer_textures[i].range_bo)
+            GL_EXTCALL(glDeleteBuffers(1, &device_gl->spare_buffer_textures[i].range_bo));
+    }
+    checkGLcall("destroy spare buffer textures");
+    device_gl->spare_buffer_texture_count = 0;
+    free(device_gl->spare_buffer_textures);
+    device_gl->spare_buffer_textures = NULL;
+    device_gl->spare_buffer_textures_size = 0;
+}
+
 static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl,
         struct wined3d_buffer *buffer, const struct wined3d_format_gl *view_format_gl,
         unsigned int offset, unsigned int size, bool words4)
@@ -387,7 +432,27 @@ static void create_buffer_texture(struct wined3d_gl_view *view, struct wined3d_c
     view->target = GL_TEXTURE_BUFFER;
     if (!view->name)
     {
-        gl_info->gl_ops.gl.p_glGenTextures(1, &view->name);
+        /* WINESKIN: a spare of the same kind, see wined3d_device_gl_keep_buffer_texture() */
+        struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
+        bool range = !gl_info->supported[ARB_TEXTURE_BUFFER_RANGE] && (convert
+                || (size && (offset || size != bo_gl->size) && offset + size <= bo_gl->size));
+        SIZE_T i = device_gl->spare_buffer_texture_count;
+
+        while (i && !view->range_bo && (!device_gl->spare_buffer_textures[i - 1].range_bo) == range)
+            --i;
+        if (i && !view->range_bo)
+        {
+            struct wined3d_spare_buffer_texture *spare = &device_gl->spare_buffer_textures[i - 1];
+
+            view->name = spare->name;
+            view->range_bo = spare->range_bo;
+            view->range_size = spare->range_size;
+            *spare = device_gl->spare_buffer_textures[--device_gl->spare_buffer_texture_count];
+        }
+        else
+        {
+            gl_info->gl_ops.gl.p_glGenTextures(1, &view->name);
+        }
     }
 
     wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view->name);

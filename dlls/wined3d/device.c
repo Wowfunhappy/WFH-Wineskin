@@ -1546,6 +1546,7 @@ void wined3d_device_gl_delete_opengl_contexts_cs(void *object)
                 wined3d_device_gl(context_gl->c.device)->current_fence_id - 1);
     }
     wined3d_device_gl_destroy_bo_pool(device_gl, context_gl); /* WINESKIN */
+    wined3d_device_gl_destroy_spare_buffer_textures(device_gl, context_gl); /* WINESKIN */
     wined3d_allocator_cleanup(&device_gl->allocator);
 
     context_release(context);
