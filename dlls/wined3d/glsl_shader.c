@@ -249,6 +249,9 @@ struct glsl_ps_program
      * by entry; const_mask has a bit for each. */
     GLint const_location[WINED3D_MAX_SAMPLER_ALIASES];
     uint32_t const_mask;
+    /* WINESKIN: the uniforms of the entries read from the merged buffer texture (shader_glsl_merged_view()). */
+    GLint merged_location[WINED3D_MAX_SAMPLER_ALIASES];
+    uint32_t merged_mask;
     GLint uniform_f_locations[WINED3D_MAX_PS_CONSTS_F];
     GLint uniform_i_locations[WINED3D_MAX_CONSTS_I];
     GLint uniform_b_locations[WINED3D_MAX_CONSTS_B];
@@ -1597,7 +1600,11 @@ static void shader_glsl_find_ps_sampler_aliases(const struct wined3d_context_gl 
             context_gl->gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL], alias))
         return;
     for (i = 0; i < shader->reg_maps.sampler_map.count; ++i)
+    {
         args->sampler_alias[i] = alias[i] + 1;
+        if (alias[i] == WINED3D_SAMPLER_ALIAS_MERGED)
+            args->merged_kind[i] = wined3d_shader_merged_kind(shader, state, i);
+    }
 }
 
 /* WINESKIN: the samplers of a pixel shader with aliased samplers take the
@@ -1629,6 +1636,10 @@ static void shader_glsl_load_aliased_samplers(const struct wined3d_context_gl *c
         TRACE("Loading sampler %s on unit %u.\n", name->buffer, base + unit);
         GL_EXTCALL(glUniform1i(location, base + unit));
     }
+    /* The merged buffer texture takes the unit after those of the entries that own one. */
+    if ((unit = wined3d_sampler_alias_unit(alias, shader->reg_maps.sampler_map.count)) < count
+            && (location = GL_EXTCALL(glGetUniformLocation(program_id, "ps_merged"))) != -1)
+        GL_EXTCALL(glUniform1i(location, base + unit));
     checkGLcall("Load aliased sampler bindings");
     string_buffer_release(&priv->string_buffers, name);
 }
@@ -1645,11 +1656,19 @@ static void shader_glsl_init_ps_constant_locations(const struct wined3d_context_
     unsigned int i;
 
     entry->ps.const_mask = 0;
+    entry->ps.merged_mask = 0;
     if (!wined3d_shader_get_sampler_aliases(shader, state, gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL], alias))
         return;
     name = string_buffer_get(&priv->string_buffers);
     for (i = 0; i < shader->reg_maps.sampler_map.count; ++i)
     {
+        if (alias[i] == WINED3D_SAMPLER_ALIAS_MERGED)
+        {
+            string_buffer_sprintf(name, "ps_mrgu%u", shader->reg_maps.sampler_map.entries[i].bind_idx);
+            if ((entry->ps.merged_location[i] = GL_EXTCALL(glGetUniformLocation(entry->id, name->buffer))) != -1)
+                entry->ps.merged_mask |= 1u << i;
+            continue;
+        }
         if (alias[i] != WINED3D_SAMPLER_ALIAS_CONSTANT)
             continue;
         string_buffer_sprintf(name, "ps_const%u", shader->reg_maps.sampler_map.entries[i].bind_idx);
@@ -3356,6 +3375,7 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
     const struct vs_compile_args *vs_args = ctx_priv->cur_vs_args;
     const struct ps_compile_args *ps_args = ctx_priv->cur_ps_args;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    bool merged = false; /* WINESKIN: see shader_glsl_merged_view() */
     const struct wined3d_shader_indexable_temp *idx_temp_reg;
     unsigned int uniform_block_base, uniform_block_count;
     enum wined3d_shader_resource_type resource_type;
@@ -3536,6 +3556,17 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
             continue;
         }
 
+        /* WINESKIN: a buffer view read from the merged buffer texture has where its words start there and
+         * its size in a uniform (shader_glsl_merged_view()). */
+        if (version->type == WINED3D_SHADER_TYPE_PIXEL && i < WINED3D_MAX_SAMPLER_ALIASES
+                && ps_args->sampler_alias[i] == 1 + WINED3D_SAMPLER_ALIAS_MERGED)
+        {
+            shader_addline(buffer, "uniform uvec4 %s_mrgu%u;\n#define %s_mrg%u ivec4(%s_mrgu%u)\n",
+                    prefix, entry->bind_idx, prefix, entry->bind_idx, prefix, entry->bind_idx);
+            merged = true;
+            continue;
+        }
+
         /* WINESKIN: a sampler that shares another's texture unit is that
          * sampler (wined3d_shader_get_sampler_aliases). */
         if (version->type == WINED3D_SHADER_TYPE_PIXEL && i < WINED3D_MAX_SAMPLER_ALIASES
@@ -3652,6 +3683,8 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
         shader_addline(buffer, "uniform %s%s %s_sampler%u;\n",
                 sampler_type_prefix, sampler_type, prefix, entry->bind_idx);
     }
+    if (merged) /* WINESKIN: see shader_glsl_merged_view() */
+        shader_addline(buffer, "uniform usamplerBuffer %s_merged;\n", prefix);
 
     /* WINESKIN: see shader_glsl_load_level_counts(). */
     if (version->major >= 4 && !gl_info->supported[ARB_TEXTURE_QUERY_LEVELS] && reg_maps->sampler_map.count)
@@ -9674,6 +9707,12 @@ static void shader_glsl_ld_uav(const struct wined3d_shader_instruction *ins)
  * fetch for the words of a texel, where a fetch a word is four for a vector. The structure is whole
  * texels, so with a constant offset the texels and the components are known here; otherwise the
  * components are chosen from two texels at run time. */
+static uint8_t shader_glsl_merged_view(const struct wined3d_shader_context *ctx, unsigned int resource_idx,
+        char *name, size_t size);
+static unsigned int shader_glsl_merged_element_size(uint8_t kind);
+static void shader_glsl_write_merged_load(const struct wined3d_shader_instruction *ins, const char *name,
+        uint8_t kind, const char *index, enum wined3d_data_type data_type, DWORD swizzle);
+
 static void shader_glsl_ld_structured_words4(const struct wined3d_shader_instruction *ins,
         const char *prefix, unsigned int bind_idx, unsigned int stride)
 {
@@ -9745,6 +9784,8 @@ static void shader_glsl_ld_raw_structured(const struct wined3d_shader_instructio
     struct wined3d_string_buffer *address;
     struct wined3d_shader_dst_param dst;
     const char *function, *resource;
+    uint8_t merged = WINED3D_MERGED_NONE; /* WINESKIN: see shader_glsl_merged_view() */
+    char merged_name[16];
 
     resource_idx = src->reg.idx[0].offset;
     if (src->reg.type == WINED3DSPR_RESOURCE)
@@ -9758,8 +9799,10 @@ static void shader_glsl_ld_raw_structured(const struct wined3d_shader_instructio
         bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, WINED3D_SAMPLER_DEFAULT);
         function = "texelFetch";
         resource = "sampler";
+        merged = shader_glsl_merged_view(ins->ctx, resource_idx, merged_name, sizeof(merged_name)); /* WINESKIN */
         /* WINESKIN */
-        if (ins->handler_idx == WINED3DSIH_LD_STRUCTURED && wined3d_shader_resource_words4(reg_maps, resource_idx))
+        if (ins->handler_idx == WINED3DSIH_LD_STRUCTURED && !merged
+                && wined3d_shader_resource_words4(reg_maps, resource_idx))
         {
             shader_glsl_ld_structured_words4(ins, prefix, bind_idx, stride);
             return;
@@ -9815,6 +9858,13 @@ static void shader_glsl_ld_raw_structured(const struct wined3d_shader_instructio
             continue;
 
         swizzle = shader_glsl_swizzle_get_component(src->swizzle, i);
+        /* WINESKIN: a view read from the merged buffer texture: its words, zero past its end. */
+        if (merged == WINED3D_MERGED_EMPTY)
+            shader_addline(buffer, "0u);\n");
+        else if (merged)
+            shader_addline(buffer, "(uint((%s) + %u) < uint(%s.y) / 4u ? texelFetch(ps_merged, %s.x + (%s) + %u).x : 0u));\n",
+                    address->buffer, swizzle, merged_name, merged_name, address->buffer, swizzle);
+        else
         if (function)
             shader_addline(buffer, "%s(%s_%s%u, %s + %u).x);\n",
                     function, prefix, resource, bind_idx, address->buffer, swizzle);
@@ -10018,7 +10068,8 @@ static void shader_glsl_bufinfo(const struct wined3d_shader_instruction *ins)
     const struct wined3d_shader_resource_info *resource_info;
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     unsigned int resource_idx;
-    char dst_swizzle[6];
+    char dst_swizzle[6], merged_name[16]; /* WINESKIN: merged_name */
+    uint8_t merged = WINED3D_MERGED_NONE; /* WINESKIN */
     DWORD write_mask;
 
     write_mask = shader_glsl_append_dst(buffer, ins);
@@ -10029,6 +10080,14 @@ static void shader_glsl_bufinfo(const struct wined3d_shader_instruction *ins)
     resource_idx = ins->src[0].reg.idx[0].offset;
 
     shader_addline(buffer, "ivec2(");
+    /* WINESKIN: a view read from the merged buffer texture has its size in bytes in a uniform; as texels of
+     * the view's format or as words. */
+    if (ins->src[0].reg.type == WINED3DSPR_RESOURCE
+            && (merged = shader_glsl_merged_view(ins->ctx, resource_idx, merged_name, sizeof(merged_name))))
+    {
+        shader_addline(buffer, "(%s.y / %u)", merged_name, shader_glsl_merged_element_size(merged));
+    }
+    else
     if (ins->src[0].reg.type == WINED3DSPR_RESOURCE)
     {
         unsigned int bind_idx = shader_glsl_find_sampler(&ins->ctx->reg_maps->sampler_map,
@@ -10040,7 +10099,7 @@ static void shader_glsl_bufinfo(const struct wined3d_shader_instruction *ins)
         shader_addline(buffer, "imageSize(%s_image%u)", prefix, resource_idx);
     }
     /* WINESKIN: the size of a resource read as texels of four words is in such texels. */
-    if (ins->src[0].reg.type == WINED3DSPR_RESOURCE
+    if (ins->src[0].reg.type == WINED3DSPR_RESOURCE && !merged
             && wined3d_shader_resource_words4(ins->ctx->reg_maps, resource_idx))
         shader_addline(buffer, " / %u", resource_info->stride / 4);
     else
@@ -10085,6 +10144,176 @@ static const char *shader_glsl_constant_view(const struct wined3d_shader_context
         return name;
     }
     return NULL;
+}
+
+/* WINESKIN: the kind (enum wined3d_merged_kind) of a pixel shader's buffer view read from the merged buffer
+ * texture (wined3d_shader_get_sampler_aliases()), "ps_merged", a GL_R32UI buffer texture, and in "name" its
+ * uniform as signed integers, "ps_mrg<n>" (the uvec4 "ps_mrgu<n>"): x is the word of the texture where the
+ * view's contents start, y their size in bytes (zero without a view; see wined3d_glsl_upload_ps_constants()).
+ * WINED3D_MERGED_NONE for another resource. */
+static uint8_t shader_glsl_merged_view(const struct wined3d_shader_context *ctx, unsigned int resource_idx,
+        char *name, size_t size)
+{
+    const struct wined3d_shader_sampler_map *map = &ctx->reg_maps->sampler_map;
+    const struct shader_glsl_ctx_priv *priv = ctx->backend_data;
+    unsigned int i;
+
+    if (ctx->reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL || !priv->cur_ps_args || priv->cl_key)
+        return WINED3D_MERGED_NONE;
+    for (i = 0; i < map->count && i < WINED3D_MAX_SAMPLER_ALIASES; ++i)
+    {
+        if (map->entries[i].resource_idx != resource_idx || map->entries[i].sampler_idx != WINED3D_SAMPLER_DEFAULT)
+            continue;
+        if (priv->cur_ps_args->sampler_alias[i] != 1 + WINED3D_SAMPLER_ALIAS_MERGED)
+            return WINED3D_MERGED_NONE;
+        snprintf(name, size, "ps_mrg%u", map->entries[i].bind_idx);
+        return priv->cur_ps_args->merged_kind[i];
+    }
+    return WINED3D_MERGED_NONE;
+}
+
+/* WINESKIN: the size of an element of a typed view read from the merged buffer texture, in bytes. */
+static unsigned int shader_glsl_merged_element_size(uint8_t kind)
+{
+    static const unsigned int sizes[] = {0, 4, 4, 4, 8, 12, 16, 2, 4, 8, 1, 2, 4};
+
+    return (kind & WINED3D_MERGED_LAYOUT_MASK) < ARRAY_SIZE(sizes) ? sizes[kind & WINED3D_MERGED_LAYOUT_MASK] : 4;
+}
+
+/* WINESKIN: the bits of component "c" of an element read from the merged buffer texture, of "bits" bits
+ * (16 or 8) at bit "shift" of the GLSL uint expression "word", decoded as "kind" says, as the shader's
+ * data type takes them (floats as their bits). */
+static void shader_glsl_append_merged_component(struct wined3d_string_buffer *buffer, uint8_t kind,
+        const char *word, unsigned int bits, unsigned int shift)
+{
+    unsigned int max = (1u << bits) - 1;
+
+    switch (kind & WINED3D_MERGED_ENCODING_MASK)
+    {
+        case WINED3D_MERGED_SINT:
+            shader_addline(buffer, "uint(int(%s << %uu) >> %u)", word, 32 - bits - shift, 32 - bits);
+            break;
+        case WINED3D_MERGED_UNORM:
+            shader_addline(buffer, "floatBitsToUint(float((%s >> %uu) & %uu) / %u.0)", word, shift, max, max);
+            break;
+        case WINED3D_MERGED_SNORM:
+            shader_addline(buffer, "floatBitsToUint(max(float(int(%s << %uu) >> %u) / %u.0, -1.0))",
+                    word, 32 - bits - shift, 32 - bits, max >> 1);
+            break;
+        case WINED3D_MERGED_FLOAT:
+            shader_addline(buffer, "floatBitsToUint(unpackHalf2x16((%s >> %uu) & 0xffffu).x)", word, shift);
+            break;
+        default:
+            shader_addline(buffer, "((%s >> %uu) & %uu)", word, shift, max);
+            break;
+    }
+}
+
+/* WINESKIN: a typed load (ld) from a view read from the merged buffer texture: element "index" (a GLSL int
+ * expression) decoded as "kind" says, zero outside the view, with the resource swizzle. */
+static void shader_glsl_write_merged_load(const struct wined3d_shader_instruction *ins, const char *name,
+        uint8_t kind, const char *index, enum wined3d_data_type data_type, DWORD swizzle)
+{
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    unsigned int layout = kind & WINED3D_MERGED_LAYOUT_MASK, size = shader_glsl_merged_element_size(kind);
+    bool norm = layout >= WINED3D_MERGED_16X1 && (kind & WINED3D_MERGED_ENCODING_MASK) >= WINED3D_MERGED_UNORM;
+    const char *one = norm || (data_type != WINED3D_DATA_UINT && data_type != WINED3D_DATA_INT) ? "0x3f800000u" : "1u";
+    char dst_swizzle[6];
+
+    shader_addline(buffer, "{\n");
+    shader_addline(buffer, "int mi = %s;\n", index);
+    shader_addline(buffer, "uvec4 mv = uvec4(0u);\n");
+    if (layout != WINED3D_MERGED_EMPTY)
+    {
+        shader_addline(buffer, "if (uint(mi) < uint(%s.y) / %uu)\n{\n", name, size);
+        switch (layout)
+        {
+            case WINED3D_MERGED_32X1:
+                shader_addline(buffer, "mv = uvec4(texelFetch(ps_merged, %s.x + mi).x, 0u, 0u, %s);\n", name, one);
+                break;
+            case WINED3D_MERGED_32X2:
+                shader_addline(buffer, "int mw = %s.x + mi * 2;\n", name);
+                shader_addline(buffer, "mv = uvec4(texelFetch(ps_merged, mw).x, texelFetch(ps_merged, mw + 1).x, 0u, %s);\n",
+                        one);
+                break;
+            case WINED3D_MERGED_32X3:
+                shader_addline(buffer, "int mw = %s.x + mi * 3;\n", name);
+                shader_addline(buffer, "mv = uvec4(texelFetch(ps_merged, mw).x, texelFetch(ps_merged, mw + 1).x, "
+                        "texelFetch(ps_merged, mw + 2).x, %s);\n", one);
+                break;
+            case WINED3D_MERGED_32X4:
+                shader_addline(buffer, "int mw = %s.x + mi * 4;\n", name);
+                shader_addline(buffer, "mv = uvec4(texelFetch(ps_merged, mw).x, texelFetch(ps_merged, mw + 1).x, "
+                        "texelFetch(ps_merged, mw + 2).x, texelFetch(ps_merged, mw + 3).x);\n");
+                break;
+            case WINED3D_MERGED_16X1:
+                shader_addline(buffer, "uint mx = texelFetch(ps_merged, %s.x + (mi >> 1)).x >> uint((mi & 1) * 16);\n", name);
+                shader_addline(buffer, "mv = uvec4(");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 16, 0);
+                shader_addline(buffer, ", 0u, 0u, %s);\n", one);
+                break;
+            case WINED3D_MERGED_16X2:
+                shader_addline(buffer, "uint mx = texelFetch(ps_merged, %s.x + mi).x;\n", name);
+                shader_addline(buffer, "mv = uvec4(");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 16, 0);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 16, 16);
+                shader_addline(buffer, ", 0u, %s);\n", one);
+                break;
+            case WINED3D_MERGED_16X4:
+                shader_addline(buffer, "uint mx = texelFetch(ps_merged, %s.x + mi * 2).x;\n", name);
+                shader_addline(buffer, "uint my = texelFetch(ps_merged, %s.x + mi * 2 + 1).x;\n", name);
+                shader_addline(buffer, "mv = uvec4(");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 16, 0);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 16, 16);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "my", 16, 0);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "my", 16, 16);
+                shader_addline(buffer, ");\n");
+                break;
+            case WINED3D_MERGED_8X1:
+                shader_addline(buffer, "uint mx = texelFetch(ps_merged, %s.x + (mi >> 2)).x >> uint((mi & 3) * 8);\n", name);
+                shader_addline(buffer, "mv = uvec4(");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 0);
+                shader_addline(buffer, ", 0u, 0u, %s);\n", one);
+                break;
+            case WINED3D_MERGED_8X2:
+                shader_addline(buffer, "uint mx = texelFetch(ps_merged, %s.x + (mi >> 1)).x >> uint((mi & 1) * 16);\n", name);
+                shader_addline(buffer, "mv = uvec4(");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 0);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 8);
+                shader_addline(buffer, ", 0u, %s);\n", one);
+                break;
+            case WINED3D_MERGED_8X4:
+                shader_addline(buffer, "uint mx = texelFetch(ps_merged, %s.x + mi).x;\n", name);
+                shader_addline(buffer, "mv = uvec4(");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 0);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 8);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 16);
+                shader_addline(buffer, ", ");
+                shader_glsl_append_merged_component(buffer, kind, "mx", 8, 24);
+                shader_addline(buffer, ");\n");
+                break;
+            default:
+                break;
+        }
+        shader_addline(buffer, "}\n");
+    }
+    shader_glsl_swizzle_to_str(swizzle, FALSE, shader_is_scalar(&ins->dst[0].reg)
+            ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
+    shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, data_type);
+    if (data_type == WINED3D_DATA_UINT)
+        shader_addline(buffer, "mv%s);\n", dst_swizzle);
+    else if (data_type == WINED3D_DATA_INT)
+        shader_addline(buffer, "ivec4(mv)%s);\n", dst_swizzle);
+    else
+        shader_addline(buffer, "uintBitsToFloat(mv)%s);\n", dst_swizzle);
+    shader_addline(buffer, "}\n");
 }
 
 /* WINESKIN: the value of a pair read as a constant, as a vector of its data type. */
@@ -10426,6 +10655,7 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
     DWORD flags = WINED3D_GLSL_SAMPLE_LOAD;
     char const_buffer[32]; /* WINESKIN */
     const char *const_name;
+    uint8_t merged; /* WINESKIN */
 
     resource_idx = ins->src[1].reg.idx[0].offset;
     sampler_idx = WINED3D_SAMPLER_DEFAULT;
@@ -10466,6 +10696,20 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
         shader_glsl_write_constant_read(ins, const_name, reg_maps->resource_info[resource_idx].data_type,
                 ins->src[1].swizzle, condition->buffer);
         string_buffer_release(priv->string_buffers, condition);
+        return;
+    }
+
+    /* WINESKIN: a buffer view read from the merged buffer texture, see shader_glsl_merged_view(). */
+    if ((merged = shader_glsl_merged_view(ins->ctx, resource_idx, const_buffer, sizeof(const_buffer))))
+    {
+        struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+        struct wined3d_string_buffer *index = string_buffer_get(priv->string_buffers);
+
+        shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0, &coord_param);
+        string_buffer_sprintf(index, "int(%s) + %d", coord_param.param_str, ins->texel_offset.u);
+        shader_glsl_write_merged_load(ins, const_buffer, merged, index->buffer,
+                reg_maps->resource_info[resource_idx].data_type, ins->src[1].swizzle);
+        string_buffer_release(priv->string_buffers, index);
         return;
     }
 
@@ -17491,9 +17735,28 @@ void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, con
     unsigned int i;
 
     if (context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data
-            || !(program = ctx_data->glsl_program) || !(mask = program->ps.const_mask) || !shader
-            || !gl_info->gl_ops.ext.p_glProgramUniform4uiv)
+            || !(program = ctx_data->glsl_program) || !shader || !gl_info->gl_ops.ext.p_glProgramUniform4uiv)
         return;
+    if (program->ps.merged_mask) /* WINESKIN: see shader_glsl_merged_view() */
+    {
+        unsigned int words[WINED3D_MAX_SAMPLER_ALIASES], sizes[WINED3D_MAX_SAMPLER_ALIASES];
+
+        wined3d_context_gl_merged_layout(context_gl, shader, state, words, sizes, NULL);
+        mask = program->ps.merged_mask;
+        while (mask)
+        {
+            i = wined3d_bit_scan(&mask);
+            memset(data, 0, sizeof(data));
+            data[0] = words[i];
+            data[1] = sizes[i];
+            GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.merged_location[i], 1, data));
+        }
+    }
+    if (!(mask = program->ps.const_mask))
+    {
+        checkGLcall("upload ps constants");
+        return;
+    }
     while (mask)
     {
         i = wined3d_bit_scan(&mask);

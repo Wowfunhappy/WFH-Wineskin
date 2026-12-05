@@ -1610,6 +1610,35 @@ enum wined3d_shader_tex_types
 #define WINED3D_MAX_SAMPLER_ALIASES 32
 /* WINESKIN: the alias of an entry that takes no texture unit: a constant (wined3d_shader_get_sampler_aliases()). */
 #define WINED3D_SAMPLER_ALIAS_CONSTANT 0xfe
+/* WINESKIN: the alias of a buffer view read from the merged buffer texture (wined3d_shader_get_sampler_aliases()). */
+#define WINED3D_SAMPLER_ALIAS_MERGED 0xfd
+
+/* WINESKIN: how an entry read from the merged buffer texture (a GL_R32UI buffer texture holding the words of
+ * every such view of the draw) gives its elements: the layout in the low four bits, and for 16- and 8-bit
+ * components their encoding above (WINED3D_MERGED_UINT...). 32-bit components are their bits. */
+enum wined3d_merged_kind
+{
+    WINED3D_MERGED_NONE,    /* the entry has a texture unit or another entry's */
+    WINED3D_MERGED_EMPTY,   /* no view: every read gives zero */
+    WINED3D_MERGED_WORDS,   /* read as 32-bit words (ld_raw, ld_structured) */
+    WINED3D_MERGED_32X1,
+    WINED3D_MERGED_32X2,
+    WINED3D_MERGED_32X3,
+    WINED3D_MERGED_32X4,
+    WINED3D_MERGED_16X1,
+    WINED3D_MERGED_16X2,
+    WINED3D_MERGED_16X4,
+    WINED3D_MERGED_8X1,
+    WINED3D_MERGED_8X2,
+    WINED3D_MERGED_8X4,
+};
+#define WINED3D_MERGED_LAYOUT_MASK 0x0f
+#define WINED3D_MERGED_UINT  0x00
+#define WINED3D_MERGED_SINT  0x10
+#define WINED3D_MERGED_UNORM 0x20
+#define WINED3D_MERGED_SNORM 0x30
+#define WINED3D_MERGED_FLOAT 0x40 /* 16-bit floats */
+#define WINED3D_MERGED_ENCODING_MASK 0x70
 
 #define WINED3D_MAX_NVFP_TYPED 8 /* WINESKIN: see ps_compile_args.nvfp_typed */
 
@@ -1655,6 +1684,9 @@ struct ps_compile_args
      * when it has its own; 1 + WINED3D_SAMPLER_ALIAS_CONSTANT for one read as
      * a constant); zeroes otherwise. */
     uint8_t sampler_alias[WINED3D_MAX_SAMPLER_ALIASES];
+    /* WINESKIN: for the entries whose alias is WINED3D_SAMPLER_ALIAS_MERGED, how they decode (enum
+     * wined3d_merged_kind); zeroes otherwise. */
+    uint8_t merged_kind[WINED3D_MAX_SAMPLER_ALIASES];
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
     uint16_t pool_padding;
@@ -4789,11 +4821,15 @@ bool wined3d_state_uses_uav_store(const struct wined3d_state *state, const struc
 /* WINESKIN */
 /* WINESKIN: a name for a shader that is the same in every run (frame_dump_gl.c). */
 unsigned int wined3d_shader_byte_code_hash(const struct wined3d_shader *shader);
+void wined3d_shader_resource_view_buffer_range(const struct wined3d_shader_resource_view *view,
+        unsigned int *offset, unsigned int *size) /* WINESKIN */;
 bool wined3d_shader_resource_view_gl_constant(struct wined3d_shader_resource_view *view,
         enum wined3d_data_type data_type, uint32_t value[4]); /* WINESKIN */
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias);
 unsigned int wined3d_sampler_alias_unit(const uint8_t *alias, unsigned int idx);
+uint8_t wined3d_shader_merged_kind(const struct wined3d_shader *shader, const struct wined3d_state *state,
+        unsigned int idx);
 
 bool vshader_get_input(const struct wined3d_shader *shader,
         uint8_t usage_req, uint8_t usage_idx_req, unsigned int *regnum);

@@ -539,6 +539,13 @@ static void get_buffer_view_range(const struct wined3d_buffer *buffer,
     }
 }
 
+/* WINESKIN: the part of its buffer a buffer view sees, in bytes. */
+void wined3d_shader_resource_view_buffer_range(const struct wined3d_shader_resource_view *view,
+        unsigned int *offset, unsigned int *size)
+{
+    get_buffer_view_range(buffer_from_resource(view->resource), &view->desc, view->format, offset, size);
+}
+
 static void create_buffer_view(struct wined3d_gl_view *view, struct wined3d_context *context,
         const struct wined3d_view_desc *desc, struct wined3d_buffer *buffer,
         const struct wined3d_format *view_format)

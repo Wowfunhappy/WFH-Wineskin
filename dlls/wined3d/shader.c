@@ -3520,11 +3520,15 @@ static bool shader_sampler_entry_constant(const struct wined3d_shader *shader, c
  * (wined3d_sampler_alias_unit()). Entries that read one value
  * (shader_sampler_entry_constant()) take none: their alias is
  * WINED3D_SAMPLER_ALIAS_CONSTANT, and the shader reads their value from a
- * uniform. When more than "unit_count" entries are left, the last of them
- * that have an earlier entry of their sampler type share that entry's unit
- * and read its texture. */
-bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
-        unsigned int unit_count, uint8_t *alias)
+ * uniform. Buffer views take one unit between them where that leaves fewer
+ * entries reading another's texture: their alias is
+ * WINED3D_SAMPLER_ALIAS_MERGED, and the shader reads them from one buffer
+ * texture after the units of the entries that own one (see
+ * wined3d_shader_merged_kind()). When more than "unit_count" entries are left,
+ * the last of them that have an earlier entry of their sampler type share that
+ * entry's unit and read its texture. */
+static unsigned int shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
+        unsigned int unit_count, uint8_t *alias, bool merge, uint64_t *wrong_mask, unsigned int *owners)
 {
     enum wined3d_shader_type type = shader->reg_maps.shader_version.type;
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
@@ -3535,9 +3539,6 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
     bool same_type, e_shadow, o_shadow;
     uint64_t wrong = 0;
 
-    if (count <= unit_count || count > WINED3D_MAX_SAMPLER_ALIASES || reg_maps->shader_version.major < 4)
-        return false;
-
     for (i = 0; i < count; ++i)
     {
         e = &reg_maps->sampler_map.entries[i];
@@ -3545,6 +3546,11 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
         if (e->resource_idx >= ARRAY_SIZE(reg_maps->resource_info))
         {
             ++owner_count;
+            continue;
+        }
+        if (merge && wined3d_shader_merged_kind(shader, state, i) != WINED3D_MERGED_NONE)
+        {
+            alias[i] = WINED3D_SAMPLER_ALIAS_MERGED;
             continue;
         }
         if (shader_sampler_entry_constant(shader, state, e))
@@ -3642,17 +3648,133 @@ bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, con
         }
         --owner_count;
     }
-    shader_report_wrong_aliases(shader, count, unit_count, wrong, alias);
-    if (owner_count > unit_count)
+    *wrong_mask = wrong;
+    *owners = owner_count;
+    for (i = 0; wrong; ++i)
+        wrong &= wrong - 1;
+    return i + (owner_count > unit_count ? owner_count - unit_count : 0);
+}
+
+bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
+        unsigned int unit_count, uint8_t *alias)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    unsigned int count = reg_maps->sampler_map.count, wrong, merged_wrong, owners, merged_owners, i, buffers = 0;
+    uint8_t merged[WINED3D_MAX_SAMPLER_ALIASES];
+    uint64_t wrong_mask, merged_mask;
+
+    if (count <= unit_count || count > WINED3D_MAX_SAMPLER_ALIASES || reg_maps->shader_version.major < 4)
+        return false;
+
+    wrong = shader_get_sampler_aliases(shader, state, unit_count, alias, false, &wrong_mask, &owners);
+    if (wrong && unit_count > 1)
+    {
+        for (i = 0; i < count; ++i)
+        {
+            if (wined3d_shader_merged_kind(shader, state, i) != WINED3D_MERGED_NONE)
+                ++buffers;
+        }
+        if (buffers > 1)
+        {
+            merged_wrong = shader_get_sampler_aliases(shader, state, unit_count - 1, merged, true,
+                    &merged_mask, &merged_owners);
+            if (merged_wrong < wrong)
+            {
+                memcpy(alias, merged, count);
+                wrong = merged_wrong;
+                wrong_mask = merged_mask;
+                owners = merged_owners;
+                --unit_count;
+            }
+        }
+    }
+
+    shader_report_wrong_aliases(shader, count, unit_count, wrong_mask, alias);
+    if (owners > unit_count)
     {
         static unsigned int once;
 
         if (!once++)
             FIXME("Shader %p needs %u texture units for samplers of different types; the stage has %u.\n",
-                    shader, owner_count, unit_count);
+                    shader, owners, unit_count);
     }
 
     return true;
+}
+
+/* WINESKIN: how buffer view format "id" decodes from the merged buffer texture's words: a
+ * wined3d_merged_kind, WINED3D_MERGED_NONE for a format it can't decode. */
+static uint8_t merged_kind_from_format(enum wined3d_format_id id)
+{
+    switch (id)
+    {
+        case WINED3DFMT_R32_TYPELESS: case WINED3DFMT_R32_UINT: case WINED3DFMT_R32_SINT: case WINED3DFMT_R32_FLOAT:
+            return WINED3D_MERGED_32X1;
+        case WINED3DFMT_R32G32_TYPELESS: case WINED3DFMT_R32G32_UINT: case WINED3DFMT_R32G32_SINT:
+        case WINED3DFMT_R32G32_FLOAT:
+            return WINED3D_MERGED_32X2;
+        case WINED3DFMT_R32G32B32_TYPELESS: case WINED3DFMT_R32G32B32_UINT: case WINED3DFMT_R32G32B32_SINT:
+        case WINED3DFMT_R32G32B32_FLOAT:
+            return WINED3D_MERGED_32X3;
+        case WINED3DFMT_R32G32B32A32_TYPELESS: case WINED3DFMT_R32G32B32A32_UINT: case WINED3DFMT_R32G32B32A32_SINT:
+        case WINED3DFMT_R32G32B32A32_FLOAT:
+            return WINED3D_MERGED_32X4;
+        case WINED3DFMT_R16_UINT: return WINED3D_MERGED_16X1 | WINED3D_MERGED_UINT;
+        case WINED3DFMT_R16_SINT: return WINED3D_MERGED_16X1 | WINED3D_MERGED_SINT;
+        case WINED3DFMT_R16_UNORM: return WINED3D_MERGED_16X1 | WINED3D_MERGED_UNORM;
+        case WINED3DFMT_R16_SNORM: return WINED3D_MERGED_16X1 | WINED3D_MERGED_SNORM;
+        case WINED3DFMT_R16_FLOAT: return WINED3D_MERGED_16X1 | WINED3D_MERGED_FLOAT;
+        case WINED3DFMT_R16G16_UINT: return WINED3D_MERGED_16X2 | WINED3D_MERGED_UINT;
+        case WINED3DFMT_R16G16_SINT: return WINED3D_MERGED_16X2 | WINED3D_MERGED_SINT;
+        case WINED3DFMT_R16G16_UNORM: return WINED3D_MERGED_16X2 | WINED3D_MERGED_UNORM;
+        case WINED3DFMT_R16G16_SNORM: return WINED3D_MERGED_16X2 | WINED3D_MERGED_SNORM;
+        case WINED3DFMT_R16G16_FLOAT: return WINED3D_MERGED_16X2 | WINED3D_MERGED_FLOAT;
+        case WINED3DFMT_R16G16B16A16_UINT: return WINED3D_MERGED_16X4 | WINED3D_MERGED_UINT;
+        case WINED3DFMT_R16G16B16A16_SINT: return WINED3D_MERGED_16X4 | WINED3D_MERGED_SINT;
+        case WINED3DFMT_R16G16B16A16_UNORM: return WINED3D_MERGED_16X4 | WINED3D_MERGED_UNORM;
+        case WINED3DFMT_R16G16B16A16_SNORM: return WINED3D_MERGED_16X4 | WINED3D_MERGED_SNORM;
+        case WINED3DFMT_R16G16B16A16_FLOAT: return WINED3D_MERGED_16X4 | WINED3D_MERGED_FLOAT;
+        case WINED3DFMT_R8_UINT: return WINED3D_MERGED_8X1 | WINED3D_MERGED_UINT;
+        case WINED3DFMT_R8_SINT: return WINED3D_MERGED_8X1 | WINED3D_MERGED_SINT;
+        case WINED3DFMT_R8_UNORM: return WINED3D_MERGED_8X1 | WINED3D_MERGED_UNORM;
+        case WINED3DFMT_R8_SNORM: return WINED3D_MERGED_8X1 | WINED3D_MERGED_SNORM;
+        case WINED3DFMT_R8G8_UINT: return WINED3D_MERGED_8X2 | WINED3D_MERGED_UINT;
+        case WINED3DFMT_R8G8_SINT: return WINED3D_MERGED_8X2 | WINED3D_MERGED_SINT;
+        case WINED3DFMT_R8G8_UNORM: return WINED3D_MERGED_8X2 | WINED3D_MERGED_UNORM;
+        case WINED3DFMT_R8G8_SNORM: return WINED3D_MERGED_8X2 | WINED3D_MERGED_SNORM;
+        case WINED3DFMT_R8G8B8A8_UINT: return WINED3D_MERGED_8X4 | WINED3D_MERGED_UINT;
+        case WINED3DFMT_R8G8B8A8_SINT: return WINED3D_MERGED_8X4 | WINED3D_MERGED_SINT;
+        case WINED3DFMT_R8G8B8A8_UNORM: return WINED3D_MERGED_8X4 | WINED3D_MERGED_UNORM;
+        case WINED3DFMT_R8G8B8A8_SNORM: return WINED3D_MERGED_8X4 | WINED3D_MERGED_SNORM;
+        default:
+            return WINED3D_MERGED_NONE;
+    }
+}
+
+/* WINESKIN: whether pixel shader sampler map entry "idx" can be read from the merged buffer texture
+ * (wined3d_shader_get_sampler_aliases()), and how: a buffer view the shader reads by words (raw or
+ * structured) or by typed loads of a format whose elements decode from words, or no view at all
+ * (every read gives zero). WINED3D_MERGED_NONE for any other entry. */
+uint8_t wined3d_shader_merged_kind(const struct wined3d_shader *shader, const struct wined3d_state *state,
+        unsigned int idx)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    const struct wined3d_shader_sampler_map_entry *e = &reg_maps->sampler_map.entries[idx];
+    const struct wined3d_shader_resource_info *info;
+    const struct wined3d_shader_resource_view *view;
+
+    if (e->resource_idx >= ARRAY_SIZE(reg_maps->resource_info) || e->sampler_idx != WINED3D_SAMPLER_DEFAULT)
+        return WINED3D_MERGED_NONE;
+    info = &reg_maps->resource_info[e->resource_idx];
+    if (info->type != WINED3D_SHADER_RESOURCE_BUFFER)
+        return WINED3D_MERGED_NONE;
+    if (!(view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][e->resource_idx]))
+        return WINED3D_MERGED_EMPTY;
+    if (view->resource->type != WINED3D_RTYPE_BUFFER)
+        return WINED3D_MERGED_NONE;
+    if ((info->flags & WINED3D_VIEW_BUFFER_RAW) || info->stride)
+        return WINED3D_MERGED_WORDS;
+    return merged_kind_from_format(view->format->id);
 }
 
 /* WINESKIN: the stage's texture unit of sampler map entry "idx", which owns

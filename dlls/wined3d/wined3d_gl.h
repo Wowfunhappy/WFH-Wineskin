@@ -926,6 +926,19 @@ struct wined3d_context_gl
     SIZE_T nvfp_query_free_size;
     unsigned int nvfp_query_free_count;
     GLuint nvfp_query_zero_bo, nvfp_query_read_bo;
+    /* WINESKIN: the merged buffer texture (wined3d_context_gl_bind_merged_buffer()): a GL buffer of "size" bytes,
+     * the GL_R32UI buffer texture on it, and what each member was copied from. */
+    struct
+    {
+        GLuint bo, texture;
+        unsigned int size;
+        struct
+        {
+            GLuint source;
+            unsigned int offset, size, dst;
+            uint32_t serial;
+        } members[WINED3D_MAX_SAMPLER_ALIASES];
+    } merged;
     /* WINESKIN: the draw's geometry shader has a function (ps_compile_args.primitive_id). */
     bool ps_gs_function;
     /* WINESKIN: the draw's geometry shader clamps the depth bias (wined3d_state_depth_bias_gs()). */
@@ -1889,6 +1902,8 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
         unsigned int idx, UINT64 va, UINT64 size, unsigned int w);
 void wined3d_glsl_copy_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int dst, unsigned int src);
 void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, const struct wined3d_state *state); /* WINESKIN */
+bool wined3d_context_gl_merged_layout(const struct wined3d_context_gl *context_gl, const struct wined3d_shader *shader,
+        const struct wined3d_state *state, unsigned int *words, unsigned int *sizes, unsigned int *total) /* WINESKIN */;
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
 bool wined3d_glsl_nvfp_program_active(struct wined3d_context_gl *context_gl);
 void wined3d_glsl_nvfp_texture_views(struct wined3d_context_gl *context_gl, enum wined3d_shader_type type,

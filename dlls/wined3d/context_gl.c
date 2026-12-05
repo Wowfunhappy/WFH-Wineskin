@@ -1452,6 +1452,11 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
         }
         GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_zero_bo));
         GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_read_bo));
+        if (context_gl->merged.bo) /* WINESKIN: see wined3d_context_gl_bind_merged_buffer() */
+        {
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->merged.bo));
+            gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->merged.texture);
+        }
         if (context_gl->upload_pbo) /* WINESKIN */
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->upload_pbo));
         if (context_gl->upload_staging) /* WINESKIN */
@@ -4099,6 +4104,9 @@ void context_state_drawbuf(struct wined3d_context *context, const struct wined3d
     }
 }
 
+static void wined3d_context_gl_bind_merged_buffer(struct wined3d_context_gl *context_gl,
+        const struct wined3d_shader *shader, const struct wined3d_state *state, unsigned int unit);
+
 static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state, enum wined3d_shader_type shader_type)
 {
@@ -4245,6 +4253,129 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 GL_EXTCALL(glBindSampler(bind_idx, 0));
         }
     }
+
+    /* WINESKIN: the merged buffer texture takes the unit after those of the entries that own one. */
+    if (aliased && (bind_idx = wined3d_sampler_alias_unit(alias, shader_sampler_count)) < unit_count)
+    {
+        for (i = 0; i < shader_sampler_count; ++i)
+        {
+            if (alias[i] == WINED3D_SAMPLER_ALIAS_MERGED)
+                break;
+        }
+        if (i < shader_sampler_count)
+        {
+            bind_idx += base;
+            if (tex_unit_map)
+                bind_idx = tex_unit_map[bind_idx];
+            wined3d_context_gl_bind_merged_buffer(context_gl, shader, state, bind_idx);
+        }
+    }
+}
+
+/* WINESKIN: where each pixel shader sampler map entry read from the merged buffer texture (alias
+ * WINED3D_SAMPLER_ALIAS_MERGED, see shader_glsl_merged_view()) has its view's contents there: from word
+ * words[i], sizes[i] bytes (zero without a view or a buffer object), each member starting on 16 bytes; *total is the texture's
+ * size in bytes. Returns whether the draw has such entries. */
+bool wined3d_context_gl_merged_layout(const struct wined3d_context_gl *context_gl, const struct wined3d_shader *shader,
+        const struct wined3d_state *state, unsigned int *words, unsigned int *sizes, unsigned int *total)
+{
+    unsigned int base, count, i, offset, size, end = 0;
+    uint8_t alias[WINED3D_MAX_SAMPLER_ALIASES];
+    struct wined3d_shader_resource_view *view;
+    bool any = false;
+
+    wined3d_gl_limits_get_texture_unit_range(&context_gl->gl_info->limits, WINED3D_SHADER_TYPE_PIXEL, &base, &count);
+    if (!shader || !wined3d_shader_get_sampler_aliases(shader, state, count, alias))
+        return false;
+    for (i = 0; i < shader->reg_maps.sampler_map.count; ++i)
+    {
+        words[i] = sizes[i] = 0;
+        if (alias[i] != WINED3D_SAMPLER_ALIAS_MERGED)
+            continue;
+        any = true;
+        words[i] = end / 4;
+        view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][shader->reg_maps.sampler_map.entries[i].resource_idx];
+        if (!view || view->resource->type != WINED3D_RTYPE_BUFFER || !buffer_from_resource(view->resource)->buffer_object)
+            continue;
+        wined3d_shader_resource_view_buffer_range(view, &offset, &size);
+        if (offset > view->resource->size || size > view->resource->size - offset)
+            size = offset < view->resource->size ? view->resource->size - offset : 0;
+        sizes[i] = size;
+        end += (size + 15) & ~15u;
+    }
+    if (total)
+        *total = end;
+    return any;
+}
+
+/* WINESKIN: puts the contents of the draw's buffer views read from the merged buffer texture into that texture
+ * and binds it to "unit" (wined3d_context_gl_merged_layout()). Each member is copied on the GPU, again only
+ * when its buffer's contents, or where it comes from, changed. Context activation is done by the caller. */
+static void wined3d_context_gl_bind_merged_buffer(struct wined3d_context_gl *context_gl,
+        const struct wined3d_shader *shader, const struct wined3d_state *state, unsigned int unit)
+{
+    unsigned int words[WINED3D_MAX_SAMPLER_ALIASES], sizes[WINED3D_MAX_SAMPLER_ALIASES], total, i, offset, size;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_shader_resource_view *view;
+    struct wined3d_buffer *buffer;
+    struct wined3d_bo_gl *bo_gl;
+    bool fresh = false;
+
+    if (!wined3d_context_gl_merged_layout(context_gl, shader, state, words, sizes, &total))
+        return;
+    /* The texture is bound on its own unit, also to attach the buffer: binding it replaces what the unit had. */
+    wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+    if (!context_gl->merged.bo)
+    {
+        GL_EXTCALL(glGenBuffers(1, &context_gl->merged.bo));
+        gl_info->gl_ops.gl.p_glGenTextures(1, &context_gl->merged.texture);
+    }
+    if (total > context_gl->merged.size || !context_gl->merged.size)
+    {
+        context_gl->merged.size = max(max(total, 16u), context_gl->merged.size * 2);
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, context_gl->merged.bo);
+        GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, context_gl->merged.size, NULL, GL_STREAM_COPY));
+        wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, context_gl->merged.texture);
+        GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, context_gl->merged.bo));
+        fresh = true;
+    }
+
+    for (i = 0; i < shader->reg_maps.sampler_map.count; ++i)
+    {
+        if (!sizes[i])
+            continue;
+        view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][shader->reg_maps.sampler_map.entries[i].resource_idx];
+        buffer = buffer_from_resource(view->resource);
+        if (!buffer->buffer_object)
+            continue;
+        bo_gl = wined3d_bo_gl(buffer->buffer_object);
+        wined3d_shader_resource_view_buffer_range(view, &offset, &size);
+        offset += bo_gl->b.buffer_offset;
+        size = sizes[i];
+        if (!fresh && context_gl->merged.members[i].source == bo_gl->id
+                && context_gl->merged.members[i].offset == offset && context_gl->merged.members[i].size == size
+                && context_gl->merged.members[i].dst == words[i] * 4
+                && context_gl->merged.members[i].serial == bo_gl->b.content_serial)
+            continue;
+        wined3d_context_gl_order_nvfp_bo(context_gl, bo_gl);
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, bo_gl->id);
+        wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, context_gl->merged.bo);
+        GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, words[i] * 4, size));
+        wined3d_context_gl_reference_bo(context_gl, bo_gl);
+        context_gl->merged.members[i].source = bo_gl->id;
+        context_gl->merged.members[i].offset = offset;
+        context_gl->merged.members[i].size = size;
+        context_gl->merged.members[i].dst = words[i] * 4;
+        context_gl->merged.members[i].serial = bo_gl->b.content_serial;
+    }
+    checkGLcall("merged buffer texture");
+
+    wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, context_gl->merged.texture);
+    if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+        GL_EXTCALL(glBindSampler(unit, 0));
+    if (unit < ARRAY_SIZE(context_gl->unit_bindings))
+        context_gl->unit_bindings[unit].view = NULL;
 }
 
 static void wined3d_context_gl_bind_unordered_access_views(struct wined3d_context_gl *context_gl,
