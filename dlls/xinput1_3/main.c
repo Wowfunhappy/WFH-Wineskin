@@ -65,6 +65,10 @@ struct xinput_controller
     /* WINESKIN: an 8BitDo pad in D-input mode: sticks as sony_layout, digital triggers as buttons 9 and 10,
        8BitDo's button order (B, A, -, X, Y, -, L, R, ZL, ZR, Select, Start, Home, L3, R3) */
     BOOL eightbitdo_layout;
+    /* WINESKIN: Microsoft's pad as macOS presents it (the 360Controller driver's layout, which other drivers and
+       mappers of 045e devices follow): A, B, X, Y, LB, RB, LS, RS, Start, Back, Guide, the D-pad as buttons 12 to
+       15 (up, down, left, right), no hat switch; triggers on Z/Rz as in the default layout */
+    BOOL mac360_layout;
 
     struct
     {
@@ -141,6 +145,30 @@ static BOOL is_sony_layout_path(const WCHAR *path)
     if (!(id = wcsstr(upper, L"VID_054C&PID_"))) return FALSE;
     pid = wcstoul(id + 13, NULL, 16);
     return pid == 0x05c4 || pid == 0x09cc || pid == 0x0ba0 || pid == 0x0ce6 || pid == 0x0df2;
+}
+
+/* WINESKIN: see mac360_layout */
+static BOOL is_mac360_layout(const WCHAR *path, PHIDP_PREPARSED_DATA preparsed)
+{
+    USHORT i, hat_count = 1, button_count;
+    HIDP_BUTTON_CAPS buttons[32];
+    WCHAR upper[MAX_PATH];
+    HIDP_VALUE_CAPS hat;
+    USAGE max_usage = 0;
+
+    lstrcpynW(upper, path, MAX_PATH);
+    wcsupr(upper);
+    if (!wcsstr(upper, L"VID_045E&")) return FALSE;
+    if (HidP_GetSpecificValueCaps(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, &hat,
+            &hat_count, preparsed) == HIDP_STATUS_SUCCESS && hat_count)
+        return FALSE;
+    button_count = ARRAY_SIZE(buttons);
+    if (HidP_GetSpecificButtonCaps(HidP_Input, HID_USAGE_PAGE_BUTTON, 0, 0, buttons, &button_count, preparsed)
+            != HIDP_STATUS_SUCCESS)
+        return FALSE;
+    for (i = 0; i < button_count; i++)
+        max_usage = max(max_usage, buttons[i].IsRange ? buttons[i].Range.UsageMax : buttons[i].NotRange.Usage);
+    return max_usage == 15;
 }
 
 static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)
@@ -407,6 +435,8 @@ static BOOL controller_init(struct xinput_controller *controller, PHIDP_PREPARSE
         wcsupr(upper);
         if (wcsstr(upper, L"VID_2DC8&")) controller->sony_layout = controller->eightbitdo_layout = TRUE;
     }
+    controller->mac360_layout = is_mac360_layout(device_path, preparsed); /* WINESKIN */
+    if (controller->mac360_layout) TRACE("%s has the macOS Xbox 360 layout\n", debugstr_w(device_path));
     if (!(controller->hid.feature_report_buf = calloc(1, controller->hid.caps.FeatureReportByteLength))) goto failed;
     if (!controller_check_caps(controller, device, preparsed)) goto failed;
 
@@ -685,7 +715,17 @@ static void read_controller_state(struct xinput_controller *controller)
            below (L2/R2 are the triggers) */
         static const BYTE sony_buttons[] = {0, 3, 1, 2, 4, 5, 6, 0, 0, 7, 8, 9, 10};
         static const BYTE eightbitdo_buttons[] = {0, 2, 1, 0, 4, 3, 0, 5, 6, 0, 0, 7, 8, 0, 9, 10};
-        if (controller->eightbitdo_layout)
+        /* WINESKIN: A, B, X, Y, LB, RB, LS, RS, Start, Back (see mac360_layout) */
+        static const BYTE mac360_buttons[] = {0, 1, 2, 3, 4, 5, 6, 9, 10, 8, 7};
+        static const WORD mac360_dpad[] = {XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_DOWN,
+                XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT};
+        if (controller->mac360_layout)
+        {
+            if (buttons[i] == 11) state.Gamepad.wButtons |= XINPUT_GAMEPAD_GUIDE;
+            if (buttons[i] >= 12 && buttons[i] <= 15) state.Gamepad.wButtons |= mac360_dpad[buttons[i] - 12];
+            buttons[i] = buttons[i] < ARRAY_SIZE(mac360_buttons) ? mac360_buttons[buttons[i]] : 0;
+        }
+        else if (controller->eightbitdo_layout)
         {
             if (buttons[i] == 9) lt_pressed = TRUE;
             if (buttons[i] == 10) rt_pressed = TRUE;

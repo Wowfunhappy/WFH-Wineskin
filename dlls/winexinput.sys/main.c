@@ -164,6 +164,10 @@ struct func_device
        buttons 9 and 10, 8BitDo's button order */
     BOOL sony_layout;
     BOOL eightbitdo_layout;
+    /* WINESKIN: Microsoft's pad as macOS presents it (the 360Controller driver's layout, which other drivers and
+       mappers of 045e devices follow): A, B, X, Y, LB, RB, LS, RS, Start, Back, Guide, the D-pad as buttons 12 to
+       15 (up, down, left, right), no hat switch */
+    BOOL mac360_layout;
 
     /* everything below requires holding the cs */
     CRITICAL_SECTION cs;
@@ -200,6 +204,7 @@ static void translate_report_to_xinput_state(struct func_device *fdo)
 {
     ULONG lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, hat = 0;
     BOOL lt_pressed = FALSE, rt_pressed = FALSE; /* WINESKIN: see eightbitdo_layout */
+    unsigned int dpad = 0; /* WINESKIN: see mac360_layout */
     PHIDP_PREPARSED_DATA preparsed;
     USAGE usages[16];
     NTSTATUS status;
@@ -249,9 +254,17 @@ static void translate_report_to_xinput_state(struct func_device *fdo)
         static const BYTE sony_to_xinput[] = {0, 3, 1, 2, 4, 5, 6, 0, 0, 7, 8, 9, 10};
         /* B, A, -, X, Y, -, L, R, ZL, ZR, Select, Start, Home, L3, R3 */
         static const BYTE eightbitdo_to_xinput[] = {0, 2, 1, 0, 4, 3, 0, 5, 6, 0, 0, 7, 8, 0, 9, 10};
+        /* A, B, X, Y, LB, RB, LS, RS, Start, Back (see mac360_layout) */
+        static const BYTE mac360_to_xinput[] = {0, 1, 2, 3, 4, 5, 6, 9, 10, 8, 7};
         USAGE usage = usages[i];
 
-        if (fdo->eightbitdo_layout)
+        if (fdo->mac360_layout) /* WINESKIN */
+        {
+            if (usage >= 12 && usage <= 15) dpad |= 1u << (usage - 12);
+            if (usage < 1 || usage > 10) continue;
+            usage = mac360_to_xinput[usage];
+        }
+        else if (fdo->eightbitdo_layout)
         {
             if (usage == 9) lt_pressed = TRUE;
             if (usage == 10) rt_pressed = TRUE;
@@ -265,6 +278,11 @@ static void translate_report_to_xinput_state(struct func_device *fdo)
         }
         if (usage < 1 || usage > 10) continue;
         fdo->xinput_state.buttons |= (1 << (usage - 1));
+    }
+    if (fdo->mac360_layout) /* WINESKIN: up, down, left and right buttons to the hat's 1 (up) to 8, clockwise */
+    {
+        static const BYTE dpad_to_hat[16] = {0, 1, 5, 0, 7, 8, 6, 7, 3, 2, 4, 3, 0, 1, 5, 0};
+        fdo->xinput_state.buttons |= dpad_to_hat[dpad] << 10;
     }
     fdo->xinput_state.lx_axis = scale_value(lx, &fdo->lx_caps, 0, 65535);
     fdo->xinput_state.ly_axis = 65535 - scale_value(ly, &fdo->ly_caps, 0, 65535);
@@ -736,6 +754,16 @@ static NTSTATUS initialize_device(DEVICE_OBJECT *device)
     free(button_caps);
     if (status != HIDP_STATUS_SUCCESS) return status;
     if (button_count < 10) WARN("only %u buttons found\n", button_count);
+    /* WINESKIN: see mac360_layout */
+    if (!wcsnicmp(fdo->base.device_id, L"WINEXINPUT\\VID_045E&", 20) && button_count == 15)
+    {
+        HIDP_VALUE_CAPS hat;
+        USHORT hat_count = 1;
+
+        fdo->mac360_layout = HidP_GetSpecificValueCaps(HidP_Input, HID_USAGE_PAGE_GENERIC, 0,
+                HID_USAGE_GENERIC_HATSWITCH, &hat, &hat_count, preparsed) != HIDP_STATUS_SUCCESS || !hat_count;
+        if (fdo->mac360_layout) TRACE("%s has the macOS Xbox 360 layout\n", debugstr_w(fdo->base.device_id));
+    }
 
     if (!(value_caps = malloc(sizeof(*value_caps) * caps.NumberInputValueCaps))) return STATUS_NO_MEMORY;
     status = HidP_GetValueCaps(HidP_Input, value_caps, &caps.NumberInputValueCaps, preparsed);
