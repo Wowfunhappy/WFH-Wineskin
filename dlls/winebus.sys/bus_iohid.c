@@ -56,6 +56,7 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/usb/IOUSBLib.h>
+#include <ForceFeedback/ForceFeedback.h>
 #undef ULONG
 #undef E_INVALIDARG
 #undef E_OUTOFMEMORY
@@ -85,6 +86,7 @@
 #endif /* __APPLE__ */
 
 #include <pthread.h>
+#include <dlfcn.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -93,6 +95,7 @@
 #include "winioctl.h"
 #include "ddk/wdm.h"
 #include "ddk/hidtypes.h"
+#include "hidusage.h"
 #include "wine/debug.h"
 
 #include "unix_private.h"
@@ -136,6 +139,15 @@ struct iohid_device
     struct unix_device unix_device;
     IOHIDDeviceRef device;
     uint8_t *buffer;
+    /* WINESKIN: rumble through macOS's force feedback interface (see iohid_haptics_descriptor()): the device and
+       its one effect, the kind of effect it plays, the report ID of the haptics reports added to the descriptor (0
+       for none), whether the device's own reports got report ID 1, and the input report with that ID */
+    FFDeviceObjectReference ff_device;
+    FFEffectObjectReference ff_effect;
+    enum { FF_KIND_NONE, FF_KIND_CUSTOM, FF_KIND_CONSTANT, FF_KIND_SINE } ff_kind;
+    BYTE haptics_report;
+    BOOL report_id_added;
+    uint8_t *id_buffer;
 };
 
 static inline struct iohid_device *impl_from_unix_device(struct unix_device *iface)
@@ -168,16 +180,194 @@ static DWORD CFNumberToDWORD(CFNumberRef num)
     return dwNum;
 }
 
+/* WINESKIN: rumble through macOS's force feedback interface (ForceFeedback.framework, loaded when first needed).
+ * A game's rumble (XInput, which reads the haptics collections hid_device_add_haptics() describes) reaches a pad of
+ * this bus as the device's own report descriptor with those collections added (rumble and buzz: the pad's low and
+ * high frequency motors) and output reports that winebus answers itself, with a force feedback effect on the pad:
+ * where the device's force feedback plug-in plays custom forces on two axes, one of two channels, the first the low
+ * frequency motor's level and the second the high frequency one's (the axes' order of the Xbox 360 pads' plug-ins
+ * on macOS); otherwise a constant force, or a sine, of the greater level. The effect plays until the levels
+ * change, as XInput's do. A descriptor without report IDs gets ID 1 for the device's own reports, which winebus
+ * adds to their input reports and takes off the reports it sends to the device. */
+static struct
+{
+    BOOL loaded;
+    HRESULT (*FFIsForceFeedback)(io_service_t);
+    HRESULT (*FFCreateDevice)(io_service_t, FFDeviceObjectReference *);
+    HRESULT (*FFReleaseDevice)(FFDeviceObjectReference);
+    HRESULT (*FFDeviceGetForceFeedbackCapabilities)(FFDeviceObjectReference, FFCAPABILITIES *);
+    HRESULT (*FFDeviceSendForceFeedbackCommand)(FFDeviceObjectReference, FFCommandFlag);
+    HRESULT (*FFDeviceCreateEffect)(FFDeviceObjectReference, CFUUIDRef, FFEFFECT *, FFEffectObjectReference *);
+    HRESULT (*FFDeviceReleaseEffect)(FFDeviceObjectReference, FFEffectObjectReference);
+    HRESULT (*FFEffectSetParameters)(FFEffectObjectReference, FFEFFECT *, FFEffectParameterFlag);
+    HRESULT (*FFEffectStart)(FFEffectObjectReference, UInt32, FFEffectStartFlag);
+    HRESULT (*FFEffectStop)(FFEffectObjectReference);
+} ff;
+
+static BOOL load_force_feedback(void)
+{
+    static BOOL tried;
+    void *lib;
+
+    if (tried) return ff.loaded;
+    tried = TRUE;
+    if (!(lib = dlopen("/System/Library/Frameworks/ForceFeedback.framework/ForceFeedback", RTLD_NOW)))
+    {
+        WARN("No ForceFeedback.framework: %s\n", dlerror());
+        return FALSE;
+    }
+#define LOAD_FUNC(f) if (!(ff.f = dlsym(lib, #f))) { WARN("No " #f "\n"); return FALSE; }
+    LOAD_FUNC(FFIsForceFeedback)
+    LOAD_FUNC(FFCreateDevice)
+    LOAD_FUNC(FFReleaseDevice)
+    LOAD_FUNC(FFDeviceGetForceFeedbackCapabilities)
+    LOAD_FUNC(FFDeviceSendForceFeedbackCommand)
+    LOAD_FUNC(FFDeviceCreateEffect)
+    LOAD_FUNC(FFDeviceReleaseEffect)
+    LOAD_FUNC(FFEffectSetParameters)
+    LOAD_FUNC(FFEffectStart)
+    LOAD_FUNC(FFEffectStop)
+#undef LOAD_FUNC
+    return (ff.loaded = TRUE);
+}
+
+/* Opens the device's force feedback interface, if it has one, and picks the effect that plays its rumble. */
+static void iohid_open_force_feedback(struct iohid_device *impl)
+{
+    io_service_t service = IOHIDDeviceGetService(impl->device);
+    FFCAPABILITIES caps;
+    HRESULT hr;
+
+    if (!service || !load_force_feedback() || ff.FFIsForceFeedback(service) != FF_OK) return;
+    if ((hr = ff.FFCreateDevice(service, &impl->ff_device)) != FF_OK)
+    {
+        WARN("FFCreateDevice failed, hr %#x\n", (int)hr);
+        impl->ff_device = NULL;
+        return;
+    }
+    memset(&caps, 0, sizeof(caps));
+    if ((hr = ff.FFDeviceGetForceFeedbackCapabilities(impl->ff_device, &caps)) != FF_OK)
+        WARN("FFDeviceGetForceFeedbackCapabilities failed, hr %#x\n", (int)hr);
+    if ((caps.supportedEffects & FFCAP_ET_CUSTOMFORCE) && caps.numFfAxes >= 2) impl->ff_kind = FF_KIND_CUSTOM;
+    else if (caps.supportedEffects & FFCAP_ET_CONSTANTFORCE) impl->ff_kind = FF_KIND_CONSTANT;
+    else if (caps.supportedEffects & FFCAP_ET_SINE) impl->ff_kind = FF_KIND_SINE;
+    if (impl->ff_kind == FF_KIND_NONE)
+    {
+        WARN("device %p plays no force feedback effect for rumble (effects %#x)\n", impl->device, (int)caps.supportedEffects);
+        ff.FFReleaseDevice(impl->ff_device);
+        impl->ff_device = NULL;
+        return;
+    }
+    ff.FFDeviceSendForceFeedbackCommand(impl->ff_device, FFSFFC_SETACTUATORSON);
+    TRACE("device %p rumbles with %s effects (%u axes)\n", impl->device,
+          impl->ff_kind == FF_KIND_CUSTOM ? "custom" : impl->ff_kind == FF_KIND_CONSTANT ? "constant" : "sine",
+          (int)caps.numFfAxes);
+}
+
+/* Plays the pad's motors at "low" and "high" (0 to 0xffff) until they change. */
+static NTSTATUS iohid_rumble(struct iohid_device *impl, UINT low, UINT high)
+{
+    /* the force feedback interface's own types (UInt32 is unsigned long in a 32-bit build) */
+    UInt32 axes[2] = {FFJOFS_X, FFJOFS_Y};
+    SInt32 direction[2] = {1, 0}, levels[2];
+    FFCUSTOMFORCE custom;
+    FFCONSTANTFORCE constant;
+    FFPERIODIC periodic;
+    FFEFFECT effect;
+    CFUUIDRef type;
+    HRESULT hr;
+
+    if (!impl->ff_device) return STATUS_NOT_SUPPORTED;
+    if (!low && !high)
+    {
+        if (impl->ff_effect) ff.FFEffectStop(impl->ff_effect);
+        return STATUS_SUCCESS;
+    }
+    levels[0] = (SInt32)((low * 10000ull + 32767) / 65535);
+    levels[1] = (SInt32)((high * 10000ull + 32767) / 65535);
+
+    memset(&effect, 0, sizeof(effect));
+    effect.dwSize = sizeof(effect);
+    effect.dwFlags = FFEFF_CARTESIAN | FFEFF_OBJECTOFFSETS;
+    effect.dwDuration = FF_INFINITE;
+    effect.dwGain = FF_FFNOMINALMAX;
+    effect.dwTriggerButton = FFEB_NOTRIGGER;
+    effect.cAxes = impl->ff_kind == FF_KIND_CUSTOM ? 2 : 1;
+    effect.rgdwAxes = axes;
+    effect.rglDirection = direction;
+    switch (impl->ff_kind)
+    {
+    case FF_KIND_CUSTOM:
+        custom.cChannels = 2;
+        custom.dwSamplePeriod = 10000; /* microseconds */
+        custom.cSamples = 2;
+        custom.rglForceData = levels;
+        effect.cbTypeSpecificParams = sizeof(custom);
+        effect.lpvTypeSpecificParams = &custom;
+        type = kFFEffectType_CustomForce_ID;
+        break;
+    case FF_KIND_CONSTANT:
+        constant.lMagnitude = max(levels[0], levels[1]);
+        effect.cbTypeSpecificParams = sizeof(constant);
+        effect.lpvTypeSpecificParams = &constant;
+        type = kFFEffectType_ConstantForce_ID;
+        break;
+    default:
+        periodic.dwMagnitude = max(levels[0], levels[1]);
+        periodic.lOffset = 0;
+        periodic.dwPhase = 0;
+        periodic.dwPeriod = 20000; /* microseconds */
+        effect.cbTypeSpecificParams = sizeof(periodic);
+        effect.lpvTypeSpecificParams = &periodic;
+        type = kFFEffectType_Sine_ID;
+        break;
+    }
+
+    if (!impl->ff_effect)
+    {
+        if ((hr = ff.FFDeviceCreateEffect(impl->ff_device, type, &effect, &impl->ff_effect)) != FF_OK)
+        {
+            WARN("FFDeviceCreateEffect failed, hr %#x\n", (int)hr);
+            impl->ff_effect = NULL;
+            return STATUS_UNSUCCESSFUL;
+        }
+        hr = ff.FFEffectStart(impl->ff_effect, 1, 0);
+    }
+    else hr = ff.FFEffectSetParameters(impl->ff_effect, &effect, FFEP_TYPESPECIFICPARAMS | FFEP_START);
+    if (hr != FF_OK)
+    {
+        WARN("starting the rumble effect failed, hr %#x\n", (int)hr);
+        return STATUS_UNSUCCESSFUL;
+    }
+    return STATUS_SUCCESS;
+}
+
 static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
         IOReturn result, void *sender, IOHIDReportType type,
         uint32_t reportID, uint8_t *report, CFIndex report_length)
 {
     struct unix_device *iface = (struct unix_device *)context;
+    struct iohid_device *impl = impl_from_unix_device(iface);
+
+    if (impl->report_id_added && impl->id_buffer) /* WINESKIN: see iohid_rumble() */
+    {
+        impl->id_buffer[0] = 1;
+        memcpy(impl->id_buffer + 1, report, report_length);
+        report = impl->id_buffer;
+        ++report_length;
+    }
     bus_event_queue_input_report(&event_queue, iface, report, report_length);
 }
 
 static void iohid_device_destroy(struct unix_device *iface)
 {
+    struct iohid_device *impl = impl_from_unix_device(iface); /* WINESKIN: see iohid_rumble() */
+
+    if (impl->ff_effect) ff.FFDeviceReleaseEffect(impl->ff_device, impl->ff_effect);
+    if (impl->ff_device) ff.FFReleaseDevice(impl->ff_device);
+    impl->ff_effect = NULL;
+    impl->ff_device = NULL;
+    free(impl->id_buffer);
 }
 
 static NTSTATUS iohid_device_start(struct unix_device *iface)
@@ -189,6 +379,7 @@ static NTSTATUS iohid_device_start(struct unix_device *iface)
     num = IOHIDDeviceGetProperty(impl->device, CFSTR(kIOHIDMaxInputReportSizeKey));
     length = CFNumberToDWORD(num);
     impl->buffer = malloc(length);
+    impl->id_buffer = malloc(length + 1); /* WINESKIN: see iohid_rumble() */
 
     IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, length, handle_IOHIDDeviceIOHIDReportCallback, iface);
     return STATUS_SUCCESS;
@@ -205,6 +396,145 @@ static void iohid_device_stop(struct unix_device *iface)
     pthread_mutex_unlock(&iohid_cs);
 }
 
+#include "psh_hid_macros.h"
+
+#pragma pack(push,1)
+struct iohid_haptics_feature
+{
+    WORD waveform;
+    WORD duration;
+    UINT cutoff_time_ms;
+};
+struct iohid_haptics_features
+{
+    struct iohid_haptics_feature rumble;
+    struct iohid_haptics_feature buzz;
+};
+struct iohid_haptics_intensity
+{
+    UINT16 rumble_intensity;
+    UINT16 buzz_intensity;
+};
+#pragma pack(pop)
+
+/* WINESKIN: the device's report descriptor with the haptics collections of iohid_rumble() added at the end of its
+ * first application collection (rumble, then buzz, as hid_device_add_haptics() describes them), in "buffer" if
+ * it holds "length" bytes; its length, or 0 when the descriptor can't take them. Sets haptics_report and
+ * report_id_added. */
+static UINT iohid_haptics_descriptor(struct iohid_device *impl, const BYTE *src, UINT src_len, BYTE *buffer, UINT length)
+{
+    UINT i = 0, size, depth = 0, top_level = 0, app_start = 0, app_end = 0, max_id = 0, out_len, pos;
+    BYTE id;
+
+    while (i < src_len)
+    {
+        BYTE prefix = src[i];
+        UINT data = 0, j;
+
+        if (prefix == 0xfe) /* long item */
+        {
+            if (i + 2 >= src_len) return 0;
+            i += 3 + src[i + 1];
+            continue;
+        }
+        size = (prefix & 3) == 3 ? 4 : prefix & 3;
+        if (i + 1 + size > src_len) return 0;
+        for (j = 0; j < size; j++) data |= src[i + 1 + j] << (8 * j);
+        switch (prefix & 0xfc)
+        {
+        case 0xa0: /* Collection */
+            if (!depth++)
+            {
+                ++top_level;
+                if (!app_start && data == 1 /* Application */) app_start = i + 1 + size;
+            }
+            break;
+        case 0xc0: /* End Collection */
+            if (!depth) return 0;
+            if (!--depth && app_start && !app_end) app_end = i;
+            break;
+        case 0x84: /* Report ID */
+            max_id = max(max_id, data);
+            break;
+        }
+        i += 1 + size;
+    }
+    if (!app_start || !app_end || depth || max_id >= 255 || (!max_id && top_level > 1)) return 0;
+
+    impl->report_id_added = !max_id;
+    impl->haptics_report = id = impl->report_id_added ? 2 : max_id + 1;
+    {
+        const BYTE haptics[] =
+        {
+            LOGICAL_MINIMUM(1, 0),
+            LOGICAL_MAXIMUM(4, 0x0000ffff),
+            PHYSICAL_MINIMUM(1, 0),
+            PHYSICAL_MAXIMUM(1, 0),
+            UNIT(1, 0),
+            UNIT_EXPONENT(1, 0),
+#define HAPTICS_COLLECTION \
+            USAGE_PAGE(2, HID_USAGE_PAGE_HAPTICS), \
+            USAGE(1, HID_USAGE_HAPTICS_SIMPLE_CONTROLLER), \
+            COLLECTION(1, Logical), \
+                REPORT_ID(1, id), \
+                USAGE(1, HID_USAGE_HAPTICS_WAVEFORM_LIST), \
+                COLLECTION(1, NamedArray), \
+                    USAGE(4, (HID_USAGE_PAGE_ORDINAL<<16)|3), \
+                    REPORT_SIZE(1, 16), \
+                    REPORT_COUNT(1, 1), \
+                    FEATURE(1, Data|Var|Abs|Null), \
+                END_COLLECTION, \
+                USAGE(1, HID_USAGE_HAPTICS_DURATION_LIST), \
+                COLLECTION(1, NamedArray), \
+                    USAGE(4, (HID_USAGE_PAGE_ORDINAL<<16)|3), \
+                    REPORT_SIZE(1, 16), \
+                    REPORT_COUNT(1, 1), \
+                    FEATURE(1, Data|Var|Abs|Null), \
+                END_COLLECTION, \
+                USAGE(1, HID_USAGE_HAPTICS_WAVEFORM_CUTOFF_TIME), \
+                UNIT(2, 0x1001), \
+                UNIT_EXPONENT(1, -3), \
+                LOGICAL_MINIMUM(4, 0x00000000), \
+                LOGICAL_MAXIMUM(4, 0x7fffffff), \
+                REPORT_SIZE(1, 32), \
+                REPORT_COUNT(1, 1), \
+                FEATURE(1, Data|Var|Abs), \
+                UNIT(1, 0), \
+                UNIT_EXPONENT(1, 0), \
+                USAGE(1, HID_USAGE_HAPTICS_INTENSITY), \
+                LOGICAL_MINIMUM(4, 0x00000000), \
+                LOGICAL_MAXIMUM(4, 0x0000ffff), \
+                REPORT_SIZE(1, 16), \
+                REPORT_COUNT(1, 1), \
+                OUTPUT(1, Data|Var|Abs), \
+            END_COLLECTION
+            HAPTICS_COLLECTION,
+            HAPTICS_COLLECTION,
+#undef HAPTICS_COLLECTION
+        };
+        const BYTE report_id_1[] = {REPORT_ID(1, 1)};
+
+        out_len = src_len + sizeof(haptics) + (impl->report_id_added ? sizeof(report_id_1) : 0);
+        if (length < out_len) return out_len;
+        pos = 0;
+        memcpy(buffer, src, app_start);
+        pos = app_start;
+        if (impl->report_id_added)
+        {
+            memcpy(buffer + pos, report_id_1, sizeof(report_id_1));
+            pos += sizeof(report_id_1);
+        }
+        memcpy(buffer + pos, src + app_start, app_end - app_start);
+        pos += app_end - app_start;
+        memcpy(buffer + pos, haptics, sizeof(haptics));
+        pos += sizeof(haptics);
+        memcpy(buffer + pos, src + app_end, src_len - app_end);
+        return out_len;
+    }
+}
+
+#include "pop_hid_macros.h"
+
 static NTSTATUS iohid_device_get_report_descriptor(struct unix_device *iface, BYTE *buffer,
                                                    UINT length, UINT *out_length)
 {
@@ -213,11 +543,15 @@ static NTSTATUS iohid_device_get_report_descriptor(struct unix_device *iface, BY
     int data_length = CFDataGetLength(data);
     const UInt8 *ptr;
 
+    ptr = CFDataGetBytePtr(data);
+    /* WINESKIN: see iohid_rumble() */
+    if (impl->ff_device && (*out_length = iohid_haptics_descriptor(impl, ptr, data_length, buffer, length)))
+        return length < *out_length ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+
     *out_length = data_length;
     if (length < data_length)
         return STATUS_BUFFER_TOO_SMALL;
 
-    ptr = CFDataGetBytePtr(data);
     memcpy(buffer, ptr, data_length);
     return STATUS_SUCCESS;
 }
@@ -226,6 +560,27 @@ static void iohid_device_set_output_report(struct unix_device *iface, HID_XFER_P
 {
     IOReturn result;
     struct iohid_device *impl = impl_from_unix_device(iface);
+
+    /* WINESKIN: see iohid_rumble() */
+    if (impl->haptics_report && packet->reportId == impl->haptics_report)
+    {
+        struct iohid_haptics_intensity intensity;
+
+        if (packet->reportBufferLen < sizeof(intensity) + 1)
+        {
+            io->Information = 0;
+            io->Status = STATUS_INVALID_PARAMETER;
+            return;
+        }
+        memcpy(&intensity, packet->reportBuffer + 1, sizeof(intensity));
+        io->Status = iohid_rumble(impl, intensity.rumble_intensity, intensity.buzz_intensity);
+        io->Information = io->Status ? 0 : sizeof(intensity) + 1;
+        return;
+    }
+    if (impl->report_id_added)
+        result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeOutput, 0,
+                                      packet->reportBuffer + 1, packet->reportBufferLen - 1);
+    else
     result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeOutput, packet->reportId,
                                   packet->reportBuffer, packet->reportBufferLen);
     if (result == kIOReturnSuccess)
@@ -246,6 +601,35 @@ static void iohid_device_get_feature_report(struct unix_device *iface, HID_XFER_
     CFIndex report_length = packet->reportBufferLen;
     struct iohid_device *impl = impl_from_unix_device(iface);
 
+    /* WINESKIN: see iohid_rumble() */
+    if (impl->haptics_report && packet->reportId == impl->haptics_report)
+    {
+        struct iohid_haptics_features features =
+        {
+            .rumble = {.waveform = HID_USAGE_HAPTICS_WAVEFORM_RUMBLE},
+            .buzz = {.waveform = HID_USAGE_HAPTICS_WAVEFORM_BUZZ},
+        };
+
+        if (packet->reportBufferLen < sizeof(features) + 1)
+        {
+            io->Information = 0;
+            io->Status = STATUS_BUFFER_TOO_SMALL;
+            return;
+        }
+        packet->reportBuffer[0] = impl->haptics_report;
+        memcpy(packet->reportBuffer + 1, &features, sizeof(features));
+        io->Information = sizeof(features) + 1;
+        io->Status = STATUS_SUCCESS;
+        return;
+    }
+    if (impl->report_id_added)
+    {
+        report_length = packet->reportBufferLen - 1;
+        ret = IOHIDDeviceGetReport(impl->device, kIOHIDReportTypeFeature, 0, packet->reportBuffer + 1, &report_length);
+        packet->reportBuffer[0] = 1;
+        ++report_length;
+    }
+    else
     ret = IOHIDDeviceGetReport(impl->device, kIOHIDReportTypeFeature, packet->reportId,
                                packet->reportBuffer, &report_length);
     if (ret == kIOReturnSuccess)
@@ -265,6 +649,17 @@ static void iohid_device_set_feature_report(struct unix_device *iface, HID_XFER_
     IOReturn result;
     struct iohid_device *impl = impl_from_unix_device(iface);
 
+    /* WINESKIN: see iohid_rumble(); the waveforms and their times are fixed */
+    if (impl->haptics_report && packet->reportId == impl->haptics_report)
+    {
+        io->Information = packet->reportBufferLen;
+        io->Status = STATUS_SUCCESS;
+        return;
+    }
+    if (impl->report_id_added)
+        result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeFeature, 0,
+                                      packet->reportBuffer + 1, packet->reportBufferLen - 1);
+    else
     result = IOHIDDeviceSetReport(impl->device, kIOHIDReportTypeFeature, packet->reportId,
                                   packet->reportBuffer, packet->reportBufferLen);
     if (result == kIOReturnSuccess)
@@ -454,6 +849,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
     list_add_tail(&device_list, &impl->unix_device.entry);
     impl->device = IOHIDDevice;
     impl->buffer = NULL;
+    iohid_open_force_feedback(impl); /* WINESKIN: see iohid_rumble() */
 
     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
 }
