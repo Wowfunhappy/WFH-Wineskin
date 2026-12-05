@@ -1194,9 +1194,9 @@ static void shader_track_temp_types(struct wined3d_shader_reg_maps *reg_maps, co
         bool float_copy = false;
 
         /* A copy with a modifier is float arithmetic: a destination modifier saturates a float, and a source
-         * modifier negates a float or takes its absolute value, which the integer value of the register's bits
-         * would not give (Sable's "mov r3.xyw, -cb0[0].xyy" into a register its comparisons made unsigned
-         * negated the bits as an integer, and its start room drew white). */
+         * modifier negates a float or takes its absolute value, which an integer operation on the register's
+         * bits does not give (Sable writes "mov r3.xyw, -cb0[0].xyy" into a register its comparisons make
+         * unsigned). */
         for (i = 0; i < ins->src_count; ++i)
             if (ins->src[i].modifiers && (ins->handler_idx == WINED3DSIH_MOV || i))
                 float_copy = true;

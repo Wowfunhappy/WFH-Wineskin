@@ -30,8 +30,8 @@
  * vs_pool<n>, wined3d_texture_pool_get_params()). Changing the texture a vertex
  * shader reads costs the driver more than changing one a pixel shader reads:
  * The Witness's vertex shaders read a small texture of each object, some 410
- * changes a frame, and reading copies there took its harbour from 72.9 to
- * 82.8 fps.
+ * changes a frame: its harbour runs at 82.8 fps with them reading copies,
+ * 72.9 without.
  * A texture that keeps being uploaded whole gives its copy up: each upload
  * waits for the multithreaded OpenGL engine.
  * Reading a copy costs the GPU the clamping and scaling of each sample, and

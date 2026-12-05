@@ -3657,12 +3657,18 @@ static void wined3d_cs_command_unlock(struct wined3d_cs *cs)
 }
 
 /* WINESKIN: called on the command stream's thread, in an operation, before another thread of the share group
- * makes its first OpenGL call: the rest of the operation holds wined3d_command_cs already. */
+ * makes its first OpenGL call: the rest of the operation holds wined3d_command_cs, and the operation's
+ * wined3d_cs_command_unlock() lets it go. An operation that holds it already keeps its depth, so that its unlock
+ * still lets it go: in a process with several devices an operation can begin while another worker exists (its
+ * thread waits for the lock while the device that stops the last worker holds it) and then start the next one. */
 void wined3d_cs_begin_gl_worker(struct wined3d_cs *cs)
 {
     InterlockedIncrement(&wined3d_gl_workers);
-    if (!cs->command_lock_depth++)
+    if (!cs->command_lock_depth)
+    {
+        cs->command_lock_depth = 1;
         EnterCriticalSection(&wined3d_command_cs);
+    }
 }
 
 static void wined3d_cs_st_submit(struct wined3d_device_context *context, enum wined3d_cs_queue_id queue_id)
