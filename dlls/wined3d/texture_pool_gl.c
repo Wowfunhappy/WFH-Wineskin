@@ -18,15 +18,20 @@
  * of the whole level until something else writes the texture
  * (wined3d_texture_pool_invalidate()).
  *
- * A pixel shader of version 4 or later reads the copy where a sample,
- * sample_b or sample_l instruction without texel offset is the only use of a
- * resource/sampler pair (wined3d_shader_sampler_map_entry.not_plain), the
- * view bound is of the whole texture in its format, and the sampler clamps:
- * wined3d_context_gl_ps_pool_mask() gives those pairs for the bindings of a
- * draw, which select the shader variant (ps_compile_args.pool_mask). In it
- * the pair's sampler is a sampler2DArray, and the coordinates are clamped to
- * the texel centres of the image, scaled to its part of the layer, and
- * completed with the layer (uniform ps_pool<n>, wined3d_texture_pool_get_params()).
+ * A pixel or vertex shader of version 4 or later reads the copy where a
+ * sample, sample_b or sample_l instruction without texel offset is the only
+ * use of a resource/sampler pair (wined3d_shader_sampler_map_entry.not_plain),
+ * the view bound is of the whole texture in its format, and the sampler
+ * clamps: wined3d_context_gl_find_pool_mask() gives those pairs for the
+ * bindings of a draw, which select the shader variant (ps_compile_args.pool_mask,
+ * vs_compile_args.pool_mask). In it the pair's sampler is a sampler2DArray,
+ * and the coordinates are clamped to the texel centres of the image, scaled to
+ * its part of the layer, and completed with the layer (uniforms ps_pool<n> and
+ * vs_pool<n>, wined3d_texture_pool_get_params()). Changing the texture a vertex
+ * shader reads costs the driver more than changing one a pixel shader reads:
+ * The Witness's vertex shaders read a small texture of each object, some 410
+ * changes a frame, and reading copies there took its harbour from 72.9 to
+ * 82.8 fps.
  * A texture that keeps being uploaded whole gives its copy up: each upload
  * waits for the multithreaded OpenGL engine.
  * Reading a copy costs the GPU the clamping and scaling of each sample, and
@@ -90,7 +95,7 @@ static unsigned int pool_frame_count;
 /* Changes whenever a texture's copy becomes valid or stops being so. */
 uint32_t wined3d_texture_pool_generation;
 
-/* WINESKIN_POOL_STATS=1: every 100000 pixel shader sampler bindings of 2D textures, how many read a copy,
+/* WINESKIN_POOL_STATS=1: every 100000 pixel and vertex shader sampler bindings of 2D textures, how many read a copy,
  * and why the others with a valid copy don't. */
 enum pool_stat
 {
@@ -320,8 +325,9 @@ void wined3d_device_gl_destroy_texture_pool(struct wined3d_device_gl *device_gl,
     checkGLcall("destroy texture pool");
 }
 
-/* The texture whose copy the pixel shader's sampler map entry "idx" reads with the state's bindings, or NULL. */
-static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *shader,
+/* The texture whose copy sampler map entry "idx" of the "type" stage's shader reads with the state's bindings, or
+ * NULL. */
+static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *shader, enum wined3d_shader_type type,
         const struct wined3d_state *state, unsigned int idx, bool stats)
 {
     const struct wined3d_shader_sampler_map_entry *entry = &shader->reg_maps.sampler_map.entries[idx];
@@ -331,7 +337,7 @@ static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *s
     struct wined3d_texture *texture;
 
     if (entry->resource_idx >= ARRAY_SIZE(shader->reg_maps.resource_info)
-            || !(view = state->shader_resource_view[WINED3D_SHADER_TYPE_PIXEL][entry->resource_idx])
+            || !(view = state->shader_resource_view[type][entry->resource_idx])
             || view->resource->type != WINED3D_RTYPE_TEXTURE_2D)
         return NULL;
     texture = texture_from_resource(view->resource);
@@ -358,7 +364,7 @@ static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *s
             || view->component_mapping[2] != 2 || view->component_mapping[3] != 3))
             || view->min_lod > 0.0f)
         return stats ? pool_stat(POOL_STAT_VIEW), NULL : NULL;
-    if (!(sampler = state->sampler[WINED3D_SHADER_TYPE_PIXEL][entry->sampler_idx])
+    if (!(sampler = state->sampler[type][entry->sampler_idx])
             || sampler->desc.address_u != WINED3D_TADDRESS_CLAMP || sampler->desc.address_v != WINED3D_TADDRESS_CLAMP
             || sampler->desc.mip_base_level)
         return stats ? pool_stat(POOL_STAT_ADDRESS), NULL : NULL;
@@ -367,7 +373,6 @@ static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *s
     return texture;
 }
 
-/* The sampler map entries of the state's pixel shader that read a texture's copy, as a mask. */
 /* Counts "texture" among the distinct textures with a copy the frame binds;
  * the count stops growing once the set is full, beyond POOL_SAMPLING_ON. */
 static void pool_frame_add(const struct wined3d_texture *texture)
@@ -387,9 +392,11 @@ static void pool_frame_add(const struct wined3d_texture *texture)
     }
 }
 
-uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+/* The sampler map entries of the state's pixel or vertex shader ("type") that read a texture's copy, as a mask. */
+uint32_t wined3d_context_gl_find_pool_mask(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, enum wined3d_shader_type type)
 {
-    const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_shader *shader = state->shader[type];
     unsigned int i, count;
     uint32_t mask = 0;
 
@@ -397,15 +404,16 @@ uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *contex
         return 0;
     if (pool_stats_enabled < 0)
         pool_stats_enabled = !!getenv("WINESKIN_POOL_STATS");
+    /* a pixel shader with more samplers than units shares units (wined3d_shader_get_sampler_aliases()) */
     count = shader->reg_maps.sampler_map.count;
-    if (count > context_gl->gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL])
+    if (count > context_gl->gl_info->limits.samplers[type])
         return 0;
     count = min(count, WINED3D_MAX_POOL_SAMPLERS);
     for (i = 0; i < count; ++i)
     {
         const struct wined3d_texture *texture;
 
-        if ((texture = pool_entry_texture(shader, state, i, pool_stats_enabled)))
+        if ((texture = pool_entry_texture(shader, type, state, i, pool_stats_enabled)))
         {
             pool_frame_add(texture);
             mask |= 1u << i;
@@ -434,13 +442,15 @@ void wined3d_texture_pool_end_frame(void)
     }
 }
 
-/* What the shader variant needs for entry "idx" of the mask: the texture's size and its layer. */
-bool wined3d_texture_pool_get_params(const struct wined3d_state *state, unsigned int idx, float *params)
+/* What the "type" stage's shader variant needs for entry "idx" of its mask: the texture's size and its layer. */
+bool wined3d_texture_pool_get_params(const struct wined3d_state *state, enum wined3d_shader_type type,
+        unsigned int idx, float *params)
 {
-    const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_shader *shader = state->shader[type];
     const struct wined3d_texture *texture;
 
-    if (!shader || idx >= shader->reg_maps.sampler_map.count || !(texture = pool_entry_texture(shader, state, idx, false)))
+    if (!shader || idx >= shader->reg_maps.sampler_map.count
+            || !(texture = pool_entry_texture(shader, type, state, idx, false)))
         return false;
     params[0] = texture->resource.width;
     params[1] = texture->resource.height;
@@ -449,15 +459,15 @@ bool wined3d_texture_pool_get_params(const struct wined3d_state *state, unsigned
     return true;
 }
 
-/* Binds the copy of the texture that entry "idx" of the mask reads on texture unit "unit". */
+/* Binds the copy of the texture that entry "idx" of the "type" stage's mask reads on texture unit "unit". */
 void wined3d_context_gl_bind_pool_texture(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
-        unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl)
+        enum wined3d_shader_type type, unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl)
 {
-    const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_shader *shader = state->shader[type];
     const struct wined3d_texture_pool_array *array;
     const struct wined3d_texture *texture;
 
-    if (!(texture = pool_entry_texture(shader, state, idx, false)))
+    if (!(texture = pool_entry_texture(shader, type, state, idx, false)))
     {
         ERR("Entry %u reads no texture copy.\n", idx);
         return;

@@ -1686,6 +1686,8 @@ struct vs_compile_args
     BYTE flatshading : 1;
     BYTE next_shader_type : 3;
     BYTE padding : 2;
+    /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
+    uint16_t pool_mask;
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.vs_nvfp_shadow_mask). */
     uint64_t nvfp_shadow_mask;
@@ -3531,7 +3533,8 @@ void wined3d_buffer_upload_map_shadow(struct wined3d_buffer *buffer,
 struct wined3d_texture_pool_array;
 extern uint32_t wined3d_texture_pool_generation;
 void wined3d_texture_pool_invalidate(struct wined3d_texture *texture);
-bool wined3d_texture_pool_get_params(const struct wined3d_state *state, unsigned int idx, float *params);
+bool wined3d_texture_pool_get_params(const struct wined3d_state *state, enum wined3d_shader_type type,
+        unsigned int idx, float *params);
 bool wined3d_buffer_upload_map_shadow_cl(struct wined3d_buffer *buffer,
         const struct wined3d_box *box, const struct upload_bo *upload_bo); /* WINESKIN */
 

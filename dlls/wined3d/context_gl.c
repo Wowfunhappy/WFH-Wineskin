@@ -4132,10 +4132,10 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
             else if (!(sampler = state->sampler[shader_type][entry->sampler_idx]))
                 sampler = device->null_sampler;
             /* WINESKIN: the texture's copy in an array, see texture_pool_gl.c */
-            if (shader_type == WINED3D_SHADER_TYPE_PIXEL && i < WINED3D_MAX_POOL_SAMPLERS
-                    && (context_gl->ps_pool_mask & (1u << i)))
+            if (i < WINED3D_MAX_POOL_SAMPLERS && (wined3d_context_gl_pool_mask(context_gl, shader_type) & (1u << i)))
             {
-                wined3d_context_gl_bind_pool_texture(context_gl, state, i, bind_idx, wined3d_sampler_gl(sampler));
+                wined3d_context_gl_bind_pool_texture(context_gl, state, shader_type, i, bind_idx,
+                        wined3d_sampler_gl(sampler));
                 continue;
             }
             /* WINESKIN: the last argument; see struct wined3d_gl_view. */
@@ -4881,22 +4881,28 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         }
     }
 
-    /* WINESKIN: which samplers read texture copies, and with it the pixel shader variant, follows the
-     * shader, the bindings and the copies (texture_pool_gl.c). */
-    if (context_gl->ps_pool_generation != wined3d_texture_pool_generation
-            || (context->shader_update_mask & (1u << WINED3D_SHADER_TYPE_PIXEL)))
+    /* WINESKIN: which samplers read texture copies, and with it the pixel and vertex shader variants,
+     * follows the shaders, the bindings and the copies (texture_pool_gl.c). */
+    if (context_gl->pool_generation != wined3d_texture_pool_generation
+            || (context->shader_update_mask & ((1u << WINED3D_SHADER_TYPE_PIXEL) | (1u << WINED3D_SHADER_TYPE_VERTEX))))
         context->update_shader_resource_bindings = 1;
     if (context->update_shader_resource_bindings)
     {
-        uint32_t pool_mask = wined3d_context_gl_ps_pool_mask(context_gl, state);
+        uint32_t ps_pool_mask = wined3d_context_gl_find_pool_mask(context_gl, state, WINED3D_SHADER_TYPE_PIXEL);
+        uint32_t vs_pool_mask = wined3d_context_gl_find_pool_mask(context_gl, state, WINED3D_SHADER_TYPE_VERTEX);
 
-        if (pool_mask != context_gl->ps_pool_mask)
+        if (ps_pool_mask != context_gl->ps_pool_mask)
         {
-            context_gl->ps_pool_mask = pool_mask;
+            context_gl->ps_pool_mask = ps_pool_mask;
             context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
         }
-        context_gl->ps_pool_generation = wined3d_texture_pool_generation;
-        context_gl->ps_pool_dirty = !!pool_mask;
+        if (vs_pool_mask != context_gl->vs_pool_mask)
+        {
+            context_gl->vs_pool_mask = vs_pool_mask;
+            context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_VERTEX;
+        }
+        context_gl->pool_generation = wined3d_texture_pool_generation;
+        context_gl->pool_dirty = ps_pool_mask || vs_pool_mask;
     }
 
     if (context->update_shader_resource_bindings)
@@ -4936,10 +4942,10 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     wined3d_context_gl_check_fbo_status(context_gl, GL_FRAMEBUFFER);
 
     device->shader_backend->shader_apply_draw_state(device->shader_priv, context, state);
-    if (context_gl->ps_pool_dirty) /* WINESKIN: texture_pool_gl.c */
+    if (context_gl->pool_dirty) /* WINESKIN: texture_pool_gl.c */
     {
-        wined3d_glsl_load_ps_pool(context_gl, state);
-        context_gl->ps_pool_dirty = false;
+        wined3d_glsl_load_pool(context_gl, state);
+        context_gl->pool_dirty = false;
     }
     /* WINESKIN: the fast path's view bases (nv_fastpath.c), resolved while the
      * views were bound, with those of the texture views' shadows, which only

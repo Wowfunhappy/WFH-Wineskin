@@ -838,12 +838,12 @@ struct wined3d_context_gl
      * (wined3d_texture_gl_upload_data()) */
     GLuint upload_pbo;
     GLuint upload_staging; /* WINESKIN: see wined3d_context_gl_buffer_sub_data() */
-    /* WINESKIN: texture_pool_gl.c: the pixel shader's sampler map entries that read texture copies with
-     * the bindings applied last, wined3d_texture_pool_generation then, and whether the shader's uniforms
-     * for them are to be loaded. */
-    uint32_t ps_pool_mask, ps_pool_generation;
+    /* WINESKIN: texture_pool_gl.c: the pixel and the vertex shader's sampler map entries that read texture
+     * copies with the bindings applied last, wined3d_texture_pool_generation then, and whether the shaders'
+     * uniforms for them are to be loaded. */
+    uint32_t ps_pool_mask, vs_pool_mask, pool_generation;
     unsigned int program_draw_serial; /* WINESKIN: see shader_glsl_count_program_draw() */
-    bool ps_pool_dirty;
+    bool pool_dirty;
     /* WINESKIN: whether the pixel shader variant applied last tests alpha for coverage (struct
      * ps_compile_args). */
     bool ps_coverage_test;
@@ -1737,11 +1737,25 @@ bool wined3d_texture_gl_pool_begin_upload(struct wined3d_texture_gl *texture_gl,
         bool simple, unsigned int x, unsigned int y, unsigned int width, unsigned int height, unsigned int *layer);
 void wined3d_texture_gl_pool_release(struct wined3d_texture_gl *texture_gl);
 void wined3d_device_gl_destroy_texture_pool(struct wined3d_device_gl *device_gl, struct wined3d_context_gl *context_gl);
-uint32_t wined3d_context_gl_ps_pool_mask(const struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+uint32_t wined3d_context_gl_find_pool_mask(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, enum wined3d_shader_type type);
 void wined3d_texture_pool_end_frame(void);
 void wined3d_context_gl_bind_pool_texture(struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
-        unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl);
-void wined3d_glsl_load_ps_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+        enum wined3d_shader_type type, unsigned int idx, unsigned int unit, struct wined3d_sampler_gl *sampler_gl);
+void wined3d_glsl_load_pool(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);
+
+/* WINESKIN: the sampler map entries of the "type" stage's shader that read texture copies with the bindings
+ * applied last (texture_pool_gl.c). */
+static inline uint32_t wined3d_context_gl_pool_mask(const struct wined3d_context_gl *context_gl,
+        enum wined3d_shader_type type)
+{
+    if (type == WINED3D_SHADER_TYPE_PIXEL)
+        return context_gl->ps_pool_mask;
+    if (type == WINED3D_SHADER_TYPE_VERTEX)
+        return context_gl->vs_pool_mask;
+    return 0;
+}
+
 bool wined3d_cl_available(struct wined3d_context_gl *context_gl);
 /* WINESKIN: the NVIDIA pixel-shader unordered-access-view fast path (nv_fastpath.c). */
 bool wined3d_nv_fastpath_available(void);
