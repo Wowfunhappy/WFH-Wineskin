@@ -2083,6 +2083,7 @@ struct wined3d_query
     const struct wined3d_query_ops *query_ops;
 
     LONG counter_main, counter_retrieved;
+    LONG waiters; /* WINESKIN: see wined3d_query_wait() */
     struct list poll_list_entry;
     bool event_waited; /* WINESKIN: see wined3d_query_get_data() */
 
@@ -4078,6 +4079,7 @@ struct wined3d_cs
     struct list query_poll_list;
     BOOL queries_flushed;
     BOOL query_awaited; /* WINESKIN: see cs_query_poll_due() */
+    LONG query_retrievals; /* WINESKIN: see wined3d_query_wait() */
     BOOL flush_deferred; /* WINESKIN: see wined3d_cs_exec_flush() */
     LONGLONG flush_deferred_time; /* WINESKIN: when it was set */
     /* WINESKIN: the state of the immediate or shared context whose operations the command stream follows: what it has

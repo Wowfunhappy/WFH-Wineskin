@@ -551,6 +551,8 @@ void d3d12_gl_set_shader(struct d3d12_gl_device *, enum d3d12_gl_stage, struct w
 HRESULT d3d12_gl_wined3d_query_create(struct d3d12_gl_device *, enum wined3d_query_type, struct wined3d_query **);
 void d3d12_gl_wined3d_query_issue(struct d3d12_gl_device *, struct wined3d_query *, UINT);
 HRESULT d3d12_gl_wined3d_query_get_data(struct wined3d_query *, void *, UINT, BOOL);
+BOOL d3d12_gl_wined3d_query_wait(struct wined3d_query *, DWORD);
+HRESULT d3d12_gl_wined3d_query_get_data_wait(struct wined3d_query *, void *, UINT);
 void d3d12_gl_draw(struct d3d12_gl_device *, UINT, UINT, UINT, UINT);
 void d3d12_gl_draw_indexed(struct d3d12_gl_device *, UINT, UINT, UINT, INT, UINT);
 void d3d12_gl_draw_indirect(struct d3d12_gl_device *, struct wined3d_buffer *, UINT, BOOL);

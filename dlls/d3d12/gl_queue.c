@@ -943,8 +943,7 @@ static HRESULT so_end(struct general_exec *e, struct so_draw *so)
     {
         if (!so->queries[i]) continue;
         d3d12_gl_wined3d_query_issue(e->device, so->queries[i], WINED3DISSUE_END);
-        while ((hr = d3d12_gl_wined3d_query_get_data(so->queries[i], &statistics[i], sizeof(statistics[i]), TRUE)) == S_FALSE)
-            SwitchToThread();
+        hr = d3d12_gl_wined3d_query_get_data_wait(so->queries[i], &statistics[i], sizeof(statistics[i]));
         wined3d_query_decref(so->queries[i]);
         if (FAILED(hr)) memset(&statistics[i], 0, sizeof(statistics[i]));
     }
@@ -2033,10 +2032,12 @@ static void STDMETHODCALLTYPE queue_EndEvent(ID3D12CommandQueue *This)
 }
 
 /* A queue signal completes when the GPU has finished the work submitted before
- * it. Each signal issues an event query; one worker per device polls the
+ * it. Each signal issues an event query; one worker per device waits for the
  * queries in submission order and signals the fences, so the application
- * thread never waits for the GPU here. The worker outlives the device object:
- * a pending signal keeps its fence, and through it the device, alive. */
+ * thread never waits for the GPU here. wined3d's command stream polls the
+ * queries and wakes the worker when the one it waits for completes
+ * (wined3d_query_wait()). The worker outlives the device object: a pending
+ * signal keeps its fence, and through it the device, alive. */
 struct gl_pending_signal
 {
     struct gl_pending_signal *next;
@@ -2046,6 +2047,7 @@ struct gl_pending_signal
     DWORD start;
     LONGLONG issued;
     struct gl_readback *readbacks;
+    BOOL retrieved; /* d3d12_gl_wined3d_query_wait() answered: the worker polls from then on */
 };
 /* The worker thread holds a reference on the library, which it lets go as it ends: a program may let the library
  * go right after the device. */
@@ -2069,6 +2071,7 @@ static DWORD WINAPI signal_worker_proc(void *argument)
     HRESULT hr;
 
     worker->thread_id = GetCurrentThreadId();
+    SetThreadDescription(GetCurrentThread(), L"d3d12_signal");
     for (;;)
     {
         EnterCriticalSection(&worker->lock);
@@ -2082,15 +2085,24 @@ static DWORD WINAPI signal_worker_proc(void *argument)
         {
             /* WineD3D can spend many seconds compiling shaders before work behind them runs; only a signal that
              * waits two minutes counts as a hung device. */
-            if (GetTickCount() - signal->start < 120000)
+            DWORD waited = GetTickCount() - signal->start;
+
+            if (waited < 120000)
             {
-                /* The next poll comes 100 microseconds later while the signal has waited less than 30 ms,
-                 * which keeps a fence wait within a frame at most that long past its signal (games wait on
-                 * many fences a frame), and a millisecond later after that, which keeps the wakeups of a long
-                 * wait few. */
+                /* The worker sleeps until the command stream has the query's result. A result that is still not
+                 * complete after that comes from a wined3d without a command stream thread, where
+                 * wined3d_query_get_data() polls (or WINESKIN_D3D12_QUERY_POLL=1). Polls come 100 microseconds
+                 * apart while the signal has waited less than 30 ms, which keeps a fence wait within a frame at
+                 * most that long past its signal (games wait on many fences a frame), and a millisecond apart
+                 * after that, which keeps the wakeups of a long wait few. */
                 static const LARGE_INTEGER short_interval = {.QuadPart = -1000}, long_interval = {.QuadPart = -10000};
                 LARGE_INTEGER frequency;
 
+                if (!signal->retrieved)
+                {
+                    signal->retrieved = d3d12_gl_wined3d_query_wait(signal->query, 120000 - waited);
+                    continue;
+                }
                 QueryPerformanceFrequency(&frequency);
                 NtDelayExecution(FALSE, (d3d12_gl_perf_ticks() - signal->issued) * 33 < frequency.QuadPart
                         ? &short_interval : &long_interval);

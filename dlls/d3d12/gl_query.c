@@ -286,10 +286,7 @@ HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *ifac
 
 static HRESULT query_wait(struct wined3d_query *query, void *data, UINT size)
 {
-    HRESULT hr;
-    while ((hr = d3d12_gl_wined3d_query_get_data(query, data, size, TRUE)) == S_FALSE)
-        SwitchToThread();
-    return hr;
+    return d3d12_gl_wined3d_query_get_data_wait(query, data, size);
 }
 
 /* The size of one resolved query in the destination buffer. */

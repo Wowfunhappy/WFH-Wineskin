@@ -2541,6 +2541,22 @@ void wined3d_cs_init_object(struct wined3d_cs *cs, void (*callback)(void *object
     wined3d_cs_emit_callback(cs, callback, object);
 }
 
+/* WINESKIN: the waiters of the device's queries look at their results again, see wined3d_query_wait(). */
+static void wined3d_cs_wake_query_waiters(struct wined3d_cs *cs)
+{
+    InterlockedIncrement(&cs->query_retrievals);
+    RtlWakeAddressAll(&cs->query_retrievals);
+}
+
+/* WINESKIN: the result of the query's last issue is there (or the query begins again before its result was
+ * retrieved, which drops that result). */
+static void wined3d_cs_query_retrieved(struct wined3d_cs *cs, struct wined3d_query *query)
+{
+    InterlockedIncrement(&query->counter_retrieved);
+    if (ReadNoFence(&query->waiters))
+        wined3d_cs_wake_query_waiters(cs);
+}
+
 static void wined3d_cs_exec_query_issue(struct wined3d_cs *cs, const void *data)
 {
     const struct wined3d_cs_query_issue *op = data;
@@ -2552,14 +2568,14 @@ static void wined3d_cs_exec_query_issue(struct wined3d_cs *cs, const void *data)
     if (!query->poll_in_cs)
     {
         if (op->flags & WINED3DISSUE_END)
-            InterlockedIncrement(&query->counter_retrieved);
+            wined3d_cs_query_retrieved(cs, query);
         return;
     }
 
     if (poll && list_empty(&query->poll_list_entry))
     {
         if (query->buffer_object)
-            InterlockedIncrement(&query->counter_retrieved);
+            wined3d_cs_query_retrieved(cs, query);
         else
             list_add_tail(&cs->query_poll_list, &query->poll_list_entry);
         /* WINESKIN: an event query completes once the GPU has run the commands before it, which
@@ -2584,7 +2600,7 @@ static void wined3d_cs_exec_query_issue(struct wined3d_cs *cs, const void *data)
     {
         list_remove(&query->poll_list_entry);
         list_init(&query->poll_list_entry);
-        InterlockedIncrement(&query->counter_retrieved);
+        wined3d_cs_query_retrieved(cs, query);
         return;
     }
 
@@ -2597,7 +2613,7 @@ static void wined3d_cs_exec_query_issue(struct wined3d_cs *cs, const void *data)
      * the poll function will check the new fence. We have to counter-balance
      * the discarded increment. */
     if (op->flags & WINED3DISSUE_END)
-        InterlockedIncrement(&query->counter_retrieved);
+        wined3d_cs_query_retrieved(cs, query);
 }
 
 static void wined3d_cs_issue_query(struct wined3d_device_context *context,
@@ -4147,6 +4163,9 @@ void CDECL wined3d_shared_context_destroy(struct wined3d_device_context *context
     free(context);
 }
 
+/* WINESKIN: see poll_queries() */
+#define WINED3D_CS_QUERY_WAKE_BATCH 64
+
 /* WINESKIN: returns whether a query completed, see wined3d_cs_flush_deferred() */
 static BOOL poll_queries(struct wined3d_cs *cs)
 // static void poll_queries(struct wined3d_cs *cs)
@@ -4154,6 +4173,8 @@ static BOOL poll_queries(struct wined3d_cs *cs)
     struct wined3d_query *query, *cursor;
     BOOL completed = FALSE; /* WINESKIN */
     BOOL occlusion_pending = FALSE, event_pending = FALSE; /* WINESKIN */
+    BOOL wake = FALSE; /* WINESKIN: see wined3d_query_wait() */
+    unsigned int unwoken = 0; /* WINESKIN: results retrieved since the waiters last woke */
 
     cs->query_awaited = FALSE; /* WINESKIN: see cs_query_poll_due() */
     LIST_FOR_EACH_ENTRY_SAFE(query, cursor, &cs->query_poll_list, struct wined3d_query, poll_list_entry)
@@ -4179,6 +4200,14 @@ static BOOL poll_queries(struct wined3d_cs *cs)
         {
             if (event_pending)
                 continue;
+            /* WINESKIN: the waiters of the results retrieved so far wake before a poll that can wait for the
+             * OpenGL engine. */
+            if (wake)
+            {
+                wined3d_cs_wake_query_waiters(cs);
+                wake = FALSE;
+                unwoken = 0;
+            }
             if (!query->query_ops->query_poll(query, 0))
             {
                 event_pending = TRUE;
@@ -4193,7 +4222,22 @@ static BOOL poll_queries(struct wined3d_cs *cs)
         list_init(&query->poll_list_entry);
         InterlockedIncrement(&query->counter_retrieved);
         completed = TRUE; /* WINESKIN */
+        /* WINESKIN: a waiter for an event query, which is how fences are waited for, wakes at once. The
+         * waiters of other results wake WINED3D_CS_QUERY_WAKE_BATCH results later at the latest, before
+         * the next event query poll, or at the end: one who waits for many results one after the other
+         * reads them while the poll goes on, and wakes once for many. */
+        ++unwoken;
+        if (ReadNoFence(&query->waiters))
+            wake = TRUE;
+        if (wake && (query->type == WINED3D_QUERY_TYPE_EVENT || unwoken >= WINED3D_CS_QUERY_WAKE_BATCH))
+        {
+            wined3d_cs_wake_query_waiters(cs);
+            wake = FALSE;
+            unwoken = 0;
+        }
     }
+    if (wake) /* WINESKIN */
+        wined3d_cs_wake_query_waiters(cs);
     return completed; /* WINESKIN */
 }
 

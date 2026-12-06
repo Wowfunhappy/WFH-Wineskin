@@ -535,6 +535,52 @@ retrieved: /* WINESKIN */
     return S_OK;
 }
 
+/* WINESKIN: waits up to "timeout" milliseconds (INFINITE: without limit) until the command stream has
+ * retrieved the result of the query's last issue, which it polls (poll_queries() in cs.c): S_OK when it
+ * has, S_FALSE when the time ran out. A query with waiters makes the command stream count the retrieval in
+ * query_retrievals and wake the waiters there (wined3d_cs_wake_query_waiters()), so the wait costs no
+ * polling. Called without the wined3d lock, while nobody issues the query. S_OK at once for a query whose
+ * result the command stream does not retrieve (no command stream thread): wined3d_query_get_data() polls
+ * it. */
+HRESULT CDECL wined3d_query_wait(struct wined3d_query *query, DWORD timeout)
+{
+    LONG *retrievals = &query->device->cs->query_retrievals, seen;
+    ULONGLONG deadline = 0, now;
+    LARGE_INTEGER interval;
+    HRESULT hr;
+
+    TRACE("query %p, timeout %lu.\n", query, timeout);
+
+    if (timeout != INFINITE)
+        deadline = GetTickCount64() + timeout;
+    /* Before the counters are read: the command stream reads "waiters" after it counts a retrieval. */
+    InterlockedIncrement(&query->waiters);
+    for (;;)
+    {
+        /* The command stream counts a retrieval in query_retrievals after the query's own counter. */
+        seen = ReadAcquire(retrievals);
+        if (ReadAcquire(&query->counter_retrieved) == ReadNoFence(&query->counter_main))
+        {
+            hr = S_OK;
+            break;
+        }
+        if (timeout == INFINITE)
+        {
+            RtlWaitOnAddress(retrievals, &seen, sizeof(seen), NULL);
+            continue;
+        }
+        if ((now = GetTickCount64()) >= deadline)
+        {
+            hr = S_FALSE;
+            break;
+        }
+        interval.QuadPart = -(LONGLONG)(deadline - now) * 10000;
+        RtlWaitOnAddress(retrievals, &seen, sizeof(seen), &interval);
+    }
+    InterlockedDecrement(&query->waiters);
+    return hr;
+}
+
 UINT CDECL wined3d_query_get_data_size(const struct wined3d_query *query)
 {
     TRACE("query %p.\n", query);

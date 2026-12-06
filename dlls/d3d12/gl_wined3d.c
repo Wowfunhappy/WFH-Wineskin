@@ -1160,6 +1160,35 @@ HRESULT d3d12_gl_wined3d_query_get_data(struct wined3d_query *query, void *data,
     return hr == WINED3DERR_INVALIDCALL ? DXGI_ERROR_INVALID_CALL : hr;
 }
 
+/* Waits without the wined3d lock until wined3d's command stream has the query's result, at most "timeout"
+ * milliseconds; FALSE when the time ran out. WINESKIN_D3D12_QUERY_POLL=1 turns the wait off: TRUE at once, and the
+ * callers poll the result. */
+BOOL d3d12_gl_wined3d_query_wait(struct wined3d_query *query, DWORD timeout)
+{
+    static LONG state; /* 1 wait, 2 poll */
+    char value[8];
+
+    if (!state)
+        state = GetEnvironmentVariableA("WINESKIN_D3D12_QUERY_POLL", value, sizeof(value)) == 1 && *value == '1' ? 2 : 1;
+    return state == 2 || wined3d_query_wait(query, timeout) == S_OK;
+}
+
+/* The query's result, waited for: the command stream wakes the wait when it has it. A result that is still not
+ * there after that (wined3d without a command stream thread, which leaves the polls to wined3d_query_get_data())
+ * is polled. */
+HRESULT d3d12_gl_wined3d_query_get_data_wait(struct wined3d_query *query, void *data, UINT data_size)
+{
+    BOOL retrieved = FALSE;
+    HRESULT hr;
+
+    while ((hr = d3d12_gl_wined3d_query_get_data(query, data, data_size, TRUE)) == S_FALSE)
+    {
+        if (!retrieved) retrieved = d3d12_gl_wined3d_query_wait(query, INFINITE);
+        else SwitchToThread();
+    }
+    return hr;
+}
+
 /* Draws and dispatches. */
 
 void d3d12_gl_draw(struct d3d12_gl_device *device, UINT count, UINT instances, UINT start, UINT start_instance)
