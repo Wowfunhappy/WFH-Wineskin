@@ -1370,32 +1370,32 @@ static const struct wined3d_query_ops timestamp_query_cpu_ops =
 };
 
 /* WINESKIN: macOS's OpenGL has no timestamp counter, but its GL_TIME_ELAPSED queries time the GPU. A
- * timestamp query is then a point on a timeline of such queries, each begun where the one before it ends:
- * issuing it ends the timeline's running query and begins the next, and its timestamp is the time the
- * timeline began (the CPU clock, in nanoseconds, when its first query was begun) plus the times of the
- * queries before the point. A query times the GPU from reaching its beginning to reaching its end, so the
- * timestamps advance with the GPU's work as a GPU clock does, and they count the CPU clock's nanoseconds
- * from that start, as the CPU clock's timestamps did (d3d_info.cpu_timestamps: a calibration pairs the CPU
- * clock with itself). The GPU runs a command buffer's queries back to back, so time the GPU was idle
- * before the buffer came is in no query: a point is never earlier than the CPU clock when it was issued,
- * as the GPU can't reach it before then, which keeps the timeline from falling behind the CPU clock. Each
- * context has its own timeline. WINESKIN_GPU_TIMES (frame_dump_gl.c) runs GL_TIME_ELAPSED queries of its own; with it,
- * and with WINESKIN_CPU_TIMESTAMPS=1, timestamps read the CPU clock when they are issued. */
+ * timestamp query is then a point on a timeline of such queries: each times the GPU's work between two
+ * points, from the first draw, dispatch or clear after a point (wined3d_context_gl_timeline_work()) to the
+ * next point, and a point's time is the time of the one before it, or the CPU clock when the query after
+ * it began if that is later (the GPU can't start work before it is issued), plus the query's time. Times
+ * count from the CPU clock, in nanoseconds, when the timeline began, so the timestamps advance with the
+ * GPU's work as a GPU clock does and count the CPU clock's nanoseconds, as the CPU clock's timestamps did
+ * (d3d_info.cpu_timestamps: a calibration pairs the CPU clock with itself). A timestamp is never earlier
+ * than the CPU clock when it was issued, as the GPU can't reach it before then: a timestamp after a time
+ * the GPU had nothing to do (between frames) is the time it was issued, not the end of the work before.
+ * Each context has its own timeline. WINESKIN_GPU_TIMES (frame_dump_gl.c) runs GL_TIME_ELAPSED queries of
+ * its own; with it, and with WINESKIN_CPU_TIMESTAMPS=1, timestamps read the CPU clock when they are issued. */
 #define WINED3D_GL_TIMELINE_SIZE 16384
 
 struct wined3d_gl_timeline
 {
-    unsigned int work;  /* the context's timeline_work when the running query began */
     unsigned int probe_pass; /* the command stream's poll pass in which... */
     uint64_t probe_unfinished; /* ...the GPU had not finished this query, nor any after it */
-    uint64_t start;     /* the CPU clock, in nanoseconds, when the first query began */
-    uint64_t issued;    /* the queries ended; query n (counted from 1) is ring[n % WINED3D_GL_TIMELINE_SIZE] */
-    uint64_t completed; /* the queries whose time is known, in order */
+    uint64_t start;     /* the CPU clock, in nanoseconds, when the timeline began */
+    uint64_t issued;    /* the points after the start; the query that ends at point n is ring[n % WINED3D_GL_TIMELINE_SIZE] */
+    uint64_t completed; /* the points whose time is known, in order */
     struct
     {
         GLuint query;
-        uint64_t issued; /* nanoseconds from "start" to the CPU clock when the query was ended */
-        uint64_t end;   /* once completed: nanoseconds from "start" to the query's end */
+        uint64_t begun;  /* nanoseconds from "start" to the CPU clock when the query began */
+        uint64_t issued; /* nanoseconds from "start" to the CPU clock when the query was ended at its point */
+        uint64_t end;    /* once completed: nanoseconds from "start" to the point */
     } ring[WINED3D_GL_TIMELINE_SIZE];
 };
 
@@ -1409,21 +1409,26 @@ static uint64_t wined3d_cpu_clock_ns(void)
             + (counter.QuadPart % frequency.QuadPart) * 1000000000 / frequency.QuadPart;
 }
 
-static void wined3d_gl_timeline_begin(struct wined3d_context_gl *context_gl, struct wined3d_gl_timeline *timeline)
+/* Begins the query that times the work after the latest point. Called by wined3d_context_gl_timeline_work()
+ * before the first draw, dispatch or clear after a point. */
+void wined3d_gl_timeline_begin_work(struct wined3d_context_gl *context_gl)
 {
+    struct wined3d_gl_timeline *timeline = context_gl->timeline;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    GLuint *query = &timeline->ring[(timeline->issued + 1) % WINED3D_GL_TIMELINE_SIZE].query;
+    unsigned int i = (timeline->issued + 1) % WINED3D_GL_TIMELINE_SIZE;
 
     if (context_gl->free_timestamp_query_count)
-        *query = context_gl->free_timestamp_queries[--context_gl->free_timestamp_query_count];
+        timeline->ring[i].query = context_gl->free_timestamp_queries[--context_gl->free_timestamp_query_count];
     else
-        GL_EXTCALL(glGenQueries(1, query));
-    GL_EXTCALL(glBeginQuery(GL_TIME_ELAPSED, *query));
+        GL_EXTCALL(glGenQueries(1, &timeline->ring[i].query));
+    GL_EXTCALL(glBeginQuery(GL_TIME_ELAPSED, timeline->ring[i].query));
     checkGLcall("begin timeline query");
+    timeline->ring[i].begun = wined3d_cpu_clock_ns() - timeline->start;
+    context_gl->timeline_running = true;
 }
 
-/* Reads the times of the queries up to "serial", once the GPU has finished them; with "wait", waits for
- * them. Returns whether the query "serial" is done. The GPU finishes the queries in order, so the last one
+/* Reads the times of the points up to "serial", once the GPU has finished them; with "wait", waits for
+ * them. Returns whether the point "serial" is done. The GPU finishes the queries in order, so the last one
  * says for all, and a query found unfinished in a poll pass of the command stream (poll_queries() in cs.c)
  * answers for the later ones in that pass: each look is a round trip to macOS's OpenGL engine. */
 static bool wined3d_gl_timeline_update(struct wined3d_context_gl *context_gl, struct wined3d_gl_timeline *timeline,
@@ -1432,7 +1437,7 @@ static bool wined3d_gl_timeline_update(struct wined3d_context_gl *context_gl, st
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     GLuint available, query;
     GLuint64 elapsed;
-    uint64_t n;
+    uint64_t n, from;
 
     if (timeline->completed >= serial)
         return true;
@@ -1458,8 +1463,8 @@ static bool wined3d_gl_timeline_update(struct wined3d_context_gl *context_gl, st
         query = timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].query;
         elapsed = 0;
         GL_EXTCALL(glGetQueryObjectui64v(query, GL_QUERY_RESULT, &elapsed));
-        timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].end = max(timeline->ring[(n - 1) % WINED3D_GL_TIMELINE_SIZE].end
-                + elapsed, timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].issued);
+        from = max(timeline->ring[(n - 1) % WINED3D_GL_TIMELINE_SIZE].end, timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].begun);
+        timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].end = max(from + elapsed, timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].issued);
         if (wined3d_array_reserve((void **)&context_gl->free_timestamp_queries,
                 &context_gl->free_timestamp_query_size, context_gl->free_timestamp_query_count + 1,
                 sizeof(*context_gl->free_timestamp_queries)))
@@ -1472,11 +1477,11 @@ static bool wined3d_gl_timeline_update(struct wined3d_context_gl *context_gl, st
     return true;
 }
 
-/* Ends the running query and begins the next; returns the point between them, 0 for the timeline's start.
- * Without a draw or dispatch since the running query began, the point is the one before it: the GPU's
- * time between them is no different (a copy takes none on this clock), and a program that times each of
- * its command lists asks for two points in a row between lists. */
-static uint64_t wined3d_gl_timeline_issue(struct wined3d_context_gl *context_gl)
+/* Returns the point of a timestamp issued at "now" (the CPU clock, in nanoseconds), 0 for the timeline's
+ * start. With a query running, that is, with work since the latest point, it ends the query at a new point;
+ * otherwise the timestamp is at the latest point (the GPU reaches it as soon as it is issued, and a program
+ * that times each of its command lists asks for two points in a row between lists). */
+static uint64_t wined3d_gl_timeline_issue(struct wined3d_context_gl *context_gl, uint64_t now)
 {
     struct wined3d_gl_timeline *timeline = context_gl->timeline;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
@@ -1486,21 +1491,20 @@ static uint64_t wined3d_gl_timeline_issue(struct wined3d_context_gl *context_gl)
         if (!(timeline = calloc(1, sizeof(*timeline))))
             return 0;
         context_gl->timeline = timeline;
-        timeline->start = wined3d_cpu_clock_ns();
-        timeline->work = context_gl->timeline_work;
-        wined3d_gl_timeline_begin(context_gl, timeline);
+        context_gl->timeline_running = false;
+        timeline->start = now;
         return 0;
     }
-    if (timeline->work == context_gl->timeline_work)
+    if (!context_gl->timeline_running)
         return timeline->issued;
-    /* The ring keeps the times of the last queries for the points that are still to be read. */
+    /* The ring keeps the times of the last points for the timestamps that are still to be read. */
     if (timeline->issued + 2 - timeline->completed >= WINED3D_GL_TIMELINE_SIZE / 2)
         wined3d_gl_timeline_update(context_gl, timeline, timeline->issued + 2 - WINED3D_GL_TIMELINE_SIZE / 4, true);
     GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
+    checkGLcall("end timeline query");
     ++timeline->issued;
-    timeline->ring[timeline->issued % WINED3D_GL_TIMELINE_SIZE].issued = wined3d_cpu_clock_ns() - timeline->start;
-    timeline->work = context_gl->timeline_work;
-    wined3d_gl_timeline_begin(context_gl, timeline);
+    timeline->ring[timeline->issued % WINED3D_GL_TIMELINE_SIZE].issued = now - timeline->start;
+    context_gl->timeline_running = false;
     return timeline->issued;
 }
 
@@ -1514,15 +1518,21 @@ void wined3d_gl_timeline_destroy(struct wined3d_context_gl *context_gl)
         return;
     if (context_gl->valid)
     {
-        GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
-        for (n = timeline->completed + 1; n <= timeline->issued + 1; ++n)
+        if (context_gl->timeline_running)
+        {
+            GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
+            GL_EXTCALL(glDeleteQueries(1, &timeline->ring[(timeline->issued + 1) % WINED3D_GL_TIMELINE_SIZE].query));
+        }
+        for (n = timeline->completed + 1; n <= timeline->issued; ++n)
             GL_EXTCALL(glDeleteQueries(1, &timeline->ring[n % WINED3D_GL_TIMELINE_SIZE].query));
         checkGLcall("destroy timeline");
     }
     free(timeline);
     context_gl->timeline = NULL;
+    context_gl->timeline_running = false;
 }
 
+/* tq->timestamp holds the CPU clock when the query was issued until its point's time is known. */
 static BOOL wined3d_timestamp_query_timeline_ops_poll(struct wined3d_query *query, uint32_t flags)
 {
     struct wined3d_timestamp_query *tq = wined3d_timestamp_query_from_query(query);
@@ -1544,11 +1554,12 @@ static BOOL wined3d_timestamp_query_timeline_ops_poll(struct wined3d_query *quer
     {
         /* A point read this late gets the time of the latest known one. */
         if (timeline)
-            tq->timestamp = timeline->start + timeline->ring[timeline->completed % WINED3D_GL_TIMELINE_SIZE].end;
+            tq->timestamp = max(tq->timestamp,
+                    timeline->start + timeline->ring[timeline->completed % WINED3D_GL_TIMELINE_SIZE].end);
     }
     else if ((done = wined3d_gl_timeline_update(context_gl, timeline, tq->serial, false)))
     {
-        tq->timestamp = timeline->start + timeline->ring[tq->serial % WINED3D_GL_TIMELINE_SIZE].end;
+        tq->timestamp = max(tq->timestamp, timeline->start + timeline->ring[tq->serial % WINED3D_GL_TIMELINE_SIZE].end);
     }
     if (done)
         tq->serial = 0;
@@ -1571,13 +1582,9 @@ static BOOL wined3d_timestamp_query_timeline_ops_issue(struct wined3d_query *que
     context_gl = wined3d_context_gl(context_acquire(query->device, NULL, 0));
     tq->context_gl = context_gl;
     list_add_head(&context_gl->timestamp_queries, &tq->entry);
-    if (!context_gl->valid)
-    {
-        tq->serial = 0;
-        tq->timestamp = wined3d_cpu_clock_ns();
-    }
-    else if (!(tq->serial = wined3d_gl_timeline_issue(context_gl)))
-        tq->timestamp = context_gl->timeline ? context_gl->timeline->start : wined3d_cpu_clock_ns();
+    /* the point 0, the timeline's start, is never later than this */
+    tq->timestamp = wined3d_cpu_clock_ns();
+    tq->serial = context_gl->valid ? wined3d_gl_timeline_issue(context_gl, tq->timestamp) : 0;
     context_release(&context_gl->c);
     return TRUE;
 }

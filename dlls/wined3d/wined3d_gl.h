@@ -574,6 +574,7 @@ struct wined3d_timestamp_query
 };
 
 void wined3d_gl_timeline_destroy(struct wined3d_context_gl *context_gl); /* WINESKIN */
+void wined3d_gl_timeline_begin_work(struct wined3d_context_gl *context_gl); /* WINESKIN */
 
 union wined3d_gl_so_statistics_query
 {
@@ -983,7 +984,7 @@ struct wined3d_context_gl
     SIZE_T free_timestamp_query_size;
     unsigned int free_timestamp_query_count;
     struct wined3d_gl_timeline *timeline; /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
-    unsigned int timeline_work; /* WINESKIN: draws and dispatches, for wined3d_gl_timeline_issue() */
+    bool timeline_running; /* WINESKIN: a timeline query times the work since the latest point (query.c) */
 
     union wined3d_gl_so_statistics_query *free_so_statistics_queries;
     SIZE_T free_so_statistics_query_size;
@@ -1018,6 +1019,13 @@ struct wined3d_context_gl
 static inline struct wined3d_context_gl *wined3d_context_gl(struct wined3d_context *context)
 {
     return CONTAINING_RECORD(context, struct wined3d_context_gl, c);
+}
+
+/* WINESKIN: called before a draw, dispatch or clear: the GPU work a timestamp's timeline times (query.c). */
+static inline void wined3d_context_gl_timeline_work(struct wined3d_context_gl *context_gl)
+{
+    if (context_gl->timeline && !context_gl->timeline_running)
+        wined3d_gl_timeline_begin_work(context_gl);
 }
 
 static inline const struct wined3d_context_gl *wined3d_context_gl_const(const struct wined3d_context *context)

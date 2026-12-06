@@ -363,6 +363,7 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
         return;
     }
     gl_info = context_gl->gl_info;
+    wined3d_context_gl_timeline_work(context_gl); /* WINESKIN */
 
     /* When we're clearing parts of the drawable, make sure that the target
      * surface is well up to date in the drawable. After the clear we'll mark

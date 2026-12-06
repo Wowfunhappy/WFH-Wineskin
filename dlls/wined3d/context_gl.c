@@ -5482,7 +5482,7 @@ void dispatch_compute(struct wined3d_device *device, const struct wined3d_state 
         return;
     }
     gl_info = context_gl->gl_info;
-    ++context_gl->timeline_work; /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
+    wined3d_context_gl_timeline_work(context_gl); /* WINESKIN */
 
     if (wined3d_pipeline_emu_active(device)) /* WINESKIN */
         wined3d_pipeline_emu_dispatch(device, state, parameters);
@@ -6023,7 +6023,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     gl_info = context_gl->gl_info;
 
     wined3d_context_gl_order_nvfp_draw(context_gl); /* WINESKIN */
-    ++context_gl->timeline_work; /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
+    wined3d_context_gl_timeline_work(context_gl); /* WINESKIN */
     if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
         wined3d_gl_frame_dump_draw(context_gl, state, parameters);
     if (wined3d_gl_gpu_times_active) /* WINESKIN: frame_dump_gl.c */
