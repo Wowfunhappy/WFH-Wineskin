@@ -3706,6 +3706,11 @@ static BOOL wined3d_adapter_init_gl_caps(struct wined3d_adapter_gl *adapter_gl,
     {
         GLint counter_bits;
 
+        /* WINESKIN: see wined3d_gl_timeline_issue() in query.c. */
+        GL_EXTCALL(glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &counter_bits));
+        TRACE("Time elapsed query counter has %d bits.\n", counter_bits);
+        gl_info->supported[WINED3D_GL_TIME_ELAPSED_QUERY] = !!counter_bits;
+
         GL_EXTCALL(glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &counter_bits));
         TRACE("Timestamp query counter has %d bits.\n", counter_bits);
         if (!counter_bits)

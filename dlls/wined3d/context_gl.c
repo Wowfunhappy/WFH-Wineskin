@@ -1475,6 +1475,7 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
             GL_EXTCALL(glDeleteQueries(ARRAY_SIZE(q->id), q->id));
         }
 
+        wined3d_gl_timeline_destroy(context_gl); /* WINESKIN */
         if (context_gl->free_timestamp_query_count)
             GL_EXTCALL(glDeleteQueries(context_gl->free_timestamp_query_count, context_gl->free_timestamp_queries));
 
@@ -1509,6 +1510,7 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
     free(context_gl->free_pipeline_statistics_queries);
     free(context_gl->free_so_statistics_queries);
     free(context_gl->free_timestamp_queries);
+    wined3d_gl_timeline_destroy(context_gl); /* WINESKIN: an invalid context's; a valid one's is gone */
     free(context_gl->free_fences);
     free(context_gl->free_occlusion_queries);
     free(context_gl->nvfp_query_free); /* WINESKIN */
@@ -5480,6 +5482,7 @@ void dispatch_compute(struct wined3d_device *device, const struct wined3d_state 
         return;
     }
     gl_info = context_gl->gl_info;
+    ++context_gl->timeline_work; /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
 
     if (wined3d_pipeline_emu_active(device)) /* WINESKIN */
         wined3d_pipeline_emu_dispatch(device, state, parameters);
@@ -6020,6 +6023,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     gl_info = context_gl->gl_info;
 
     wined3d_context_gl_order_nvfp_draw(context_gl); /* WINESKIN */
+    ++context_gl->timeline_work; /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
     if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
         wined3d_gl_frame_dump_draw(context_gl, state, parameters);
     if (wined3d_gl_gpu_times_active) /* WINESKIN: frame_dump_gl.c */

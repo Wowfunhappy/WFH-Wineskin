@@ -233,6 +233,7 @@ enum wined3d_gl_extension
     WINED3D_GL_LEGACY_CONTEXT,
     WINED3D_GL_NORMALIZED_TEXRECT,
     WINED3D_GL_PRIMITIVE_QUERY,
+    WINED3D_GL_TIME_ELAPSED_QUERY, /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
     WINED3D_GL_VERSION_2_0,
     WINED3D_GL_VERSION_3_2,
     WINED3D_GLSL_130,
@@ -569,7 +570,10 @@ struct wined3d_timestamp_query
     GLuint id;
     struct wined3d_context_gl *context_gl;
     uint64_t timestamp;
+    uint64_t serial; /* WINESKIN: its point on the context's timeline (query.c) */
 };
+
+void wined3d_gl_timeline_destroy(struct wined3d_context_gl *context_gl); /* WINESKIN */
 
 union wined3d_gl_so_statistics_query
 {
@@ -978,6 +982,8 @@ struct wined3d_context_gl
     GLuint *free_timestamp_queries;
     SIZE_T free_timestamp_query_size;
     unsigned int free_timestamp_query_count;
+    struct wined3d_gl_timeline *timeline; /* WINESKIN: see wined3d_gl_timeline_issue() in query.c */
+    unsigned int timeline_work; /* WINESKIN: draws and dispatches, for wined3d_gl_timeline_issue() */
 
     union wined3d_gl_so_statistics_query *free_so_statistics_queries;
     SIZE_T free_so_statistics_query_size;

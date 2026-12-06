@@ -4176,9 +4176,16 @@ static BOOL poll_queries(struct wined3d_cs *cs)
     BOOL wake = FALSE; /* WINESKIN: see wined3d_query_wait() */
     unsigned int unwoken = 0; /* WINESKIN: results retrieved since the waiters last woke */
 
+    BOOL event_completed = FALSE, sweep = FALSE; /* WINESKIN: see below */
+
     cs->query_awaited = FALSE; /* WINESKIN: see cs_query_poll_due() */
+    ++cs->query_poll_pass; /* WINESKIN: see wined3d_gl_timeline_update() in query.c */
+again: /* WINESKIN */
     LIST_FOR_EACH_ENTRY_SAFE(query, cursor, &cs->query_poll_list, struct wined3d_query, poll_list_entry)
     {
+        /* WINESKIN: the second sweep, see below, polls timestamps only. */
+        if (sweep && query->type != WINED3D_QUERY_TYPE_TIMESTAMP)
+            continue;
         /* WINESKIN: occlusion queries are taken off the list when they begin and put at its end when they
          * end, so they are in the list in the order the GPU completes them: after one that isn't complete,
          * the others aren't polled. With the multithreaded OpenGL engine of macOS each poll is a round
@@ -4222,6 +4229,8 @@ static BOOL poll_queries(struct wined3d_cs *cs)
         list_init(&query->poll_list_entry);
         InterlockedIncrement(&query->counter_retrieved);
         completed = TRUE; /* WINESKIN */
+        if (query->type == WINED3D_QUERY_TYPE_EVENT) /* WINESKIN */
+            event_completed = TRUE;
         /* WINESKIN: a waiter for an event query, which is how fences are waited for, wakes at once. The
          * waiters of other results wake WINED3D_CS_QUERY_WAKE_BATCH results later at the latest, before
          * the next event query poll, or at the end: one who waits for many results one after the other
@@ -4235,6 +4244,17 @@ static BOOL poll_queries(struct wined3d_cs *cs)
             wake = FALSE;
             unwoken = 0;
         }
+    }
+    /* WINESKIN: timestamps are points on a timeline of GPU time queries (wined3d_gl_timeline_issue() in
+     * query.c), and the timestamps issued before a fence that completed in this pass are finished too, but
+     * those polled before the fence in the list may have been found unfinished just before it. One more
+     * sweep over the timestamps reads them now, while the OpenGL engine has nothing new queued, rather
+     * than a pass later: a program that resolves timestamps into a readback waits for them with the fence. */
+    if (event_completed && !sweep)
+    {
+        sweep = TRUE;
+        ++cs->query_poll_pass;
+        goto again;
     }
     if (wake) /* WINESKIN */
         wined3d_cs_wake_query_waiters(cs);
