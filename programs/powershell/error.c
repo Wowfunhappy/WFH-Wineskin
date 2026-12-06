@@ -218,7 +218,7 @@ struct value *new_error( struct value *exception, const WCHAR *category, const W
 
 WCHAR *error_text( struct value *record )
 {
-    struct value *invocation = object_get( record, L"InvocationInfo" ), *command, *position, *id;
+    struct value *invocation = object_get( record, L"InvocationInfo" ), *command, *position, *id, *computer;
     struct text t = { NULL };
     WCHAR *message = to_string( member_of( object_get( record, L"Exception" ), L"Message" ) );
 
@@ -242,7 +242,10 @@ WCHAR *error_text( struct value *record )
         if (parse_error) text_add( &t, format( L"%s\r\n", message ) );
     }
     text_add( &t, format( L"    + CategoryInfo          : %s\r\n", to_string( object_get( record, L"CategoryInfo" ) ) ) );
-    text_add( &t, format( L"    + FullyQualifiedErrorId : %s\r\n \r\n", to_string( id ) ) );
+    text_add( &t, format( L"    + FullyQualifiedErrorId : %s\r\n", to_string( id ) ) );
+    if ((computer = object_get( record, L"PSComputerName" )))  /* from a job */
+        text_add( &t, format( L"    + PSComputerName        : %s\r\n", to_string( computer ) ) );
+    text_add( &t, L" \r\n" );
     return t.s;
 }
 

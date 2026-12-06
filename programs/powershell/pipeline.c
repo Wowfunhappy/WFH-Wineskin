@@ -24,11 +24,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(powershell);
 
 const WCHAR *cmdlet_display_name( const struct cmdlet *cmdlet ) { return cmdlet->name; }
 
-/* what stands behind the comma in an error's FullyQualifiedErrorId: a cmdlet's class or a function's name */
+/* what stands behind the comma in an error's FullyQualifiedErrorId: a cmdlet's class or a function's name (the
+ * commands of script modules are functions) */
 const WCHAR *cmdlet_class( const struct cmdlet *cmdlet )
 {
     const WCHAR *dash = wcschr( cmdlet->name, '-' );
     if (cmdlet < cmdlets || cmdlet >= cmdlets + cmdlet_count || !dash) return cmdlet->name;
+    if (one_of( cmdlet->name, L"Compress-Archive|Expand-Archive" )) return cmdlet->name;
     return format( L"Microsoft.PowerShell.Commands.%.*s%sCommand", (int)(dash - cmdlet->name), cmdlet->name, dash + 1 );
 }
 
@@ -381,6 +383,7 @@ void run_part( struct invocation *inv, int part )
     ctx.scope = inv->scope;
     ctx.call = NULL;
     ctx.error_action = NULL;
+    ctx.method_result = NULL;
     if (++ctx.depth > 1000)
         throw_error( runtime_exception, L"InvalidOperation", L"CallDepthOverflow", null,
                      L"The script failed due to call depth overflow." );
@@ -462,6 +465,7 @@ void run_item_block( struct value *block, struct value *v, struct sink *out )
     }
     ctx.call = NULL;
     ctx.error_action = NULL;
+    ctx.method_result = NULL;
     for (i = 1; i < 4; i++)
     {
         enum flow flow = exec_list( block->block->kids[i], out );

@@ -41,6 +41,8 @@ static const struct view views[] =
     { L"System.RuntimeType", NULL, NULL, L"IsPublic=IsPublic:8,IsSerial=IsSerial:8,Name=Name:40,BaseType=BaseType:0" },
     { L"System.Version", NULL, NULL, L"Major=Major:6,Minor=Minor:6,Build=Build:6,Revision=Revision:8" },
     { L"System.Management.Automation.PSDriveInfo", NULL, NULL, L"Name=Name:15,Provider=Provider:13,Root=Root:0" },
+    { L"System.Management.Automation.Job", NULL, NULL, L"Id=Id:6,Name=Name:15,PSJobTypeName=PSJobTypeName:15,"
+      L"State=State:13,HasMoreData=HasMoreData:15,Location=Location:20,Command=Command:0" },
 };
 
 /* the properties of a class that its default display shows */

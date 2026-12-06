@@ -121,6 +121,7 @@ struct value *get_variable( const WCHAR *name )
 
     if (!wcsnicmp( name, L"env:", 4 )) return new_string( get_env( name + 4 ) );
     if (!wcsnicmp( name, L"variable:", 9 )) return get_variable( name + 9 );
+    if (!wcsnicmp( name, L"using:", 6 )) return using_value( name + 6 );
     if (!wcsnicmp( name, L"function:", 9 ))
     {
         struct function *f = find_function( name + 9 );
@@ -397,6 +398,10 @@ struct value *try_convert( struct value *v, const WCHAR *type )
         return new_enum( e, number );
     }
     if (v->type == V_NULL) return v;
+    {
+        struct script_type *t = find_script_type( type );
+        if (t && !t->is_enum) return script_convert( v, t );
+    }
     if (is_type( v, type )) return v;
 
     if (same( type, L"System.Char" ))
@@ -541,6 +546,7 @@ BOOL compare_scalars( struct value *a, struct value *b, BOOL case_sensitive, BOO
         *order = a->i < b->i ? -1 : a->i > b->i;
         return TRUE;
     case V_OBJECT:
+        if (is_script_instance( a ) && script_compare( a, b, equality, order )) return TRUE;
         if (same( a->class_name, L"System.Version" ))
         {
             if (b->type != V_OBJECT || !same( b->class_name, L"System.Version" )) b = new_version( to_string( b ) );
@@ -979,7 +985,8 @@ struct value *property_names( struct value *v )
             p += len + (end != NULL);
         }
         for (i = 0; i < v->obj->count; i++)
-            if (v->obj->props[i].kind != P_METHOD) array_add( names, new_string( v->obj->props[i].name ) );
+            if (v->obj->props[i].kind != P_METHOD && !v->obj->props[i].hidden)
+                array_add( names, new_string( v->obj->props[i].name ) );
     }
     else if (v->type == V_HASH)
     {
@@ -1085,7 +1092,7 @@ struct value *get_member( struct value *obj, const WCHAR *name )
     if (one_of( name, L"PSObject" ) && obj->type != V_NULL) return ps_object( obj );
     switch (obj->type)
     {
-    case V_NULL: return NULL;
+    case V_NULL: return one_of( name, L"Count|Length" ) ? new_int( 0 ) : NULL;
     case V_STRING: if (same( name, L"Length" )) return new_int( obj->len ); break;
     case V_DATE: r = date_member( obj, name ); if (r != null) return r; break;
     case V_SPAN: r = span_member( obj, name ); if (r != null) return r; break;
@@ -1282,6 +1289,7 @@ void set_member( struct value *obj, const WCHAR *name, struct value *value )
     {
         if ((prop = find_property( obj, name )) && prop->kind == P_NOTE)
         {
+            if (is_script_instance( obj )) { script_set_property( obj, prop, value ); return; }
             prop->value = value;
             if (same( obj->class_name, L"System.Management.Automation.PSNoteProperty" ) && same( name, L"Value" ) &&
                 obj->obj->data)
@@ -1411,10 +1419,26 @@ static struct value *eval_assign( struct node *n )
     return value;
 }
 
+/* the script class of ([Base]$this), which calls the methods of that base class; NULL if it is not that */
+static const struct script_type *base_call( struct node *target, struct value *obj )
+{
+    struct script_type *t;
+    const struct script_type *c;
+
+    if (target->type == N_PAREN && target->kids[0]->type == N_PIPELINE && target->kids[0]->count == 1)
+        target = target->kids[0]->kids[0];
+    if (target->type != N_CAST || target->kids[0]->type != N_VARIABLE || !same( target->kids[0]->name, L"this" ) ||
+        !is_script_instance( obj ) || !(t = find_script_type( target->name )))
+        return NULL;
+    for (c = obj->obj->data; c; c = c->base_class) if (c == t) return t;
+    return NULL;
+}
+
 static struct value *eval_call( struct node *n )
 {
-    struct value *obj = NULL, **args = xalloc( (n->count + 1) * sizeof(*args) );
+    struct value *obj = NULL, **args = xalloc( (n->count + 1) * sizeof(*args) ), *r;
     unsigned int i, argc = n->count - 2;
+    const struct script_type *base = NULL;
     WCHAR *name;
 
     if (!(n->flag && n->kids[0]->type == N_TYPE)) obj = eval( n->kids[0] );
@@ -1429,12 +1453,15 @@ static struct value *eval_call( struct node *n )
     if (n->flag)
     {
         const WCHAR *type = obj ? obj->type == V_TYPE ? obj->s : type_name( obj ) : resolve_type( n->kids[0]->name );
-        struct value *r = same( name, L"new" ) ? new_net_object( type, args, argc ) : static_call( type, name, args, argc );
+        struct script_type *t = find_script_type( type );
+        if (t && same( name, L"new" )) return script_construct( t, args, argc, TRUE );
+        r = same( name, L"new" ) ? new_net_object( type, args, argc ) : static_call( type, name, args, argc );
         if (r) return r;
         FIXME( "method %s of type %s is not known\n", debugstr_w(name), debugstr_w(type) );
         throw_error( runtime_exception, L"InvalidOperation", L"MethodNotFound", new_string( name ),
                      L"Method invocation failed because [%s] does not contain a method named '%s'.", type, name );
     }
+    if (obj && (base = base_call( n->kids[0], obj )) && (r = script_method( obj, base, name, args, argc ))) return r;
     return call_method( obj, name, args, argc );
 }
 
@@ -1723,6 +1750,7 @@ static enum flow exec_statement( struct node *n, struct sink *out )
     struct value *v;
 
     collect_garbage();
+    process_events();
     switch (n->type)
     {
     case N_STATEMENTS: return exec_list( n, out );
@@ -1781,6 +1809,11 @@ static enum flow exec_statement( struct node *n, struct sink *out )
         unwinding.label = n->count ? to_string( eval( n->kids[0] ) ) : n->name;
         return n->type == N_BREAK ? FLOW_BREAK : FLOW_CONTINUE;
     case N_RETURN:
+        if (ctx.method_result)  /* a method's value; it sends nothing to the pipeline */
+        {
+            *ctx.method_result = n->count ? eval_statement( n->kids[0] ) : &empty_value;
+            return FLOW_RETURN;
+        }
         if (n->count) exec_statement( n->kids[0], out );
         return FLOW_RETURN;
     case N_EXIT:

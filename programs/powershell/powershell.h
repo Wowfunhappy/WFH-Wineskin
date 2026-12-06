@@ -77,6 +77,7 @@ struct property
     const WCHAR *name;
     struct value *value;        /* P_GETTER, P_METHOD: the script block */
     enum { P_NOTE, P_GETTER, P_METHOD } kind;
+    BOOL hidden;                /* a hidden member of a script class */
 };
 
 struct entry
@@ -146,6 +147,7 @@ struct context
     const WCHAR *error_action;  /* of the running command, NULL: $ErrorActionPreference decides */
     unsigned int try_depth;     /* the number of try blocks around the running statement */
     unsigned int depth;         /* of calls */
+    struct value **method_result;       /* in a method of a script class: where "return" puts its value */
 };
 
 /* what is being unwound */
@@ -282,12 +284,43 @@ enum op
 /* N_SWITCH: op */
 enum { SWITCH_WILDCARD = 1, SWITCH_REGEX = 2, SWITCH_CASE = 4, SWITCH_FILE = 8 };
 
+/* a member of a script class: a property, method or constructor */
+struct class_member
+{
+    const WCHAR *name;
+    const WCHAR *type;          /* as written; NULL: none */
+    BOOL is_static, hidden, constructor, is_method;
+    struct node *initial;       /* a property's default value, or NULL */
+    struct node *params;        /* a method's N_PARAMS, or NULL */
+    struct node *body;          /* a method's N_STATEMENTS */
+    struct node *base_args;     /* a constructor's arguments for the base class (kids 2...), or NULL */
+    struct value *value;        /* a static property's value */
+    struct node *node;
+};
+
+/* a class or enum a script defines */
+struct script_type
+{
+    const WCHAR *name;
+    BOOL is_enum, flags;
+    struct value *bases;        /* the names after ':', as written */
+    struct class_member *members;       /* enums: members with their value in initial */
+    unsigned int count;
+    struct node *node;
+    /* when it is defined */
+    const WCHAR *base;          /* the full name of the base class */
+    const struct script_type *base_class;       /* NULL if that is no script class */
+    struct enumeration *enumeration;
+    struct script_type *next;
+};
+
 struct parser
 {
     const WCHAR *p;
     const struct source *source;
     BOOL incomplete;    /* the text ends inside a statement */
     BOOL no_comma;      /* in method arguments, where ',' separates arguments */
+    struct script_type *types;          /* the classes and enums of the text, in order */
 };
 
 struct variable
@@ -768,6 +801,7 @@ void write_redirected( const WCHAR *path, struct value *objects, BOOL append );
 WCHAR *read_script( const WCHAR *path );
 struct value *list_directory( const WCHAR *path, const WCHAR *pattern, BOOL recurse, int want );
 struct value *target_paths( struct call *c, BOOL may_miss );
+struct value *resolve_paths( const WCHAR *s, BOOL literal );
 struct value *new_entry( const WCHAR *name, struct value *value );
 void cmd_get_item( struct call *c );
 BOOL matches_any( struct value *patterns, const WCHAR *name );
@@ -825,8 +859,77 @@ struct value *static_member( const WCHAR *type, const WCHAR *name );
 BOOL set_static( const WCHAR *type, const WCHAR *name, struct value *value );
 struct value *all_environment(void);
 struct value *from_base64( const WCHAR *s );
+WCHAR *to_base64( const BYTE *b, size_t count, BOOL lines );
 struct value *static_call( const WCHAR *type, const WCHAR *name, struct value **args, unsigned int argc );
 struct value *new_net_object( const WCHAR *type, struct value **args, unsigned int argc );
+
+/* archive.c: zip archives */
+
+void cmd_compress_archive( struct call *c );
+void cmd_expand_archive( struct call *c );
+struct value *archive_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc );
+struct value *archive_static_call( const WCHAR *type, const WCHAR *name, struct value **args, unsigned int argc );
+
+/* data.c: CSV and Compare-Object */
+
+void cmd_compare_object( struct call *c );
+void cmd_convert_from_csv( struct call *c );
+void cmd_convert_to_csv( struct call *c );
+void item_convert_to_csv( struct call *c, struct value *v );
+void cmd_export_csv( struct call *c );
+void item_export_csv( struct call *c, struct value *v );
+void cmd_import_csv( struct call *c );
+WCHAR *clixml_write( struct value *v, int depth, BOOL document );
+struct value *clixml_read( const WCHAR *text, BOOL document );
+struct value *clixml_error( struct value *record );
+void cmd_export_clixml( struct call *c );
+void cmd_import_clixml( struct call *c );
+
+/* classes.c: classes and enums of scripts */
+
+extern const struct class script_instance_class;
+
+void define_types( struct script_type *list );
+struct script_type *find_script_type( const WCHAR *name );
+const struct enumeration *find_script_enum( const WCHAR *name );
+BOOL is_script_instance( struct value *v );
+struct value *script_construct( struct script_type *t, struct value **args, unsigned int argc, BOOL raise );
+struct value *script_method( struct value *obj, const struct script_type *t, const WCHAR *name, struct value **args,
+                             unsigned int argc );
+struct value *script_static_call( struct script_type *t, const WCHAR *name, struct value **args, unsigned int argc );
+struct value *script_static_member( struct script_type *t, const WCHAR *name );
+BOOL script_set_static( struct script_type *t, const WCHAR *name, struct value *value );
+BOOL script_set_property( struct value *obj, struct property *prop, struct value *value );
+struct value *script_convert( struct value *v, struct script_type *t );
+WCHAR *script_to_string( struct value *v );
+BOOL script_compare( struct value *a, struct value *b, BOOL equality, int *order );
+
+/* jobs.c: background jobs and events */
+
+void cmd_start_job( struct call *c );
+void cmd_get_job( struct call *c );
+void cmd_wait_job( struct call *c );
+void cmd_receive_job( struct call *c );
+void cmd_stop_job( struct call *c );
+void cmd_remove_job( struct call *c );
+void cmd_register_object_event( struct call *c );
+void cmd_register_engine_event( struct call *c );
+void cmd_new_event( struct call *c );
+void cmd_get_event( struct call *c );
+void cmd_remove_event( struct call *c );
+void cmd_wait_event( struct call *c );
+void cmd_unregister_event( struct call *c );
+void cmd_get_event_subscriber( struct call *c );
+struct value *using_value( const WCHAR *name );
+int run_job_server(void);
+void process_events(void);
+void engine_exiting(void);
+struct value *new_timer( struct value **args, unsigned int argc );
+struct value *timer_method( struct value *obj, const WCHAR *name );
+void remote_failure( struct call *c, struct value *computers );
+void cmd_new_pssession( struct call *c );
+void cmd_enter_pssession( struct call *c );
+void cmd_test_wsman( struct call *c );
 
 /* cmdlets.c: the other cmdlets and the table of all */
 

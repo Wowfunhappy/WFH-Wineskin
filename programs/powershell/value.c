@@ -622,8 +622,16 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.IO.Path", NULL }, { L"System.IO.File", NULL }, { L"System.IO.Directory", NULL },
     { L"System.IO.FileSystemInfo", NULL }, { L"System.IO.FileInfo", NULL, L"System.IO.FileSystemInfo" },
     { L"System.IO.DirectoryInfo", NULL, L"System.IO.FileSystemInfo" }, { L"System.IO.DriveInfo", NULL },
+    { L"System.IO.Compression.ZipFile", NULL }, { L"System.IO.Compression.ZipFileExtensions", NULL },
+    { L"System.IO.Compression.ZipArchive", NULL }, { L"System.IO.Compression.ZipArchiveEntry", NULL },
     { L"System.Diagnostics.Process", NULL }, { L"System.Diagnostics.ProcessStartInfo", NULL },
     { L"System.Diagnostics.Stopwatch", NULL }, { L"System.Diagnostics.FileVersionInfo", NULL },
+    { L"System.Timers.Timer", NULL }, { L"System.Management.Automation.Job", NULL },
+    { L"System.Management.Automation.PSRemotingJob", NULL, L"System.Management.Automation.Job" },
+    { L"System.Management.Automation.PSRemotingChildJob", NULL, L"System.Management.Automation.Job" },
+    { L"System.Management.Automation.PSEventJob", NULL, L"System.Management.Automation.Job" },
+    { L"System.Management.Automation.PSEventArgs", NULL },
+    { L"System.Management.Automation.PSEventSubscriber", NULL },
     { L"System.Globalization.CultureInfo", L"cultureinfo" }, { L"System.Threading.Thread", NULL },
     { L"System.Threading.Mutex", NULL }, { L"System.Reflection.Assembly", NULL },
     { L"System.Net.WebClient", NULL }, { L"System.Net.ServicePointManager", NULL }, { L"System.Net.Dns", NULL },
@@ -722,6 +730,10 @@ static const struct enumeration enumerations[] =
     { L"System.IO.FileMode", L"CreateNew=1,Create,Open,OpenOrCreate,Truncate,Append" },
     { L"System.IO.FileAccess", L"Read=1,Write,ReadWrite", TRUE },
     { L"System.IO.DriveType", L"Unknown=0,NoRootDirectory,Removable,Fixed,Network,CDRom,Ram" },
+    { L"System.IO.Compression.CompressionLevel", L"Optimal=0,Fastest,NoCompression" },
+    { L"System.IO.Compression.ZipArchiveMode", L"Read=0,Create,Update" },
+    { L"System.Management.Automation.JobState", L"NotStarted=0,Running,Completed,Failed,Stopped,Blocked,Suspended,"
+      L"Disconnected,Suspending,Stopping,AtBreakpoint" },
     { L"System.Text.RegularExpressions.RegexOptions", L"None=0,IgnoreCase=1,Multiline=2,ExplicitCapture=4,Compiled=8,"
       L"Singleline=16,IgnorePatternWhitespace=32,RightToLeft=64,ECMAScript=256,CultureInvariant=512", TRUE },
     { L"System.Security.Principal.WindowsBuiltInRole", L"Administrator=544,User,Guest,PowerUser" },
@@ -737,7 +749,9 @@ static const struct enumeration enumerations[] =
 
 const struct enumeration *find_enumeration( const WCHAR *name )
 {
+    const struct enumeration *e;
     unsigned int i;
+    if ((e = find_script_enum( name ))) return e;
     for (i = 0; i < ARRAY_SIZE(enumerations); i++)
         if (same( name, enumerations[i].name ) ||
             (starts_with( enumerations[i].name, L"System." ) && same( name, enumerations[i].name + 7 )))
@@ -753,8 +767,8 @@ BOOL next_member( const WCHAR **pos, WCHAR *name, LONGLONG *value )
     unsigned int len = 0;
 
     if (!*p) return FALSE;
-    while (*p && *p != ',' && *p != '=') name[len++] = *p++;
-    name[len] = 0;
+    while (*p && *p != ',' && *p != '=') { if (len < 63) name[len] = *p; len++; p++; }
+    name[min( len, 63 )] = 0;
     if (*p == '=') *value = wcstol( p + 1, (WCHAR **)&p, 10 );
     else (*value)++;
     *pos = *p == ',' ? p + 1 : p;
@@ -823,6 +837,7 @@ const WCHAR *find_type( const WCHAR *name )
 {
     const WCHAR *bracket = wcschr( name, '[' ), *full;
     const struct enumeration *e;
+    struct script_type *t;
     unsigned int i;
 
     if (wcschr( name, ',' ) && (!bracket || wcschr( name, ',' ) < bracket))  /* an assembly's name follows */
@@ -837,6 +852,7 @@ const WCHAR *find_type( const WCHAR *name )
         if (bracket[1] == ']') return format( L"%s%s", full, bracket );
         return full;
     }
+    if ((t = find_script_type( name ))) return t->name;
     for (i = 0; i < ARRAY_SIZE(types); i++)
     {
         if (names_type( name, types[i].name ) || (types[i].alias && same( name, types[i].alias ))) return types[i].name;
@@ -858,10 +874,12 @@ const WCHAR *type_alias( const WCHAR *name )
 
 const WCHAR *base_type( const WCHAR *name )
 {
+    struct script_type *t;
     unsigned int i;
     size_t len = wcslen( name );
 
     if (same( name, L"System.Object" )) return NULL;
+    if ((t = find_script_type( name ))) return t->is_enum ? L"System.Enum" : t->base;
     if (len > 2 && !wcscmp( name + len - 2, L"[]" )) return L"System.Array";
     for (i = 0; i < ARRAY_SIZE(types); i++)
         if (same( name, types[i].name )) return types[i].base ? types[i].base : L"System.Object";
@@ -1673,6 +1691,7 @@ WCHAR *to_string( struct value *v )
     }
     case V_OBJECT:
         if (v->obj->text) return v->obj->text;
+        if (is_script_instance( v )) return script_to_string( v );
         if (same( v->class_name, custom_object ) || starts_with( v->class_name, L"Selected." ))
         {
             struct text t = { NULL };

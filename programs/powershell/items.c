@@ -1085,6 +1085,19 @@ static struct value *expand_wildcards( const WCHAR *s )
     return out;
 }
 
+/* the paths a text names, wildcards expanded unless it is literal, whether they exist or not */
+struct value *resolve_paths( const WCHAR *s, BOOL literal )
+{
+    struct value *out;
+    struct path p;
+
+    if (!literal && has_wildcards( s )) return expand_wildcards( s );
+    out = new_array();
+    p = parse_path( s );
+    array_add( out, new_string( qualified( &p ) ) );
+    return out;
+}
+
 static void path_not_found( const struct path *p )
 {
     WCHAR *name = p->provider == P_FILES || p->provider == P_REGISTRY ? p->name : qualified( p );

@@ -1101,6 +1101,9 @@ static struct value *object_method( struct value *obj, const WCHAR *name, struct
         block->block_this = obj;
         return unwrap( invoke_block( block, args, argc, NULL ) );
     }
+    if (is_script_instance( obj )) return script_method( obj, NULL, name, args, argc );
+    if (same( class_name, L"System.Timers.Timer" )) return timer_method( obj, name );
+    if (starts_with( class_name, L"System.IO.Compression." )) return archive_method( obj, name, args, argc );
     if (same( class_name, L"System.Text.RegularExpressions.Regex" ))
         return regex_method( obj->obj->data, name, args, argc );
     if (same( class_name, L"System.Diagnostics.Process" ))
@@ -1531,8 +1534,10 @@ struct value *static_member( const WCHAR *type, const WCHAR *name )
         { 0, 0xffffffff }, { 0, -1 },
     };
     const struct enumeration *e = find_enumeration( type );
+    struct script_type *t = find_script_type( type );
     unsigned int i;
 
+    if (t && !t->is_enum) return script_static_member( t, name );
     if (e)
     {
         const WCHAR *pos = e->members;
@@ -1668,6 +1673,8 @@ struct value *static_member( const WCHAR *type, const WCHAR *name )
 
 BOOL set_static( const WCHAR *type, const WCHAR *name, struct value *value )
 {
+    struct script_type *t = find_script_type( type );
+    if (t && !t->is_enum) return script_set_static( t, name, value );
     if (same( type, L"System.Console" ))
     {
         if (same( name, L"OutputEncoding" ) && value->type == V_OBJECT)
@@ -2090,7 +2097,7 @@ struct value *from_base64( const WCHAR *s )
     return digits % 4 == 1 ? NULL : new_bytes( out, n );
 }
 
-static WCHAR *to_base64( const BYTE *b, size_t count, BOOL lines )
+WCHAR *to_base64( const BYTE *b, size_t count, BOOL lines )
 {
     static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     struct text t = { NULL };
@@ -2243,10 +2250,13 @@ static struct value *start_process( struct value *info )
 struct value *static_call( const WCHAR *type, const WCHAR *name, struct value **args, unsigned int argc )
 {
     WCHAR *a = argc ? to_string( args[0] ) : NULL;
+    struct script_type *t = find_script_type( type );
     const struct enumeration *e;
     unsigned int i;
 
+    if (t && !t->is_enum) return script_static_call( t, name, args, argc );
     if (same( type, L"System.IO.Path" )) return path_call( name, args, argc );
+    if (starts_with( type, L"System.IO.Compression." )) return archive_static_call( type, name, args, argc );
     if (same( type, L"System.IO.File" )) return file_call( name, args, argc, FALSE );
     if (same( type, L"System.IO.Directory" )) return file_call( name, args, argc, TRUE );
     if (same( type, L"System.Environment" )) return environment_call( name, args, argc );
@@ -2642,9 +2652,11 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
 {
     WCHAR *a = argc ? to_string( args[0] ) : NULL;
     size_t len = wcslen( type );
+    struct script_type *t = find_script_type( type );
     struct value *v;
     unsigned int i;
 
+    if (t) return script_construct( t, args, argc, FALSE );
     if (len > 2 && !wcscmp( type + len - 2, L"[]" ))  /* an array of a length */
     {
         WCHAR *element = xstrndup( type, len - 2 );
@@ -2798,6 +2810,7 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
         object_set( v, L"StartInfo", info );
         return v;
     }
+    if (same( type, L"System.Timers.Timer" )) return new_timer( args, argc );
     if (same( type, L"System.Diagnostics.Stopwatch" ))
     {
         v = new_object( type );

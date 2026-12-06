@@ -520,7 +520,7 @@ static void cmd_get_member( struct call *c )
             type_text = type_alias( to_string( object_get( p, L"TypeNameOfValue" ) ) );
             object_set( m, L"Definition", new_string( same( kind, L"NoteProperty" ) ?
                         format( L"%s %s=%s", type_text, name, to_string( object_get( p, L"Value" ) ) ) :
-                        format( L"%s %s {get;}", type_text, name ) ) );
+                        format( is_script_instance( v ) ? L"%s %s {get;set;}" : L"%s %s {get;}", type_text, name ) ) );
             emit( c, m );
         }
     }
@@ -1443,7 +1443,16 @@ static void cmd_start_sleep( struct call *c )
         throw_error( binding_exception, L"InvalidArgument", L"MissingMandatoryParameter", null,
                      L"Cannot process command because of one or more missing mandatory parameters: Seconds." );
     host_flush_tables();
-    Sleep( ms ? to_int( ms ) : to_int( s ) * 1000 );
+    {
+        DWORD left = ms ? to_int( ms ) : to_int( s ) * 1000;
+        while (left)  /* events are handled while it sleeps */
+        {
+            DWORD part = min( left, 50 );
+            process_events();
+            Sleep( part );
+            left -= part;
+        }
+    }
 }
 
 static void cmd_get_date( struct call *c )
@@ -1727,9 +1736,14 @@ static void cmd_invoke_command( struct call *c )
         **args = xalloc( (list_count( list ) + 1) * sizeof(*args) );
     unsigned int i;
 
-    if (arg( c, L"ComputerName" ))
-        throw_error( L"System.Management.Automation.PSNotSupportedException", L"NotImplemented", L"NotSupported", null,
-                     L"Commands on other computers are not supported." );
+    if (arg( c, L"ComputerName" ) || arg( c, L"Session" ))
+    {
+        remote_failure( c, arg( c, L"ComputerName" ) ? arg( c, L"ComputerName" ) : arg( c, L"Session" ) );
+        return;
+    }
+    if (flag_arg( c, L"AsJob" ))
+        throw_error( binding_exception, L"InvalidArgument", L"AmbiguousParameterSet", null,
+                     L"Parameter set cannot be resolved using the specified named parameters." );
     for (i = 0; i < list_count( list ); i++) args[i] = list_item( list, i );
     if (!block || block->type != V_BLOCK)
         throw_convert( block ? block : null, L"System.Management.Automation.ScriptBlock", NULL );
@@ -2017,11 +2031,26 @@ const struct cmdlet cmdlets[] =
     { L"Clear-Content", cmd_clear_content, NULL, PATHS },
     { L"Clear-Host", cmd_nothing, NULL, L"" },
     { L"Clear-Variable", cmd_variable, NULL, L"Name:0 Include Exclude Force! PassThru! Scope" },
+    { L"Compare-Object", cmd_compare_object, NULL, L"ReferenceObject:0 DifferenceObject:1 SyncWindow Property "
+      L"ExcludeDifferent! IncludeEqual! PassThru! Culture CaseSensitive!" },
+    { L"Compress-Archive", cmd_compress_archive, NULL, L"Path:0 DestinationPath:1 LiteralPath|PSPath CompressionLevel "
+      L"Update! Force!" },
     { L"Convert-Path", cmd_resolve_path, NULL, L"Path:0 LiteralPath|PSPath|LP Relative!" },
+    { L"ConvertFrom-Csv", cmd_convert_from_csv, NULL, L"InputObject:0 Delimiter:1 UseCulture! Header" },
     { L"ConvertFrom-Json", cmd_convert_from_json, NULL, L"InputObject:0" },
     { L"ConvertFrom-StringData", cmd_string_data, NULL, L"StringData:0" },
+    { L"ConvertTo-Csv", cmd_convert_to_csv, item_convert_to_csv, L"InputObject:0 Delimiter:1 UseCulture! "
+      L"NoTypeInformation|NTI!" },
     { L"ConvertTo-Json", cmd_convert_to_json, NULL, L"InputObject:0 Depth Compress!" },
     { L"Copy-Item", cmd_copy_item, NULL, PATHS L"Destination:1 Container! Recurse! PassThru! FromSession ToSession" },
+    { L"Enter-PSSession", cmd_enter_pssession, NULL, L"ComputerName|Cn:0 Session Credential Port UseSSL! "
+      L"ConfigurationName ApplicationName Authentication SessionOption CertificateThumbprint ConnectionUri|URI|CU "
+      L"InstanceId Id Name VMName VMId ContainerId EnableNetworkAccess! RunAsAdministrator!" },
+    { L"Expand-Archive", cmd_expand_archive, NULL, L"Path:0 DestinationPath:1 LiteralPath|PSPath Force!" },
+    { L"Export-Clixml", cmd_export_clixml, NULL, L"Path:0 LiteralPath|PSPath InputObject Depth Force! "
+      L"NoClobber|NoOverwrite! Encoding" },
+    { L"Export-Csv", cmd_export_csv, item_export_csv, L"Path:0 Delimiter:1 LiteralPath|PSPath InputObject Force! "
+      L"NoClobber|NoOverwrite! Encoding Append! UseCulture! NoTypeInformation|NTI!" },
     { L"Export-ModuleMember", cmd_nothing, item_nothing, L"Function:0* Cmdlet Variable Alias" },
     { L"ForEach-Object", cmd_foreach, item_foreach, L"Process:0* Begin End MemberName ArgumentList|Args InputObject "
       L"RemainingScripts" },
@@ -2043,6 +2072,8 @@ const struct cmdlet cmdlets[] =
     { L"Get-Culture", cmd_get_culture, NULL, L"" },
     { L"Get-Date", cmd_get_date, NULL, L"Date|LastWriteTime:0 Format UFormat DisplayHint Year Month Day Hour Minute "
       L"Second Millisecond" },
+    { L"Get-Event", cmd_get_event, NULL, L"SourceIdentifier:0 EventIdentifier|Id" },
+    { L"Get-EventSubscriber", cmd_get_event_subscriber, NULL, L"SourceIdentifier:0 SubscriptionId|Id Force!" },
     { L"Get-ExecutionPolicy", cmd_get_execution_policy, NULL, L"Scope:0 List!" },
     { L"Get-FileHash", cmd_get_file_hash, NULL, L"Path:0 LiteralPath|PSPath Algorithm:1 InputStream" },
     { L"Get-Host", cmd_get_host, NULL, L"" },
@@ -2051,11 +2082,15 @@ const struct cmdlet cmdlets[] =
       L"Include Exclude Credential" },
     { L"Get-ItemPropertyValue", cmd_get_item_property, NULL,
       L"Path:0 Name|PSProperty:1 LiteralPath|PSPath|LP Filter Include Exclude Credential" },
+    { L"Get-Job", cmd_get_job, NULL, L"Id:0 Name InstanceId State Command HasMoreData Before After ChildJobState "
+      L"IncludeChildJob! Newest Filter" },
     { L"Get-Location", cmd_location, NULL, L"Path LiteralPath PSProvider PSDrive Stack! StackName PassThru!" },
     { L"Get-Member", cmd_get_member, NULL, L"Name:0 InputObject MemberType|Type View Static! Force!" },
     { L"Get-Module", cmd_nothing, item_nothing, L"Name:0 ListAvailable! All! Refresh! FullyQualifiedName PSEdition "
       L"PSSession" },
     { L"Get-PSDrive", cmd_drives, NULL, L"Name:0 Scope PSProvider Root LiteralName" },
+    { L"Get-PSSession", cmd_nothing, NULL, L"ComputerName|Cn:0 Name Id InstanceId State ApplicationName "
+      L"ConfigurationName Credential Port UseSSL! Authentication ConnectionUri|URI|CU ThrottleLimit SessionOption" },
     { L"Get-Process", cmd_get_process, NULL, L"Name|ProcessName:0 Id|PID ComputerName|Cn Module! "
       L"FileVersionInfo|FV|FVI! IncludeUserName! InputObject" },
     { L"Get-Random", cmd_get_random, NULL, L"Maximum:0 Minimum InputObject Count SetSeed" },
@@ -2069,6 +2104,8 @@ const struct cmdlet cmdlets[] =
       L"EnableAllPrivileges! Locale ThrottleLimit Authority" },
     { L"Group-Object", cmd_group, NULL, L"Property:0 NoElement! AsHashTable|AHT! AsString! InputObject Culture "
       L"CaseSensitive!" },
+    { L"Import-Clixml", cmd_import_clixml, NULL, L"Path:0 LiteralPath|PSPath IncludeTotalCount! Skip First" },
+    { L"Import-Csv", cmd_import_csv, NULL, L"Path:0 Delimiter:1 LiteralPath|PSPath UseCulture! Header Encoding" },
     { L"Import-Module", cmd_import_module, NULL, L"Name:0 Global! Prefix Function Cmdlet Variable Alias Force! "
       L"PassThru! AsCustomObject! MinimumVersion|Version MaximumVersion RequiredVersion ArgumentList|Args "
       L"DisableNameChecking! NoClobber|NoOverwrite! Scope" },
@@ -2088,11 +2125,15 @@ const struct cmdlet cmdlets[] =
       L"IgnoreWhiteSpace! InputObject" },
     { L"Move-Item", cmd_move_item, NULL, PATHS L"Destination:1 PassThru!" },
     { L"New-Alias", cmd_alias, NULL, L"Name:0 Value:1 Description Option PassThru! Scope Force!" },
+    { L"New-Event", cmd_new_event, NULL, L"SourceIdentifier:0 Sender:1 EventArguments:2 MessageData:3" },
     { L"New-Item", cmd_new_item, NULL, L"Path:0 Name ItemType|Type Value|Target Force! Credential" },
     { L"New-ItemProperty", cmd_set_item_property, NULL, L"Path:0 Name|PSProperty:1 LiteralPath|PSPath|LP "
       L"PropertyType|Type Value Force! Filter Include Exclude Credential InputObject PassThru!" },
     { L"New-Object", cmd_new_object, NULL, L"TypeName:0 ArgumentList|Args:1 Property ComObject Strict!" },
     { L"New-PSDrive", cmd_drives, NULL, L"Name:0 PSProvider:1 Root:2 Description Scope Persist! Credential" },
+    { L"New-PSSession", cmd_new_pssession, NULL, L"ComputerName|Cn:0 Credential Name Port UseSSL! ConfigurationName "
+      L"ApplicationName ThrottleLimit Authentication SessionOption CertificateThumbprint ConnectionUri|URI|CU "
+      L"Session EnableNetworkAccess! VMName VMId ContainerId RunAsAdministrator!" },
     { L"New-TimeSpan", cmd_new_timespan, NULL, L"Start|LastWriteTime:0 End:1 Days Hours Minutes Seconds" },
     { L"New-Variable", cmd_variable, NULL, L"Name:0 Value:1 Description Option Visibility Force! PassThru! Scope" },
     { L"Out-Default", cmd_out_host, NULL, L"InputObject Transcript!" },
@@ -2104,11 +2145,20 @@ const struct cmdlet cmdlets[] =
     { L"Pop-Location", cmd_location, NULL, L"Path LiteralPath PassThru! StackName" },
     { L"Push-Location", cmd_location, NULL, L"Path:0 LiteralPath|PSPath|LP PassThru! StackName" },
     { L"Read-Host", cmd_read_host, NULL, L"Prompt:0 AsSecureString!" },
+    { L"Receive-Job", cmd_receive_job, NULL, L"Job:0 Id Name InstanceId Location ComputerName Session Keep! "
+      L"NoRecurse! Force! Wait! AutoRemoveJob! WriteEvents! WriteJobInResults!" },
+    { L"Register-EngineEvent", cmd_register_engine_event, NULL, L"SourceIdentifier:0 Action:1 MessageData "
+      L"SupportEvent! Forward! MaxTriggerCount" },
+    { L"Register-ObjectEvent", cmd_register_object_event, NULL, L"InputObject:0 EventName:1 SourceIdentifier:2 "
+      L"Action:3 MessageData SupportEvent! Forward! MaxTriggerCount" },
+    { L"Remove-Event", cmd_remove_event, NULL, L"SourceIdentifier:0 EventIdentifier" },
     { L"Remove-Item", cmd_remove_item, NULL, PATHS L"Recurse! Stream" },
     { L"Remove-ItemProperty", cmd_remove_item_property, NULL,
       L"Path:0 Name|PSProperty:1 LiteralPath|PSPath|LP Force! Filter Include Exclude Credential NewName" },
+    { L"Remove-Job", cmd_remove_job, NULL, L"Job:0 Id Name InstanceId State Command Filter Force!" },
     { L"Remove-Module", cmd_nothing, NULL, L"Name:0 Force! FullyQualifiedName ModuleInfo" },
     { L"Remove-PSDrive", cmd_drives, NULL, L"Name:0 PSProvider Scope Force! LiteralName" },
+    { L"Remove-PSSession", cmd_nothing, item_nothing, L"Session:0 Id ComputerName|Cn Name InstanceId" },
     { L"Remove-Variable", cmd_variable, NULL, L"Name:0 Include Exclude Force! Scope" },
     { L"Rename-Item", cmd_move_item, NULL, L"Path:0 NewName:1 LiteralPath|PSPath|LP Force! PassThru! Credential" },
     { L"Rename-ItemProperty", cmd_remove_item_property, NULL,
@@ -2137,6 +2187,9 @@ const struct cmdlet cmdlets[] =
       L"IsAbsolute! Resolve! Credential" },
     { L"Start-BitsTransfer", cmd_bits_transfer, NULL, L"Source:0 Destination:1 Description DisplayName Priority "
       L"TransferType Asynchronous! RetryInterval RetryTimeout" },
+    { L"Start-Job", cmd_start_job, NULL, L"ScriptBlock|Command:0 InitializationScript:1 Name Credential FilePath "
+      L"LiteralPath|PSPath Authentication RunAs32! PSVersion InputObject ArgumentList|Args DefinitionName "
+      L"DefinitionPath Type" },
     { L"Start-Process", cmd_start_process, NULL, L"FilePath|PSPath:0 ArgumentList|Args:1 Credential WorkingDirectory "
       L"LoadUserProfile|Lup! NoNewWindow|nnw! PassThru! RedirectStandardError|RSE RedirectStandardInput|RSI "
       L"RedirectStandardOutput|RSO Verb WindowStyle Wait! UseNewEnvironment!" },
@@ -2144,6 +2197,7 @@ const struct cmdlet cmdlets[] =
     { L"Start-Sleep", cmd_start_sleep, NULL, L"Seconds:0 Milliseconds" },
     { L"Start-Transcript", cmd_transcript, NULL, L"Path:0 LiteralPath|PSPath Append! Force! NoClobber|NoOverwrite! "
       L"IncludeInvocationHeader! OutputDirectory" },
+    { L"Stop-Job", cmd_stop_job, NULL, L"Job:0 Id Name InstanceId State Filter PassThru!" },
     { L"Stop-Process", cmd_stop_process, NULL, L"Id:0 Name|ProcessName InputObject PassThru! Force!" },
     { L"Stop-Service", cmd_service, NULL, L"Name|ServiceName:0 DisplayName Force! NoWait! PassThru! Include Exclude "
       L"InputObject" },
@@ -2151,7 +2205,12 @@ const struct cmdlet cmdlets[] =
     { L"Tee-Object", cmd_tee_object, NULL, L"FilePath:0 Variable Append! LiteralPath InputObject" },
     { L"Test-Path", cmd_test_path, NULL, L"Path:0 LiteralPath|PSPath|LP Filter Include Exclude PathType|Type "
       L"IsValid! Credential OlderThan NewerThan" },
+    { L"Test-WSMan", cmd_test_wsman, NULL, L"ComputerName:0 Authentication Port UseSSL! ApplicationName Credential "
+      L"CertificateThumbprint" },
     { L"Unblock-File", cmd_unblock_file, NULL, L"Path:0 LiteralPath|PSPath" },
+    { L"Unregister-Event", cmd_unregister_event, NULL, L"SourceIdentifier:0 SubscriptionId|Id Force!" },
+    { L"Wait-Event", cmd_wait_event, NULL, L"SourceIdentifier:0 Timeout" },
+    { L"Wait-Job", cmd_wait_job, NULL, L"Job:0 Id Name InstanceId State Filter Any! Timeout|TimeoutSec Force!" },
     { L"Wait-Process", cmd_wait_process, NULL, L"Name|ProcessName:0 Id|PID|ProcessId Timeout|TimeoutSec InputObject" },
     { L"Where-Object", cmd_where, item_where, L"FilterScript|Property:0 Value:1 EQ|IEQ! CEQ! NE|INE! CNE! GT|IGT! "
       L"CGT! GE|IGE! CGE! LT|ILT! CLT! LE|ILE! CLE! Like|ILike! CLike! NotLike|INotLike! CNotLike! Match|IMatch! "

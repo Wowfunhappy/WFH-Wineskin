@@ -75,16 +75,11 @@ static void skip_space( struct parser *ps, BOOL newlines )
     }
 }
 
-void DECLSPEC_NORETURN syntax_error( struct parser *ps, const WCHAR *fmt, ... )
+static void DECLSPEC_NORETURN parse_error( struct parser *ps, const WCHAR *id, const WCHAR *message )
 {
     struct node *node = new_node( N_LITERAL );
     const WCHAR *end = ps->p;
-    va_list args;
-    WCHAR *message;
 
-    va_start( args, fmt );
-    message = vformat( fmt, args );
-    va_end( args );
     if (!*ps->p) ps->incomplete = TRUE;
     while (*end && !iswspace( *end ) && end < ps->p + 20) end++;
     node->source = ps->source;
@@ -93,9 +88,25 @@ void DECLSPEC_NORETURN syntax_error( struct parser *ps, const WCHAR *fmt, ... )
     ctx.node = node;
     ctx.call = NULL;
     unwinding.error = new_error( new_exception( L"System.Management.Automation.ParseException", message, NULL ),
-                                 L"ParserError", L"ParseError", null );
+                                 L"ParserError", id, null );
     unwinding.terminating = TRUE;
     raise_flow( FLOW_ERROR );
+}
+
+void DECLSPEC_NORETURN syntax_error( struct parser *ps, const WCHAR *fmt, ... )
+{
+    va_list args;
+    WCHAR *message;
+
+    va_start( args, fmt );
+    message = vformat( fmt, args );
+    va_end( args );
+    parse_error( ps, L"ParseError", message );
+}
+
+static void DECLSPEC_NORETURN syntax_error_id( struct parser *ps, const WCHAR *id, const WCHAR *message )
+{
+    parse_error( ps, id, message );
 }
 
 static void expect( struct parser *ps, WCHAR c, const WCHAR *after )
@@ -1265,6 +1276,194 @@ static struct node *parse_catch_types( struct parser *ps )
     return types;
 }
 
+static struct class_member *add_member( struct script_type *t )
+{
+    if (!(t->count & (t->count + 1)))  /* the list grows at 1, 3, 7... */
+    {
+        struct class_member *members = xalloc( (t->count + 1) * 2 * sizeof(*members) );
+        if (t->count) memcpy( members, t->members, t->count * sizeof(*members) );
+        t->members = members;
+    }
+    return memset( &t->members[t->count++], 0, sizeof(*t->members) );
+}
+
+static void expect_member_end( struct parser *ps )
+{
+    skip_space( ps, FALSE );
+    if (*ps->p && *ps->p != ';' && *ps->p != '}' && !is_newline( *ps->p ))
+        syntax_error( ps, L"Unexpected token '%s' in expression or statement.", current_token( ps ) );
+}
+
+/* attributes such as [Flags()] in front of a statement; FALSE if there are none */
+static BOOL parse_statement_attributes( struct parser *ps, BOOL *flags )
+{
+    BOOL any = FALSE;
+    while (*ps->p == '[')
+    {
+        const WCHAR *start = ps->p + 1, *q = start;
+        WCHAR *name;
+        while (is_name_char( *q ) || *q == '.') q++;
+        if (*q != '(' || q == start) return FALSE;
+        name = xstrndup( start, q - start );
+        ps->p = q + 1;
+        parse_attribute( ps, name, NULL, NULL );
+        skip_space( ps, TRUE );
+        if (*ps->p != ']') return FALSE;
+        ps->p++;
+        if (one_of( name, L"Flags|FlagsAttribute|System.Flags|System.FlagsAttribute" )) *flags = TRUE;
+        skip_space( ps, TRUE );
+        any = TRUE;
+    }
+    return any;
+}
+
+/* class and enum definitions; they are defined when the whole text has been parsed */
+static struct node *parse_type_definition( struct parser *ps, struct node *n, BOOL flags )
+{
+    struct script_type *t = xalloc( sizeof(*t) ), **last;
+    BOOL is_enum = take_keyword( ps, L"enum" );
+    const WCHAR *start;
+
+    if (!is_enum) take_keyword( ps, L"class" );
+    t->is_enum = is_enum;
+    t->flags = flags;
+    t->node = n;
+    skip_space( ps, TRUE );
+    for (start = ps->p; is_name_char( *ps->p ); ps->p++) ;
+    if (ps->p == start) syntax_error( ps, L"Missing name after %s keyword.", is_enum ? L"enum" : L"class" );
+    t->name = xstrndup( start, ps->p - start );
+    skip_space( ps, TRUE );
+    if (*ps->p == ':')
+    {
+        t->bases = new_array();
+        do
+        {
+            ps->p++;
+            skip_space( ps, TRUE );
+            for (start = ps->p; is_name_char( *ps->p ) || *ps->p == '.' || *ps->p == '`'; ps->p++) ;
+            if (*ps->p == '[')
+            {
+                int depth = 0;
+                do { if (*ps->p == '[') depth++; else if (*ps->p == ']') depth--; ps->p++; } while (*ps->p && depth);
+            }
+            if (ps->p == start) syntax_error( ps, L"Missing a type name after ':'." );
+            array_add( t->bases, new_string_len( start, ps->p - start ) );
+            skip_space( ps, TRUE );
+        } while (*ps->p == ',');
+    }
+    if (*ps->p != '{') syntax_error( ps, L"Missing '{' in %s definition.", is_enum ? L"enum" : L"class" );
+    ps->p++;
+    for (;;)
+    {
+        struct class_member *m;
+        const WCHAR *member_start;
+        BOOL is_static = FALSE, hidden = FALSE;
+        WCHAR *type = NULL;
+
+        skip_space( ps, TRUE );
+        while (*ps->p == ';') { ps->p++; skip_space( ps, TRUE ); }
+        if (*ps->p == '}') break;
+        if (!*ps->p) syntax_error( ps, L"Missing closing '}' in statement block or type definition." );
+        member_start = ps->p;
+        if (is_enum)
+        {
+            m = add_member( t );
+            for (start = ps->p; is_name_char( *ps->p ); ps->p++) ;
+            if (ps->p == start) syntax_error( ps, L"Unexpected token '%s' in expression or statement.", current_token( ps ) );
+            m->name = xstrndup( start, ps->p - start );
+            m->node = start_node( ps, N_LITERAL );
+            m->node->start = start;
+            skip_space( ps, FALSE );
+            if (*ps->p == '=')
+            {
+                ps->p++;
+                skip_space( ps, FALSE );
+                m->initial = parse_expression( ps );
+            }
+            expect_member_end( ps );
+            end_node( ps, m->node );
+            continue;
+        }
+        for (;;)  /* attributes, modifiers and the type */
+        {
+            if (*ps->p == '[')
+            {
+                const WCHAR *q = ps->p + 1;
+                while (is_name_char( *q ) || *q == '.') q++;
+                if (*q == '(')
+                {
+                    WCHAR *name = xstrndup( ps->p + 1, q - ps->p - 1 );
+                    ps->p = q + 1;
+                    parse_attribute( ps, name, NULL, NULL );
+                    skip_space( ps, TRUE );
+                    expect( ps, ']', L"attribute" );
+                }
+                else
+                {
+                    if (type) syntax_error( ps, L"Unexpected token '%s' in expression or statement.", current_token( ps ) );
+                    type = parse_type_name( ps );
+                }
+                skip_space( ps, TRUE );
+                continue;
+            }
+            if (take_keyword( ps, L"static" )) { is_static = TRUE; skip_space( ps, TRUE ); continue; }
+            if (take_keyword( ps, L"hidden" )) { hidden = TRUE; skip_space( ps, TRUE ); continue; }
+            break;
+        }
+        m = add_member( t );
+        m->is_static = is_static;
+        m->hidden = hidden;
+        m->type = type;
+        m->node = start_node( ps, N_LITERAL );
+        m->node->start = member_start;
+        if (starts_variable( ps->p ))  /* a property */
+        {
+            ps->p++;
+            m->name = parse_variable_name( ps );
+            skip_space( ps, FALSE );
+            if (*ps->p == '=')
+            {
+                ps->p++;
+                skip_space( ps, TRUE );
+                m->initial = parse_expression( ps );
+            }
+            expect_member_end( ps );
+            end_node( ps, m->node );
+            continue;
+        }
+        for (start = ps->p; is_name_char( *ps->p ); ps->p++) ;
+        if (ps->p == start) syntax_error( ps, L"Unexpected token '%s' in expression or statement.", current_token( ps ) );
+        m->name = xstrndup( start, ps->p - start );
+        m->is_method = TRUE;
+        m->constructor = same( m->name, t->name );
+        skip_space( ps, TRUE );
+        if (*ps->p != '(') syntax_error( ps, L"Missing '(' in method declaration." );
+        ps->p++;
+        m->params = parse_parameters( ps );
+        expect( ps, ')', L"method parameter list" );
+        skip_space( ps, TRUE );
+        if (m->constructor && *ps->p == ':')
+        {
+            ps->p++;
+            skip_space( ps, TRUE );
+            if (!take_keyword( ps, L"base" )) syntax_error( ps, L"Missing base keyword." );
+            skip_space( ps, TRUE );
+            if (*ps->p != '(') syntax_error( ps, L"Missing '(' in base constructor call." );
+            m->base_args = new_node( N_CALL );
+            add_kid( m->base_args, NULL );
+            add_kid( m->base_args, NULL );
+            parse_call_arguments( ps, m->base_args );
+        }
+        end_node( ps, m->node );
+        m->body = parse_block( ps );
+    }
+    ps->p++;
+    for (last = &ps->types; *last; last = &(*last)->next) ;
+    *last = t;
+    n->type = N_STATEMENTS;
+    return end_node( ps, n );
+}
+
 static struct node *parse_statement( struct parser *ps )
 {
     struct node *n = start_node( ps, N_PIPELINE );
@@ -1279,6 +1478,14 @@ static struct node *parse_statement( struct parser *ps )
     }
     n->name = label;
 
+    if (*ps->p == '[')
+    {
+        const WCHAR *save = ps->p;
+        BOOL flags = FALSE;
+        if (parse_statement_attributes( ps, &flags ) && (peek_keyword( ps, L"enum" ) || peek_keyword( ps, L"class" )))
+            return parse_type_definition( ps, n, flags );
+        ps->p = save;
+    }
     if (!iswalpha( *ps->p )) goto pipeline;
     if (take_keyword( ps, L"if" ))
     {
@@ -1431,9 +1638,21 @@ static struct node *parse_statement( struct parser *ps )
         const WCHAR *q = ps->p;
         while (is_name_char( *q )) q++;
         while (is_blank( *q )) q++;
-        if (iswalpha( *q ))
+        if (iswalpha( *q ) || *q == '_')
         {
+            if (peek_keyword( ps, L"class" ) || peek_keyword( ps, L"enum" )) return parse_type_definition( ps, n, FALSE );
+            /* workflows need Windows Workflow Foundation and DSC configurations their module, neither of which is
+             * there; as a 32-bit Windows PowerShell does on a 64-bit Windows, the parser refuses them */
             FIXME( "%s definitions are not supported\n", debugstr_w(current_token( ps )) );
+            if (peek_keyword( ps, L"workflow" ))
+            {
+                BOOL wow64 = FALSE;
+                IsWow64Process( GetCurrentProcess(), &wow64 );
+                syntax_error_id( ps, wow64 ? L"WorkflowNotSupportedInx86" : L"WorkflowNotSupported", wow64 ?
+                                 L"Windows PowerShell Workflow is not supported in a Windows PowerShell x86-based "
+                                 L"console. Open a Windows PowerShell x64-based console, and then try again." :
+                                 L"Windows PowerShell Workflow is not supported in this Windows PowerShell console." );
+            }
             syntax_error( ps, L"The '%s' keyword is not supported in this version of the language.", current_token( ps ) );
         }
     }

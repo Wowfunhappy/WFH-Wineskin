@@ -26,22 +26,25 @@
  * scopes; if, switch, while, do, for, foreach with break, continue and labels; return, exit, throw, try/catch/finally,
  * trap; variables ($global:, $script:, $env:), typed variables, multiple and compound assignment; strings with
  * expansion, here-strings; numbers with suffixes; arrays, hash tables, [ordered], [pscustomobject], casts; the
- * operators; redirection of the streams 1 to 6 to files, $null and each other. Classes, enums, workflows, remoting,
- * jobs, events and modules other than script files are not there.
+ * operators; redirection of the streams 1 to 6 to files, $null and each other; classes and enums (classes.c).
+ * Background jobs run in another powershell.exe ("-s"), events come from the engine, processes and timers (jobs.c).
+ * Workflows, DSC configurations and C# source for Add-Type are refused; remoting fails as without the WinRM
+ * service; modules are script files.
  *
  * Errors: records with category, position and id, shown as Windows PowerShell shows them; terminating and
  * non-terminating ones, $ErrorActionPreference, -ErrorAction, -ErrorVariable, $Error, $?.
  *
  * .NET: no runtime, but the members scripts use of the types in value.c's table: strings, numbers, dates, [Math],
  * [Convert], [Environment], [IO.Path], [IO.File], [IO.Directory], [regex], [guid], [version], collections, encodings,
- * processes, registry keys, WebClient... (dotnet.c), and COM objects through IDispatch.
+ * processes, registry keys, WebClient... (dotnet.c), zip archives (archive.c), and COM objects through IDispatch.
  *
  * Commands: the cmdlets in cmdlets.c's table, aliases, functions, .ps1 files and programs. Output that no command
  * takes is formatted as tables and lists (output.c).
  *
  * Command line: -Command (-c) <text...>, -Command - (the script from standard input), -File <path> <arguments>,
- * -EncodedCommand <base64 UTF-16>; the other options (-NoProfile, -NonInteractive, -ExecutionPolicy ...) are accepted
- * and, but for -ExecutionPolicy, ignored. An option may be given by its first letters.
+ * -EncodedCommand <base64 UTF-16>, -NoExit (standard input gives further commands after the script, unless it
+ * exits); the other options (-NoProfile, -NonInteractive, -ExecutionPolicy ...) are accepted and, but for
+ * -ExecutionPolicy, ignored. An option may be given by its first letters.
  *
  * The exit code is the script's "exit n"; without it, with -Command and the like 1 when the last statement failed and
  * 0 otherwise, with -File 1 when an error ended the script and 0 otherwise. */
@@ -82,6 +85,7 @@ struct node *parse_script( const WCHAR *text, const WCHAR *file, BOOL incomplete
     flow = protect( parse_text, &state );
     if (state.ps.incomplete && incomplete_ok) return NULL;
     if (flow == FLOW_ERROR) raise_error( unwinding.error, TRUE );
+    if (state.ps.types) define_types( state.ps.types );
     return state.tree;
 }
 
@@ -138,6 +142,8 @@ static void run_script_protected( void *arg )
     run_part( &inv, 3 );
 }
 
+static BOOL exited;     /* a script ran "exit" */
+
 /* runs a script to its end; FLOW_NONE, FLOW_EXIT or FLOW_ERROR */
 static enum flow run_script( struct script *script )
 {
@@ -156,6 +162,7 @@ static enum flow run_script( struct script *script )
         last_failed = TRUE;
     }
     host_end();
+    if (flow == FLOW_EXIT) exited = TRUE;
     return flow == FLOW_EXIT || flow == FLOW_ERROR ? flow : FLOW_NONE;
 }
 
@@ -170,14 +177,23 @@ static int run_command_text( const WCHAR *text )
     return flow == FLOW_ERROR || last_failed ? 1 : 0;
 }
 
+/* the interactive prompt, written when standard input is a console */
+static void prompt( BOOL several )
+{
+    DWORD mode;
+    if (!GetConsoleMode( GetStdHandle( STD_INPUT_HANDLE ), &mode )) return;
+    host_write( several ? L">> " : format( L"PS %s> ", to_string( location() ) ) );
+}
+
 /* runs standard input a statement at a time as its lines arrive, as for a program that writes commands to it and
- * reads their output; an empty line ends a statement of several lines */
-static int run_stdin(void)
+ * reads their output; an empty line ends a statement of several lines. With prompts, as an interactive shell: a
+ * prompt in front of each statement when standard input is a console. */
+static int run_stdin( BOOL prompts )
 {
     HANDLE input = GetStdHandle( STD_INPUT_HANDLE );
     struct text line = { NULL }, pending = { NULL };
     char bytes[8];
-    BOOL several = FALSE;
+    BOOL several = FALSE, start = TRUE;
     DWORD read;
 
     for (;;)
@@ -185,6 +201,9 @@ static int run_stdin(void)
         unsigned int count = 0, need = 1;
         BOOL eof = FALSE;
         struct script script = { NULL };
+
+        if (start && prompts) prompt( several );
+        start = FALSE;
 
         while (count < need && !eof)  /* a UTF-8 character */
         {
@@ -194,6 +213,7 @@ static int run_stdin(void)
             if (!eof) count++;
         }
         if (count && bytes[0] != '\n') { text_add( &line, bytes_to_text( bytes, count, CP_UTF8 ) ); if (!eof) continue; }
+        start = TRUE;
         if (line.len || !eof)
         {
             text_add( &pending, text_get( &line ) );
@@ -360,8 +380,16 @@ static BOOL is_option( const WCHAR *opt, const WCHAR *name, const WCHAR *shortes
 
 struct command_line { int argc; WCHAR **argv; int ret; };
 
+/* with -NoExit, what standard input gives runs after the script, unless the script exited */
+static int after_script( int ret, BOOL no_exit )
+{
+    if (!no_exit || exited) return ret;
+    return run_stdin( TRUE );
+}
+
 static int run_command_line( int argc, WCHAR **argv )
 {
+    BOOL no_exit = FALSE;
     int i;
 
     set_up_session();
@@ -369,14 +397,15 @@ static int run_command_line( int argc, WCHAR **argv )
     {
         const WCHAR *opt = argv[i];
 
-        if (!is_dash( opt[0] ) && opt[0] != '/') return run_command_text( join_args( argc, argv, i ) );
+        if (!is_dash( opt[0] ) && opt[0] != '/')
+            return after_script( run_command_text( join_args( argc, argv, i ) ), no_exit );
         opt++;
         if (is_dash( *opt )) opt++;
-        if (!*opt) return run_stdin();
+        if (!*opt) return run_stdin( FALSE );
         if (is_option( opt, L"Command", L"c", L"" ))
         {
-            if (i + 1 < argc && !wcscmp( argv[i + 1], L"-" )) return run_stdin();
-            return run_command_text( join_args( argc, argv, i + 1 ) );
+            if (i + 1 < argc && !wcscmp( argv[i + 1], L"-" )) return run_stdin( FALSE );
+            return after_script( run_command_text( join_args( argc, argv, i + 1 ) ), no_exit );
         }
         if (is_option( opt, L"EncodedCommand", L"e", L"ec" ) && !same( opt, L"ex" ))
         {
@@ -387,13 +416,14 @@ static int run_command_line( int argc, WCHAR **argv )
                                   L"properly encoded. The value must be Base64 encoded.\r\n" );
                 return 0xfffd0000;
             }
-            return run_command_text( xstrndup( (WCHAR *)bytes->bytes, bytes->count / sizeof(WCHAR) ) );
+            return after_script( run_command_text( xstrndup( (WCHAR *)bytes->bytes, bytes->count / sizeof(WCHAR) ) ),
+                                 no_exit );
         }
         if (is_option( opt, L"File", L"f", L"" ))
         {
             if (i + 1 >= argc) return 0xfffd0000;
-            if (!wcscmp( argv[i + 1], L"-" )) return run_stdin();
-            return run_file( argc - i - 1, argv + i + 1 );
+            if (!wcscmp( argv[i + 1], L"-" )) return run_stdin( FALSE );
+            return after_script( run_file( argc - i - 1, argv + i + 1 ), no_exit );
         }
         if (is_option( opt, L"ExecutionPolicy", L"ex", L"ep" ) && i + 1 < argc)
         {
@@ -410,16 +440,19 @@ static int run_command_line( int argc, WCHAR **argv )
             i++;
             continue;
         }
-        /* -NoProfile, -NonInteractive, -NoLogo, -Sta, -Mta, -NoExit... */
+        if (is_option( opt, L"NoExit", L"noe", L"" )) no_exit = TRUE;
+        if (!wcscmp( opt, L"s" ) || same( opt, L"ServerMode" )) return run_job_server();  /* the process of a job */
+        /* -NoProfile, -NonInteractive, -NoLogo, -Sta, -Mta... */
     }
     /* an interactive shell: read commands from standard input */
-    return run_stdin();
+    return run_stdin( TRUE );
 }
 
 static DWORD WINAPI shell_thread( void *arg )
 {
     struct command_line *line = arg;
     line->ret = run_command_line( line->argc, line->argv );
+    engine_exiting();
     return 0;
 }
 
