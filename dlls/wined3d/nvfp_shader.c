@@ -104,6 +104,8 @@ struct nvfp_ctx
     unsigned int hs_output_count;            /* its output control points */
     unsigned int hs_patch_count;             /* its patch constant registers, NVQ[] */
     uint32_t idxtemp_mask;                   /* indexable temporaries x<n>, NVIX<n>[], in use */
+    unsigned int if_depth;                   /* if blocks the current instruction is in */
+    unsigned int loop_depth;                 /* loops the current instruction is in */
 };
 
 static void nvfp_fail(struct nvfp_ctx *ctx, const char *what)
@@ -987,11 +989,10 @@ static void nvfp_texel(struct nvfp_ctx *ctx, const char *base, const struct wine
  * in words (reg_maps keeps the stride in words), for a typed one (an atomic's
  * 32-bit element) src.x. "index" and "offset" may be separate sources
  * (structured stores and loads). */
-static void nvfp_word_index(struct nvfp_ctx *ctx, unsigned int uav,
+static void nvfp_word_index_info(struct nvfp_ctx *ctx, const struct wined3d_shader_resource_info *info,
         const struct wined3d_shader_src_param *index, const struct wined3d_shader_src_param *offset,
         unsigned int offset_component)
 {
-    const struct wined3d_shader_resource_info *info = &ctx->reg_maps->uav_resource_info[uav];
     char a[128], b[128];
 
     nvfp_scratch(ctx, 3);
@@ -1017,6 +1018,84 @@ static void nvfp_word_index(struct nvfp_ctx *ctx, unsigned int uav,
     {
         nvfp_src_scalar(ctx, a, sizeof(a), index, 0);
         nvfp_line(ctx, "MOV.U NVT3.x, %s;\n", a);
+    }
+}
+
+static void nvfp_word_index(struct nvfp_ctx *ctx, unsigned int uav,
+        const struct wined3d_shader_src_param *index, const struct wined3d_shader_src_param *offset,
+        unsigned int offset_component)
+{
+    nvfp_word_index_info(ctx, &ctx->reg_maps->uav_resource_info[uav], index, offset, offset_component);
+}
+
+static void nvfp_dst_component(struct nvfp_ctx *ctx, char *out, size_t size,
+        const struct wined3d_shader_dst_param *dst, unsigned int c);
+
+/* ld, ld_raw and ld_structured from a buffer shader resource view: through the view's buffer texture, which the
+ * carrier reads at the coordinate NVFP_SRV_TAG(resource) (glsl_shader.c), named @NVFPSRVTEX<resource>@ (nv_fastpath.c,
+ * nvfp_resolve_view_texture()). A typed load fetches its element, converted by the texture as the GLSL path's
+ * texelFetch() is. Raw and structured loads fetch words; a structure of a multiple of 16 bytes is read from a texture
+ * of four words a texel (wined3d_shader_resource_words4(), struct wined3d_gl_view), so the word's texel is fetched and
+ * the word picked from it. Outside the view every fetch gives zero. */
+static void nvfp_srv_load(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    bool structured = ins->handler_idx == WINED3DSIH_LD_STRUCTURED, typed = ins->handler_idx == WINED3DSIH_LD;
+    const struct wined3d_shader_src_param *res = &ins->src[structured ? 2 : 1];
+    unsigned int idx = res->reg.idx[0].offset, c, t;
+    const struct wined3d_shader_resource_info *info;
+    char dst[128], a[128];
+    const char *type;
+    bool words4;
+
+    if (res->reg.idx[0].rel_addr || idx >= ARRAY_SIZE(ctx->reg_maps->resource_info) || idx >= 128
+            || (info = &ctx->reg_maps->resource_info[idx])->type != WINED3D_SHADER_RESOURCE_BUFFER)
+    {
+        nvfp_fail(ctx, "shader resource load that is not from a buffer");
+        return;
+    }
+    ctx->uses->srv_mask[idx / 32] |= 1u << (idx % 32);
+    t = nvfp_scratch(ctx, 4);
+    nvfp_scratch(ctx, 8);
+    if (typed)
+    {
+        switch (info->data_type)
+        {
+            case WINED3D_DATA_FLOAT:
+            case WINED3D_DATA_UNORM:
+            case WINED3D_DATA_SNORM: type = "F"; break;
+            case WINED3D_DATA_INT:   type = "S"; break;
+            default:                 type = "U"; break;
+        }
+        nvfp_src_scalar(ctx, a, sizeof(a), &ins->src[0], 0);
+        nvfp_line(ctx, "MOV.U NVT6, {0, 0, 0, 0};\nMOV.U NVT6.x, %s;\n", a);
+        nvfp_line(ctx, "TXF.%s NVT%u, NVT6, @NVFPSRVTEX%u@, BUFFER;\n", type, t, idx);
+    }
+    else
+    {
+        words4 = wined3d_shader_resource_words4(ctx->reg_maps, idx);
+        nvfp_word_index_info(ctx, info, &ins->src[0], structured ? &ins->src[1] : NULL, 0);
+        nvfp_line(ctx, "MOV.U NVT%u, {0, 0, 0, 0};\nMOV.U NVT6, {0, 0, 0, 0};\n", t);
+        for (c = 0; c < 4; ++c)
+        {
+            if (!words4)
+            {
+                nvfp_line(ctx, "ADD.U NVT6.x, NVT3.x, {%u, 0, 0, 0}.x;\nTXF.U NVT8, NVT6, @NVFPSRVTEX%u@, BUFFER;\n"
+                        "MOV.U NVT%u.%c, NVT8.x;\n", c, idx, t, nvfp_comp[c]);
+                continue;
+            }
+            nvfp_line(ctx, "ADD.U NVT5.x, NVT3.x, {%u, 0, 0, 0}.x;\nSHR.U NVT6.x, NVT5.x, {2, 0, 0, 0}.x;\n"
+                    "AND.U NVT5.x, NVT5.x, {3, 0, 0, 0}.x;\nTXF.U NVT8, NVT6, @NVFPSRVTEX%u@, BUFFER;\n"
+                    "SEQ.U NVT5, NVT5.xxxx, {0, 1, 2, 3};\nAND.U NVT5, NVT5, NVT8;\n"
+                    "OR.U NVT5.x, NVT5.x, NVT5.y;\nOR.U NVT5.z, NVT5.z, NVT5.w;\nOR.U NVT%u.%c, NVT5.x, NVT5.z;\n",
+                    c, idx, t, nvfp_comp[c]);
+        }
+    }
+    for (c = 0; c < 4; ++c)
+    {
+        if (!(ins->dst[0].write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+            continue;
+        nvfp_dst_component(ctx, dst, sizeof(dst), &ins->dst[0], c);
+        nvfp_line(ctx, "MOV.U %s, NVT%u.%c;\n", dst, t, nvfp_comp[nvfp_swizzle_component(res->swizzle, c)]);
     }
 }
 
@@ -1423,6 +1502,30 @@ static void nvfp_counter(struct nvfp_ctx *ctx, const struct wined3d_shader_instr
 /* Dispatch.                                                          */
 /* ------------------------------------------------------------------ */
 
+/* A return before the shader's end, inside if blocks: what the stage does at its end, then RET, which ends
+ * the program (its call stack is empty). A vertex or domain shader's end writes its outputs
+ * (@NVFPEPILOGUE@), a pixel shader's is @NVFPPSEND@, both replaced by the caller (glsl_shader.c); a geometry
+ * shader has written its vertices. Not inside a loop, where RET would leave the loop's state behind, nor in a
+ * hull shader's phases (nvfp_generate_hull()). */
+static void nvfp_early_return(struct nvfp_ctx *ctx)
+{
+    if (ctx->loop_depth)
+    {
+        nvfp_fail(ctx, "ret inside a loop");
+        return;
+    }
+    if (ctx->type == WINED3D_SHADER_TYPE_HULL)
+    {
+        nvfp_fail(ctx, "ret inside a hull shader phase's if block");
+        return;
+    }
+    if (ctx->type == WINED3D_SHADER_TYPE_VERTEX || ctx->type == WINED3D_SHADER_TYPE_DOMAIN)
+        nvfp_line(ctx, "@NVFPEPILOGUE@\n");
+    else if (ctx->type == WINED3D_SHADER_TYPE_PIXEL)
+        nvfp_line(ctx, "@NVFPPSEND@\n");
+    nvfp_line(ctx, "RET;\n");
+}
+
 static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
 {
     ctx->rel_count = 0;
@@ -1596,12 +1699,24 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         {
             const char *cond = nvfp_condition(ctx, ins);
             nvfp_line(ctx, "IF %s;\n", cond);
+            ++ctx->if_depth;
             break;
         }
         case WINED3DSIH_ELSE:    nvfp_line(ctx, "ELSE;\n"); break;
-        case WINED3DSIH_ENDIF:   nvfp_line(ctx, "ENDIF;\n"); break;
-        case WINED3DSIH_LOOP:    nvfp_line(ctx, "REP.S ;\n"); break;
-        case WINED3DSIH_ENDLOOP: nvfp_line(ctx, "ENDREP;\n"); break;
+        case WINED3DSIH_ENDIF:
+            nvfp_line(ctx, "ENDIF;\n");
+            if (ctx->if_depth)
+                --ctx->if_depth;
+            break;
+        case WINED3DSIH_LOOP:
+            nvfp_line(ctx, "REP.S ;\n");
+            ++ctx->loop_depth;
+            break;
+        case WINED3DSIH_ENDLOOP:
+            nvfp_line(ctx, "ENDREP;\n");
+            if (ctx->loop_depth)
+                --ctx->loop_depth;
+            break;
         case WINED3DSIH_BREAK:
             ctx->uses_cc = true;
             nvfp_line(ctx, "MOV.U.CC RC.x, {1, 0, 0, 0};\nBRK (NE.x);\n");
@@ -1639,10 +1754,24 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
          * writes and the EMIT). A hull shader phase's ret ends the phase
          * (nvfp_generate_hull()). */
         case WINED3DSIH_RET:
+            if (ctx->if_depth || ctx->loop_depth)
+            {
+                nvfp_early_return(ctx);
+                break;
+            }
             if (ctx->type == WINED3D_SHADER_TYPE_VERTEX || ctx->type == WINED3D_SHADER_TYPE_DOMAIN)
                 nvfp_line(ctx, "@NVFPEPILOGUE@\n");
             ctx->ended = true;
             break;
+        case WINED3DSIH_RETP:
+        {
+            const char *cond = nvfp_condition(ctx, ins);
+
+            nvfp_line(ctx, "IF %s;\n", cond);
+            nvfp_early_return(ctx);
+            nvfp_line(ctx, "ENDIF;\n");
+            break;
+        }
         case WINED3DSIH_EMIT:
         case WINED3DSIH_EMIT_STREAM:
         case WINED3DSIH_CUT:
@@ -1667,8 +1796,18 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_LD_STRUCTURED:
             if (ins->src[ins->handler_idx == WINED3DSIH_LD_STRUCTURED ? 2 : 1].reg.type == WINED3DSPR_UAV)
                 nvfp_load(ctx, ins);
+            else if (ins->src[ins->handler_idx == WINED3DSIH_LD_STRUCTURED ? 2 : 1].reg.type == WINED3DSPR_RESOURCE)
+                nvfp_srv_load(ctx, ins);
             else
                 nvfp_fail(ctx, "shader resource load");
+            break;
+        case WINED3DSIH_LD:
+            if (ins->src[1].reg.type == WINED3DSPR_RESOURCE && !ins->src[1].reg.idx[0].rel_addr
+                    && ins->src[1].reg.idx[0].offset < ARRAY_SIZE(ctx->reg_maps->resource_info)
+                    && ctx->reg_maps->resource_info[ins->src[1].reg.idx[0].offset].type == WINED3D_SHADER_RESOURCE_BUFFER)
+                nvfp_srv_load(ctx, ins);
+            else
+                nvfp_fail(ctx, "texture load");
             break;
         case WINED3DSIH_STORE_UAV_TYPED: nvfp_store_typed(ctx, ins); break;
         case WINED3DSIH_LD_UAV_TYPED:    nvfp_load_typed(ctx, ins); break;

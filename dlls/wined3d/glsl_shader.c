@@ -8167,6 +8167,20 @@ static void shader_glsl_nvfp_keep_resources(struct wined3d_string_buffer *keep,
                     prefix, i, (int)(0x7a5e8000u + i));
         }
     }
+    /* A buffer shader resource view the body reads (nvfp_srv_load()): a read at the view's tag coordinate,
+     * 0x7a5e9000 + its register, names its texture (nv_fastpath.c, NVFP_SRV_TAG). */
+    for (i = 0; i < ARRAY_SIZE(program->uses.srv_mask) * 32; ++i)
+    {
+        enum wined3d_data_type data_type;
+
+        if (!(program->uses.srv_mask[i / 32] & (1u << (i % 32))) || i >= ARRAY_SIZE(reg_maps->resource_info))
+            continue;
+        data_type = reg_maps->resource_info[i].data_type;
+        shader_addline(keep, "nvfp_keep ^= %s(texelFetch(%s_sampler%u, %d));\n",
+                data_type == WINED3D_DATA_UINT || data_type == WINED3D_DATA_INT ? "uvec4" : "floatBitsToUint",
+                prefix, shader_glsl_find_sampler(&reg_maps->sampler_map, i, WINED3D_SAMPLER_DEFAULT),
+                (int)(0x7a5e9000u + i));
+    }
     mask = program->uses.counter_mask;
     while (mask)
     {
@@ -8322,7 +8336,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
         struct wined3d_string_buffer *keep)
 {
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
-    struct wined3d_string_buffer body, prologue;
+    struct wined3d_string_buffer body, prologue, tail;
     struct glsl_nvfp_program *program;
     bool ok = false;
 
@@ -8348,6 +8362,13 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
         free(program);
         return NULL;
     }
+    if (!string_buffer_init(&tail))
+    {
+        string_buffer_free(&prologue);
+        string_buffer_free(&body);
+        free(program);
+        return NULL;
+    }
 
     if (!wined3d_nvfp_generate_body(shader, &body, &program->uses))
     {
@@ -8356,6 +8377,21 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
     }
     if (!shader_glsl_nvfp_check(gl_info, shader, program, args->nvfp_shadow_mask))
         goto done;
+    /* The carrier names a shader resource view's texture by its sampler, which an entry read as a constant or
+     * from the merged buffer texture, or sharing another's unit, doesn't have (wined3d_shader_get_sampler_aliases()). */
+    if (program->uses.srv_mask[0] | program->uses.srv_mask[1] | program->uses.srv_mask[2] | program->uses.srv_mask[3])
+    {
+        unsigned int a;
+
+        for (a = 0; a < ARRAY_SIZE(args->sampler_alias); ++a)
+        {
+            if (args->sampler_alias[a])
+            {
+                TRACE_(d3d_nvfp)("pixel shader %p: shader resource views with aliased samplers.\n", shader);
+                goto done;
+            }
+        }
+    }
 
     /* At a forced sample count (wined3d_state_forced_samples()) the body
      * computes the coverage of the count's pattern, which is the input
@@ -8410,23 +8446,31 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
         TRACE_(d3d_nvfp)("pixel shader %p: an input the translation doesn't form.\n", shader);
         goto done;
     }
+    /* What the program does at its end: at its last instruction, and before each early return (@NVFPPSEND@,
+     * nvfp_shader.c). */
     if (args->forced_samples && query)
     {
         /* Each pixel with coverage adds the number of its covered samples
          * less one (wined3d_context_gl_prepare_nvfp_query()). */
         shader_addline(keep, "nvfp_keep ^= nvfp_query;\n");
         shader_addline(&prologue, "LONG TEMP NVTA;\n");
-        shader_addline(&body, "BTC.U NVTK.y, NVTM.xxxx;\nADD.U NVTK.y, NVTK.yyyy, {0xffffffff, 0, 0, 0}.x;\n"
+        shader_addline(&tail, "BTC.U NVTK.y, NVTM.xxxx;\nADD.U NVTK.y, NVTK.yyyy, {0xffffffff, 0, 0, 0}.x;\n"
                 "SNE.U NVTK.z, @NVFPUNI:nvfp_query@.zzzz, {0, 0, 0, 0}.x;\nAND.U NVTK.z, NVTK.zzzz, NVTL.xxxx;\n"
                 "PK64.U NVTA.x, @NVFPUNI:nvfp_query@;\nMOV.U.CC NVTK.w, NVTK.zzzz;\nIF NE.w;\n"
                 "ATOM.ADD.U32 NVTK.x, NVTK.yyyy, NVTA.x;\nENDIF;\n");
     }
     if (args->forced_samples)
-        shader_addline(&body, "MOV.U.CC NVTK.x, NVTM.xxxx;\nKIL EQ.x;\n");
+        shader_addline(&tail, "MOV.U.CC NVTK.x, NVTM.xxxx;\nKIL EQ.x;\n");
+    shader_addline(&body, "%s", tail.buffer);
     if (!shader_glsl_nvfp_set_body(program, prologue.buffer, body.buffer, NULL))
         goto done;
     {
         char *replaced;
+
+        replaced = shader_glsl_nvfp_replace(program->body, "@NVFPPSEND@", tail.buffer);
+        free(program->body);
+        if (!(program->body = replaced))
+            goto done;
 
         replaced = shader_glsl_nvfp_replace(program->body, "@NVFPCOVERAGE@",
                 args->forced_samples ? "NVTM" : "fragment.samplemask");
@@ -8447,6 +8491,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
 done:
     string_buffer_free(&prologue);
     string_buffer_free(&body);
+    string_buffer_free(&tail);
     if (!ok)
     {
         shader_glsl_nvfp_free(program);

@@ -1819,6 +1819,7 @@ struct wined3d_nvfp_uses
     uint64_t texture_mask;  /* texture views whose base addresses a linear shadow buffer */
     uint64_t texture_write_mask; /* of those, the views it stores to or runs atomics on */
     uint64_t counter_mask;  /* views whose counter base, nvfp_ctr[i], it reads */
+    uint32_t srv_mask[4];   /* buffer shader resource views whose buffer texture it reads (@NVFPSRVTEX<n>@) */
     uint32_t input_mask;    /* input registers it reads */
     uint32_t output_mask;   /* output registers it keeps in NVO temporaries (stages other than the pixel stage) */
     bool primitive_id, invocation_id; /* the primitive id and the instance (geometry) or output control

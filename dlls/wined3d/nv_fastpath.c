@@ -1063,14 +1063,17 @@ static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *
  * texture in that fetch, e.g. "TXF.F R0, {2053013504, 0, 0, 0}, texture1,
  * BUFFER;". */
 #define NVFP_VIEW_TAG(i) (0x7a5e8000u + (unsigned int)(i))
+/* A buffer shader resource view's texture, which a translated body fetches from (nvfp_shader.c, nvfp_srv_load()),
+ * is named the same way by the carrier's read at NVFP_SRV_TAG(register). */
+#define NVFP_SRV_TAG(i) (0x7a5e9000u + (unsigned int)(i))
 
-static int nvfp_resolve_view_texture(const char *text, unsigned int view, char *out, size_t out_size)
+static int nvfp_resolve_view_texture(const char *text, unsigned int tag_value, char *out, size_t out_size)
 {
     char tag[16];
     const char *p = text;
     size_t tag_len;
 
-    snprintf(tag, sizeof(tag), "%u", NVFP_VIEW_TAG(view));
+    snprintf(tag, sizeof(tag), "%u", tag_value);
     tag_len = strlen(tag);
     while ((p = strstr(p, tag)))
     {
@@ -1326,7 +1329,9 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
     if (sscanf(buf, "NVFPOCP%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
         return nvfp_resolve_gs_input(header, i, NVFP_OCP_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPVIEWTEX%u%n", &location, &n) == 1 && (size_t)n == toklen)
-        return nvfp_resolve_view_texture(header, location, out, out_size);
+        return nvfp_resolve_view_texture(header, NVFP_VIEW_TAG(location), out, out_size);
+    if (sscanf(buf, "NVFPSRVTEX%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 128)
+        return nvfp_resolve_view_texture(header, NVFP_SRV_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPTEXLOC%u", &location) == 1)
     {
         for (i = 0; i < b->count; ++i)
