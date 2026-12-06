@@ -941,6 +941,9 @@ struct wined3d_context_gl
     } merged;
     /* WINESKIN: the draw's geometry shader has a function (ps_compile_args.primitive_id). */
     bool ps_gs_function;
+    /* WINESKIN: a draw since the last barrier may have stored to memory through the NVIDIA fast path
+     * (wined3d_context_gl_order_nvfp_draw()). */
+    bool nvfp_barrier;
     /* WINESKIN: the draw's geometry shader clamps the depth bias (wined3d_state_depth_bias_gs()). */
     bool depth_bias_gs;
     /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
@@ -1386,6 +1389,7 @@ static inline void wined3d_context_gl_reference_nvfp_bo(struct wined3d_context_g
         struct wined3d_bo_gl *bo_gl)
 {
     bo_gl->nvfp_fence_id = wined3d_device_gl(context_gl->c.device)->current_fence_id;
+    context_gl->nvfp_barrier = true;
 }
 
 static inline void wined3d_context_gl_reference_buffer(struct wined3d_context_gl *context_gl,
@@ -1903,6 +1907,7 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
         unsigned int idx, UINT64 va, UINT64 size, unsigned int w);
 void wined3d_glsl_copy_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int dst, unsigned int src);
 void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, const struct wined3d_state *state); /* WINESKIN */
+void wined3d_context_gl_order_nvfp_draw(struct wined3d_context_gl *context_gl) /* WINESKIN */;
 bool wined3d_context_gl_merged_layout(const struct wined3d_context_gl *context_gl, const struct wined3d_shader *shader,
         const struct wined3d_state *state, unsigned int *words, unsigned int *sizes, unsigned int *total) /* WINESKIN */;
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const struct wined3d_state *state);

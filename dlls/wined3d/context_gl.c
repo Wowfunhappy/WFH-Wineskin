@@ -3182,6 +3182,24 @@ static bool wined3d_bo_gl_nvfp_pending(const struct wined3d_context_gl *context_
     return bo->nvfp_fence_id && bo->nvfp_fence_id > device_gl->completed_fence_id && context_gl->c.d3d_info->fences;
 }
 
+/* WINESKIN: orders a draw after the stores the NVIDIA fast path made in earlier draws (wined3d_context_gl.nvfp_barrier).
+ * The driver sees such a draw only read its buffers, so it orders nothing after it: a later draw reading the same
+ * memory as a texture, vertices, indices or through the fast path can see older contents, with a flush, a fence or
+ * nothing between the two (~/WineskinTests/nvexpand/probes, order.c; with glFinish too where the texture cache
+ * keeps a line), and never with a texture barrier. Direct3D makes a draw's writes visible to the next draw. */
+void wined3d_context_gl_order_nvfp_draw(struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (!context_gl->nvfp_barrier)
+        return;
+    context_gl->nvfp_barrier = false;
+    if (gl_info->supported[NV_TEXTURE_BARRIER])
+        GL_EXTCALL(glTextureBarrierNV());
+    else if (gl_info->supported[ARB_TEXTURE_BARRIER])
+        GL_EXTCALL(glTextureBarrier());
+}
+
 /* WINESKIN: orders a transfer on the GPU from "bo" after the stores the NVIDIA fast path has in flight to it. A texture
  * barrier does it on the GPU; without one the CPU waits for them. */
 static void wined3d_context_gl_order_nvfp_bo(struct wined3d_context_gl *context_gl, const struct wined3d_bo_gl *bo)
@@ -6001,6 +6019,7 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
     }
     gl_info = context_gl->gl_info;
 
+    wined3d_context_gl_order_nvfp_draw(context_gl); /* WINESKIN */
     if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
         wined3d_gl_frame_dump_draw(context_gl, state, parameters);
     if (wined3d_gl_gpu_times_active) /* WINESKIN: frame_dump_gl.c */

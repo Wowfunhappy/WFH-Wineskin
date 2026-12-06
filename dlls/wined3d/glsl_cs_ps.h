@@ -1091,6 +1091,7 @@ bool wined3d_glsl_dispatch_as_draw(struct wined3d_context_gl *context_gl, const 
     for (i = 0; i < target_count; ++i)
         wined3d_texture_load(texture_from_resource(views[i]->resource), &context_gl->c, FALSE);
 
+    wined3d_context_gl_order_nvfp_draw(context_gl);
     wined3d_context_gl_prepare_generated_draw(context_gl);
     gl_info->gl_ops.gl.p_glViewport(x0, y0, x1 - x0, y1 - y0);
 
