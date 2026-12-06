@@ -268,6 +268,7 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
     {
         struct wined3d_cl_flush_params params = {.group = (ULONG_PTR)device}; /* WINESKIN */
 
+        wined3d_op_ring_note(WINED3D_OP_RING_CL_BATCH, 0, 0, 0, 0); /* WINESKIN: see op_ring.c */
         WINE_UNIX_CALL(unix_cl_flush, &params);
     }
     if (wined3d_gl_gpu_times_active)

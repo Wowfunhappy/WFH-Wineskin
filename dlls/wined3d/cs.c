@@ -4496,6 +4496,21 @@ static void wined3d_cs_hitch_op(enum wined3d_cs_op opcode, const void *data, ULO
     }
 }
 
+/* WINESKIN: see op_ring.c. A draw's record holds its count, instances, start instance and flags. */
+static void wined3d_cs_ring_op(enum wined3d_cs_op opcode, const void *data)
+{
+    const struct wined3d_cs_draw *draw = data;
+
+    if (opcode != WINED3D_CS_OP_DRAW)
+        wined3d_op_ring_write(opcode, 0, 0, 0, 0);
+    else if (draw->parameters.indirect)
+        wined3d_op_ring_write(opcode, 0, 0, 0, 2 | (draw->parameters.indexed ? 1 : 0));
+    else
+        wined3d_op_ring_write(opcode, draw->parameters.u.direct.index_count,
+                draw->parameters.u.direct.instance_count, draw->parameters.u.direct.start_instance,
+                draw->parameters.indexed ? 1 : 0);
+}
+
 static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d_cs_queue *queue)
 {
     ULONGLONG hitch_start = 0, hitch_locked = 0; /* WINESKIN */
@@ -4533,6 +4548,8 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
         }
         if (cs_stats > 0) /* WINESKIN */
             cs_stat_slow_op = packet->data;
+        if (wined3d_op_ring) /* WINESKIN */
+            wined3d_cs_ring_op(opcode, packet->data);
         wined3d_cs_op_handlers[opcode](cs, packet->data);
         if (cs_stats > 0) /* WINESKIN */
         {
@@ -4557,6 +4574,7 @@ static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const vo
     struct wined3d_cs_queue *queue;
 
     TRACE("Executing command list %p.\n", op->list);
+    wined3d_op_ring_note(WINED3D_OP_RING_COMMAND_LIST, end, 0, 0, 0); /* WINESKIN: see op_ring.c */
 
     queue = &cs->queue[WINED3D_CS_QUEUE_MAP];
     while (start < end)
@@ -4576,6 +4594,8 @@ static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const vo
         {
             if (cs->c.device->cl_batch) /* WINESKIN */
                 wined3d_cs_cl_before_op(cs, packet->data);
+            if (wined3d_op_ring) /* WINESKIN */
+                wined3d_cs_ring_op(opcode, packet->data);
             wined3d_cs_op_handlers[opcode](cs, packet->data);
         }
         TRACE("%s executed.\n", debug_cs_op(opcode));
@@ -4807,6 +4827,7 @@ struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
 
     if (!(cs = calloc(1, sizeof(*cs))))
         return NULL;
+    wined3d_op_ring_init(); /* WINESKIN: see op_ring.c */
 
     if (FAILED(wined3d_state_create(device, levels, level_count, &cs->c.state)))
     {

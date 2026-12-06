@@ -18079,15 +18079,22 @@ static void shader_glsl_count_program_draw(struct wined3d_context_gl *context_gl
         program->draw_serial = context_gl->program_draw_serial;
         program->draws = 0;
         if (loaded)
+        {
+            wined3d_op_ring_note(WINED3D_OP_RING_PROGRAM_DRAW, program->id, 0, 1, 0); /* see op_ring.c */
             return;
+        }
     }
     if (++program->draws <= WINED3D_PROGRAM_DRAWS_MAX)
+    {
+        wined3d_op_ring_note(WINED3D_OP_RING_PROGRAM_DRAW, program->id, program->draws, 0, 0);
         return;
+    }
 
     TRACE_(d3d_perf)("Flushing after %u draws with one program.\n", WINED3D_PROGRAM_DRAWS_MAX);
     context_gl->gl_info->gl_ops.gl.p_glFlush();
     program->draw_serial = ++context_gl->program_draw_serial;
     program->draws = 1;
+    wined3d_op_ring_note(WINED3D_OP_RING_PROGRAM_DRAW, program->id, program->draws, 0, 1);
 }
 
 static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_context *context,
@@ -20456,6 +20463,8 @@ static DWORD glsl_blitter_blit(struct wined3d_blitter *blitter, enum wined3d_bli
         location = GL_EXTCALL(glGetUniformLocation(program->id, "colour_key.high"));
         GL_EXTCALL(glUniform4fv(location, 1, &float_key[1].r));
     }
+    wined3d_op_ring_note(WINED3D_OP_RING_BLIT, program->id, dst_rect->right - dst_rect->left, /* WINESKIN */
+            dst_rect->bottom - dst_rect->top, dst_texture->resource.format->id);
     wined3d_context_gl_draw_shaded_quad(context_gl, src_texture_gl, src_sub_resource_idx, src_rect, dst_rect, filter);
     GL_EXTCALL(glUseProgram(0));
 

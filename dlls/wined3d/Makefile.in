@@ -24,9 +24,11 @@ VER_FILEDESCRIPTION_STR = "Wine D3D"
 # WINESKIN: multisample resolves of sRGB formats as a draw (resolve_gl.c).
 # WINESKIN: a texture keeps its sampler object for reads that ignore sampler state (sampler_pair_gl.c).
 # WINESKIN: small textures as layers of shared array textures (texture_pool_gl.c).
+# WINESKIN: the command stream's last operations in a file, for GPU faults (op_ring.c).
 SOURCES = \
 	so_emu_gl.c \
 	hitch_log.c \
+	op_ring.c \
 	frame_dump_gl.c \
 	bptc_decompress.c \
 	buffer_convert_gl.c \

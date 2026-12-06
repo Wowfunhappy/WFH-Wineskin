@@ -745,6 +745,7 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
         /* call wglSwapBuffers through the gl table to avoid confusing the Steam overlay */
         gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
         ++context_gl->program_draw_serial; /* WINESKIN: see shader_glsl_count_program_draw() in glsl_shader.c */
+        wined3d_op_ring_note(WINED3D_OP_RING_FLUSH, 1, 0, 0, 0); /* WINESKIN: see op_ring.c */
     }
 
     if (context->d3d_info->fences)

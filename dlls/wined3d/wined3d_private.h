@@ -3411,6 +3411,34 @@ extern unsigned int wined3d_hitch_op_count[WINED3D_HITCH_OPS];
 const char *wined3d_cs_op_name(unsigned int op);
 extern LONGLONG wined3d_cs_stat_copy_texels; /* WINESKIN: see cs_stat() in cs.c */
 extern unsigned int wined3d_cs_stat_copy_count; /* WINESKIN: see cs_stat() in cs.c */
+
+/* WINESKIN: see op_ring.c. Kinds below WINED3D_OP_RING_EVENT are command stream operations (enum
+ * wined3d_cs_op); a draw's record holds its count, instances, start instance and flags (1 indexed,
+ * 2 indirect). */
+struct wined3d_op_ring_record
+{
+    LONGLONG counter;
+    uint32_t serial;
+    uint16_t kind, thread;
+    uint32_t a, b, c, d;
+};
+enum wined3d_op_ring_kind
+{
+    WINED3D_OP_RING_EVENT = 0x100,
+    WINED3D_OP_RING_PROGRAM_DRAW,   /* program, draws counted, loaded uniforms, flushed */
+    WINED3D_OP_RING_BLIT,           /* program, width, height, format */
+    WINED3D_OP_RING_FLUSH,          /* where: 1 a buffer swap */
+    WINED3D_OP_RING_CL_BATCH,       /* kernels, dispatches */
+    WINED3D_OP_RING_COMMAND_LIST,   /* operations in the list */
+};
+extern struct wined3d_op_ring_record *wined3d_op_ring;
+void wined3d_op_ring_init(void);
+void wined3d_op_ring_write(uint16_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+static inline void wined3d_op_ring_note(uint16_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    if (wined3d_op_ring)
+        wined3d_op_ring_write(kind, a, b, c, d);
+}
 bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, const struct wined3d_state *state,
         const struct wined3d_buffer *indirect_buffer);
 
