@@ -91,6 +91,9 @@ struct wined3d_cl_init_params
     UINT32 format_count;
     struct wined3d_cl_format formats[WINED3D_CL_MAX_FORMATS];
     UINT64 shareable;
+    /* Out: a hash of the device's name and version, its driver's version and the options kernels are built
+     * with, which a record of kernel sources (cl_precompile.h) is bound to. */
+    UINT64 device_key;
 };
 
 #define WINED3D_CL_CAP_DEPTH_IMAGES 0x1u
@@ -104,6 +107,31 @@ struct wined3d_cl_build_params
     UINT32 group_size[3];
     UINT32 work_group_size; /* out: the kernel's maximum */
     UINT64 kernel; /* out */
+    UINT32 ahead;  /* out: enum wined3d_cl_ahead, what unix_cl_prebuild did with the source */
+    UINT32 padding;
+};
+
+/* WINESKIN: unix_cl_prebuild builds kernel sources ahead of their first use, one after another on a thread of
+ * its own, for the OpenCL device of the current OpenGL context's share group; unix_cl_build makes the program of
+ * a source the thread built from the thread's binary of it. unix_cl_prebuild_stop ends it. */
+enum wined3d_cl_ahead
+{
+    WINED3D_CL_AHEAD_NONE,      /* not among the sources being built ahead */
+    WINED3D_CL_AHEAD_BUILT,     /* built ahead */
+    WINED3D_CL_AHEAD_WAITED,    /* being built ahead when it was asked for: the build waited for it */
+    WINED3D_CL_AHEAD_FAILED,    /* built ahead, and the build failed */
+    WINED3D_CL_AHEAD_FIRST,     /* asked for before it was built ahead */
+};
+
+struct wined3d_cl_prebuild_params
+{
+    UINT64 group;   /* the device that starts it and ends it */
+    UINT64 sources; /* const UINT64 *: the sources (const char *), in the order to build them; copied */
+    UINT32 count;
+    /* out, of unix_cl_prebuild_stop: the sources built ahead, those whose build failed, and those asked for
+     * while being built or before */
+    UINT32 built, failed, waited, first;
+    UINT32 padding;
 };
 
 struct wined3d_cl_release_kernel_params
@@ -323,6 +351,8 @@ enum unix_funcs
     unix_nv_fastpath_buffer_va, /* WINESKIN */
     unix_nv_fastpath_register_program, /* WINESKIN */
     unix_nv_fastpath_program_state, /* WINESKIN */
+    unix_cl_prebuild, /* WINESKIN */
+    unix_cl_prebuild_stop, /* WINESKIN */
 };
 
 #endif

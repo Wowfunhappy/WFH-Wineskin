@@ -1623,6 +1623,7 @@ void wined3d_device_gl_create_primary_opengl_context_cs(void *object)
 
     wined3d_device_gl_create_dummy_textures(device_gl, context_gl);
     wined3d_device_create_default_samplers(device, context);
+    wined3d_cl_precompile_start(context_gl); /* WINESKIN: OpenCL kernels built ahead (cl_precompile.h) */
     context_release(context);
 }
 

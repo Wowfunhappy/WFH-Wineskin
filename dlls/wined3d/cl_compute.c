@@ -187,10 +187,13 @@ static uint64_t cl_current_group(void)
     return context_gl ? (ULONG_PTR)context_gl->c.device : 0;
 }
 
+#include "cl_precompile.h"
+
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle)
 {
     struct wined3d_cl_build_params params;
     LONGLONG hitch_start = wined3d_hitch_log_on ? wined3d_hitch_begin() : 0; /* see hitch_log.c */
+    LARGE_INTEGER start, end;
     NTSTATUS status;
 
     memset(&params, 0, sizeof(params));
@@ -199,7 +202,9 @@ bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size,
     params.group_size[0] = group_size[0];
     params.group_size[1] = group_size[1];
     params.group_size[2] = group_size[2];
+    QueryPerformanceCounter(&start);
     status = WINE_UNIX_CALL(unix_cl_build, &params);
+    QueryPerformanceCounter(&end);
     if (hitch_start)
         wined3d_hitch_end(WINED3D_HITCH_KERNEL, hitch_start, 0);
     // if ((status = WINE_UNIX_CALL(unix_cl_build, &params)))
@@ -216,6 +221,16 @@ bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size,
         return false;
     }
     *handle = params.kernel;
+    if (TRACE_ON(d3d_perf))
+    {
+        LARGE_INTEGER frequency;
+
+        QueryPerformanceFrequency(&frequency);
+        TRACE_(d3d_perf)("Built an OpenCL kernel of %u bytes in %.2f ms (built ahead: %u).\n",
+                (unsigned int)strlen(source), (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart,
+                params.ahead);
+    }
+    cl_record_built(source, params.ahead, end.QuadPart - start.QuadPart);
     return true;
 }
 
@@ -1178,6 +1193,7 @@ void wined3d_cl_release_device(struct wined3d_context_gl *context_gl)
     struct cl_clear_kernels *clear;
     unsigned int i;
 
+    cl_record_stop(context_gl->c.device);
     if (!cl_used)
         return;
     EnterCriticalSection(&cl_shadows_cs);

@@ -820,6 +820,42 @@ static UINT64 test_shareable_formats(struct cl_device_context *ctx, const struct
     return mask;
 }
 
+/* -cl-unsafe-math-optimizations lets the compiler rearrange float arithmetic
+ * and contract multiply-adds, as the OpenGL drivers' GLSL compilers do with
+ * the shaders of draws (NVIDIA, GeForce GTX TITAN Black: Abzu's fog kernel
+ * 1.59 -> 1.44 ms). */
+static const char cl_build_options[] = "-cl-single-precision-constant -cl-denorms-are-zero"
+        " -cl-unsafe-math-optimizations";
+
+static UINT64 hash_bytes(UINT64 hash, const void *data, size_t size)
+{
+    const unsigned char *p = data;
+
+    while (size--)
+        hash = (hash ^ *p++) * 0x100000001b3ull;    /* FNV-1a */
+    return hash;
+}
+
+#define HASH_INIT 0xcbf29ce484222325ull
+
+/* WINESKIN: what a build depends on besides the source: the device, its driver and the build options. */
+static UINT64 device_key(cl_device_id device)
+{
+    static const cl_device_info infos[] = {CL_DEVICE_VENDOR, CL_DEVICE_NAME, CL_DEVICE_VERSION, CL_DRIVER_VERSION};
+    UINT64 hash = hash_bytes(HASH_INIT, cl_build_options, sizeof(cl_build_options));
+    char value[256];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(infos); ++i)
+    {
+        if (clGetDeviceInfo(device, infos[i], sizeof(value), value, NULL))
+            value[0] = 0;
+        value[sizeof(value) - 1] = 0;
+        hash = hash_bytes(hash, value, strlen(value) + 1);
+    }
+    return hash;
+}
+
 static NTSTATUS cl_init(void *args)
 {
     struct wined3d_cl_init_params *params = args;
@@ -843,6 +879,7 @@ static NTSTATUS cl_init(void *args)
         extensions[0] = 0;
     extensions[sizeof(extensions) - 1] = 0;
     params->shareable = test_shareable_formats(ctx, params);
+    params->device_key = device_key(ctx->device);
     pthread_mutex_unlock(&cl_mutex);
 
     params->max_work_group_size = wg_size;
@@ -872,13 +909,6 @@ static NTSTATUS cl_init(void *args)
  * end). A build still running then goes on in the background, and the
  * kernel's dispatches do nothing until it has finished. The driver's compile
  * server keeps finished builds by source, so a later run has them at once. */
-/* -cl-unsafe-math-optimizations lets the compiler rearrange float arithmetic
- * and contract multiply-adds, as the OpenGL drivers' GLSL compilers do with
- * the shaders of draws (NVIDIA, GeForce GTX TITAN Black: Abzu's fog kernel
- * 1.59 -> 1.44 ms). */
-static const char cl_build_options[] = "-cl-single-precision-constant -cl-denorms-are-zero"
-        " -cl-unsafe-math-optimizations";
-
 struct cl_build_job
 {
     pthread_mutex_t mutex;
@@ -914,19 +944,10 @@ static void *build_thread(void *arg)
     return NULL;
 }
 
-/* Builds "program", waiting for the build at most WINESKIN_CL_BUILD_WAIT
- * seconds. Returns NULL with the build's result in *err when the build has
- * ended, or the job of a build still running. Called with cl_mutex held,
- * which is released while the build runs. */
-static struct cl_build_job *build_program(cl_program program, cl_device_id device, cl_int *err)
+/* The seconds a build is waited for, WINESKIN_CL_BUILD_WAIT; 0 for as long as it takes. */
+static double build_wait(void)
 {
     static double wait = -1.0;
-    struct cl_build_job *job;
-    struct timespec deadline;
-    struct timeval now;
-    pthread_attr_t attr;
-    pthread_t thread;
-    BOOL done;
 
     if (wait < 0.0)
     {
@@ -936,6 +957,411 @@ static struct cl_build_job *build_program(cl_program program, cl_device_id devic
         if (wait < 0.0)
             wait = 0.0;
     }
+    return wait;
+}
+
+/* The time "wait" seconds from now. */
+static struct timespec deadline_after(double wait)
+{
+    struct timespec deadline;
+    struct timeval now;
+
+    gettimeofday(&now, NULL);
+    deadline.tv_sec = now.tv_sec + (time_t)wait;
+    deadline.tv_nsec = now.tv_usec * 1000 + (long)((wait - (time_t)wait) * 1e9);
+    if (deadline.tv_nsec >= 1000000000)
+    {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000;
+    }
+    return deadline;
+}
+
+/* The OpenCL program of "source". WINESKIN_CL_SALT=<n> gives the kernel a test that no work item passes, another
+ * for each n: the driver's compile server, which keeps builds by the kernel's code until the Mac restarts, has
+ * none of them, and every build is as cold as the first after a restart (for measuring). */
+static cl_program create_program(cl_context context, const char *source, cl_int *err)
+{
+    static long salt = -1;
+    const char *kernel, *body;
+    cl_program program;
+    char *salted;
+
+    if (salt < 0)
+    {
+        const char *env = getenv("WINESKIN_CL_SALT");
+
+        salt = env ? (long)(strtoul(env, NULL, 0) & 0xffffff) + 1 : 0;
+    }
+    if (!salt || !(kernel = strstr(source, "__kernel")) || !(body = strchr(kernel, '{'))
+            || !(salted = malloc(strlen(source) + 64)))
+        return clCreateProgramWithSource(context, 1, &source, NULL, err);
+    sprintf(salted, "%.*s\nif (get_global_id(0) == %#lxu) return;\n%s", (int)(body + 1 - source), source,
+            0x7e000000ul + salt, body + 1);
+    program = clCreateProgramWithSource(context, 1, (const char **)&salted, NULL, err);
+    free(salted);
+    return program;
+}
+
+/* WINESKIN: kernels built ahead of their first use (unix_cl_prebuild): the sources of a program's earlier
+ * runs (cl_precompile.h), built one after another on a thread of their own. A build holds up every other call
+ * on its OpenCL context until it ends (a kernel launch on another thread waited ~35 ms on average,
+ * ~/WineskinTests/clrec/clstall.c), so the thread builds in an OpenCL context of its own on the same device,
+ * which holds up nothing, and keeps each program's binary (CL_PROGRAM_BINARIES, ~3 KB) with its source.
+ * unix_cl_build, given the same source byte for byte, makes its program from that binary in the context
+ * that shares OpenGL's objects (~/WineskinTests/clrec/clbin2.c, GeForce GTX TITAN Black: 0.06 ms, against
+ * 51 ms for a cold build of a 33 KB kernel and 0.52 ms for one the driver's compile server still has). Builds on
+ * several threads take as long as one after another, in one context or in a context each
+ * (~/WineskinTests/clbin/clpar.c, clrec/clpar2.c), so the thread waits while unix_cl_build builds a kernel
+ * itself, and unix_cl_build waits while the thread builds the source it is asked for. The thread makes no
+ * OpenGL calls. */
+enum prebuild_state
+{
+    PREBUILD_PENDING,
+    PREBUILD_BUILDING,
+    PREBUILD_BUILT,
+    PREBUILD_FAILED,
+    PREBUILD_FIRST,         /* asked for before the thread reached it */
+};
+
+struct cl_prebuild
+{
+    struct cl_prebuild *next;
+    UINT64 group;
+    cl_context context;             /* of its own */
+    cl_device_id device;
+    char **sources;                 /* NULL once asked for, or built without a binary */
+    unsigned char **binaries;       /* of the sources built, until asked for */
+    size_t *binary_sizes;
+    UINT64 *hashes;
+    unsigned char *states;          /* enum prebuild_state */
+    unsigned int count;
+    unsigned int waited;            /* sources asked for while the thread built them */
+    unsigned int refs;              /* cl_prebuilds', the thread's, and each waiting build's */
+    BOOL stop;
+};
+
+/* cl_prebuild_mutex guards the list, the sources and states, the references and cl_foreground_builds. A thread
+ * that holds cl_mutex as well takes cl_mutex first. */
+static pthread_mutex_t cl_prebuild_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cl_prebuild_cond = PTHREAD_COND_INITIALIZER;
+static struct cl_prebuild *cl_prebuilds;
+static unsigned int cl_foreground_builds;   /* the builds unix_cl_build is making */
+
+static void prebuild_release(struct cl_prebuild *pb)
+{
+    unsigned int i, refs;
+
+    pthread_mutex_lock(&cl_prebuild_mutex);
+    refs = --pb->refs;
+    pthread_mutex_unlock(&cl_prebuild_mutex);
+    if (refs)
+        return;
+    for (i = 0; i < pb->count; ++i)
+    {
+        free(pb->sources[i]);
+        free(pb->binaries[i]);
+    }
+    free(pb->sources);
+    free(pb->binaries);
+    free(pb->binary_sizes);
+    free(pb->hashes);
+    free(pb->states);
+    if (pb->context)
+        clReleaseContext(pb->context);
+    free(pb);
+}
+
+static void *prebuild_thread(void *arg)
+{
+    struct cl_prebuild *pb = arg;
+    unsigned int i;
+
+    pthread_mutex_lock(&cl_prebuild_mutex);
+    for (i = 0; i < pb->count; ++i)
+    {
+        unsigned char *binary = NULL;
+        cl_program program;
+        const char *source;
+        size_t size = 0;
+        cl_int err = 0;
+
+        while (!pb->stop && cl_foreground_builds)
+            pthread_cond_wait(&cl_prebuild_cond, &cl_prebuild_mutex);
+        if (pb->stop || __atomic_load_n(&cl_draining, __ATOMIC_ACQUIRE))
+            break;
+        if (pb->states[i] != PREBUILD_PENDING)
+            continue;
+        pb->states[i] = PREBUILD_BUILDING;
+        source = pb->sources[i];
+        pthread_mutex_unlock(&cl_prebuild_mutex);
+
+        if ((program = create_program(pb->context, source, &err)))
+        {
+            if (!(err = clBuildProgram(program, 1, &pb->device, cl_build_options, NULL, NULL))
+                    && !clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizeof(size), &size, NULL) && size
+                    && (binary = malloc(size))
+                    && clGetProgramInfo(program, CL_PROGRAM_BINARIES, sizeof(binary), &binary, NULL))
+            {
+                free(binary);
+                binary = NULL;
+            }
+            clReleaseProgram(program);
+        }
+
+        pthread_mutex_lock(&cl_prebuild_mutex);
+        pb->states[i] = program && !err ? PREBUILD_BUILT : PREBUILD_FAILED;
+        if ((pb->binaries[i] = binary))
+        {
+            pb->binary_sizes[i] = size;
+        }
+        else
+        {
+            pb->sources[i] = NULL;
+            free((char *)source);
+        }
+        pthread_cond_broadcast(&cl_prebuild_cond);
+    }
+    pthread_mutex_unlock(&cl_prebuild_mutex);
+    prebuild_release(pb);
+    return NULL;
+}
+
+/* Takes the binary the thread made of entry "i". Called with cl_prebuild_mutex held. */
+static void prebuild_take(struct cl_prebuild *pb, unsigned int i, unsigned char **binary, size_t *size)
+{
+    if (!pb->binaries[i])
+        return;
+    *binary = pb->binaries[i];
+    *size = pb->binary_sizes[i];
+    pb->binaries[i] = NULL;
+    free(pb->sources[i]);
+    pb->sources[i] = NULL;
+}
+
+/* Before unix_cl_build builds "source": waits while the thread builds it, at most WINESKIN_CL_BUILD_WAIT
+ * seconds, or keeps the thread from building it later; "binary" receives the binary of the program the thread
+ * built of it, which the caller frees. Returns enum wined3d_cl_ahead. */
+static UINT32 prebuild_check(const char *source, unsigned char **binary, size_t *size)
+{
+    UINT32 ret = WINED3D_CL_AHEAD_NONE;
+    struct timespec deadline;
+    struct cl_prebuild *pb;
+    unsigned int i;
+    double wait;
+    UINT64 hash;
+
+    *binary = NULL;
+    *size = 0;
+    if (!__atomic_load_n(&cl_prebuilds, __ATOMIC_ACQUIRE))
+        return ret;
+    hash = hash_bytes(HASH_INIT, source, strlen(source));
+    pthread_mutex_lock(&cl_prebuild_mutex);
+    for (pb = cl_prebuilds; pb; pb = pb->next)
+    {
+        /* An entry with a binary or still to be built has its source, which must be the same; a source asked
+         * for already, or built without a binary, is known by its hash, which only the returned value rests on. */
+        for (i = 0; i < pb->count; ++i)
+        {
+            if (pb->hashes[i] == hash && (!pb->sources[i] || !strcmp(pb->sources[i], source)))
+                break;
+        }
+        if (i == pb->count)
+            continue;
+        switch (pb->states[i])
+        {
+            case PREBUILD_PENDING:
+                pb->states[i] = PREBUILD_FIRST;
+                free(pb->sources[i]);
+                pb->sources[i] = NULL;
+                ret = WINED3D_CL_AHEAD_FIRST;
+                break;
+
+            case PREBUILD_BUILDING:
+                ++pb->refs;
+                ++pb->waited;
+                wait = build_wait();
+                deadline = deadline_after(wait);
+                while (pb->states[i] == PREBUILD_BUILDING)
+                {
+                    if (wait == 0.0)
+                        pthread_cond_wait(&cl_prebuild_cond, &cl_prebuild_mutex);
+                    else if (pthread_cond_timedwait(&cl_prebuild_cond, &cl_prebuild_mutex, &deadline) == ETIMEDOUT)
+                        break;
+                }
+                if (pb->states[i] == PREBUILD_BUILT)
+                    prebuild_take(pb, i, binary, size);
+                ret = WINED3D_CL_AHEAD_WAITED;
+                pthread_mutex_unlock(&cl_prebuild_mutex);
+                prebuild_release(pb);
+                return ret;
+
+            case PREBUILD_BUILT:
+                prebuild_take(pb, i, binary, size);
+                ret = WINED3D_CL_AHEAD_BUILT;
+                break;
+
+            case PREBUILD_FAILED:
+                ret = WINED3D_CL_AHEAD_FAILED;
+                break;
+
+            default:
+                ret = WINED3D_CL_AHEAD_FIRST;
+                break;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&cl_prebuild_mutex);
+    return ret;
+}
+
+/* unix_cl_build's own builds: "delta" 1 before one, -1 after it. */
+static void prebuild_foreground(int delta)
+{
+    pthread_mutex_lock(&cl_prebuild_mutex);
+    if (!(cl_foreground_builds += delta))
+        pthread_cond_broadcast(&cl_prebuild_cond);
+    pthread_mutex_unlock(&cl_prebuild_mutex);
+}
+
+/* Takes pb out of the list. Called with cl_prebuild_mutex held. */
+static void prebuild_unlink(struct cl_prebuild *pb)
+{
+    struct cl_prebuild **prev;
+
+    for (prev = &cl_prebuilds; *prev; prev = &(*prev)->next)
+    {
+        if (*prev != pb)
+            continue;
+        *prev = pb->next;
+        break;
+    }
+    pb->stop = TRUE;
+    pthread_cond_broadcast(&cl_prebuild_cond);
+}
+
+static NTSTATUS cl_prebuild(void *args)
+{
+    const struct wined3d_cl_prebuild_params *params = args;
+    const UINT64 *sources = (const UINT64 *)(ULONG_PTR)params->sources;
+    struct cl_device_context *ctx;
+    struct cl_prebuild *pb;
+    pthread_attr_t attr;
+    pthread_t thread;
+    cl_int err;
+    int ret;
+
+    if (!params->count)
+        return STATUS_SUCCESS;
+    if (!(pb = calloc(1, sizeof(*pb))))
+        return STATUS_NO_MEMORY;
+    pb->refs = 1;
+    if (!(pb->sources = calloc(params->count, sizeof(*pb->sources)))
+            || !(pb->binaries = calloc(params->count, sizeof(*pb->binaries)))
+            || !(pb->binary_sizes = calloc(params->count, sizeof(*pb->binary_sizes)))
+            || !(pb->hashes = calloc(params->count, sizeof(*pb->hashes)))
+            || !(pb->states = calloc(params->count, sizeof(*pb->states))))
+    {
+        prebuild_release(pb);
+        return STATUS_NO_MEMORY;
+    }
+    for (pb->count = 0; pb->count < params->count; ++pb->count)
+    {
+        const char *source = (const char *)(ULONG_PTR)sources[pb->count];
+
+        if (!(pb->sources[pb->count] = strdup(source)))
+        {
+            prebuild_release(pb);
+            return STATUS_NO_MEMORY;
+        }
+        pb->hashes[pb->count] = hash_bytes(HASH_INIT, source, strlen(source));
+    }
+    pb->group = params->group;
+
+    pthread_mutex_lock(&cl_mutex);
+    if ((ctx = get_device_context()))
+        pb->device = ctx->device;
+    pthread_mutex_unlock(&cl_mutex);
+    if (!ctx)
+    {
+        prebuild_release(pb);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!(pb->context = clCreateContext(NULL, 1, &pb->device, NULL, NULL, &err)))
+    {
+        ERR("Failed to create an OpenCL context for building kernels ahead, error %d.\n", err);
+        prebuild_release(pb);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    pthread_mutex_lock(&cl_prebuild_mutex);
+    pb->refs = 2;
+    pb->next = cl_prebuilds;
+    __atomic_store_n(&cl_prebuilds, pb, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&cl_prebuild_mutex);
+
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* The drivers' compilers recurse deeply over large kernels. */
+    pthread_attr_setstacksize(&attr, 16 << 20);
+    ret = pthread_create(&thread, &attr, prebuild_thread, pb);
+    pthread_attr_destroy(&attr);
+    if (ret)
+    {
+        ERR("Failed to start building kernels ahead, error %d.\n", ret);
+        pthread_mutex_lock(&cl_prebuild_mutex);
+        prebuild_unlink(pb);
+        --pb->refs;
+        pthread_mutex_unlock(&cl_prebuild_mutex);
+        prebuild_release(pb);
+        return STATUS_UNSUCCESSFUL;
+    }
+    TRACE("Building %u kernels ahead.\n", pb->count);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS cl_prebuild_stop(void *args)
+{
+    struct wined3d_cl_prebuild_params *params = args;
+    struct cl_prebuild *pb;
+    unsigned int i;
+
+    params->built = params->failed = params->waited = params->first = 0;
+    pthread_mutex_lock(&cl_prebuild_mutex);
+    for (pb = cl_prebuilds; pb; pb = pb->next)
+        if (pb->group == params->group) break;
+    if (pb)
+    {
+        prebuild_unlink(pb);
+        for (i = 0; i < pb->count; ++i)
+        {
+            if (pb->states[i] == PREBUILD_BUILT)
+                ++params->built;
+            else if (pb->states[i] == PREBUILD_FAILED)
+                ++params->failed;
+            else if (pb->states[i] == PREBUILD_FIRST)
+                ++params->first;
+        }
+        params->waited = pb->waited;
+    }
+    pthread_mutex_unlock(&cl_prebuild_mutex);
+    if (pb)
+        prebuild_release(pb);
+    return STATUS_SUCCESS;
+}
+
+/* Builds "program", waiting for the build at most WINESKIN_CL_BUILD_WAIT
+ * seconds. Returns NULL with the build's result in *err when the build has
+ * ended, or the job of a build still running. Called with cl_mutex held,
+ * which is released while the build runs. */
+static struct cl_build_job *build_program(cl_program program, cl_device_id device, cl_int *err)
+{
+    double wait = build_wait();
+    struct cl_build_job *job;
+    struct timespec deadline;
+    pthread_attr_t attr;
+    pthread_t thread;
+    BOOL done;
 
     if (!(job = calloc(1, sizeof(*job))))
     {
@@ -961,14 +1387,7 @@ static struct cl_build_job *build_program(cl_program program, cl_device_id devic
     pthread_attr_destroy(&attr);
 
     pthread_mutex_unlock(&cl_mutex);
-    gettimeofday(&now, NULL);
-    deadline.tv_sec = now.tv_sec + (time_t)wait;
-    deadline.tv_nsec = now.tv_usec * 1000 + (long)((wait - (time_t)wait) * 1e9);
-    if (deadline.tv_nsec >= 1000000000)
-    {
-        ++deadline.tv_sec;
-        deadline.tv_nsec -= 1000000000;
-    }
+    deadline = deadline_after(wait);
     pthread_mutex_lock(&job->mutex);
     while (!job->done)
     {
@@ -1087,22 +1506,41 @@ static NTSTATUS cl_build(void *args)
     const char *source = (const char *)(ULONG_PTR)params->source;
     struct cl_build_job *job = NULL;
     struct cl_device_context *ctx;
+    cl_program program = NULL;
     struct cl_kernel *kernel;
-    cl_program program;
+    unsigned char *binary;
+    size_t wg, binary_size;
+    BOOL from_binary = FALSE;
     unsigned int number;
     cl_int err = 0;
-    size_t wg;
 
     params->kernel = 0;
+    params->ahead = prebuild_check(source, &binary, &binary_size);
 
     pthread_mutex_lock(&cl_mutex);
     if (!(ctx = get_device_context()))
     {
         pthread_mutex_unlock(&cl_mutex);
+        free(binary);
         return STATUS_NOT_SUPPORTED;
     }
 
-    if (!(program = clCreateProgramWithSource(ctx->context, 1, &source, NULL, &err)))
+    if (binary)
+    {
+        cl_int status = 0;
+
+        /* the program the thread built of this source, made again in this context */
+        if ((program = clCreateProgramWithBinary(ctx->context, 1, &ctx->device, &binary_size,
+                (const unsigned char **)&binary, &status, &err)) && status)
+        {
+            clReleaseProgram(program);
+            program = NULL;
+        }
+        free(binary);
+        if (!(from_binary = !!program))
+            WARN("Failed to make a program from a binary built ahead, error %d, status %d.\n", err, status);
+    }
+    if (!program && !(program = create_program(ctx->context, source, &err)))
     {
         pthread_mutex_unlock(&cl_mutex);
         ERR("Failed to create an OpenCL program, error %d.\n", err);
@@ -1112,7 +1550,25 @@ static NTSTATUS cl_build(void *args)
     number = cl_kernel_count++;
     if (cl_prof > 0)
         fprintf(stderr, "CLPROF kernel %u is %.*s\n", number, (int)strcspn(source, "\n"), source);
-    job = build_program(program, ctx->device, &err);
+    if (from_binary)
+        job = build_program(program, ctx->device, &err);
+    if (!from_binary || (!job && err))
+    {
+        if (from_binary)
+        {
+            WARN("Failed to build a binary built ahead, error %d; building its source.\n", err);
+            clReleaseProgram(program);
+            if (!(program = create_program(ctx->context, source, &err)))
+            {
+                pthread_mutex_unlock(&cl_mutex);
+                ERR("Failed to create an OpenCL program, error %d.\n", err);
+                return STATUS_UNSUCCESSFUL;
+            }
+        }
+        prebuild_foreground(1);
+        job = build_program(program, ctx->device, &err);
+        prebuild_foreground(-1);
+    }
     {
         /* WINESKIN_CL_DUMP names a directory that receives the source of
          * every kernel; the first line of a compute shader's kernel
@@ -2463,6 +2919,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     [unix_nv_fastpath_buffer_va] = nv_fastpath_buffer_va,
     [unix_nv_fastpath_register_program] = nv_fastpath_register_program,
     [unix_nv_fastpath_program_state] = nv_fastpath_program_state,
+    [unix_cl_prebuild] = cl_prebuild,
+    [unix_cl_prebuild_stop] = cl_prebuild_stop,
 };
 
 /* The parameter structures hold no pointer-sized fields. */
@@ -2486,6 +2944,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     [unix_nv_fastpath_buffer_va] = nv_fastpath_buffer_va,
     [unix_nv_fastpath_register_program] = nv_fastpath_register_program,
     [unix_nv_fastpath_program_state] = nv_fastpath_program_state,
+    [unix_cl_prebuild] = cl_prebuild,
+    [unix_cl_prebuild_stop] = cl_prebuild_stop,
 };
 
 #endif
