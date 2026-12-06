@@ -3,7 +3,9 @@
  *
  * Each query of a heap is a wined3d query, made when the query is first begun or ended. Resolving
  * waits for the wined3d results and writes them into the destination buffer in the D3D12 layout; a
- * query that was never issued resolves to zero.
+ * query that was never issued resolves to zero. A resolve into a readback buffer reads the results
+ * later, when the GPU has passed them, and reads the issue it was recorded after: a query issued
+ * again while such a resolve still has to read it moves to another wined3d query.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -11,13 +13,46 @@
 #include "wine/debug.h"
 WINE_DEFAULT_DEBUG_CHANNEL(d3d12);
 
+/* A wined3d query of a heap. The heap holds a reference while the query is in a slot or among its spare queries,
+ * and each deferred resolve that reads it holds one until it has read the result. */
+struct gl_query
+{
+    LONG refcount;
+    struct wined3d_query *wined3d;
+};
+
+static void gl_query_release(struct gl_query *query)
+{
+    if (InterlockedDecrement(&query->refcount)) return;
+    wined3d_query_decref(query->wined3d);
+    free(query);
+}
+
+/* Whether a deferred resolve still has to read the query's present issue. References are added only by the device
+ * lock's holder, the caller, so a query seen with the heap's reference alone keeps it so until the caller adds one;
+ * a resolve lets its reference go once it has read the result. */
+static BOOL gl_query_resolving(struct gl_query *query)
+{
+    return ReadAcquire(&query->refcount) > 1;
+}
+
+struct gl_query_slot
+{
+    struct gl_query *query;
+    BOOL begun; /* begun and not yet ended */
+};
+
 struct gl_query_heap
 {
     ID3D12QueryHeap ID3D12QueryHeap_iface;
     LONG refcount;
     struct d3d12_gl_device *device;
     D3D12_QUERY_HEAP_DESC desc;
-    struct wined3d_query **queries;
+    struct gl_query_slot *slots;
+    /* Queries that left their slot while a deferred resolve still had to read them, oldest first, in a ring of
+     * spare_capacity entries from spare_start. A slot issued again takes the oldest once no resolve reads it. */
+    struct gl_query **spares;
+    UINT spare_start, spare_count, spare_capacity;
     /* Stream-output statistics count on the CPU from each stream-output draw's statistics: wined3d's
      * stream-output queries on one stream cannot overlap in OpenGL, and the draws use their own. */
     D3D12_QUERY_DATA_SO_STATISTICS *so_data;
@@ -86,14 +121,17 @@ static ULONG STDMETHODCALLTYPE query_heap_Release(ID3D12QueryHeap *iface)
     if (!ref)
     {
         for (i = 0; i < heap->desc.Count; ++i)
-            if (heap->queries[i]) wined3d_query_decref(heap->queries[i]);
+            if (heap->slots[i].query) gl_query_release(heap->slots[i].query);
+        for (i = 0; i < heap->spare_count; ++i)
+            gl_query_release(heap->spares[(heap->spare_start + i) % heap->spare_capacity]);
         d3d12_gl_device_lock(heap->device);
         so_query_remove(heap->device, iface, NULL);
         d3d12_gl_device_unlock(heap->device);
         d3d12_gl_private_destroy(iface);
         ID3D12Device9_Release(&heap->device->ID3D12Device_iface);
         free(heap->so_data);
-        free(heap->queries);
+        free(heap->spares);
+        free(heap->slots);
         free(heap);
     }
     return ref;
@@ -156,11 +194,11 @@ HRESULT d3d12_gl_query_heap_create(struct d3d12_gl_device *device, const D3D12_Q
             return E_INVALIDARG;
     }
     if (!(heap = calloc(1, sizeof(*heap)))) return E_OUTOFMEMORY;
-    if (!(heap->queries = calloc(desc->Count, sizeof(*heap->queries)))
+    if (!(heap->slots = calloc(desc->Count, sizeof(*heap->slots)))
             || (desc->Type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS
             && !(heap->so_data = calloc(desc->Count, sizeof(*heap->so_data)))))
     {
-        free(heap->queries);
+        free(heap->slots);
         free(heap);
         return E_OUTOFMEMORY;
     }
@@ -222,23 +260,75 @@ static enum wined3d_query_type native_query_type(D3D12_QUERY_TYPE type)
     }
 }
 
-static HRESULT query_get(struct gl_query_heap *heap, D3D12_QUERY_TYPE type, UINT index, struct wined3d_query **out)
+/* Keeps "query", which a deferred resolve still has to read, among the spares; without memory for it the heap lets
+ * it go, and the resolve frees it. */
+static void query_spare_add(struct gl_query_heap *heap, struct gl_query *query)
 {
-    enum wined3d_query_type native_type = native_query_type(type);
+    struct gl_query **spares;
+    UINT capacity, i;
+
+    if (heap->spare_count == heap->spare_capacity)
+    {
+        capacity = max(16, heap->spare_capacity * 2);
+        if (!(spares = malloc(capacity * sizeof(*spares))))
+        {
+            gl_query_release(query);
+            return;
+        }
+        for (i = 0; i < heap->spare_count; ++i)
+            spares[i] = heap->spares[(heap->spare_start + i) % heap->spare_capacity];
+        free(heap->spares);
+        heap->spares = spares;
+        heap->spare_capacity = capacity;
+        heap->spare_start = 0;
+    }
+    heap->spares[(heap->spare_start + heap->spare_count++) % heap->spare_capacity] = query;
+}
+
+/* The wined3d query of slot "index" for an issue of it. An issue that starts a new result (a begin, or an end
+ * without one, as a timestamp's) keeps the slot's query when no deferred resolve still has to read it; otherwise
+ * that query goes among the spares and the slot takes the oldest spare if no resolve reads it any more, or a new
+ * query. Deferred resolves complete in about the order they were recorded, and a query becomes a spare after the
+ * resolves that read it were recorded, so the oldest spare is the one that comes free first. A heap's queries are
+ * all of one wined3d type: the heap's type decides it. */
+static HRESULT query_get(struct gl_query_heap *heap, D3D12_QUERY_TYPE type, UINT index, BOOL begin,
+        struct wined3d_query **out)
+{
+    struct gl_query_slot *slot = &heap->slots[index];
+    struct gl_query *query = slot->query;
+    BOOL new_result = begin || !slot->begun;
     HRESULT hr;
 
-    if (heap->queries[index])
+    if (query && (!new_result || !gl_query_resolving(query)))
     {
-        if (wined3d_query_get_type(heap->queries[index]) == native_type)
-        {
-            *out = heap->queries[index];
-            return S_OK;
-        }
-        wined3d_query_decref(heap->queries[index]);
-        heap->queries[index] = NULL;
+        slot->begun = begin;
+        *out = query->wined3d;
+        return S_OK;
     }
-    if (FAILED(hr = d3d12_gl_wined3d_query_create(heap->device, native_type, &heap->queries[index]))) return hr;
-    *out = heap->queries[index];
+    if (heap->spare_count && !gl_query_resolving(heap->spares[heap->spare_start]))
+    {
+        slot->query = heap->spares[heap->spare_start];
+        heap->spare_start = (heap->spare_start + 1) % heap->spare_capacity;
+        --heap->spare_count;
+    }
+    else
+    {
+        if (!(slot->query = calloc(1, sizeof(*slot->query))))
+        {
+            slot->query = query;
+            return E_OUTOFMEMORY;
+        }
+        if (FAILED(hr = d3d12_gl_wined3d_query_create(heap->device, native_query_type(type), &slot->query->wined3d)))
+        {
+            free(slot->query);
+            slot->query = query;
+            return hr;
+        }
+        slot->query->refcount = 1;
+    }
+    if (query) query_spare_add(heap, query);
+    slot->begun = begin;
+    *out = slot->query->wined3d;
     return S_OK;
 }
 
@@ -262,7 +352,7 @@ HRESULT d3d12_gl_query_begin(struct d3d12_gl_device *device, ID3D12QueryHeap *if
         d3d12_gl_device_unlock(device);
         return S_OK;
     }
-    if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
+    if (FAILED(hr = query_get(heap, type, index, TRUE, &query))) return hr;
     d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_BEGIN);
     return S_OK;
 }
@@ -279,7 +369,7 @@ HRESULT d3d12_gl_query_end(struct d3d12_gl_device *device, ID3D12QueryHeap *ifac
         d3d12_gl_device_unlock(device);
         return S_OK;
     }
-    if (FAILED(hr = query_get(heap, type, index, &query))) return hr;
+    if (FAILED(hr = query_get(heap, type, index, FALSE, &query))) return hr;
     d3d12_gl_wined3d_query_issue(device, query, WINED3DISSUE_END);
     return S_OK;
 }
@@ -322,10 +412,10 @@ struct deferred_resolve
     struct d3d12_gl_device *device;
     D3D12_QUERY_TYPE type;
     UINT count;
-    struct wined3d_query *queries[1];
+    struct gl_query *queries[1];
 };
 
-static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, struct wined3d_query *const *queries,
+static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, struct gl_query *const *queries,
         UINT count, BYTE *results);
 
 static void deferred_resolve_complete(void *context, BYTE *cpu)
@@ -334,7 +424,7 @@ static void deferred_resolve_complete(void *context, BYTE *cpu)
     UINT i;
     query_results(resolve->device, resolve->type, resolve->queries, resolve->count, cpu);
     for (i = 0; i < resolve->count; ++i)
-        if (resolve->queries[i]) wined3d_query_decref(resolve->queries[i]);
+        if (resolve->queries[i]) gl_query_release(resolve->queries[i]);
     free(resolve);
 }
 
@@ -357,28 +447,27 @@ HRESULT d3d12_gl_query_resolve(struct d3d12_gl_device *device, ID3D12QueryHeap *
         return hr;
     }
 
-    /* A readback buffer receives the results once the GPU has passed them, without waiting here. */
-    if ((resolve = calloc(1, FIELD_OFFSET(struct deferred_resolve, queries[count]))))
-    {
-        resolve->device = device;
-        resolve->type = type;
-        resolve->count = count;
-        for (i = 0; i < count; ++i)
-            if ((resolve->queries[i] = heap->queries[start + i])) wined3d_query_incref(resolve->queries[i]);
-        if (d3d12_gl_readback_callback(device, buffer, offset, deferred_resolve_complete, resolve)) return S_OK;
-        for (i = 0; i < count; ++i)
-            if (resolve->queries[i]) wined3d_query_decref(resolve->queries[i]);
-        free(resolve);
-    }
-    if (!(results = calloc(count, size))) return E_OUTOFMEMORY;
-    hr = query_results(device, type, heap->queries + start, count, results);
-    if (SUCCEEDED(hr)) hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset,
-            results, (UINT64)count * size);
+    /* A readback buffer receives the results once the GPU has passed them, without waiting here. The resolve holds
+     * the slots' queries, and a slot issued again before it has read them moves to another query (query_get()).
+     * Other buffers receive them now. */
+    if (!(resolve = calloc(1, FIELD_OFFSET(struct deferred_resolve, queries[count])))) return E_OUTOFMEMORY;
+    resolve->device = device;
+    resolve->type = type;
+    resolve->count = count;
+    for (i = 0; i < count; ++i)
+        if ((resolve->queries[i] = heap->slots[start + i].query)) InterlockedIncrement(&resolve->queries[i]->refcount);
+    if (d3d12_gl_readback_callback(device, buffer, offset, deferred_resolve_complete, resolve)) return S_OK;
+    if (!(results = calloc(count, size))) hr = E_OUTOFMEMORY;
+    else if (SUCCEEDED(hr = query_results(device, type, resolve->queries, count, results)))
+        hr = d3d12_gl_buffer_write(device, ID3D12Resource_GetGPUVirtualAddress(buffer) + offset, results, (UINT64)count * size);
     free(results);
+    for (i = 0; i < count; ++i)
+        if (resolve->queries[i]) gl_query_release(resolve->queries[i]);
+    free(resolve);
     return hr;
 }
 
-static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, struct wined3d_query *const *queries,
+static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE type, struct gl_query *const *queries,
         UINT count, BYTE *results)
 {
     UINT size = query_result_size(type), i;
@@ -386,13 +475,12 @@ static HRESULT query_results(struct d3d12_gl_device *device, D3D12_QUERY_TYPE ty
 
     for (i = 0; i < count && SUCCEEDED(hr); ++i)
     {
-        struct wined3d_query *query = queries[i];
+        struct wined3d_query *query = queries[i] ? queries[i]->wined3d : NULL;
         BYTE *result = results + (SIZE_T)i * size;
 
         /* A query that was never issued resolves to zero. */
         memset(result, 0, size);
         if (!query) continue;
-        if (wined3d_query_get_type(query) != native_query_type(type)) continue;
         switch (type)
         {
             case D3D12_QUERY_TYPE_OCCLUSION:
