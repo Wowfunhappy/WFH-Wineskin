@@ -43,6 +43,7 @@
 #include "dmusicc.h"
 
 #include "dmobject.h"
+#include "dmusic_buses.h" /* WINESKIN */
 
 /*****************************************************************************
  * Interfaces
@@ -50,10 +51,34 @@
 typedef struct IDirectMusicAudioPathImpl IDirectMusicAudioPathImpl;
 struct midi_parser;
 
-/* WINESKIN: an audio path's PChannels and volume, which the performance keeps (performance.c). The path's PChannels, 0 to
- * count - 1, are PChannels of the performance's from base on. Messages name a path's PChannels by either: base is 0 or
- * at least count, so that a PChannel that is already the performance's converts to itself. The volume is a factor of
- * the volume controller (CC 7, gain is its square), going from start_factor at start_time to factor at end_time. */
+/* WINESKIN: a DirectSound buffer of audio paths, which the sink of their port feeds with the sound of the buses it takes
+ * (dmusic_buses.h). A shared buffer is the performance's one of its kind for all paths. */
+enum path_buffer_type
+{
+    PATH_BUFFER_SHARED_STEREO,
+    PATH_BUFFER_SHARED_REVERB,
+    PATH_BUFFER_STEREO,
+    PATH_BUFFER_MONO,
+    PATH_BUFFER_3D,
+};
+
+struct path_buffer
+{
+    struct list entry; /* in the performance's shared buffers, or an empty list */
+    LONG ref; /* the paths that have it, and the performance for a shared one */
+    enum path_buffer_type type;
+    GUID guid; /* GUID_Buffer_Stereo, GUID_Buffer_Reverb, GUID_Buffer_Mono or GUID_Buffer_3D_Dry */
+    struct wine_dmus_bus_buffer desc;
+    BOOL attached; /* to the sink */
+    BOOL owned; /* its dynamic buses are taken in the performance */
+};
+
+/* WINESKIN: an audio path's PChannels, volume, buffers and buses, which the performance keeps (performance.c). The path's
+ * PChannels, 0 to count - 1, are PChannels of the performance's from base on. Messages name a path's PChannels by either:
+ * base is 0 or at least count, so that a PChannel that is already the performance's converts to itself. The volume is a
+ * factor of the volume controller (CC 7, gain is its square), going from start_factor at start_time to factor at
+ * end_time. The PChannels of an active path render to the buses of its buffers, those of an inactive one to
+ * DSBUSID_NULL, which no buffer takes. */
 struct path_channels
 {
     struct list entry; /* in the performance's audio paths, or an empty list */
@@ -62,6 +87,10 @@ struct path_channels
     REFERENCE_TIME start_time, end_time;
     REFERENCE_TIME settle_time; /* when every event that was sent with an earlier volume is played */
     DWORD serial; /* of the last volume change */
+    struct path_buffer *buffers[2];
+    UINT buffer_count;
+    DWORD bus_count, buses[WINE_DMUS_MAX_CHANNEL_BUSES];
+    BOOL active;
 };
 
 /*****************************************************************************
@@ -89,7 +118,6 @@ extern HRESULT parse_midi(IStream *stream, IDirectMusicSegment8 *segment);
 
 extern struct path_channels *audiopath_get_channels(IDirectMusicAudioPath *iface); /* WINESKIN */
 extern void set_audiopath_perf_pointer(IDirectMusicAudioPath*,IDirectMusicPerformance8*);
-extern void set_audiopath_dsound_buffer(IDirectMusicAudioPath*,IDirectSoundBuffer*);
 extern void set_audiopath_primary_dsound_buffer(IDirectMusicAudioPath*,IDirectSoundBuffer*);
 
 extern HRESULT segment_get_rt_length(IDirectMusicSegment *iface, REFERENCE_TIME *length);
@@ -109,6 +137,8 @@ extern HRESULT performance_get_start_time(IDirectMusicPerformance8 *iface, MUSIC
 extern void performance_set_path_volume(IDirectMusicPerformance8 *iface, IDirectMusicAudioPath *audio_path,
         LONG volume, DWORD duration); /* WINESKIN */
 extern void performance_remove_path(IDirectMusicPerformance8 *iface, struct path_channels *path); /* WINESKIN */
+extern void performance_activate_path(IDirectMusicPerformance8 *iface, struct path_channels *path, BOOL active); /* WINESKIN */
+extern void path_buffer_release(struct path_buffer *buffer); /* WINESKIN */
 extern IDirectMusicAudioPath *segment_state_get_audio_path(IDirectMusicSegmentState *iface); /* WINESKIN */
 extern void segment_states_convert_pchannel(DWORD track_id, DWORD *pchannel); /* WINESKIN */
 extern void segment_states_set_path_volume(IDirectMusicAudioPath *audio_path, LONG volume); /* WINESKIN */
@@ -131,7 +161,8 @@ extern HRESULT performance_send_segment_tick(IDirectMusicPerformance8 *iface, MU
 extern HRESULT performance_send_segment_end(IDirectMusicPerformance8 *iface, MUSIC_TIME music_time,
         IDirectMusicSegmentState *state, BOOL abort);
 
-HRESULT path_config_get_audio_path_params(IUnknown *iface, WAVEFORMATEX *format, DSBUFFERDESC *desc, DMUS_PORTPARAMS *params);
+HRESULT path_config_get_audio_path_params(IUnknown *iface, enum path_buffer_type *types, UINT *type_count,
+        DMUS_PORTPARAMS *params);
 
 /*****************************************************************************
  * Auxiliary definitions

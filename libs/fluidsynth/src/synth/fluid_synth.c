@@ -2697,6 +2697,32 @@ fluid_synth_system_reset(fluid_synth_t *synth)
     FLUID_API_RETURN(result);
 }
 
+/**
+ * WINESKIN: Reset one MIDI channel as fluid_synth_system_reset() resets them all: its sounds off, its controllers,
+ * generators and preset at their defaults. The channel keeps its basic channel mode.
+ * @param synth FluidSynth instance
+ * @param chan MIDI channel number (0 to MIDI channel count - 1)
+ * @return #FLUID_OK on success, #FLUID_FAILED otherwise
+ */
+int
+fluid_synth_reset_channel(fluid_synth_t *synth, int chan)
+{
+    fluid_channel_t *channel;
+    int mode, mode_val;
+
+    FLUID_API_ENTRY_CHAN(FLUID_FAILED);
+
+    channel = synth->channel[chan];
+    fluid_synth_all_sounds_off_LOCAL(synth, chan);
+    mode = channel->mode;
+    mode_val = channel->mode_val;
+    fluid_channel_reset(channel);
+    channel->mode = mode;
+    channel->mode_val = mode_val;
+
+    FLUID_API_RETURN(FLUID_OK);
+}
+
 /* Local variant of the system reset command */
 static int
 fluid_synth_system_reset_LOCAL(fluid_synth_t *synth)

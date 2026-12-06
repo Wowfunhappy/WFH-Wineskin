@@ -81,6 +81,8 @@ struct performance
     IDirectMusicAudioPath *pDefaultPath;
     struct list audio_paths; /* WINESKIN: the struct path_channels of the audio paths */
     IDirectMusicPort *path_port; /* WINESKIN: the audio paths' port */
+    struct list shared_buffers; /* WINESKIN: the struct path_buffer the audio paths share */
+    DWORD dynamic_buses[4]; /* WINESKIN: the dynamic buses (DSBUSID_DYNAMIC_0 + n) the paths' buffers have */
     REFERENCE_TIME latency_offset;
     REFERENCE_TIME queue_time; /* WINESKIN: the latest time of the messages sent to the ports */
     DWORD dwBumperLength;
@@ -1448,6 +1450,243 @@ static HRESULT perf_dmport_create(struct performance *perf, DMUS_PORTPARAMS *par
     return S_OK;
 }
 
+/* WINESKIN: sets a property of a port (dmusic_buses.h) */
+static HRESULT port_set_property(IDirectMusicPort *port, const GUID *set, ULONG id, void *data, ULONG size)
+{
+    KSPROPERTY prop;
+    IKsControl *control;
+    ULONG ret_size;
+    HRESULT hr;
+
+    if (FAILED(hr = IDirectMusicPort_QueryInterface(port, &IID_IKsControl, (void **)&control))) return hr;
+    prop.Set = *set;
+    prop.Id = id;
+    prop.Flags = KSPROPERTY_TYPE_SET;
+    hr = IKsControl_KsProperty(control, &prop, sizeof(prop), data, size, &ret_size);
+    IKsControl_Release(control);
+    return hr;
+}
+
+/* WINESKIN: has the port's synthesizer render the PChannels of a path to buses */
+static void performance_assign_path_buses(struct performance *This, struct path_channels *path, const DWORD *buses,
+        DWORD count)
+{
+    struct wine_dmus_channel_buses data = {.count = count};
+    struct channel_block *block;
+    struct wine_rb_entry *entry;
+    DWORD block_num, i;
+    HRESULT hr;
+
+    if (count) memcpy(data.buses, buses, count * sizeof(*buses));
+    for (block_num = path->base / 16; block_num < (path->base + path->count) / 16; block_num++)
+    {
+        if (!(entry = wine_rb_get(&This->channel_blocks, &block_num))) continue;
+        block = WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry);
+
+        for (i = 0; i < ARRAY_SIZE(block->channels); i++)
+        {
+            struct channel *channel = &block->channels[i];
+
+            if (!channel->port) continue;
+            data.group = channel->midi_group;
+            data.channel = channel->midi_channel;
+            if (FAILED(hr = port_set_property(channel->port, &GUID_WINE_DMUS_PROP_ChannelBuses, 0, &data, sizeof(data))))
+                WARN("Failed to assign PChannel %lu to buses, hr %#lx\n", block_num * 16 + i, hr);
+        }
+    }
+}
+
+/* WINESKIN: has the sink of the paths' port feed a buffer, or stop */
+static void performance_attach_path_buffer(struct performance *This, struct path_buffer *buffer, BOOL attach)
+{
+    HRESULT hr;
+
+    if (buffer->attached == attach || !This->path_port) return;
+    if (FAILED(hr = port_set_property(This->path_port, &GUID_WINE_DMUS_PROP_BusBuffer, attach ? 0 : 1,
+            &buffer->desc, sizeof(buffer->desc))))
+        WARN("Failed to %s buffer %p, hr %#lx\n", attach ? "attach" : "detach", buffer->desc.buffer, hr);
+    else buffer->attached = attach;
+}
+
+/* WINESKIN: a dynamic bus no buffer has */
+static DWORD performance_alloc_dynamic_bus(struct performance *This)
+{
+    UINT i;
+
+    for (i = 0; i < 32 * ARRAY_SIZE(This->dynamic_buses); i++)
+    {
+        if (This->dynamic_buses[i / 32] & (1u << (i % 32))) continue;
+        This->dynamic_buses[i / 32] |= 1u << (i % 32);
+        return DSBUSID_DYNAMIC_0 + i;
+    }
+    return DSBUSID_NULL;
+}
+
+/* WINESKIN: the dynamic buses of a buffer are free */
+static void performance_free_dynamic_buses(struct performance *This, struct path_buffer *buffer)
+{
+    UINT i;
+
+    for (i = 0; buffer->owned && i < buffer->desc.bus_count; i++)
+    {
+        DWORD bus = buffer->desc.buses[i] - DSBUSID_DYNAMIC_0;
+        if (bus < 32 * ARRAY_SIZE(This->dynamic_buses)) This->dynamic_buses[bus / 32] &= ~(1u << (bus % 32));
+    }
+    buffer->owned = FALSE;
+}
+
+/* WINESKIN: gives a path a buffer of a kind: the performance's shared one, made with the first path that has one, or
+ * one of its own. Shared buffers are fed from when they are made, a path's own while it is active. Its format is the
+ * synthesizer's, mono or stereo, 16-bit, and it holds 2 seconds as the sink's own does. */
+static HRESULT performance_get_path_buffer(struct performance *This, enum path_buffer_type type,
+        struct path_buffer **ret_buffer)
+{
+    BOOL shared = type == PATH_BUFFER_SHARED_STEREO || type == PATH_BUFFER_SHARED_REVERB;
+    DSBUFFERDESC desc = {.dwSize = sizeof(desc)};
+    struct path_buffer *buffer;
+    WAVEFORMATEX format;
+    DWORD size = sizeof(format);
+    HRESULT hr;
+    UINT i;
+
+    LIST_FOR_EACH_ENTRY(buffer, &This->shared_buffers, struct path_buffer, entry)
+    {
+        if (buffer->type != type) continue;
+        InterlockedIncrement(&buffer->ref);
+        *ret_buffer = buffer;
+        return S_OK;
+    }
+
+    if (FAILED(hr = IDirectMusicPort_GetFormat(This->path_port, &format, &size, NULL))) return hr;
+    if (!(buffer = calloc(1, sizeof(*buffer)))) return E_OUTOFMEMORY;
+    list_init(&buffer->entry);
+    buffer->ref = 1;
+    buffer->type = type;
+
+    format.wFormatTag = WAVE_FORMAT_PCM;
+    format.nChannels = type == PATH_BUFFER_MONO || type == PATH_BUFFER_3D ? 1 : 2;
+    format.wBitsPerSample = 16;
+    format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
+    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+    format.cbSize = 0;
+    desc.dwFlags = DSBCAPS_CTRLFX | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS;
+    desc.dwBufferBytes = 2 * format.nAvgBytesPerSec;
+    desc.lpwfxFormat = &format;
+
+    switch (type)
+    {
+    case PATH_BUFFER_SHARED_STEREO:
+        buffer->guid = GUID_Buffer_Stereo;
+        desc.dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
+        buffer->desc.bus_count = 2;
+        buffer->desc.buses[0] = buffer->desc.functions[0] = DSBUSID_LEFT;
+        buffer->desc.buses[1] = buffer->desc.functions[1] = DSBUSID_RIGHT;
+        break;
+    case PATH_BUFFER_SHARED_REVERB:
+        buffer->guid = GUID_Buffer_Reverb;
+        buffer->desc.bus_count = 1;
+        buffer->desc.buses[0] = buffer->desc.functions[0] = DSBUSID_REVERB_SEND;
+        break;
+    case PATH_BUFFER_STEREO:
+        buffer->guid = GUID_Buffer_Stereo;
+        desc.dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
+        buffer->desc.bus_count = 2;
+        buffer->desc.functions[0] = DSBUSID_LEFT;
+        buffer->desc.functions[1] = DSBUSID_RIGHT;
+        break;
+    case PATH_BUFFER_MONO:
+        buffer->guid = GUID_Buffer_Mono;
+        desc.dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
+        buffer->desc.bus_count = 1;
+        buffer->desc.functions[0] = DSBUSID_DYNAMIC_0;
+        break;
+    case PATH_BUFFER_3D:
+        buffer->guid = GUID_Buffer_3D_Dry;
+        desc.dwFlags |= DSBCAPS_CTRL3D | DSBCAPS_CTRLFREQUENCY | DSBCAPS_MUTE3DATMAXDISTANCE;
+        buffer->desc.bus_count = 1;
+        buffer->desc.functions[0] = DSBUSID_DYNAMIC_0;
+        break;
+    }
+
+    if (!shared)
+    {
+        buffer->owned = TRUE;
+        for (i = 0; i < buffer->desc.bus_count; i++)
+        {
+            if ((buffer->desc.buses[i] = performance_alloc_dynamic_bus(This)) != DSBUSID_NULL) continue;
+            WARN("No dynamic bus left\n");
+            hr = DSERR_OUTOFMEMORY;
+        }
+    }
+
+    if (SUCCEEDED(hr) && FAILED(hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer->desc.buffer, NULL)))
+        WARN("Failed to create a buffer, hr %#lx\n", hr);
+    if (FAILED(hr))
+    {
+        performance_free_dynamic_buses(This, buffer);
+        path_buffer_release(buffer);
+        return hr;
+    }
+
+    if (shared)
+    {
+        InterlockedIncrement(&buffer->ref);
+        list_add_tail(&This->shared_buffers, &buffer->entry);
+        performance_attach_path_buffer(This, buffer, TRUE);
+    }
+
+    TRACE("path buffer %p type %u buffer %p\n", buffer, type, buffer->desc.buffer);
+    *ret_buffer = buffer;
+    return S_OK;
+}
+
+/* WINESKIN: a path gives a buffer back: one no other path has goes, its dynamic buses free */
+static void performance_release_path_buffer(struct performance *This, struct path_buffer *buffer)
+{
+    BOOL shared = !list_empty(&buffer->entry);
+
+    if (buffer->ref == 1 + shared)
+    {
+        performance_attach_path_buffer(This, buffer, FALSE);
+        performance_free_dynamic_buses(This, buffer);
+        if (shared)
+        {
+            list_remove(&buffer->entry);
+            list_init(&buffer->entry);
+            path_buffer_release(buffer);
+        }
+    }
+    path_buffer_release(buffer);
+}
+
+/* WINESKIN: see struct path_buffer; a buffer the performance has given back */
+void path_buffer_release(struct path_buffer *buffer)
+{
+    if (InterlockedDecrement(&buffer->ref) > 0) return;
+    list_remove(&buffer->entry);
+    if (buffer->desc.buffer) IDirectSoundBuffer_Release(buffer->desc.buffer);
+    free(buffer);
+}
+
+/* WINESKIN: see struct path_channels */
+void performance_activate_path(IDirectMusicPerformance8 *iface, struct path_channels *path, BOOL active)
+{
+    struct performance *This = impl_from_IDirectMusicPerformance8(iface);
+    static const DWORD no_bus = DSBUSID_NULL;
+    UINT i;
+
+    EnterCriticalSection(&This->safe);
+    if (!list_empty(&path->entry))
+    {
+        for (i = 0; i < path->buffer_count; i++)
+            if (list_empty(&path->buffers[i]->entry)) performance_attach_path_buffer(This, path->buffers[i], active);
+        if (active) performance_assign_path_buses(This, path, path->buses, path->bus_count);
+        else performance_assign_path_buses(This, path, &no_bus, 1);
+    }
+    path->active = active;
+    LeaveCriticalSection(&This->safe);
+}
+
 /* WINESKIN: gives an audio path count PChannels of its own, in the first PChannel blocks of the performance's that are free:
  * block n is channel group n + 1 of the one port the paths share (native's standard audio paths share its synthesizer
  * too), so an instrument downloaded for one path is there for every one. The port is made with the first path, as params
@@ -1531,6 +1770,10 @@ void performance_remove_path(IDirectMusicPerformance8 *iface, struct path_channe
     {
         if (SUCCEEDED(performance_get_start_time(iface, &music_time)))
             performance_reset_controllers(This, path, music_time);
+
+        /* WINESKIN: the PChannels render to no buses, and the path's buffers go */
+        performance_assign_path_buses(This, path, NULL, 0);
+        while (path->buffer_count) performance_release_path_buffer(This, path->buffers[--path->buffer_count]);
 
         for (block_num = path->base / 16; block_num < (path->base + path->count) / 16; block_num++)
         {
@@ -1965,13 +2208,31 @@ static HRESULT WINAPI performance_CloseDown(IDirectMusicPerformance8 *iface)
     performance_set_primary_segment(This, NULL);
     performance_set_control_segment(This, NULL);
 
-    /* WINESKIN: a closed performance's audio paths have no PChannels */
+    /* WINESKIN: a closed performance's audio paths have no PChannels, and their buffers are fed no more */
     EnterCriticalSection(&This->safe);
     while ((ptr = list_head(&This->audio_paths)))
     {
+        struct path_channels *path = LIST_ENTRY(ptr, struct path_channels, entry);
+        UINT i;
+
+        for (i = 0; i < path->buffer_count; i++)
+        {
+            performance_attach_path_buffer(This, path->buffers[i], FALSE);
+            path->buffers[i]->owned = FALSE;
+        }
         list_remove(ptr);
         list_init(ptr);
     }
+    while ((ptr = list_head(&This->shared_buffers)))
+    {
+        struct path_buffer *buffer = LIST_ENTRY(ptr, struct path_buffer, entry);
+
+        performance_attach_path_buffer(This, buffer, FALSE);
+        list_remove(ptr);
+        list_init(ptr);
+        path_buffer_release(buffer);
+    }
+    memset(This->dynamic_buses, 0, sizeof(This->dynamic_buses));
     LeaveCriticalSection(&This->safe);
 
     wine_rb_destroy(&This->channel_blocks, channel_block_free, NULL);
@@ -2068,7 +2329,7 @@ static HRESULT WINAPI performance_InitAudio(IDirectMusicPerformance8 *iface, IDi
     if (default_path_type)
     {
         hr = IDirectMusicPerformance8_CreateStandardAudioPath(iface, default_path_type,
-                num_channels, FALSE, &This->pDefaultPath);
+                num_channels, TRUE, &This->pDefaultPath); /* WINESKIN: plays from the start */
         if (FAILED(hr))
         {
             IDirectMusicPerformance8_CloseDown(iface);
@@ -2306,18 +2567,78 @@ static HRESULT WINAPI performance_ClonePMsg(IDirectMusicPerformance8 *iface, DMU
     return S_OK;
 }
 
+/* WINESKIN: makes an audio path of pchannel_count PChannels (see performance_add_path()) with buffers of the given kinds,
+ * active or not (see struct path_channels). The first path makes the paths' port with params. */
+static HRESULT performance_create_path(struct performance *This, const enum path_buffer_type *types, UINT type_count,
+        DWORD pchannel_count, DMUS_PORTPARAMS *params, BOOL activate, IDirectMusicAudioPath **ret_iface)
+{
+    IDirectMusicPerformance8 *iface = &This->IDirectMusicPerformance8_iface;
+    DSBUFFERDESC desc = {.dwSize = sizeof(desc), .dwFlags = DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS};
+    IDirectSoundBuffer *primary_buffer;
+    struct path_channels *path;
+    IDirectMusicAudioPath *audio_path;
+    HRESULT hr = S_OK;
+    UINT i, j, k;
+
+    for (i = 0; i < type_count; i++)
+    {
+        if (types[i] == PATH_BUFFER_3D) desc.dwFlags |= DSBCAPS_CTRL3D | DSBCAPS_CTRLFREQUENCY | DSBCAPS_MUTE3DATMAXDISTANCE;
+        else if (types[i] != PATH_BUFFER_SHARED_REVERB) desc.dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
+    }
+    if (FAILED(hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &primary_buffer, NULL)))
+        return DSERR_BUFFERLOST;
+
+    if (FAILED(hr = create_dmaudiopath(&IID_IDirectMusicAudioPath, (void **)&audio_path)))
+    {
+        IDirectSoundBuffer_Release(primary_buffer);
+        return hr;
+    }
+    set_audiopath_perf_pointer(audio_path, iface);
+    set_audiopath_primary_dsound_buffer(audio_path, primary_buffer);
+    path = audiopath_get_channels(audio_path);
+
+    if (FAILED(hr = performance_add_path(This, path, pchannel_count, params)))
+    {
+        IDirectMusicAudioPath_Release(audio_path);
+        return hr;
+    }
+
+    EnterCriticalSection(&This->safe);
+    for (i = 0; SUCCEEDED(hr) && i < min(type_count, ARRAY_SIZE(path->buffers)); i++)
+    {
+        struct path_buffer *buffer;
+
+        if (FAILED(hr = performance_get_path_buffer(This, types[i], &buffer))) break;
+        path->buffers[path->buffer_count++] = buffer;
+        for (j = 0; j < buffer->desc.bus_count; j++)
+        {
+            for (k = 0; k < path->bus_count; k++) if (path->buses[k] == buffer->desc.buses[j]) break;
+            if (k == path->bus_count && k < ARRAY_SIZE(path->buses)) path->buses[path->bus_count++] = buffer->desc.buses[j];
+        }
+    }
+    if (SUCCEEDED(hr)) performance_activate_path(iface, path, FALSE);
+    LeaveCriticalSection(&This->safe);
+
+    if (FAILED(hr))
+    {
+        IDirectMusicAudioPath_Release(audio_path);
+        return hr;
+    }
+
+    *ret_iface = audio_path;
+    return IDirectMusicAudioPath_Activate(audio_path, activate);
+}
+
 static HRESULT WINAPI performance_CreateAudioPath(IDirectMusicPerformance8 *iface,
         IUnknown *pSourceConfig, BOOL fActivate, IDirectMusicAudioPath **ret_iface)
 {
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
-    IDirectMusicAudioPath *pPath;
+    enum path_buffer_type types[2];
     IDirectMusicObject *dmo;
-    IDirectSoundBuffer *buffer, *primary_buffer;
     DMUS_OBJECTDESC objDesc;
     DMUS_PORTPARAMS8 port_params;
+    UINT type_count;
     HRESULT hr;
-    WAVEFORMATEX format;
-    DSBUFFERDESC desc;
 
     FIXME("(%p, %p, %d, %p): semi-stub\n", This, pSourceConfig, fActivate, ret_iface);
 
@@ -2339,54 +2660,23 @@ static HRESULT WINAPI performance_CreateAudioPath(IDirectMusicPerformance8 *ifac
         return E_INVALIDARG;
     }
 
-    hr = path_config_get_audio_path_params(pSourceConfig, &format, &desc, &port_params);
+    /* WINESKIN: see performance_create_path() */
+    hr = path_config_get_audio_path_params(pSourceConfig, types, &type_count, &port_params);
     if (FAILED(hr))
         return hr;
 
-    hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
-    if (FAILED(hr))
-        return DSERR_BUFFERLOST;
-
-    /* Update description for creating primary buffer */
-    desc.dwFlags |= DSBCAPS_PRIMARYBUFFER;
-    desc.dwFlags &= ~DSBCAPS_CTRLFX;
-    desc.dwBufferBytes = 0;
-    desc.lpwfxFormat = NULL;
-
-    hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &primary_buffer, NULL);
-    if (FAILED(hr))
-    {
-        IDirectSoundBuffer_Release(buffer);
-        return DSERR_BUFFERLOST;
-    }
-
-    create_dmaudiopath(&IID_IDirectMusicAudioPath, (void **)&pPath);
-    set_audiopath_perf_pointer(pPath, iface);
-    set_audiopath_dsound_buffer(pPath, buffer);
-    set_audiopath_primary_dsound_buffer(pPath, primary_buffer);
-
-    /* WINESKIN */
-    if (FAILED(hr = performance_add_path(This, audiopath_get_channels(pPath), port_params.dwChannelGroups * 16, &port_params)))
-    {
-        IDirectMusicAudioPath_Release(pPath);
-        return hr;
-    }
-    TRACE(" returning IDirectMusicAudioPath interface at %p.\n", *ret_iface);
-
-    *ret_iface = pPath;
-    return IDirectMusicAudioPath_Activate(*ret_iface, fActivate);
+    return performance_create_path(This, types, type_count, port_params.dwChannelGroups * 16, &port_params,
+            fActivate, ret_iface);
 }
 
+/* WINESKIN: the standard paths' buffers: shared stereo and reverb ones for music, or one of the path's own */
 static HRESULT WINAPI performance_CreateStandardAudioPath(IDirectMusicPerformance8 *iface,
         DWORD dwType, DWORD pchannel_count, BOOL fActivate, IDirectMusicAudioPath **ret_iface)
 {
+    static const enum path_buffer_type music_types[] = {PATH_BUFFER_SHARED_STEREO, PATH_BUFFER_SHARED_REVERB};
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
-    IDirectMusicAudioPath *pPath;
-    DSBUFFERDESC desc;
-    WAVEFORMATEX format;
+    enum path_buffer_type types[1];
     DMUS_PORTPARAMS params = {0};
-    IDirectSoundBuffer *buffer, *primary_buffer;
-    HRESULT hr = S_OK;
 
     FIXME("(%p)->(%ld, %ld, %d, %p): semi-stub\n", This, dwType, pchannel_count, fActivate, ret_iface);
 
@@ -2395,82 +2685,31 @@ static HRESULT WINAPI performance_CreateStandardAudioPath(IDirectMusicPerformanc
 
     *ret_iface = NULL;
 
-	/* Secondary buffer description */
-	memset(&format, 0, sizeof(format));
-	format.wFormatTag = WAVE_FORMAT_PCM;
-	format.nChannels = 1;
-	format.nSamplesPerSec = 44000;
-	format.nAvgBytesPerSec = 44000*2;
-	format.nBlockAlign = 2;
-	format.wBitsPerSample = 16;
-	format.cbSize = 0;
-	
-	memset(&desc, 0, sizeof(desc));
-	desc.dwSize = sizeof(desc);
-        desc.dwFlags = DSBCAPS_CTRLFX | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS;
-	desc.dwBufferBytes = DSBSIZE_MIN;
-	desc.dwReserved = 0;
-	desc.lpwfxFormat = &format;
-	desc.guid3DAlgorithm = GUID_NULL;
-	
-	switch(dwType) {
-	case DMUS_APATH_DYNAMIC_3D:
-                desc.dwFlags |= DSBCAPS_CTRL3D | DSBCAPS_CTRLFREQUENCY | DSBCAPS_MUTE3DATMAXDISTANCE;
-		break;
-	case DMUS_APATH_DYNAMIC_MONO:
-                desc.dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
-		break;
-	case DMUS_APATH_SHARED_STEREOPLUSREVERB:
-	        /* normally we have to create 2 buffers (one for music other for reverb)
-		 * in this case. See msdn
-                 */
-	case DMUS_APATH_DYNAMIC_STEREO:
-                desc.dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
-		format.nChannels = 2;
-		format.nBlockAlign *= 2;
-		format.nAvgBytesPerSec *=2;
-		break;
-	default:
-	        return E_INVALIDARG;
-	}
+    /* The port the audio paths share, when this is the first */
+    params.dwSize = sizeof(params);
+    params.dwValidParams = DMUS_PORTPARAMS_CHANNELGROUPS | DMUS_PORTPARAMS_AUDIOCHANNELS;
+    params.dwChannelGroups = (pchannel_count + 15) / 16;
+    params.dwAudioChannels = 2;
 
-        /* The port the audio paths share, when this is the first */
-        params.dwSize = sizeof(params);
-        params.dwValidParams = DMUS_PORTPARAMS_CHANNELGROUPS | DMUS_PORTPARAMS_AUDIOCHANNELS;
-        params.dwChannelGroups = (pchannel_count + 15) / 16;
-        params.dwAudioChannels = format.nChannels;
-
-        hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
-	if (FAILED(hr))
-	        return DSERR_BUFFERLOST;
-
-	/* Update description for creating primary buffer */
-	desc.dwFlags |= DSBCAPS_PRIMARYBUFFER;
-	desc.dwFlags &= ~DSBCAPS_CTRLFX;
-	desc.dwBufferBytes = 0;
-	desc.lpwfxFormat = NULL;
-
-        hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &primary_buffer, NULL);
-	if (FAILED(hr)) {
-                IDirectSoundBuffer_Release(buffer);
-	        return DSERR_BUFFERLOST;
-	}
-
-	create_dmaudiopath(&IID_IDirectMusicAudioPath, (void**)&pPath);
-	set_audiopath_perf_pointer(pPath, iface);
-	set_audiopath_dsound_buffer(pPath, buffer);
-	set_audiopath_primary_dsound_buffer(pPath, primary_buffer);
-
-    /* WINESKIN */
-    if (FAILED(hr = performance_add_path(This, audiopath_get_channels(pPath), pchannel_count, &params)))
+    switch (dwType)
     {
-        IDirectMusicAudioPath_Release(pPath);
-        return hr;
+    case DMUS_APATH_SHARED_STEREOPLUSREVERB:
+        return performance_create_path(This, music_types, ARRAY_SIZE(music_types), pchannel_count, &params,
+                fActivate, ret_iface);
+    case DMUS_APATH_DYNAMIC_3D:
+        types[0] = PATH_BUFFER_3D;
+        break;
+    case DMUS_APATH_DYNAMIC_MONO:
+        types[0] = PATH_BUFFER_MONO;
+        break;
+    case DMUS_APATH_DYNAMIC_STEREO:
+        types[0] = PATH_BUFFER_STEREO;
+        break;
+    default:
+        return E_INVALIDARG;
     }
 
-    *ret_iface = pPath;
-    TRACE(" returning IDirectMusicAudioPath interface at %p.\n", *ret_iface);
-    return IDirectMusicAudioPath_Activate(*ret_iface, fActivate);
+    return performance_create_path(This, types, ARRAY_SIZE(types), pchannel_count, &params, fActivate, ret_iface);
 }
 
 static HRESULT WINAPI performance_SetDefaultAudioPath(IDirectMusicPerformance8 *iface, IDirectMusicAudioPath *audio_path)
@@ -3065,6 +3304,7 @@ HRESULT create_dmperformance(REFIID iid, void **ret_iface)
     list_init(&obj->messages);
     list_init(&obj->notifications);
     list_init(&obj->audio_paths); /* WINESKIN */
+    list_init(&obj->shared_buffers); /* WINESKIN */
 
     obj->latency_offset = 50;
     obj->dwBumperLength =   50; /* 50 ms default */

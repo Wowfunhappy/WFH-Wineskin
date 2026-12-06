@@ -39,12 +39,19 @@
 #include "dmusicf.h"
 #include "dmusics.h"
 #include "dmksctrl.h"
+#include "dmusic_buses.h" /* WINESKIN */
 
 /*****************************************************************************
  * ClassFactory
  */
 extern HRESULT synth_create(IUnknown **ret_iface);
 extern HRESULT synth_sink_create(IUnknown **ret_iface);
+
+/* WINESKIN: renders as IDirectMusicSynth::Render() does, and the sound of the given buses: data[2 * i] and
+ * data[2 * i + 1] get the left and right of buses[i], length floats each. E_NOTIMPL for a synthesizer that isn't
+ * this module's. */
+extern HRESULT synth_render_buses(IDirectMusicSynth *iface, short *buffer, DWORD length, LONGLONG position,
+        UINT count, const DWORD *buses, float **data);
 
 /*****************************************************************************
  * Misc.

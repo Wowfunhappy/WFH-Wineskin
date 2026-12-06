@@ -351,12 +351,55 @@ struct event
  * (fluid_voice_set_start_delay()), as native's do. */
 #define BLOCK_SIZE 64
 
+/* WINESKIN: the synthesizer's outputs. A channel renders to the output of the buses it is assigned to
+ * (AssignChannelToBuses()), which is an audio channel of each unit's FluidSynth of its own; output 0 is the channels
+ * that have no buses, the samples Render() gives. The sound of a bus is that of the outputs that have it, or for a
+ * send bus the reverb or chorus of the effects unit of the bus: an output's reverb and chorus sends go to the effects
+ * units of the send buses it has, and output 0's to effects unit 0. */
+#define MAX_OUTPUTS 64
+#define MAX_EFFECTS 4
+#define MAX_BUS_FUNCTIONS 64
+#define RENDER_CHUNK 256
+
+struct output
+{
+    UINT channels; /* that are assigned to it */
+    UINT bus_count;
+    DWORD buses[WINE_DMUS_MAX_CHANNEL_BUSES];
+};
+
+/* WINESKIN: the sound of a bus: the outputs (a mask) and effects units it comes from */
+struct bus_source
+{
+    UINT64 outputs;
+    int reverb, chorus;
+};
+
+struct render_buses
+{
+    UINT count;
+    const DWORD *buses;
+    float *data[2 * WINE_DMUS_MAX_SINK_BUSES]; /* where the next samples of each bus go, left and right */
+    struct bus_source sources[WINE_DMUS_MAX_SINK_BUSES];
+};
+
+/* WINESKIN: the standard of the last reset message to a channel group */
+enum midi_mode
+{
+    MIDI_MODE_NONE,
+    MIDI_MODE_GM,
+    MIDI_MODE_GS,
+    MIDI_MODE_XG,
+};
+
 struct synth_unit
 {
     fluid_synth_t *fluid_synth;
     double group_attenuation[UNIT_GROUPS]; /* of the MIDI master volume, in centibels */
     UINT idle; /* samples rendered since the last voice ended */
     UINT block_pos; /* samples given out of FluidSynth's current block */
+    BYTE group_mode[UNIT_GROUPS]; /* WINESKIN: enum midi_mode */
+    BOOL drums[UNIT_CHANNELS]; /* WINESKIN: the channels that play drum instruments */
 };
 
 struct voice
@@ -392,6 +435,16 @@ struct synth
     fluid_sfont_t *fluid_sfont;
     struct synth_unit *units[MAX_UNITS]; /* WINESKIN */
     int note_delay; /* WINESKIN: of the note being started, in samples from the start of the unit's next block */
+    struct synth_unit *note_unit; /* WINESKIN: of the note being started */
+    UINT note_output; /* WINESKIN: of the note being started */
+
+    /* WINESKIN: see MAX_OUTPUTS */
+    struct output outputs[MAX_OUTPUTS];
+    UINT last_output; /* the output last given to new buses */
+    BYTE channel_outputs[MAX_GROUPS][GROUP_CHANNELS];
+    struct { DWORD bus, function; UINT refs; } bus_functions[MAX_BUS_FUNCTIONS]; /* of the sink's buffers */
+    DWORD reverb_buses[MAX_EFFECTS], chorus_buses[MAX_EFFECTS]; /* of the effects units, DSBUSID_NULL for a free one */
+    float *render_buffer; /* a chunk of the outputs and of the effects units */
 };
 
 static inline struct synth *impl_from_IDirectMusicSynth8(IDirectMusicSynth8 *iface)
@@ -481,6 +534,7 @@ static ULONG WINAPI synth_Release(IDirectMusicSynth8 *iface)
         This->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&This->cs);
 
+        free(This->render_buffer); /* WINESKIN */
         free(This);
     }
 
@@ -495,8 +549,15 @@ static void update_channel_volume(struct synth *This, struct synth_unit *unit, i
     fluid_synth_set_gen(unit->fluid_synth, chan, GEN_ATTENUATION, attenuation);
 }
 
+/* WINESKIN: whether a channel plays drum instruments */
+static void synth_unit_set_drums(struct synth_unit *unit, int chan, BOOL drums)
+{
+    unit->drums[chan] = drums;
+    fluid_synth_set_channel_type(unit->fluid_synth, chan, drums ? CHANNEL_TYPE_DRUM : CHANNEL_TYPE_MELODIC);
+}
+
 /* WINESKIN: every channel starts with FluidSynth's defaults: volume 100, center pan, expression 127, no reverb send and
- * a pitch bend range of 2 semitones */
+ * a pitch bend range of 2 semitones; the tenth of each channel group plays drums */
 static void synth_unit_reset(struct synth *This, struct synth_unit *unit)
 {
     int chan;
@@ -504,13 +565,37 @@ static void synth_unit_reset(struct synth *This, struct synth_unit *unit)
     fluid_synth_system_reset(unit->fluid_synth);
     fluid_synth_reset_basic_channel(unit->fluid_synth, 0);
     memset(unit->group_attenuation, 0, sizeof(unit->group_attenuation));
+    memset(unit->group_mode, 0, sizeof(unit->group_mode));
 
     for (chan = 0; chan < UNIT_CHANNELS; chan++)
     {
         fluid_synth_set_basic_channel(unit->fluid_synth, chan, FLUID_CHANNEL_MODE_OMNION_POLY, 1);
-        fluid_synth_set_channel_type(unit->fluid_synth, chan,
-                chan % GROUP_CHANNELS == 9 ? CHANNEL_TYPE_DRUM : CHANNEL_TYPE_MELODIC);
+        synth_unit_set_drums(unit, chan, chan % GROUP_CHANNELS == 9);
         fluid_synth_program_select(unit->fluid_synth, chan, fluid_sfont_get_id(This->fluid_sfont), 0, 0);
+        update_channel_volume(This, unit, chan);
+    }
+}
+
+/* WINESKIN: the reset message of a standard (GM, GM2, GS or XG System On) to a channel group: its channels' sounds stop,
+ * their controllers, programs and pitch bend ranges are the defaults, the tenth channel plays drums and the others
+ * melodic instruments, and the group's master volume is full. GM2, GS and XG have a reverb send of 40 by default. */
+static void synth_unit_reset_group(struct synth *This, struct synth_unit *unit, UINT group, enum midi_mode mode,
+        BYTE reverb)
+{
+    int i, chan;
+
+    TRACE("unit %p group %u mode %u\n", unit, group, mode);
+
+    unit->group_mode[group] = mode;
+    unit->group_attenuation[group] = 0;
+
+    for (i = 0; i < GROUP_CHANNELS; i++)
+    {
+        chan = group * GROUP_CHANNELS + i;
+        fluid_synth_reset_channel(unit->fluid_synth, chan);
+        synth_unit_set_drums(unit, chan, i == 9);
+        fluid_synth_program_select(unit->fluid_synth, chan, fluid_sfont_get_id(This->fluid_sfont), 0, 0);
+        if (reverb) fluid_synth_cc(unit->fluid_synth, chan, 0x5b, reverb);
         update_channel_volume(This, unit, chan);
     }
 }
@@ -644,6 +729,10 @@ static HRESULT WINAPI synth_Open(IDirectMusicSynth8 *iface, DMUS_PORTPARAMS *par
             !!(actual.dwEffectFlags & DMUS_EFFECT_CHORUS));
     fluid_settings_setint(This->fluid_settings, "synth.note-cut", 1);
     fluid_settings_setint(This->fluid_settings, "synth.midi-channels", UNIT_CHANNELS); /* WINESKIN */
+    /* WINESKIN: see MAX_OUTPUTS */
+    fluid_settings_setint(This->fluid_settings, "synth.audio-groups", MAX_OUTPUTS);
+    fluid_settings_setint(This->fluid_settings, "synth.audio-channels", MAX_OUTPUTS);
+    fluid_settings_setint(This->fluid_settings, "synth.effects-groups", MAX_EFFECTS);
 
     /* native limits the total voice gain to 6 dB */
     gain = BASE_GAIN;
@@ -657,6 +746,10 @@ static HRESULT WINAPI synth_Open(IDirectMusicSynth8 *iface, DMUS_PORTPARAMS *par
         return E_OUTOFMEMORY;
     }
     This->volume_changed = FALSE;
+    /* WINESKIN: no channel is assigned to buses */
+    memset(This->outputs, 0, sizeof(This->outputs));
+    memset(This->channel_outputs, 0, sizeof(This->channel_outputs));
+    This->last_output = 0;
 
     This->params = actual;
     This->open = TRUE;
@@ -1208,13 +1301,15 @@ static HRESULT WINAPI synth_SetSynthSink(IDirectMusicSynth8 *iface,
     return IDirectMusicSynthSink_Init(sink, (IDirectMusicSynth *)iface);
 }
 
-/* WINESKIN: renders the units that sound, and unit 0. With one, its samples are FluidSynth's 16-bit ones; several are
- * mixed. A unit sounds for 4 seconds after its last voice has ended (the reverb). */
-static void synth_render_units(struct synth *This, short *buffer, DWORD length)
+/* WINESKIN: renders the units that sound, and unit 0: output 0 to the samples, and the outputs and effects units to
+ * the sound of the buses asked for, whose data pointers move on past what is rendered. A unit sounds for 4 seconds
+ * after its last voice has ended (the reverb). */
+static void synth_render_units(struct synth *This, short *buffer, DWORD length, struct render_buses *buses)
 {
+    float *out[2 * MAX_OUTPUTS], *fx[4 * MAX_EFFECTS], *effects, *left, *right;
     struct synth_unit *units[MAX_UNITS];
-    float left[256], right[256], mix[256][2];
-    UINT i, j, count = 0;
+    UINT i, j, k, count = 0;
+    UINT64 used = 1;
 
     for (i = 0; i < MAX_UNITS; i++)
     {
@@ -1232,45 +1327,192 @@ static void synth_render_units(struct synth *This, short *buffer, DWORD length)
     if (!count)
     {
         memset(buffer, 0, length * 2 * sizeof(*buffer));
+        for (k = 0; buses && k < 2 * buses->count; k++) buses->data[k] += length;
         return;
     }
-    if (count == 1)
+
+    /* FluidSynth adds the sound of each unit to the buffers of the outputs that have channels, and of the effects
+       units: fx has each effects unit's reverb, left and right, then its chorus */
+    for (i = 1; i < MAX_OUTPUTS; i++) if (This->outputs[i].channels) used |= (UINT64)1 << i;
+    for (i = 0; i < MAX_OUTPUTS; i++)
     {
-        fluid_synth_write_s16(units[0]->fluid_synth, length, buffer, 0, 2, buffer, 1, 2);
-        return;
+        out[2 * i] = used & ((UINT64)1 << i) ? This->render_buffer + 2 * i * RENDER_CHUNK : NULL;
+        out[2 * i + 1] = out[2 * i] ? out[2 * i] + RENDER_CHUNK : NULL;
     }
+    effects = This->render_buffer + 2 * MAX_OUTPUTS * RENDER_CHUNK;
+    for (i = 0; i < 4 * MAX_EFFECTS; i++) fx[i] = effects + i * RENDER_CHUNK;
 
     while (length)
     {
-        UINT size = min(length, ARRAY_SIZE(mix));
+        UINT size = min(length, RENDER_CHUNK);
 
-        memset(mix, 0, sizeof(mix));
+        for (i = 0; i < 2 * MAX_OUTPUTS; i++) if (out[i]) memset(out[i], 0, size * sizeof(float));
+        memset(effects, 0, 4 * MAX_EFFECTS * RENDER_CHUNK * sizeof(float));
         for (i = 0; i < count; i++)
-        {
-            fluid_synth_write_float(units[i]->fluid_synth, size, left, 0, 1, right, 0, 1);
-            for (j = 0; j < size; j++)
-            {
-                mix[j][0] += left[j];
-                mix[j][1] += right[j];
-            }
-        }
+            fluid_synth_process(units[i]->fluid_synth, size, 4 * MAX_EFFECTS, fx, 2 * MAX_OUTPUTS, out);
+
         for (j = 0; j < size; j++)
         {
-            *buffer++ = floorf(max(-32768.f, min(32767.f, mix[j][0] * 32766.f)) + 0.5f);
-            *buffer++ = floorf(max(-32768.f, min(32767.f, mix[j][1] * 32766.f)) + 0.5f);
+            float l = out[0][j] + fx[0][j] + fx[2][j], r = out[1][j] + fx[1][j] + fx[3][j];
+            *buffer++ = floorf(max(-32768.f, min(32767.f, l * 32766.f)) + 0.5f);
+            *buffer++ = floorf(max(-32768.f, min(32767.f, r * 32766.f)) + 0.5f);
         }
+
+        for (k = 0; buses && k < buses->count; k++)
+        {
+            const struct bus_source *source = &buses->sources[k];
+
+            left = buses->data[2 * k];
+            right = buses->data[2 * k + 1];
+            if (source->reverb >= 0)
+                for (j = 0; j < size; j++)
+                {
+                    left[j] += fx[4 * source->reverb][j];
+                    right[j] += fx[4 * source->reverb + 1][j];
+                }
+            if (source->chorus >= 0)
+                for (j = 0; j < size; j++)
+                {
+                    left[j] += fx[4 * source->chorus + 2][j];
+                    right[j] += fx[4 * source->chorus + 3][j];
+                }
+            for (i = 1; i < MAX_OUTPUTS; i++)
+            {
+                if (!(source->outputs & used & ((UINT64)1 << i))) continue;
+                for (j = 0; j < size; j++)
+                {
+                    left[j] += out[2 * i][j];
+                    right[j] += out[2 * i + 1][j];
+                }
+            }
+            buses->data[2 * k] += size;
+            buses->data[2 * k + 1] += size;
+        }
+
         length -= size;
     }
 }
 
+/* WINESKIN: what a bus carries, as the sink's buffers have it (see struct wine_dmus_bus_buffer). A bus no buffer takes
+ * is mono, unless it is one of the standard speakers or sends, which carry what their names say. */
+static DWORD synth_bus_function(struct synth *This, DWORD bus)
+{
+    UINT i;
+
+    for (i = 0; i < MAX_BUS_FUNCTIONS; i++)
+        if (This->bus_functions[i].refs && This->bus_functions[i].bus == bus) return This->bus_functions[i].function;
+    return bus < DSBUSID_DYNAMIC_0 ? bus : DSBUSID_DYNAMIC_0;
+}
+
+/* WINESKIN: takes or gives back the functions of the buses of a buffer the sink feeds */
+static void synth_set_bus_functions(struct synth *This, const struct wine_dmus_bus_buffer *desc, BOOL attach)
+{
+    UINT i, j, unused;
+
+    for (i = 0; i < min(desc->bus_count, ARRAY_SIZE(desc->buses)); i++)
+    {
+        for (j = 0, unused = MAX_BUS_FUNCTIONS; j < MAX_BUS_FUNCTIONS; j++)
+        {
+            if (!This->bus_functions[j].refs) unused = min(unused, j);
+            else if (This->bus_functions[j].bus == desc->buses[i]) break;
+        }
+
+        if (!attach)
+        {
+            if (j < MAX_BUS_FUNCTIONS) This->bus_functions[j].refs--;
+        }
+        else if (j < MAX_BUS_FUNCTIONS)
+        {
+            This->bus_functions[j].function = desc->functions[i];
+            This->bus_functions[j].refs++;
+        }
+        else if (unused < MAX_BUS_FUNCTIONS)
+        {
+            This->bus_functions[unused].bus = desc->buses[i];
+            This->bus_functions[unused].function = desc->functions[i];
+            This->bus_functions[unused].refs = 1;
+        }
+        else WARN("No room for the function of bus %#lx\n", desc->buses[i]);
+    }
+}
+
+/* WINESKIN: the effects unit (1 to MAX_EFFECTS - 1) of a send bus, given one if it has none, or -1 */
+static int synth_get_effects_unit(struct synth *This, DWORD *unit_buses, DWORD bus)
+{
+    UINT i;
+
+    for (i = 1; i < MAX_EFFECTS; i++) if (unit_buses[i] == bus) return i;
+    for (i = 1; i < MAX_EFFECTS; i++)
+    {
+        if (unit_buses[i] != DSBUSID_NULL) continue;
+        unit_buses[i] = bus;
+        return i;
+    }
+
+    WARN("No effects unit left for bus %#lx\n", bus);
+    return -1;
+}
+
+/* WINESKIN: has a voice that hasn't started render to an output: a stereo one if it has a bus that carries the left or
+ * right of stereo sound, else a mono one, whose voices sound at the center whatever their pan */
+static void synth_set_voice_output(struct synth *This, fluid_voice_t *fluid_voice, UINT index)
+{
+    const struct output *output = &This->outputs[index];
+    int reverb = index ? -1 : 0, chorus = index ? -1 : 0;
+    BOOL stereo = !index;
+    UINT i;
+
+    for (i = 0; i < output->bus_count; i++)
+    {
+        DWORD bus = output->buses[i], function = synth_bus_function(This, bus);
+
+        if (function == DSBUSID_REVERB_SEND) reverb = synth_get_effects_unit(This, This->reverb_buses, bus);
+        else if (function == DSBUSID_CHORUS_SEND) chorus = synth_get_effects_unit(This, This->chorus_buses, bus);
+        else if (function == DSBUSID_LEFT || function == DSBUSID_RIGHT) stereo = TRUE;
+    }
+
+    fluid_voice_set_output(fluid_voice, index, reverb, chorus, !stereo);
+}
+
+/* WINESKIN: where the sound of a bus comes from */
+static void synth_get_bus_source(struct synth *This, DWORD bus, struct bus_source *source)
+{
+    DWORD function = synth_bus_function(This, bus);
+    UINT i, j;
+
+    source->outputs = 0;
+    source->reverb = source->chorus = -1;
+
+    if (function == DSBUSID_REVERB_SEND)
+    {
+        for (i = 1; i < MAX_EFFECTS; i++) if (This->reverb_buses[i] == bus) source->reverb = i;
+    }
+    else if (function == DSBUSID_CHORUS_SEND)
+    {
+        for (i = 1; i < MAX_EFFECTS; i++) if (This->chorus_buses[i] == bus) source->chorus = i;
+    }
+    else for (i = 1; i < MAX_OUTPUTS; i++)
+    {
+        for (j = 0; j < This->outputs[i].bus_count; j++)
+            if (This->outputs[i].buses[j] == bus) source->outputs |= (UINT64)1 << i;
+    }
+}
+
 /* WINESKIN: a system exclusive message to a channel group. Master volume (universal real time, device control) sets the
- * volume of the group's channels, on the curve of the volume controller (GM level 1). */
+ * volume of the group's channels, on the curve of the volume controller (GM level 1). GM, GM2, GS and XG System On (and
+ * GS's mode set, XG's All Parameter Reset) reset the group (synth_unit_reset_group()); GM System Off leaves GM mode.
+ * GS's Use For Rhythm Part has a channel play drum instruments or melodic ones; in XG mode, bank 126 and 127 (MSB) are
+ * those of drums. */
 static void synth_process_sysex(struct synth *This, struct synth_unit *unit, UINT group, const struct event *event)
 {
     const BYTE *data = event->midi;
-    UINT chan;
+    UINT size = event->size, chan, i;
+    BYTE sum;
 
-    if (event->size == 8 && data[0] == MIDI_SYSEX1 && data[1] == 0x7f && data[3] == 0x04 && data[4] == 0x01)
+    if (size < 6 || data[0] != MIDI_SYSEX1 || data[size - 1] != MIDI_SYSEX2)
+        goto unknown;
+
+    if (size == 8 && data[1] == 0x7f && data[3] == 0x04 && data[4] == 0x01)
     {
         /* 127 in the upper 7 bits is full volume whatever the lower 7 bits */
         double volume = min(1., ((data[5] & 0x7f) | ((data[6] & 0x7f) << 7)) / (127. * 128.));
@@ -1280,24 +1522,68 @@ static void synth_process_sysex(struct synth *This, struct synth_unit *unit, UIN
         unit->group_attenuation[group] = volume ? min(960., -400. * log10(volume)) : 960.;
         for (chan = 0; chan < GROUP_CHANNELS; chan++)
             update_channel_volume(This, unit, group * GROUP_CHANNELS + chan);
+        return;
     }
-    else
-        FIXME("System exclusive message %s of %u bytes not implemented\n",
-                wine_dbgstr_an((const char *)data, min(event->size, 16)), event->size);
+
+    if (size == 6 && data[1] == 0x7e && data[3] == 0x09)
+    {
+        if (data[4] == 0x01) synth_unit_reset_group(This, unit, group, MIDI_MODE_GM, 0);
+        else if (data[4] == 0x03) synth_unit_reset_group(This, unit, group, MIDI_MODE_GM, 40);
+        else if (data[4] == 0x02) unit->group_mode[group] = MIDI_MODE_NONE;
+        else goto unknown;
+        return;
+    }
+
+    if (size == 11 && data[1] == 0x41 && data[3] == 0x42 && data[4] == 0x12)
+    {
+        /* Roland's checksum: the address, data and checksum add up to a multiple of 128 */
+        for (i = 5, sum = 0; i < 10; i++) sum += data[i];
+        if (sum & 0x7f)
+        {
+            WARN("GS message %s with a wrong checksum\n", wine_dbgstr_an((const char *)data, size));
+            return;
+        }
+
+        if ((data[5] == 0x40 || data[5] == 0x00) && data[6] == 0x00 && data[7] == 0x7f)
+        {
+            synth_unit_reset_group(This, unit, group, MIDI_MODE_GS, 40);
+            return;
+        }
+        if (data[5] == 0x40 && (data[6] & 0xf0) == 0x10 && data[7] == 0x15)
+        {
+            /* parts 1 to 16 are blocks 1 to 9, 0 (the tenth) then 10 to 15 */
+            i = data[6] & 0x0f;
+            chan = !i ? 9 : i <= 9 ? i - 1 : i;
+            TRACE("group %lu channel %u drums %u\n", event->group, chan, data[8]);
+            synth_unit_set_drums(unit, group * GROUP_CHANNELS + chan, !!data[8]);
+            return;
+        }
+        goto unknown;
+    }
+
+    if (size == 9 && data[1] == 0x43 && (data[2] & 0xf0) == 0x10 && data[3] == 0x4c && !data[4] && !data[5]
+            && (data[6] == 0x7e || data[6] == 0x7f) && !data[7])
+    {
+        synth_unit_reset_group(This, unit, group, MIDI_MODE_XG, 40);
+        return;
+    }
+
+unknown:
+    FIXME("System exclusive message %s of %u bytes not implemented\n",
+            wine_dbgstr_an((const char *)data, min(size, 16)), size);
 }
 
-static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
-        DWORD length, LONGLONG position)
+/* WINESKIN: Render(), and the sound of buses */
+static HRESULT synth_render(struct synth *This, short *buffer, DWORD length, LONGLONG position,
+        struct render_buses *buses)
 {
-    struct synth *This = impl_from_IDirectMusicSynth8(iface);
     struct event *event, *next;
     struct voice *voice;
     UINT i;
     int chan;
 
-    TRACE("(%p, %p, %ld, %I64d)\n", This, buffer, length, position);
-
     EnterCriticalSection(&This->cs);
+    for (i = 0; buses && i < buses->count; i++) synth_get_bus_source(This, buses->buses[i], &buses->sources[i]);
     if (This->volume_changed) /* WINESKIN */
     {
         for (i = 0; i < MAX_UNITS; i++)
@@ -1317,7 +1603,7 @@ static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
         if (offset >= length) break;
         if (offset > 0)
         {
-            synth_render_units(This, buffer, offset);
+            synth_render_units(This, buffer, offset, buses);
             buffer += offset * 2;
             position += offset;
             length -= offset;
@@ -1351,7 +1637,12 @@ static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
             /* WINESKIN: see BLOCK_SIZE */
             offset = event->position - position - (BLOCK_SIZE - unit->block_pos) % BLOCK_SIZE;
             This->note_delay = max(0, min(BLOCK_SIZE, offset));
+            /* WINESKIN: see MAX_OUTPUTS */
+            This->note_unit = unit;
+            This->note_output = This->channel_outputs[event->group ? event->group - 1 : 0][chan];
             fluid_synth_noteon(fluid_synth, fluid_chan, event->midi[1], event->midi[2]);
+            This->note_unit = NULL;
+            This->note_output = 0;
             break;
         case MIDI_CONTROL_CHANGE:
             fluid_synth_cc(fluid_synth, fluid_chan, event->midi[1], event->midi[2]);
@@ -1362,6 +1653,9 @@ static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
                 fluid_synth_get_cc(fluid_synth, fluid_chan, MIDI_CC_BANK_MSB, &bank_msb);
                 fluid_synth_bank_select(fluid_synth, fluid_chan, bank_lsb | (bank_msb << 7));
             }
+            /* WINESKIN: see synth_process_sysex() */
+            if (event->midi[1] == MIDI_CC_BANK_MSB && unit->group_mode[group] == MIDI_MODE_XG)
+                synth_unit_set_drums(unit, fluid_chan, event->midi[2] == 126 || event->midi[2] == 127);
             /* WINESKIN: Reset All Controllers and the generators set with data entry (NRPN) take the volumes */
             if (event->midi[1] == 0x79 || event->midi[1] == 0x06 || event->midi[1] == 0x26)
                 update_channel_volume(This, unit, fluid_chan);
@@ -1384,11 +1678,13 @@ static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
         list_remove(&event->entry);
         free(event);
     }
+    /* the notes started may have given send buses effects units */
+    for (i = 0; buses && i < buses->count; i++) synth_get_bus_source(This, buses->buses[i], &buses->sources[i]);
     LeaveCriticalSection(&This->cs);
 
-    if (length) synth_render_units(This, buffer, length);
+    if (length) synth_render_units(This, buffer, length, buses);
 
-    /* fluid_synth_write_s16() does not update the voice status, so we have to
+    /* rendering does not update the voice status, so we have to
      * trigger the update manually */
     for (i = 0; i < MAX_UNITS; i++)
         if (This->units[i]) fluid_synth_get_active_voice_count(This->units[i]->fluid_synth);
@@ -1404,6 +1700,16 @@ static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
     }
 
     return S_OK;
+}
+
+static HRESULT WINAPI synth_Render(IDirectMusicSynth8 *iface, short *buffer,
+        DWORD length, LONGLONG position)
+{
+    struct synth *This = impl_from_IDirectMusicSynth8(iface);
+
+    TRACE("(%p, %p, %ld, %I64d)\n", This, buffer, length, position);
+
+    return synth_render(This, buffer, length, position, NULL); /* WINESKIN */
 }
 
 static HRESULT WINAPI synth_SetChannelPriority(IDirectMusicSynth8 *iface,
@@ -1509,12 +1815,47 @@ static HRESULT WINAPI synth_Refresh(IDirectMusicSynth8 *iface, DWORD download_id
     return S_OK;
 }
 
+/* WINESKIN: see MAX_OUTPUTS. A channel's buses take the output that has the same buses, whose voices sound again if no
+ * channel used it, or else one no channel uses: of those, the one freed longest ago, as its voices may still sound. */
 static HRESULT WINAPI synth_AssignChannelToBuses(IDirectMusicSynth8 *iface,
         DWORD channel_group, DWORD channel, DWORD *pdwBuses, DWORD cBuses)
 {
     struct synth *This = impl_from_IDirectMusicSynth8(iface);
+    UINT i, index = 0, old, next;
 
-    FIXME("(%p, %ld, %ld, %p, %ld): stub\n", This, channel_group, channel, pdwBuses, cBuses);
+    TRACE("(%p, %ld, %ld, %p, %ld)\n", This, channel_group, channel, pdwBuses, cBuses);
+
+    if (channel_group) channel_group--;
+    if (channel_group >= MAX_GROUPS || channel >= GROUP_CHANNELS || cBuses > WINE_DMUS_MAX_CHANNEL_BUSES
+            || (cBuses && !pdwBuses))
+        return E_INVALIDARG;
+
+    EnterCriticalSection(&This->cs);
+
+    old = This->channel_outputs[channel_group][channel];
+    for (i = 1; cBuses && !index && i < MAX_OUTPUTS; i++)
+    {
+        struct output *output = &This->outputs[i];
+        if (output->bus_count == cBuses && !memcmp(output->buses, pdwBuses, cBuses * sizeof(*pdwBuses)))
+            index = i;
+    }
+    for (i = 0; cBuses && !index && i < MAX_OUTPUTS - 1; i++)
+    {
+        next = 1 + (This->last_output + i) % (MAX_OUTPUTS - 1);
+        if (This->outputs[next].channels) continue;
+        This->outputs[next].bus_count = cBuses;
+        memcpy(This->outputs[next].buses, pdwBuses, cBuses * sizeof(*pdwBuses));
+        This->last_output = index = next;
+    }
+    if (cBuses && !index)
+        WARN("No output left for channel group %lu channel %lu, it renders to the synthesizer's samples\n",
+                channel_group + 1, channel);
+
+    if (old) This->outputs[old].channels--;
+    if (index) This->outputs[index].channels++;
+    This->channel_outputs[channel_group][channel] = index;
+
+    LeaveCriticalSection(&This->cs);
 
     return S_OK;
 }
@@ -1547,6 +1888,30 @@ static const IDirectMusicSynth8Vtbl synth_vtbl =
 	synth_Refresh,
 	synth_AssignChannelToBuses,
 };
+
+/* WINESKIN: see dmsynth_private.h */
+HRESULT synth_render_buses(IDirectMusicSynth *iface, short *buffer, DWORD length, LONGLONG position,
+        UINT count, const DWORD *buses, float **data)
+{
+    struct render_buses render;
+    struct synth *This;
+    UINT i;
+
+    if (!iface || iface->lpVtbl != (const IDirectMusicSynthVtbl *)&synth_vtbl) return E_NOTIMPL;
+    This = impl_from_IDirectMusicSynth8((IDirectMusicSynth8 *)iface);
+
+    TRACE("(%p, %p, %ld, %I64d, %u, %p, %p)\n", This, buffer, length, position, count, buses, data);
+
+    render.count = min(count, WINE_DMUS_MAX_SINK_BUSES);
+    render.buses = buses;
+    for (i = 0; i < 2 * render.count; i++)
+    {
+        render.data[i] = data[i];
+        memset(data[i], 0, length * sizeof(float));
+    }
+
+    return synth_render(This, buffer, length, position, &render);
+}
 
 static inline struct synth *impl_from_IKsControl(IKsControl *iface)
 {
@@ -1608,6 +1973,14 @@ static HRESULT WINAPI synth_control_KsProperty(IKsControl* iface, PKSPROPERTY Pr
             }
             else
                 return DMUS_E_UNKNOWN_PROPERTY;
+        }
+        else if (IsEqualGUID(&Property->Set, &GUID_WINE_DMUS_PROP_BusBuffer)) /* WINESKIN */
+        {
+            if (DataLength < sizeof(struct wine_dmus_bus_buffer)) return E_NOT_SUFFICIENT_BUFFER;
+            if (Property->Id > 1) return DMUS_E_UNKNOWN_PROPERTY;
+            EnterCriticalSection(&This->cs);
+            synth_set_bus_functions(This, PropertyData, !Property->Id);
+            LeaveCriticalSection(&This->cs);
         }
         else
         {
@@ -2157,6 +2530,7 @@ static int play_region(struct synth *synth, fluid_synth_t *fluid_synth, struct i
     fluid_voice_gen_incr(voice->fluid_voice, GEN_ATTENUATION, -CENTER_PAN_GAIN);
     fluid_voice_gen_set(voice->fluid_voice, GEN_EXCLUSIVECLASS, region->group);
     fluid_voice_set_start_delay(fluid_voice, synth->note_delay); /* WINESKIN */
+    synth_set_voice_output(synth, fluid_voice, synth->note_output); /* WINESKIN */
     fluid_synth_start_voice(fluid_synth, fluid_voice);
 
     return FLUID_OK;
@@ -2229,7 +2603,16 @@ static int synth_preset_noteon(fluid_preset_t *fluid_preset, fluid_synth_t *flui
     patch = preset->patch;
     patch |= (preset->bank << 8) & 0x007f00;
     patch |= (preset->bank << 9) & 0x7f0000;
-    if (chan % GROUP_CHANNELS == 9) /* WINESKIN */
+    /* WINESKIN: see synth_process_sysex(); XG's drum banks select drums */
+    if (synth->note_unit && synth->note_unit->fluid_synth == fluid_synth)
+    {
+        if (synth->note_unit->drums[chan])
+        {
+            if (synth->note_unit->group_mode[chan / GROUP_CHANNELS] == MIDI_MODE_XG) patch &= ~0x7f0000;
+            patch |= F_INSTRUMENT_DRUMS;
+        }
+    }
+    else if (chan % GROUP_CHANNELS == 9)
         patch |= F_INSTRUMENT_DRUMS;
 
     if (FLUID_OK != play_instrument(synth, fluid_synth, chan, patch, key, vel))
@@ -2318,6 +2701,7 @@ static int synth_sfont_free(fluid_sfont_t *fluid_sfont)
 HRESULT synth_create(IUnknown **ret_iface)
 {
     struct synth *obj;
+    UINT i; /* WINESKIN */
 
     TRACE("(%p)\n", ret_iface);
 
@@ -2348,6 +2732,10 @@ HRESULT synth_create(IUnknown **ret_iface)
     list_init(&obj->voices);
     list_init(&obj->presets);
 
+    /* WINESKIN */
+    for (i = 0; i < MAX_EFFECTS; i++) obj->reverb_buses[i] = obj->chorus_buses[i] = DSBUSID_NULL;
+    if (!(obj->render_buffer = malloc((2 * MAX_OUTPUTS + 4 * MAX_EFFECTS) * RENDER_CHUNK * sizeof(float)))) goto failed;
+
     if (!(obj->fluid_settings = new_fluid_settings())) goto failed;
     if (!(obj->fluid_sfont = new_fluid_sfont(synth_sfont_get_name, synth_sfont_get_preset,
             synth_sfont_iter_start, synth_sfont_iter_next, synth_sfont_free)))
@@ -2363,6 +2751,7 @@ HRESULT synth_create(IUnknown **ret_iface)
 
 failed:
     delete_fluid_settings(obj->fluid_settings);
+    free(obj->render_buffer); /* WINESKIN */
     free(obj);
     return E_OUTOFMEMORY;
 }

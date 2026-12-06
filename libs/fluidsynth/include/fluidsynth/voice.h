@@ -69,6 +69,8 @@ FLUIDSYNTH_API int fluid_voice_is_sostenuto(const fluid_voice_t *voice);
 FLUIDSYNTH_API int fluid_voice_optimize_sample(fluid_sample_t *s);
 FLUIDSYNTH_API void fluid_voice_update_param(fluid_voice_t *voice, int gen);
 FLUIDSYNTH_API void fluid_voice_set_start_delay(fluid_voice_t *voice, int samples); /* WINESKIN */
+FLUIDSYNTH_API void fluid_voice_set_output(fluid_voice_t *voice, int audio_channel, int reverb_unit, int chorus_unit,
+                                           int centered); /* WINESKIN */
 /** @} */
 
 #ifdef __cplusplus

@@ -23,11 +23,26 @@
 #include "initguid.h"
 #include "uuids.h"
 
+#include <math.h> /* WINESKIN */
+
 WINE_DEFAULT_DEBUG_CHANNEL(dmsynth);
 
 #define BUFFER_SUBDIVISIONS 10
 #define WRITE_PERIOD 20
 #define JITTER_BUFFER 10
+
+/* WINESKIN: a DirectSound buffer the sink feeds with the sound of buses (GUID_WINE_DMUS_PROP_BusBuffer), which the
+ * render thread starts so that it plays in step with the sink's own buffer */
+struct bus_buffer
+{
+    struct list entry;
+    struct wine_dmus_bus_buffer desc;
+    WAVEFORMATEX format;
+    DWORD size; /* in bytes */
+    BOOL playing;
+    ULONGLONG written; /* the sink's write position of the last data written */
+    DWORD offset; /* where that data went, in bytes */
+};
 
 struct synth_sink
 {
@@ -54,9 +69,17 @@ struct synth_sink
     HANDLE timing_stop_event;
     HANDLE timing_thread;
 
-    DWORD written; /* number of bytes written out */
+    ULONGLONG written; /* number of bytes written out, WINESKIN: in 64 bits, which don't wrap */
     HANDLE render_stop_event;
     HANDLE render_thread;
+
+    /* WINESKIN: the buffers fed with the sound of buses, and the buses of the last render with their sound (left and
+       right of each, bus_length floats each) */
+    struct list bus_buffers;
+    UINT bus_count;
+    DWORD buses[WINE_DMUS_MAX_SINK_BUSES];
+    float *bus_data;
+    DWORD bus_length;
 };
 
 static inline struct synth_sink *impl_from_IDirectMusicSynthSink(IDirectMusicSynthSink *iface)
@@ -120,7 +143,7 @@ static HRESULT synth_sink_wait_write(struct synth_sink *sink, IDirectSoundBuffer
     {
         if (sink->written)
             ERR("Underrun detected, sink %p, estimated play pos %#lx, current pos %#lx!\n",
-                    sink, estimated_play_pos, sink->written % caps->dwBufferBytes);
+                    sink, estimated_play_pos, (DWORD)(sink->written % caps->dwBufferBytes));
         sink->written += (write_latency - current_offset + caps->dwBufferBytes) % caps->dwBufferBytes;
         timeout = 0;
     }
@@ -135,6 +158,132 @@ static HRESULT synth_sink_wait_write(struct synth_sink *sink, IDirectSoundBuffer
         return S_FALSE;
 
     return S_OK;
+}
+
+/* WINESKIN: starts a bus buffer playing from its offset 0, which then plays what the sink's buffer plays at the
+ * time, while the data at the sink's write position, which is as far ahead of the sink's buffer's play position, goes
+ * as far ahead in it. The bus buffer starts when DirectSound next mixes, after the play position: it plays a little
+ * later than the sink's buffer, never before the data written to it. */
+static void synth_sink_start_bus_buffer(struct synth_sink *sink, IDirectSoundBuffer *sink_buffer,
+        struct bus_buffer *buffer, DSBCAPS *caps, WAVEFORMATEX *format)
+{
+    DWORD play_pos, write_pos, ahead, size1, size2;
+    void *data1, *data2;
+    HRESULT hr;
+
+    if (FAILED(hr = IDirectSoundBuffer_GetCurrentPosition(sink_buffer, &play_pos, &write_pos))) return;
+
+    ahead = (sink->written - play_pos + caps->dwBufferBytes) % caps->dwBufferBytes;
+    ahead = ahead > caps->dwBufferBytes / 2 ? 0 : ahead / format->nBlockAlign;
+    ahead = min(ahead, buffer->size / buffer->format.nBlockAlign / 2);
+
+    if (SUCCEEDED(hr = IDirectSoundBuffer_Lock(buffer->desc.buffer, 0, 0, &data1, &size1, &data2, &size2,
+            DSBLOCK_ENTIREBUFFER)))
+    {
+        memset(data1, buffer->format.wBitsPerSample == 8 ? 128 : 0, size1);
+        hr = IDirectSoundBuffer_Unlock(buffer->desc.buffer, data1, size1, data2, size2);
+    }
+    if (SUCCEEDED(hr)) hr = IDirectSoundBuffer_SetCurrentPosition(buffer->desc.buffer, 0);
+    if (SUCCEEDED(hr)) hr = IDirectSoundBuffer_Play(buffer->desc.buffer, 0, 0, DSBPLAY_LOOPING);
+    if (FAILED(hr))
+    {
+        ERR("Failed to start buffer %p, hr %#lx\n", buffer->desc.buffer, hr);
+        return;
+    }
+
+    TRACE("sink %p started buffer %p, %lu samples ahead, written %#I64x play %#lx write %#lx\n", sink,
+            buffer->desc.buffer, ahead, sink->written, play_pos, write_pos);
+    buffer->written = sink->written;
+    buffer->offset = ahead * buffer->format.nBlockAlign;
+    buffer->playing = TRUE;
+}
+
+/* WINESKIN: writes the sound of the buses of the last render, length samples from the sink's write position, to a
+ * buffer that plays, as far from the last data written to it as the sink's write position has moved since: a buffer
+ * with one bus for two channels takes its left and right, a bus that carries the left or right of stereo sound gives
+ * that, any other bus its mono sound. */
+static void synth_sink_write_bus_buffer(struct synth_sink *sink, struct bus_buffer *buffer, WAVEFORMATEX *format,
+        DWORD length)
+{
+    enum { TAKE_NONE, TAKE_LEFT, TAKE_RIGHT, TAKE_MONO } take[2] = {TAKE_NONE, TAKE_NONE};
+    UINT channels = buffer->format.nChannels, align = buffer->format.nBlockAlign, c, i, k;
+    const float *left[2] = {0}, *right[2] = {0};
+    DWORD offset, size1, size2, bytes;
+    BYTE *data1, *data2, *dst;
+    HRESULT hr;
+
+    length = min(length, buffer->size / align);
+    offset = (buffer->offset + (sink->written - buffer->written) / format->nBlockAlign * align) % buffer->size;
+    buffer->written = sink->written;
+    buffer->offset = offset;
+
+    for (c = 0; c < channels; c++)
+    {
+        UINT bus = min(c, buffer->desc.bus_count - 1);
+        DWORD function = buffer->desc.functions[bus];
+
+        for (k = 0; k < sink->bus_count; k++) if (sink->buses[k] == buffer->desc.buses[bus]) break;
+        if (k == sink->bus_count) continue;
+        left[c] = sink->bus_data + 2 * k * sink->bus_length;
+        right[c] = left[c] + sink->bus_length;
+
+        if (buffer->desc.bus_count == 1 && channels == 2) take[c] = c ? TAKE_RIGHT : TAKE_LEFT;
+        else if (function == DSBUSID_LEFT) take[c] = TAKE_LEFT;
+        else if (function == DSBUSID_RIGHT) take[c] = TAKE_RIGHT;
+        else take[c] = TAKE_MONO;
+    }
+
+    if (FAILED(hr = IDirectSoundBuffer_Lock(buffer->desc.buffer, offset, length * align, (void **)&data1, &size1,
+            (void **)&data2, &size2, 0)))
+    {
+        ERR("Failed to lock buffer %p, hr %#lx\n", buffer->desc.buffer, hr);
+        return;
+    }
+
+    for (i = 0; i < length; i++)
+    {
+        bytes = i * align;
+        dst = bytes < size1 ? data1 + bytes : data2 + bytes - size1;
+        for (c = 0; c < channels; c++)
+        {
+            float value;
+
+            switch (take[c])
+            {
+            case TAKE_LEFT: value = left[c][i]; break;
+            case TAKE_RIGHT: value = right[c][i]; break;
+            case TAKE_MONO: value = (left[c][i] + right[c][i]) * 0.70710678f; break;
+            default: value = 0; break;
+            }
+
+            if (buffer->format.wBitsPerSample == 8)
+                *dst++ = floorf(max(-128.f, min(127.f, value * 127.f)) + 0.5f) + 128;
+            else
+            {
+                *(short *)dst = floorf(max(-32768.f, min(32767.f, value * 32766.f)) + 0.5f);
+                dst += 2;
+            }
+        }
+    }
+
+    if (FAILED(hr = IDirectSoundBuffer_Unlock(buffer->desc.buffer, data1, size1, data2, size2)))
+        ERR("Failed to unlock buffer %p, hr %#lx\n", buffer->desc.buffer, hr);
+}
+
+/* WINESKIN: writes the sound of the buses of the last render, length samples from the sink's write position, to the
+ * bus buffers, starting those that don't play yet */
+static void synth_sink_write_buses(struct synth_sink *sink, IDirectSoundBuffer *sink_buffer, DSBCAPS *caps,
+        WAVEFORMATEX *format, DWORD length)
+{
+    struct bus_buffer *buffer;
+
+    EnterCriticalSection(&sink->cs);
+    LIST_FOR_EACH_ENTRY(buffer, &sink->bus_buffers, struct bus_buffer, entry)
+    {
+        if (!buffer->playing) synth_sink_start_bus_buffer(sink, sink_buffer, buffer, caps, format);
+        if (buffer->playing) synth_sink_write_bus_buffer(sink, buffer, format, min(length, sink->bus_length));
+    }
+    LeaveCriticalSection(&sink->cs);
 }
 
 static HRESULT synth_sink_write_data(struct synth_sink *sink, IDirectSoundBuffer *buffer,
@@ -173,15 +322,17 @@ static HRESULT synth_sink_write_data(struct synth_sink *sink, IDirectSoundBuffer
         return hr;
     }
 
+    if (data) synth_sink_write_buses(sink, buffer, caps, format, size / format->nBlockAlign); /* WINESKIN */
     sink->written += size;
-    TRACE("Written size %#lx, total %#lx\n", size, sink->written);
+    TRACE("Written size %#lx, total %#I64x\n", size, sink->written);
     return S_OK;
 }
 
 static HRESULT synth_sink_wait_play_end(struct synth_sink *sink, IDirectSoundBuffer *buffer,
         DSBCAPS *caps, WAVEFORMATEX *format, DWORD samples_size)
 {
-    DWORD write_latency, written;
+    ULONGLONG written; /* WINESKIN */
+    DWORD write_latency;
     HRESULT hr;
 
     written = sink->written;
@@ -206,18 +357,55 @@ static HRESULT synth_sink_wait_play_end(struct synth_sink *sink, IDirectSoundBuf
     return S_OK;
 }
 
+/* WINESKIN: the first data goes as far ahead of the play position as later data does (synth_sink_wait_write()) */
+static void synth_sink_start_position(struct synth_sink *sink, DSBCAPS *caps, WAVEFORMATEX *format)
+{
+    REFERENCE_TIME time;
+
+    if (FAILED(IReferenceClock_GetTime(sink->master_clock, &time))) return;
+
+    EnterCriticalSection(&sink->cs);
+    sink->written = sink->play_pos + (time - sink->play_pos_time) * format->nSamplesPerSec / 10000000 * format->nBlockAlign
+            + (sink->write_pos - sink->play_pos + caps->dwBufferBytes) % caps->dwBufferBytes
+            + JITTER_BUFFER * format->nSamplesPerSec / 1000 * format->nBlockAlign;
+    LeaveCriticalSection(&sink->cs);
+}
+
 static HRESULT synth_sink_render_data(struct synth_sink *sink, IDirectMusicSynth *synth,
         IDirectSoundBuffer *buffer, WAVEFORMATEX *format, short *samples, DWORD samples_size)
 {
+    DWORD length = samples_size / format->nBlockAlign; /* WINESKIN */
+    float *data[2 * WINE_DMUS_MAX_SINK_BUSES]; /* WINESKIN */
+    struct bus_buffer *bus_buffer; /* WINESKIN */
     REFERENCE_TIME master_time;
     REFERENCE_TIME sample_time;
+    UINT i, j; /* WINESKIN */
     HRESULT hr;
 
     if (FAILED(hr = IReferenceClock_GetTime(sink->master_clock, &master_time)))
         ERR("Failed to get master clock time, hr %#lx\n", hr);
 
-    if (FAILED(hr = IDirectMusicSynth_Render(synth, samples, samples_size / format->nBlockAlign,
-            sink->written / format->nBlockAlign)))
+    /* WINESKIN: the sound of the buses the bus buffers take */
+    EnterCriticalSection(&sink->cs);
+    sink->bus_count = 0;
+    LIST_FOR_EACH_ENTRY(bus_buffer, &sink->bus_buffers, struct bus_buffer, entry)
+    {
+        for (i = 0; sink->bus_data && i < bus_buffer->desc.bus_count; i++)
+        {
+            for (j = 0; j < sink->bus_count; j++) if (sink->buses[j] == bus_buffer->desc.buses[i]) break;
+            if (j == sink->bus_count && j < ARRAY_SIZE(sink->buses)) sink->buses[sink->bus_count++] = bus_buffer->desc.buses[i];
+        }
+    }
+    LeaveCriticalSection(&sink->cs);
+    for (i = 0; i < 2 * sink->bus_count; i++) data[i] = sink->bus_data + i * sink->bus_length;
+
+    if (!sink->bus_count || (hr = synth_render_buses(synth, samples, length, sink->written / format->nBlockAlign,
+            sink->bus_count, sink->buses, data)) == E_NOTIMPL)
+    {
+        for (i = 0; i < 2 * sink->bus_count; i++) memset(data[i], 0, length * sizeof(float));
+        hr = IDirectMusicSynth_Render(synth, samples, length, sink->written / format->nBlockAlign);
+    }
+    if (FAILED(hr))
         ERR("Failed to render synthesizer samples, hr %#lx\n", hr);
 
     if (FAILED(hr = IDirectMusicSynthSink_SampleToRefTime(&sink->IDirectMusicSynthSink_iface,
@@ -330,6 +518,11 @@ static DWORD CALLBACK synth_sink_timing_thread(void *args)
         sink->play_pos = play_pos;
         sink->write_pos = write_pos;
         sink->play_pos_time = play_pos_time;
+        /* WINESKIN: sample 0 is the buffer's offset 0, which it played play_pos bytes ago; playback can start well
+           after activation began */
+        if (!started)
+            sink->activate_time = min(play_pos_time, max(sink->activate_time,
+                    play_pos_time - (REFERENCE_TIME)play_pos * 10000000 / format.nAvgBytesPerSec));
         LeaveCriticalSection(&sink->cs);
 
         if (!started)
@@ -411,6 +604,12 @@ static DWORD CALLBACK synth_sink_render_thread(void *args)
         goto done;
     }
 
+    /* WINESKIN */
+    sink->bus_length = samples_size / format.nBlockAlign;
+    if (!(sink->bus_data = malloc(2 * WINE_DMUS_MAX_SINK_BUSES * sink->bus_length * sizeof(float))))
+        ERR("Failed to allocate memory for the buses\n");
+    synth_sink_start_position(sink, &caps, &format);
+
     if (FAILED(hr = synth_sink_render_data(sink, synth, buffer, &format, samples, samples_size)))
         ERR("Failed to render initial buffer data, hr %#lx.\n", hr);
     SetEvent(params->started_event);
@@ -438,6 +637,12 @@ static DWORD CALLBACK synth_sink_render_thread(void *args)
 
     synth_sink_wait_play_end(sink, buffer, &caps, &format, samples_size);
     free(samples);
+    /* WINESKIN */
+    EnterCriticalSection(&sink->cs);
+    free(sink->bus_data);
+    sink->bus_data = NULL;
+    sink->bus_count = 0;
+    LeaveCriticalSection(&sink->cs);
 
 done:
     IDirectSoundBuffer_Release(buffer);
@@ -524,6 +729,8 @@ static HRESULT synth_sink_activate(struct synth_sink *This)
 
 static HRESULT synth_sink_deactivate(struct synth_sink *This)
 {
+    struct bus_buffer *buffer; /* WINESKIN */
+
     if (!This->active) return S_OK;
 
     SetEvent(This->render_stop_event);
@@ -533,6 +740,15 @@ static HRESULT synth_sink_deactivate(struct synth_sink *This)
     WaitForSingleObject(This->timing_thread, INFINITE);
     This->timing_thread = NULL;
     This->active = FALSE;
+
+    /* WINESKIN: the bus buffers start again with the next activation */
+    EnterCriticalSection(&This->cs);
+    LIST_FOR_EACH_ENTRY(buffer, &This->bus_buffers, struct bus_buffer, entry)
+    {
+        IDirectSoundBuffer_Stop(buffer->desc.buffer);
+        buffer->playing = FALSE;
+    }
+    LeaveCriticalSection(&This->cs);
 
     return S_OK;
 }
@@ -579,6 +795,7 @@ static ULONG WINAPI synth_sink_Release(IDirectMusicSynthSink *iface)
 {
     struct synth_sink *This = impl_from_IDirectMusicSynthSink(iface);
     ULONG ref = InterlockedDecrement(&This->ref);
+    struct list *ptr; /* WINESKIN */
 
     TRACE("(%p): new ref = %lu\n", This, ref);
 
@@ -591,6 +808,14 @@ static ULONG WINAPI synth_sink_Release(IDirectMusicSynthSink *iface)
             IDirectSound_Release(This->dsound);
         if (This->dsound_buffer)
             IDirectSoundBuffer_Release(This->dsound_buffer);
+        /* WINESKIN */
+        while ((ptr = list_head(&This->bus_buffers)))
+        {
+            struct bus_buffer *buffer = LIST_ENTRY(ptr, struct bus_buffer, entry);
+            list_remove(&buffer->entry);
+            IDirectSoundBuffer_Release(buffer->desc.buffer);
+            free(buffer);
+        }
 
         This->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&This->cs);
@@ -756,6 +981,66 @@ static inline struct synth_sink *impl_from_IKsControl(IKsControl *iface)
     return CONTAINING_RECORD(iface, struct synth_sink, IKsControl_iface);
 }
 
+/* WINESKIN: see struct bus_buffer */
+static HRESULT synth_sink_attach_buffer(struct synth_sink *This, const struct wine_dmus_bus_buffer *desc)
+{
+    DSBCAPS caps = {.dwSize = sizeof(caps)};
+    struct bus_buffer *buffer;
+    HRESULT hr;
+
+    TRACE("sink %p buffer %p buses %lu: %#lx %#lx\n", This, desc->buffer, desc->bus_count, desc->buses[0], desc->buses[1]);
+
+    if (!desc->buffer || !desc->bus_count || desc->bus_count > ARRAY_SIZE(desc->buses)) return E_INVALIDARG;
+    if (!(buffer = calloc(1, sizeof(*buffer)))) return E_OUTOFMEMORY;
+
+    if (FAILED(hr = IDirectSoundBuffer_GetCaps(desc->buffer, &caps))
+            || FAILED(hr = IDirectSoundBuffer_GetFormat(desc->buffer, &buffer->format, sizeof(buffer->format), NULL)))
+    {
+        free(buffer);
+        return hr;
+    }
+    if (buffer->format.wFormatTag != WAVE_FORMAT_PCM || !buffer->format.nChannels || buffer->format.nChannels > 2
+            || (buffer->format.wBitsPerSample != 8 && buffer->format.wBitsPerSample != 16))
+    {
+        WARN("Unsupported buffer format\n");
+        free(buffer);
+        return E_INVALIDARG;
+    }
+
+    buffer->desc = *desc;
+    buffer->size = caps.dwBufferBytes;
+    IDirectSoundBuffer_AddRef(buffer->desc.buffer);
+
+    EnterCriticalSection(&This->cs);
+    list_add_tail(&This->bus_buffers, &buffer->entry);
+    LeaveCriticalSection(&This->cs);
+
+    return S_OK;
+}
+
+static HRESULT synth_sink_detach_buffer(struct synth_sink *This, const struct wine_dmus_bus_buffer *desc)
+{
+    struct bus_buffer *buffer;
+
+    TRACE("sink %p buffer %p\n", This, desc->buffer);
+
+    EnterCriticalSection(&This->cs);
+    LIST_FOR_EACH_ENTRY(buffer, &This->bus_buffers, struct bus_buffer, entry)
+    {
+        if (buffer->desc.buffer != desc->buffer) continue;
+        list_remove(&buffer->entry);
+        LeaveCriticalSection(&This->cs);
+
+        IDirectSoundBuffer_Stop(buffer->desc.buffer);
+        IDirectSoundBuffer_Release(buffer->desc.buffer);
+        free(buffer);
+        return S_OK;
+    }
+    LeaveCriticalSection(&This->cs);
+
+    return S_FALSE;
+}
+
 static HRESULT WINAPI synth_sink_control_QueryInterface(IKsControl* iface, REFIID riid, LPVOID *ppobj)
 {
     struct synth_sink *This = impl_from_IKsControl(iface);
@@ -780,9 +1065,20 @@ static ULONG WINAPI synth_sink_control_Release(IKsControl* iface)
 static HRESULT WINAPI synth_sink_control_KsProperty(IKsControl* iface, PKSPROPERTY Property,
         ULONG PropertyLength, LPVOID PropertyData, ULONG DataLength, ULONG* BytesReturned)
 {
+    struct synth_sink *This = impl_from_IKsControl(iface); /* WINESKIN */
+
     TRACE("(%p, %p, %lu, %p, %lu, %p)\n", iface, Property, PropertyLength, PropertyData, DataLength, BytesReturned);
 
     TRACE("Property = %s - %lu - %lu\n", debugstr_guid(&Property->Set), Property->Id, Property->Flags);
+
+    /* WINESKIN */
+    if (Property->Flags == KSPROPERTY_TYPE_SET && IsEqualGUID(&Property->Set, &GUID_WINE_DMUS_PROP_BusBuffer))
+    {
+        if (DataLength < sizeof(struct wine_dmus_bus_buffer)) return E_NOT_SUFFICIENT_BUFFER;
+        if (Property->Id == 0) return synth_sink_attach_buffer(This, PropertyData);
+        if (Property->Id == 1) return synth_sink_detach_buffer(This, PropertyData);
+        return DMUS_E_UNKNOWN_PROPERTY;
+    }
 
     if (Property->Flags != KSPROPERTY_TYPE_GET)
     {
@@ -935,6 +1231,7 @@ HRESULT synth_sink_create(IUnknown **ret_iface)
     obj->IReferenceClock_iface.lpVtbl = &latency_clock_vtbl;
     obj->ref = 1;
 
+    list_init(&obj->bus_buffers); /* WINESKIN */
     obj->timing_stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     obj->render_stop_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     InitializeCriticalSectionEx(&obj->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);

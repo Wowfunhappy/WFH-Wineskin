@@ -321,6 +321,7 @@ fluid_voice_init(fluid_voice_t *voice, fluid_sample_t *sample,
     voice->mod_count = 0;
     voice->start_time = start_time;
     voice->has_noteoff = 0;
+    voice->centered = 0; /* WINESKIN */
     UPDATE_RVOICE0(fluid_rvoice_reset);
 
     /*
@@ -380,6 +381,32 @@ fluid_voice_set_start_delay(fluid_voice_t *voice, int samples)
     fluid_return_if_fail(voice != NULL);
     fluid_clip(samples, 0, FLUID_BUFSIZE);
     UPDATE_RVOICE_I1(fluid_rvoice_set_start_delay, samples);
+}
+
+/**
+ * WINESKIN: Set the outputs of a voice that hasn't started yet.
+ *
+ * The voice's dry sound goes to the stereo audio channel audio_channel (0 to synth.audio-channels - 1), its reverb
+ * and chorus sends to the reverb of effects unit reverb_unit and the chorus of effects unit chorus_unit (0 to
+ * synth.effects-groups - 1, or -1 for none). A centered voice sounds at the center whatever its pan and balance.
+ */
+void
+fluid_voice_set_output(fluid_voice_t *voice, int audio_channel, int reverb_unit, int chorus_unit, int centered)
+{
+    fluid_synth_t *synth;
+    int fx;
+
+    fluid_return_if_fail(voice != NULL);
+    synth = voice->channel->synth;
+    fx = 2 * synth->audio_groups;
+
+    voice->centered = centered != 0;
+    UPDATE_RVOICE_GENERIC_I2(fluid_rvoice_buffers_set_mapping, &voice->rvoice->buffers, 0, 2 * audio_channel);
+    UPDATE_RVOICE_GENERIC_I2(fluid_rvoice_buffers_set_mapping, &voice->rvoice->buffers, 1, 2 * audio_channel + 1);
+    UPDATE_RVOICE_GENERIC_I2(fluid_rvoice_buffers_set_mapping, &voice->rvoice->buffers, 2,
+                             reverb_unit < 0 ? -1 : fx + reverb_unit * synth->effects_channels + SYNTH_REVERB_CHANNEL);
+    UPDATE_RVOICE_GENERIC_I2(fluid_rvoice_buffers_set_mapping, &voice->rvoice->buffers, 3,
+                             chorus_unit < 0 ? -1 : fx + chorus_unit * synth->effects_channels + SYNTH_CHORUS_CHANNEL);
 }
 
 /**
@@ -779,8 +806,8 @@ fluid_voice_update_param(fluid_voice_t *voice, int gen)
     case GEN_PAN:
     case GEN_CUSTOM_BALANCE:
         /* range checking is done in the fluid_pan and fluid_balance functions */
-        voice->pan = fluid_voice_gen_value(voice, GEN_PAN);
-        voice->balance = fluid_voice_gen_value(voice, GEN_CUSTOM_BALANCE);
+        voice->pan = voice->centered ? 0 : fluid_voice_gen_value(voice, GEN_PAN); /* WINESKIN */
+        voice->balance = voice->centered ? 0 : fluid_voice_gen_value(voice, GEN_CUSTOM_BALANCE); /* WINESKIN */
 
         /* left amp */
         UPDATE_RVOICE_BUFFERS_AMP(fluid_rvoice_buffers_set_amp, 0,

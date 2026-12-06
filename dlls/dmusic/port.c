@@ -684,6 +684,33 @@ static HRESULT WINAPI IKsControlImpl_KsProperty(IKsControl *iface, KSPROPERTY *p
             return IKsControl_KsProperty(This->synth_control, &volume_prop, sizeof(volume_prop),
                     data, data_len, &volume_size);
         }
+        else if (IsEqualGUID(&prop->Set, &GUID_WINE_DMUS_PROP_BusBuffer)) /* WINESKIN: see dmusic_buses.h */
+        {
+            IKsControl *sink_control;
+            HRESULT hr;
+
+            if (FAILED(hr = IDirectMusicSynthSink_QueryInterface(This->synth_sink, &IID_IKsControl,
+                    (void **)&sink_control)))
+                return hr;
+            hr = IKsControl_KsProperty(sink_control, prop, prop_len, data, data_len, ret_len);
+            IKsControl_Release(sink_control);
+            if (SUCCEEDED(hr)) IKsControl_KsProperty(This->synth_control, prop, prop_len, data, data_len, ret_len);
+            return hr;
+        }
+        else if (IsEqualGUID(&prop->Set, &GUID_WINE_DMUS_PROP_ChannelBuses)) /* WINESKIN: see dmusic_buses.h */
+        {
+            struct wine_dmus_channel_buses *buses = data;
+            IDirectMusicSynth8 *synth;
+            HRESULT hr;
+
+            if (data_len < sizeof(*buses)) return E_NOT_SUFFICIENT_BUFFER;
+            if (FAILED(hr = IDirectMusicSynth_QueryInterface(This->synth, &IID_IDirectMusicSynth8, (void **)&synth)))
+                return hr;
+            hr = IDirectMusicSynth8_AssignChannelToBuses(synth, buses->group, buses->channel, buses->buses,
+                    buses->count);
+            IDirectMusicSynth8_Release(synth);
+            return hr;
+        }
         else
         {
             FIXME("Unknown property %s\n", debugstr_guid(&prop->Set));

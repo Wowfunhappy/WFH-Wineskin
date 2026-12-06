@@ -43,6 +43,7 @@
 
 #include "dmobject.h"
 #include "dmusic_wave.h"
+#include "dmusic_buses.h" /* WINESKIN */
 
 /*****************************************************************************
  * Interfaces

@@ -26,7 +26,6 @@ struct IDirectMusicAudioPathImpl {
     LONG ref;
     IDirectMusicPerformance8* pPerf;
     IDirectMusicGraph*        pToolGraph;
-    IDirectSoundBuffer*       pDSBuffer;
     IDirectSoundBuffer*       pPrimary;
     struct path_channels channels; /* WINESKIN */
 
@@ -84,12 +83,6 @@ void set_audiopath_perf_pointer(IDirectMusicAudioPath *iface, IDirectMusicPerfor
     This->pPerf = performance;
 }
 
-void set_audiopath_dsound_buffer(IDirectMusicAudioPath *iface, IDirectSoundBuffer *buffer)
-{
-    struct IDirectMusicAudioPathImpl *This = impl_from_IDirectMusicAudioPath(iface);
-    This->pDSBuffer = buffer;
-}
-
 void set_audiopath_primary_dsound_buffer(IDirectMusicAudioPath *iface, IDirectSoundBuffer *buffer)
 {
     struct IDirectMusicAudioPathImpl *This = impl_from_IDirectMusicAudioPath(iface);
@@ -137,13 +130,13 @@ static ULONG WINAPI IDirectMusicAudioPathImpl_Release (IDirectMusicAudioPath *if
     TRACE("(%p): ref=%ld\n", This, ref);
 
     if (ref == 0) {
-        if (!list_empty(&This->channels.entry)) performance_remove_path(This->pPerf, &This->channels); /* WINESKIN */
+        /* WINESKIN: the performance takes back the buffers of a path it has; a closed one's are only released */
+        if (!list_empty(&This->channels.entry)) performance_remove_path(This->pPerf, &This->channels);
+        while (This->channels.buffer_count) path_buffer_release(This->channels.buffers[--This->channels.buffer_count]);
         if (This->pToolGraph)
             IDirectMusicGraph_Release(This->pToolGraph);
         if (This->pPrimary)
             IDirectSoundBuffer_Release(This->pPrimary);
-        if (This->pDSBuffer)
-            IDirectSoundBuffer_Release(This->pDSBuffer);
         This->pPerf = NULL;
         free(This);
     }
@@ -162,13 +155,18 @@ static HRESULT WINAPI IDirectMusicAudioPathImpl_GetObjectInPath (IDirectMusicAud
 	    
 	switch (dwStage) {
         case DMUS_PATH_BUFFER:
-          if (This->pDSBuffer)
+          /* WINESKIN: the path's buffers, by index, of the kind asked for */
+          if (dwBuffer < This->channels.buffer_count && (IsEqualGUID(guidObject, &GUID_NULL)
+                  || IsEqualGUID(guidObject, &GUID_All_Objects)
+                  || IsEqualGUID(guidObject, &This->channels.buffers[dwBuffer]->guid)))
           {
+              IDirectSoundBuffer *buffer = This->channels.buffers[dwBuffer]->desc.buffer;
+
               if (IsEqualIID (iidInterface, &IID_IUnknown) ||
                   IsEqualIID (iidInterface, &IID_IDirectSoundBuffer)  ||
                   IsEqualIID (iidInterface, &IID_IDirectSoundBuffer8) ||
                   IsEqualIID (iidInterface, &IID_IDirectSound3DBuffer)) {
-                  return IDirectSoundBuffer_QueryInterface(This->pDSBuffer, iidInterface, ppObject);
+                  return IDirectSoundBuffer_QueryInterface(buffer, iidInterface, ppObject);
               }
 
               WARN("Unsupported interface %s\n", debugstr_dmguid(iidInterface));
@@ -254,10 +252,9 @@ static HRESULT WINAPI IDirectMusicAudioPathImpl_Activate(IDirectMusicAudioPath *
     if (!!activate == This->fActive)
         return S_FALSE;
 
-    if (!activate && This->pDSBuffer) {
-        /* Path is being deactivated */
-        IDirectSoundBuffer_Stop(This->pDSBuffer);
-    }
+    /* WINESKIN: see struct path_channels; a path of a closed performance has no PChannels */
+    if (!list_empty(&This->channels.entry)) performance_activate_path(This->pPerf, &This->channels, !!activate);
+    else This->channels.active = !!activate;
 
     This->fActive = !!activate;
 
@@ -666,74 +663,47 @@ static const IUnknownVtbl path_config_unk_vtbl =
     path_config_IUnknown_Release,
 };
 
-HRESULT path_config_get_audio_path_params(IUnknown *iface, WAVEFORMATEX *format, DSBUFFERDESC *desc, DMUS_PORTPARAMS *params)
+/* WINESKIN: the buffers of the path a configuration describes, by the buffer GUIDs of its first PChannels: stereo and
+ * reverb ones are the performance's shared ones of music, as the standard audio path's (a stereo one alone a stereo
+ * one of the path's own), 3D and mono ones the path's own */
+HRESULT path_config_get_audio_path_params(IUnknown *iface, enum path_buffer_type *types, UINT *type_count,
+        DMUS_PORTPARAMS *params)
 {
     struct audio_path_config *This = impl_from_IUnknown(iface);
     struct list *first_port_config, *first_pchannel_to_buffer;
     struct audio_path_port_config *port_config;
     struct audio_path_pchannel_to_buffer *pchannel_to_buffer;
+    BOOL reverb = FALSE;
+    UINT i, count = 0;
     GUID *guids;
 
-    first_port_config = list_head(&This->port_config_entries);
+    if (!(first_port_config = list_head(&This->port_config_entries)))
+        return DMUS_E_NOT_INIT;
     if (list_next(&This->port_config_entries, first_port_config))
         FIXME("Only one port config supported. %p -> %p\n", first_port_config, list_next(&This->port_config_entries, first_port_config));
     port_config = LIST_ENTRY(first_port_config, struct audio_path_port_config, entry);
-    first_pchannel_to_buffer = list_head(&port_config->pchannel_to_buffer_entries);
-    if (list_next(&port_config->pchannel_to_buffer_entries, first_pchannel_to_buffer))
-        FIXME("Only one pchannel to buffer entry supported.\n");
-    pchannel_to_buffer = LIST_ENTRY(first_pchannel_to_buffer, struct audio_path_pchannel_to_buffer, entry);
 
-    /* Secondary buffer description */
-    memset(format, 0, sizeof(*format));
-    format->wFormatTag = WAVE_FORMAT_PCM;
-    format->nChannels = 1;
-    format->nSamplesPerSec = 44000;
-    format->nAvgBytesPerSec = 44000 * 2;
-    format->nBlockAlign = 2;
-    format->wBitsPerSample = 16;
-    format->cbSize = 0;
-
-    memset(desc, 0, sizeof(*desc));
-    desc->dwSize = sizeof(*desc);
-    desc->dwFlags = DSBCAPS_CTRLFX | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS;
-    desc->dwBufferBytes = DSBSIZE_MIN;
-    desc->dwReserved = 0;
-    desc->lpwfxFormat = format;
-    desc->guid3DAlgorithm = GUID_NULL;
-
-    guids = pchannel_to_buffer->guids;
-    if (pchannel_to_buffer->header.dwBufferCount == 2)
+    if ((first_pchannel_to_buffer = list_head(&port_config->pchannel_to_buffer_entries)))
     {
-        if ((!IsEqualGUID(&guids[0], &GUID_Buffer_Reverb) && !IsEqualGUID(&guids[0], &GUID_Buffer_Stereo)) ||
-                (!IsEqualGUID(&guids[1], &GUID_Buffer_Reverb) && !IsEqualGUID(&guids[1], &GUID_Buffer_Stereo)) ||
-                IsEqualGUID(&guids[0], &guids[1]))
-            FIXME("Only a stereo plus reverb buffer is supported\n");
-        else
+        if (list_next(&port_config->pchannel_to_buffer_entries, first_pchannel_to_buffer))
+            FIXME("Only one pchannel to buffer entry supported.\n");
+        pchannel_to_buffer = LIST_ENTRY(first_pchannel_to_buffer, struct audio_path_pchannel_to_buffer, entry);
+        guids = pchannel_to_buffer->guids;
+
+        for (i = 0; i < pchannel_to_buffer->header.dwBufferCount; i++)
+            if (IsEqualGUID(&guids[i], &GUID_Buffer_Reverb)) reverb = TRUE;
+
+        for (i = 0; i < pchannel_to_buffer->header.dwBufferCount && count < 2; i++)
         {
-            desc->dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
-            format->nChannels = 2;
-            format->nBlockAlign *= 2;
-            format->nAvgBytesPerSec *= 2;
+            if (IsEqualGUID(&guids[i], &GUID_Buffer_Reverb)) types[count++] = PATH_BUFFER_SHARED_REVERB;
+            else if (IsEqualGUID(&guids[i], &GUID_Buffer_Stereo))
+                types[count++] = reverb ? PATH_BUFFER_SHARED_STEREO : PATH_BUFFER_STEREO;
+            else if (IsEqualGUID(&guids[i], &GUID_Buffer_3D_Dry)) types[count++] = PATH_BUFFER_3D;
+            else if (IsEqualGUID(&guids[i], &GUID_Buffer_Mono)) types[count++] = PATH_BUFFER_MONO;
+            else FIXME("Unsupported buffer guid %s\n", debugstr_dmguid(&guids[i]));
         }
     }
-    else if (pchannel_to_buffer->header.dwBufferCount == 1)
-    {
-        if (IsEqualGUID(guids, &GUID_Buffer_Stereo))
-        {
-            desc->dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
-            format->nChannels = 2;
-            format->nBlockAlign *= 2;
-            format->nAvgBytesPerSec *= 2;
-        }
-        else if (IsEqualGUID(guids, &GUID_Buffer_3D_Dry))
-            desc->dwFlags |= DSBCAPS_CTRL3D | DSBCAPS_CTRLFREQUENCY | DSBCAPS_MUTE3DATMAXDISTANCE;
-        else if (IsEqualGUID(guids, &GUID_Buffer_Mono))
-            desc->dwFlags |= DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY;
-        else
-            FIXME("Unsupported buffer guid %s\n", debugstr_dmguid(guids));
-    }
-    else
-        FIXME("Multiple buffers not supported\n");
+    *type_count = count;
 
     *params = port_config->params;
     if (!(params->dwValidParams & DMUS_PORTPARAMS_CHANNELGROUPS))
@@ -744,7 +714,7 @@ HRESULT path_config_get_audio_path_params(IUnknown *iface, WAVEFORMATEX *format,
     if (!(params->dwValidParams & DMUS_PORTPARAMS_AUDIOCHANNELS))
     {
         params->dwValidParams |= DMUS_PORTPARAMS_AUDIOCHANNELS;
-        params->dwAudioChannels = format->nChannels;
+        params->dwAudioChannels = 2;
     }
     return S_OK;
 }

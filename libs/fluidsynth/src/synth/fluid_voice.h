@@ -108,6 +108,7 @@ struct _fluid_voice_t
     char can_access_rvoice; /* False if rvoice is being rendered in separate thread */
     char can_access_overflow_rvoice; /* False if overflow_rvoice is being rendered in separate thread */
     char has_noteoff; /* Flag set when noteoff has been sent */
+    char centered; /* WINESKIN: the voice sounds at the center whatever its pan and balance (fluid_voice_set_output()) */
 
 #ifdef WITH_PROFILING
     /* for debugging */
