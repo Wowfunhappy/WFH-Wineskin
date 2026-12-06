@@ -1824,6 +1824,10 @@ struct wined3d_nvfp_uses
     uint64_t texture_write_mask; /* of those, the views it stores to or runs atomics on */
     uint64_t counter_mask;  /* views whose counter base, nvfp_ctr[i], it reads */
     uint32_t srv_mask[4];   /* buffer shader resource views whose buffer texture it reads (@NVFPSRVTEX<n>@) */
+    uint64_t sampler_mask;  /* sampler map entries whose texture it samples (@NVFPTEX<bind index>@) */
+    uint64_t levels_mask;   /* sampler map entries whose <prefix>_levels[bind index] it reads */
+    uint64_t constant_mask; /* sampler map entries read as constants, whose <prefix>_const<bind index>[] it reads */
+    uint32_t pool_mask;     /* sampler map entries whose <prefix>_pool<entry> it reads (texture_pool_gl.c) */
     uint32_t input_mask;    /* input registers it reads */
     uint32_t output_mask;   /* output registers it keeps in NVO temporaries (stages other than the pixel stage) */
     bool primitive_id, invocation_id; /* the primitive id and the instance (geometry) or output control
@@ -1837,8 +1841,17 @@ struct wined3d_nvfp_uses
         unsigned short slot, offset;
     } cb[WINED3D_NVFP_MAX_CB_REFS];
 };
-bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader,
+/* How the samplers of the shader variant a body is generated for are read: "alias" is the variant's
+ * ps_compile_args.sampler_alias (NULL where it has none), "pool_mask" the entries that read a texture's copy in an
+ * array (texture_pool_gl.c). */
+struct wined3d_nvfp_samplers
+{
+    const uint8_t *alias;
+    uint32_t pool_mask;
+};
+bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader, const struct wined3d_nvfp_samplers *samplers,
         struct wined3d_string_buffer *buffer, struct wined3d_nvfp_uses *uses);
+bool wined3d_nvfp_tex_enabled(void);
 bool wined3d_nv_fastpath_register_program(unsigned int id, const char *body);
 int wined3d_nv_fastpath_program_state(unsigned int id);
 uint32_t wined3d_cl_get_caps(void);

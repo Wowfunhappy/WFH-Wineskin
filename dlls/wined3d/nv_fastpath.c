@@ -1100,6 +1100,49 @@ static int nvfp_resolve_view_texture(const char *text, unsigned int tag_value, c
     return 0;
 }
 
+/* A texture a translated body samples (nvfp_shader.c, nvfp_texture()), @NVFPTEX<bind index>@: the carrier queries
+ * the sampler's size at the level of detail NVFP_TEX_TAG(bind index), or for a multisample texture fetches at that
+ * coordinate (glsl_shader.c, shader_glsl_nvfp_keep_resources()), so the driver's program names the texture in
+ * that instruction, as "TXQ R0.x, {2053025795, 0, 0, 0}, texture2, SHADOWARRAY2D;" or "TXFMS.F R0, {2053025796,
+ * 0, 0, 0}.xyzy, texture3, 2DMS;". */
+#define NVFP_TEX_TAG(i) (0x7a5eb000u + (unsigned int)(i))
+
+static int nvfp_resolve_sampler_texture(const char *text, unsigned int tag_value, char *out, size_t out_size)
+{
+    const char *p = text;
+    size_t tag_len;
+    char tag[16];
+
+    snprintf(tag, sizeof(tag), "%u", tag_value);
+    tag_len = strlen(tag);
+    while ((p = strstr(p, tag)))
+    {
+        const char *eol = strchr(p, '\n'), *b, *e;
+
+        if (!eol)
+            eol = p + strlen(p);
+        if (p[-1] != '{' || (p[tag_len] != ',' && p[tag_len] != '}'))
+        {
+            p += tag_len;
+            continue;
+        }
+        /* The operand after the coordinate: "texture<n>", then the target. */
+        for (b = p; b < eol && strncmp(b, " texture", 8); ++b)
+            ;
+        if (b == eol)
+            return 0;
+        ++b;
+        for (e = b + 7; e < eol && *e >= '0' && *e <= '9'; ++e)
+            ;
+        if (e == b + 7 || e + 2 >= eol || e[0] != ',' || e[1] != ' ' || (size_t)(e - b) >= out_size)
+            return 0;
+        memcpy(out, b, e - b);
+        out[e - b] = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* A geometry program's input, register r of vertex v, which the translated
  * body reads as @NVFPGSIN<v>_<r>@: the carrier GLSL multiplies register r of
  * the first vertex by NVFP_VAR_TAG(r) (glsl_shader.c,
@@ -1232,14 +1275,16 @@ static int nvfp_resolve_output(const char *text, unsigned int tag_value, char *o
 }
 
 /* The body's "@NVFPRESIDENCY@" line becomes a fetch from each buffer texture
- * the driver's program reads (the carrier reads every view's texture), each
+ * the driver's program reads (the carrier reads every view's texture) and a
+ * load from each uniform block it declares (a pixel shader's view without a
+ * texture unit is read in one, glsl_shader.c, wined3d_nvfp_anchor_slot()), each
  * masked by NVK.w, which the body sets to zero at run time, into NVK.x. A
- * program that reads no buffer texture gets NULL: its views would not be known
- * to be resident. Returns a newly malloc'd string. */
+ * program that reads neither gets NULL: its views would not be known to be
+ * resident. Returns a newly malloc'd string. */
 static char *nvfp_residency_fetches(const char *text)
 {
-    char names[16][32], *out;
-    unsigned int count = 0, i;
+    char names[32][32], *out;
+    unsigned int count = 0, textures, i;
     const char *p = text;
     size_t size;
 
@@ -1260,6 +1305,16 @@ static char *nvfp_residency_fetches(const char *text)
         memcpy(names[count], b, e - b);
         names[count++][e - b] = 0;
     }
+    textures = count;
+    /* "CBUFFER buf<k>[] = { program.buffer[<k>] };" */
+    for (p = text; (p = strstr(p, "\nCBUFFER buf")) && count < ARRAY_SIZE(names); p += 12)
+    {
+        char *end;
+        unsigned long k = strtoul(p + 12, &end, 10);
+
+        if (end != p + 12 && !strncmp(end, "[] = { program.buffer[", 22))
+            snprintf(names[count++], sizeof(names[0]), "buf%lu", k);
+    }
     if (!count)
         return NULL;
     size = count * 160 + 1;
@@ -1267,9 +1322,9 @@ static char *nvfp_residency_fetches(const char *text)
         return NULL;
     out[0] = 0;
     for (i = 0; i < count; ++i)
-        snprintf(out + strlen(out), size - strlen(out),
-                "TXF.U NVK.y, {0, 0, 0, 0}, %s, BUFFER;\nAND.U NVK.y, NVK.y, NVK.w;\nOR.U NVK.x, NVK.x, NVK.y;\n",
-                names[i]);
+        snprintf(out + strlen(out), size - strlen(out), i < textures
+                ? "TXF.U NVK.y, {0, 0, 0, 0}, %s, BUFFER;\nAND.U NVK.y, NVK.y, NVK.w;\nOR.U NVK.x, NVK.x, NVK.y;\n"
+                : "LDC.U32 NVK.y, %s[0];\nAND.U NVK.y, NVK.y, NVK.w;\nOR.U NVK.x, NVK.x, NVK.y;\n", names[i]);
     return out;
 }
 
@@ -1332,6 +1387,8 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
         return nvfp_resolve_view_texture(header, NVFP_VIEW_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPSRVTEX%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 128)
         return nvfp_resolve_view_texture(header, NVFP_SRV_TAG(location), out, out_size);
+    if (sscanf(buf, "NVFPTEX%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 0x1000)
+        return nvfp_resolve_sampler_texture(header, NVFP_TEX_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPTEXLOC%u", &location) == 1)
     {
         for (i = 0; i < b->count; ++i)
@@ -1517,7 +1574,7 @@ static char *nvfp_substitute_body(const char *driver_text, const char *body)
         keep = p[0] == '#' || p[0] == '!'
                 || !strncmp(p, "OPTION", 6) || !strncmp(p, "PARAM", 5)
                 || !strncmp(q, "ATTRIB", 6) || !strncmp(p, "OUTPUT", 6)
-                || !strncmp(p, "TEXTURE", 7);
+                || !strncmp(p, "TEXTURE", 7) || !strncmp(p, "CBUFFER", 7);
 
         if (keep)
         {

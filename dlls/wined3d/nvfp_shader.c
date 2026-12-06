@@ -29,7 +29,9 @@
  * The other bindings are tokens: an input
  * register is @NVFPIN<register>@, a constant buffer's vec4
  * @NVFPCB<slot>_<vec4 offset>@ and a view's base @NVFPUAV<view>@ (a counter's
- * @NVFPCTR<view>@), a view's buffer texture @NVFPVIEWTEX<view>@, and
+ * @NVFPCTR<view>@), a view's buffer texture @NVFPVIEWTEX<view>@, a texture
+ * the body samples @NVFPTEX<sampler bind index>@ (nvfp_texture()), another
+ * uniform of wined3d's GLSL @NVFPUNI:<name>@, and
  * "@NVFPRESIDENCY@" stands for the fetches that keep the views resident
  * (nvfp_residency()). The program link resolves them (glsl_shader.c) to what the
  * driver's program names them, and the assembler hook (nv_fastpath.c,
@@ -106,6 +108,7 @@ struct nvfp_ctx
     uint32_t idxtemp_mask;                   /* indexable temporaries x<n>, NVIX<n>[], in use */
     unsigned int if_depth;                   /* if blocks the current instruction is in */
     unsigned int loop_depth;                 /* loops the current instruction is in */
+    const struct wined3d_nvfp_samplers *samplers; /* how the variant reads its samplers, or NULL */
 };
 
 static void nvfp_fail(struct nvfp_ctx *ctx, const char *what)
@@ -1037,6 +1040,9 @@ static void nvfp_dst_component(struct nvfp_ctx *ctx, char *out, size_t size,
  * texelFetch() is. Raw and structured loads fetch words; a structure of a multiple of 16 bytes is read from a texture
  * of four words a texel (wined3d_shader_resource_words4(), struct wined3d_gl_view), so the word's texel is fetched and
  * the word picked from it. Outside the view every fetch gives zero. */
+static unsigned int nvfp_find_sampler_entry(const struct nvfp_ctx *ctx, unsigned int resource_idx,
+        unsigned int sampler_idx);
+
 static void nvfp_srv_load(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
 {
     bool structured = ins->handler_idx == WINED3DSIH_LD_STRUCTURED, typed = ins->handler_idx == WINED3DSIH_LD;
@@ -1051,6 +1057,15 @@ static void nvfp_srv_load(struct nvfp_ctx *ctx, const struct wined3d_shader_inst
             || (info = &ctx->reg_maps->resource_info[idx])->type != WINED3D_SHADER_RESOURCE_BUFFER)
     {
         nvfp_fail(ctx, "shader resource load that is not from a buffer");
+        return;
+    }
+    /* The carrier names the view's texture by its sampler (glsl_shader.c, shader_glsl_nvfp_keep_resources()), which a
+     * view read from the merged buffer texture doesn't have; one that shares another's texture unit reads it. */
+    if (ctx->samplers && ctx->samplers->alias && (!wined3d_nvfp_tex_enabled()
+            || (c = nvfp_find_sampler_entry(ctx, idx, WINED3D_SAMPLER_DEFAULT)) >= WINED3D_MAX_SAMPLER_ALIASES
+            || (ctx->samplers->alias[c] && ctx->samplers->alias[c] - 1u >= ctx->reg_maps->sampler_map.count)))
+    {
+        nvfp_fail(ctx, "buffer view with aliased samplers");
         return;
     }
     ctx->uses->srv_mask[idx / 32] |= 1u << (idx % 32);
@@ -1499,6 +1514,760 @@ static void nvfp_counter(struct nvfp_ctx *ctx, const struct wined3d_shader_instr
 }
 
 /* ------------------------------------------------------------------ */
+/* Texture sampling.                                                  */
+/* ------------------------------------------------------------------ */
+
+/* Whether the translator covers texture sampling: unless WINESKIN_NVFP_TEX is 0, off, no, n or false (any case),
+ * which leaves a shader that samples untranslated. */
+bool wined3d_nvfp_tex_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        static const char *const off[] = {"0", "off", "no", "n", "false"};
+        const char *env = getenv("WINESKIN_NVFP_TEX");
+        unsigned int i;
+
+        enabled = 1;
+        for (i = 0; env && i < ARRAY_SIZE(off); ++i)
+            if (!stricmp(env, off[i]))
+                enabled = 0;
+    }
+    return enabled;
+}
+
+/* The prefix of a stage's GLSL names (glsl_shader.c, shader_glsl_get_prefix()). */
+static const char *nvfp_glsl_prefix(enum wined3d_shader_type type)
+{
+    switch (type)
+    {
+        case WINED3D_SHADER_TYPE_VERTEX:   return "vs";
+        case WINED3D_SHADER_TYPE_HULL:     return "hs";
+        case WINED3D_SHADER_TYPE_DOMAIN:   return "ds";
+        case WINED3D_SHADER_TYPE_GEOMETRY: return "gs";
+        default:                           return "ps";
+    }
+}
+
+/* A texture an instruction reads: the sampler map entry of its (resource, sampler) pair, "own", whose bind index
+ * names the pair's uniforms in wined3d's GLSL (<prefix>_levels[], <prefix>_const<n>[]), and the entry whose
+ * texture unit it reads, "entry": the same, or for a pair that shares another's unit that one
+ * (wined3d_shader_get_sampler_aliases(), struct wined3d_nvfp_samplers). The body names the unit's texture
+ * @NVFPTEX<bind index>@, which the assembler hook resolves from the carrier's read of the sampler at
+ * NVFP_TEX_TAG(bind index) (glsl_shader.c, shader_glsl_nvfp_keep_resources(); nv_fastpath.c). "target" is the
+ * texture target of the sampler wined3d's GLSL declares for the entry, "type" the data type suffix of its
+ * results. A pair read as a constant ("constant") has no texture: its value and sizes are the uniform
+ * <prefix>_const<bind index>[2] (glsl_shader.c, shader_glsl_constant_view()). A pair that reads a texture's
+ * copy in an array ("pool", texture_pool_gl.c) samples a 2D array at coordinates its uniform <prefix>_pool<entry>
+ * gives (nvfp_pool_coord()). */
+struct nvfp_texture
+{
+    unsigned int own, entry;
+    enum wined3d_shader_resource_type resource_type;
+    const char *target, *type;
+    char name[24];
+    bool shadow, constant, pool, is_float;
+};
+
+static bool nvfp_texture_multisampled(enum wined3d_shader_resource_type type)
+{
+    return type == WINED3D_SHADER_RESOURCE_TEXTURE_2DMS || type == WINED3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY;
+}
+
+/* The sampler map entry of the pair (resource_idx, sampler_idx), or ~0u. */
+static unsigned int nvfp_find_sampler_entry(const struct nvfp_ctx *ctx, unsigned int resource_idx,
+        unsigned int sampler_idx)
+{
+    const struct wined3d_shader_sampler_map *map = &ctx->reg_maps->sampler_map;
+    unsigned int i;
+
+    for (i = 0; i < map->count; ++i)
+        if (map->entries[i].resource_idx == resource_idx && map->entries[i].sampler_idx == sampler_idx)
+            return i;
+    return ~0u;
+}
+
+/* Fills "tex" for the texture "resource" read with "sampler" (NULL for a read without sampler: ld, resinfo).
+ * A buffer view is not a texture here (nvfp_srv_load() reads buffers). */
+static bool nvfp_texture(struct nvfp_ctx *ctx, const struct wined3d_shader_src_param *resource,
+        const struct wined3d_shader_src_param *sampler, struct nvfp_texture *tex)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = ctx->reg_maps;
+    const struct wined3d_shader_sampler_map *map = &reg_maps->sampler_map;
+    unsigned int resource_idx, sampler_idx = WINED3D_SAMPLER_DEFAULT, alias;
+
+    memset(tex, 0, sizeof(*tex));
+    if (resource->reg.type != WINED3DSPR_RESOURCE || resource->reg.idx[0].rel_addr
+            || (resource_idx = resource->reg.idx[0].offset) >= ARRAY_SIZE(reg_maps->resource_info))
+    {
+        nvfp_fail(ctx, "texture register");
+        return false;
+    }
+    if (sampler)
+    {
+        if (sampler->reg.type != WINED3DSPR_SAMPLER || sampler->reg.idx[0].rel_addr
+                || (sampler_idx = sampler->reg.idx[0].offset) >= 32)
+        {
+            nvfp_fail(ctx, "sampler register");
+            return false;
+        }
+        tex->shadow = !!(reg_maps->sampler_comparison_mode & (1u << sampler_idx));
+    }
+    if ((tex->own = nvfp_find_sampler_entry(ctx, resource_idx, sampler_idx)) >= 64
+            || map->entries[tex->own].bind_idx >= 0x1000)
+    {
+        nvfp_fail(ctx, "sampler map entry");
+        return false;
+    }
+    tex->entry = tex->own;
+    tex->resource_type = reg_maps->resource_info[resource_idx].type;
+    switch (reg_maps->resource_info[resource_idx].data_type)
+    {
+        case WINED3D_DATA_FLOAT:
+        case WINED3D_DATA_UNORM:
+        case WINED3D_DATA_SNORM: tex->type = "F"; tex->is_float = true; break;
+        case WINED3D_DATA_INT:   tex->type = "S"; break;
+        case WINED3D_DATA_UINT:  tex->type = "U"; break;
+        default:
+            nvfp_fail(ctx, "texture data type");
+            return false;
+    }
+    if (ctx->samplers && ctx->samplers->alias && tex->own < WINED3D_MAX_SAMPLER_ALIASES
+            && ctx->samplers->alias[tex->own])
+    {
+        alias = ctx->samplers->alias[tex->own] - 1u;
+        if (alias == WINED3D_SAMPLER_ALIAS_CONSTANT)
+        {
+            tex->constant = true;
+            ctx->uses->constant_mask |= (uint64_t)1 << tex->own;
+            return true;
+        }
+        /* The merged buffer texture holds buffer views only; an entry past the masks' bits is not followed. */
+        if (alias >= map->count || alias >= 64 || map->entries[alias].bind_idx >= 0x1000)
+        {
+            nvfp_fail(ctx, "sampler that reads the merged buffer texture");
+            return false;
+        }
+        tex->entry = alias;
+    }
+    if (ctx->samplers && tex->entry < 32 && (ctx->samplers->pool_mask & (1u << tex->entry)))
+    {
+        if (tex->resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_2D || tex->shadow || tex->entry != tex->own)
+        {
+            nvfp_fail(ctx, "texture pool sampler");
+            return false;
+        }
+        tex->pool = true;
+        ctx->uses->pool_mask |= 1u << tex->entry;
+    }
+    switch (tex->resource_type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+            tex->target = tex->shadow ? "SHADOW1D" : "1D";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+            tex->target = tex->shadow ? "SHADOWARRAY1D" : "ARRAY1D";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+            tex->target = tex->pool ? "ARRAY2D" : tex->shadow ? "SHADOW2D" : "2D";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+            tex->target = tex->shadow ? "SHADOWARRAY2D" : "ARRAY2D";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+            tex->target = tex->shadow ? NULL : "3D";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBE:
+            tex->target = tex->shadow ? "SHADOWCUBE" : "CUBE";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY:
+            tex->target = tex->shadow ? "SHADOWARRAYCUBE" : "ARRAYCUBE";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DMS:
+            tex->target = tex->shadow ? NULL : "2DMS";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY:
+            tex->target = tex->shadow ? NULL : "ARRAY2DMS";
+            break;
+        default:
+            tex->target = NULL;
+            break;
+    }
+    if (!tex->target)
+    {
+        nvfp_fail(ctx, "texture target");
+        return false;
+    }
+    ctx->uses->sampler_mask |= (uint64_t)1 << tex->entry;
+    snprintf(tex->name, sizeof(tex->name), "@NVFPTEX%u@", map->entries[tex->entry].bind_idx);
+    return true;
+}
+
+/* A pair's uniform of wined3d's GLSL: <prefix>_levels[bind index] ("levels") or <prefix>_const<bind index>[i],
+ * as a token the program link resolves (glsl_shader.c, shader_glsl_nvfp_resolve()). */
+static void nvfp_levels_uniform(struct nvfp_ctx *ctx, char *out, size_t size, unsigned int entry)
+{
+    ctx->uses->levels_mask |= (uint64_t)1 << entry;
+    snprintf(out, size, "@NVFPUNI:%s_levels[%u]@", nvfp_glsl_prefix(ctx->type),
+            ctx->reg_maps->sampler_map.entries[entry].bind_idx);
+}
+
+static void nvfp_constant_uniform(struct nvfp_ctx *ctx, char *out, size_t size, const struct nvfp_texture *tex,
+        unsigned int i)
+{
+    snprintf(out, size, "@NVFPUNI:%s_const%u[%u]@", nvfp_glsl_prefix(ctx->type),
+            ctx->reg_maps->sampler_map.entries[tex->own].bind_idx, i);
+}
+
+/* Copies a whole source to NVT<t>, a texture instruction's float ("is_float") or integer operand, with a move of
+ * that type: TXD on SHADOWARRAY2D and SHADOWCUBE targets reads coordinates that an integer move (MOV.U) wrote
+ * wrongly (~/WineskinTests/nvexpand/tex/NOTES.md). */
+static void nvfp_copy_src(struct nvfp_ctx *ctx, unsigned int t, const struct wined3d_shader_src_param *src,
+        bool is_float)
+{
+    char s[128];
+
+    ctx->float_imm = is_float;
+    nvfp_src(ctx, s, sizeof(s), src);
+    ctx->float_imm = false;
+    nvfp_line(ctx, "MOV.%s NVT%u, %s;\n", is_float ? "F" : src->modifiers != WINED3DSPSM_NONE ? "S" : "U",
+            nvfp_scratch(ctx, t), s);
+}
+
+/* Copies component 0 of a source to "dst" (a scratch register's component), as nvfp_copy_src() does. */
+static void nvfp_copy_scalar(struct nvfp_ctx *ctx, const char *dst, const struct wined3d_shader_src_param *src,
+        bool is_float)
+{
+    char s[128];
+
+    ctx->float_imm = is_float;
+    nvfp_src_scalar(ctx, s, sizeof(s), src, 0);
+    ctx->float_imm = false;
+    nvfp_line(ctx, "MOV.%s %s, %s;\n", is_float ? "F" : src->modifiers != WINED3DSPSM_NONE ? "S" : "U", dst, s);
+}
+
+/* The instruction's immediate texel offset as the operand of TEX, TXB, TXL, TXF and TXG, ", offset({u, v, w,
+ * 0})", or with "tuple" as TXD takes it, ", (u, v)" with as many components as the target has coordinates
+ * offset; empty without an offset. */
+static void nvfp_texel_offset(const struct wined3d_shader_instruction *ins, const struct nvfp_texture *tex,
+        bool tuple, char *out, size_t size)
+{
+    const struct wined3d_shader_texel_offset *o = &ins->texel_offset;
+
+    out[0] = 0;
+    if (!wined3d_shader_instruction_has_texel_offset(ins))
+        return;
+    if (!tuple)
+    {
+        snprintf(out, size, ", offset({%d, %d, %d, 0})", o->u, o->v, o->w);
+        return;
+    }
+    switch (tex->resource_type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+            snprintf(out, size, ", (%d)", o->u);
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+            snprintf(out, size, ", (%d, %d, %d)", o->u, o->v, o->w);
+            break;
+        default:
+            snprintf(out, size, ", (%d, %d)", o->u, o->v);
+            break;
+    }
+}
+
+/* Writes NVT<t> to the instruction's destination: destination component c gets component c of "swizzle" (the
+ * resource swizzle), or with "replicate" component x (a comparison's result). A saturated destination of a float
+ * result is clamped. */
+static void nvfp_texture_result(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins, unsigned int t,
+        uint32_t swizzle, bool replicate, bool is_float)
+{
+    const struct wined3d_shader_dst_param *dst = &ins->dst[0];
+    bool sat = dst->modifiers & WINED3DSPDM_SATURATE;
+    char opcode[32], d[128];
+    unsigned int c;
+
+    if (dst->reg.type == WINED3DSPR_NULL)
+        return;
+    if (sat && !is_float)
+    {
+        nvfp_fail(ctx, "saturate on an integer result");
+        return;
+    }
+    nvfp_opcode(ctx, opcode, sizeof(opcode), "MOV", sat ? "F" : "U", dst);
+    nvfp_dst(ctx, d, sizeof(d), dst);
+    for (c = 0; c < 4; ++c)
+    {
+        if (!(dst->write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+            continue;
+        nvfp_dst_component(ctx, d, sizeof(d), dst, c);
+        nvfp_line(ctx, "%s %s, NVT%u.%c;\n", opcode, d, t,
+                nvfp_comp[replicate ? 0 : nvfp_swizzle_component(swizzle, c)]);
+    }
+}
+
+/* A pair that reads a texture's copy in an array samples at the coordinates in NVT6.xy clamped to the texel
+ * centres of the image, scaled to its part of the layer, and with the layer in .z, as wined3d's GLSL does
+ * (glsl_shader.c, shader_glsl_sample(); texture_pool_gl.c): the uniform's x and y are the image's width and
+ * height in texels, z its layer. */
+static void nvfp_pool_coord(struct nvfp_ctx *ctx, const struct nvfp_texture *tex)
+{
+    char pool[48];
+
+    snprintf(pool, sizeof(pool), "@NVFPUNI:%s_pool%u@", nvfp_glsl_prefix(ctx->type), tex->entry);
+    nvfp_scratch(ctx, 4);
+    nvfp_scratch(ctx, 5);
+    nvfp_line(ctx, "DIV.F NVT5.x, {0.5, 0.5, 0.5, 0.5}, %s.x;\nDIV.F NVT5.y, {0.5, 0.5, 0.5, 0.5}, %s.y;\n"
+            "ADD.F NVT5.zw, {1, 1, 1, 1}, -NVT5.xxxy;\nMAX.F NVT6.xy, NVT6, NVT5;\nMIN.F NVT6.xy, NVT6, NVT5.zwzw;\n"
+            "MUL.F NVT6.xy, NVT6, %s;\n", pool, pool, pool);
+    nvfp_line(ctx, "TXQ NVT4, {0, 0, 0, 0}, %s, ARRAY2D;\nI2F.S NVT4.xy, NVT4;\n"
+            "DIV.F NVT6.x, NVT6, NVT4.x;\nDIV.F NVT6.y, NVT6, NVT4.y;\nMOV.F NVT6.z, %s.z;\n", tex->name, pool);
+}
+
+/* The value of a pair read as a constant for a sample or gather: its bits, each component or four copies of
+ * component "gather" (>= 0), into NVT7. */
+static void nvfp_constant_value(struct nvfp_ctx *ctx, const struct nvfp_texture *tex, int gather)
+{
+    char value[48];
+
+    nvfp_constant_uniform(ctx, value, sizeof(value), tex, 0);
+    nvfp_scratch(ctx, 7);
+    if (gather >= 0)
+        nvfp_line(ctx, "MOV.U NVT7, %s.%c;\n", value, nvfp_comp[gather & 3]);
+    else
+        nvfp_line(ctx, "MOV.U NVT7, %s;\n", value);
+}
+
+/* sample, sample_b, sample_l and sample_d. */
+static void nvfp_sample(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    char offset[48], s[128];
+    struct nvfp_texture tex;
+
+    if (ins->src_count < (ins->handler_idx == WINED3DSIH_SAMPLE_GRAD ? 5u
+            : ins->handler_idx == WINED3DSIH_SAMPLE ? 3u : 4u))
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (!nvfp_texture(ctx, &ins->src[1], &ins->src[2], &tex))
+        return;
+    if (tex.shadow || nvfp_texture_multisampled(tex.resource_type))
+    {
+        nvfp_fail(ctx, "sample of a comparison sampler or a multisample texture");
+        return;
+    }
+    if (tex.constant)
+    {
+        nvfp_constant_value(ctx, &tex, -1);
+        nvfp_texture_result(ctx, ins, 7, ins->src[1].swizzle, false, tex.is_float);
+        return;
+    }
+    nvfp_scratch(ctx, 7);
+    nvfp_copy_src(ctx, 6, &ins->src[0], true);
+    if (tex.pool)
+    {
+        if (wined3d_shader_instruction_has_texel_offset(ins) || ins->handler_idx == WINED3DSIH_SAMPLE_GRAD)
+        {
+            nvfp_fail(ctx, "texture pool sampler");
+            return;
+        }
+        nvfp_pool_coord(ctx, &tex);
+    }
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_SAMPLE:
+            nvfp_texel_offset(ins, &tex, false, offset, sizeof(offset));
+            nvfp_line(ctx, "TEX.%s NVT7, NVT6, %s, %s%s;\n", tex.type, tex.name, tex.target, offset);
+            break;
+
+        /* The bias or level of detail is the coordinates' w, or for a cube array, whose coordinates take four
+         * components, a second operand. */
+        case WINED3DSIH_SAMPLE_B:
+        case WINED3DSIH_SAMPLE_LOD:
+            nvfp_texel_offset(ins, &tex, false, offset, sizeof(offset));
+            if (tex.resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY)
+            {
+                nvfp_copy_scalar(ctx, "NVT5.x", &ins->src[3], true);
+                nvfp_scratch(ctx, 5);
+                strcpy(s, "NVT5.x, ");
+            }
+            else
+            {
+                nvfp_copy_scalar(ctx, "NVT6.w", &ins->src[3], true);
+                s[0] = 0;
+            }
+            nvfp_line(ctx, "%s.%s NVT7, NVT6, %s%s, %s%s;\n", ins->handler_idx == WINED3DSIH_SAMPLE_B ? "TXB" : "TXL",
+                    tex.type, s, tex.name, tex.target, offset);
+            break;
+
+        default:
+            nvfp_copy_src(ctx, 4, &ins->src[3], true);
+            nvfp_copy_src(ctx, 5, &ins->src[4], true);
+            nvfp_texel_offset(ins, &tex, true, offset, sizeof(offset));
+            nvfp_line(ctx, "TXD.%s NVT7, NVT6, NVT4, NVT5, %s, %s%s;\n", tex.type, tex.name, tex.target, offset);
+            break;
+    }
+    nvfp_texture_result(ctx, ins, 7, ins->src[1].swizzle, false, tex.is_float);
+}
+
+/* Where a comparison's reference goes for a shadow target: the coordinates' z or w, or for a cube array a second
+ * operand, NVT5.x. */
+static const char *nvfp_reference_component(const struct nvfp_texture *tex)
+{
+    switch (tex->resource_type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+            return "NVT6.z";
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY:
+            return "NVT5.x";
+        default:
+            return "NVT6.w";
+    }
+}
+
+/* sample_c and sample_c_lz: the comparison's result, which the lookup writes to x, in every component. sample_c_lz
+ * samples level 0: TXL takes
+ * its level in w, which a 2D array's or cube's coordinates and reference fill, so those sample with zero
+ * gradients, as wined3d's GLSL does (shader_glsl_gen_sample_c_lz_emulation()); a cube array samples at the level
+ * the derivatives give, as there (shader_glsl_sample_c()). */
+static void nvfp_sample_c(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    struct nvfp_texture tex;
+    const char *reference;
+    char offset[48];
+
+    if (ins->src_count < 4)
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (!nvfp_texture(ctx, &ins->src[1], &ins->src[2], &tex))
+        return;
+    if (!tex.shadow || tex.constant || tex.pool)
+    {
+        nvfp_fail(ctx, "comparison without a comparison sampler");
+        return;
+    }
+    nvfp_scratch(ctx, 5);
+    nvfp_scratch(ctx, 7);
+    nvfp_copy_src(ctx, 6, &ins->src[0], true);
+    reference = nvfp_reference_component(&tex);
+    nvfp_copy_scalar(ctx, reference, &ins->src[3], true);
+    if (tex.resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY)
+    {
+        nvfp_line(ctx, "TEX.F NVT7.x, NVT6, NVT5.x, %s, %s;\n", tex.name, tex.target);
+    }
+    else if (ins->handler_idx == WINED3DSIH_SAMPLE_C)
+    {
+        nvfp_texel_offset(ins, &tex, false, offset, sizeof(offset));
+        nvfp_line(ctx, "TEX.F NVT7.x, NVT6, %s, %s%s;\n", tex.name, tex.target, offset);
+    }
+    else if (!strcmp(reference, "NVT6.z"))
+    {
+        nvfp_texel_offset(ins, &tex, false, offset, sizeof(offset));
+        nvfp_line(ctx, "MOV.F NVT6.w, {0, 0, 0, 0}.x;\nTXL.F NVT7.x, NVT6, %s, %s%s;\n", tex.name, tex.target, offset);
+    }
+    else
+    {
+        nvfp_texel_offset(ins, &tex, true, offset, sizeof(offset));
+        nvfp_line(ctx, "TXD.F NVT7.x, NVT6, {0, 0, 0, 0}.x, {0, 0, 0, 0}.x, %s, %s%s;\n", tex.name, tex.target, offset);
+    }
+    nvfp_texture_result(ctx, ins, 7, WINED3DSP_NOSWIZZLE, true, true);
+}
+
+/* ld and ld2dms from a texture: the level of detail in the coordinates' w (for ld2dms level 0), for a
+ * multisample texture the sample index of the third operand there, which wined3d's GLSL adds an offset to the
+ * coordinates for (shader_glsl_ld()). A pair read as a constant gives its value at texel 0 of level 0 and of the
+ * first layer, zero elsewhere and without a view. */
+static void nvfp_texture_load(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_texel_offset *o = &ins->texel_offset;
+    bool ms, ld2dms = ins->handler_idx == WINED3DSIH_LD2DMS;
+    struct nvfp_texture tex;
+    char offset[48];
+
+    if (ins->src_count < (ld2dms ? 3u : 2u))
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (!nvfp_texture(ctx, &ins->src[1], NULL, &tex))
+        return;
+    if (tex.pool)
+    {
+        nvfp_fail(ctx, "texture pool sampler");
+        return;
+    }
+    if ((ms = nvfp_texture_multisampled(tex.resource_type)) && ins->src_count < 3)
+    {
+        nvfp_fail(ctx, "multisample load without a sample index");
+        return;
+    }
+    nvfp_scratch(ctx, 7);
+    nvfp_copy_src(ctx, 6, &ins->src[0], false);
+    if (tex.constant)
+    {
+        static const unsigned int coord_sizes[] = {[WINED3D_SHADER_RESOURCE_TEXTURE_1D] = 1,
+                [WINED3D_SHADER_RESOURCE_TEXTURE_2D] = 2, [WINED3D_SHADER_RESOURCE_TEXTURE_3D] = 3,
+                [WINED3D_SHADER_RESOURCE_TEXTURE_CUBE] = 3, [WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY] = 2,
+                [WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY] = 3};
+        static const unsigned int offset_sizes[] = {[WINED3D_SHADER_RESOURCE_TEXTURE_1D] = 1,
+                [WINED3D_SHADER_RESOURCE_TEXTURE_2D] = 2, [WINED3D_SHADER_RESOURCE_TEXTURE_3D] = 3,
+                [WINED3D_SHADER_RESOURCE_TEXTURE_CUBE] = 3, [WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY] = 1,
+                [WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY] = 2};
+        int offsets[3] = {o->u, o->v, o->w};
+        char value[48], sizes[48];
+        unsigned int c, coord_size, offset_size;
+
+        if (tex.resource_type >= ARRAY_SIZE(coord_sizes) || !(coord_size = coord_sizes[tex.resource_type]))
+        {
+            nvfp_fail(ctx, "constant texture load");
+            return;
+        }
+        offset_size = offset_sizes[tex.resource_type];
+        for (c = offset_size; c < 3; ++c)
+            offsets[c] = 0;
+        nvfp_constant_uniform(ctx, value, sizeof(value), &tex, 0);
+        nvfp_constant_uniform(ctx, sizes, sizeof(sizes), &tex, 1);
+        nvfp_scratch(ctx, 4);
+        nvfp_scratch(ctx, 5);
+        ctx->uses_cc = true;
+        /* NVT4.x: non-zero where a coordinate or the level is not zero, or the pair has no view (no levels). */
+        nvfp_line(ctx, "ADD.S NVT6.xyz, NVT6, {%d, %d, %d, 0};\nSNE.U NVT5, NVT6, {0, 0, 0, 0};\n"
+                "SEQ.U NVT4.x, %s.w, {0, 0, 0, 0}.x;\nOR.U NVT4.x, NVT4.x, NVT5.w;\n",
+                offsets[0], offsets[1], offsets[2], sizes);
+        for (c = 0; c < coord_size; ++c)
+            nvfp_line(ctx, "OR.U NVT4.x, NVT4.x, NVT5.%c;\n", nvfp_comp[c]);
+        nvfp_line(ctx, "MOV.U NVT7, {0, 0, 0, 0};\nMOV.U.CC RC.x, NVT4.x;\nMOV.U NVT7(EQ.x), %s;\n", value);
+        nvfp_texture_result(ctx, ins, 7, ins->src[1].swizzle, false, tex.is_float);
+        return;
+    }
+    if (ms)
+    {
+        nvfp_copy_scalar(ctx, "NVT6.w", &ins->src[2], false);
+        if (wined3d_shader_instruction_has_texel_offset(ins))
+            nvfp_line(ctx, "ADD.S NVT6.xy, NVT6, {%d, %d, 0, 0};\n", o->u, o->v);
+        nvfp_line(ctx, "TXFMS.%s NVT7, NVT6, %s, %s;\n", tex.type, tex.name, tex.target);
+    }
+    else
+    {
+        if (ld2dms)
+            nvfp_line(ctx, "MOV.U NVT6.w, {0, 0, 0, 0}.x;\n");
+        nvfp_texel_offset(ins, &tex, false, offset, sizeof(offset));
+        nvfp_line(ctx, "TXF.%s NVT7, NVT6, %s, %s%s;\n", tex.type, tex.name, tex.target, offset);
+    }
+    nvfp_texture_result(ctx, ins, 7, ins->src[1].swizzle, false, tex.is_float);
+}
+
+/* gather4, gather4_c, gather4_po and gather4_po_c: the component the sampler's swizzle selects of the four texels,
+ * for a comparison the first component's comparisons (as wined3d's GLSL, whose comparing textureGather() has no
+ * component). gather4_po's offsets are the low six bits of each component, sign-extended, as Direct3D takes them.
+ * A pair read as a constant gathers four copies of its value's component. */
+static void nvfp_gather(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    bool po = ins->handler_idx == WINED3DSIH_GATHER4_PO || ins->handler_idx == WINED3DSIH_GATHER4_PO_C;
+    bool comparison = ins->handler_idx == WINED3DSIH_GATHER4_C || ins->handler_idx == WINED3DSIH_GATHER4_PO_C;
+    unsigned int r = po ? 2 : 1, component;
+    char offset[48], name[32], s[16];
+    struct nvfp_texture tex;
+
+    if (ins->src_count < r + 2 + comparison)
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (!nvfp_texture(ctx, &ins->src[r], &ins->src[r + 1], &tex))
+        return;
+    component = comparison ? 0 : nvfp_swizzle_component(ins->src[r + 1].swizzle, 0);
+    if (comparison != tex.shadow || tex.pool || (comparison && tex.constant)
+            || (tex.resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_2D
+            && tex.resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY
+            && tex.resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_CUBE
+            && tex.resource_type != WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY))
+    {
+        nvfp_fail(ctx, "gather");
+        return;
+    }
+    if (tex.constant)
+    {
+        nvfp_constant_value(ctx, &tex, component);
+        nvfp_texture_result(ctx, ins, 7, ins->src[r].swizzle, false, tex.is_float);
+        return;
+    }
+    nvfp_scratch(ctx, 5);
+    nvfp_scratch(ctx, 7);
+    nvfp_copy_src(ctx, 6, &ins->src[0], true);
+    s[0] = 0;
+    if (comparison)
+    {
+        const char *reference = nvfp_reference_component(&tex);
+
+        nvfp_copy_scalar(ctx, reference, &ins->src[r + 2], true);
+        if (!strcmp(reference, "NVT5.x"))
+            strcpy(s, "NVT5.x, ");
+    }
+    if (po)
+    {
+        nvfp_copy_src(ctx, 4, &ins->src[1], false);
+        nvfp_line(ctx, "SHL.U NVT4, NVT4, {26, 0, 0, 0}.x;\nSHR.S NVT4, NVT4, {26, 0, 0, 0}.x;\n");
+        strcpy(offset, ", offset(NVT4)");
+    }
+    else
+    {
+        nvfp_texel_offset(ins, &tex, false, offset, sizeof(offset));
+    }
+    snprintf(name, sizeof(name), "%s%s%c", tex.name, component ? "." : "", component ? nvfp_comp[component] : 0);
+    nvfp_line(ctx, "TXG.%s NVT7, NVT6, %s%s, %s%s;\n", tex.type, s, name, tex.target, offset);
+    nvfp_texture_result(ctx, ins, 7, ins->src[r].swizzle, false, tex.is_float);
+}
+
+/* resinfo of a texture: at the level of the first operand, its size in each dimension the resource type has
+ * (zero in the others), and its level count, which wined3d's GLSL reads from <prefix>_levels[] (glsl_shader.c,
+ * shader_glsl_load_level_counts()), 1 for a multisample texture; as floats, or with _uint unsigned integers. A
+ * pair read as a constant has its sizes and level count in its uniform's [1]: sizes at level 0, zero at others. */
+static void nvfp_resinfo(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    static const unsigned int sizes[] =
+    {
+        [WINED3D_SHADER_RESOURCE_TEXTURE_1D] = 1, [WINED3D_SHADER_RESOURCE_TEXTURE_2D] = 2,
+        [WINED3D_SHADER_RESOURCE_TEXTURE_2DMS] = 2, [WINED3D_SHADER_RESOURCE_TEXTURE_3D] = 3,
+        [WINED3D_SHADER_RESOURCE_TEXTURE_CUBE] = 2, [WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY] = 2,
+        [WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY] = 3, [WINED3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY] = 3,
+        [WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY] = 3,
+    };
+    bool is_uint = ins->flags == WINED3DSI_RESINFO_UINT;
+    char levels[48], lod[128], mask[8];
+    struct nvfp_texture tex;
+    unsigned int size;
+
+    if (ins->src_count < 2 || ins->src[1].reg.type != WINED3DSPR_RESOURCE || (ins->flags && !is_uint))
+    {
+        nvfp_fail(ctx, "resinfo of an unordered access view or with _rcpFloat");
+        return;
+    }
+    if (!nvfp_texture(ctx, &ins->src[1], NULL, &tex))
+        return;
+    if (tex.resource_type >= ARRAY_SIZE(sizes) || !(size = sizes[tex.resource_type]) || tex.pool)
+    {
+        nvfp_fail(ctx, "resinfo resource type");
+        return;
+    }
+    nvfp_scratch(ctx, 5);
+    nvfp_scratch(ctx, 7);
+    nvfp_src_scalar(ctx, lod, sizeof(lod), &ins->src[0], 0);
+    if (tex.constant)
+    {
+        nvfp_constant_uniform(ctx, levels, sizeof(levels), &tex, 1);
+        nvfp_write_mask(mask, (WINED3DSP_WRITEMASK_0 << size) - 1);
+        nvfp_line(ctx, "MOV.U NVT7, {0, 0, 0, 0};\nSEQ.U NVT5.x, %s, {0, 0, 0, 0}.x;\n"
+                "AND.U NVT7%s, %s, NVT5.x;\nMOV.U NVT7.w, %s.w;\n", lod, mask, levels, levels);
+    }
+    else
+    {
+        nvfp_scratch(ctx, 6);
+        nvfp_line(ctx, "MOV.U NVT6, {0, 0, 0, 0};\nMOV.U NVT6.x, %s;\nTXQ NVT7, NVT6.x, %s, %s;\n",
+                lod, tex.name, tex.target);
+        if (size < 3)
+        {
+            nvfp_write_mask(mask, WINED3DSP_WRITEMASK_2 | (size < 2 ? WINED3DSP_WRITEMASK_1 : 0));
+            nvfp_line(ctx, "MOV.U NVT7%s, {0, 0, 0, 0};\n", mask);
+        }
+        if (nvfp_texture_multisampled(tex.resource_type))
+        {
+            nvfp_line(ctx, "MOV.U NVT7.w, {1, 0, 0, 0}.x;\n");
+        }
+        else
+        {
+            nvfp_levels_uniform(ctx, levels, sizeof(levels), tex.own);
+            nvfp_line(ctx, "MOV.U NVT7.w, %s.x;\n", levels);
+        }
+    }
+    if (!is_uint)
+        nvfp_line(ctx, "I2F.U NVT7, NVT7;\n");
+    nvfp_texture_result(ctx, ins, 7, ins->src[1].swizzle, false, !is_uint);
+}
+
+/* sampleinfo: the sample count of a texture, which wined3d's GLSL reads from <prefix>_levels[] for a multisample
+ * texture (glsl_shader.c, shader_glsl_append_sample_count()) and is 1 for another, or of the render target,
+ * gl_NumSamples (at least 1), as floats or with _uint unsigned integers. */
+static void nvfp_sample_info(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_src_param *src = &ins->src[0];
+    bool is_uint = ins->flags == WINED3DSI_SAMPLE_INFO_UINT;
+    unsigned int resource_idx, entry;
+    char levels[48];
+
+    if (ins->src_count < 1 || (ins->flags && !is_uint))
+    {
+        nvfp_fail(ctx, "sampleinfo");
+        return;
+    }
+    nvfp_scratch(ctx, 7);
+    nvfp_line(ctx, "MOV.U NVT7, {0, 0, 0, 0};\n");
+    if (src->reg.type == WINED3DSPR_RASTERIZER)
+    {
+        if (ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+        {
+            nvfp_fail(ctx, "sampleinfo of the render target outside the pixel stage");
+            return;
+        }
+        nvfp_line(ctx, "MAX.S NVT7.x, state.multisample.samples.x, {1, 0, 0, 0}.x;\n");
+    }
+    else if (src->reg.type != WINED3DSPR_RESOURCE || src->reg.idx[0].rel_addr
+            || (resource_idx = src->reg.idx[0].offset) >= ARRAY_SIZE(ctx->reg_maps->resource_info))
+    {
+        nvfp_fail(ctx, "sampleinfo register");
+        return;
+    }
+    else if (!nvfp_texture_multisampled(ctx->reg_maps->resource_info[resource_idx].type))
+    {
+        nvfp_line(ctx, "MOV.U NVT7.x, {1, 0, 0, 0}.x;\n");
+    }
+    else
+    {
+        if ((entry = nvfp_find_sampler_entry(ctx, resource_idx, WINED3D_SAMPLER_DEFAULT)) >= 64)
+        {
+            nvfp_fail(ctx, "sampler map entry");
+            return;
+        }
+        nvfp_levels_uniform(ctx, levels, sizeof(levels), entry);
+        nvfp_line(ctx, "MOV.U NVT7.x, %s.x;\n", levels);
+    }
+    if (!is_uint)
+        nvfp_line(ctx, "I2F.U NVT7, NVT7;\n");
+    nvfp_texture_result(ctx, ins, 7, src->swizzle, false, !is_uint);
+}
+
+/* lod: the level of detail a sample at the coordinates reads (clamped to the texture's levels) in x and the one
+ * it computes in y, as textureQueryLOD() gives them; z and w are zero. */
+static void nvfp_lod(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    struct nvfp_texture tex;
+
+    if (ins->src_count < 3 || ctx->type != WINED3D_SHADER_TYPE_PIXEL)
+    {
+        nvfp_fail(ctx, "lod outside the pixel stage");
+        return;
+    }
+    if (!nvfp_texture(ctx, &ins->src[1], &ins->src[2], &tex))
+        return;
+    if (tex.constant || tex.pool || nvfp_texture_multisampled(tex.resource_type))
+    {
+        nvfp_fail(ctx, "lod of a constant, pool or multisample sampler");
+        return;
+    }
+    nvfp_scratch(ctx, 7);
+    nvfp_copy_src(ctx, 6, &ins->src[0], true);
+    nvfp_line(ctx, "LOD.F NVT7, NVT6, %s, %s;\nMOV.U NVT7.zw, {0, 0, 0, 0};\n", tex.name, tex.target);
+    nvfp_texture_result(ctx, ins, 7, ins->src[1].swizzle, false, true);
+}
+
+/* ------------------------------------------------------------------ */
 /* Dispatch.                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -1806,8 +2575,44 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
                     && ins->src[1].reg.idx[0].offset < ARRAY_SIZE(ctx->reg_maps->resource_info)
                     && ctx->reg_maps->resource_info[ins->src[1].reg.idx[0].offset].type == WINED3D_SHADER_RESOURCE_BUFFER)
                 nvfp_srv_load(ctx, ins);
+            else if (wined3d_nvfp_tex_enabled())
+                nvfp_texture_load(ctx, ins);
             else
                 nvfp_fail(ctx, "texture load");
+            break;
+
+        /* Texture sampling. */
+        case WINED3DSIH_LD2DMS:
+        case WINED3DSIH_SAMPLE:
+        case WINED3DSIH_SAMPLE_B:
+        case WINED3DSIH_SAMPLE_LOD:
+        case WINED3DSIH_SAMPLE_GRAD:
+        case WINED3DSIH_SAMPLE_C:
+        case WINED3DSIH_SAMPLE_C_LZ:
+        case WINED3DSIH_GATHER4:
+        case WINED3DSIH_GATHER4_C:
+        case WINED3DSIH_GATHER4_PO:
+        case WINED3DSIH_GATHER4_PO_C:
+        case WINED3DSIH_RESINFO:
+        case WINED3DSIH_SAMPLE_INFO:
+        case WINED3DSIH_LOD:
+            if (!wined3d_nvfp_tex_enabled())
+                nvfp_fail(ctx, debug_d3dshaderinstructionhandler(ins->handler_idx));
+            else if (ins->handler_idx == WINED3DSIH_LD2DMS)
+                nvfp_texture_load(ctx, ins);
+            else if (ins->handler_idx == WINED3DSIH_SAMPLE_C || ins->handler_idx == WINED3DSIH_SAMPLE_C_LZ)
+                nvfp_sample_c(ctx, ins);
+            else if (ins->handler_idx == WINED3DSIH_GATHER4 || ins->handler_idx == WINED3DSIH_GATHER4_C
+                    || ins->handler_idx == WINED3DSIH_GATHER4_PO || ins->handler_idx == WINED3DSIH_GATHER4_PO_C)
+                nvfp_gather(ctx, ins);
+            else if (ins->handler_idx == WINED3DSIH_RESINFO)
+                nvfp_resinfo(ctx, ins);
+            else if (ins->handler_idx == WINED3DSIH_SAMPLE_INFO)
+                nvfp_sample_info(ctx, ins);
+            else if (ins->handler_idx == WINED3DSIH_LOD)
+                nvfp_lod(ctx, ins);
+            else
+                nvfp_sample(ctx, ins);
             break;
         case WINED3DSIH_STORE_UAV_TYPED: nvfp_store_typed(ctx, ins); break;
         case WINED3DSIH_LD_UAV_TYPED:    nvfp_load_typed(ctx, ins); break;
@@ -2040,7 +2845,7 @@ static void nvfp_generate_hull(struct nvfp_ctx *ctx, const struct wined3d_shader
  * NVPC<register>, which the caller fills. Returns false when the shader uses
  * something the translator does not cover; the caller then keeps the splice
  * or the storeless path. */
-bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader,
+bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader, const struct wined3d_nvfp_samplers *samplers,
         struct wined3d_string_buffer *buffer, struct wined3d_nvfp_uses *uses)
 {
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
@@ -2070,6 +2875,7 @@ bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader,
     ctx.reg_maps = reg_maps;
     ctx.type = reg_maps->shader_version.type;
     ctx.uses = uses;
+    ctx.samplers = samplers;
     memset(uses, 0, sizeof(*uses));
 
     memset(&fake_ctx, 0, sizeof(fake_ctx));
