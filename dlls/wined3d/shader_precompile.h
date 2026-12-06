@@ -27,11 +27,23 @@
  * or, for a program run without a launcher, ~/Library/Caches/Wineskin. (A
  * game's Direct3D 9 and Direct3D 11 renderers need different shaders, and each
  * would compile the other's.) It has a header naming this build of wined3d and the OpenGL
- * renderer (a different one starts an empty file), then one record per
+ * renderer (another renderer starts an empty file), then one record per
  * source. Shaders are keyed by their GLSL text, so the generator runs as it
  * always does and whatever selects a variant is part of the key. Programs are
  * linked on the command stream thread as before. One device at a time is
  * served: the one whose shaders were compiled first.
+ *
+ * A file of another build of wined3d for the same renderer is read, but the
+ * worker waits: the sources the program asks for are compared with the file's.
+ * A source found in it, byte for byte, is the shader the file recorded, as the
+ * text is all the driver compiles. When at least 90 % of the first 48 sources
+ * asked for are found, this build generates the program's shaders as the other
+ * did: the header names this build and the worker starts. Otherwise the file
+ * keeps only the sources asked for in this run and the programs made of them.
+ * A device that stops before it asked for 48 is judged the same way by those
+ * it asked for, if they are 16 or more or as many as the file has; with fewer
+ * the file stays as it is. What a run adds before the judgement is written
+ * after it, and not at all if there is none.
  *
  * The driver generates a program's code at its first draw, which can take far
  * longer than compiling and linking (~/WineskinTests/perf/tools/prelink.c: 95
@@ -93,6 +105,8 @@ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 #define PRECOMPILE_USE_MAGIC    0x55505357  /* "WSPU" */
 #define PRECOMPILE_LOW_SPACE    (160u * 1024 * 1024)
 #define PRECOMPILE_EVICT_BATCH  256
+#define PRECOMPILE_JUDGE        48          /* sources asked for that decide about another build's file */
+#define PRECOMPILE_JUDGE_STOP   16          /* the fewest that decide when the device stops */
 
 struct precompile_header
 {
@@ -142,6 +156,7 @@ struct precompile_entry
     char *source;               /* until the device stops */
     DWORD last_launch;          /* the launch that last used the source (32-bit processes) */
     BOOL dropped;               /* given up for want of address space: not compiled ahead */
+    BOOL used;                  /* asked for in this run */
 };
 
 /* <name>.glsl-cache.use: this header, then a record for each source */
@@ -190,6 +205,9 @@ static struct
     unsigned int loaded;        /* entries read from the file, which the worker walks */
     HANDLE file;                /* open for appending, or INVALID_HANDLE_VALUE */
     DWORD file_size;
+    struct precompile_header header;    /* of this build and renderer */
+    BOOL unverified;            /* the file is another build's: nothing is appended until it is decided about */
+    unsigned int asked, found;  /* sources asked for while unverified, and those of them found in the file */
     HANDLE thread, progress;    /* progress is set each time the worker finishes a shader */
     BOOL stop;
     HGLRC share_ctx;
@@ -260,6 +278,7 @@ static struct precompile_entry *add_entry(UINT64 hash, GLenum type, enum precomp
     entry->source = source;
     entry->last_launch = precompile.launch;
     entry->dropped = FALSE;
+    entry->used = FALSE;
     return entry;
 }
 
@@ -543,10 +562,16 @@ static void load_cache(const struct wined3d_gl_info *gl_info)
 
     size = GetFileSize(file, NULL);
     offset = 0;
+    memset(&header, 0, sizeof(header));
     if (size >= sizeof(header) && size <= PRECOMPILE_MAX_FILE && (data = malloc(size))
-            && ReadFile(file, data, size, &read, NULL) && read == size
-            && !memcmp(data, &expected, sizeof(expected)))
+            && ReadFile(file, data, size, &read, NULL) && read == size)
+        memcpy(&header, data, sizeof(header));
+    precompile.unverified = FALSE;
+    precompile.asked = precompile.found = 0;
+    if (header.magic == expected.magic && header.version == expected.version && header.renderer == expected.renderer)
     {
+        /* a file of another build of wined3d for this renderer waits for the sources the program asks for */
+        precompile.unverified = header.wined3d_timestamp != expected.wined3d_timestamp;
         offset = sizeof(header);
         while (size - offset >= sizeof(record))
         {
@@ -577,9 +602,11 @@ static void load_cache(const struct wined3d_gl_info *gl_info)
     }
     free(data);
 
-    if (!offset)
+    if (!offset || (precompile.unverified && !precompile.count))
     {
-        /* a new file, or one from another build of wined3d or another renderer */
+        /* a new file, one of another renderer, or one of another build without sources */
+        precompile.unverified = FALSE;
+        precompile.program_count = 0;
         SetFilePointer(file, 0, NULL, FILE_BEGIN);
         WriteFile(file, &expected, sizeof(expected), &read, NULL);
         offset = sizeof(expected);
@@ -590,13 +617,14 @@ static void load_cache(const struct wined3d_gl_info *gl_info)
 
     precompile.file = file;
     precompile.file_size = offset;
+    precompile.header = expected;
     precompile.loaded = precompile.count;
     precompile.programs_loaded = precompile.program_count;
 #ifndef _WIN64
     load_use_file(path);
 #endif
-    TRACE_(d3d_perf)("Shader cache %s: %u sources, %u programs.\n", debugstr_w(path), precompile.loaded,
-            precompile.programs_loaded);
+    TRACE_(d3d_perf)("Shader cache %s: %u sources, %u programs%s.\n", debugstr_w(path), precompile.loaded,
+            precompile.programs_loaded, precompile.unverified ? ", of another build of wined3d" : "");
 }
 
 static void append_record_data(GLenum type, UINT64 hash, const void *source, size_t size)
@@ -604,7 +632,7 @@ static void append_record_data(GLenum type, UINT64 hash, const void *source, siz
     struct precompile_record record;
     DWORD written;
 
-    if (precompile.file == INVALID_HANDLE_VALUE || !size || size > PRECOMPILE_MAX_SOURCE
+    if (precompile.file == INVALID_HANDLE_VALUE || precompile.unverified || !size || size > PRECOMPILE_MAX_SOURCE
             || precompile.file_size + sizeof(record) + size > PRECOMPILE_MAX_FILE)
         return;
     record.type = type;
@@ -624,6 +652,82 @@ static void append_record_data(GLenum type, UINT64 hash, const void *source, siz
 static void append_record(GLenum type, UINT64 hash, const char *source)
 {
     append_record_data(type, hash, source, strlen(source));
+}
+
+/* Decides about a file of another build of wined3d by the sources asked for so far (see the top of this file), and
+ * writes what this run added to it. Returns whether the file is kept whole. precompile_cs is held. */
+static BOOL precompile_judge(void)
+{
+    unsigned int i, k, count, added = precompile.count - precompile.loaded;
+    BOOL keep = precompile.found * 10 >= precompile.asked * 9;
+    unsigned int first = precompile.loaded, first_program = precompile.programs_loaded;
+    DWORD written;
+
+    TRACE_(d3d_perf)("Shader cache of another build of wined3d: %u of the %u sources asked for are in it; %s.\n",
+            precompile.found, precompile.asked, keep ? "kept" : "only those asked for are kept");
+    precompile.unverified = FALSE;
+    if (!keep)
+    {
+        /* the sources asked for in this run, then the programs whose sources are all among them */
+        for (i = count = 0; i < precompile.count; ++i)
+        {
+            if (i < precompile.loaded && !precompile.entries[i].used)
+                free(precompile.entries[i].source);
+            else
+                precompile.entries[count++] = precompile.entries[i];
+        }
+        precompile.count = count;
+        for (i = count = 0; i < precompile.program_count; ++i)
+        {
+            const struct precompile_program_data *data = &precompile.programs[i].data;
+
+            for (k = 0; k < ARRAY_SIZE(data->shaders); ++k)
+                if (data->shaders[k] && !find_entry(data->shaders[k])) break;
+            if (k == ARRAY_SIZE(data->shaders))
+                precompile.programs[count++] = precompile.programs[i];
+        }
+        precompile.program_count = count;
+        /* everything left was asked for already: nothing is compiled ahead */
+        precompile.loaded = precompile.programs_loaded = 0;
+        first = first_program = 0;
+    }
+
+    if (precompile.file != INVALID_HANDLE_VALUE)
+    {
+        SetFilePointer(precompile.file, 0, NULL, FILE_BEGIN);
+        if (!keep)
+        {
+            /* written from its start, record by record, as a new file is */
+            SetEndOfFile(precompile.file);
+            precompile.file_size = sizeof(precompile.header);
+        }
+        if (WriteFile(precompile.file, &precompile.header, sizeof(precompile.header), &written, NULL)
+                && written == sizeof(precompile.header))
+        {
+            SetFilePointer(precompile.file, precompile.file_size, NULL, FILE_BEGIN);
+        }
+        else
+        {
+            WARN_(d3d)("Failed to write a shader cache header, error %lu.\n", GetLastError());
+            CloseHandle(precompile.file);
+            precompile.file = INVALID_HANDLE_VALUE;
+        }
+    }
+    for (i = first; i < precompile.count; ++i)
+    {
+        if (precompile.entries[i].source)
+            append_record(precompile.entries[i].type, precompile.entries[i].hash, precompile.entries[i].source);
+    }
+    /* the sources this run added are copied only to be written here */
+    for (i = precompile.count - added; i < precompile.count; ++i)
+    {
+        free(precompile.entries[i].source);
+        precompile.entries[i].source = NULL;
+    }
+    for (i = first_program; i < precompile.program_count; ++i)
+        append_record_data(0, precompile.programs[i].hash, &precompile.programs[i].data,
+                sizeof(precompile.programs[i].data));
+    return keep;
 }
 
 /* The index of the entry for "hash", or -1. Called with precompile_cs held. */
@@ -1105,24 +1209,10 @@ void wined3d_shader_precompile_presented(void)
 #endif
 }
 
-/* Called with the device's OpenGL context current, on the thread that compiles its shaders. */
-static void precompile_start(const struct wined3d_gl_info *gl_info)
+/* Called with the device's OpenGL context current, on the thread that compiles its shaders, and precompile_cs held. */
+static void precompile_start_worker(void)
 {
     const struct wined3d_context_gl *context_gl;
-
-    precompile.started = TRUE;
-    precompile.owner = GetCurrentThreadId();
-    if (!precompile_enabled() || !gl_info->p_wglCreateContextAttribsARB)
-    {
-        precompile.disabled = TRUE;
-        return;
-    }
-
-    precompile.gl_info = gl_info;
-    precompile.stop = FALSE;
-    load_cache(gl_info);
-    if (!precompile.loaded)
-        return;
 
     /* wined3d sets its pixel formats with wglSetPixelFormatWINE, which GetPixelFormat() does not report */
     if ((context_gl = wined3d_context_gl_get_current()))
@@ -1149,6 +1239,24 @@ static void precompile_start(const struct wined3d_gl_info *gl_info)
         for (i = 0; i < precompile.loaded; ++i)
             precompile.entries[i].state = PRECOMPILE_DONE;
     }
+}
+
+/* Called with the device's OpenGL context current, on the thread that compiles its shaders, and precompile_cs held. */
+static void precompile_start(const struct wined3d_gl_info *gl_info)
+{
+    precompile.started = TRUE;
+    precompile.owner = GetCurrentThreadId();
+    if (!precompile_enabled() || !gl_info->p_wglCreateContextAttribsARB)
+    {
+        precompile.disabled = TRUE;
+        return;
+    }
+
+    precompile.gl_info = gl_info;
+    precompile.stop = FALSE;
+    load_cache(gl_info);
+    if (precompile.loaded && !precompile.unverified)
+        precompile_start_worker();
 }
 
 /* The shader object to attach for "source": one the worker compiled, in which case "shader" is deleted,
@@ -1183,9 +1291,24 @@ static GLuint wined3d_shader_precompile_take(const struct wined3d_gl_info *gl_in
 
         if (!precompile.disabled)
         {
+            struct precompile_entry *added;
+            char *copy = NULL;
+
             GL_EXTCALL(glGetShaderiv(shader, GL_SHADER_TYPE, &type));
-            if (type && add_entry(hash, type, PRECOMPILE_DONE, NULL))
+            /* written once another build's file is decided about */
+            if (type && precompile.unverified)
+                copy = strdup(source);
+            if (type && (added = add_entry(hash, type, PRECOMPILE_DONE, copy)))
+            {
+                added->used = TRUE;
+                if (precompile.unverified)
+                    ++precompile.asked;
                 append_record(type, hash, source);
+            }
+            else
+            {
+                free(copy);
+            }
         }
     }
     else if (entry->state == PRECOMPILE_READY)
@@ -1205,8 +1328,21 @@ static GLuint wined3d_shader_precompile_take(const struct wined3d_gl_info *gl_in
         entry->dropped = FALSE;
         precompile.use_changed = TRUE;
     }
+    if (entry && !entry->used)
+    {
+        entry->used = TRUE;
+        if (precompile.unverified)
+        {
+            ++precompile.asked;
+            if ((unsigned int)(entry - precompile.entries) < precompile.loaded && entry->source
+                    && !strcmp(entry->source, source))
+                ++precompile.found;
+        }
+    }
     if (!precompile.disabled)
         set_object_hash(id ? id : shader, hash);
+    if (precompile.unverified && precompile.asked >= PRECOMPILE_JUDGE && precompile_judge() && precompile.loaded)
+        precompile_start_worker();
     LeaveCriticalSection(&precompile_cs);
 
     if (id)
@@ -1276,6 +1412,10 @@ static void wined3d_shader_precompile_stop(void)
     }
 
     EnterCriticalSection(&precompile_cs);
+    /* with fewer sources asked for, another build's file stays as it is, and what this run added is not written */
+    if (precompile.unverified && precompile.asked >= min(PRECOMPILE_JUDGE_STOP, precompile.loaded))
+        precompile_judge();
+    precompile.unverified = FALSE;
 #ifndef _WIN64
     save_use_file();
     precompile.use_path[0] = 0;
