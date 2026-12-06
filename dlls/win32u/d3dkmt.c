@@ -878,10 +878,15 @@ NTSTATUS WINAPI NtGdiDdDDIQueryVideoMemoryInfo( D3DKMT_QUERYVIDEOMEMORYINFO *des
     /* FIXME: Wine currently doesn't support linked adapters */
     if (desc->PhysicalAdapterIndex > 0) return STATUS_INVALID_PARAMETER;
 
-    status = NtQueryObject( desc->hProcess ? desc->hProcess : GetCurrentProcess(),
-                            ObjectBasicInformation, &info, sizeof(info), NULL );
-    if (status != STATUS_SUCCESS) return status;
-    if (!(info.GrantedAccess & PROCESS_QUERY_INFORMATION)) return STATUS_ACCESS_DENIED;
+    /* WINESKIN: the pseudo-handle of the current process has every access right, so only another
+     * handle is asked about (a call to the server; games ask for the memory figures thousands of
+     * times a second). */
+    if (desc->hProcess && desc->hProcess != GetCurrentProcess())
+    {
+        status = NtQueryObject( desc->hProcess, ObjectBasicInformation, &info, sizeof(info), NULL );
+        if (status != STATUS_SUCCESS) return status;
+        if (!(info.GrantedAccess & PROCESS_QUERY_INFORMATION)) return STATUS_ACCESS_DENIED;
+    }
 
     if (!(adapter = get_d3dkmt_adapter( desc->hAdapter ))) return STATUS_INVALID_PARAMETER;
 

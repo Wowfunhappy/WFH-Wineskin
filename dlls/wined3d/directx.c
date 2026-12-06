@@ -1066,6 +1066,13 @@ HRESULT CDECL wined3d_adapter_get_video_memory_info(const struct wined3d_adapter
         WARN("Invalid memory segment group %#x.\n", group);
         return E_INVALIDARG;
     }
+    /* WINESKIN: an adapter here has one node. Programs count an adapter's nodes by asking for node
+     * 0, 1, 2... until the call fails. */
+    if (node_idx)
+    {
+        WARN("Invalid node index %u.\n", node_idx);
+        return E_INVALIDARG;
+    }
 
     query_memory_info.hProcess = NULL;
     query_memory_info.hAdapter = adapter->kmt_adapter;
@@ -1088,9 +1095,6 @@ HRESULT CDECL wined3d_adapter_get_video_memory_info(const struct wined3d_adapter
     /* D3DKMTQueryVideoMemoryInfo() failed or has no figures, fallback to fake memory info */
     if (!once++)
         FIXME("Returning fake video memory info.\n");
-
-    if (node_idx)
-        FIXME("Ignoring node index %u.\n", node_idx);
 
     adapter_id.driver_size = 0;
     adapter_id.description_size = 0;
