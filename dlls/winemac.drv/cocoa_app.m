@@ -2922,6 +2922,49 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
  * If the array has exactly 1 element, the cursor is static, not
  * animated.  If frames is NULL or has 0 elements, the cursor is hidden.
  */
+/* WINESKIN: the AppKit cursors without a public declaration that mouse.c names, with the folder of
+ * HIServices' cursor resources that holds the same cursor. AppKit's _moveCursor has no image on 10.9
+ * (its core cursor type is unset) while HIServices has the cursor; a cursor of this table that AppKit
+ * gives without an image is made from that folder: its cursor.pdf, and the hot spot of its info.plist
+ * (hotx, hoty, in points from the top left). Main thread only. */
+static NSCursor* system_cursor(SEL sel)
+{
+    static const struct { NSString* name; NSString* folder; } resources[] =
+    {
+        { @"_moveCursor", @"move" },
+        { @"_helpCursor", @"help" },
+        { @"_windowResizeNorthWestSouthEastCursor", @"resizenorthwestsoutheast" },
+        { @"_windowResizeNorthEastSouthWestCursor", @"resizenortheastsouthwest" },
+    };
+    static NSMutableDictionary* made;
+    NSCursor* cursor = [NSCursor performSelector:sel];
+    NSString* name = NSStringFromSelector(sel);
+    NSString* dir;
+    NSDictionary* info;
+    NSImage* image;
+    unsigned int i;
+
+    if (cursor && [[cursor image] size].width > 0) return cursor;
+    for (i = 0; i < sizeof(resources) / sizeof(resources[0]); i++)
+        if ([name isEqualToString:resources[i].name]) break;
+    if (i == sizeof(resources) / sizeof(resources[0])) return cursor;
+    if ([made objectForKey:name]) return [made objectForKey:name];
+
+    dir = [[[NSBundle bundleWithIdentifier:@"com.apple.HIServices"] resourcePath]
+           stringByAppendingPathComponent:[@"cursors" stringByAppendingPathComponent:resources[i].folder]];
+    image = [[[NSImage alloc] initWithContentsOfFile:[dir stringByAppendingPathComponent:@"cursor.pdf"]] autorelease];
+    info = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"info.plist"]];
+    if (!image || [image size].width <= 0 || ![info objectForKey:@"hotx"] || ![info objectForKey:@"hoty"])
+        return [NSCursor arrowCursor];
+
+    cursor = [[[NSCursor alloc] initWithImage:image
+                                      hotSpot:NSMakePoint([[info objectForKey:@"hotx"] doubleValue],
+                                                          [[info objectForKey:@"hoty"] doubleValue])] autorelease];
+    if (!made) made = [[NSMutableDictionary alloc] init];
+    [made setObject:cursor forKey:name];
+    return cursor;
+}
+
 void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
 {
     SEL sel;
@@ -2935,7 +2978,7 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
         OnMainThreadAsync(^{
             WineApplicationController* controller = [WineApplicationController sharedController];
             [controller setCursorWithFrames:nil];
-            controller.cursor = [NSCursor performSelector:sel];
+            controller.cursor = system_cursor(sel);
             [controller unhideCursor];
         });
     }
