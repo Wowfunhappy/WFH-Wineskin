@@ -167,7 +167,7 @@ struct cl_device_context
 struct cl_kernel
 {
     struct cl_device_context *ctx;
-    cl_program program;
+    cl_program program; /* NULL while its build in build_context() goes on in the background */
     cl_kernel kernel; /* NULL until a build in the background has finished */
     struct cl_build_job *job; /* that build */
     unsigned int group_threads;
@@ -904,45 +904,36 @@ static NTSTATUS cl_init(void *args)
  * minutes over a large kernel and then fail: NVIDIA's on 10.9 says "Error
  * getting function data from server" after two, Intel's for HD Graphics 5000
  * gives up after 14 s on a kernel of 256 inlined format decodes
- * (~/WineskinTests/probe-air). The command stream waits for a build at most
+ * (~/WineskinTests/probe-air). A build holds up every other call on its
+ * OpenCL context until it ends (~/WineskinTests/clrec/clstall.c: a kernel
+ * launch on another thread waited ~35 ms on average), so a kernel's source is
+ * built in the device's context for builds (build_context()), and its program
+ * is made in the context that shares OpenGL's objects from the binary of that
+ * build (program_from_binary()). The command stream waits for a build at most
  * WINESKIN_CL_BUILD_WAIT seconds (10 by default; 0 waits for every build to
- * end). A build still running then goes on in the background, and the
- * kernel's dispatches do nothing until it has finished. The driver's compile
- * server keeps finished builds by source, so a later run has them at once. */
+ * end). A build still running then goes on in the background, holding up no
+ * other dispatch, and the kernel's dispatches do nothing until it has
+ * finished. The driver's compile server keeps finished builds by source, so a
+ * later run has them at once. */
 struct cl_build_job
 {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
-    cl_program program; /* a reference of the job's own */
     cl_device_id device;
+    /* With "context", a build of "source" in that context; the thread keeps the built program's binary and the
+     * build log, and releases the program. */
+    cl_context context;
+    char *source;
+    unsigned char *binary;
+    size_t binary_size;
+    char *log;
+    /* Without "context", a build of "program", in the context that shares OpenGL's objects; a reference of the
+     * job's own. */
+    cl_program program;
     cl_int err;
     BOOL done;
     BOOL abandoned; /* the kernel was released first; the thread frees the job */
 };
-
-static void build_job_free(struct cl_build_job *job)
-{
-    clReleaseProgram(job->program);
-    pthread_cond_destroy(&job->cond);
-    pthread_mutex_destroy(&job->mutex);
-    free(job);
-}
-
-static void *build_thread(void *arg)
-{
-    struct cl_build_job *job = arg;
-    BOOL abandoned;
-
-    job->err = clBuildProgram(job->program, 1, &job->device, cl_build_options, NULL, NULL);
-    pthread_mutex_lock(&job->mutex);
-    job->done = TRUE;
-    abandoned = job->abandoned;
-    pthread_cond_broadcast(&job->cond);
-    pthread_mutex_unlock(&job->mutex);
-    if (abandoned)
-        build_job_free(job);
-    return NULL;
-}
 
 /* The seconds a build is waited for, WINESKIN_CL_BUILD_WAIT; 0 for as long as it takes. */
 static double build_wait(void)
@@ -1003,18 +994,103 @@ static cl_program create_program(cl_context context, const char *source, cl_int 
     return program;
 }
 
+/* The binary of a built program (CL_PROGRAM_BINARIES, ~3 KB), which the caller frees; FALSE if there is none. */
+static BOOL program_binary(cl_program program, unsigned char **binary, size_t *size)
+{
+    *binary = NULL;
+    if (!clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizeof(*size), size, NULL) && *size
+            && (*binary = malloc(*size))
+            && clGetProgramInfo(program, CL_PROGRAM_BINARIES, sizeof(*binary), binary, NULL))
+    {
+        free(*binary);
+        *binary = NULL;
+    }
+    if (!*binary)
+        *size = 0;
+    return !!*binary;
+}
+
+/* The build log of "program", or NULL; the caller frees it. Build threads call it: it makes no debug output, which
+ * needs a Windows thread. */
+static char *build_log(cl_program program, cl_device_id device)
+{
+    size_t size;
+    char *log;
+
+    if (clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &size) || size <= 1
+            || !(log = malloc(size + 1)))
+        return NULL;
+    if (clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, size, log, NULL))
+    {
+        free(log);
+        return NULL;
+    }
+    log[size] = 0;
+    return log;
+}
+
+/* WINESKIN: an OpenCL context for kernel builds on each device, made at the first build for it and kept for the
+ * process. unix_cl_build and the thread that builds kernels ahead (unix_cl_prebuild) build sources there, and make
+ * their programs in the context that shares OpenGL's objects from the binaries, since a build holds up every other
+ * call on its context (~/WineskinTests/clrec/clstall.c); builds on several threads take as long as one after another
+ * (clrec/clpar2.c), so one context serves them all. A context that can't be made is not tried again. Called with
+ * cl_mutex held. */
+struct cl_build_context
+{
+    struct cl_build_context *next;
+    cl_device_id device;
+    cl_context context; /* NULL if it can't be made */
+};
+
+static struct cl_build_context *cl_build_contexts;
+
+static cl_context build_context(cl_device_id device)
+{
+    struct cl_build_context *bc;
+    cl_int err;
+
+    for (bc = cl_build_contexts; bc; bc = bc->next)
+    {
+        if (bc->device == device)
+            return bc->context;
+    }
+    if (!(bc = calloc(1, sizeof(*bc))))
+        return NULL;
+    if (!(bc->context = clCreateContext(NULL, 1, &device, NULL, NULL, &err)))
+        ERR("Failed to create an OpenCL context for building kernels, error %d.\n", err);
+    bc->device = device;
+    bc->next = cl_build_contexts;
+    cl_build_contexts = bc;
+    return bc->context;
+}
+
+/* The program of "binary", which a build in build_context() gave, made in "ctx"'s context and built there; NULL if
+ * that fails. A build in a context without OpenGL sharing gives byte for byte the binary a build in the shared one
+ * gives (~/WineskinTests/clrec/clbincmp.c), and this takes ~0.06 ms with clCreateKernel (clrec/clbin2.c, GeForce
+ * GTX TITAN Black). Called with cl_mutex held. */
+static cl_program program_from_binary(struct cl_device_context *ctx, const unsigned char *binary, size_t size)
+{
+    cl_int status = 0, err = 0;
+    cl_program program;
+
+    if ((program = clCreateProgramWithBinary(ctx->context, 1, &ctx->device, &size, &binary, &status, &err))
+            && !status && !(err = clBuildProgram(program, 1, &ctx->device, cl_build_options, NULL, NULL)))
+        return program;
+    WARN("Failed to make a program from a binary, error %d, status %d.\n", err, status);
+    if (program)
+        clReleaseProgram(program);
+    return NULL;
+}
+
 /* WINESKIN: kernels built ahead of their first use (unix_cl_prebuild): the sources of a program's earlier
- * runs (cl_precompile.h), built one after another on a thread of their own. A build holds up every other call
- * on its OpenCL context until it ends (a kernel launch on another thread waited ~35 ms on average,
- * ~/WineskinTests/clrec/clstall.c), so the thread builds in an OpenCL context of its own on the same device,
- * which holds up nothing, and keeps each program's binary (CL_PROGRAM_BINARIES, ~3 KB) with its source.
- * unix_cl_build, given the same source byte for byte, makes its program from that binary in the context
- * that shares OpenGL's objects (~/WineskinTests/clrec/clbin2.c, GeForce GTX TITAN Black: 0.06 ms, against
- * 51 ms for a cold build of a 33 KB kernel and 0.52 ms for one the driver's compile server still has). Builds on
- * several threads take as long as one after another, in one context or in a context each
- * (~/WineskinTests/clbin/clpar.c, clrec/clpar2.c), so the thread waits while unix_cl_build builds a kernel
- * itself, and unix_cl_build waits while the thread builds the source it is asked for. The thread makes no
- * OpenGL calls. */
+ * runs (cl_precompile.h), built one after another on a thread of their own, in the device's context for
+ * builds (build_context()), which holds up no dispatch. The thread keeps each program's binary with its
+ * source. unix_cl_build, given the same source byte for byte, makes its program from that binary in the
+ * context that shares OpenGL's objects (program_from_binary(): 0.06 ms, against 51 ms for a cold build of a
+ * 33 KB kernel and 0.52 ms for one the driver's compile server still has). Builds on several threads take as
+ * long as one after another, in one context or in a context each (~/WineskinTests/clbin/clpar.c,
+ * clrec/clpar2.c), so the thread waits while unix_cl_build builds a kernel itself, and unix_cl_build waits
+ * while the thread builds the source it is asked for. The thread makes no OpenGL calls. */
 enum prebuild_state
 {
     PREBUILD_PENDING,
@@ -1028,7 +1104,7 @@ struct cl_prebuild
 {
     struct cl_prebuild *next;
     UINT64 group;
-    cl_context context;             /* of its own */
+    cl_context context;             /* build_context()'s */
     cl_device_id device;
     char **sources;                 /* NULL once asked for, or built without a binary */
     unsigned char **binaries;       /* of the sources built, until asked for */
@@ -1067,8 +1143,6 @@ static void prebuild_release(struct cl_prebuild *pb)
     free(pb->binary_sizes);
     free(pb->hashes);
     free(pb->states);
-    if (pb->context)
-        clReleaseContext(pb->context);
     free(pb);
 }
 
@@ -1098,14 +1172,8 @@ static void *prebuild_thread(void *arg)
 
         if ((program = create_program(pb->context, source, &err)))
         {
-            if (!(err = clBuildProgram(program, 1, &pb->device, cl_build_options, NULL, NULL))
-                    && !clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizeof(size), &size, NULL) && size
-                    && (binary = malloc(size))
-                    && clGetProgramInfo(program, CL_PROGRAM_BINARIES, sizeof(binary), &binary, NULL))
-            {
-                free(binary);
-                binary = NULL;
-            }
+            if (!(err = clBuildProgram(program, 1, &pb->device, cl_build_options, NULL, NULL)))
+                program_binary(program, &binary, &size);
             clReleaseProgram(program);
         }
 
@@ -1248,7 +1316,6 @@ static NTSTATUS cl_prebuild(void *args)
     struct cl_prebuild *pb;
     pthread_attr_t attr;
     pthread_t thread;
-    cl_int err;
     int ret;
 
     if (!params->count)
@@ -1280,16 +1347,18 @@ static NTSTATUS cl_prebuild(void *args)
 
     pthread_mutex_lock(&cl_mutex);
     if ((ctx = get_device_context()))
+    {
         pb->device = ctx->device;
+        pb->context = build_context(ctx->device);
+    }
     pthread_mutex_unlock(&cl_mutex);
     if (!ctx)
     {
         prebuild_release(pb);
         return STATUS_NOT_SUPPORTED;
     }
-    if (!(pb->context = clCreateContext(NULL, 1, &pb->device, NULL, NULL, &err)))
+    if (!pb->context)
     {
-        ERR("Failed to create an OpenCL context for building kernels ahead, error %d.\n", err);
         prebuild_release(pb);
         return STATUS_UNSUCCESSFUL;
     }
@@ -1350,41 +1419,97 @@ static NTSTATUS cl_prebuild_stop(void *args)
     return STATUS_SUCCESS;
 }
 
-/* Builds "program", waiting for the build at most WINESKIN_CL_BUILD_WAIT
- * seconds. Returns NULL with the build's result in *err when the build has
- * ended, or the job of a build still running. Called with cl_mutex held,
- * which is released while the build runs. */
-static struct cl_build_job *build_program(cl_program program, cl_device_id device, cl_int *err)
+static void build_job_free(struct cl_build_job *job)
 {
-    double wait = build_wait();
+    if (job->program)
+        clReleaseProgram(job->program);
+    free(job->source);
+    free(job->binary);
+    free(job->log);
+    pthread_cond_destroy(&job->cond);
+    pthread_mutex_destroy(&job->mutex);
+    free(job);
+}
+
+static void *build_thread(void *arg)
+{
+    struct cl_build_job *job = arg;
+    cl_program program;
+    BOOL abandoned;
+
+    if (!job->context)
+    {
+        job->err = clBuildProgram(job->program, 1, &job->device, cl_build_options, NULL, NULL);
+    }
+    else if ((program = create_program(job->context, job->source, &job->err)))
+    {
+        job->err = clBuildProgram(program, 1, &job->device, cl_build_options, NULL, NULL);
+        job->log = build_log(program, job->device);
+        if (!job->err)
+            program_binary(program, &job->binary, &job->binary_size);
+        clReleaseProgram(program);
+    }
+    pthread_mutex_lock(&job->mutex);
+    job->done = TRUE;
+    abandoned = job->abandoned;
+    pthread_cond_broadcast(&job->cond);
+    pthread_mutex_unlock(&job->mutex);
+    if (abandoned)
+        build_job_free(job);
+    return NULL;
+}
+
+/* Starts a build on a thread of its own: of "program", or, given "context", of "source" in that context. A build
+ * whose thread can't be started runs here. NULL if out of memory. */
+static struct cl_build_job *build_job_start(cl_device_id device, cl_program program, cl_context context,
+        const char *source)
+{
     struct cl_build_job *job;
-    struct timespec deadline;
     pthread_attr_t attr;
     pthread_t thread;
-    BOOL done;
+    int ret;
 
     if (!(job = calloc(1, sizeof(*job))))
+        return NULL;
+    if (context && !(job->source = strdup(source)))
     {
-        *err = clBuildProgram(program, 1, &device, cl_build_options, NULL, NULL);
+        free(job);
         return NULL;
     }
     pthread_mutex_init(&job->mutex, NULL);
     pthread_cond_init(&job->cond, NULL);
-    clRetainProgram(program);
-    job->program = program;
     job->device = device;
+    job->context = context;
+    if ((job->program = program))
+        clRetainProgram(program);
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     /* The drivers' compilers recurse deeply over large kernels. */
     pthread_attr_setstacksize(&attr, 16 << 20);
-    if (pthread_create(&thread, &attr, build_thread, job))
-    {
-        pthread_attr_destroy(&attr);
-        build_job_free(job);
-        *err = clBuildProgram(program, 1, &device, cl_build_options, NULL, NULL);
-        return NULL;
-    }
+    ret = pthread_create(&thread, &attr, build_thread, job);
     pthread_attr_destroy(&attr);
+    if (ret)
+        build_thread(job);
+    return job;
+}
+
+static BOOL build_job_done(struct cl_build_job *job)
+{
+    BOOL done;
+
+    pthread_mutex_lock(&job->mutex);
+    done = job->done;
+    pthread_mutex_unlock(&job->mutex);
+    return done;
+}
+
+/* Waits for "job" at most WINESKIN_CL_BUILD_WAIT seconds; whether it has ended. Called with cl_mutex held, which is
+ * released while it waits. */
+static BOOL build_job_wait(struct cl_build_job *job)
+{
+    double wait = build_wait();
+    struct timespec deadline;
+    BOOL done;
 
     pthread_mutex_unlock(&cl_mutex);
     deadline = deadline_after(wait);
@@ -1401,49 +1526,137 @@ static struct cl_build_job *build_program(cl_program program, cl_device_id devic
     pthread_mutex_lock(&cl_mutex);
 
     if (!done)
-    {
         WARN("A kernel build has taken %g s; the kernel's dispatches do nothing until it has finished.\n", wait);
-        return job;
+    return done;
+}
+
+/* Lets go of "job": frees it if it has ended, or leaves that to its thread. */
+static void build_job_abandon(struct cl_build_job *job)
+{
+    BOOL done;
+
+    pthread_mutex_lock(&job->mutex);
+    done = job->done;
+    job->abandoned = !done;
+    pthread_mutex_unlock(&job->mutex);
+    if (done)
+        build_job_free(job);
+}
+
+static void print_log(const char *log, cl_int err)
+{
+    const char *line, *end;
+
+    if (!log)
+    {
+        if (err)
+            ERR("Failed to build an OpenCL kernel, error %d.\n", err);
+        return;
     }
-    *err = job->err;
-    build_job_free(job);
-    return NULL;
+    if (err)
+        ERR("Failed to build an OpenCL kernel, error %d:\n", err);
+    if (!err && !TRACE_ON(d3d_cl))
+        return;
+    /* A line at a time: Wine's debug output takes a few hundred bytes per call. */
+    for (line = log; *line; line = *end ? end + 1 : end)
+    {
+        if (!(end = strchr(line, '\n')))
+            end = line + strlen(line);
+        if (err)
+            ERR("    %.*s\n", (int)min(end - line, 400), line);
+        else
+            TRACE("    %.*s\n", (int)min(end - line, 400), line);
+    }
 }
 
 static void print_build_log(cl_program program, cl_device_id device, cl_int err)
 {
-    size_t log_size;
-    char *log;
+    char *log = build_log(program, device);
 
-    if (!clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size)
-            && log_size > 1 && (log = malloc(log_size + 1)))
-    {
-        clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, log_size, log, NULL);
-        log[log_size] = 0;
-        if (err)
-            ERR("Failed to build an OpenCL kernel, error %d:\n", err);
-        if (err || TRACE_ON(d3d_cl))
-        {
-            char *line = log, *end;
+    print_log(log, err);
+    free(log);
+}
 
-            /* A line at a time: Wine's debug output takes a few hundred bytes per call. */
-            while (*line)
-            {
-                if (!(end = strchr(line, '\n')))
-                    end = line + strlen(line);
-                if (err)
-                    ERR("    %.*s\n", (int)min(end - line, 400), line);
-                else
-                    TRACE("    %.*s\n", (int)min(end - line, 400), line);
-                line = *end ? end + 1 : end;
-            }
-        }
-        free(log);
-    }
-    else if (err)
+/* After a build in build_context() has ended: prints its log, and makes its program in "ctx"'s context from the
+ * binary. FALSE, with no program, if the source is to be built in "ctx"'s context instead: on every failure but the
+ * compiler's (CL_BUILD_PROGRAM_FAILURE), which a build in any context of the device meets, the same compiler building
+ * the same source with the same options. Called with cl_mutex held. */
+static BOOL build_job_finish(struct cl_device_context *ctx, struct cl_build_job *job, cl_program *program,
+        cl_int *err)
+{
+    *program = NULL;
+    if ((*err = job->err) == CL_BUILD_PROGRAM_FAILURE)
     {
-        ERR("Failed to build an OpenCL kernel, error %d.\n", err);
+        print_log(job->log, job->err);
+        return TRUE;
     }
+    if (!job->err && job->binary)
+    {
+        print_log(job->log, 0);
+        if ((*program = program_from_binary(ctx, job->binary, job->binary_size)))
+            return TRUE;
+    }
+    WARN("A kernel build in the context for builds gave no program, error %d; building it in the shared context.\n",
+            job->err);
+    return FALSE;
+}
+
+/* Builds "source" in "ctx"'s context, waiting for the build at most WINESKIN_CL_BUILD_WAIT seconds if "wait".
+ * Returns NULL when the build has ended, with the program, or with no program and the error, or the job of a build
+ * still running, with its program. Called with cl_mutex held, which is released while it waits. */
+static struct cl_build_job *build_shared(struct cl_device_context *ctx, const char *source, BOOL wait,
+        cl_program *program, cl_int *err)
+{
+    struct cl_build_job *job;
+
+    if (!(*program = create_program(ctx->context, source, err)))
+    {
+        ERR("Failed to create an OpenCL program, error %d.\n", *err);
+        return NULL;
+    }
+    if (!(job = build_job_start(ctx->device, *program, NULL, NULL)))
+    {
+        *err = clBuildProgram(*program, 1, &ctx->device, cl_build_options, NULL, NULL);
+    }
+    else
+    {
+        if (!build_job_done(job) && (!wait || !build_job_wait(job)))
+            return job;
+        *err = job->err;
+        build_job_free(job);
+    }
+    print_build_log(*program, ctx->device, *err);
+    if (*err)
+    {
+        clReleaseProgram(*program);
+        *program = NULL;
+    }
+    return NULL;
+}
+
+/* Builds "source" for "ctx": in build_context(), the program then made in "ctx"'s context from the binary, or, if
+ * that fails (build_job_finish()), in "ctx"'s context. Waits for the build at most WINESKIN_CL_BUILD_WAIT seconds:
+ * returns NULL when it has ended, with the program, or with no program and the error, or the job of a build still
+ * running, with no program for a build in build_context(). Called with cl_mutex held, which is released while it
+ * waits. */
+static struct cl_build_job *build_source(struct cl_device_context *ctx, const char *source, cl_program *program,
+        cl_int *err)
+{
+    struct cl_build_job *job;
+    cl_context context;
+    BOOL finished;
+
+    *program = NULL;
+    if ((context = build_context(ctx->device)) && (job = build_job_start(ctx->device, NULL, context, source)))
+    {
+        if (!build_job_done(job) && !build_job_wait(job))
+            return job;
+        finished = build_job_finish(ctx, job, program, err);
+        build_job_free(job);
+        if (finished)
+            return NULL;
+    }
+    return build_shared(ctx, source, TRUE, program, err);
 }
 
 /* Makes the kernel of a built program; false if it has none, or a work
@@ -1467,22 +1680,26 @@ static BOOL create_kernel(struct cl_kernel *kernel, size_t *wg)
 static BOOL kernel_ready(struct cl_kernel *kernel)
 {
     struct cl_build_job *job = kernel->job;
+    cl_int err;
     size_t wg;
-    BOOL done;
 
     if (kernel->kernel)
         return TRUE;
-    if (!job)
-        return FALSE;
-    pthread_mutex_lock(&job->mutex);
-    done = job->done;
-    pthread_mutex_unlock(&job->mutex);
-    if (!done)
+    if (!job || !build_job_done(job))
         return FALSE;
 
     kernel->job = NULL;
-    print_build_log(kernel->program, kernel->ctx->device, job->err);
-    if (!job->err && create_kernel(kernel, &wg))
+    if (!job->context)
+    {
+        err = job->err;
+        print_build_log(kernel->program, kernel->ctx->device, err);
+    }
+    else if (!build_job_finish(kernel->ctx, job, &kernel->program, &err))
+        kernel->job = build_shared(kernel->ctx, job->source, FALSE, &kernel->program, &err);
+    build_job_free(job);
+    if (kernel->job)
+        return FALSE;
+    if (!err && kernel->program && create_kernel(kernel, &wg))
     {
         if (wg >= kernel->group_threads)
         {
@@ -1496,7 +1713,6 @@ static BOOL kernel_ready(struct cl_kernel *kernel)
             kernel->kernel = NULL;
         }
     }
-    build_job_free(job);
     return !!kernel->kernel;
 }
 
@@ -1510,7 +1726,6 @@ static NTSTATUS cl_build(void *args)
     struct cl_kernel *kernel;
     unsigned char *binary;
     size_t wg, binary_size;
-    BOOL from_binary = FALSE;
     unsigned int number;
     cl_int err = 0;
 
@@ -1525,48 +1740,18 @@ static NTSTATUS cl_build(void *args)
         return STATUS_NOT_SUPPORTED;
     }
 
-    if (binary)
-    {
-        cl_int status = 0;
-
-        /* the program the thread built of this source, made again in this context */
-        if ((program = clCreateProgramWithBinary(ctx->context, 1, &ctx->device, &binary_size,
-                (const unsigned char **)&binary, &status, &err)) && status)
-        {
-            clReleaseProgram(program);
-            program = NULL;
-        }
-        free(binary);
-        if (!(from_binary = !!program))
-            WARN("Failed to make a program from a binary built ahead, error %d, status %d.\n", err, status);
-    }
-    if (!program && !(program = create_program(ctx->context, source, &err)))
-    {
-        pthread_mutex_unlock(&cl_mutex);
-        ERR("Failed to create an OpenCL program, error %d.\n", err);
-        return STATUS_UNSUCCESSFUL;
-    }
+    /* the program the thread built of this source, made again in this context */
+    if (binary && !(program = program_from_binary(ctx, binary, binary_size)))
+        WARN("Failed to make a program from a binary built ahead; building its source.\n");
+    free(binary);
 
     number = cl_kernel_count++;
     if (cl_prof > 0)
         fprintf(stderr, "CLPROF kernel %u is %.*s\n", number, (int)strcspn(source, "\n"), source);
-    if (from_binary)
-        job = build_program(program, ctx->device, &err);
-    if (!from_binary || (!job && err))
+    if (!program)
     {
-        if (from_binary)
-        {
-            WARN("Failed to build a binary built ahead, error %d; building its source.\n", err);
-            clReleaseProgram(program);
-            if (!(program = create_program(ctx->context, source, &err)))
-            {
-                pthread_mutex_unlock(&cl_mutex);
-                ERR("Failed to create an OpenCL program, error %d.\n", err);
-                return STATUS_UNSUCCESSFUL;
-            }
-        }
         prebuild_foreground(1);
-        job = build_program(program, ctx->device, &err);
+        job = build_source(ctx, source, &program, &err);
         prebuild_foreground(-1);
     }
     {
@@ -1588,11 +1773,8 @@ static NTSTATUS cl_build(void *args)
             }
         }
     }
-    if (!job)
-        print_build_log(program, ctx->device, err);
-    if (err)
+    if (!program && !job)
     {
-        clReleaseProgram(program);
         pthread_mutex_unlock(&cl_mutex);
         return STATUS_UNSUCCESSFUL;
     }
@@ -1600,17 +1782,9 @@ static NTSTATUS cl_build(void *args)
     if (!(kernel = calloc(1, sizeof(*kernel))))
     {
         if (job)
-        {
-            BOOL done;
-
-            pthread_mutex_lock(&job->mutex);
-            done = job->done;
-            job->abandoned = !done;
-            pthread_mutex_unlock(&job->mutex);
-            if (done)
-                build_job_free(job);
-        }
-        clReleaseProgram(program);
+            build_job_abandon(job);
+        if (program)
+            clReleaseProgram(program);
         pthread_mutex_unlock(&cl_mutex);
         return STATUS_NO_MEMORY;
     }
@@ -1644,26 +1818,17 @@ static NTSTATUS cl_release_kernel(void *args)
 {
     const struct wined3d_cl_release_kernel_params *params = args;
     struct cl_kernel *kernel = (struct cl_kernel *)(ULONG_PTR)params->kernel;
-    struct cl_build_job *job;
 
     if (!kernel)
         return STATUS_SUCCESS;
     pthread_mutex_lock(&cl_mutex);
     batch_flush_users(kernel->ctx, NULL, kernel); /* WINESKIN */
-    if ((job = kernel->job))
-    {
-        BOOL done;
-
-        pthread_mutex_lock(&job->mutex);
-        done = job->done;
-        job->abandoned = !done;
-        pthread_mutex_unlock(&job->mutex);
-        if (done)
-            build_job_free(job);
-    }
+    if (kernel->job)
+        build_job_abandon(kernel->job);
     if (kernel->kernel)
         clReleaseKernel(kernel->kernel);
-    clReleaseProgram(kernel->program);
+    if (kernel->program)
+        clReleaseProgram(kernel->program);
     cl_context_release(kernel->ctx);
     pthread_mutex_unlock(&cl_mutex);
     free(kernel);
