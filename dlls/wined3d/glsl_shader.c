@@ -5320,8 +5320,12 @@ static void PRINTF_ATTR(9, 10) shader_glsl_gen_sample_code(const struct wined3d_
         shader_glsl_color_correction(ins, fixup);
 }
 
-static void shader_glsl_fixup_position(struct wined3d_string_buffer *buffer, BOOL use_viewport_index)
+static void shader_glsl_fixup_position(struct wined3d_string_buffer *buffer, BOOL use_viewport_index, BOOL frag_z)
 {
+    /* WINESKIN: the clip-space depth for a pixel shader that reads its position (wined3d_shader_frag_z()). */
+    if (frag_z)
+        shader_addline(buffer, "wined3d_frag_z = gl_Position.z;\n");
+
     /* Write the final position.
      *
      * OpenGL coordinates specify the center of the pixel while D3D coords
@@ -7292,7 +7296,7 @@ static void shader_glsl_emit(const struct wined3d_shader_instruction *ins)
 
     shader_addline(ins->ctx->buffer, "setup_gs_output(gs_out);\n");
     if (!priv->gl_info->supported[ARB_CLIP_CONTROL])
-        shader_glsl_fixup_position(ins->ctx->buffer, reg_maps->viewport_array);
+        shader_glsl_fixup_position(ins->ctx->buffer, reg_maps->viewport_array, priv->cur_gs_args && priv->cur_gs_args->frag_z);
 
     /* WINESKIN: upstream's emit:
     shader_addline(ins->ctx->buffer, "EmitVertex();\n"); */
@@ -8000,7 +8004,7 @@ static void shader_glsl_nvfp_write_mask(char *out, uint32_t mask)
  * system values are the program's own bindings. The carrier reads the same
  * sources ("keep"). Returns false for an input the prologue doesn't form. */
 static bool shader_glsl_nvfp_inputs(const struct wined3d_gl_info *gl_info, const struct wined3d_shader *shader,
-        const struct ps_compile_args *args, uint32_t input_mask,
+        const struct ps_compile_args *args, uint32_t input_mask, BOOL frag_z,
         struct wined3d_string_buffer *prologue, struct wined3d_string_buffer *keep)
 {
     const struct wined3d_shader_signature *signature = &shader->input_signature;
@@ -8026,6 +8030,14 @@ static bool shader_glsl_nvfp_inputs(const struct wined3d_gl_info *gl_info, const
                 if (shader->u.ps.sample_position && gl_info->supported[ARB_SAMPLE_SHADING])
                     return false;
                 shader_addline(prologue, "MOV.F NVI%u%s, fragment.position;\n", r, mask);
+                /* WINESKIN: the depth from the clip-space depth over w, see wined3d_shader_frag_z(); the
+                 * carrier tags wined3d_frag_z as varying 31 (the inputs are 0 to 30). */
+                if (frag_z && (e->mask & WINED3DSP_WRITEMASK_2))
+                {
+                    shader_addline(prologue, "MUL.F NVI%u.z, @NVFPVARC31@, fragment.position.w;\n", r);
+                    shader_addline(keep, "nvfp_keep.x ^= floatBitsToUint(wined3d_frag_z) * 0x%08xu;\n",
+                            0x7a5e0001u | (31u << 8));
+                }
                 if (e->mask & WINED3DSP_WRITEMASK_3)
                     shader_addline(prologue, "RCP.F NVI%u.w, fragment.position.w;\n", r);
                 /* WINESKIN: the position has the depth bias too (shader_glsl_nvfp_translate()). */
@@ -8435,7 +8447,7 @@ static char *shader_glsl_nvfp_replace(const char *text, const char *token, const
  * query's counter, as the carrier does (ps_compile_args.nvfp_query). */
 static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d_gl_info *gl_info,
         const struct wined3d_shader *shader, const struct ps_compile_args *args, unsigned int loc, bool query,
-        struct wined3d_string_buffer *keep)
+        BOOL frag_z, struct wined3d_string_buffer *keep)
 {
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
     struct wined3d_string_buffer body, prologue, tail;
@@ -8535,7 +8547,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
                 "ADD.F NVDB.w, fragment.position.z, NVDB.x;\nMAX.F NVDB.w, NVDB.w, NVDB.y;\n"
                 "MIN.F result.depth.z, NVDB.w, NVDB.z;\n");
     }
-    if (!shader_glsl_nvfp_inputs(gl_info, shader, args, program->uses.input_mask, &prologue, keep))
+    if (!shader_glsl_nvfp_inputs(gl_info, shader, args, program->uses.input_mask, frag_z, &prologue, keep))
     {
         TRACE_(d3d_nvfp)("pixel shader %p: an input the translation doesn't form.\n", shader);
         goto done;
@@ -8605,13 +8617,16 @@ done:
  * adjusted by pos_fixup ("fixup") and zero for the varyings before
  * "input_count" the shader doesn't write; the varyings of the registers before
  * "input_count", as @NVFPOUT<register>@ (nv_fastpath.c,
- * nvfp_resolve_output()); and with "point_size" a point size of 1. The
+ * nvfp_resolve_output()); and with "point_size" a point size of 1. With
+ * "frag_z" the position's clip-space depth also goes to wined3d_frag_z
+ * (wined3d_shader_frag_z(), shader_glsl_fixup_position()), @NVFPOUTC31@:
+ * the varyings are registers 0 to 30. The
  * position's temporary goes to "prologue", what the carrier reads to "keep".
  * Returns false for an output the translation doesn't form: a system value
  * other than the position (and a geometry shader's primitive id, a varying). */
 static bool shader_glsl_nvfp_output_epilogue(const struct wined3d_gl_info *gl_info,
         const struct wined3d_shader *shader, BOOL rasterizer_setup, unsigned int input_count, BOOL point_size,
-        BOOL fixup, struct wined3d_string_buffer *epilogue, struct wined3d_string_buffer *prologue,
+        BOOL fixup, BOOL frag_z, struct wined3d_string_buffer *epilogue, struct wined3d_string_buffer *prologue,
         struct wined3d_string_buffer *keep)
 {
     const struct wined3d_shader_signature *output_signature = &shader->output_signature;
@@ -8656,8 +8671,12 @@ static bool shader_glsl_nvfp_output_epilogue(const struct wined3d_gl_info *gl_in
     }
     if (point_size)
         shader_addline(epilogue, "MOV.F result.pointsize.x, {1, 0, 0, 0}.x;\n");
+    if (frag_z && input_count >= 32)
+        return false;
     if (position)
     {
+        if (frag_z)
+            shader_addline(epilogue, "MOV.F @NVFPOUTC31@, NVP.z;\n");
         if (fixup)
         {
             shader_addline(epilogue, "MUL.F NVP.y, NVP.y, @NVFPUNI:pos_fixup@.y;\n");
@@ -8677,7 +8696,7 @@ static bool shader_glsl_nvfp_output_epilogue(const struct wined3d_gl_info *gl_in
  * assembler hook finds the body by. A geometry shader's branch emits the
  * vertex, which keeps the writes in its program. */
 static void shader_glsl_nvfp_carrier_branch(struct wined3d_string_buffer *keep, const struct glsl_nvfp_program *program,
-        BOOL rasterizer_setup, unsigned int input_count)
+        BOOL rasterizer_setup, unsigned int input_count, BOOL frag_z)
 {
     uint64_t views = program->uses.uav_mask;
     unsigned int i, first = wined3d_bit_scan64(&views);
@@ -8687,6 +8706,8 @@ static void shader_glsl_nvfp_carrier_branch(struct wined3d_string_buffer *keep, 
     for (i = 0; i < input_count; ++i)
         shader_addline(keep, rasterizer_setup ? "    shader_out.reg%u = uintBitsToFloat(nvfp_keep * 0x%08xu);\n"
                 : "    shader_out.reg[%u] = uintBitsToFloat(nvfp_keep * 0x%08xu);\n", i, NVFP_GLSL_OUT_TAG(i));
+    if (frag_z) /* shader_glsl_nvfp_output_epilogue() */
+        shader_addline(keep, "    wined3d_frag_z = uintBitsToFloat(nvfp_keep.x * 0x%08xu);\n", NVFP_GLSL_OUT_TAG(31));
     shader_addline(keep, "    gl_Position = uintBitsToFloat(nvfp_keep * uvec4(0x%08xu, nvfp_id, 0x%08xu, nvfp_id));\n",
             NVFP_GLSL_MAGIC | NVFP_GLSL_FULLBODY, NVFP_GLSL_MAGIC | NVFP_GLSL_FULLBODY);
     if (program->type == WINED3D_SHADER_TYPE_GEOMETRY)
@@ -8765,7 +8786,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_vs(const struct wine
     shader_glsl_nvfp_keep_resources(gl_info, keep, reg_maps, program);
     if (!shader_glsl_nvfp_output_epilogue(gl_info, shader, rasterizer_setup, input_count,
             args->point_size && !reg_maps->point_size, rasterizer_setup && !gl_info->supported[ARB_CLIP_CONTROL],
-            &epilogue, &prologue, keep))
+            rasterizer_setup && args->frag_z, &epilogue, &prologue, keep))
         goto done;
 
     /* The inputs: vertex attributes, named in the driver's program by the
@@ -8816,7 +8837,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_vs(const struct wine
     }
     if (!shader_glsl_nvfp_set_body(program, prologue.buffer, body.buffer, epilogue.buffer))
         goto done;
-    shader_glsl_nvfp_carrier_branch(keep, program, rasterizer_setup, input_count);
+    shader_glsl_nvfp_carrier_branch(keep, program, rasterizer_setup, input_count, rasterizer_setup && args->frag_z);
     TRACE_(d3d_nvfp)("vertex shader %p: translated (%u bytes).\n", shader, (unsigned int)strlen(program->body));
     ok = true;
 
@@ -8889,7 +8910,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_gs(const struct wine
         goto done;
     shader_glsl_nvfp_keep_resources(gl_info, keep, reg_maps, program);
     if (!shader_glsl_nvfp_output_epilogue(gl_info, shader, TRUE, input_count, FALSE,
-            !gl_info->supported[ARB_CLIP_CONTROL], &epilogue, &prologue, keep))
+            !gl_info->supported[ARB_CLIP_CONTROL], args->frag_z, &epilogue, &prologue, keep))
         goto done;
     shader_addline(&epilogue, "EMIT;\n");
 
@@ -8906,7 +8927,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_gs(const struct wine
         shader_addline(keep, "nvfp_keep.x ^= uint(gl_InvocationID);\n");
     if (!(program->body = shader_glsl_nvfp_bind_emits(body.buffer, prologue.buffer, epilogue.buffer)))
         goto done;
-    shader_glsl_nvfp_carrier_branch(keep, program, TRUE, input_count);
+    shader_glsl_nvfp_carrier_branch(keep, program, TRUE, input_count, args->frag_z);
     TRACE_(d3d_nvfp)("geometry shader %p: translated (%u bytes).\n", shader, (unsigned int)strlen(program->body));
     ok = true;
 
@@ -8986,7 +9007,8 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_ds(const struct wine
         goto done;
     shader_glsl_nvfp_keep_resources(gl_info, keep, reg_maps, program);
     if (!shader_glsl_nvfp_output_epilogue(gl_info, shader, rasterizer_setup, input_count, FALSE,
-            rasterizer_setup && !gl_info->supported[ARB_CLIP_CONTROL], &epilogue, &prologue, keep))
+            rasterizer_setup && !gl_info->supported[ARB_CLIP_CONTROL], rasterizer_setup && args->frag_z,
+            &epilogue, &prologue, keep))
         goto done;
 
     mask32 = program->uses.input_mask;
@@ -9035,7 +9057,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_ds(const struct wine
         shader_addline(keep, "nvfp_keep ^= floatBitsToUint(gl_TessCoord.xyzx);\n");
     if (!shader_glsl_nvfp_set_body(program, prologue.buffer, body.buffer, epilogue.buffer))
         goto done;
-    shader_glsl_nvfp_carrier_branch(keep, program, rasterizer_setup, input_count);
+    shader_glsl_nvfp_carrier_branch(keep, program, rasterizer_setup, input_count, rasterizer_setup && args->frag_z);
     TRACE_(d3d_nvfp)("domain shader %p: translated (%u bytes).\n", shader, (unsigned int)strlen(program->body));
     ok = true;
 
@@ -12621,7 +12643,7 @@ static void shader_glsl_generate_stream_output_setup(struct wined3d_string_buffe
 
 static void shader_glsl_generate_sm4_output_setup(struct shader_glsl_priv *priv,
         const struct wined3d_shader *shader, unsigned int input_count,
-        const struct wined3d_gl_info *gl_info, BOOL rasterizer_setup, const uint32_t *interpolation_mode)
+        const struct wined3d_gl_info *gl_info, BOOL rasterizer_setup, const uint32_t *interpolation_mode, BOOL frag_z)
 {
     const char *prefix = shader_glsl_get_prefix(shader->reg_maps.shader_version.type);
     struct wined3d_string_buffer *buffer = &priv->shader_buffer;
@@ -12633,6 +12655,8 @@ static void shader_glsl_generate_sm4_output_setup(struct shader_glsl_priv *priv,
         shader_glsl_declare_shader_outputs(gl_info, buffer, input_count, rasterizer_setup, interpolation_mode);
     if (rasterizer_setup) /* WINESKIN */
         shader_glsl_declare_layer_value(buffer, &shader->reg_maps);
+    if (rasterizer_setup && frag_z) /* WINESKIN: see wined3d_shader_frag_z() */
+        shader_addline(buffer, "out float wined3d_frag_z;\n");
 
     shader_addline(buffer, "void setup_%s_output(in vec4 outputs[%u])\n{\n",
             prefix, shader->limits->packed_output);
@@ -13152,6 +13176,9 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
                 min(vec4_varyings(version->major, gl_info), shader->limits->packed_input));
     if (args->depth_bias) /* WINESKIN: see shader_glsl_generate_depth_bias_write(). */
         shader_addline(buffer, "flat in vec3 wined3d_depth_bias_ps;\n");
+    if (args->vp_mode == WINED3D_VP_MODE_SHADER /* WINESKIN */
+            && wined3d_shader_frag_z(shader, context_gl->c.d3d_info))
+        shader_addline(buffer, "in float wined3d_frag_z;\n");
 
     map = reg_maps->bumpmat;
     while (map)
@@ -13335,7 +13362,8 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
             {
                 shader_glsl_nvfp_free(priv->nvfp_pending);
                 if (!(priv->nvfp_pending = shader_glsl_nvfp_translate(gl_info, shader, args,
-                        priv_ctx.nvfp_loc[0], priv_ctx.nvfp_query, nvfp_keep)))
+                        priv_ctx.nvfp_loc[0], priv_ctx.nvfp_query, args->vp_mode == WINED3D_VP_MODE_SHADER
+                        && wined3d_shader_frag_z(shader, context_gl->c.d3d_info), nvfp_keep)))
                 {
                     string_buffer_release(string_buffers, nvfp_keep);
                     nvfp_keep = NULL;
@@ -13410,6 +13438,9 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         else
             shader_addline(buffer, "vpos = gl_FragCoord;\n");
         shader_addline(buffer, "vpos.w = 1 / vpos.w;\n");
+        /* WINESKIN: the depth from the clip-space depth over w, see wined3d_shader_frag_z(). */
+        if (args->vp_mode == WINED3D_VP_MODE_SHADER && wined3d_shader_frag_z(shader, context_gl->c.d3d_info))
+            shader_addline(buffer, "vpos.z = wined3d_frag_z * gl_FragCoord.w;\n");
     }
     /* WINESKIN: the position input has the bias too. */
     if (args->depth_bias)
@@ -13529,7 +13560,7 @@ static void shader_glsl_generate_vs_epilogue(const struct wined3d_gl_info *gl_in
     }
 
     if (args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL && !gl_info->supported[ARB_CLIP_CONTROL])
-        shader_glsl_fixup_position(buffer, FALSE);
+        shader_glsl_fixup_position(buffer, FALSE, args->frag_z);
 }
 
 /* Context activation is done by the caller. */
@@ -13611,7 +13642,7 @@ static GLuint shader_glsl_generate_vertex_shader(const struct wined3d_context_gl
 
     if (reg_maps->shader_version.major >= 4)
         shader_glsl_generate_sm4_output_setup(priv, shader, args->next_shader_input_count,
-                gl_info, args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL, args->interpolation_mode);
+                gl_info, args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL, args->interpolation_mode, args->frag_z);
 
     /* WINESKIN: the views' bases, counters and shadows of the NVIDIA fast path's
      * translation (shader_glsl_nvfp_translate_vs()), up to the highest view the
@@ -13982,7 +14013,7 @@ static void shader_glsl_generate_ds_epilogue(const struct wined3d_gl_info *gl_in
     shader_addline(buffer, "setup_ds_output(ds_out);\n");
 
     if (args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL && !gl_info->supported[ARB_CLIP_CONTROL])
-        shader_glsl_fixup_position(buffer, FALSE);
+        shader_glsl_fixup_position(buffer, FALSE, args->frag_z);
 }
 
 static GLuint shader_glsl_generate_domain_shader(const struct wined3d_context_gl *context_gl,
@@ -14080,7 +14111,7 @@ static GLuint shader_glsl_generate_domain_shader(const struct wined3d_context_gl
         shader_addline(buffer, "uniform vec4 pos_fixup;\n");
 
     shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info,
-            args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL, args->interpolation_mode);
+            args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL, args->interpolation_mode, args->frag_z);
     shader_glsl_generate_patch_constant_setup(buffer, &shader->patch_constant_signature, TRUE);
 
     /* WINESKIN: the views' bases and counters of the NVIDIA fast path's
@@ -14246,7 +14277,7 @@ static void shader_glsl_generate_depth_bias_triangles(struct wined3d_string_buff
     shader_addline(buffer, "void db_emit(vec4 v[%u])\n{\n", reg_count);
     shader_addline(buffer, "setup_gs_output(v);\n");
     if (!gl_info->supported[ARB_CLIP_CONTROL])
-        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
+        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array, args->frag_z);
     shader_addline(buffer, "wined3d_depth_bias_ps = wined3d_depth_bias_value;\n");
     /* A layer pass (gs_compile_args.layer_pass) emits the vertices that go to
      * the layer it attaches, as shader_glsl_emit() does. */
@@ -14320,7 +14351,7 @@ static void shader_glsl_generate_cull_functions(struct wined3d_string_buffer *bu
     shader_addline(buffer, "void cull_emit(vec4 v[%u])\n{\n", reg_count);
     shader_addline(buffer, "setup_gs_output(v);\n");
     if (!gl_info->supported[ARB_CLIP_CONTROL])
-        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
+        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array, args->frag_z);
     /* A layer pass (gs_compile_args.layer_pass) emits the vertices that go to
      * the layer it attaches, as shader_glsl_emit() does. */
     if (args->layer_pass && shader->reg_maps.render_target_array)
@@ -14447,7 +14478,7 @@ static bool shader_glsl_generate_tir_gs_functions(struct shader_glsl_priv *priv,
     }
     shader_addline(buffer, "    setup_gs_output(gs_out);\n");
     if (!gl_info->supported[ARB_CLIP_CONTROL])
-        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
+        shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array, args->frag_z);
     shader_addline(buffer, "    gl_PrimitiveID = gl_PrimitiveIDIn;\n");
     shader_addline(buffer, "    wined3d_tir_pos = q;\n    wined3d_tir_e0 = tir_e0;\n    wined3d_tir_e1 = tir_e1;\n");
     if (args->depth_bias) /* WINESKIN */
@@ -14686,7 +14717,8 @@ static GLuint shader_glsl_generate_tir_geometry_shader(const struct wined3d_cont
             shader_addline(buffer, "[%u]", WINED3D_MAX_VIEWPORTS);
         shader_addline(buffer, ";\n");
     }
-    shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info, TRUE, args->interpolation_mode);
+    shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info, TRUE, args->interpolation_mode,
+            args->frag_z);
     if (!shader_glsl_generate_tir_gs_functions(priv, gl_info, shader, args, shader->limits->packed_output))
         return 0;
 
@@ -14785,7 +14817,8 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
         shader_addline(buffer, ";\n");
     }
 
-    shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info, TRUE, args->interpolation_mode);
+    shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count, gl_info, TRUE, args->interpolation_mode,
+            args->frag_z);
     if (args->depth_bias) /* WINESKIN */
         shader_glsl_generate_depth_bias_function(buffer);
 
@@ -14838,7 +14871,7 @@ static GLuint shader_glsl_generate_layer_geometry_shader(const struct wined3d_co
             shader_addline(buffer, "wined3d_depth_bias_ps = wined3d_depth_bias_value;\n"
                     "gl_PrimitiveID = gl_PrimitiveIDIn;\n");
         if (!gl_info->supported[ARB_CLIP_CONTROL])
-            shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array);
+            shader_glsl_fixup_position(buffer, shader->reg_maps.viewport_array, args->frag_z);
         shader_addline(buffer, "EmitVertex();\n");
     }
     shader_addline(buffer, "}\n");
@@ -14974,7 +15007,7 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
     else
     {
         shader_glsl_generate_sm4_output_setup(priv, shader, args->output_count,
-                gl_info, TRUE, args->interpolation_mode);
+                gl_info, TRUE, args->interpolation_mode, args->frag_z);
         /* WINESKIN: see shader_glsl_generate_tir_gs_functions(). */
         if (args->forced_samples > 1 && shader->function)
         {
@@ -15050,7 +15083,7 @@ static GLuint shader_glsl_generate_geometry_shader(const struct wined3d_context_
             if (!i && args->layer_pass && reg_maps->render_target_array)
                 shader_addline(buffer, "if (wined3d_layer_value != wined3d_layer_pass)\n    return;\n");
             if (!gl_info->supported[ARB_CLIP_CONTROL])
-                shader_glsl_fixup_position(buffer, FALSE);
+                shader_glsl_fixup_position(buffer, FALSE, args->frag_z);
             shader_addline(buffer, "EmitVertex();\n");
         }
     }

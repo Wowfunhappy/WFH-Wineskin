@@ -695,6 +695,27 @@ static void shader_record_input_read(struct wined3d_shader_reg_maps *reg_maps,
         shader_record_input_operand(reg_maps, reg);
 }
 
+/* WINESKIN: the components of an input register a source operand reads (wined3d_shader_reg_maps.input_components):
+ * those its swizzle selects, all of every input register for relative addressing. */
+static void shader_record_input_components(struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_shader_src_param *src)
+{
+    unsigned int i, components = 0;
+
+    if (src->reg.type != WINED3DSPR_INPUT)
+        return;
+    if (src->reg.idx[0].rel_addr)
+    {
+        memset(reg_maps->input_components, 0xf, sizeof(reg_maps->input_components));
+        return;
+    }
+    if (src->reg.idx[0].offset >= ARRAY_SIZE(reg_maps->input_components))
+        return;
+    for (i = 0; i < 4; ++i)
+        components |= 1u << ((src->swizzle >> (2 * i)) & 3);
+    reg_maps->input_components[src->reg.idx[0].offset] |= components;
+}
+
 static BOOL shader_record_register_usage(struct wined3d_shader *shader, struct wined3d_shader_reg_maps *reg_maps,
         const struct wined3d_shader_register *reg, enum wined3d_shader_type shader_type, unsigned int constf_size)
 {
@@ -2292,6 +2313,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                         shader_version.type, constf_size))
                     return WINED3DERR_INVALIDCALL;
                 shader_record_input_read(reg_maps, &ins.src[i].reg, TRUE); /* WINESKIN */
+                shader_record_input_components(reg_maps, &ins.src[i]); /* WINESKIN */
                 while (count)
                 {
                     ++reg.idx[0].offset;
@@ -2344,7 +2366,13 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             else if (shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
             {
                 if (input_signature->elements[i].sysval_semantic == WINED3D_SV_POSITION)
+                {
                     reg_maps->vpos = 1;
+                    /* WINESKIN */
+                    if (input_signature->elements[i].register_idx >= ARRAY_SIZE(reg_maps->input_components)
+                            || (reg_maps->input_components[input_signature->elements[i].register_idx] & 0x4))
+                        reg_maps->vpos_z = 1;
+                }
                 else if (input_signature->elements[i].sysval_semantic == WINED3D_SV_IS_FRONT_FACE)
                     reg_maps->usesfacing = 1;
             }
@@ -3252,6 +3280,24 @@ static void init_interpolation_compile_args(uint32_t *interpolation_args,
             sizeof(pixel_shader->u.ps.interpolation_mode));
 }
 
+/* WINESKIN: whether the stage before the rasterizer gives "pixel_shader" its clip-space depth, for the depth
+ * its position input holds (shader_glsl_fixup_position(), glsl_shader.c). Without clip control the vertex
+ * stage maps Direct3D's depth range onto OpenGL's (z * 2 - w), and a depth near 0, where reversed-Z
+ * projections put far geometry, is -1 plus little: below ~3e-8 the fragment's depth is 0, and at 1e-7 it is
+ * off by 40 % (~/WineskinTests/lisde-sky/fragz.c), while Direct3D gives it to float precision. Unreal's sky
+ * turns the pixel's position into a view direction through its depth: with a depth of 0 the direction is
+ * not a number, and whole triangles of the sky dome take the sun's colour (Life is Strange: Double
+ * Exposure). The depth the pixel shader reads is then that varying, interpolated with perspective, times
+ * gl_FragCoord.w (1 / w): the clip-space depth over w, as Direct3D's. Only for pixel shaders of model 4 or
+ * later that read the depth of their position (wined3d_shader_reg_maps.vpos_z). The stage before declares
+ * wined3d's 31 vec4 varyings (d3d_info.limits.varying_count, 124 components: OpenGL's 128 fragment input
+ * components less 4), and this float, as the depth bias's vec3, fits in the 4. */
+bool wined3d_shader_frag_z(const struct wined3d_shader *pixel_shader, const struct wined3d_d3d_info *d3d_info)
+{
+    return pixel_shader && pixel_shader->reg_maps.vpos_z && pixel_shader->reg_maps.shader_version.major >= 4
+            && !d3d_info->clip_control;
+}
+
 void find_vs_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
         struct vs_compile_args *args, const struct wined3d_context *context)
 {
@@ -3295,6 +3341,8 @@ void find_vs_compile_args(const struct wined3d_state *state, const struct wined3
     args->point_size = state->primitive_type == WINED3D_PT_POINTLIST;
     args->next_shader_type = hull_shader ? WINED3D_SHADER_TYPE_HULL
             : geometry_shader ? WINED3D_SHADER_TYPE_GEOMETRY : WINED3D_SHADER_TYPE_PIXEL;
+    args->frag_z = args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL /* WINESKIN */
+            && wined3d_shader_frag_z(pixel_shader, d3d_info);
     if (shader->reg_maps.shader_version.major >= 4)
         args->next_shader_input_count = hull_shader ? hull_shader->limits->packed_input
                 : geometry_shader ? geometry_shader->limits->packed_input
@@ -3412,6 +3460,8 @@ void find_ds_compile_args(const struct wined3d_state *state, const struct wined3
     args->output_count = geometry_shader ? geometry_shader->limits->packed_input
             : pixel_shader ? pixel_shader->limits->packed_input : shader->limits->packed_output;
     args->next_shader_type = geometry_shader ? WINED3D_SHADER_TYPE_GEOMETRY : WINED3D_SHADER_TYPE_PIXEL;
+    args->frag_z = args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL /* WINESKIN */
+            && wined3d_shader_frag_z(pixel_shader, context->d3d_info);
 
     init_interpolation_compile_args(args->interpolation_mode,
             args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL ? pixel_shader : NULL, context->d3d_info);
@@ -3452,6 +3502,9 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     args->layer_pass = false; /* WINESKIN: see gs_compile_args.layer_pass. */
     args->forced_samples = wined3d_state_forced_samples(state, context->d3d_info); /* WINESKIN */
     args->depth_bias = wined3d_state_depth_bias_gs(state, context->d3d_info); /* WINESKIN */
+    /* WINESKIN: a stream-output shader that disables rasterization feeds no pixel shader. */
+    args->frag_z = !is_rasterization_disabled(shader) && wined3d_shader_frag_z(pixel_shader, context->d3d_info);
+    args->padding = 0;
     args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.gs_nvfp_shadow_mask */
 }
 

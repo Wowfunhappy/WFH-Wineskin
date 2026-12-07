@@ -1281,6 +1281,10 @@ struct wined3d_shader_reg_maps
     DWORD sample_mask    : 1;
     DWORD stencil_ref    : 1;
     DWORD sample_pos     : 1; /* WINESKIN */
+    DWORD vpos_z         : 1; /* WINESKIN: the depth of the position input is read (wined3d_shader_frag_z()) */
+
+    /* WINESKIN: the components of each input register (bit 0 x ... bit 3 w) the instructions' swizzles read. */
+    uint8_t input_components[32];
 
     DWORD rt_mask; /* Used render targets, 32 max. */
 
@@ -1721,7 +1725,8 @@ struct vs_compile_args
     BYTE point_size : 1;
     BYTE flatshading : 1;
     BYTE next_shader_type : 3;
-    BYTE padding : 2;
+    BYTE frag_z : 1; /* WINESKIN: see wined3d_shader_frag_z() */
+    BYTE padding : 1;
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
@@ -1737,7 +1742,8 @@ struct ds_compile_args
     enum wined3d_tessellator_partitioning tessellator_partitioning;
     unsigned int output_count : 16;
     unsigned int next_shader_type : 3;
-    unsigned int padding : 13;
+    unsigned int frag_z : 1; /* WINESKIN: see wined3d_shader_frag_z() */
+    unsigned int padding : 12;
     uint32_t interpolation_mode[WINED3D_PACKED_INTERPOLATION_SIZE];
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.ds_nvfp_shadow_mask). */
@@ -1752,8 +1758,10 @@ struct gs_compile_args
     uint32_t layer_pass; /* WINESKIN: replay a nonzero-mip layered draw one layer at a time. */
     uint32_t forced_samples; /* WINESKIN: see wined3d_state_forced_samples(). */
     uint32_t depth_bias; /* WINESKIN: see wined3d_state_depth_bias_gs(). */
+    uint32_t frag_z; /* WINESKIN: see wined3d_shader_frag_z() */
+    uint32_t padding;
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
-     * translation needs (wined3d_context_gl.gs_nvfp_shadow_mask); at an offset of 32 bytes, so that the
+     * translation needs (wined3d_context_gl.gs_nvfp_shadow_mask); at an offset of 40 bytes, so that the
      * structure, which variants are compared by, has no padding. */
     uint64_t nvfp_shadow_mask;
 };
@@ -4870,6 +4878,7 @@ void find_vs_compile_args(const struct wined3d_state *state, const struct wined3
 void find_ds_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
         struct ds_compile_args *args, const struct wined3d_context *context);
 
+bool wined3d_shader_frag_z(const struct wined3d_shader *pixel_shader, const struct wined3d_d3d_info *d3d_info); /* WINESKIN */
 void find_gs_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
         struct gs_compile_args *args, const struct wined3d_context *context);
 

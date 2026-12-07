@@ -999,7 +999,7 @@ static void nvfp_parse_bindings(const char *header, struct nvfp_bindings *b)
 #define NVFP_TIR_TAG(k) (0x7a5ec001u | ((unsigned int)(k) << 8))
 
 static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *out, size_t out_size,
-        const char *prefix)
+        const char *prefix, bool component)
 {
     size_t tag_len, prefix_len = strlen(prefix);
     const char *p = text;
@@ -1033,11 +1033,16 @@ static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *
                 q += prefix_len;
                 continue;
             }
-            /* The name up to its closing bracket, without the swizzle. */
+            /* The name up to its closing bracket, without the swizzle; with "component" with it (a float
+             * varying the driver may place in one component of a register, @NVFPVARC<k>@), which is .x
+             * where the driver names none. */
             while (e < eol && *e != ']' && *e != ',' && *e != ';' && *e != ' ')
                 ++e;
             if (e < eol && *e == ']')
                 ++e;
+            if (component && e < eol && *e == '.')
+                for (++e; e < eol && (*e == 'x' || *e == 'y' || *e == 'z' || *e == 'w'); ++e)
+                    ;
             len = e - q;
             if (len >= sizeof(found))
                 return 0;
@@ -1051,7 +1056,8 @@ static int nvfp_resolve_varying(const char *text, unsigned int tag_value, char *
         }
         if (names != 1 || !strchr(found, '['))
             return 0;
-        snprintf(out, out_size, "%s", found);
+        /* A float varying the driver names without a component is its x. */
+        snprintf(out, out_size, "%s%s", found, component && !strchr(strchr(found, ']'), '.') ? ".x" : "");
         return 1;
     }
     return 0;
@@ -1227,11 +1233,13 @@ static int nvfp_resolve_gs_input(const char *text, unsigned int vertex, unsigned
  * the output's tag. Returns 1 with the name in "out", -1 if no instruction
  * carries the tag (the varying is not an output of the program: the next
  * stage doesn't read it), 0 if one does but doesn't write a result array
- * element or two give different names. */
+ * element or two give different names. With "component" the name keeps the
+ * destination's component ("result.texcoord[5].x", for a float varying the
+ * driver may place in one component: @NVFPOUTC<varying>@). */
 #define NVFP_OUT_TAG(k) (0x7a5e4001u | ((unsigned int)(k) << 8))
 #define NVFP_POUT_TAG(k) (0x7a5e6001u | ((unsigned int)(k) << 8))
 
-static int nvfp_resolve_output(const char *text, unsigned int tag_value, char *out, size_t out_size)
+static int nvfp_resolve_output(const char *text, unsigned int tag_value, char *out, size_t out_size, bool component)
 {
     const char *p = text;
     size_t tag_len;
@@ -1263,12 +1271,19 @@ static int nvfp_resolve_output(const char *text, unsigned int tag_value, char *o
             return 0;
         for (e = q; *e && *e != ']' && *e != ',' && *e != ' ' && *e != '\n'; ++e)
             ;
-        if (*e != ']' || (size_t)(e + 1 - q) >= out_size)
+        if (*e != ']')
             return 0;
-        if (found == 1 && (strncmp(out, q, e + 1 - q) || out[e + 1 - q]))
+        if (component && e[1] == '.')
+            for (e += 2; *e == 'x' || *e == 'y' || *e == 'z' || *e == 'w'; ++e)
+                ;
+        else
+            ++e;
+        if ((size_t)(e - q) >= out_size)
             return 0;
-        memcpy(out, q, e + 1 - q);
-        out[e + 1 - q] = 0;
+        if (found == 1 && (strncmp(out, q, e - q) || out[e - q]))
+            return 0;
+        memcpy(out, q, e - q);
+        out[e - q] = 0;
         found = 1;
     }
     return found;
@@ -1374,11 +1389,13 @@ static int nvfp_resolve_token(const char *tok, size_t toklen, const char *header
         return 1;
     }
     if (sscanf(buf, "NVFPVAR%u%n", &location, &n) == 1 && (size_t)n == toklen)
-        return nvfp_resolve_varying(header, NVFP_VAR_TAG(location), out, out_size, input_prefix);
+        return nvfp_resolve_varying(header, NVFP_VAR_TAG(location), out, out_size, input_prefix, false);
+    if (sscanf(buf, "NVFPVARC%u%n", &location, &n) == 1 && (size_t)n == toklen)
+        return nvfp_resolve_varying(header, NVFP_VAR_TAG(location), out, out_size, input_prefix, true);
     if (sscanf(buf, "NVFPPATCH%u%n", &location, &n) == 1 && (size_t)n == toklen)
-        return nvfp_resolve_varying(header, NVFP_PATCH_TAG(location), out, out_size, "primitive");
+        return nvfp_resolve_varying(header, NVFP_PATCH_TAG(location), out, out_size, "primitive", false);
     if (sscanf(buf, "NVFPTIR%u%n", &location, &n) == 1 && (size_t)n == toklen && location < 4)
-        return nvfp_resolve_varying(header, NVFP_TIR_TAG(location), out, out_size, "fragment");
+        return nvfp_resolve_varying(header, NVFP_TIR_TAG(location), out, out_size, "fragment", false);
     if (sscanf(buf, "NVFPGSIN%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
         return nvfp_resolve_gs_input(header, i, NVFP_VAR_TAG(location), out, out_size);
     if (sscanf(buf, "NVFPOCP%u_%u%n", &i, &location, &n) == 2 && (size_t)n == toklen)
@@ -1477,12 +1494,13 @@ static char *nvfp_resolve_body(const char *header, const char *body, unsigned in
             p = end + 1;
             continue;
         }
-        if (end && (sscanf(at + 1, "NVFPOUT%u@", &index) == 1 || sscanf(at + 1, "NVFPPOUT%u@", &index) == 1))
+        if (end && (sscanf(at + 1, "NVFPOUT%u@", &index) == 1 || sscanf(at + 1, "NVFPPOUT%u@", &index) == 1
+                || sscanf(at + 1, "NVFPOUTC%u@", &index) == 1))
         {
-            bool patch = at[5] == 'P';
+            bool patch = at[5] == 'P', component = at[8] == 'C';
             unsigned int i;
             int found = nvfp_resolve_output(header, patch ? NVFP_POUT_TAG(index) : NVFP_OUT_TAG(index),
-                    reg, sizeof(reg));
+                    reg, sizeof(reg), component);
 
             /* The outputs' indices: a patch constant's after the varyings'. */
             if (patch)
