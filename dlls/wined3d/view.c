@@ -189,9 +189,14 @@ static const struct wined3d_format *validate_resource_view(const struct wined3d_
     return format;
 }
 
+/* WINESKIN: "layers_from_desc": whoever uses the view takes its layers from its description when it has no
+ * OpenGL view: the framebuffer attaches the layer of a render target view of one layer from the texture
+ * (wined3d_context_gl_set_fbo_key_for_render_target()), and the OpenCL images, the NVIDIA fast path's shadow
+ * layout and the draws for unordered access view stores take an unordered access view's layers from it
+ * (cl_get_texture_view(), nvfp_texture_shadow_layout(), wined3d_context_gl_draw_uav_store_layers()). */
 static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target,
         const struct wined3d_view_desc *desc, struct wined3d_texture_gl *texture_gl,
-        const struct wined3d_format *view_format)
+        const struct wined3d_format *view_format, bool layers_from_desc)
 {
     const struct wined3d_format_gl *view_format_gl;
     unsigned int level_idx, layer_idx, layer_count;
@@ -216,12 +221,12 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
     if (!gl_info->supported[ARB_TEXTURE_VIEW])
     {
         context_release(context);
-        /* WINESKIN: a view of all of a texture's layers in the texture's format, or in a format of its
-         * family when the texture is typeless or stored for sRGB views (srgb_view_internal), is the texture
-         * itself, with the levels and the sRGB decoding that the view asks for set where it is bound
-         * (wined3d_shader_resource_view_gl_apply_view()). */
-        if (view_target == texture_gl->target && !desc->u.texture.layer_idx
-                && desc->u.texture.layer_count >= texture_gl->t.layer_count)
+        /* WINESKIN: a view of all of a texture's layers, or of layers its users take from its description
+         * (see above), in the texture's format, or in a format of its family when the texture is typeless or
+         * stored for sRGB views (srgb_view_internal), is the texture itself, with the levels and the sRGB
+         * decoding that the view asks for set where it is bound (wined3d_shader_resource_view_gl_apply_view()). */
+        if (view_target == texture_gl->target && ((!desc->u.texture.layer_idx
+                && desc->u.texture.layer_count >= texture_gl->t.layer_count) || layers_from_desc))
         {
             const struct wined3d_format *format = texture_gl->t.resource.format;
             const struct wined3d_format_gl *format_gl = wined3d_format_gl(format);
@@ -841,7 +846,8 @@ static void wined3d_render_target_view_gl_cs_init(void *object)
                 return;
             }
 
-            create_texture_view(&view_gl->gl_view, texture_gl->target, desc, texture_gl, view_gl->v.format);
+            create_texture_view(&view_gl->gl_view, texture_gl->target, desc, texture_gl, view_gl->v.format,
+                    view_gl->v.layer_count == 1);
         }
     }
 }
@@ -1337,11 +1343,11 @@ static void wined3d_shader_resource_view_gl_cs_init(void *object)
         else if (resource->format->typeless_id == view_format->typeless_id
                 && resource_class == view_class)
         {
-            create_texture_view(&view_gl->gl_view, view_target, desc, texture_gl, view_format);
+            create_texture_view(&view_gl->gl_view, view_target, desc, texture_gl, view_format, false);
         }
         else if (wined3d_format_is_depth_view(resource->format->id, view_format->id))
         {
-            create_texture_view(&view_gl->gl_view, view_target, desc, texture_gl, resource->format);
+            create_texture_view(&view_gl->gl_view, view_target, desc, texture_gl, resource->format, false);
         }
         else
         {
@@ -3356,7 +3362,7 @@ static void wined3d_unordered_access_view_gl_cs_init(void *object)
         if (desc->u.texture.layer_idx || desc->u.texture.layer_count != depth_or_layer_count)
         {
             create_texture_view(&view_gl->gl_view, get_texture_view_target(gl_info, desc, texture_gl),
-                    desc, texture_gl, view_gl->v.format);
+                    desc, texture_gl, view_gl->v.format, true);
         }
     }
 }
