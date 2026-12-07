@@ -13351,9 +13351,13 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
             /* At a forced sample count the splice's accesses would happen in
              * pixels without coverage too, which the shader discards only at
              * its end (shader_glsl_generate_ps_epilogue()); there the
-             * translator carries them, or nothing does. */
+             * translator carries them, or nothing does. The splice carries
+             * buffer views only: a texture view the draw gives a shadow
+             * (ps_compile_args.nvfp_shadow_mask) takes the translator, which
+             * carries the buffer views' operations too. */
             priv_ctx.nvfp = !reg_maps->nvfp_flow_unsafe && ops > 0 && (unsigned int)ops <= priv_ctx.nvfp_loc_count
-                    && !args->forced_samples && !unbound_view;
+                    && !args->forced_samples && !unbound_view
+                    && !(reg_maps->nvfp_texture_uav_mask & args->nvfp_shadow_mask);
             TRACE_(d3d_nvfp)("pixel shader %p: %d buffer write(s) for %u output(s), fast path %s.\n",
                     shader, ops, priv_ctx.nvfp_loc_count, priv_ctx.nvfp ? "on" : "off");
             if ((has_fastpath_uav || shader_glsl_nvfp_translate_all()) && !priv_ctx.nvfp && priv_ctx.nvfp_loc_count
