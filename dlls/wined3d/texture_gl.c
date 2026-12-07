@@ -3424,8 +3424,19 @@ void wined3d_texture_gl_bind(struct wined3d_texture_gl *texture_gl,
         GLint swizzle[4];
 
         wined3d_gl_texture_swizzle_from_color_fixup(swizzle, fixup);
+        /* WINESKIN: see wined3d_texture_gl_alpha_one() */
+        if (wined3d_texture_gl_alpha_one(&texture_gl->t))
+            swizzle[3] = GL_ONE;
         gl_info->gl_ops.gl.p_glTexParameteriv(target, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
         checkGLcall("set format swizzle");
+    }
+    /* WINESKIN: see wined3d_texture_gl_alpha_one() */
+    else if (wined3d_texture_gl_alpha_one(&texture_gl->t))
+    {
+        static const GLint swizzle[4] = {GL_RED, GL_GREEN, GL_BLUE, GL_ONE};
+
+        gl_info->gl_ops.gl.p_glTexParameteriv(target, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+        checkGLcall("set alpha one swizzle");
     }
 }
 

@@ -533,6 +533,9 @@ static enum wined3d_cl_channel cl_texture_channel(const struct wined3d_texture *
 
     if (texture->resource.format->depth_size)
         return WINED3D_CL_CHANNEL_DEPTH;
+    /* WINESKIN: see wined3d_texture_gl_alpha_one() */
+    if (wined3d_texture_gl_alpha_one((struct wined3d_texture *)texture))
+        return WINED3D_CL_CHANNEL_FLOAT_RGB;
     switch (format_gl->format)
     {
         case GL_RED_INTEGER:
@@ -2345,7 +2348,8 @@ static bool cl_clear_uav(struct wined3d_unordered_access_view_gl *view_gl, const
             group_size[0] = 8;
             group_size[1] = 8;
         }
-        if (WINED3D_CL_IMAGE_KIND_CHANNEL(kind) == WINED3D_CL_CHANNEL_FLOAT)
+        if (WINED3D_CL_IMAGE_KIND_CHANNEL(kind) == WINED3D_CL_CHANNEL_FLOAT
+                || WINED3D_CL_IMAGE_KIND_CHANNEL(kind) == WINED3D_CL_CHANNEL_FLOAT_RGB)
         {
             const unsigned int sizes[4] = {format->red_size, format->green_size, format->blue_size, format->alpha_size};
 

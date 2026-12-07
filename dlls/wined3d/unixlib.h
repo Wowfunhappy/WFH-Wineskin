@@ -191,6 +191,9 @@ enum wined3d_cl_channel
     WINED3D_CL_CHANNEL_INT,
     WINED3D_CL_CHANNEL_UINT,
     WINED3D_CL_CHANNEL_DEPTH,
+    /* WINESKIN: a float image of a format without alpha stored with it (wined3d_texture_gl_alpha_one()): kernels
+     * read its alpha as 1. The Unix side treats it as WINED3D_CL_CHANNEL_FLOAT. */
+    WINED3D_CL_CHANNEL_FLOAT_RGB,
 };
 
 /* The element format of a typed buffer view, or of the texels of a WINED3D_CL_ARG_GL_TEXTURE_WORDS

@@ -1649,6 +1649,9 @@ static GLuint wined3d_shader_resource_view_gl_apply_view(struct wined3d_shader_r
 
             if (!is_identity_fixup(format->color_fixup) && can_use_texture_swizzle(context_gl->c.d3d_info, format))
                 wined3d_gl_texture_swizzle_from_color_fixup(base, format->color_fixup);
+            /* WINESKIN: see wined3d_texture_gl_alpha_one() */
+            if (wined3d_texture_gl_alpha_one(&texture_gl->t))
+                base[3] = GL_ONE;
             for (i = 0; i < 4; ++i)
                 swizzle[i] = mapping[i] < 4 ? base[mapping[i]] : mapping[i] == 4 ? GL_ZERO : GL_ONE;
             gl_info->gl_ops.gl.p_glTexParameteriv(texture_gl->target, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
@@ -3093,6 +3096,98 @@ void wined3d_unordered_access_view_invalidate_location(struct wined3d_unordered_
     wined3d_view_invalidate_location(view->resource, &view->desc, location);
 }
 
+/* WINESKIN: a uint clear of a texture stored with alpha though its format has none (R11G11B10_FLOAT stored as
+ * RGBA16F, wined3d_texture_gl_alpha_one()) sets each texel to the format's bits. Those floats have a half's
+ * five-bit exponent and bias, so each channel is a half exactly, denormals included: its mantissa moved up to
+ * the half's ten bits. The halves are uploaded; a kernel writing them as floats would flush the denormals. */
+static void wined3d_unordered_access_view_gl_clear_halves(struct wined3d_unordered_access_view_gl *view_gl,
+        const struct wined3d_uvec4 *clear_value, struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_texture_gl *texture_gl = wined3d_texture_gl(texture_from_resource(view_gl->v.resource));
+    const struct wined3d_format *format = texture_gl->t.resource.format;
+    const unsigned int values[3] = {clear_value->x, clear_value->y, clear_value->z};
+    const unsigned int sizes[3] = {format->red_size, format->green_size, format->blue_size};
+    unsigned int level_count, base_level, layer_count, base_layer, level, layer, i;
+    uint16_t texel[4], *data;
+    SIZE_T count;
+
+    for (i = 0; i < 3; ++i)
+    {
+        unsigned int mantissa_bits = sizes[i] - 5, bits = values[i] & ((1u << sizes[i]) - 1);
+
+        texel[i] = ((bits >> mantissa_bits) << 10) | ((bits & ((1u << mantissa_bits) - 1)) << (10 - mantissa_bits));
+    }
+    texel[3] = 0x3c00; /* 1.0 */
+
+    level_count = view_gl->v.desc.u.texture.level_count;
+    base_level = view_gl->v.desc.u.texture.level_idx;
+    layer_count = view_gl->v.desc.u.texture.layer_count;
+    base_layer = view_gl->v.desc.u.texture.layer_idx;
+    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_UNPACK_BUFFER, 0);
+    wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, FALSE);
+    for (level = base_level; level < base_level + level_count; ++level)
+    {
+        unsigned int width = wined3d_texture_get_level_width(&texture_gl->t, level);
+        unsigned int height = wined3d_texture_get_level_height(&texture_gl->t, level);
+        unsigned int depth = wined3d_texture_get_level_depth(&texture_gl->t, level);
+        unsigned int first = base_layer, layers = layer_count;
+
+        if (texture_gl->target == GL_TEXTURE_3D)
+        {
+            first = min(base_layer, depth);
+            layers = min(layer_count, depth - first);
+        }
+        count = (SIZE_T)width * height * (texture_gl->target == GL_TEXTURE_3D ? layers : 1);
+        if (!(data = malloc(count * sizeof(texel))))
+            return;
+        for (i = 0; i < count; ++i)
+            memcpy(&data[i * 4], texel, sizeof(texel));
+        for (layer = 0; layer < (texture_gl->target == GL_TEXTURE_3D ? 1 : layers); ++layer)
+        {
+            unsigned int sub_resource_idx = texture_gl->target == GL_TEXTURE_3D ? level
+                    : (first + layer) * texture_gl->t.level_count + level;
+
+            /* A clear of part of a 3D level keeps the rest of it. */
+            if (texture_gl->target == GL_TEXTURE_3D && layers != depth)
+                wined3d_texture_load_location(&texture_gl->t, sub_resource_idx, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB);
+            else
+                wined3d_texture_prepare_location(&texture_gl->t, sub_resource_idx, &context_gl->c, WINED3D_LOCATION_TEXTURE_RGB);
+            wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, FALSE);
+            switch (texture_gl->target)
+            {
+                case GL_TEXTURE_1D:
+                    gl_info->gl_ops.gl.p_glTexSubImage1D(GL_TEXTURE_1D, level, 0, width, GL_RGBA, GL_HALF_FLOAT, data);
+                    break;
+                case GL_TEXTURE_1D_ARRAY:
+                    gl_info->gl_ops.gl.p_glTexSubImage2D(GL_TEXTURE_1D_ARRAY, level, 0, first + layer, width, 1,
+                            GL_RGBA, GL_HALF_FLOAT, data);
+                    break;
+                case GL_TEXTURE_2D_ARRAY:
+                    GL_EXTCALL(glTexSubImage3D(GL_TEXTURE_2D_ARRAY, level, 0, 0, first + layer, width, height, 1,
+                            GL_RGBA, GL_HALF_FLOAT, data));
+                    break;
+                case GL_TEXTURE_3D:
+                    GL_EXTCALL(glTexSubImage3D(GL_TEXTURE_3D, level, 0, 0, first, width, height, layers,
+                            GL_RGBA, GL_HALF_FLOAT, data));
+                    break;
+                case GL_TEXTURE_CUBE_MAP:
+                    gl_info->gl_ops.gl.p_glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (first + layer) % 6, level,
+                            0, 0, width, height, GL_RGBA, GL_HALF_FLOAT, data);
+                    break;
+                default:
+                    gl_info->gl_ops.gl.p_glTexSubImage2D(texture_gl->target, level, 0, 0, width, height,
+                            GL_RGBA, GL_HALF_FLOAT, data);
+                    break;
+            }
+            wined3d_texture_validate_location(&texture_gl->t, sub_resource_idx, WINED3D_LOCATION_TEXTURE_RGB);
+            wined3d_texture_invalidate_location(&texture_gl->t, sub_resource_idx, ~WINED3D_LOCATION_TEXTURE_RGB);
+        }
+        free(data);
+    }
+    checkGLcall("clear by halves");
+}
+
 void wined3d_unordered_access_view_gl_clear(struct wined3d_unordered_access_view_gl *view_gl,
         const struct wined3d_uvec4 *clear_value, struct wined3d_context_gl *context_gl, bool fp)
 {
@@ -3104,6 +3199,14 @@ void wined3d_unordered_access_view_gl_clear(struct wined3d_unordered_access_view
     unsigned int offset, size;
 
     resource = view_gl->v.resource;
+    /* WINESKIN: see wined3d_unordered_access_view_gl_clear_halves() */
+    if (resource->type != WINED3D_RTYPE_BUFFER && !fp && !gl_info->supported[ARB_CLEAR_TEXTURE]
+            && wined3d_texture_gl_alpha_one(texture_from_resource(resource)))
+    {
+        wined3d_cl_flush_batch(context_gl->c.device);
+        wined3d_unordered_access_view_gl_clear_halves(view_gl, clear_value, context_gl);
+        return;
+    }
     /* WINESKIN: without ARB_clear_texture and ARB_clear_buffer_object
      * (macOS) the view is cleared on OpenCL (cl_compute.c). */
     if (!gl_info->supported[resource->type == WINED3D_RTYPE_BUFFER ? ARB_CLEAR_BUFFER_OBJECT : ARB_CLEAR_TEXTURE]

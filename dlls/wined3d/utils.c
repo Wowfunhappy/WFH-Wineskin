@@ -4295,6 +4295,20 @@ static void init_format_bptc_decompress_info(struct wined3d_adapter *adapter, co
     }
 }
 
+/* WINESKIN: see wined3d_format_gl.cl_uav_internal. OpenCL shares no packed
+ * float format: R11G11B10_FLOAT is stored as RGBA16F, whose 10/11-bit
+ * channels it holds exactly. */
+static void init_format_cl_uav_info(struct wined3d_adapter *adapter, const struct wined3d_gl_info *gl_info)
+{
+    struct wined3d_format_gl *format;
+
+    if (!gl_info->supported[ARB_TEXTURE_FLOAT]
+            || !(format = get_format_gl_internal(adapter, WINED3DFMT_R11G11B10_FLOAT))
+            || format->internal != GL_R11F_G11F_B10F)
+        return;
+    format->cl_uav_internal = GL_RGBA16F_ARB;
+}
+
 /* WINESKIN: 3D textures of the RGTC formats OpenGL has none of (bptc_decompress.c). BC4_UNORM is in
  * format_decompress_info. */
 static void init_format_rgtc_decompress_info(struct wined3d_adapter *adapter)
@@ -4371,6 +4385,7 @@ BOOL wined3d_adapter_gl_init_format_info(struct wined3d_adapter *adapter, struct
 
     init_format_bptc_decompress_info(adapter, gl_info); /* WINESKIN */
     init_format_rgtc_decompress_info(adapter); /* WINESKIN */
+    init_format_cl_uav_info(adapter, gl_info); /* WINESKIN */
 
     /* WINESKIN: see init_typeless_formats(). */
     if (!init_typeless_formats(adapter, !gl_info->supported[ARB_TEXTURE_VIEW])) goto fail;

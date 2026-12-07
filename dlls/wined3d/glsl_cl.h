@@ -614,6 +614,10 @@ static void shader_cl_append_image_read(struct wined3d_string_buffer *buffer, co
         case WINED3D_CL_CHANNEL_UINT:
             shader_addline(buffer, "read_imageui(%s)", args);
             break;
+        case WINED3D_CL_CHANNEL_FLOAT_RGB:
+            /* WINESKIN: see wined3d_texture_gl_alpha_one() */
+            shader_addline(buffer, "as_uint4((float4)(read_imagef(%s).xyz, 1.0f))", args);
+            break;
         case WINED3D_CL_CHANNEL_DEPTH:
             /* See shader_cl_image_type(). */
             if (sample)
@@ -1602,7 +1606,8 @@ static void shader_cl_sample(const struct wined3d_shader_instruction *ins)
             sampler_idx, ins->handler_idx == WINED3DSIH_SAMPLE_LOD ? &ins->src[3] : NULL))
     {
         unsigned int channel = WINED3D_CL_IMAGE_KIND_CHANNEL(kind);
-        bool blend = channel == WINED3D_CL_CHANNEL_FLOAT || channel == WINED3D_CL_CHANNEL_DEPTH;
+        bool blend = channel == WINED3D_CL_CHANNEL_FLOAT || channel == WINED3D_CL_CHANNEL_FLOAT_RGB
+                || channel == WINED3D_CL_CHANNEL_DEPTH;
 
         shader_cl_use_levels(ins, resource_idx);
         priv->cl_lod_samplers |= 1u << sampler_idx;

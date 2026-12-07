@@ -1683,11 +1683,33 @@ struct wined3d_format_gl
      * EXT_texture_sRGB_decode and ARB_framebuffer_sRGB
      * (wined3d_gl_get_internal_format); 0 for other formats. */
     GLint srgb_view_internal;
+
+    /* WINESKIN: the internal format textures of this format with unordered
+     * access are allocated with, where OpenCL can't share the format's own:
+     * one it can, with the same channels and at least their precision, so
+     * that kernels use the texture itself and not a shadow of it
+     * (cl_compute.c). A format without alpha stored with it reads its alpha
+     * as 1 (wined3d_texture_gl_alpha_one()). 0 for other formats. */
+    GLint cl_uav_internal;
 };
 
 static inline const struct wined3d_format_gl *wined3d_format_gl(const struct wined3d_format *format)
 {
     return CONTAINING_RECORD(format, struct wined3d_format_gl, f);
+}
+
+static inline GLuint wined3d_gl_get_internal_format(struct wined3d_resource *resource,
+    const struct wined3d_format_gl *format_gl, bool srgb);
+
+/* WINESKIN: whether a texture of a format without alpha is stored with alpha
+ * (wined3d_format_gl.cl_uav_internal): its alpha reads as 1 through a texture
+ * swizzle, and kernels read it as an image of WINED3D_CL_CHANNEL_FLOAT_RGB. */
+static inline bool wined3d_texture_gl_alpha_one(struct wined3d_texture *texture)
+{
+    const struct wined3d_format_gl *format_gl = wined3d_format_gl(texture->resource.format);
+
+    return format_gl->cl_uav_internal && !texture->resource.format->alpha_size
+            && wined3d_gl_get_internal_format(&texture->resource, format_gl, false) == format_gl->cl_uav_internal;
 }
 
 static inline GLuint wined3d_gl_get_internal_format(struct wined3d_resource *resource,
@@ -1697,6 +1719,9 @@ static inline GLuint wined3d_gl_get_internal_format(struct wined3d_resource *res
      * unordered access keeps the format OpenCL shares (cl_compute.c): sRGB
      * formats have no unordered access views, and a shadow copy around every
      * dispatch costs more than its sRGB views are worth. */
+    if (format_gl->cl_uav_internal && resource->type != WINED3D_RTYPE_BUFFER
+            && (resource->bind_flags & WINED3D_BIND_UNORDERED_ACCESS))
+        return format_gl->cl_uav_internal;
     if (format_gl->srgb_view_internal && resource->type != WINED3D_RTYPE_BUFFER
             && !(resource->bind_flags & WINED3D_BIND_UNORDERED_ACCESS)
             && (wined3d_format_is_typeless(resource->format) || texture_from_resource(resource)->swapchain
