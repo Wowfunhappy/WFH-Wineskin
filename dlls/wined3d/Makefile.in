@@ -45,6 +45,7 @@ SOURCES = \
 	nvfp_shader.c \
 	bo_pool_gl.c \
 	gl_filter.c \
+	gl_memstat.c \
 	map_shadow.c \
 	adapter_gl.c \
 	adapter_vk.c \

@@ -1302,6 +1302,7 @@ void wined3d_cb_uniforms_update_blocks(const struct wined3d_cb_uniforms *u, stru
 
 /* WINESKIN: gl_filter.c */
 void wined3d_gl_filter_install(struct wined3d_gl_info *gl_info);
+void wined3d_gl_memstat_install(struct wined3d_gl_info *gl_info, const struct wined3d_adapter *adapter); /* WINESKIN */
 struct gl_filter;
 const struct gl_filter *wined3d_gl_filter_current(void);
 unsigned int wined3d_gl_filter_unit_serial(const struct gl_filter *filter, unsigned int unit);
