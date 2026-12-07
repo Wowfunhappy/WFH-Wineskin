@@ -25,13 +25,23 @@ struct wave_item {
     struct list entry;
     DMUS_IO_WAVE_ITEM_HEADER header;
     IDirectMusicObject *object;
-    IDirectSoundBuffer *buffer;
 };
 
 struct wave_part {
     struct list entry;
     DMUS_IO_WAVE_PART_HEADER header;
     struct list items;
+};
+
+/* WINESKIN: a wave of the track downloaded to a port, counted once for each download of the track that has it there */
+struct wave_download
+{
+    struct list entry;
+    IDirectMusicObject *wave;
+    IDirectMusicPort *port;
+    DWORD id;
+    UINT count;
+    UINT serial; /* of the last download or unload that counted it */
 };
 
 struct wave_track
@@ -41,7 +51,75 @@ struct wave_track
     LONG ref;
     DMUS_IO_WAVE_TRACK_HEADER header;
     struct list parts;
+    /* WINESKIN: the waves downloaded to ports, see wave_track_download() */
+    CRITICAL_SECTION cs;
+    struct list downloads;
+    UINT serial;
+    BOOL clock_time; /* the times of the items are reference times (a wave's segment) */
 };
+
+/* WINESKIN: what a wave message plays, its punkUser: a wave downloaded to a port, see struct wave_voice_info */
+struct wave_voice
+{
+    IUnknown IUnknown_iface;
+    LONG ref;
+    struct wave_voice_info info;
+};
+
+static inline struct wave_voice *impl_from_IUnknown(IUnknown *iface)
+{
+    return CONTAINING_RECORD(iface, struct wave_voice, IUnknown_iface);
+}
+
+static HRESULT WINAPI wave_voice_QueryInterface(IUnknown *iface, REFIID riid, void **ret_iface)
+{
+    TRACE("(%p, %s, %p)\n", iface, debugstr_dmguid(riid), ret_iface);
+
+    if (IsEqualIID(riid, &IID_IUnknown))
+    {
+        IUnknown_AddRef(iface);
+        *ret_iface = iface;
+        return S_OK;
+    }
+
+    *ret_iface = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI wave_voice_AddRef(IUnknown *iface)
+{
+    struct wave_voice *This = impl_from_IUnknown(iface);
+    return InterlockedIncrement(&This->ref);
+}
+
+static ULONG WINAPI wave_voice_Release(IUnknown *iface)
+{
+    struct wave_voice *This = impl_from_IUnknown(iface);
+    ULONG ref = InterlockedDecrement(&This->ref);
+
+    if (!ref)
+    {
+        IDirectMusicPort_Release(This->info.port);
+        free(This);
+    }
+
+    return ref;
+}
+
+static const IUnknownVtbl wave_voice_vtbl =
+{
+    wave_voice_QueryInterface,
+    wave_voice_AddRef,
+    wave_voice_Release,
+};
+
+/* WINESKIN: see struct wave_voice_info */
+BOOL wave_track_get_voice_info(IUnknown *iface, struct wave_voice_info *info)
+{
+    if (!iface || iface->lpVtbl != &wave_voice_vtbl) return FALSE;
+    *info = impl_from_IUnknown(iface)->info;
+    return TRUE;
+}
 
 /* struct wave_track IDirectMusicTrack8 part: */
 static inline struct wave_track *impl_from_IDirectMusicTrack8(IDirectMusicTrack8 *iface)
@@ -77,6 +155,58 @@ static HRESULT WINAPI wave_track_QueryInterface(IDirectMusicTrack8 *iface, REFII
     return S_OK;
 }
 
+/* WINESKIN: unloads a wave from its port */
+static void wave_download_destroy(struct wave_download *download)
+{
+    IDirectMusicPortDownload *port_download;
+    IDirectMusicDownload *buffer;
+    HRESULT hr;
+
+    TRACE("wave %p port %p id %lu\n", download->wave, download->port, download->id);
+
+    if (FAILED(hr = IDirectMusicPort_QueryInterface(download->port, &IID_IDirectMusicPortDownload,
+            (void **)&port_download)))
+        WARN("Failed to get the download interface of port %p, hr %#lx\n", download->port, hr);
+    else
+    {
+        if (FAILED(hr = IDirectMusicPortDownload_GetBuffer(port_download, download->id, &buffer)))
+            WARN("Failed to get the download of wave %lu, hr %#lx\n", download->id, hr);
+        else
+        {
+            if (FAILED(hr = IDirectMusicPortDownload_Unload(port_download, buffer)))
+                WARN("Failed to unload wave %lu, hr %#lx\n", download->id, hr);
+            IDirectMusicDownload_Release(buffer);
+        }
+        IDirectMusicPortDownload_Release(port_download);
+    }
+
+    list_remove(&download->entry);
+    IDirectMusicPort_Release(download->port);
+    IDirectMusicObject_Release(download->wave);
+    free(download);
+}
+
+static struct wave_download *wave_track_find_download(struct wave_track *This, IDirectMusicObject *wave,
+        IDirectMusicPort *port)
+{
+    struct wave_download *download;
+
+    LIST_FOR_EACH_ENTRY(download, &This->downloads, struct wave_download, entry)
+        if (download->wave == wave && download->port == port) return download;
+    return NULL;
+}
+
+/* WINESKIN: the port of a PChannel of an audio path, or of the performance if audio_path is NULL (as
+ * segment_states_convert_pchannel() converts the PChannels of a track's messages) */
+static HRESULT get_pchannel_port(IDirectMusicPerformance *performance, IDirectMusicAudioPath *audio_path,
+        DWORD pchannel, IDirectMusicPort **port)
+{
+    struct path_channels *path = audiopath_get_channels(audio_path);
+
+    if (path && !list_empty(&path->entry) && pchannel < path->count) pchannel += path->base;
+    return IDirectMusicPerformance_PChannelInfo(performance, pchannel, port, NULL, NULL);
+}
+
 static ULONG WINAPI wave_track_AddRef(IDirectMusicTrack8 *iface)
 {
     struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
@@ -105,13 +235,18 @@ static ULONG WINAPI wave_track_Release(IDirectMusicTrack8 *iface)
             LIST_FOR_EACH_ENTRY_SAFE(item, item2, &part->items, struct wave_item, entry)
             {
                 list_remove(&item->entry);
-                if (item->buffer) IDirectSoundBuffer_Release(item->buffer);
                 if (item->object) IDirectMusicObject_Release(item->object);
                 free(item);
             }
 
             free(part);
         }
+
+        /* WINESKIN: the waves still downloaded are unloaded */
+        while (!list_empty(&This->downloads))
+            wave_download_destroy(LIST_ENTRY(list_head(&This->downloads), struct wave_download, entry));
+        This->cs.DebugInfo->Spare[0] = 0;
+        DeleteCriticalSection(&This->cs);
 
         free(This);
     }
@@ -149,6 +284,7 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
 {
     static const DWORD handled_track_flags = DMUS_TRACKF_START | DMUS_TRACKF_SEEK | DMUS_TRACKF_DIRTY | DMUS_TRACKF_LOOP;
     struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
+    IDirectMusicAudioPath *audio_path; /* WINESKIN */
     LONG volume = This->header.lVolume;
     IDirectMusicGraph *graph;
     struct wave_part *part;
@@ -160,7 +296,8 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
 
     if (track_flags & ~handled_track_flags)
         FIXME("track_flags %#lx not implemented\n", track_flags & ~handled_track_flags);
-    if (!(track_flags & (DMUS_TRACKF_START | DMUS_TRACKF_LOOP))) return S_OK;
+    /* WINESKIN: every stretch of the segment that plays sends the waves of its times, whatever the flags */
+    /* if (!(track_flags & (DMUS_TRACKF_START | DMUS_TRACKF_LOOP))) return S_OK; */
 
     if (FAILED(hr = IDirectMusicSegmentState_QueryInterface(segment_state,
             &IID_IDirectMusicGraph, (void **)&graph)) &&
@@ -168,29 +305,68 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
             &IID_IDirectMusicGraph, (void **)&graph)))
         return hr;
 
+    audio_path = segment_state_get_audio_path(segment_state); /* WINESKIN */
+
     LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
     {
+        IDirectMusicPort *port = NULL; /* WINESKIN */
+
         volume += part->header.lVolume;
 
         LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
         {
+            struct wave_download *download;
+            struct wave_voice *voice;
             DMUS_WAVE_PMSG *msg;
+            DWORD id = 0;
 
-            if (!item->buffer) continue;
             if (item->header.rtTime < start_time) continue;
             if (item->header.rtTime >= end_time) continue;
 
-            if (FAILED(hr = IDirectMusicPerformance_AllocPMsg(performance, sizeof(*msg),
-                    (DMUS_PMSG **)&msg)))
+            /* WINESKIN: a wave plays from the port of its part's PChannel, if it is downloaded there (see
+               wave_track_download()), as a voice of the port's synthesizer (struct wave_voice) */
+            if (!port && FAILED(get_pchannel_port(performance, audio_path, part->header.dwPChannel, &port)))
+            {
+                WARN("No port for PChannel %lu\n", part->header.dwPChannel);
                 break;
+            }
+            EnterCriticalSection(&This->cs);
+            if ((download = wave_track_find_download(This, item->object, port))) id = download->id;
+            LeaveCriticalSection(&This->cs);
+            if (!download) continue;
+
+            if (!(voice = calloc(1, sizeof(*voice))))
+            {
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            voice->IUnknown_iface.lpVtbl = &wave_voice_vtbl;
+            voice->ref = 1;
+            voice->info.port = port;
+            IDirectMusicPort_AddRef(port);
+            voice->info.download_id = id;
+            voice->info.loop_start = item->header.dwLoopStart;
+            voice->info.loop_end = item->header.dwLoopEnd;
+            if (FAILED(hr = wave_get_pcm_info(item->object, &voice->info.sample_rate, &voice->info.length)))
+            {
+                WARN("Wave %p has no format, hr %#lx\n", item->object, hr);
+                IUnknown_Release(&voice->IUnknown_iface);
+                hr = S_OK;
+                continue;
+            }
+            if (FAILED(hr = IDirectMusicPerformance_AllocPMsg(performance, sizeof(*msg), (DMUS_PMSG **)&msg)))
+            {
+                IUnknown_Release(&voice->IUnknown_iface);
+                break;
+            }
 
             msg->mtTime = item->header.rtTime + time_offset;
             msg->dwFlags = DMUS_PMSGF_MUSICTIME;
+            if (This->clock_time) msg->dwFlags |= DMUS_PMSGF_LOCKTOREFTIME; /* WINESKIN: its duration is a reference time */
             msg->dwPChannel = part->header.dwPChannel;
             msg->dwVirtualTrackID = track_id;
             msg->dwType = DMUS_PMSGT_WAVE;
-            msg->punkUser = (IUnknown *)item->buffer;
-            IDirectSoundBuffer_AddRef(item->buffer);
+            msg->punkUser = &voice->IUnknown_iface;
 
             msg->rtStartOffset = item->header.rtStartOffset;
             msg->rtDuration = item->header.rtDuration;
@@ -205,6 +381,7 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
             }
         }
 
+        if (port) IDirectMusicPort_Release(port);
         volume -= part->header.lVolume;
     }
 
@@ -221,66 +398,98 @@ static HRESULT WINAPI wave_track_GetParam(IDirectMusicTrack8 *iface, REFGUID typ
     return DMUS_E_GET_UNSUPPORTED;
 }
 
-static HRESULT download_to_audio_path(struct wave_track *This, IUnknown *object)
+/* WINESKIN: the waves of the track download to the ports of their parts' PChannels, of an audio path or of the
+ * performance (object is either), and play as voices of the ports' synthesizers (DMUS_PMSGT_WAVE in performance.c).
+ * A download counts once for each wave and port, and an unload takes a count back: a wave is unloaded from a port no
+ * download has it in any more. A part whose PChannel has no port leaves its waves out. */
+static HRESULT wave_track_download(struct wave_track *This, IUnknown *object, BOOL download)
 {
+    IDirectMusicAudioPath *audio_path = NULL;
     IDirectMusicPerformance8 *performance;
-    IDirectMusicAudioPath *audio_path;
+    struct wave_download *entry;
     struct wave_part *part;
     struct wave_item *item;
-    IDirectSound *dsound;
+    UINT serial;
     HRESULT hr;
 
-    if (FAILED(hr = IUnknown_QueryInterface(object, &IID_IDirectMusicPerformance8, (void **)&performance))
-            && SUCCEEDED(hr = IUnknown_QueryInterface(object, &IID_IDirectMusicAudioPath, (void **)&audio_path)))
+    if (!object) return E_POINTER;
+    if (FAILED(hr = IUnknown_QueryInterface(object, &IID_IDirectMusicPerformance8, (void **)&performance)))
     {
-        hr = IDirectMusicAudioPath_GetObjectInPath(audio_path, DMUS_PCHANNEL_ALL, DMUS_PATH_PERFORMANCE, 0,
-                &GUID_All_Objects, 0, &IID_IDirectMusicPerformance8, (void **)&performance);
-        IDirectMusicAudioPath_Release(audio_path);
+        if (FAILED(hr = IUnknown_QueryInterface(object, &IID_IDirectMusicAudioPath, (void **)&audio_path)))
+        {
+            WARN("%p is no performance or audio path, hr %#lx\n", object, hr);
+            return hr;
+        }
+        if (FAILED(hr = IDirectMusicAudioPath_GetObjectInPath(audio_path, DMUS_PCHANNEL_ALL, DMUS_PATH_PERFORMANCE, 0,
+                &GUID_All_Objects, 0, &IID_IDirectMusicPerformance8, (void **)&performance)))
+        {
+            WARN("Failed to get the performance of audio path %p, hr %#lx\n", audio_path, hr);
+            IDirectMusicAudioPath_Release(audio_path);
+            return hr;
+        }
     }
 
-    if (SUCCEEDED(hr))
-        hr = performance_get_dsound(performance, &dsound);
-    IDirectMusicPerformance8_Release(performance);
-
-    if (FAILED(hr))
-    {
-        WARN("Failed to get direct sound from param %p, hr %#lx\n", object, hr);
-        return hr;
-    }
+    EnterCriticalSection(&This->cs);
+    serial = ++This->serial;
 
     LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
     {
+        IDirectMusicPortDownload *port_download;
+        IDirectMusicPort *port;
+
+        if (FAILED(hr = get_pchannel_port((IDirectMusicPerformance *)performance, audio_path,
+                part->header.dwPChannel, &port)))
+        {
+            WARN("No port for PChannel %lu, hr %#lx\n", part->header.dwPChannel, hr);
+            continue;
+        }
+
         LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
         {
-            if (item->buffer) continue;
-            if (FAILED(hr = wave_download_to_dsound(item->object, dsound, &item->buffer)))
+            if (!item->object) continue;
+
+            if ((entry = wave_track_find_download(This, item->object, port)))
             {
-                WARN("Failed to download wave %p to direct sound, hr %#lx\n", item->object, hr);
-                goto done;
+                if (entry->serial == serial) continue;
+                entry->serial = serial;
+                if (download) entry->count++;
+                else if (!--entry->count) wave_download_destroy(entry);
+                continue;
             }
+            if (!download) continue;
+
+            if (!(entry = calloc(1, sizeof(*entry)))) break;
+            if (FAILED(hr = IDirectMusicPort_QueryInterface(port, &IID_IDirectMusicPortDownload, (void **)&port_download)))
+                WARN("Port %p can't download, hr %#lx\n", port, hr);
+            else
+            {
+                if (FAILED(hr = wave_download_to_port(item->object, port_download, &entry->id)))
+                    WARN("Failed to download wave %p to port %p, hr %#lx\n", item->object, port, hr);
+                IDirectMusicPortDownload_Release(port_download);
+            }
+            if (FAILED(hr))
+            {
+                free(entry);
+                continue;
+            }
+
+            TRACE("wave %p port %p id %lu\n", item->object, port, entry->id);
+            entry->wave = item->object;
+            IDirectMusicObject_AddRef(entry->wave);
+            entry->port = port;
+            IDirectMusicPort_AddRef(entry->port);
+            entry->count = 1;
+            entry->serial = serial;
+            list_add_tail(&This->downloads, &entry->entry);
         }
+
+        IDirectMusicPort_Release(port);
     }
 
-done:
-    IDirectSound_Release(dsound);
-    return hr;
-}
+    LeaveCriticalSection(&This->cs);
 
-static HRESULT unload_from_audio_path(struct wave_track *This)
-{
-    struct wave_part *part;
-    struct wave_item *item;
-
-    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
-    {
-        LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
-        {
-            if (!item->buffer) continue;
-            IDirectSoundBuffer_Release(item->buffer);
-            item->buffer = NULL;
-        }
-    }
-
+    if (audio_path) IDirectMusicAudioPath_Release(audio_path);
+    IDirectMusicPerformance8_Release(performance);
     return S_OK;
 }
 
@@ -295,25 +504,16 @@ static HRESULT WINAPI wave_track_SetParam(IDirectMusicTrack8 *iface, REFGUID typ
         FIXME("GUID_Disable_Auto_Download not handled yet\n");
         return S_OK;
     }
-    if (IsEqualGUID(type, &GUID_Download)) {
-        FIXME("GUID_Download not handled yet\n");
-        return S_OK;
-    }
-    if (IsEqualGUID(type, &GUID_DownloadToAudioPath))
-    {
-        IUnknown *object = param;
-        return download_to_audio_path(This, object);
-    }
+    /* WINESKIN: see wave_track_download() */
+    if (IsEqualGUID(type, &GUID_Download) || IsEqualGUID(type, &GUID_DownloadToAudioPath))
+        return wave_track_download(This, param, TRUE);
     if (IsEqualGUID(type, &GUID_Enable_Auto_Download)) {
         FIXME("GUID_Enable_Auto_Download not handled yet\n");
         return S_OK;
     }
-    if (IsEqualGUID(type, &GUID_Unload)) {
-        FIXME("GUID_Unload not handled yet\n");
-        return S_OK;
-    }
-    if (IsEqualGUID(type, &GUID_UnloadFromAudioPath))
-        return unload_from_audio_path(This);
+    /* WINESKIN: see wave_track_download() */
+    if (IsEqualGUID(type, &GUID_Unload) || IsEqualGUID(type, &GUID_UnloadFromAudioPath))
+        return wave_track_download(This, param, FALSE);
 
     return DMUS_E_TYPE_UNSUPPORTED;
 }
@@ -434,50 +634,6 @@ static const IDirectMusicTrack8Vtbl dmtrack8_vtbl = {
     wave_track_Compose,
     wave_track_Join
 };
-
-/* WINESKIN: a segment state stopped (Stop, StopEx) stops the waves of its wave tracks, rewound: Game Maker 8
- * stops a sound with StopEx, and the sound's wave would otherwise play on to its end */
-void wave_track_stop(IDirectMusicTrack *iface)
-{
-    struct wave_track *This;
-    struct wave_part *part;
-    struct wave_item *item;
-
-    if (!iface || iface->lpVtbl != (void *)&dmtrack8_vtbl) return;
-    This = impl_from_IDirectMusicTrack8((IDirectMusicTrack8 *)iface);
-
-    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
-    {
-        LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
-        {
-            if (!item->buffer) continue;
-            IDirectSoundBuffer_Stop(item->buffer);
-            IDirectSoundBuffer_SetCurrentPosition(item->buffer, 0);
-        }
-    }
-}
-
-
-/* WINESKIN: sets the volume of the track's waves that play on an audio path of volume path_volume */
-void wave_track_set_path_volume(IDirectMusicTrack *iface, LONG path_volume)
-{
-    struct wave_track *This;
-    struct wave_part *part;
-    struct wave_item *item;
-
-    if (!iface || iface->lpVtbl != (void *)&dmtrack8_vtbl) return;
-    This = impl_from_IDirectMusicTrack8((IDirectMusicTrack8 *)iface);
-
-    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
-    {
-        LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
-        {
-            LONG volume = This->header.lVolume + part->header.lVolume + item->header.lVolume + path_volume;
-            if (!item->buffer) continue;
-            IDirectSoundBuffer_SetVolume(item->buffer, max(DSBVOLUME_MIN, min(DSBVOLUME_MAX, volume)));
-        }
-    }
-}
 
 static HRESULT parse_wave_item(struct wave_part *part, IStream *stream, struct chunk_entry *wavi)
 {
@@ -650,6 +806,10 @@ HRESULT create_dmwavetrack(REFIID lpcGUID, void **ppobj)
                   (IUnknown *)&track->IDirectMusicTrack8_iface);
     track->dmobj.IPersistStream_iface.lpVtbl = &persiststream_vtbl;
     list_init(&track->parts);
+    /* WINESKIN */
+    list_init(&track->downloads);
+    InitializeCriticalSectionEx(&track->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+    track->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": wave_track.cs");
 
     hr = IDirectMusicTrack8_QueryInterface(&track->IDirectMusicTrack8_iface, lpcGUID, ppobj);
     IDirectMusicTrack8_Release(&track->IDirectMusicTrack8_iface);
@@ -668,6 +828,7 @@ HRESULT wave_track_create_from_chunk(IStream *stream, struct chunk_entry *parent
 
     if (FAILED(hr = create_dmwavetrack(&IID_IDirectMusicTrack8, (void **)&iface))) return hr;
     This = impl_from_IDirectMusicTrack8(iface);
+    This->clock_time = TRUE; /* WINESKIN: a wave's segment */
 
     if (!(part = calloc(1, sizeof(*part))))
     {

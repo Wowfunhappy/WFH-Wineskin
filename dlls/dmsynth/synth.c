@@ -211,11 +211,13 @@ struct wave
     struct list entry;
     LONG ref;
     UINT id;
+    UINT sample_count; /* WINESKIN: of each channel */
 
     HRESULT (CALLBACK *callback)(HANDLE handle, HANDLE user_data);
     HANDLE user_data;
 
     fluid_sample_t *fluid_sample;
+    fluid_sample_t *fluid_sample_right; /* WINESKIN: of a wave of two channels or more, fluid_sample has the left */
     short samples[];
 };
 
@@ -234,6 +236,7 @@ static void wave_release(struct wave *wave)
         if (wave->callback)
             wave->callback(wave, wave->user_data);
         delete_fluid_sample(wave->fluid_sample);
+        if (wave->fluid_sample_right) delete_fluid_sample(wave->fluid_sample_right); /* WINESKIN */
         free(wave);
     }
 }
@@ -324,18 +327,53 @@ struct preset
     struct synth *synth;
 };
 
-/* WINESKIN: a structured event (a MIDI message of up to 3 bytes) or an unstructured one (a system exclusive
- * message, sysex set) */
+/* WINESKIN: a wave voice (PlayVoice()) is a FluidSynth voice of a mono wave, or two of a stereo one panned left and
+ * right, that fluid_synth_start() starts under the voice's id (WAVE_VOICE_ID(), which no note's id reaches) and
+ * fluid_synth_stop() stops. The voices are of the voice's channel, as a note's: the channel's volume, expression, pan,
+ * pitch bend, effects sends and buses apply, and the synthesizer's gain as for a note at full velocity. Their key is
+ * one no MIDI note has (WAVE_VOICE_KEY), so that the channel's notes leave them alone; generators give them the key of
+ * their root (WAVE_VOICE_ROOT_KEY), and they sound at the pitch of the wave with the voice's own. */
+#define WAVE_VOICE_ID(id) (0x80000000u | (id))
+#define WAVE_VOICE_KEY 128
+#define WAVE_VOICE_ROOT_KEY 60
+
+/* WINESKIN: a wave voice that PlayVoice() starts, or that StopVoice() stops (wave NULL) */
+struct wave_voice
+{
+    DWORD id;
+    DWORD channel;
+    struct wave *wave;
+    LONG pitch, volume;
+    SAMPLE_TIME start, loop_start, loop_end;
+};
+
+/* WINESKIN: a structured event (a MIDI message of up to 3 bytes), an unstructured one (a system exclusive
+ * message), or the start or stop of a wave voice */
+enum event_type
+{
+    EVENT_MIDI,
+    EVENT_SYSEX,
+    EVENT_VOICE_PLAY,
+    EVENT_VOICE_STOP,
+};
+
 struct event
 {
     struct list entry;
     REFERENCE_TIME time;
     LONGLONG position;
     DWORD group;
-    BOOL sysex;
+    enum event_type type;
+    struct wave_voice voice;
     UINT size;
     BYTE midi[]; /* at least 3 bytes */
 };
+
+static void event_destroy(struct event *event)
+{
+    if (event->voice.wave) wave_release(event->voice.wave);
+    free(event);
+}
 
 /* WINESKIN: the synthesizer's channels: a channel group is 16 MIDI channels of its own, and a FluidSynth
  * synthesizer has at most 256 channels, so each unit plays 16 channel groups. Unit 0 exists while the synthesizer is
@@ -437,6 +475,8 @@ struct synth
     int note_delay; /* WINESKIN: of the note being started, in samples from the start of the unit's next block */
     struct synth_unit *note_unit; /* WINESKIN: of the note being started */
     UINT note_output; /* WINESKIN: of the note being started */
+    const struct wave_voice *voice; /* WINESKIN: the wave voice being started, see synth_wave_noteon() */
+    fluid_preset_t *wave_preset; /* WINESKIN: see synth_wave_noteon() */
 
     /* WINESKIN: see MAX_OUTPUTS */
     struct output outputs[MAX_OUTPUTS];
@@ -523,9 +563,10 @@ static ULONG WINAPI synth_Release(IDirectMusicSynth8 *iface)
         LIST_FOR_EACH_ENTRY_SAFE(event, next, &This->events, struct event, entry)
         {
             list_remove(&event->entry);
-            free(event);
+            event_destroy(event); /* WINESKIN */
         }
 
+        delete_fluid_preset(This->wave_preset); /* WINESKIN */
         fluid_sfont_set_data(This->fluid_sfont, NULL);
         delete_fluid_sfont(This->fluid_sfont);
         This->fluid_sfont = NULL;
@@ -962,11 +1003,13 @@ static HRESULT synth_download_wave(struct synth *This, DMUS_DOWNLOADINFO *info, 
 {
     DMUS_WAVE *wave_info = (DMUS_WAVE *)(data + offsets[0]);
     DMUS_WAVEDATA *wave_data = (DMUS_WAVEDATA *)(data + offsets[wave_info->ulWaveDataIdx]);
+    const WAVEFORMATEX *format = &wave_info->WaveformatEx; /* WINESKIN */
+    UINT sample_count, channels, bytes, i, c;
+    fluid_sample_t *fluid_samples[2] = {0};
+    short *samples[2];
     struct wave *wave;
-    UINT sample_count;
-    short *samples;
+    BOOL copy;
     size_t size;
-    int i;
 
     if (TRACE_ON(dmsynth))
     {
@@ -982,48 +1025,55 @@ static HRESULT synth_download_wave(struct synth *This, DMUS_DOWNLOADINFO *info, 
     }
 
     if (wave_info->ulFirstExtCkIdx) FIXME("Wave extensions not implemented\n");
-    if (wave_info->WaveformatEx.wFormatTag != WAVE_FORMAT_PCM) return DMUS_E_NOTPCM;
+    if (format->wFormatTag != WAVE_FORMAT_PCM) return DMUS_E_NOTPCM;
 
-    sample_count = wave_data->cbSize / wave_info->WaveformatEx.nBlockAlign;
-    size = wave_info->WaveformatEx.nBlockAlign == 2 ? sizeof(struct wave)
-            : offsetof(struct wave, samples[sample_count]);
+    /* WINESKIN: 8, 16, 24 and 32-bit samples of any number of channels: the first two channels play, each as 16-bit
+       samples of its own (the left in fluid_sample, the right in fluid_sample_right); the samples of 16-bit mono
+       waves are read where they are */
+    channels = format->nChannels;
+    bytes = format->wBitsPerSample ? (format->wBitsPerSample + 7) / 8 : format->nBlockAlign / max(channels, 1);
+    if (!channels || !bytes || bytes > 4 || format->nBlockAlign < channels * bytes) return DMUS_E_BADWAVE;
+    if (channels > 2) FIXME("Only the first two of %u channels play\n", channels);
+    channels = min(channels, 2);
+    sample_count = wave_data->cbSize / format->nBlockAlign;
+    copy = channels != 1 || bytes != 2 || format->nBlockAlign != 2;
+
+    size = copy ? offsetof(struct wave, samples[channels * sample_count]) : sizeof(struct wave);
     if (!(wave = calloc(1, size))) return E_OUTOFMEMORY;
     wave->ref = 1;
     wave->id = info->dwDLId;
+    wave->sample_count = sample_count;
 
-    samples = wave->samples;
-    if (wave_info->WaveformatEx.nBlockAlign == 1)
+    samples[0] = copy ? wave->samples : (short *)wave_data->byData;
+    samples[1] = wave->samples + sample_count;
+    for (i = 0; copy && i < sample_count; i++)
     {
-        for (i = 0; i < sample_count; ++i)
+        for (c = 0; c < channels; c++)
         {
-            short sample = (wave_data->byData[i] - 0x80) << 8;
-            wave->samples[i] = sample;
-        }
-    }
-    else if (wave_info->WaveformatEx.nBlockAlign == 2)
-    {
-        samples = (short *)wave_data->byData;
-    }
-    else if (wave_info->WaveformatEx.nBlockAlign == 4)
-    {
-        for (i = 0; i < sample_count; ++i)
-        {
-            short sample = ((UINT *)wave_data->byData)[i] >> 16;
-            wave->samples[i] = sample;
+            const BYTE *src = wave_data->byData + i * format->nBlockAlign + c * bytes;
+            /* the most significant 16 bits, unsigned for 8-bit samples */
+            if (bytes == 1) samples[c][i] = (src[0] - 0x80) << 8;
+            else samples[c][i] = (short)(src[bytes - 2] | (src[bytes - 1] << 8));
         }
     }
 
-    if (!(wave->fluid_sample = new_fluid_sample()))
+    for (c = 0; c < channels; c++)
     {
-        WARN("Failed to allocate FluidSynth sample\n");
-        free(wave);
-        return FLUID_FAILED;
-    }
+        if (!(fluid_samples[c] = new_fluid_sample()))
+        {
+            WARN("Failed to allocate FluidSynth sample\n");
+            if (c) delete_fluid_sample(fluid_samples[0]);
+            free(wave);
+            return E_OUTOFMEMORY;
+        }
 
-    /* Although the doc says there should be 8-frame padding around the data,
-     * FluidSynth doesn't actually require this since version 1.0.8. */
-    fluid_sample_set_sound_data(wave->fluid_sample, samples, NULL, sample_count,
-            wave_info->WaveformatEx.nSamplesPerSec, FALSE);
+        /* Although the doc says there should be 8-frame padding around the data,
+         * FluidSynth doesn't actually require this since version 1.0.8. */
+        fluid_sample_set_sound_data(fluid_samples[c], samples[c], NULL, sample_count,
+                format->nSamplesPerSec, FALSE);
+    }
+    wave->fluid_sample = fluid_samples[0];
+    wave->fluid_sample_right = fluid_samples[1];
 
     EnterCriticalSection(&This->cs);
     list_add_tail(&This->waves, &wave->entry);
@@ -1155,6 +1205,18 @@ static HRESULT synth_prepare_unit(struct synth *This, DWORD group)
     return S_OK;
 }
 
+/* WINESKIN: events play in the order of their times, those of the same time in the order they came */
+static void synth_queue_event(struct synth *This, struct event *event)
+{
+    struct event *next_event;
+
+    EnterCriticalSection(&This->cs);
+    LIST_FOR_EACH_ENTRY(next_event, &This->events, struct event, entry)
+        if (next_event->time > event->time) break;
+    list_add_before(&next_event->entry, &event->entry);
+    LeaveCriticalSection(&This->cs);
+}
+
 static HRESULT WINAPI synth_PlayBuffer(IDirectMusicSynth8 *iface,
         REFERENCE_TIME time, BYTE *buffer, DWORD size)
 {
@@ -1168,7 +1230,7 @@ static HRESULT WINAPI synth_PlayBuffer(IDirectMusicSynth8 *iface,
     while ((data = (BYTE *)(head + 1)) < end)
     {
         DMUS_EVENTHEADER *next = ROUND_ADDR(data + head->cbEvent + 7, 7);
-        struct event *event, *next_event;
+        struct event *event;
         LONGLONG position;
 
         if ((BYTE *)next > end) return E_INVALIDARG;
@@ -1186,14 +1248,9 @@ static HRESULT WINAPI synth_PlayBuffer(IDirectMusicSynth8 *iface,
             event->time = time + head->rtDelta;
             event->position = position;
             event->group = head->dwChannelGroup; /* WINESKIN */
-            event->sysex = !(head->dwFlags & DMUS_EVENT_STRUCTURED);
+            event->type = head->dwFlags & DMUS_EVENT_STRUCTURED ? EVENT_MIDI : EVENT_SYSEX;
             event->size = head->cbEvent;
-
-            EnterCriticalSection(&This->cs);
-            LIST_FOR_EACH_ENTRY(next_event, &This->events, struct event, entry)
-                if (next_event->time > event->time) break;
-            list_add_before(&next_event->entry, &event->entry);
-            LeaveCriticalSection(&This->cs);
+            synth_queue_event(This, event);
         }
 
         head = next;
@@ -1600,6 +1657,8 @@ static HRESULT synth_render(struct synth *This, short *buffer, DWORD length, LON
         struct synth_unit *unit;
         UINT group, fluid_chan;
 
+        if (event->type == EVENT_VOICE_PLAY) chan = event->voice.channel; /* WINESKIN */
+
         if (offset >= length) break;
         if (offset > 0)
         {
@@ -1611,17 +1670,39 @@ static HRESULT synth_render(struct synth *This, short *buffer, DWORD length, LON
 
         TRACE("group %lu status %#x chan %#x midi %#x %#x\n", event->group, status, chan, event->midi[1], event->midi[2]);
 
+        /* WINESKIN: see synth_wave_noteon() */
+        if (event->type == EVENT_VOICE_STOP)
+        {
+            for (i = 0; i < MAX_UNITS; i++)
+                if (This->units[i]) fluid_synth_stop(This->units[i]->fluid_synth, WAVE_VOICE_ID(event->voice.id));
+            list_remove(&event->entry);
+            event_destroy(event);
+            continue;
+        }
+
         /* WINESKIN */
         if (!(unit = synth_get_unit(This, event->group, &group)))
         {
             list_remove(&event->entry);
-            free(event);
+            event_destroy(event);
             continue;
         }
         fluid_synth = unit->fluid_synth;
         fluid_chan = group * GROUP_CHANNELS + chan;
 
-        if (event->sysex)
+        if (event->type == EVENT_VOICE_PLAY) /* WINESKIN: see synth_wave_noteon() */
+        {
+            offset = event->position - position - (BLOCK_SIZE - unit->block_pos) % BLOCK_SIZE;
+            This->note_delay = max(0, min(BLOCK_SIZE, offset));
+            This->note_output = This->channel_outputs[event->group ? event->group - 1 : 0][chan];
+            This->voice = &event->voice;
+            if (fluid_synth_start(fluid_synth, WAVE_VOICE_ID(event->voice.id), This->wave_preset, 0, fluid_chan,
+                    WAVE_VOICE_ROOT_KEY, 127) != FLUID_OK)
+                WARN("Failed to start voice %lu of wave %u\n", event->voice.id, event->voice.wave->id);
+            This->voice = NULL;
+            This->note_output = 0;
+        }
+        else if (event->type == EVENT_SYSEX) /* WINESKIN */
             synth_process_sysex(This, unit, group, event);
         else if (event->midi[0] == MIDI_SYSTEM_RESET)
         {
@@ -1676,7 +1757,7 @@ static HRESULT synth_render(struct synth *This, short *buffer, DWORD length, LON
         }
 
         list_remove(&event->entry);
-        free(event);
+        event_destroy(event); /* WINESKIN */
     }
     /* the notes started may have given send buses effects units */
     for (i = 0; buses && i < buses->count; i++) synth_get_bus_source(This, buses->buses[i], &buses->sources[i]);
@@ -1771,26 +1852,72 @@ static HRESULT WINAPI synth_GetAppend(IDirectMusicSynth8 *iface, DWORD *append)
     return S_OK;
 }
 
+/* WINESKIN: a voice of a downloaded wave starts on a channel at a time: see synth_wave_noteon() */
 static HRESULT WINAPI synth_PlayVoice(IDirectMusicSynth8 *iface,
         REFERENCE_TIME ref_time, DWORD voice_id, DWORD channel_group, DWORD channel, DWORD dwDLId,
         LONG prPitch, LONG vrVolume, SAMPLE_TIME stVoiceStart, SAMPLE_TIME stLoopStart,
         SAMPLE_TIME stLoopEnd)
 {
     struct synth *This = impl_from_IDirectMusicSynth8(iface);
+    struct event *event;
+    LONGLONG position;
+    struct wave *wave;
+    HRESULT hr;
 
-    FIXME("(%p, 0x%s, %ld, %ld, %ld, %ld, %li, %li, 0x%s, 0x%s, 0x%s): stub\n",
+    TRACE("(%p, 0x%s, %ld, %ld, %ld, %ld, %li, %li, 0x%s, 0x%s, 0x%s)\n",
           This, wine_dbgstr_longlong(ref_time), voice_id, channel_group, channel, dwDLId, prPitch, vrVolume,
           wine_dbgstr_longlong(stVoiceStart), wine_dbgstr_longlong(stLoopStart), wine_dbgstr_longlong(stLoopEnd));
+
+    if (!This->open) return DMUS_E_SYNTHNOTCONFIGURED;
+    if (!This->sink) return DMUS_E_NOSYNTHSINK;
+    if (channel >= GROUP_CHANNELS) return E_INVALIDARG;
+    if (FAILED(hr = IDirectMusicSynthSink_RefTimeToSample(This->sink, ref_time, &position))) return hr;
+    if (FAILED(hr = synth_prepare_unit(This, channel_group))) return hr;
+    if (!(wave = synth_find_wave_from_id(This, dwDLId))) return DMUS_E_NOT_DOWNLOADED_TO_PORT;
+
+    if (!(event = calloc(1, sizeof(*event) + 3)))
+    {
+        wave_release(wave);
+        return E_OUTOFMEMORY;
+    }
+    event->time = ref_time;
+    event->position = position;
+    event->group = channel_group;
+    event->type = EVENT_VOICE_PLAY;
+    event->voice.id = voice_id;
+    event->voice.channel = channel;
+    event->voice.wave = wave;
+    event->voice.pitch = prPitch;
+    event->voice.volume = vrVolume;
+    event->voice.start = stVoiceStart;
+    event->voice.loop_start = stLoopStart;
+    event->voice.loop_end = stLoopEnd;
+    synth_queue_event(This, event);
 
     return S_OK;
 }
 
+/* WINESKIN: a wave voice stops at a time, with its release */
 static HRESULT WINAPI synth_StopVoice(IDirectMusicSynth8 *iface,
         REFERENCE_TIME ref_time, DWORD voice_id)
 {
     struct synth *This = impl_from_IDirectMusicSynth8(iface);
+    struct event *event;
+    LONGLONG position;
+    HRESULT hr;
 
-    FIXME("(%p, 0x%s, %ld): stub\n", This, wine_dbgstr_longlong(ref_time), voice_id);
+    TRACE("(%p, 0x%s, %ld)\n", This, wine_dbgstr_longlong(ref_time), voice_id);
+
+    if (!This->open) return DMUS_E_SYNTHNOTCONFIGURED;
+    if (!This->sink) return DMUS_E_NOSYNTHSINK;
+    if (FAILED(hr = IDirectMusicSynthSink_RefTimeToSample(This->sink, ref_time, &position))) return hr;
+
+    if (!(event = calloc(1, sizeof(*event) + 3))) return E_OUTOFMEMORY;
+    event->time = ref_time;
+    event->position = position;
+    event->type = EVENT_VOICE_STOP;
+    event->voice.id = voice_id;
+    synth_queue_event(This, event);
 
     return S_OK;
 }
@@ -2459,21 +2586,10 @@ static void set_default_voice_connections(fluid_voice_t *fluid_voice)
     add_voice_connections(fluid_voice, &list, connections);
 }
 
-static int play_region(struct synth *synth, fluid_synth_t *fluid_synth, struct instrument *instrument,
-        struct region *region, int chan, int key, int vel)
+/* WINESKIN: the synthesizer keeps the wave of a FluidSynth voice while the voice plays (see synth_render()) */
+static BOOL synth_keep_voice_wave(struct synth *synth, fluid_voice_t *fluid_voice, struct wave *wave)
 {
-    struct articulation *articulation;
-    fluid_voice_t *fluid_voice;
     struct voice *voice;
-    struct wave *wave;
-
-    wave = region->wave;
-
-    if (!(fluid_voice = fluid_synth_alloc_voice(fluid_synth, wave->fluid_sample, chan, key, vel)))
-    {
-        WARN("Failed to allocate FluidSynth voice\n");
-        return FLUID_FAILED;
-    }
 
     LIST_FOR_EACH_ENTRY(voice, &synth->voices, struct voice, entry)
     {
@@ -2491,13 +2607,40 @@ static int play_region(struct synth *synth, fluid_synth_t *fluid_synth, struct i
     if (&voice->entry == &synth->voices)
     {
         if (!(voice = calloc(1, sizeof(struct voice))))
-            return FLUID_FAILED;
+            return FALSE;
         voice->fluid_voice = fluid_voice;
         list_add_tail(&synth->voices, &voice->entry);
     }
 
     voice->wave = wave;
     wave_addref(voice->wave);
+    return TRUE;
+}
+
+static int play_region(struct synth *synth, fluid_synth_t *fluid_synth, struct instrument *instrument,
+        struct region *region, int chan, int key, int vel)
+{
+    struct articulation *articulation;
+    fluid_voice_t *fluid_voice;
+    fluid_sample_t *fluid_sample;
+    struct wave *wave;
+
+    wave = region->wave;
+
+    /* WINESKIN: a region of a wave of two channels plays the one its wave link names, the left unless it names the
+       right alone */
+    fluid_sample = wave->fluid_sample;
+    if (wave->fluid_sample_right && (region->wave_link.ulChannel & (WAVELINK_CHANNEL_LEFT | WAVELINK_CHANNEL_RIGHT))
+            == WAVELINK_CHANNEL_RIGHT)
+        fluid_sample = wave->fluid_sample_right;
+
+    if (!(fluid_voice = fluid_synth_alloc_voice(fluid_synth, fluid_sample, chan, key, vel)))
+    {
+        WARN("Failed to allocate FluidSynth voice\n");
+        return FLUID_FAILED;
+    }
+
+    if (!synth_keep_voice_wave(synth, fluid_voice, wave)) return FLUID_FAILED; /* WINESKIN */
 
     set_default_voice_connections(fluid_voice);
     if (region->wave_sample.cSampleLoops)
@@ -2522,18 +2665,91 @@ static int play_region(struct synth *synth, fluid_synth_t *fluid_synth, struct i
     LIST_FOR_EACH_ENTRY(articulation, &region->articulations, struct articulation, entry)
         /* add_voice_connections(fluid_voice, &articulation->list, articulation->connections); */
         add_downloaded_voice_connections(fluid_voice, &articulation->list, articulation->connections); /* WINESKIN */
-    fluid_voice_gen_incr(voice->fluid_voice, GEN_ATTENUATION,
+    fluid_voice_gen_incr(fluid_voice, GEN_ATTENUATION,
             region->wave_sample.lAttenuation / -65536.);
     /* Unlike FluidSynth, native applies the gain limit after the panning. At
      * least for the center pan we can replicate this by applying a panning
      * attenuation here. */
-    fluid_voice_gen_incr(voice->fluid_voice, GEN_ATTENUATION, -CENTER_PAN_GAIN);
-    fluid_voice_gen_set(voice->fluid_voice, GEN_EXCLUSIVECLASS, region->group);
+    fluid_voice_gen_incr(fluid_voice, GEN_ATTENUATION, -CENTER_PAN_GAIN);
+    fluid_voice_gen_set(fluid_voice, GEN_EXCLUSIVECLASS, region->group);
     fluid_voice_set_start_delay(fluid_voice, synth->note_delay); /* WINESKIN */
     synth_set_voice_output(synth, fluid_voice, synth->note_output); /* WINESKIN */
     fluid_synth_start_voice(fluid_synth, fluid_voice);
 
     return FLUID_OK;
+}
+
+/* WINESKIN: sets the fine and coarse generators of a sample address offset */
+static void set_voice_address(fluid_voice_t *fluid_voice, int fine_gen, int coarse_gen, UINT offset)
+{
+    fluid_voice_gen_set(fluid_voice, fine_gen, offset % 32768);
+    fluid_voice_gen_set(fluid_voice, coarse_gen, offset / 32768);
+}
+
+/* WINESKIN: starts the FluidSynth voices of the wave voice being started (synth->voice, see WAVE_VOICE_ID()) */
+static int synth_wave_noteon(fluid_preset_t *fluid_preset, fluid_synth_t *fluid_synth, int chan, int key, int vel)
+{
+    struct synth *synth = fluid_preset_get_data(fluid_preset);
+    const struct wave_voice *voice = synth->voice;
+    fluid_sample_t *fluid_samples[2];
+    fluid_voice_t *fluid_voice;
+    UINT i, count;
+
+    TRACE("(%p, %p, %u, %u, %u)\n", fluid_preset, fluid_synth, chan, key, vel);
+
+    if (!voice) return FLUID_FAILED;
+    fluid_samples[0] = voice->wave->fluid_sample;
+    fluid_samples[1] = voice->wave->fluid_sample_right;
+    count = fluid_samples[1] ? 2 : 1;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!(fluid_voice = fluid_synth_alloc_voice(fluid_synth, fluid_samples[i], chan, WAVE_VOICE_KEY, vel)))
+        {
+            WARN("Failed to allocate FluidSynth voice\n");
+            return FLUID_FAILED;
+        }
+        if (!synth_keep_voice_wave(synth, fluid_voice, voice->wave)) return FLUID_FAILED;
+
+        set_default_voice_connections(fluid_voice);
+        fluid_voice_gen_set(fluid_voice, GEN_KEYNUM, WAVE_VOICE_ROOT_KEY);
+        fluid_voice_gen_set(fluid_voice, GEN_OVERRIDEROOTKEY, WAVE_VOICE_ROOT_KEY);
+        fluid_voice_gen_set(fluid_voice, GEN_COARSETUNE, voice->pitch / 100);
+        fluid_voice_gen_set(fluid_voice, GEN_FINETUNE, voice->pitch % 100);
+        set_voice_address(fluid_voice, GEN_STARTADDROFS, GEN_STARTADDRCOARSEOFS,
+                min(voice->start, voice->wave->sample_count));
+        if (voice->loop_end > voice->loop_start && voice->loop_end <= voice->wave->sample_count)
+        {
+            fluid_voice_gen_set(fluid_voice, GEN_SAMPLEMODE, FLUID_LOOP_DURING_RELEASE);
+            set_voice_address(fluid_voice, GEN_STARTLOOPADDROFS, GEN_STARTLOOPADDRCOARSEOFS, voice->loop_start);
+            set_voice_address(fluid_voice, GEN_ENDLOOPADDROFS, GEN_ENDLOOPADDRCOARSEOFS, voice->loop_end);
+        }
+        if (count == 2) fluid_voice_gen_set(fluid_voice, GEN_PAN, i ? 500. : -500.);
+        fluid_voice_gen_incr(fluid_voice, GEN_ATTENUATION, voice->volume / -10.);
+        /* see play_region() */
+        fluid_voice_gen_incr(fluid_voice, GEN_ATTENUATION, -CENTER_PAN_GAIN);
+        fluid_voice_set_start_delay(fluid_voice, synth->note_delay);
+        synth_set_voice_output(synth, fluid_voice, synth->note_output);
+        fluid_synth_start_voice(fluid_synth, fluid_voice);
+        TRACE("voice %lu channel %d output %u: fluid voice %p, attenuation %f cB\n", voice->id, chan,
+                synth->note_output, fluid_voice, fluid_voice_gen_get(fluid_voice, GEN_ATTENUATION));
+    }
+
+    return FLUID_OK;
+}
+
+static const char *synth_wave_preset_get_name(fluid_preset_t *fluid_preset)
+{
+    return "DirectMusicSynth waves";
+}
+
+static int synth_wave_preset_get_number(fluid_preset_t *fluid_preset)
+{
+    return 0;
+}
+
+static void synth_wave_preset_free(fluid_preset_t *fluid_preset)
+{
 }
 
 static int play_instrument_no_fallback(struct synth *synth, fluid_synth_t *fluid_synth, int chan, int patch, int key,
@@ -2741,6 +2957,11 @@ HRESULT synth_create(IUnknown **ret_iface)
             synth_sfont_iter_start, synth_sfont_iter_next, synth_sfont_free)))
         goto failed;
     fluid_sfont_set_data(obj->fluid_sfont, obj);
+    /* WINESKIN: see synth_wave_noteon() */
+    if (!(obj->wave_preset = new_fluid_preset(obj->fluid_sfont, synth_wave_preset_get_name,
+            synth_wave_preset_get_number, synth_wave_preset_get_number, synth_wave_noteon, synth_wave_preset_free)))
+        goto failed;
+    fluid_preset_set_data(obj->wave_preset, obj);
 
     InitializeCriticalSectionEx(&obj->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     obj->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": cs");
@@ -2750,6 +2971,7 @@ HRESULT synth_create(IUnknown **ret_iface)
     return S_OK;
 
 failed:
+    if (obj->fluid_sfont) delete_fluid_sfont(obj->fluid_sfont); /* WINESKIN */
     delete_fluid_settings(obj->fluid_settings);
     free(obj->render_buffer); /* WINESKIN */
     free(obj);

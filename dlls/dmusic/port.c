@@ -52,6 +52,7 @@ struct synth_port {
 
     struct list downloads;
     DWORD next_dlid;
+    LONG next_voice_id; /* WINESKIN: see GUID_WINE_DMUS_PROP_Voice */
 };
 
 static inline struct synth_port *synth_from_IDirectMusicPort(IDirectMusicPort *iface)
@@ -708,6 +709,29 @@ static HRESULT WINAPI IKsControlImpl_KsProperty(IKsControl *iface, KSPROPERTY *p
                 return hr;
             hr = IDirectMusicSynth8_AssignChannelToBuses(synth, buses->group, buses->channel, buses->buses,
                     buses->count);
+            IDirectMusicSynth8_Release(synth);
+            return hr;
+        }
+        else if (IsEqualGUID(&prop->Set, &GUID_WINE_DMUS_PROP_Voice)) /* WINESKIN: see dmusic_buses.h */
+        {
+            struct wine_dmus_voice *voice = data;
+            IDirectMusicSynth8 *synth;
+            HRESULT hr;
+
+            if (data_len < sizeof(*voice)) return E_NOT_SUFFICIENT_BUFFER;
+            if (prop->Id > 1) return DMUS_E_UNKNOWN_PROPERTY;
+            if (FAILED(hr = IDirectMusicSynth_QueryInterface(This->synth, &IID_IDirectMusicSynth8, (void **)&synth)))
+                return hr;
+            if (!prop->Id)
+            {
+                /* voice ids are 31-bit and not 0 */
+                do voice->voice_id = InterlockedIncrement(&This->next_voice_id) & 0x7fffffff;
+                while (!voice->voice_id);
+                hr = IDirectMusicSynth8_PlayVoice(synth, voice->time, voice->voice_id, voice->group, voice->channel,
+                        voice->download_id, voice->pitch, voice->volume, voice->start, voice->loop_start,
+                        voice->loop_end);
+            }
+            else hr = IDirectMusicSynth8_StopVoice(synth, voice->time, voice->voice_id);
             IDirectMusicSynth8_Release(synth);
             return hr;
         }

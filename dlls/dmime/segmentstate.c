@@ -576,12 +576,6 @@ HRESULT segment_state_stop(IDirectMusicSegmentState *iface, IDirectMusicPerforma
 
     This->played = This->end_point;
     This->stopped = TRUE; /* WINESKIN */
-    {
-        /* WINESKIN: see wave_track_stop() */
-        struct track_entry *entry;
-        LIST_FOR_EACH_ENTRY(entry, &This->tracks, struct track_entry, entry)
-            wave_track_stop(entry->track);
-    }
     return performance_send_segment_end(performance, This->actual_start_time + This->played, iface, TRUE);
 }
 
@@ -641,9 +635,11 @@ BOOL segment_state_has_track(IDirectMusicSegmentState *iface, DWORD track_id)
     return FALSE;
 }
 
-/* WINESKIN: the audio path the segment plays on, or NULL, without a reference */
+/* WINESKIN: the audio path the segment plays on, or NULL (also for a segment state that isn't of this module),
+ * without a reference */
 IDirectMusicAudioPath *segment_state_get_audio_path(IDirectMusicSegmentState *iface)
 {
+    if (!iface || iface->lpVtbl != (void *)&segment_state_vtbl) return NULL;
     return impl_from_IDirectMusicSegmentState8((IDirectMusicSegmentState8 *)iface)->audio_path;
 }
 
@@ -661,22 +657,6 @@ void segment_states_convert_pchannel(DWORD track_id, DWORD *pchannel)
             continue;
         if (!list_empty(&path->entry) && *pchannel < path->count) *pchannel += path->base;
         break;
-    }
-    LeaveCriticalSection(&segment_states_cs);
-}
-
-/* WINESKIN: sets the volume of an audio path for the waves of the segments that play on it */
-void segment_states_set_path_volume(IDirectMusicAudioPath *audio_path, LONG volume)
-{
-    struct segment_state *state;
-    struct track_entry *entry;
-
-    EnterCriticalSection(&segment_states_cs);
-    LIST_FOR_EACH_ENTRY(state, &segment_states, struct segment_state, entry)
-    {
-        if (state->audio_path != audio_path) continue;
-        LIST_FOR_EACH_ENTRY(entry, &state->tracks, struct track_entry, entry)
-            wave_track_set_path_volume(entry->track, volume);
     }
     LeaveCriticalSection(&segment_states_cs);
 }

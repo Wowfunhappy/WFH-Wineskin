@@ -141,9 +141,17 @@ extern void performance_activate_path(IDirectMusicPerformance8 *iface, struct pa
 extern void path_buffer_release(struct path_buffer *buffer); /* WINESKIN */
 extern IDirectMusicAudioPath *segment_state_get_audio_path(IDirectMusicSegmentState *iface); /* WINESKIN */
 extern void segment_states_convert_pchannel(DWORD track_id, DWORD *pchannel); /* WINESKIN */
-extern void segment_states_set_path_volume(IDirectMusicAudioPath *audio_path, LONG volume); /* WINESKIN */
-extern void wave_track_stop(IDirectMusicTrack *iface); /* WINESKIN */
-extern void wave_track_set_path_volume(IDirectMusicTrack *iface, LONG path_volume); /* WINESKIN */
+/* WINESKIN: what a wave message (DMUS_WAVE_PMSG) of a wave track plays: a wave downloaded to a port, which the port's
+ * synthesizer plays as a voice of the message's PChannel (wavetrack.c, DMUS_PMSGT_WAVE in performance.c) */
+struct wave_voice_info
+{
+    IDirectMusicPort *port;
+    DWORD download_id;
+    DWORD sample_rate;
+    DWORD length; /* in samples */
+    DWORD loop_start, loop_end; /* in samples, a loop if loop_end is after loop_start */
+};
+extern BOOL wave_track_get_voice_info(IUnknown *iface, struct wave_voice_info *info); /* WINESKIN: of a punkUser */
 extern HRESULT sysex_track_add_item(IDirectMusicTrack *iface, MUSIC_TIME time, DWORD pchannel,
         const BYTE *data, UINT size); /* WINESKIN */
 extern BOOL segment_state_has_track(IDirectMusicSegmentState *iface, DWORD track_id);

@@ -1,5 +1,5 @@
 /*
- * WINESKIN: buses between a synthesizer and the DirectSound buffers of audio paths
+ * WINESKIN: buses between a synthesizer and the DirectSound buffers of audio paths, and wave voices
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -50,6 +50,21 @@ struct wine_dmus_channel_buses
 {
     DWORD group, channel, count;
     DWORD buses[WINE_DMUS_MAX_CHANNEL_BUSES];
+};
+
+/* A wave voice of the port's synthesizer, struct wine_dmus_voice: property id 0 plays it (IDirectMusicSynth8::PlayVoice(),
+ * the port gives it its voice_id), id 1 stops it (StopVoice()). The wave is one downloaded to the port. */
+DEFINE_GUID(GUID_WINE_DMUS_PROP_Voice, 0x8ea84fa9, 0xd478, 0x4116, 0x9a, 0x3f, 0xfc, 0x10, 0x73, 0x01, 0x17, 0xef);
+
+struct wine_dmus_voice
+{
+    REFERENCE_TIME time;
+    DWORD voice_id;
+    DWORD group, channel;
+    DWORD download_id;
+    LONG pitch; /* in cents */
+    LONG volume; /* in hundredths of a dB */
+    LONGLONG start, loop_start, loop_end; /* in samples of the wave; no loop unless loop_end is after loop_start */
 };
 
 #endif /* __WINE_DMUSIC_BUSES_H */

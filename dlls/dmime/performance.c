@@ -692,6 +692,8 @@ static BOOL message_needs_flushing(struct message *message, IDirectMusicSegmentS
     return TRUE;
 }
 
+static HRESULT performance_get_queue_time(struct performance *This, REFERENCE_TIME *time); /* WINESKIN */
+
 /* static void performance_flush_messages(struct performance *This, IDirectMusicSegmentState *state) */
 /* WINESKIN: notes_off: a flushed note whose note-on is played (the message waits for its note-off) is
  * turned off at music time notes_off_time, as native's output tool turns off the notes of flushed
@@ -713,6 +715,19 @@ static void performance_flush_messages(struct performance *This, IDirectMusicSeg
 
         list_remove(&message->entry);
         list_init(&message->entry);
+
+        /* WINESKIN: a flushed wave whose voice plays (DMUS_PMSGT_WAVE in performance_tool_ProcessPMsg()) stops when
+           the notes do, else as soon as possible, and not before it starts */
+        if (message->msg.dwType == DMUS_PMSGT_WAVE && (((DMUS_WAVE_PMSG *)&message->msg)->bFlags & DMUS_WAVEF_OFF))
+        {
+            DMUS_WAVE_PMSG *wave = (DMUS_WAVE_PMSG *)&message->msg;
+            REFERENCE_TIME time;
+
+            hr = notes_off ? IDirectMusicPerformance8_MusicToReferenceTime(iface, notes_off_time, &time) : E_FAIL;
+            if (FAILED(hr) && FAILED(performance_get_queue_time(This, &time))) time = 0;
+            message->msg.rtTime = max(time, message->msg.rtTime - wave->rtDuration);
+            IDirectMusicTool_ProcessPMsg(&This->IDirectMusicTool_iface, (IDirectMusicPerformance *)iface, &message->msg);
+        }
 
         /* WINESKIN: see above */
         if (notes_off && message->msg.dwType == DMUS_PMSGT_NOTE
@@ -1816,13 +1831,6 @@ static double path_factor_at(const struct path_channels *path, REFERENCE_TIME ti
             / (path->end_time - path->start_time);
 }
 
-/* WINESKIN: in hundredths of a dB */
-static LONG path_volume_at(const struct path_channels *path, REFERENCE_TIME time)
-{
-    double factor = path_factor_at(path, time);
-    return factor > 0 ? max(DSBVOLUME_MIN, lround(4000 * log10(factor))) : DSBVOLUME_MIN;
-}
-
 static BYTE path_channel_volume(const struct path_channels *path, const struct channel *channel, REFERENCE_TIME time)
 {
     return lround(channel->volume * path_factor_at(path, time));
@@ -1858,8 +1866,6 @@ static void performance_send_path_volume(struct performance *This, IDirectMusicA
         if (play) IDirectMusicPort_PlayBuffer(This->path_port, buffer);
         IDirectMusicBuffer_Release(buffer);
     }
-
-    segment_states_set_path_volume(audio_path, path_volume_at(path, time));
 }
 
 /* WINESKIN: changes the volume of an audio path, in hundredths of a dB, over duration milliseconds. It applies on top of the
@@ -3192,22 +3198,110 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
         return S_OK;
     }
 
-    case DMUS_PMSGT_WAVE:
+    case DMUS_PMSGT_WAVE: /* WINESKIN: see struct wave_voice_info */
     {
+        DMUS_BUFFERDESC desc = {.dwSize = sizeof(desc), .cbBuffer = DMUS_EVENT_SIZE(sizeof(DWORD))};
+        DMUS_WAVE_PMSG *wave = (DMUS_WAVE_PMSG *)msg;
         DWORD block_num = msg->dwPChannel / 16;
-        struct wine_rb_entry *entry = wine_rb_get(&This->channel_blocks, &block_num);
-        struct channel_block *block = entry ? WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry) : NULL;
-        LONG volume = ((DMUS_WAVE_PMSG *)msg)->lVolume;
+        struct wine_dmus_voice voice = {0};
+        struct channel_block *block = NULL;
+        struct wave_voice_info info;
+        REFERENCE_TIME latency_time;
+        struct wine_rb_entry *entry;
+        IDirectMusicBuffer *buffer;
+        IDirectMusicPort *port;
 
-        /* WINESKIN: with the volume of the message and of the audio path */
-        if (block && block->path) volume += path_volume_at(block->path, msg->rtTime);
-        IDirectSoundBuffer_SetVolume((IDirectSoundBuffer *)msg->punkUser, max(DSBVOLUME_MIN, min(DSBVOLUME_MAX, volume)));
+        if (!wave_track_get_voice_info(msg->punkUser, &info))
+        {
+            WARN("Message %p has no wave of a wave track\n", msg);
+            break;
+        }
+        if (FAILED(hr = IDirectMusicPerformance_PChannelInfo(performance, msg->dwPChannel,
+                &port, &voice.group, &voice.channel)))
+        {
+            WARN("Failed to get message port, hr %#lx\n", hr);
+            break;
+        }
+        if (port != info.port)
+        {
+            WARN("The wave isn't downloaded to the port of PChannel %lu\n", msg->dwPChannel);
+            IDirectMusicPort_Release(port);
+            break;
+        }
 
-        /* WINESKIN: a wave plays from its start, a wave played again while it plays too */
-        IDirectSoundBuffer_SetCurrentPosition((IDirectSoundBuffer *)msg->punkUser, 0);
-        if (FAILED(hr = IDirectSoundBuffer_Play((IDirectSoundBuffer *)msg->punkUser, 0, 0, 0)))
-            WARN("Failed to play wave buffer, hr %#lx\n", hr);
-        break;
+        /* the voice that played stops */
+        if (wave->bFlags & DMUS_WAVEF_OFF)
+        {
+            voice.time = msg->rtTime;
+            voice.voice_id = msg->dwVoiceID;
+            if (FAILED(hr = port_set_property(port, &GUID_WINE_DMUS_PROP_Voice, 1, &voice, sizeof(voice))))
+                WARN("Failed to stop voice %lu, hr %#lx\n", voice.voice_id, hr);
+            IDirectMusicPort_Release(port);
+            break;
+        }
+
+        performance_update_latency_time(This, port, &latency_time);
+        if (msg->rtTime == -1) msg->rtTime = latency_time;
+
+        /* the voice is of the PChannel, whose volume controller has the audio path's volume as for a MIDI message
+           (see performance_set_path_volume()) */
+        if ((entry = wine_rb_get(&This->channel_blocks, &block_num)))
+            block = WINE_RB_ENTRY_VALUE(entry, struct channel_block, entry);
+        if (block)
+        {
+            struct channel *pchannel = &block->channels[msg->dwPChannel % 16];
+
+            block->used = TRUE;
+            if (block->path && path_channel_volume(block->path, pchannel, msg->rtTime) != pchannel->port_volume
+                    && SUCCEEDED(IDirectMusic_CreateMusicBuffer(This->dmusic, &desc, &buffer, NULL)))
+            {
+                pchannel->port_volume = path_channel_volume(block->path, pchannel, msg->rtTime);
+                if (SUCCEEDED(IDirectMusicBuffer_PackStructured(buffer, msg->rtTime, voice.group, MIDI_CONTROL_CHANGE
+                        | voice.channel | (MIDI_CC_VOLUME << 8) | (pchannel->port_volume << 16))))
+                    IDirectMusicPort_PlayBuffer(port, buffer);
+                IDirectMusicBuffer_Release(buffer);
+            }
+        }
+
+        voice.time = msg->rtTime;
+        voice.download_id = info.download_id;
+        voice.pitch = wave->lPitch;
+        voice.volume = wave->lVolume;
+        voice.start = wave->rtStartOffset > 0 ? wave->rtStartOffset * info.sample_rate / 10000000 : 0;
+        voice.loop_start = info.loop_start;
+        voice.loop_end = info.loop_end;
+        hr = port_set_property(port, &GUID_WINE_DMUS_PROP_Voice, 0, &voice, sizeof(voice));
+        IDirectMusicPort_Release(port);
+        if (FAILED(hr))
+        {
+            WARN("Failed to play wave %lu, hr %#lx\n", info.download_id, hr);
+            break;
+        }
+        This->queue_time = max(This->queue_time, msg->rtTime);
+
+        /* and stops after the wave's duration, a reference time in a message locked to it, else a music time; a wave
+           without one plays to its end. The message comes back to stop it, its duration a reference time. */
+        if (wave->rtDuration <= 0)
+        {
+            double length = (double)(info.length - min(voice.start, info.length)) / info.sample_rate;
+            wave->rtDuration = length * pow(2, wave->lPitch / -1200.) * 10000000;
+        }
+        else if (!(msg->dwFlags & DMUS_PMSGF_LOCKTOREFTIME))
+        {
+            REFERENCE_TIME end_time;
+
+            if (FAILED(IDirectMusicPerformance_MusicToReferenceTime(performance, msg->mtTime + wave->rtDuration,
+                    &end_time)))
+                end_time = msg->rtTime;
+            wave->rtDuration = max(0, end_time - msg->rtTime);
+        }
+
+        msg->dwVoiceID = voice.voice_id;
+        msg->dwFlags |= DMUS_PMSGF_LOCKTOREFTIME;
+        msg->rtTime += wave->rtDuration;
+        IDirectMusicPerformance_ReferenceToMusicTime(performance, msg->rtTime, &msg->mtTime);
+        wave->bFlags |= DMUS_WAVEF_OFF;
+        return DMUS_S_REQUEUE;
     }
 
     case DMUS_PMSGT_INTERNAL_PATH_VOLUME: /* WINESKIN: see performance_set_path_volume() */

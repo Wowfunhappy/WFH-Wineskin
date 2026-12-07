@@ -585,50 +585,21 @@ HRESULT wave_download_to_port(IDirectMusicObject *iface, IDirectMusicPortDownloa
     return hr;
 }
 
-HRESULT wave_download_to_dsound(IDirectMusicObject *iface, IDirectSound *dsound, IDirectSoundBuffer **ret_iface)
-{
-    struct wave *This = impl_from_IDirectMusicObject(iface);
-    DSBUFFERDESC desc =
-    {
-        .dwSize = sizeof(desc),
-        .dwFlags = DSBCAPS_CTRLVOLUME, /* WINESKIN: for the wave's volume and its audio path's */
-        .dwBufferBytes = This->pcm_size,
-        .lpwfxFormat = &This->pcm_format.format,
-    };
-    IDirectSoundBuffer *buffer;
-    HRESULT hr;
-    void *data;
-    DWORD size;
-
-    TRACE("%p, %p, %p\n", This, dsound, ret_iface);
-
-    if (FAILED(hr = IDirectSound_CreateSoundBuffer(dsound, &desc, &buffer, NULL)))
-    {
-        WARN("Failed to create direct sound buffer, hr %#lx\n", hr);
-        return hr;
-    }
-
-    if (SUCCEEDED(hr = IDirectSoundBuffer_Lock(buffer, 0, This->pcm_size, &data, &size, NULL, 0, 0)))
-    {
-        if (FAILED(hr = wave_read_data(This, data, &size)))
-            WARN("Failed to read wave data from stream, hr %#lx\n", hr);
-        hr = IDirectSoundBuffer_Unlock(buffer, data, size, NULL, 0);
-    }
-
-    if (FAILED(hr))
-    {
-        WARN("Failed to download wave to dsound, hr %#lx\n", hr);
-        IDirectSoundBuffer_Release(buffer);
-        return hr;
-    }
-
-    *ret_iface = buffer;
-    return S_OK;
-}
-
 HRESULT wave_get_duration(IDirectMusicObject *iface, REFERENCE_TIME *duration)
 {
     struct wave *This = impl_from_IDirectMusicObject(iface);
     *duration = (REFERENCE_TIME)This->data_size * 10000000 / This->format->nAvgBytesPerSec;
+    return S_OK;
+}
+
+/* WINESKIN: the sample rate and the length in samples of the PCM data the wave downloads as */
+HRESULT wave_get_pcm_info(IDirectMusicObject *iface, DWORD *sample_rate, DWORD *length)
+{
+    struct wave *This = impl_from_IDirectMusicObject(iface);
+    const WAVEFORMATEX *format = &This->pcm_format.format;
+
+    if (!format->nBlockAlign || !format->nSamplesPerSec) return DMUS_E_BADWAVE;
+    *sample_rate = format->nSamplesPerSec;
+    *length = This->pcm_size / format->nBlockAlign;
     return S_OK;
 }
