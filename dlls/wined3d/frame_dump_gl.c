@@ -604,6 +604,55 @@ static void dump_end_pass(struct wined3d_context_gl *context_gl)
     ++dump.pass;
 }
 
+/* The elements a buffer view covers, the OpenGL buffer its buffer texture reads (its own copy of the viewed range,
+ * "range", with the RGBA32F elements of a converted format) and its first 8 elements as the shader reads them, with
+ * the buffer's words at the view's first element. */
+static void dump_buffer_view_elements(struct wined3d_context_gl *context_gl, const struct wined3d_shader_resource_view *view)
+{
+    const struct wined3d_gl_view *gl_view = &wined3d_shader_resource_view_gl((struct wined3d_shader_resource_view *)view)->gl_view;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int element_size = view->format->byte_count, i;
+    uint32_t words[32] = {0};
+
+    if (view->format->id == WINED3DFMT_UNKNOWN)
+        element_size = view->desc.flags & WINED3D_VIEW_BUFFER_RAW ? 4 : 0;
+    fprintf(dump.log, "         view: elements %u+%u of %u bytes", view->desc.u.buffer.start_idx,
+            view->desc.u.buffer.count, element_size);
+    if (gl_view->range_bo)
+        fprintf(dump.log, ", range buffer %u = bytes %u+%u of buffer %u%s%s", gl_view->range_bo, gl_view->range_offset,
+                gl_view->range_size, gl_view->range_source, gl_view->range_convert ? " converted from " : "",
+                gl_view->range_convert ? debug_d3dformat(gl_view->range_convert->f.id) : "");
+    fprintf(dump.log, "\n");
+    if (element_size)
+    {
+        fprintf(dump.log, "         source at the first element:");
+        dump_buffer_words(context_gl, buffer_from_resource(view->resource),
+                view->desc.u.buffer.start_idx * element_size, 16);
+    }
+    if (!gl_view->range_bo)
+        return;
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, gl_view->range_bo));
+    GL_EXTCALL(glGetBufferSubData(GL_COPY_READ_BUFFER, 0, gl_view->range_convert ? 32 * 4
+            : min(gl_view->range_size, 16 * 4), words));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, 0));
+    while (gl_info->gl_ops.gl.p_glGetError());
+    fprintf(dump.log, "         range buffer:");
+    if (gl_view->range_convert)
+    {
+        for (i = 0; i < 8; ++i)
+        {
+            const float *f = (const float *)&words[i * 4];
+            fprintf(dump.log, " {%.4g %.4g %.4g %.4g}", f[0], f[1], f[2], f[3]);
+        }
+    }
+    else
+    {
+        for (i = 0; i < min(gl_view->range_size / 4, 16); ++i)
+            fprintf(dump.log, " %#x", words[i]);
+    }
+    fprintf(dump.log, "\n");
+}
+
 static void dump_shader_resources(const struct wined3d_state *state, enum wined3d_shader_type type)
 {
     const struct wined3d_shader *shader = state->shader[type];
@@ -627,11 +676,12 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
         {
             fprintf(dump.log, "      t%u: buffer %p %s, %u bytes", i, view->resource,
                     debug_d3dformat(view->format->id), view->resource->size);
-            /* the buffer's first words, with the details of draws */
+            /* the buffer's first words, with the details of draws, and what the view reads */
             if (dump.all_details && type != WINED3D_SHADER_TYPE_COMPUTE && wined3d_context_gl_get_current())
             {
                 fprintf(dump.log, ";");
                 dump_buffer_words(wined3d_context_gl_get_current(), buffer_from_resource(view->resource), 0, 40);
+                dump_buffer_view_elements(wined3d_context_gl_get_current(), view);
             }
             else
                 fprintf(dump.log, "\n");
