@@ -278,6 +278,9 @@ int get_serial_async_timeout(struct object *obj, int type, int count);
 /* socket functions */
 
 extern void sock_init(void);
+#ifdef __APPLE__
+extern void sock_urgent_signal(void); /* WINESKIN */
+#endif
 
 /* debugger functions */
 

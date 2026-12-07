@@ -85,6 +85,9 @@ static struct handler *handler_sigterm;
 static struct handler *handler_sigint;
 static struct handler *handler_sigchld;
 static struct handler *handler_sigio;
+#ifdef __APPLE__
+static struct handler *handler_sigurg; /* WINESKIN: SIGURG and SIGIO of sockets (sock_urgent_signal) */
+#endif
 
 static int watchdog;
 
@@ -288,6 +291,14 @@ static void do_sigsegv( int signum )
 }
 #endif
 
+#ifdef __APPLE__
+/* WINESKIN: SIGURG / SIGIO handler for sockets */
+static void do_sigurg( int signum )
+{
+    do_signal( handler_sigurg );
+}
+#endif
+
 /* SIGIO handler */
 #ifdef HAVE_SIGINFO_T_SI_FD
 static void do_sigio( int signum, siginfo_t *si, void *x )
@@ -335,6 +346,9 @@ void init_signals(void)
     if (!(handler_sigint  = create_handler( sigint_callback ))) goto error;
     if (!(handler_sigchld = create_handler( sigchld_callback ))) goto error;
     if (!(handler_sigio   = create_handler( sigio_callback ))) goto error;
+#ifdef __APPLE__
+    if (!(handler_sigurg  = create_handler( sock_urgent_signal ))) goto error; /* WINESKIN */
+#endif
 
     sigemptyset( &blocked_sigset );
     sigaddset( &blocked_sigset, SIGCHLD );
@@ -344,6 +358,9 @@ void init_signals(void)
     sigaddset( &blocked_sigset, SIGIO );
     sigaddset( &blocked_sigset, SIGQUIT );
     sigaddset( &blocked_sigset, SIGTERM );
+#ifdef __APPLE__
+    sigaddset( &blocked_sigset, SIGURG ); /* WINESKIN */
+#endif
 #ifdef SIG_PTHREAD_CANCEL
     sigaddset( &blocked_sigset, SIG_PTHREAD_CANCEL );
 #endif
@@ -364,6 +381,14 @@ void init_signals(void)
     action.sa_handler = do_sigterm;
     sigaction( SIGQUIT, &action, NULL );
     sigaction( SIGTERM, &action, NULL );
+#ifdef __APPLE__
+    /* WINESKIN: out-of-band data on a socket, and activity on one watched for it (sock_urgent_signal) */
+    action.sa_handler = do_sigurg;
+    sigaction( SIGURG, &action, NULL );
+#ifndef HAVE_SIGINFO_T_SI_FD
+    sigaction( SIGIO, &action, NULL );
+#endif
+#endif
     if (core_dump_disabled())
     {
 #ifdef __APPLE__  /* WINESKIN: a report of the fault, also in ~/Library/Logs/wineserver-faults.log */

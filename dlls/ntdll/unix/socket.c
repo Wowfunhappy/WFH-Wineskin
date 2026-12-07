@@ -451,6 +451,30 @@ static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
                     }
 #endif /* IP_TTL */
 
+#if defined(__APPLE__) && defined(IP_RECVTTL)
+                    /* WINESKIN: macOS gives the TTL of a datagram as one byte, in a message of type IP_RECVTTL */
+                    case IP_RECVTTL:
+                    {
+                        INT ttl = *(unsigned char *)CMSG_DATA(cmsg_unix);
+                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
+                                                    &ttl, sizeof(INT) );
+                        if (!ptr) goto error;
+                        break;
+                    }
+#endif
+
+#if defined(__APPLE__) && !defined(IP_RECVTOS) && defined(IP_RECVIF)
+                    /* WINESKIN: IP_RECVTOS, kept as IP_RECVIF (see sock_ioctl) */
+                    case IP_RECVIF:
+                    {
+                        INT tos = 0;
+                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
+                                                    &tos, sizeof(INT) );
+                        if (!ptr) goto error;
+                        break;
+                    }
+#endif
+
                     default:
                         FIXME("Unhandled IPPROTO_IP message header type %d\n", cmsg_unix->cmsg_type);
                         break;
@@ -2396,6 +2420,24 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
             return do_setsockopt( handle, io, IPPROTO_IP, IP_RECVTOS, in_buffer, in_size );
         }
+#elif defined(__APPLE__) && defined(IP_RECVIF)
+        /* WINESKIN: macOS 10.9 has no IP_RECVTOS and gives no way to learn the TOS of a received IPv4 datagram.
+         * The option is kept as the host's IP_RECVIF, whose message comes with every datagram while it is set;
+         * convert_control_headers() turns that message into an IP_TOS message of 0 (default DSCP, no ECN).
+         * The real TOS of the datagram stays unknown. */
+        case IOCTL_AFD_WINE_GET_IP_RECVTOS:
+        {
+            int sock_type = get_sock_type( handle );
+            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+            return do_getsockopt( handle, io, IPPROTO_IP, IP_RECVIF, out_buffer, out_size );
+        }
+
+        case IOCTL_AFD_WINE_SET_IP_RECVTOS:
+        {
+            int sock_type = get_sock_type( handle );
+            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+            return do_setsockopt( handle, io, IPPROTO_IP, IP_RECVIF, in_buffer, in_size );
+        }
 #endif
 
 #ifdef IP_RECVTTL
@@ -2770,6 +2812,8 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_getsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_TCP_KEEPCNT:
+            /* WINESKIN: Windows takes 0 to 255 probes and refuses more with WSAEINVAL; macOS takes any count */
+            if (in_size >= sizeof(DWORD) && *(DWORD *)in_buffer > 255) return STATUS_INVALID_PARAMETER;
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, in_buffer, in_size );
 #endif
 

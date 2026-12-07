@@ -303,7 +303,17 @@ struct sock
     unsigned int        dontfragment_set : 1; /* has it been set? */
     unsigned int        connect_tried : 1; /* WINESKIN: a connect was attempted (renew_stream_socket) */
     unsigned int        user_bound : 1; /* WINESKIN: bound by the program (renew_stream_socket) */
+#ifdef __APPLE__
+    /* WINESKIN: out-of-band data on macOS (see sock_urgent_signal) */
+    unsigned int        urgent_watch : 1; /* at an out-of-band mark: read side watched through SIGIO */
+    struct timeout_user *urgent_check;    /* pending check of a socket under urgent_watch */
+    struct list         sock_entry;       /* entry in all_sockets */
+#endif
 };
+
+#ifdef __APPLE__
+static struct list all_sockets = LIST_INIT( all_sockets ); /* WINESKIN: for sock_urgent_signal */
+#endif
 
 static int is_tcp_socket( struct sock *sock )
 {
@@ -470,6 +480,10 @@ static void sock_release_ifchange( struct sock *sock );
 
 static int sock_get_poll_events( struct fd *fd );
 static void sock_poll_event( struct fd *fd, int event );
+#ifdef __APPLE__
+static void sock_host_poll_event( struct fd *fd, int event ); /* WINESKIN */
+static int sock_urgent_events( struct sock *sock, int events );
+#endif
 static enum server_fd_type sock_get_fd_type( struct fd *fd );
 static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async );
 static void sock_cancel_async( struct fd *fd, struct async *async );
@@ -496,7 +510,11 @@ static const struct object_ops sock_ops =
 static const struct fd_ops sock_fd_ops =
 {
     .get_poll_events = sock_get_poll_events,
+#ifdef __APPLE__
+    .poll_event      = sock_host_poll_event, /* WINESKIN */
+#else
     .poll_event      = sock_poll_event,
+#endif
     .get_fd_type     = sock_get_fd_type,
     .get_file_info   = default_fd_get_file_info,
     .ioctl           = sock_ioctl,
@@ -811,6 +829,9 @@ static void sock_reselect( struct sock *sock )
     if (debug_level)
         fprintf(stderr,"sock_reselect(%p): new mask %x\n", sock, ev);
 
+#ifdef __APPLE__
+    if (sock->urgent_watch) ev = sock_urgent_events( sock, ev ); /* WINESKIN */
+#endif
     set_fd_events( sock->fd, ev );
 }
 
@@ -1494,6 +1515,168 @@ static void sock_poll_event( struct fd *fd, int event )
     release_object( sock );
 }
 
+#ifdef __APPLE__
+/* WINESKIN: macOS's poll() and kqueue report a stream socket's state otherwise than Linux, whose semantics the
+ * code above follows:
+ * - POLLHUP (kqueue: EV_EOF) comes with either direction shut down; Linux sets it once both are. A socket whose
+ *   own send side is shut down gets POLLHUP and no POLLOUT, where Linux gives POLLOUT.
+ * - poll() gives POLLPRI with every POLLHUP, keeps giving it at an out-of-band mark after the byte was read,
+ *   and gives it for a pending connection to a listening socket polled for POLLPRI alone.
+ * - Data in front of an out-of-band mark gives no POLLIN.
+ * stream_poll_state() reads a connected stream socket's state back as Linux reports it, for the events asked
+ * for: one poll() per direction (each direction answers separately), FIONREAD, and a peek at the out-of-band
+ * byte. An out-of-band byte of an SO_OOBINLINE socket is ordinary data there (POLLIN), as on Windows. */
+static int stream_poll_state( struct sock *sock, int events )
+{
+    int fd = get_unix_fd( sock->fd ), rd_shut, wr_shut, avail, ret = 0;
+    struct pollfd pfd;
+    char byte;
+
+    if (fd == -1) return POLLERR;
+
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll( &pfd, 1, 0 ) < 0) return 0;
+    rd_shut = pfd.revents & POLLHUP;
+    if (pfd.revents & (POLLIN | POLLHUP)) ret |= POLLIN;
+    ret |= pfd.revents & POLLERR;
+
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    if (poll( &pfd, 1, 0 ) < 0) return 0;
+    wr_shut = pfd.revents & POLLHUP;
+    if (pfd.revents & (POLLOUT | POLLHUP)) ret |= POLLOUT;
+    ret |= pfd.revents & POLLERR;
+
+    if (rd_shut && wr_shut) ret |= POLLHUP;
+
+    if ((events & POLLIN) && !(ret & POLLIN) && !ioctl( fd, FIONREAD, &avail ) && avail > 0)
+        ret |= POLLIN;
+
+    if ((events & POLLPRI) && !is_oobinline( sock ) && recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1)
+        ret |= POLLPRI;
+
+    return ret & (events | POLLHUP | POLLERR);
+}
+
+/* the events of a socket as Linux's poll() would give them, from what macOS's poll() or kqueue gave for the
+ * events asked for. Without POLLHUP or POLLPRI they are the same, but for a socket under urgent_watch (below). */
+static int sock_host_poll( struct sock *sock, int events, int revents )
+{
+    if (sock->type != WS_SOCK_STREAM) return revents;
+    if (sock->state == SOCK_LISTENING) return revents & ~POLLPRI;
+    if (sock->state != SOCK_CONNECTED) return revents;
+    if (!sock->urgent_watch && !(revents & (POLLHUP | POLLPRI))) return revents;
+    return stream_poll_state( sock, events );
+}
+
+/* poll_event() of the main loop, which uses kqueue: it gives POLLIN and POLLOUT for the read and write filters
+ * and POLLHUP for EV_EOF on either */
+static void sock_host_poll_event( struct fd *fd, int event )
+{
+    struct sock *sock = get_fd_user( fd );
+    int events;
+
+    if ((event & POLLHUP) && (events = sock_get_poll_events( fd )) != -1)
+        event = sock_host_poll( sock, events, event );
+    sock_poll_event( fd, event );
+}
+
+/* Out-of-band data. kqueue's read filter goes wrong on a TCP socket at an out-of-band mark (the receive pointer
+ * at the urgent byte, or data in front of one): the byte's arrival fires no event; once re-armed at the mark
+ * with nothing to read, the filter fires again and again (wineserver spins); and a filter that saw a mark
+ * reports no ordinary data after it. So every stream socket raises SIGURG in wineserver when out-of-band data
+ * arrives (F_SETOWN, see init_socket and accept_new_fd). A socket that has out-of-band data or a mark has its
+ * read side watched through SIGIO (FIOASYNC) and stream_poll_state() instead of kqueue until it has no data
+ * left and no mark; then it gets new kqueue filters, made away from any mark. */
+
+/* is there an out-of-band mark or byte, or data that may lead to one? */
+static int sock_urgent_pending( struct sock *sock, int any_data )
+{
+    int fd = get_unix_fd( sock->fd ), value = 0;
+    char byte;
+
+    if (fd == -1) return 0;
+    if (!ioctl( fd, SIOCATMARK, &value ) && value) return 1;
+    if ((any_data || is_oobinline( sock )) && !ioctl( fd, FIONREAD, &value ) && value > 0) return 1;
+    return recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1;
+}
+
+static void sock_set_urgent_watch( struct sock *sock, int watch )
+{
+    int value = watch;
+
+    if (debug_level) fprintf( stderr, "socket %p: out-of-band watch %d\n", sock, watch );
+    sock->urgent_watch = watch;
+    ioctl( get_unix_fd( sock->fd ), FIOASYNC, &value );
+    /* drop the kqueue filters, which may have seen a mark, for new ones */
+    set_fd_events( sock->fd, -1 );
+    sock_reselect( sock );
+}
+
+static void sock_urgent_check( struct sock *sock )
+{
+    int events, revents;
+
+    if (!sock->urgent_watch) return;
+    if (sock->state != SOCK_CONNECTED || !sock_urgent_pending( sock, 1 ))
+    {
+        sock_set_urgent_watch( sock, 0 );
+        return;
+    }
+    if ((events = sock_get_poll_events( sock->fd )) == -1) return;
+    if (!(events & (POLLIN | POLLPRI))) return;
+    if ((revents = stream_poll_state( sock, events & (POLLIN | POLLPRI) )))
+        sock_poll_event( sock->fd, revents );
+}
+
+static void sock_urgent_timeout( void *private )
+{
+    struct sock *sock = private;
+
+    sock->urgent_check = NULL;
+    grab_object( sock );
+    sock_urgent_check( sock );
+    release_object( sock );
+}
+
+/* the events of a socket under urgent_watch to ask kqueue for; what it asks of the read side is checked here */
+static int sock_urgent_events( struct sock *sock, int events )
+{
+    if (events == -1) return events;
+    if ((events & (POLLIN | POLLPRI)) && !sock->urgent_check)
+        sock->urgent_check = add_timeout_user( 0, sock_urgent_timeout, sock );
+    return events & ~(POLLIN | POLLPRI);
+}
+
+/* SIGURG (out-of-band data arrived on some socket) and SIGIO (activity on a socket under urgent_watch) */
+void sock_urgent_signal(void)
+{
+    struct sock *sock, **socks;
+    unsigned int i, count = 0;
+
+    if (!(socks = malloc( list_count( &all_sockets ) * sizeof(*socks) ))) return;
+    LIST_FOR_EACH_ENTRY( sock, &all_sockets, struct sock, sock_entry )
+    {
+        if (sock->type != WS_SOCK_STREAM || sock->state != SOCK_CONNECTED) continue;
+        socks[count++] = (struct sock *)grab_object( sock );
+    }
+    for (i = 0; i < count; i++)
+    {
+        sock = socks[i];
+        if (sock->urgent_watch) sock_urgent_check( sock );
+        else if (sock->state == SOCK_CONNECTED && sock_urgent_pending( sock, 0 ))
+        {
+            sock_set_urgent_watch( sock, 1 );
+            sock_urgent_check( sock );
+        }
+        release_object( sock );
+    }
+    free( socks );
+}
+#endif
+
 static void sock_dump( struct object *obj, int verbose )
 {
     struct sock *sock = (struct sock *)obj;
@@ -1742,6 +1925,11 @@ static void sock_destroy( struct object *obj )
 
     /* FIXME: special socket shutdown stuff? */
 
+#ifdef __APPLE__
+    list_remove( &sock->sock_entry ); /* WINESKIN */
+    if (sock->urgent_check) remove_timeout_user( sock->urgent_check );
+#endif
+
     for (i = 0; i < 2; ++i)
     {
         if (sock->bound_addr[i] && --sock->bound_addr[i]->reuse_count <= 0)
@@ -1807,6 +1995,11 @@ static struct sock *create_socket(void)
     sock->dontfragment_set = 0; /* WINESKIN */
     sock->connect_tried = 0; /* WINESKIN */
     sock->user_bound = 0; /* WINESKIN */
+#ifdef __APPLE__
+    sock->urgent_watch = 0; /* WINESKIN */
+    sock->urgent_check = NULL;
+    list_add_tail( &all_sockets, &sock->sock_entry );
+#endif
     sock->rcvbuf = 0;
     sock->sndbuf = 0;
     sock->rcvtimeo = 0;
@@ -1977,6 +2170,9 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
         return -1;
     }
     fcntl(sockfd, F_SETFL, O_NONBLOCK); /* make socket nonblocking */
+#ifdef __APPLE__
+    if (unix_type == SOCK_STREAM) fcntl( sockfd, F_SETOWN, getpid() ); /* WINESKIN: see sock_urgent_signal */
+#endif
 
     if (family == WS_AF_IPX && protocol >= WS_NSPROTO_IPX && protocol <= WS_NSPROTO_IPX + 255)
     {
@@ -2120,7 +2316,12 @@ static int accept_new_fd( struct sock *sock )
     socklen_t slen = sizeof(saddr);
     int acceptfd = accept( get_unix_fd(sock->fd), &saddr, &slen );
     if (acceptfd != -1)
+    {
         fcntl( acceptfd, F_SETFL, O_NONBLOCK );
+#ifdef __APPLE__
+        fcntl( acceptfd, F_SETOWN, getpid() ); /* WINESKIN: see sock_urgent_signal */
+#endif
+    }
     else
         set_error( sock_get_ntstatus( errno ));
     return acceptfd;
@@ -3758,7 +3959,11 @@ static void poll_socket( struct sock *poll_sock, struct async *async, int exclus
         pollfd.fd = get_unix_fd( sock->fd );
         pollfd.events = poll_flags_from_afd( sock, mask );
         if (pollfd.events >= 0 && poll( &pollfd, 1, 0 ) >= 0)
+#ifdef __APPLE__
+            sock_poll_event( sock->fd, sock_host_poll( sock, pollfd.events, pollfd.revents ) ); /* WINESKIN */
+#else
             sock_poll_event( sock->fd, pollfd.revents );
+#endif
 
         /* FIXME: do other error conditions deserve a similar treatment? */
         if (sock->state != SOCK_CONNECTING && sock->errors[AFD_POLL_BIT_CONNECT_ERR] && (mask & AFD_POLL_CONNECT_ERR))
@@ -4043,6 +4248,18 @@ struct object *create_socket_device( struct object *root, struct unicode_str nam
     return create_named_object( &params );
 }
 
+/* is there something to receive now? */
+static int sock_can_recv( struct sock *sock, int oob )
+{
+    int events = oob && !is_oobinline( sock ) ? POLLPRI : POLLIN;
+
+#ifdef __APPLE__
+    return sock_host_poll( sock, events, check_fd_events( sock->fd, events ) ) != 0; /* WINESKIN */
+#else
+    return check_fd_events( sock->fd, events ) != 0;
+#endif
+}
+
 DECL_HANDLER(recv_socket)
 {
     struct sock *sock = (struct sock *)get_handle_obj( current->process, req->async.handle, 0, &sock_ops );
@@ -4067,8 +4284,7 @@ DECL_HANDLER(recv_socket)
          * asyncs will not consume all available data; if there's no data
          * available, the current request won't be immediately satiable.
          */
-        if ((!req->force_async && sock->nonblocking) ||
-            check_fd_events( sock->fd, req->oob && !is_oobinline( sock ) ? POLLPRI : POLLIN ))
+        if ((!req->force_async && sock->nonblocking) || sock_can_recv( sock, req->oob ))
         {
             /* Give the client opportunity to complete synchronously.
              * If it turns out that the I/O request is not actually immediately satiable,
