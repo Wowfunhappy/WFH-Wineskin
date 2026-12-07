@@ -630,15 +630,70 @@ HRESULT d3d12_gl_staging_buffer_create(struct d3d12_gl_device *device, UINT size
     return buffer_create(device, size, 0, WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R, NULL, buffer);
 }
 
+/* A BC6H or BC7 texture's parent: the bytes its decoded texels hold (see d3d12_gl_decoded_texture_bytes). */
+struct gl_decoded_texture
+{
+    UINT64 bytes;
+};
+
+LONG64 d3d12_gl_decoded_texture_bytes;
+
+static void STDMETHODCALLTYPE gl_decoded_texture_destroyed(void *parent)
+{
+    struct gl_decoded_texture *decoded = parent;
+
+    InterlockedAdd64(&d3d12_gl_decoded_texture_bytes, -(LONG64)decoded->bytes);
+    free(decoded);
+}
+
+static const struct wined3d_parent_ops gl_decoded_texture_parent_ops = {gl_decoded_texture_destroyed};
+
+/* The bytes of the texels wined3d decodes a texture of "desc" to (bptc_decompress.c: BC6H to RGBA16F, BC7 to
+ * BGRA8), or 0 for a format it keeps. */
+static UINT64 decoded_texture_bytes(const struct wined3d_resource_desc *desc, UINT layers, UINT levels)
+{
+    UINT64 texel, bytes = 0;
+    UINT level;
+
+    switch (desc->format)
+    {
+        case WINED3DFMT_BC6H_UF16:
+        case WINED3DFMT_BC6H_SF16:
+            texel = 8;
+            break;
+        case WINED3DFMT_BC7_UNORM:
+        case WINED3DFMT_BC7_UNORM_SRGB:
+            texel = 4;
+            break;
+        default:
+            return 0;
+    }
+    for (level = 0; level < levels; ++level)
+        bytes += (UINT64)max(desc->width >> level, 1) * max(desc->height >> level, 1)
+                * (desc->resource_type == WINED3D_RTYPE_TEXTURE_3D ? max(desc->depth >> level, 1) : 1);
+    return bytes * layers * texel;
+}
+
 HRESULT d3d12_gl_texture_create(struct d3d12_gl_device *device, const struct wined3d_resource_desc *desc, UINT layers,
         UINT levels, UINT flags, struct wined3d_texture **texture)
 {
+    struct gl_decoded_texture *decoded = NULL;
+    UINT64 bytes;
     HRESULT hr;
 
+    if ((bytes = decoded_texture_bytes(desc, layers, levels)) && (decoded = malloc(sizeof(*decoded))))
+        decoded->bytes = bytes;
     wined3d_mutex_lock();
-    hr = wined3d_texture_create(device->wined3d_device, desc, layers, levels, flags, NULL, NULL, &gl_wined3d_parent_ops,
-            texture);
+    hr = wined3d_texture_create(device->wined3d_device, desc, layers, levels, flags, NULL, decoded,
+            decoded ? &gl_decoded_texture_parent_ops : &gl_wined3d_parent_ops, texture);
     wined3d_mutex_unlock();
+    if (decoded)
+    {
+        if (SUCCEEDED(hr))
+            InterlockedAdd64(&d3d12_gl_decoded_texture_bytes, decoded->bytes);
+        else
+            free(decoded);
+    }
     if (FAILED(hr))
     {
         WARN("Failed to create a texture of type %u, format %u, %ux%ux%u, %u layers, %u levels, usage %#x, bind flags %#x, "

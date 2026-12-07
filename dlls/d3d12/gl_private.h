@@ -170,6 +170,7 @@ struct d3d12_gl_perf
     /* resource traffic */
     UINT pipelines_created, pipelines_rejected, textures_created, buffers_created, views_created, descriptor_copies;
     UINT placed_buffers_made, placed_buffers_reused, view_reuses;
+    UINT aliasing_barriers; /* executed */
     UINT texture_uploads, texture_readbacks, buffer_copies, resource_copies;
     UINT64 texture_upload_bytes, buffer_copy_bytes, texture_bytes_created;
     LONGLONG pipeline_create_ticks, pipeline_create_max;
@@ -192,6 +193,11 @@ struct d3d12_gl_perf
     UINT indirect_gpu, indirect_cpu[D3D12_GL_INDIRECT_CPU_COUNT];
 };
 extern struct d3d12_gl_perf d3d12_gl_perf;
+/* Live bytes, for the perf summary: heaps the GPU holds (not CPU visible), and the textures placed in them (each
+ * description placed at an offset gets a texture of its own, so aliases add up). */
+extern LONG64 d3d12_gl_gpu_heap_bytes, d3d12_gl_placed_texture_bytes;
+/* Live bytes of BC6H and BC7 textures as wined3d holds them, decoded (no BPTC in OpenGL here). */
+extern LONG64 d3d12_gl_decoded_texture_bytes;
 LONGLONG d3d12_gl_perf_ticks(void);
 void d3d12_gl_perf_present(struct d3d12_gl_device *, LONGLONG present_ticks);
 

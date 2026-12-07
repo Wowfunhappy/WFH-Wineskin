@@ -81,6 +81,9 @@ void d3d12_gl_perf_present(struct d3d12_gl_device *device, LONGLONG present_tick
             perf_ms(p->pipeline_create_max), p->textures_created, p->texture_bytes_created, p->buffers_created,
             p->placed_buffers_made, p->placed_buffers_reused, p->views_created, p->view_reuses, p->descriptor_copies, p->texture_uploads, p->texture_upload_bytes, p->texture_readbacks,
             p->buffer_copies, p->buffer_copy_bytes, p->resource_copies);
+    TRACE_(d3d12_perf)("  memory: GPU heaps %.1f MB, textures placed in them %.1f MB, BC6H/BC7 textures decoded %.1f MB;"
+            " %u aliasing barriers.\n", d3d12_gl_gpu_heap_bytes / 1048576.0, d3d12_gl_placed_texture_bytes / 1048576.0,
+            d3d12_gl_decoded_texture_bytes / 1048576.0, p->aliasing_barriers);
     TRACE_(d3d12_perf)("  general: %u binds %.1f ms, %u constant-buffer updates (%s bytes; %u skipped), %u descriptor reads, %u views made.\n",
             d3d12_gl_perf.general_binds, perf_ms(d3d12_gl_perf.general_bind_ticks), d3d12_gl_perf.general_cb_updates,
             wine_dbgstr_longlong(d3d12_gl_perf.general_cb_bytes), d3d12_gl_perf.general_cb_skips,

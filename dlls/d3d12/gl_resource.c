@@ -4981,14 +4981,18 @@ static void buffer_slot_destroy(struct d3d12_gl_device *device, struct gl_buffer
     free(slot);
 }
 
+LONG64 d3d12_gl_gpu_heap_bytes, d3d12_gl_placed_texture_bytes;
+
 static void memory_heap_destroy(struct gl_memory_heap *heap)
 {
     struct d3d12_gl_device *device = heap->device;
     struct gl_buffer_slot *buffer_slot, *next_buffer_slot;
     struct gl_texture_slot *slot, *next;
+    if (!heap->cpu_visible) InterlockedAdd64(&d3d12_gl_gpu_heap_bytes, -(LONG64)heap->desc.SizeInBytes);
     for (slot = heap->textures; slot; slot = next)
     {
         next = slot->next;
+        InterlockedAdd64(&d3d12_gl_placed_texture_bytes, -(LONG64)slot->size);
         compressed_texture_destroy(slot->compressed);
         view_cache_purge(device, wined3d_texture_get_resource(slot->texture));
         wined3d_texture_decref(slot->texture);
@@ -5080,6 +5084,7 @@ HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *device, const D3D12_
     heap->device = device;
     heap->desc = *desc;
     heap->desc.Alignment = alignment;
+    if (!heap->cpu_visible) InterlockedAdd64(&d3d12_gl_gpu_heap_bytes, desc->SizeInBytes);
     if (!heap->desc.Properties.CreationNodeMask) heap->desc.Properties.CreationNodeMask = 1;
     if (!heap->desc.Properties.VisibleNodeMask) heap->desc.Properties.VisibleNodeMask = 1;
     ID3D12Device9_AddRef(&device->ID3D12Device_iface);
@@ -5161,8 +5166,12 @@ static HRESULT create_placed_texture(struct d3d12_gl_device *device, struct gl_m
     HRESULT hr = S_OK;
     d3d12_gl_device_lock(device);
     /* A slot keeps its texture while the same description is placed at the
-     * same offset again. A different description reuses the heap range: slots
-     * no resource refers to are released, and slots still in use alias it. */
+     * same offset again. A different description, or the same one at another
+     * offset, reuses the heap range: slots no resource refers to are released,
+     * and slots still in use alias it with a texture of their own. Life is
+     * Strange: Double Exposure (Unreal Engine 5) keeps one description placed
+     * at offsets 64 KB apart in use, and its lighting goes black when they
+     * share one texture (~/WineskinTests/lisde-mem/NOTES.md). */
     for (previous = &heap->textures; (slot = *previous);)
     {
         if (offset >= slot->offset + slot->size || slot->offset >= offset + size)
@@ -5177,6 +5186,7 @@ static HRESULT create_placed_texture(struct d3d12_gl_device *device, struct gl_m
             break;
         if (slot->users) { previous = &slot->next; continue; }
         *previous = slot->next;
+        InterlockedAdd64(&d3d12_gl_placed_texture_bytes, -(LONG64)slot->size);
         compressed_texture_destroy(slot->compressed);
         view_cache_purge(device, wined3d_texture_get_resource(slot->texture));
         wined3d_texture_decref(slot->texture);
@@ -5199,6 +5209,7 @@ static HRESULT create_placed_texture(struct d3d12_gl_device *device, struct gl_m
             }
             else
             {
+                InterlockedAdd64(&d3d12_gl_placed_texture_bytes, size);
                 slot->offset = offset;
                 slot->size = size;
                 slot->desc = *desc;
@@ -5405,6 +5416,7 @@ HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *device, ID3D12Resource
      * Unbinding UAVs removes a previous writable binding. */
     if (execute)
     {
+        ++d3d12_gl_perf.aliasing_barriers;
         d3d12_gl_set_compute_uavs(device, 0, 1, &null_uav, NULL);
         if (after && after->buffer_slot) placed_buffer_activate(device, before, after);
     }
