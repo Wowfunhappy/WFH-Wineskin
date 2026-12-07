@@ -1113,7 +1113,11 @@ static void uav_store_tracker_source(const struct uav_store_tracker *tracker,
  * (wined3d_shader_reg_maps.temp_types), so that they read and write it without bit casts. Signed operands of
  * instructions that don't depend on the sign count as unsigned (wined3d_shader_instruction_sign_agnostic()). Copies (mov, movc,
  * swapc) take the type of the register they write, so they don't count. A register that an instruction with a
- * destination modifier writes, or a copy with a source modifier, or one of another data type, stays a float. Apple's GLSL compiler
+ * destination modifier writes, or a copy with a source modifier, or one of another data type, stays a float, and so does a
+ * register a branch tests (if, breakc, continuec, retc, callnz, discard): NVIDIA's GLSL compiler on 10.9 drops the
+ * writes of an if's branch, when an if inside it breaks out of a loop, if the outer condition is an integer comparison held
+ * in a uint or int variable, and gets it right when the condition is a float's bits (vkd3d's return.shader_test, an early
+ * return inside a nested if; ~/WineskinTests/lisde-sky/retglsl2.c). Apple's GLSL compiler
  * spends time quadratic in a program's operations, and each cast is one: an emulator's shaders of 26,000
  * integer statements took minutes to link. Off with WINESKIN_NO_INT_TEMPS=1. */
 enum temp_vote {TEMP_VOTE_FLOAT, TEMP_VOTE_INT, TEMP_VOTE_UINT};
@@ -1181,6 +1185,22 @@ static void shader_track_temp_types(struct wined3d_shader_reg_maps *reg_maps, co
     if (!reg_maps->temp_votes)
         return;
 
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_IF:
+        case WINED3DSIH_IFC:
+        case WINED3DSIH_BREAKC:
+        case WINED3DSIH_BREAKP:
+        case WINED3DSIH_CONTINUEP:
+        case WINED3DSIH_RETP:
+        case WINED3DSIH_CALLNZ:
+        case WINED3DSIH_TEXKILL:
+            for (i = 0; i < ins->src_count; ++i)
+                shader_vote_temp_type(reg_maps, &ins->src[i].reg, true, false);
+            return;
+        default:
+            break;
+    }
     for (i = 0; i < ins->src_count; ++i)
     {
         /* The values a copy moves take the type of its destination; a movc's condition is read as it is. */

@@ -4788,6 +4788,27 @@ static void shader_glsl_add_src_param_ext(const struct wined3d_shader_context *c
             break;
     }
 
+    /* WINESKIN: a typed temporary read as the other integer type converts the components read, not the whole
+     * register: NVIDIA's GLSL compiler on 10.9 gets "ivec4(R0).y" of a uvec4 wrong where "int(R0.y)" is right
+     * (vkd3d's logic-operations.shader_test, ~/WineskinTests/lisde-sky/logglsl.c). */
+    if (!broadcast && swizzle_str[0] && wined3d_src->reg.type == WINED3DSPR_TEMP
+            && ((param_data_type == WINED3D_DATA_UINT && data_type == WINED3D_DATA_INT)
+            || (param_data_type == WINED3D_DATA_INT && (data_type == WINED3D_DATA_UINT
+            || data_type == WINED3D_DATA_RESOURCE || data_type == WINED3D_DATA_SAMPLER))))
+    {
+        const char *type = param_data_type == WINED3D_DATA_UINT ? "int" : "uint";
+
+        count = strlen(swizzle_str) - 1;
+        if (count == 1)
+            string_buffer_sprintf(param_str, "%s(%s%s)", type, reg_name->buffer, swizzle_str);
+        else
+            string_buffer_sprintf(param_str, "%cvec%u(%s%s)", type[0], count, reg_name->buffer, swizzle_str);
+        shader_glsl_gen_modifier(wined3d_src->modifiers, param_str->buffer, "", glsl_src->param_str);
+        string_buffer_release(priv->string_buffers, reg_name);
+        string_buffer_release(priv->string_buffers, param_str);
+        return;
+    }
+
     shader_glsl_sprintf_cast(param_str, reg_name->buffer, data_type, param_data_type, size);
     if (broadcast && (count = shader_glsl_get_write_mask_size(mask)) > 1) /* WINESKIN */
     {
