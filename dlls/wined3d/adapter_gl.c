@@ -5318,7 +5318,7 @@ static BOOL wined3d_adapter_gl_init(struct wined3d_adapter_gl *adapter_gl,
         return FALSE;
     }
     wined3d_gl_filter_install(gl_info); /* WINESKIN: see gl_filter.c */
-    wined3d_gl_memstat_install(gl_info, &adapter_gl->a); /* WINESKIN: see gl_memstat.c */
+    wined3d_gl_memstat_install(gl_info); /* WINESKIN: see gl_memstat.c */
 
     /* WINESKIN: without ARB_shader_image_load_store, a pixel shader's buffer
      * unordered-access-view stores and atomics can still run through the NVIDIA

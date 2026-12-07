@@ -7,11 +7,14 @@
  * buffer's size, a renderbuffer's samples), and every 10 seconds the file
  * gets a report: the bytes of the live objects by kind (buffers by usage
  * hint, textures by target, renderbuffers) next to the bytes of the
- * resources wined3d counts against the adapter (wined3d_adapter.vram_bytes_used,
- * which QueryVideoMemoryInfo() reports as the current usage). Texel sizes
+ * resources wined3d counts against the adapter of the device whose context is
+ * current (wined3d_adapter.vram_bytes_used, which QueryVideoMemoryInfo() reports
+ * as the current usage). Texel sizes
  * come from the internal format (4x4 blocks for the compressed ones); a format
- * the tables here lack counts 4 bytes a texel and is reported. The objects are tracked by name in the contexts
- * of one share group, and bindings per context.
+ * the tables here lack counts 4 bytes a texel and is reported. The report ends with the kinds of texture that
+ * hold the most: textures of one target, internal format and size (of the lowest level given) together, the
+ * MEMSTAT_TOP_KINDS largest. The objects are tracked by name in the contexts of one share group, and bindings
+ * per context.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -36,6 +39,7 @@
 #define MEMSTAT_CONTEXTS 16
 #define MEMSTAT_UNITS 256
 #define MEMSTAT_LEVELS 16
+#define MEMSTAT_TOP_KINDS 20
 
 enum memstat_tex_target {TEX_1D, TEX_1D_ARRAY, TEX_2D, TEX_2D_ARRAY, TEX_3D, TEX_CUBE, TEX_CUBE_ARRAY, TEX_RECT,
         TEX_2D_MS, TEX_2D_MS_ARRAY, TEX_BUFFER, TEX_TARGETS};
@@ -59,6 +63,20 @@ struct memstat_texture
     enum memstat_tex_target target;
     UINT64 bytes;
     UINT64 level_face[MEMSTAT_LEVELS][6];
+    /* The internal format, the lowest level given and its size. */
+    GLenum format;
+    int base_level;
+    GLsizei width, height, depth;
+};
+
+/* Textures of one target, internal format and size. */
+struct memstat_kind
+{
+    enum memstat_tex_target target;
+    GLenum format;
+    GLsizei width, height, depth;
+    unsigned int count;
+    UINT64 bytes;
 };
 
 struct memstat_buffer
@@ -71,7 +89,6 @@ static struct
 {
     CRITICAL_SECTION cs;
     FILE *file;
-    const struct wined3d_adapter *adapter;
     LONGLONG next_report, frequency;
     struct memstat_context contexts[MEMSTAT_CONTEXTS];
     struct memstat_texture **textures;
@@ -82,6 +99,8 @@ static struct
     SIZE_T renderbuffer_size;
     unsigned int unknown_formats;
     GLenum last_unknown_format;
+    struct memstat_kind *kinds;
+    SIZE_T kinds_size;
     struct
     {
         void (WINE_GLAPI *glActiveTexture)(GLenum);
@@ -245,9 +264,79 @@ static struct memstat_context *memstat_context(void)
     return NULL;
 }
 
+static int __cdecl memstat_kind_key_compare(const void *a, const void *b)
+{
+    const struct memstat_kind *x = a, *y = b;
+
+    if (x->target != y->target) return x->target < y->target ? -1 : 1;
+    if (x->format != y->format) return x->format < y->format ? -1 : 1;
+    if (x->width != y->width) return x->width < y->width ? -1 : 1;
+    if (x->height != y->height) return x->height < y->height ? -1 : 1;
+    if (x->depth != y->depth) return x->depth < y->depth ? -1 : 1;
+    return 0;
+}
+
+static int __cdecl memstat_kind_bytes_compare(const void *a, const void *b)
+{
+    const struct memstat_kind *x = a, *y = b;
+
+    return x->bytes == y->bytes ? 0 : x->bytes > y->bytes ? -1 : 1;
+}
+
+/* The MEMSTAT_TOP_KINDS kinds of texture that hold the most bytes. Called with memstat.cs held. */
+static void memstat_report_kinds(void)
+{
+    SIZE_T i, count = 0, merged = 0;
+
+    for (i = 0; i < memstat.texture_size; ++i)
+    {
+        const struct memstat_texture *t = memstat.textures[i];
+        struct memstat_kind *k;
+
+        if (!t || !t->bytes)
+            continue;
+        if (!wined3d_array_reserve((void **)&memstat.kinds, &memstat.kinds_size, count + 1, sizeof(*memstat.kinds)))
+            return;
+        k = &memstat.kinds[count++];
+        k->target = t->target;
+        k->format = t->format;
+        k->width = t->width;
+        k->height = t->height;
+        k->depth = t->depth;
+        k->count = 1;
+        k->bytes = t->bytes;
+    }
+    if (!count)
+        return;
+    qsort(memstat.kinds, count, sizeof(*memstat.kinds), memstat_kind_key_compare);
+    for (i = 1; i < count; ++i)
+    {
+        if (!memstat_kind_key_compare(&memstat.kinds[merged], &memstat.kinds[i]))
+        {
+            memstat.kinds[merged].count += memstat.kinds[i].count;
+            memstat.kinds[merged].bytes += memstat.kinds[i].bytes;
+        }
+        else
+        {
+            memstat.kinds[++merged] = memstat.kinds[i];
+        }
+    }
+    ++merged;
+    qsort(memstat.kinds, merged, sizeof(*memstat.kinds), memstat_kind_bytes_compare);
+    fprintf(memstat.file, "  largest kinds of texture (target, internal format, size, count, MB):\n");
+    for (i = 0; i < merged && i < MEMSTAT_TOP_KINDS; ++i)
+    {
+        const struct memstat_kind *k = &memstat.kinds[i];
+
+        fprintf(memstat.file, "    %-12s %#6x %5dx%-5dx%-4d %6u %10.1f\n", tex_target_names[k->target], k->format,
+                k->width, k->height, k->depth, k->count, k->bytes / 1048576.0);
+    }
+}
+
 static void memstat_report(void)
 {
     UINT64 tex[TEX_TARGETS] = {0}, buf_stream = 0, buf_static = 0, buf_dynamic = 0, rb = 0, total = 0;
+    const struct wined3d_context_gl *context_gl = wined3d_context_gl_get_current();
     unsigned int tex_count[TEX_TARGETS] = {0}, buf_count = 0, rb_count = 0;
     LARGE_INTEGER now;
     SIZE_T i;
@@ -286,8 +375,11 @@ static void memstat_report(void)
     for (i = 0; i < TEX_TARGETS; ++i)
         total += tex[i];
     total += buf_stream + buf_static + buf_dynamic + rb;
-    fprintf(memstat.file, "%.1f s: OpenGL objects %.1f MB, the adapter's resources %.1f MB\n",
-            (double)now.QuadPart / memstat.frequency, total / 1048576.0, memstat.adapter->vram_bytes_used / 1048576.0);
+    fprintf(memstat.file, "%.1f s: OpenGL objects %.1f MB", (double)now.QuadPart / memstat.frequency, total / 1048576.0);
+    if (context_gl && context_gl->c.device)
+        fprintf(memstat.file, ", the adapter's resources %.1f MB",
+                context_gl->c.device->adapter->vram_bytes_used / 1048576.0);
+    fprintf(memstat.file, "\n");
     for (i = 0; i < TEX_TARGETS; ++i)
     {
         if (tex_count[i])
@@ -299,6 +391,7 @@ static void memstat_report(void)
     if (memstat.unknown_formats)
         fprintf(memstat.file, "  %u texture levels of formats without a size here (last %#x), counted at 4 bytes a texel\n",
                 memstat.unknown_formats, memstat.last_unknown_format);
+    memstat_report_kinds();
     fflush(memstat.file);
 }
 
@@ -315,8 +408,10 @@ static struct memstat_texture *memstat_texture(GLuint name, enum memstat_tex_tar
     return t;
 }
 
-/* A level (and face) of the texture bound to "gl_target" on the active unit gets "bytes". */
-static void memstat_set_level(GLenum gl_target, GLint level, UINT64 bytes)
+/* A level (and face) of the texture bound to "gl_target" on the active unit gets "bytes", in the internal
+ * format "format" at the size w x h x d. */
+static void memstat_set_level(GLenum gl_target, GLint level, UINT64 bytes, GLenum format, GLsizei w, GLsizei h,
+        GLsizei d)
 {
     struct memstat_context *ctx;
     struct memstat_texture *t;
@@ -330,6 +425,14 @@ static void memstat_set_level(GLenum gl_target, GLint level, UINT64 bytes)
     t->bytes -= t->level_face[level][face];
     t->level_face[level][face] = bytes;
     t->bytes += bytes;
+    if (!t->format || level <= t->base_level || t->bytes == bytes)
+    {
+        t->format = format;
+        t->base_level = level;
+        t->width = w;
+        t->height = h;
+        t->depth = d;
+    }
 }
 
 static void WINE_GLAPI memstat_glActiveTexture(GLenum unit)
@@ -377,7 +480,7 @@ static void WINE_GLAPI memstat_glTexImage1D(GLenum target, GLint level, GLint fo
         GLenum f, GLenum type, const void *data)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, level, memstat_level_bytes(format, w, 1, 1));
+    memstat_set_level(target, level, memstat_level_bytes(format, w, 1, 1), format, w, 1, 1);
     memstat_report();
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexImage1D(target, level, format, w, border, f, type, data);
@@ -387,7 +490,7 @@ static void WINE_GLAPI memstat_glTexImage2D(GLenum target, GLint level, GLint fo
         GLint border, GLenum f, GLenum type, const void *data)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, level, memstat_level_bytes(format, w, h, 1));
+    memstat_set_level(target, level, memstat_level_bytes(format, w, h, 1), format, w, h, 1);
     memstat_report();
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexImage2D(target, level, format, w, h, border, f, type, data);
@@ -397,7 +500,7 @@ static void WINE_GLAPI memstat_glTexImage3D(GLenum target, GLint level, GLint fo
         GLsizei d, GLint border, GLenum f, GLenum type, const void *data)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, level, memstat_level_bytes(format, w, h, d));
+    memstat_set_level(target, level, memstat_level_bytes(format, w, h, d), format, w, h, d);
     memstat_report();
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexImage3D(target, level, format, w, h, d, border, f, type, data);
@@ -407,7 +510,7 @@ static void WINE_GLAPI memstat_glCompressedTexImage2D(GLenum target, GLint level
         GLsizei h, GLint border, GLsizei size, const void *data)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, level, size);
+    memstat_set_level(target, level, size, format, w, h, 1);
     memstat_report();
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glCompressedTexImage2D(target, level, format, w, h, border, size, data);
@@ -417,7 +520,7 @@ static void WINE_GLAPI memstat_glCompressedTexImage3D(GLenum target, GLint level
         GLsizei h, GLsizei d, GLint border, GLsizei size, const void *data)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, level, size);
+    memstat_set_level(target, level, size, format, w, h, d);
     memstat_report();
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glCompressedTexImage3D(target, level, format, w, h, d, border, size, data);
@@ -427,7 +530,7 @@ static void WINE_GLAPI memstat_glTexImage2DMultisample(GLenum target, GLsizei sa
         GLsizei h, GLboolean fixed)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, 0, (UINT64)w * h * samples * memstat_texel_bytes(format));
+    memstat_set_level(target, 0, (UINT64)w * h * samples * memstat_texel_bytes(format), format, w, h, 1);
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexImage2DMultisample(target, samples, format, w, h, fixed);
 }
@@ -436,7 +539,7 @@ static void WINE_GLAPI memstat_glTexImage3DMultisample(GLenum target, GLsizei sa
         GLsizei h, GLsizei d, GLboolean fixed)
 {
     EnterCriticalSection(&memstat.cs);
-    memstat_set_level(target, 0, (UINT64)w * h * d * samples * memstat_texel_bytes(format));
+    memstat_set_level(target, 0, (UINT64)w * h * d * samples * memstat_texel_bytes(format), format, w, h, d);
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexImage3DMultisample(target, samples, format, w, h, d, fixed);
 }
@@ -448,11 +551,12 @@ static void WINE_GLAPI memstat_glTexStorage2D(GLenum target, GLsizei levels, GLe
     EnterCriticalSection(&memstat.cs);
     for (i = 0; i < levels; ++i)
     {
-        UINT64 bytes = memstat_level_bytes(format, max(w >> i, 1), max(target == GL_TEXTURE_1D_ARRAY ? h : h >> i, 1), 1);
+        GLsizei lw = max(w >> i, 1), lh = max(target == GL_TEXTURE_1D_ARRAY ? h : h >> i, 1);
+        UINT64 bytes = memstat_level_bytes(format, lw, lh, 1);
         if (target == GL_TEXTURE_CUBE_MAP)
-            for (f = 0; f < 6; ++f) memstat_set_level(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, i, bytes);
+            for (f = 0; f < 6; ++f) memstat_set_level(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, i, bytes, format, lw, lh, 1);
         else
-            memstat_set_level(target, i, bytes);
+            memstat_set_level(target, i, bytes, format, lw, lh, 1);
     }
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexStorage2D(target, levels, format, w, h);
@@ -465,8 +569,11 @@ static void WINE_GLAPI memstat_glTexStorage3D(GLenum target, GLsizei levels, GLe
 
     EnterCriticalSection(&memstat.cs);
     for (i = 0; i < levels; ++i)
-        memstat_set_level(target, i, memstat_level_bytes(format, max(w >> i, 1), max(h >> i, 1),
-                max(target == GL_TEXTURE_3D ? d >> i : d, 1)));
+    {
+        GLsizei lw = max(w >> i, 1), lh = max(h >> i, 1), ld = max(target == GL_TEXTURE_3D ? d >> i : d, 1);
+
+        memstat_set_level(target, i, memstat_level_bytes(format, lw, lh, ld), format, lw, lh, ld);
+    }
     LeaveCriticalSection(&memstat.cs);
     memstat.gl.glTexStorage3D(target, levels, format, w, h, d);
 }
@@ -567,9 +674,8 @@ static void WINE_GLAPI memstat_glDeleteRenderbuffers(GLsizei n, const GLuint *na
 }
 
 /* After wined3d_gl_filter_install(), for each adapter (each wined3d instance has its own): the entries
- * here call on to what the table held, the same functions in every adapter's table. The report counts
- * the resources of the adapter installed last, the device's. */
-void wined3d_gl_memstat_install(struct wined3d_gl_info *gl_info, const struct wined3d_adapter *adapter)
+ * here call on to what the table held, the same functions in every adapter's table. */
+void wined3d_gl_memstat_install(struct wined3d_gl_info *gl_info)
 {
     struct wined3d_gl_funcs *ops = &gl_info->gl_ops;
     struct wined3d_fbo_ops *fbo = &gl_info->fbo_ops;
@@ -587,7 +693,6 @@ void wined3d_gl_memstat_install(struct wined3d_gl_info *gl_info, const struct wi
         memstat.frequency = frequency.QuadPart;
         fprintf(memstat.file, "OpenGL memory account of wined3d (gl_memstat.c), a report every 10 seconds\n");
     }
-    memstat.adapter = adapter;
 
 #define HOOK(table, name, field) do { if (table->field##name && table->field##name != (void *)memstat_##name) { \
         memstat.gl.name = (void *)table->field##name; table->field##name = (void *)memstat_##name; } } while (0)
