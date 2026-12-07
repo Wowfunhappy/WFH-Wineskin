@@ -514,7 +514,8 @@ enum apc_type
     APC_MAP_VIEW_EX,
     APC_UNMAP_VIEW,
     APC_CREATE_THREAD,
-    APC_DUP_HANDLE
+    APC_DUP_HANDLE,
+    APC_VIRTUAL_WRITE
 };
 
 struct user_apc
@@ -652,6 +653,14 @@ union apc_call
         unsigned int     attributes;   /* object attributes */
         unsigned int     options;      /* duplicate options */
     } dup_handle;
+    struct
+    {
+        enum apc_type    type;      /* APC_VIRTUAL_WRITE */
+        obj_handle_t     process;   /* process that holds the data */
+        client_ptr_t     src;       /* address of the data in that process */
+        client_ptr_t     addr;      /* destination address */
+        mem_size_t       size;      /* size of the data */
+    } virtual_write;
 };
 
 union apc_result
@@ -759,6 +768,12 @@ union apc_result
         unsigned int     status;    /* status returned by call */
         obj_handle_t     handle;    /* duplicated handle in dst process */
     } dup_handle;
+    struct
+    {
+        enum apc_type    type;      /* APC_VIRTUAL_WRITE */
+        unsigned int     status;    /* status returned by call */
+        mem_size_t       size;      /* bytes written */
+    } virtual_write;
     struct
     {
         enum apc_type    type;      /* APC_BREAK_PROCESS */

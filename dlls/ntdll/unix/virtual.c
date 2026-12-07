@@ -4698,6 +4698,51 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
 
 
 /***********************************************************************
+ *           virtual_write_from_process
+ *
+ * Receive the part of an NtWriteVirtualMemory (from another process or this one) that the server could not write:
+ * the host keeps pages read-only while write watches or write exceptions watch them, though their protection lets
+ * Windows write them. This process reads the data from the writer itself, up to the first page that its protection
+ * keeps from writing (read-only, guard, not committed), and holds the lock that write watch resets and protection
+ * changes take from the check to the end of the write. The pages written count as written, as on Windows.
+ */
+unsigned int virtual_write_from_process( HANDLE process, client_ptr_t src, void *addr, SIZE_T *size )
+{
+    char *start = ROUND_ADDR( addr, host_page_mask ), *page;
+    SIZE_T requested = *size, limit = *size, open, len;
+    unsigned int status = STATUS_PARTIAL_COPY;
+    sigset_t sigset;
+
+    *size = 0;
+    if (!requested) return STATUS_SUCCESS;
+    if (limit > (SIZE_T)~(ULONG_PTR)addr) limit = (SIZE_T)~(ULONG_PTR)addr;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    /* the loop ends at the latest at the top of the user address space, which is never committed */
+    for (page = start; page < (char *)addr + limit; page += host_page_size)
+        if (!(get_unix_prot( get_host_page_vprot( page ) & ~VPROT_WRITEWATCH ) & PROT_WRITE)) break;
+    if (page > start)
+    {
+        len = open = min( limit, (SIZE_T)(page - (char *)addr) );
+        mprotect_range( addr, open, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */
+        SERVER_START_REQ( read_process_memory )
+        {
+            req->handle = wine_server_obj_handle( process );
+            req->addr   = src;
+            wine_server_set_reply( req, addr, len );
+            if (server_call_unlocked( req )) len = 0;
+        }
+        SERVER_END_REQ;
+        update_write_watches( addr, open, len );
+        if (len == requested) status = STATUS_SUCCESS;
+        *size = len;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+
+/***********************************************************************
  *           virtual_locked_server_call
  */
 unsigned int virtual_locked_server_call( void *req_ptr )
@@ -6767,6 +6812,62 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 
 
 /***********************************************************************
+ *             server_write_memory
+ */
+static unsigned int server_write_memory( HANDLE process, client_ptr_t addr, const char *buffer,
+                                         SIZE_T size, SIZE_T *written )
+{
+    unsigned int status;
+
+    SERVER_START_REQ( write_process_memory )
+    {
+        req->handle     = wine_server_obj_handle( process );
+        req->addr       = addr;
+        wine_server_add_data( req, buffer, size );
+        status = wine_server_call( req );
+        *written = reply->written;
+    }
+    SERVER_END_REQ;
+    return status;
+}
+
+
+/***********************************************************************
+ *             write_process_memory
+ *
+ * Write into a process as the kernel does on Windows: up to the first page whose protection keeps it from
+ * writing, with STATUS_PARTIAL_COPY when that is before the end. Where the server's write stops early, at a
+ * page the host keeps read-only, the target process writes the rest itself (virtual_write_from_process).
+ */
+static unsigned int write_process_memory( HANDLE process, client_ptr_t addr, const char *buffer,
+                                          SIZE_T size, SIZE_T *written )
+{
+    union apc_call call;
+    union apc_result result;
+    unsigned int status;
+    SIZE_T done;
+
+    status = server_write_memory( process, addr, buffer, size, &done );
+    if (status == STATUS_PARTIAL_COPY && done < size)
+    {
+        memset( &call, 0, sizeof(call) );
+        call.virtual_write.type    = APC_VIRTUAL_WRITE;
+        call.virtual_write.process = wine_server_obj_handle( GetCurrentProcess() );
+        call.virtual_write.src     = wine_server_client_ptr( buffer + done );
+        call.virtual_write.addr    = addr + done;
+        call.virtual_write.size    = size - done;
+        if (!server_queue_process_apc( process, &call, &result ))
+        {
+            status = result.virtual_write.status;
+            done += result.virtual_write.size;
+        }
+    }
+    *written = done;
+    return status;
+}
+
+
+/***********************************************************************
  *             NtWriteVirtualMemory   (NTDLL.@)
  *             ZwWriteVirtualMemory   (NTDLL.@)
  */
@@ -6776,17 +6877,7 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
     unsigned int status;
 
     if (virtual_check_buffer_for_read( buffer, size ))
-    {
-        SERVER_START_REQ( write_process_memory )
-        {
-            req->handle     = wine_server_obj_handle( process );
-            req->addr       = wine_server_client_ptr( addr );
-            wine_server_add_data( req, buffer, size );
-            status = wine_server_call( req );
-            size = reply->written;
-        }
-        SERVER_END_REQ;
-    }
+        status = write_process_memory( process, wine_server_client_ptr( addr ), buffer, size, &size );
     else
     {
         status = STATUS_PARTIAL_COPY;
@@ -7140,14 +7231,10 @@ NTSTATUS WINAPI NtWow64WriteVirtualMemory64( HANDLE process, ULONG64 addr, const
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
-        SERVER_START_REQ( write_process_memory )
-        {
-            req->handle     = wine_server_obj_handle( process );
-            req->addr       = addr;
-            wine_server_add_data( req, buffer, size );
-            if ((status = wine_server_call( req ))) size = 0;
-        }
-        SERVER_END_REQ;
+        SIZE_T written;
+
+        status = write_process_memory( process, addr, buffer, size, &written );
+        size = written;
     }
     else
     {

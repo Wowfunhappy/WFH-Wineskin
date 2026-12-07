@@ -303,6 +303,12 @@ static void dump_apc_call( const char *prefix, const union apc_call *call )
         dump_uint64( ",commit=", &call->create_thread.commit );
         fprintf( stderr, ",flags=%x", call->create_thread.flags );
         break;
+    case APC_VIRTUAL_WRITE:
+        fprintf( stderr, "APC_VIRTUAL_WRITE,process=%04x", call->virtual_write.process );
+        dump_uint64( ",src=", &call->virtual_write.src );
+        dump_uint64( ",addr=", &call->virtual_write.addr );
+        dump_uint64( ",size=", &call->virtual_write.size );
+        break;
     case APC_DUP_HANDLE:
         fprintf( stderr, "APC_DUP_HANDLE,src_handle=%04x,dst_process=%04x,access=%x,attributes=%x,options=%x",
                  call->dup_handle.src_handle, call->dup_handle.dst_process, call->dup_handle.access,
@@ -391,6 +397,11 @@ static void dump_apc_result( const char *prefix, const union apc_result *result 
     case APC_DUP_HANDLE:
         fprintf( stderr, "APC_DUP_HANDLE,status=%s,handle=%04x",
                  get_status_name( result->dup_handle.status ), result->dup_handle.handle );
+        break;
+    case APC_VIRTUAL_WRITE:
+        fprintf( stderr, "APC_VIRTUAL_WRITE,status=%s",
+                 get_status_name( result->virtual_write.status ));
+        dump_uint64( ",size=", &result->virtual_write.size );
         break;
     default:
         fprintf( stderr, "type=%u", result->type );

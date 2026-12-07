@@ -498,7 +498,8 @@ enum apc_type
     APC_MAP_VIEW_EX,
     APC_UNMAP_VIEW,
     APC_CREATE_THREAD,
-    APC_DUP_HANDLE
+    APC_DUP_HANDLE,
+    APC_VIRTUAL_WRITE
 };
 
 struct user_apc
@@ -636,6 +637,14 @@ union apc_call
         unsigned int     attributes;
         unsigned int     options;
     } dup_handle;
+    struct
+    {
+        enum apc_type    type;
+        obj_handle_t     process;
+        client_ptr_t     src;
+        client_ptr_t     addr;
+        mem_size_t       size;
+    } virtual_write;
 };
 
 union apc_result
@@ -743,6 +752,12 @@ union apc_result
         unsigned int     status;
         obj_handle_t     handle;
     } dup_handle;
+    struct
+    {
+        enum apc_type    type;
+        unsigned int     status;
+        mem_size_t       size;
+    } virtual_write;
     struct
     {
         enum apc_type    type;
@@ -7258,6 +7273,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 972
+#define SERVER_PROTOCOL_VERSION 974
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

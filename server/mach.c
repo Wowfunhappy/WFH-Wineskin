@@ -490,7 +490,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
         if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
         {
             ret = KERN_PROTECTION_FAILURE;
-            goto out;
+            goto protection_failure;
         }
 
         /* The following operations should seem atomic from the perspective of the
@@ -544,8 +544,11 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
         task_resume( process_port );
     }
 
+protection_failure:
     /* WINESKIN: Windows writes up to the first page that isn't writable and gives STATUS_PARTIAL_COPY with the
-     * size written (debuggers, trainers and mod loaders count on it); mach_vm_write writes nothing then. */
+     * size written (debuggers, trainers and mod loaders count on it); mach_vm_write writes nothing then. For a
+     * small write mach_vm_write fails with KERN_INVALID_ADDRESS instead, which the code above turns into
+     * KERN_PROTECTION_FAILURE when the first region isn't writable. */
     if (ret == KERN_PROTECTION_FAILURE && !is_rosetta())
     {
         mach_vm_address_t current_address = (mach_vm_address_t)ptr, region_address;

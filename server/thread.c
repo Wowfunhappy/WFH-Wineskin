@@ -2101,6 +2101,20 @@ DECL_HANDLER(queue_apc)
     case APC_VIRTUAL_QUERY:
         process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION );
         break;
+    case APC_VIRTUAL_WRITE:
+        process = get_process_from_handle( req->handle, PROCESS_VM_WRITE );
+        if (process && process != current->process)
+        {
+            /* the target reads the data from the writing process */
+            obj_handle_t handle = alloc_handle( process, current->process, PROCESS_VM_READ, 0 );
+            if (handle) apc->call.virtual_write.process = handle;
+            else
+            {
+                release_object( process );
+                process = NULL;
+            }
+        }
+        break;
     case APC_MAP_VIEW:
     case APC_MAP_VIEW_EX:
         process = get_process_from_handle( req->handle, PROCESS_VM_OPERATION );
