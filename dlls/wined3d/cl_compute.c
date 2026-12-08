@@ -462,12 +462,20 @@ bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, c
             if (reg_maps->cb_sizes[j] && cl_batch_uses_buffer(device, state->cb[stages[i]][j].buffer))
                 return cl_draw_conflict(CL_DRAW_CB);
         }
-        for (j = 0; j < ARRAY_SIZE(reg_maps->resource_info); ++j)
+        /* WINESKIN: the declared views alone (resource_map) */
+        for (j = 0; j < ARRAY_SIZE(reg_maps->resource_map); ++j)
         {
-            const struct wined3d_shader_resource_view *view = state->shader_resource_view[stages[i]][j];
+            unsigned int map = reg_maps->resource_map[j];
 
-            if (reg_maps->resource_info[j].type && view && wined3d_cl_batch_uses_resource(device, view->resource))
-                return cl_draw_conflict(view->resource->type == WINED3D_RTYPE_BUFFER ? CL_DRAW_SRV_BUFFER : CL_DRAW_SRV);
+            while (map)
+            {
+                const struct wined3d_shader_resource_view *view
+                        = state->shader_resource_view[stages[i]][j * 32 + wined3d_bit_scan(&map)];
+
+                if (view && wined3d_cl_batch_uses_resource(device, view->resource))
+                    return cl_draw_conflict(view->resource->type == WINED3D_RTYPE_BUFFER
+                            ? CL_DRAW_SRV_BUFFER : CL_DRAW_SRV);
+            }
         }
     }
     return false;
@@ -501,12 +509,17 @@ bool wined3d_cl_draw_touches_words(const struct wined3d_device *device, const st
 
         if (!shader)
             continue;
-        for (j = 0; j < ARRAY_SIZE(shader->reg_maps.resource_info); ++j)
+        for (j = 0; j < ARRAY_SIZE(shader->reg_maps.resource_map); ++j)
         {
-            const struct wined3d_shader_resource_view *view = state->shader_resource_view[i][j];
+            unsigned int map = shader->reg_maps.resource_map[j];
 
-            if (shader->reg_maps.resource_info[j].type && view && wined3d_cl_words_dirty(device, view->resource))
-                return true;
+            while (map)
+            {
+                const struct wined3d_shader_resource_view *view = state->shader_resource_view[i][j * 32 + wined3d_bit_scan(&map)];
+
+                if (view && wined3d_cl_words_dirty(device, view->resource))
+                    return true;
+            }
         }
     }
     return false;
