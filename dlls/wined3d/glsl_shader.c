@@ -4973,6 +4973,31 @@ static void shader_glsl_add_offset_immdata_param(const struct wined3d_shader_con
     string_buffer_release(priv->string_buffers, imm_str);
 }
 
+/* WINESKIN: NVIDIA's GLSL compiler on 10.9 ignores "precise" and fuses a multiply with the add that reads its
+ * result into one fma, deciding per program (~/WineskinTests/precise/fma): two programs that compute a position with
+ * the same precise instructions get positions an ulp apart, and a depth prepass and the pass drawn over it with an
+ * EQUAL or GEQUAL test lose whole triangles (BIT.TRIP Rerunner). The product of a precise multiply or dot product is
+ * multiplied by a 1.0 made from wined3d_nan_guard (an unset uniform: 0), which the compiler can't see through: what it
+ * fuses with the add after it is that multiply, and the sum is the rounded product's, as on Direct3D. Fusing takes a
+ * multiply and an add: no other result needs it. The driver compiles a program with such multiplies ~1.5 times as long
+ * at its first draw (precise/fma/compiletime.c). OpenCL kernels (glsl_cl.h) have no such uniform. */
+static bool shader_glsl_precise_product(const struct wined3d_shader_instruction *ins)
+{
+    if (ins->ctx->reg_maps->shader_version.major < 4
+            || ((const struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->cl_key)
+        return false;
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_MUL:
+        case WINED3DSIH_DP2:
+        case WINED3DSIH_DP3:
+        case WINED3DSIH_DP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /** Process GLSL instruction modifiers */
 static void shader_glsl_add_instruction_modifiers(const struct wined3d_shader_instruction *ins)
 {
@@ -4993,11 +5018,16 @@ static void shader_glsl_add_instruction_modifiers(const struct wined3d_shader_in
         {
             /* WINESKIN: a typed temporary (shader_glsl_temp_data_type()) takes the bits in its type. */
             enum wined3d_data_type type = shader_glsl_temp_data_type(ins->ctx, &dst->reg);
+            const char *mask;
 
             shader_glsl_add_dst_param(ins, dst, &dst_param);
-            shader_addline(ins->ctx->buffer, "%s%s = %s(tmp_precise[%u]%s);\n", dst_param.reg_name, dst_param.mask_str,
-                    type == WINED3D_DATA_INT ? "floatBitsToInt" : type == WINED3D_DATA_UINT ? "floatBitsToUint" : "", i,
-                    dst_param.mask_str[0] ? dst_param.mask_str : ".x" /* WINESKIN: a scalar register, see shader_glsl_append_dst_ext() */);
+            mask = dst_param.mask_str[0] ? dst_param.mask_str : ".x"; /* WINESKIN: a scalar register, see shader_glsl_append_dst_ext() */
+            if (type == WINED3D_DATA_FLOAT && shader_glsl_precise_product(ins))
+                shader_addline(ins->ctx->buffer, "%s%s = (tmp_precise[%u]%s * intBitsToFloat(0x3f800000 | wined3d_nan_guard));\n",
+                        dst_param.reg_name, dst_param.mask_str, i, mask);
+            else
+                shader_addline(ins->ctx->buffer, "%s%s = %s(tmp_precise[%u]%s);\n", dst_param.reg_name, dst_param.mask_str,
+                        type == WINED3D_DATA_INT ? "floatBitsToInt" : type == WINED3D_DATA_UINT ? "floatBitsToUint" : "", i, mask);
         }
 
         if (!(modifiers = dst->modifiers))
