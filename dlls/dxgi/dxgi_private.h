@@ -159,13 +159,17 @@ struct d3d11_swapchain
     IWineDXGIFactory *factory;
 
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc;
+    BOOL stereo; /* WINESKIN: the creation values GetDesc1() returns, which wined3d doesn't keep */
+    DXGI_SCALING scaling;
+    DXGI_ALPHA_MODE alpha_mode;
     IDXGIOutput *target;
     LONG present_count;
     LONG in_set_fullscreen_state;
 };
 
 HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
-        struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc);
+        struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc);
 
 HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *queue, HWND window,
         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,
