@@ -3380,6 +3380,10 @@ struct wined3d_device
     bool cl_batch;
     /* What wined3d_resource.cl_batch_serial is for the resources the open batch uses; never 0. */
     uint32_t cl_batch_serial;
+    /* What wined3d_resource.cl_words_epoch is for textures whose words (WINED3D_CL_ARG_GL_TEXTURE_WORDS) are
+     * newer than their images while cl_words_dirty is set; never 0. Storing the words moves it on. */
+    uint32_t cl_words_epoch;
+    bool cl_words_dirty;
     /* Event queries issued while a batch is open: the batch's kernels are commands before them, so their
      * fences are issued once it is enqueued (wined3d_cl_batch_queries_issue()). */
     struct list cl_batch_queries;
@@ -3663,6 +3667,8 @@ struct wined3d_resource
     /* WINESKIN: wined3d_device.cl_batch_serial when the device's open batch of OpenCL dispatches uses the
      * resource (cl_compute.c). Accessed from the command stream thread. */
     uint32_t cl_batch_serial;
+    /* WINESKIN: wined3d_device.cl_words_epoch when OpenCL left the texture's words newer than its image. */
+    uint32_t cl_words_epoch;
 
     uint32_t pin_sysmem : 1;
 

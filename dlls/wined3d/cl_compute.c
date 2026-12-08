@@ -267,30 +267,50 @@ static LONG cl_copy_backs;
 static void cl_copy_back_shadows(struct wined3d_context_gl *context_gl);
 static void cl_emit_counter_ops(struct wined3d_context_gl *context_gl);
 
-void wined3d_cl_flush_batch(struct wined3d_device *device)
+/* WINESKIN: "store_words" also puts the words that dispatches left newer than their images back into the
+ * images (WINED3D_CL_ARG_GL_TEXTURE_WORDS): OpenGL may touch them next. */
+static void cl_flush_batch(struct wined3d_device *device, bool store_words)
 {
     struct wined3d_context *context;
+    bool batch = device->cl_batch;
 
-    if (!device->cl_batch)
+    store_words = store_words && device->cl_words_dirty;
+    if (!batch && !store_words)
         return;
     context = context_acquire(device, NULL, 0);
-    cl_emit_counter_ops(wined3d_context_gl(context));
-    device->cl_batch = false;
-    if (!++device->cl_batch_serial)
-        device->cl_batch_serial = 1;
+    if (batch)
+    {
+        cl_emit_counter_ops(wined3d_context_gl(context));
+        device->cl_batch = false;
+        if (!++device->cl_batch_serial)
+            device->cl_batch_serial = 1;
+    }
     if (wined3d_gl_gpu_times_active) /* see frame_dump_gl.c */
         wined3d_gl_gpu_times_batch(wined3d_context_gl(context), true);
     {
-        struct wined3d_cl_flush_params params = {.group = (ULONG_PTR)device}; /* WINESKIN */
+        struct wined3d_cl_flush_params params = {.group = (ULONG_PTR)device, .store_words = store_words}; /* WINESKIN */
 
         wined3d_op_ring_note(WINED3D_OP_RING_CL_BATCH, 0, 0, 0, 0); /* WINESKIN: see op_ring.c */
         WINE_UNIX_CALL(unix_cl_flush, &params);
     }
+    if (store_words)
+    {
+        device->cl_words_dirty = false;
+        if (!++device->cl_words_epoch)
+            device->cl_words_epoch = 1;
+    }
     if (wined3d_gl_gpu_times_active)
         wined3d_gl_gpu_times_batch(wined3d_context_gl(context), false);
-    cl_copy_back_shadows(wined3d_context_gl(context));
+    if (batch)
+        cl_copy_back_shadows(wined3d_context_gl(context));
     context_release(context);
-    wined3d_cl_batch_queries_issue(device);
+    if (batch)
+        wined3d_cl_batch_queries_issue(device);
+}
+
+void wined3d_cl_flush_batch(struct wined3d_device *device)
+{
+    cl_flush_batch(device, true);
 }
 
 /* An operation of the command stream (enum wined3d_cs_op in cs.c, or the
@@ -327,12 +347,17 @@ void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int o
             total = 0;
         }
     }
-    wined3d_cl_flush_batch(device);
+    /* WINESKIN: reading a dispatch's indirect arguments, or loading a buffer for one, touches no
+     * texture: the words stay in their buffers. */
+    cl_flush_batch(device, opcode != CL_FLUSH_FOR_INDIRECT && opcode != CL_FLUSH_FOR_BUFFER);
 }
 
+/* WINESKIN: a texture whose words are newer than its image counts as used: OpenGL must not touch it
+ * before they are stored (cl_flush_batch()). */
 bool wined3d_cl_batch_uses_resource(const struct wined3d_device *device, const struct wined3d_resource *resource)
 {
-    return resource->cl_batch_serial == device->cl_batch_serial;
+    return resource->cl_batch_serial == device->cl_batch_serial
+            || (device->cl_words_dirty && resource->cl_words_epoch == device->cl_words_epoch);
 }
 
 static bool cl_batch_uses_buffer(const struct wined3d_device *device, const struct wined3d_buffer *buffer)
@@ -1578,30 +1603,39 @@ static void cl_flush_for_texture(struct wined3d_context_gl *context_gl, const st
  * number launched only sets how parallel the dispatch is: twice the total a read-back last saw
  * for the shader, between 16 and 4096. A shader's dispatch reads the counts back, as a direct
  * dispatch, the first time and every CL_INDIRECT_REFRESH dispatches after that, and whenever
- * the kernel is not there to run. Thread groups above 512 threads may be split into several work
- * groups (shader_cl_split_groups()); those always read back. */
+ * the kernel is not there to run. A thread group split into several work groups (shader_cl_split_groups())
+ * is that many units to the kernel, and its launch is a row of work groups too. A shader keeps its
+ * entry until 256 other shaders have been dispatched indirectly since its last dispatch: Nex Machina
+ * dispatches 31 shaders indirectly a frame, and with 16 entries nearly every dispatch read back. */
 #define CL_INDIRECT_REFRESH 64
 static struct
 {
     const struct wined3d_shader *shader;
     unsigned int total, age;
+    uint64_t last; /* cl_indirect_clock at its last dispatch; 0 for an unused entry */
 }
-cl_indirect_seen[16];
+cl_indirect_seen[256];
+static uint64_t cl_indirect_clock;
 
 static unsigned int cl_indirect_slot(const struct wined3d_shader *shader)
 {
     unsigned int i, oldest = 0;
 
+    ++cl_indirect_clock;
     for (i = 0; i < ARRAY_SIZE(cl_indirect_seen); ++i)
     {
         if (cl_indirect_seen[i].shader == shader)
+        {
+            cl_indirect_seen[i].last = cl_indirect_clock;
             return i;
-        if (cl_indirect_seen[i].age > cl_indirect_seen[oldest].age || !cl_indirect_seen[i].shader)
+        }
+        if (cl_indirect_seen[i].last < cl_indirect_seen[oldest].last)
             oldest = i;
     }
     cl_indirect_seen[oldest].shader = shader;
     cl_indirect_seen[oldest].total = 0;
     cl_indirect_seen[oldest].age = CL_INDIRECT_REFRESH;
+    cl_indirect_seen[oldest].last = cl_indirect_clock;
     return oldest;
 }
 
@@ -1652,8 +1686,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
     if (parameters->indirect)
     {
         seen = cl_indirect_slot(shader);
-        if (!read_back && group_size->x * group_size->y * group_size->z <= 512
-                && cl_batch_enabled() && cl_indirect_seen[seen].age < CL_INDIRECT_REFRESH)
+        if (!read_back && cl_batch_enabled() && cl_indirect_seen[seen].age < CL_INDIRECT_REFRESH)
         {
             unsigned int launch = 16;
 
@@ -2076,6 +2109,8 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                         {
                             arg->type = WINED3D_CL_ARG_GL_TEXTURE_WORDS;
                             memcpy(arg->data, &words[slot], sizeof(words[slot]));
+                            view->resource->cl_words_epoch = context_gl->c.device->cl_words_epoch;
+                            context_gl->c.device->cl_words_dirty = true;
                         }
                         arg->gl_name = uav_images[slot].name;
                         arg->gl_target = uav_images[slot].target;
@@ -2123,10 +2158,19 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
     params.kernel = kernel->handle;
     params.args = (ULONG_PTR)args;
     params.arg_count = kernel->binding_count;
-    /* A thread group is kernel->split work groups (shader_cl_split_groups()). */
-    params.group_count[0] = counts[0] * kernel->split[0];
-    params.group_count[1] = counts[1] * kernel->split[1];
-    params.group_count[2] = counts[2] * kernel->split[2];
+    /* A thread group is kernel->split work groups (shader_cl_split_groups()). WINESKIN: a kernel that reads
+     * its group counts runs a row of work groups (see cl_indirect_seen). */
+    if (gpu_counts)
+    {
+        params.group_count[0] = counts[0] * kernel->split[0] * kernel->split[1] * kernel->split[2];
+        params.group_count[1] = params.group_count[2] = 1;
+    }
+    else
+    {
+        params.group_count[0] = counts[0] * kernel->split[0];
+        params.group_count[1] = counts[1] * kernel->split[1];
+        params.group_count[2] = counts[2] * kernel->split[2];
+    }
     params.group_size[0] = group_size->x / kernel->split[0];
     params.group_size[1] = group_size->y / kernel->split[1];
     params.group_size[2] = group_size->z / kernel->split[2];

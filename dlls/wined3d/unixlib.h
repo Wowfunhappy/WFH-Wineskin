@@ -158,8 +158,9 @@ enum wined3d_cl_arg_type
      * it loads from after storing to it (glsl_cl.h). data: struct wined3d_cl_texture_words. The
      * argument after it is the view's information, whose s6 gets the texels' format
      * (WINED3D_CL_FORMAT_*). The image is copied into the buffer before the kernel runs unless the
-     * buffer holds its contents, and back once the kernels of the batch that use the buffer have run,
-     * or before a kernel uses the image itself. */
+     * buffer holds its contents, and back before a kernel uses the image itself, or when unix_cl_flush
+     * is asked to store words (wined3d_cl_flush_params). Until then the texture counts as used by the
+     * batch (wined3d_cl_batch_uses_resource()). */
     WINED3D_CL_ARG_GL_TEXTURE_WORDS,
 };
 
@@ -291,10 +292,13 @@ struct wined3d_cl_release_context_params
     UINT64 group;
 };
 
-/* WINESKIN: unix_cl_flush and unix_cl_finish: the group (wined3d device) whose batch is enqueued */
+/* WINESKIN: unix_cl_flush and unix_cl_finish: the group (wined3d device) whose batch is enqueued, and for
+ * unix_cl_flush whether the words that dispatches left newer than their images go back to them too
+ * (WINED3D_CL_ARG_GL_TEXTURE_WORDS). */
 struct wined3d_cl_flush_params
 {
     UINT64 group;
+    UINT32 store_words;
 };
 
 /* WINESKIN: the NVIDIA pixel-shader unordered-access-view fast path

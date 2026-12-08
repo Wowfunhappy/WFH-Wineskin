@@ -107,8 +107,9 @@ struct cl_batch_dispatch
 };
 
 /* WINESKIN: an image a dispatch reaches as words (WINED3D_CL_ARG_GL_TEXTURE_WORDS): copied into the
- * buffer before the kernel when "load" says the buffer isn't current, and back once the batch's kernels
- * that use the words have run, or before a kernel of the batch uses the image itself (batch_flush()). */
+ * buffer before the kernel when "load" says the buffer isn't current. After the kernel the words are
+ * newer than the image (cl_batch_state.dirty_words) until they go back to it: before a kernel uses the
+ * image itself (batch_flush()), or when the group asks for it (unix_cl_flush with store_words). */
 struct cl_words_copy
 {
     struct cl_mem_entry *entry;
@@ -209,8 +210,12 @@ struct cl_batch_state
     cl_mem batch_objects[CL_BATCH_MAX_OBJECTS];
     unsigned int batch_object_count;
     struct cl_words_copy batch_copies[CL_BATCH_MAX_COPIES];
-    const struct cl_words_copy *pending_stores[CL_BATCH_MAX_COPIES];
     unsigned int batch_copy_count;
+    /* WINESKIN: the entries whose words are newer than their images, across batches; see struct cl_words_copy.
+     * Nex Machina's indirect dispatches end batches several times a frame, and storing a 512x512x512 image's
+     * words at each end took 17.6 ms of the GPU. */
+    struct cl_mem_entry *dirty_words[CL_BATCH_MAX_COPIES];
+    unsigned int dirty_count;
     size_t batch_host_start, batch_host_end;
 };
 
@@ -2352,15 +2357,58 @@ static BOOL host_reserve(struct cl_device_context *ctx, struct cl_batch_state *b
     return TRUE;
 }
 
-/* WINESKIN: copies words back to their image (struct cl_words_copy). */
-static void store_words(struct cl_device_context *ctx, const struct cl_words_copy *copy)
+/* WINESKIN: copies words back to their image (struct cl_words_copy), which OpenCL must hold (acquired). */
+static void store_words(struct cl_device_context *ctx, const struct cl_mem_entry *entry)
 {
     static const size_t origin[3];
     cl_int err;
 
-    if ((err = clEnqueueCopyBufferToImage(ctx->queue, copy->words, copy->image, 0, origin, copy->region,
+    if ((err = clEnqueueCopyBufferToImage(ctx->queue, entry->words, entry->mem, 0, origin, entry->words_region,
             0, NULL, cl_prof_add(CL_PROF_COPY))))
         ERR("Failed to copy words back to their image, error %d.\n", err);
+}
+
+/* WINESKIN: the index of an entry in the batch's dirty_words; dirty_count if it isn't there. */
+static unsigned int dirty_index(const struct cl_batch_state *b, const struct cl_mem_entry *entry)
+{
+    unsigned int i;
+
+    for (i = 0; i < b->dirty_count && b->dirty_words[i] != entry; ++i)
+        ;
+    return i;
+}
+
+/* WINESKIN: the words of an entry whose memory objects go are no longer newer than anything. */
+static void forget_dirty_words(struct cl_device_context *ctx, const struct cl_mem_entry *entry)
+{
+    struct cl_batch_state *b;
+    unsigned int i;
+
+    for (b = ctx->batches; b; b = b->next)
+    {
+        if ((i = dirty_index(b, entry)) < b->dirty_count)
+            b->dirty_words[i] = b->dirty_words[--b->dirty_count];
+    }
+}
+
+/* OpenGL commands issued after the batch's release must see its results. WINESKIN_CL_SYNC=1 waits for every
+ * batch, to tell ordering faults from others. */
+static void batch_sync(struct cl_device_context *ctx)
+{
+    static int force_sync = -1;
+
+    if (force_sync < 0)
+        force_sync = getenv("WINESKIN_CL_SYNC") != NULL;
+    if (force_sync || !ctx->implicit_sync)
+    {
+        cl_finish_bounded(ctx, "batch without implicit sync", FALSE);
+        ctx->pending = FALSE;
+    }
+    else
+    {
+        clFlush(ctx->queue);
+        ctx->pending = TRUE;
+    }
 }
 
 /* Enqueues the open batch's kernels; see struct cl_batch_state. Called with
@@ -2369,7 +2417,7 @@ static void store_words(struct cl_device_context *ctx, const struct cl_words_cop
 static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
 {
     const struct cl_batch_dispatch *dispatch;
-    unsigned int i, j, k, pending = 0; /* WINESKIN: k, pending */
+    unsigned int i, j, k; /* WINESKIN: k */
     cl_int err;
 
     /* Objects and copies count only with a dispatch that uses them. */
@@ -2413,8 +2461,12 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
             b->batch_object_count, b->batch_objects, 0, NULL, cl_prof_add(CL_PROF_ACQUIRE))))
     {
         ERR("Failed to acquire OpenGL objects, error %d; %u dispatches dropped.\n", err, b->batch_count);
-        for (i = 0; i < b->batch_copy_count; ++i) /* WINESKIN */
-            b->batch_copies[i].entry->words_current = FALSE;
+        /* WINESKIN: the dropped loads leave the words as they were; newer words stay current */
+        for (i = 0; i < b->batch_copy_count; ++i)
+        {
+            if (dirty_index(b, b->batch_copies[i].entry) == b->dirty_count)
+                b->batch_copies[i].entry->words_current = FALSE;
+        }
         b->batch_count = 0;
         b->batch_copy_count = 0; /* WINESKIN */
         b->batch_arg_count = 0;
@@ -2434,28 +2486,29 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
             if ((err = clSetKernelArg(dispatch->kernel->kernel, j, arg->size, arg->data)))
                 ERR("Failed to set argument %u, error %d.\n", j, err);
         }
-        /* WINESKIN: see struct cl_words_copy. Words a kernel changed go back to their image before a
-         * kernel that uses the image itself, or that loads the words anew. */
-        for (k = 0; k < pending; )
+        /* WINESKIN: see struct cl_words_copy. Words newer than their image go back to it before a
+         * kernel that uses the image itself, or that loads the words anew; the kernel holds the image. */
+        for (k = 0; k < b->dirty_count; )
         {
+            const struct cl_mem_entry *entry = b->dirty_words[k];
             BOOL store = FALSE;
 
             for (j = 0; j < dispatch->arg_count && !store; ++j)
             {
                 const struct cl_batch_arg *arg = &b->batch_args[dispatch->arg_start + j];
 
-                store = arg->size == sizeof(cl_mem) && !memcmp(arg->data, &b->pending_stores[k]->image, sizeof(cl_mem));
+                store = arg->size == sizeof(cl_mem) && !memcmp(arg->data, &entry->mem, sizeof(cl_mem));
             }
             for (j = 0; j < dispatch->copy_count && !store; ++j)
             {
                 const struct cl_words_copy *copy = &b->batch_copies[dispatch->copy_start + j];
 
-                store = copy->load && copy->image == b->pending_stores[k]->image;
+                store = copy->load && copy->image == entry->mem;
             }
             if (store)
             {
-                store_words(ctx, b->pending_stores[k]);
-                b->pending_stores[k] = b->pending_stores[--pending];
+                store_words(ctx, entry);
+                b->dirty_words[k] = b->dirty_words[--b->dirty_count];
             }
             else
                 ++k;
@@ -2475,47 +2528,27 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
             ERR("Failed to enqueue the kernel (global %zux%zux%zu, local %zux%zux%zu), error %d.\n",
                     dispatch->global[0], dispatch->global[1], dispatch->global[2],
                     dispatch->local[0], dispatch->local[1], dispatch->local[2], err);
+        /* WINESKIN: see struct cl_words_copy; with no room to keep an entry, its words go back now */
         for (j = 0; j < dispatch->copy_count; ++j)
         {
-            const struct cl_words_copy *copy = &b->batch_copies[dispatch->copy_start + j];
+            struct cl_mem_entry *entry = b->batch_copies[dispatch->copy_start + j].entry;
 
-            for (k = 0; k < pending; ++k)
-            {
-                if (b->pending_stores[k]->image == copy->image)
-                    break;
-            }
-            if (k == pending)
-                b->pending_stores[pending++] = copy;
+            if (dirty_index(b, entry) < b->dirty_count)
+                continue;
+            if (b->dirty_count < ARRAY_SIZE(b->dirty_words))
+                b->dirty_words[b->dirty_count++] = entry;
+            else
+                store_words(ctx, entry);
         }
     }
     cl_stat(CL_STAT_ENQUEUE);
-
-    /* WINESKIN: see struct cl_words_copy */
-    for (k = 0; k < pending; ++k)
-        store_words(ctx, b->pending_stores[k]);
 
     if (b->batch_object_count && (err = clEnqueueReleaseGLObjects(ctx->queue,
             b->batch_object_count, b->batch_objects, 0, NULL, cl_prof_add(CL_PROF_RELEASE))))
         ERR("Failed to release OpenGL objects, error %d.\n", err);
     cl_stat(CL_STAT_RELEASE);
 
-    {
-        /* WINESKIN_CL_SYNC=1 waits for every batch, to tell ordering faults from others. */
-        static int force_sync = -1;
-
-        if (force_sync < 0)
-            force_sync = getenv("WINESKIN_CL_SYNC") != NULL;
-        if (force_sync || !ctx->implicit_sync)
-        {
-            cl_finish_bounded(ctx, "batch without implicit sync", FALSE);
-            ctx->pending = FALSE;
-        }
-        else
-        {
-            clFlush(ctx->queue);
-            ctx->pending = TRUE;
-        }
-    }
+    batch_sync(ctx);
     cl_stat(CL_STAT_CL_FLUSH);
     ++cl_stat_batches;
 
@@ -2834,6 +2867,36 @@ static CGLShareGroupObj cl_get_share_group(CGLContextObj gl_context)
     return cl_share_group;
 }
 
+/* WINESKIN: puts the words that are newer than their images back into them (struct cl_words_copy). Called
+ * with cl_mutex held, after batch_flush(). */
+static void store_dirty_words(struct cl_device_context *ctx, struct cl_batch_state *b)
+{
+    cl_mem objects[ARRAY_SIZE(b->dirty_words)];
+    unsigned int i;
+    cl_int err;
+
+    if (!b->dirty_count || __atomic_load_n(&cl_draining, __ATOMIC_SEQ_CST))
+        return;
+    for (i = 0; i < b->dirty_count; ++i)
+        objects[i] = b->dirty_words[i]->mem;
+    /* The copies must follow the OpenGL commands issued so far, as kernels do (batch_flush()). */
+    if (ctx->implicit_sync)
+        glFlush();
+    else
+        glFinish();
+    if ((err = clEnqueueAcquireGLObjects(ctx->queue, b->dirty_count, objects, 0, NULL, cl_prof_add(CL_PROF_ACQUIRE))))
+    {
+        ERR("Failed to acquire %u images for their words, error %d.\n", b->dirty_count, err);
+        return;
+    }
+    for (i = 0; i < b->dirty_count; ++i)
+        store_words(ctx, b->dirty_words[i]);
+    if ((err = clEnqueueReleaseGLObjects(ctx->queue, b->dirty_count, objects, 0, NULL, cl_prof_add(CL_PROF_RELEASE))))
+        ERR("Failed to release images after their words, error %d.\n", err);
+    b->dirty_count = 0;
+    batch_sync(ctx);
+}
+
 /* WINESKIN: the batch of the group in the params (struct wined3d_cl_flush_params). */
 static NTSTATUS cl_flush(void *args)
 {
@@ -2849,7 +2912,11 @@ static NTSTATUS cl_flush(void *args)
     {
         if (ctx->share_group == cl_get_share_group(gl_context)
                 && (b = get_batch_state(ctx, params->group, FALSE)))
+        {
             batch_flush(ctx, b);
+            if (params->store_words) /* WINESKIN */
+                store_dirty_words(ctx, b);
+        }
     }
     pthread_mutex_unlock(&cl_mutex);
     return STATUS_SUCCESS;
@@ -2942,6 +3009,7 @@ static NTSTATUS cl_forget(void *args)
                 TRACE("Releasing OpenCL memory %p for %s %u.\n", entry->mem,
                         params->type == WINED3D_CL_OBJECT_BUFFER ? "buffer" : "texture", params->name);
                 batch_flush_users(ctx, entry->mem, NULL); /* WINESKIN */
+                forget_dirty_words(ctx, entry); /* WINESKIN */
                 /* WINESKIN: see struct cl_deferred; one entry of an object is deferred, a
                  * further one (another context's) waits */
                 if (ctx->pending && !params->deferred)

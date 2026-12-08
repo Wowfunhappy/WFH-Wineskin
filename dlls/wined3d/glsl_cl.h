@@ -2217,12 +2217,6 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     }
     if (key->indirect)
     {
-        if (kernel->split[0] * kernel->split[1] * kernel->split[2] > 1)
-        {
-            FIXME_(d3d_cl)("Compute shader %p: no kernel that reads its group counts for split thread groups.\n", shader);
-            string_buffer_free(&body);
-            return false;
-        }
         CL_ARG("__global const uchar *cs_indirect_base");
         shader_cl_add_binding(kernel, WINED3D_CL_BINDING_INDIRECT, 0);
         CL_ARG("uint cs_indirect_off");
@@ -2238,9 +2232,10 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     /* WINESKIN: an indirect dispatch's kernel. The group counts are read here, on the GPU, so
      * nothing waits to read them back. The kernel is launched with any number of work groups in
      * a row; work group w runs thread groups w, w + n, w + 2n, ... of the dispatch (n: the work
-     * groups launched), numbered x first, so each thread group runs once whatever n is. The
-     * declarations of a group's own variables, and the body, are in the loop; "ret" goes to
-     * wined3d_next_group. */
+     * groups launched), numbered x first, so each thread group runs once whatever n is. A thread
+     * group split into parts (shader_cl_split_groups()) counts as that many units, part numbers
+     * x first within each group: work group w runs units w, w + n, ... The declarations of a
+     * group's own variables, and the body, are in the loop; "ret" goes to wined3d_next_group. */
     if (key->indirect)
         shader_addline(buffer, "__global const uint *wia = (__global const uint *)(cs_indirect_base + cs_indirect_off);\n"
                 "uint3 wic = (uint3)(wia[0], wia[1], wia[2]);\n"
@@ -2300,12 +2295,26 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     }
     if (key->indirect)
     {
-        shader_addline(buffer, "for (wiv = get_group_id(0); wiv < wit; wiv += wig)\n{\n"
-                "uint3 gl_WorkGroupID = (uint3)((uint)(wiv %% wic.x), (uint)((wiv / wic.x) %% wic.y),"
-                " (uint)(wiv / ((ulong)wic.x * wic.y)));\n"
-                "uint3 gl_LocalInvocationID = (uint3)(get_local_id(0), get_local_id(1), get_local_id(2));\n"
-                "uint3 gl_GlobalInvocationID = gl_WorkGroupID * (uint3)(%uu, %uu, %uu) + gl_LocalInvocationID;\n"
-                "uint gl_LocalInvocationIndex = (get_local_id(2) * %uu + get_local_id(1)) * %uu + get_local_id(0);\n",
+        unsigned int parts = kernel->split[0] * kernel->split[1] * kernel->split[2];
+
+        if (parts > 1)
+            shader_addline(buffer, "for (wiv = get_group_id(0); wiv < wit * %uu; wiv += wig)\n{\n"
+                    "ulong wip = wiv / %uu;\nuint wiq = (uint)(wiv %% %uu);\n"
+                    "uint3 gl_WorkGroupID = (uint3)((uint)(wip %% wic.x), (uint)((wip / wic.x) %% wic.y),"
+                    " (uint)(wip / ((ulong)wic.x * wic.y)));\n"
+                    "uint3 gl_LocalInvocationID = (uint3)(wiq %% %uu, (wiq / %uu) %% %uu, wiq / %uu)"
+                    " * (uint3)(%uu, %uu, %uu) + (uint3)(get_local_id(0), get_local_id(1), get_local_id(2));\n",
+                    parts, parts, parts, kernel->split[0], kernel->split[0], kernel->split[1],
+                    kernel->split[0] * kernel->split[1], group_size->x / kernel->split[0],
+                    group_size->y / kernel->split[1], group_size->z / kernel->split[2]);
+        else
+            shader_addline(buffer, "for (wiv = get_group_id(0); wiv < wit; wiv += wig)\n{\n"
+                    "uint3 gl_WorkGroupID = (uint3)((uint)(wiv %% wic.x), (uint)((wiv / wic.x) %% wic.y),"
+                    " (uint)(wiv / ((ulong)wic.x * wic.y)));\n"
+                    "uint3 gl_LocalInvocationID = (uint3)(get_local_id(0), get_local_id(1), get_local_id(2));\n");
+        shader_addline(buffer, "uint3 gl_GlobalInvocationID = gl_WorkGroupID * (uint3)(%uu, %uu, %uu) + gl_LocalInvocationID;\n"
+                "uint gl_LocalInvocationIndex = (gl_LocalInvocationID.z * %uu + gl_LocalInvocationID.y) * %uu"
+                " + gl_LocalInvocationID.x;\n",
                 group_size->x, group_size->y, group_size->z, group_size->y, group_size->x);
     }
     for (i = 0; i < reg_maps->temporary_count; ++i)
