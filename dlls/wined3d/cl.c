@@ -64,11 +64,16 @@ struct cl_mem_entry
     cl_mem mem;
     /* WINESKIN: the buffer of the image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS), the region of the
      * image they are, their format (WINED3D_CL_FORMAT_*) and size, and the texture's content serial
-     * the buffer is current at while words_current is set. */
+     * the buffer is current at while words_current is set. The buffer's tile map (WINED3D_CL_TILE_*):
+     * the store kernel's information argument (s7 the map's offset), the tiles in each dimension and
+     * the work group a tile, and the store kernel (struct cl_kernel; 0 while none was given). */
     cl_mem words;
     size_t words_region[3], words_element;
     UINT32 words_format, words_serial;
     BOOL words_current;
+    UINT32 tile_info[8];
+    size_t tiles[3], tile_group[3];
+    UINT64 store_kernel;
 };
 
 static void release_mem_entry(struct cl_mem_entry *entry)
@@ -2061,6 +2066,17 @@ static BOOL get_words_format(const cl_image_format *format, UINT32 *code, size_t
     return TRUE;
 }
 
+/* WINESKIN: marks every tile of a buffer of texels unwritten (WINED3D_CL_TILE_*). */
+static void clear_tile_map(struct cl_device_context *ctx, const struct cl_mem_entry *entry)
+{
+    static const cl_uchar zero;
+    cl_int err;
+
+    if ((err = clEnqueueFillBuffer(ctx->queue, entry->words, &zero, sizeof(zero), entry->tile_info[7],
+            entry->tiles[0] * entry->tiles[1] * entry->tiles[2], 0, NULL, NULL)))
+        ERR("Failed to clear a tile map, error %d.\n", err);
+}
+
 /* WINESKIN: the buffer of an image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS), made the first time it
  * is needed. */
 static cl_int get_words(struct cl_device_context *ctx, struct cl_mem_entry *entry, BOOL atomic)
@@ -2098,11 +2114,54 @@ static cl_int get_words(struct cl_device_context *ctx, struct cl_mem_entry *entr
         case CL_MEM_OBJECT_IMAGE3D: entry->words_region[1] = height; entry->words_region[2] = depth; break;
         default: break;
     }
+    /* The tile map, after the texels (WINED3D_CL_TILE_*). */
+    entry->tile_info[0] = width;
+    entry->tile_info[1] = 1;
+    entry->tile_info[2] = 1;
+    entry->tile_info[3] = 1;
+    entry->tile_info[6] = entry->words_format;
+    entry->tile_group[0] = entry->tile_group[1] = WINED3D_CL_TILE_GROUP_2D;
+    entry->tile_group[2] = 1;
+    entry->tiles[0] = (width + (1u << WINED3D_CL_TILE_SHIFT_2D) - 1) >> WINED3D_CL_TILE_SHIFT_2D;
+    entry->tiles[1] = (height + (1u << WINED3D_CL_TILE_SHIFT_2D) - 1) >> WINED3D_CL_TILE_SHIFT_2D;
+    entry->tiles[2] = 1;
+    switch (type)
+    {
+        case CL_MEM_OBJECT_IMAGE1D:
+        case CL_MEM_OBJECT_IMAGE1D_ARRAY:
+            entry->tile_group[0] = WINED3D_CL_TILE_GROUP_1D;
+            entry->tile_group[1] = 1;
+            entry->tiles[0] = (width + (1u << WINED3D_CL_TILE_SHIFT_1D) - 1) >> WINED3D_CL_TILE_SHIFT_1D;
+            entry->tiles[1] = 1;
+            if (type == CL_MEM_OBJECT_IMAGE1D_ARRAY)
+                entry->tile_info[2] = entry->tiles[2] = layers;
+            break;
+        case CL_MEM_OBJECT_IMAGE2D_ARRAY:
+            entry->tile_info[1] = height;
+            entry->tile_info[2] = entry->tiles[2] = layers;
+            break;
+        case CL_MEM_OBJECT_IMAGE3D:
+            entry->tile_info[1] = height;
+            entry->tile_info[2] = depth;
+            entry->tiles[0] = (width + (1u << WINED3D_CL_TILE_SHIFT_3D) - 1) >> WINED3D_CL_TILE_SHIFT_3D;
+            entry->tiles[1] = (height + (1u << WINED3D_CL_TILE_SHIFT_3D) - 1) >> WINED3D_CL_TILE_SHIFT_3D;
+            entry->tiles[2] = (depth + (1u << WINED3D_CL_TILE_SHIFT_3D) - 1) >> WINED3D_CL_TILE_SHIFT_3D;
+            break;
+        default:
+            entry->tile_info[1] = height;
+            break;
+    }
+    size = element * entry->words_region[0] * entry->words_region[1] * entry->words_region[2];
+    size = (size + 15) & ~(size_t)15;
+    entry->tile_info[7] = size;
     entry->words = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE,
-            element * entry->words_region[0] * entry->words_region[1] * entry->words_region[2], NULL, &err);
+            size + entry->tiles[0] * entry->tiles[1] * entry->tiles[2], NULL, &err);
+    if (!err)
+        clear_tile_map(ctx, entry);
     entry->words_current = FALSE;
-    TRACE("Words of image %p: %zux%zux%zu, buffer %p, error %d.\n", entry->mem, entry->words_region[0],
-            entry->words_region[1], entry->words_region[2], entry->words, err);
+    TRACE("Words of image %p: %zux%zux%zu, buffer %p, %zux%zux%zu tiles, error %d.\n", entry->mem, entry->words_region[0],
+            entry->words_region[1], entry->words_region[2], entry->words, entry->tiles[0], entry->tiles[1],
+            entry->tiles[2], err);
     return err;
 }
 
@@ -2358,14 +2417,34 @@ static BOOL host_reserve(struct cl_device_context *ctx, struct cl_batch_state *b
 }
 
 /* WINESKIN: copies words back to their image (struct cl_words_copy), which OpenCL must hold (acquired). */
+/* WINESKIN: puts words back into their image: the tiles the map marks written, with the store kernel
+ * (WINED3D_CL_TILE_*). Without one, and for signed normalised texels (whose -128 or -32768 a kernel's image
+ * write would make -127 or -32767), all of them go back. */
 static void store_words(struct cl_device_context *ctx, const struct cl_mem_entry *entry)
 {
+    const struct cl_kernel *kernel = (const struct cl_kernel *)(ULONG_PTR)entry->store_kernel;
     static const size_t origin[3];
+    size_t global[3];
+    unsigned int i;
     cl_int err;
 
+    if (kernel && kernel->kernel && (entry->words_format & (7u << 4)) != WINED3D_CL_FORMAT_SNORM)
+    {
+        for (i = 0; i < 3; ++i)
+            global[i] = entry->tiles[i] * entry->tile_group[i];
+        if (!(err = clSetKernelArg(kernel->kernel, 0, sizeof(cl_mem), &entry->words))
+                && !(err = clSetKernelArg(kernel->kernel, 1, sizeof(cl_mem), &entry->mem))
+                && !(err = clSetKernelArg(kernel->kernel, 2, sizeof(entry->tile_info), entry->tile_info))
+                && !(err = clEnqueueNDRangeKernel(ctx->queue, kernel->kernel, 3, NULL, global, entry->tile_group,
+                0, NULL, cl_prof_add(CL_PROF_COPY))))
+            return;
+        ERR("Failed to store the written tiles of words, error %d.\n", err);
+    }
     if ((err = clEnqueueCopyBufferToImage(ctx->queue, entry->words, entry->mem, 0, origin, entry->words_region,
             0, NULL, cl_prof_add(CL_PROF_COPY))))
         ERR("Failed to copy words back to their image, error %d.\n", err);
+    else
+        clear_tile_map(ctx, entry);
 }
 
 /* WINESKIN: the index of an entry in the batch's dirty_words; dirty_count if it isn't there. */
@@ -2716,6 +2795,7 @@ static NTSTATUS cl_dispatch(void *args)
                     const struct cl_mem_entry *entry = get_gl_entry(ctx, params->group, &cl_args[i - 1]);
 
                     memcpy(value->data + 6 * sizeof(UINT32), &entry->words_format, sizeof(entry->words_format));
+                    memcpy(value->data + 7 * sizeof(UINT32), &entry->tile_info[7], sizeof(entry->tile_info[7]));
                 }
                 break;
 
@@ -2757,6 +2837,8 @@ static NTSTATUS cl_dispatch(void *args)
                 memcpy(&words, arg->data, sizeof(words));
                 if ((err = get_words(ctx, entry, words.atomic)))
                     break;
+                if (words.store_kernel)
+                    entry->store_kernel = words.store_kernel;
                 for (j = 0; j < b->batch_object_count; ++j)
                 {
                     if (b->batch_objects[j] == entry->mem)

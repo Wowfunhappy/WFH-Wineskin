@@ -685,6 +685,9 @@ struct cl_clear_kernels
     struct wined3d_device *device;
     uint64_t kernels[256];
     bool failed[256];
+    /* WINESKIN: see cl_get_store_kernel() */
+    uint64_t stores[256];
+    bool stores_failed[256];
     /* see wined3d_cl_copy_uav_counter(), wined3d_cl_set_uav_counter() and wined3d_cl_update_buffer() */
     uint64_t counter_ops, update;
     bool counter_ops_failed, update_failed;
@@ -1281,7 +1284,10 @@ void wined3d_cl_release_device(struct wined3d_context_gl *context_gl)
     if ((clear = cl_get_clear_kernels(context_gl->c.device, false)))
     {
         for (i = 0; i < ARRAY_SIZE(clear->kernels); ++i)
+        {
             wined3d_cl_release_kernel(clear->kernels[i]);
+            wined3d_cl_release_kernel(clear->stores[i]); /* WINESKIN */
+        }
         list_remove(&clear->entry);
         free(clear);
     }
@@ -1696,6 +1702,20 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     return cl_dispatch_compute(context_gl, state, parameters, false);
 }
 
+/* WINESKIN: the kernel that copies the written tiles of a buffer of the texels of an image of "kind" back to it
+ * (wined3d_cl_texture_words.store_kernel, WINED3D_CL_TILE_*); 0 if there is none: the whole buffer goes back. */
+static uint64_t cl_get_store_kernel(struct wined3d_device *device, uint8_t kind)
+{
+    struct cl_clear_kernels *kernels;
+
+    if (!(kernels = cl_get_clear_kernels(device, true)))
+        return 0;
+    if (!kernels->stores[kind] && !kernels->stores_failed[kind]
+            && !wined3d_glsl_build_cl_store_kernel(kind, &kernels->stores[kind]))
+        kernels->stores_failed[kind] = true;
+    return kernels->stores[kind];
+}
+
 /* WINESKIN: whether the buffer of an OpenCL image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS) holds them as
  * texture "texture" is at content serial "serial": the image is the one a dispatch last left them in, and
  * nothing has written the texture since. */
@@ -1951,8 +1971,10 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             words[i].serial_after = texture->content_serial;
             words[i].atomic = !!(reg_maps->uav_atomic_mask & ((uint64_t)1 << i));
             words[i].read_only = 0;
+            words[i].store_kernel = 0;
             if (wined3d_cl_uav_reaches_texels(reg_maps, &key, i))
             {
+                words[i].store_kernel = cl_get_store_kernel(context_gl->c.device, uav_images[i].kind);
                 texture->cl_words_serial = texture->content_serial;
                 texture->cl_words_name = uav_images[i].name;
                 texture->cl_words_target = uav_images[i].target;
@@ -2080,7 +2102,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                         /* WINESKIN: see wined3d_cl_kernel_key.srv_texels */
                         if (key.srv_texels[slot / 32] & (1u << (slot % 32)))
                         {
-                            struct wined3d_cl_texture_words srv_words = {srv_serial[slot], srv_serial[slot], 0, 1};
+                            struct wined3d_cl_texture_words srv_words = {srv_serial[slot], srv_serial[slot], 0, 1, 0};
 
                             arg->type = WINED3D_CL_ARG_GL_TEXTURE_WORDS;
                             memcpy(arg->data, &srv_words, sizeof(srv_words));

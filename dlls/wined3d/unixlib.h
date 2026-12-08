@@ -157,23 +157,39 @@ enum wined3d_cl_arg_type
      * atomics on a texture view are atomics on that buffer, and so are the loads and stores of a view
      * it loads from after storing to it (glsl_cl.h). data: struct wined3d_cl_texture_words. The
      * argument after it is the view's information, whose s6 gets the texels' format
-     * (WINED3D_CL_FORMAT_*). The image is copied into the buffer before the kernel runs unless the
-     * buffer holds its contents, and back before a kernel uses the image itself, or when unix_cl_flush
-     * is asked to store words (wined3d_cl_flush_params). Until then the texture counts as used by the
-     * batch (wined3d_cl_batch_uses_resource()). */
+     * (WINED3D_CL_FORMAT_*) and s7 the byte offset of the buffer's tile map (WINED3D_CL_TILE_*). The
+     * image is copied into the buffer before the kernel runs unless the buffer holds its contents, and
+     * back before a kernel uses the image itself, or when unix_cl_flush is asked to store words
+     * (wined3d_cl_flush_params). Until then the texture counts as used by the batch
+     * (wined3d_cl_batch_uses_resource()). */
     WINED3D_CL_ARG_GL_TEXTURE_WORDS,
 };
 
 /* WINESKIN: the texture's content serial before the dispatch (the buffer holds the image's contents when
  * that is what the last dispatch that had the buffer left) and after it, whether the kernel needs
- * 4-byte texels, for atomics, and whether it only loads them. */
+ * 4-byte texels, for atomics, whether it only loads them, and the kernel that copies the buffer's
+ * written tiles back to the image (WINED3D_CL_TILE_*; 0: none yet). */
 struct wined3d_cl_texture_words
 {
     UINT32 serial_before;
     UINT32 serial_after;
     UINT32 atomic;
     UINT32 read_only; /* the kernel only loads from the buffer: its words are no newer than the image after it */
+    UINT64 store_kernel;
 };
+
+/* WINESKIN: a buffer of an image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS) ends in a map of the image's tiles, a
+ * byte each, at the byte offset its view information's s7 gives: kernels set a tile's byte when they write a texel
+ * of it. A tile is 16x16x16 texels of a 3D image, 64x64 of a layer of a 2D image or array, and 4096 of a layer of a
+ * 1D image or array (the shifts below, of x, y and z or the layer); the map is in the order of the texels. The store
+ * kernel copies the tiles whose bytes are set back to the image, a work group of WINED3D_CL_TILE_GROUP_* threads a
+ * tile, and clears their bytes: its arguments are the buffer, the image (write-only), and a uint8 of the image's
+ * width, height (1 for 1D images), depth or layer count, 1, 0, 0, the texels' format and the map's offset. */
+#define WINED3D_CL_TILE_SHIFT_3D 4
+#define WINED3D_CL_TILE_SHIFT_2D 6
+#define WINED3D_CL_TILE_SHIFT_1D 12
+#define WINED3D_CL_TILE_GROUP_2D 16  /* 16x16 threads a tile of a 2D or 3D image */
+#define WINED3D_CL_TILE_GROUP_1D 256 /* 256 threads a tile of a 1D image */
 
 enum wined3d_cl_image_dim
 {

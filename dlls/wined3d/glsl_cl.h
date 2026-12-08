@@ -567,6 +567,57 @@ static bool shader_cl_uav_texels(const struct wined3d_shader_reg_maps *reg_maps,
     return wined3d_cl_uav_reaches_texels(reg_maps, key, idx) && !shader_cl_uav_words(reg_maps, idx);
 }
 
+/* WINESKIN: the index in the tile map of a buffer of texels (WINED3D_CL_TILE_SHIFT_*) of the tile that holds the
+ * texel at the integer coordinate "c" of a view of resource type "type" whose image is of "kind". */
+static void shader_cl_append_words_tile(struct wined3d_string_buffer *buffer, enum wined3d_shader_resource_type type,
+        uint8_t kind, const char *c, const char *info)
+{
+    unsigned int coord_size = resource_type_info[type].coord_size;
+    char layer[64];
+
+    if (shader_cl_resource_is_layered(type))
+        sprintf(layer, "((uint)%s.%c + %s.s4)", c, "xyzw"[coord_size - 1], info);
+    else
+        sprintf(layer, "%s.s4", info);
+
+    switch (WINED3D_CL_IMAGE_KIND_DIM(kind))
+    {
+        case WINED3D_CL_IMAGE_1D:
+            shader_addline(buffer, "((uint)%s.x >> %uu)", c, WINED3D_CL_TILE_SHIFT_1D);
+            break;
+        case WINED3D_CL_IMAGE_1D_ARRAY:
+            shader_addline(buffer, "(((uint)%s.x >> %uu) + ((%s.s0 + %uu) >> %uu) * %s)", c, WINED3D_CL_TILE_SHIFT_1D,
+                    info, (1u << WINED3D_CL_TILE_SHIFT_1D) - 1, WINED3D_CL_TILE_SHIFT_1D, layer);
+            break;
+        case WINED3D_CL_IMAGE_2D_ARRAY:
+            shader_addline(buffer, "(((uint)%s.x >> %uu) + ((%s.s0 + %uu) >> %uu) * (((uint)%s.y >> %uu)"
+                    " + ((%s.s1 + %uu) >> %uu) * %s))", c, WINED3D_CL_TILE_SHIFT_2D,
+                    info, (1u << WINED3D_CL_TILE_SHIFT_2D) - 1, WINED3D_CL_TILE_SHIFT_2D, c, WINED3D_CL_TILE_SHIFT_2D,
+                    info, (1u << WINED3D_CL_TILE_SHIFT_2D) - 1, WINED3D_CL_TILE_SHIFT_2D, layer);
+            break;
+        case WINED3D_CL_IMAGE_3D:
+            shader_addline(buffer, "(((uint)%s.x >> %uu) + ((%s.s0 + %uu) >> %uu) * (((uint)%s.y >> %uu)"
+                    " + ((%s.s1 + %uu) >> %uu) * (((uint)%s.z + %s.s4) >> %uu)))", c, WINED3D_CL_TILE_SHIFT_3D,
+                    info, (1u << WINED3D_CL_TILE_SHIFT_3D) - 1, WINED3D_CL_TILE_SHIFT_3D, c, WINED3D_CL_TILE_SHIFT_3D,
+                    info, (1u << WINED3D_CL_TILE_SHIFT_3D) - 1, WINED3D_CL_TILE_SHIFT_3D, c, info, WINED3D_CL_TILE_SHIFT_3D);
+            break;
+        default:
+            shader_addline(buffer, "(((uint)%s.x >> %uu) + ((%s.s0 + %uu) >> %uu) * ((uint)%s.y >> %uu))",
+                    c, WINED3D_CL_TILE_SHIFT_2D, info, (1u << WINED3D_CL_TILE_SHIFT_2D) - 1, WINED3D_CL_TILE_SHIFT_2D,
+                    c, WINED3D_CL_TILE_SHIFT_2D);
+            break;
+    }
+}
+
+/* WINESKIN: marks the tile of the texel at "c" written in the tile map of buffer "name"_w (see the top). */
+static void shader_cl_append_words_mark(struct wined3d_string_buffer *buffer, enum wined3d_shader_resource_type type,
+        uint8_t kind, const char *name, const char *c, const char *info)
+{
+    shader_addline(buffer, "((__global uchar *)%s_w)[%s.s7 + ", name, info);
+    shader_cl_append_words_tile(buffer, type, kind, c, info);
+    shader_addline(buffer, "] = 1;\n");
+}
+
 /* WINESKIN: whether the kernel loads texture shader resource view "idx" from texels in a buffer (see the top). */
 static bool shader_cl_srv_texels(const struct wined3d_cl_kernel_key *key, unsigned int idx)
 {
@@ -934,17 +985,21 @@ static void shader_cl_store_uav(const struct wined3d_shader_instruction *ins)
     {
         shader_addline(buffer, "if (");
         shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
-        shader_addline(buffer, ") %s_w[", name);
+        shader_addline(buffer, ")\n{\n%s_w[", name);
         shader_cl_append_words_index(buffer, resource_type, kind, "wc", info);
         shader_addline(buffer, "] = wv.x;\n");
+        shader_cl_append_words_mark(buffer, resource_type, kind, name, "wc", info);
+        shader_addline(buffer, "}\n");
     }
     else if (shader_cl_uav_texels(reg_maps, priv->cl_key, uav_idx)) /* WINESKIN */
     {
         shader_addline(buffer, "if (");
         shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
-        shader_addline(buffer, ") wfmt_st(%s_w, (uint8)(0u, 0u, ~0u, %s.s6, 0u, 0u, 0u, 0u), ", name, info);
+        shader_addline(buffer, ")\n{\nwfmt_st(%s_w, (uint8)(0u, 0u, ~0u, %s.s6, 0u, 0u, 0u, 0u), ", name, info);
         shader_cl_append_words_index(buffer, resource_type, kind, "wc", info);
         shader_addline(buffer, ", wv);\n");
+        shader_cl_append_words_mark(buffer, resource_type, kind, name, "wc", info);
+        shader_addline(buffer, "}\n");
     }
     else
     {
@@ -1046,13 +1101,15 @@ static void shader_cl_atomic(const struct wined3d_shader_instruction *ins)
             shader_addline(buffer, "%s wo = 0;\n", type);
         shader_addline(buffer, "if (");
         shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
-        shader_addline(buffer, ")\n%satomic_%s((volatile __global %s *)&%s_w[", is_imm_instruction ? "wo = " : "",
+        shader_addline(buffer, ")\n{\n%satomic_%s((volatile __global %s *)&%s_w[", is_imm_instruction ? "wo = " : "",
                 op, type, memory);
         shader_cl_append_words_index(buffer, resource_type, kind, "wc", info);
         if (!strcmp(op, "cmpxchg"))
             shader_addline(buffer, "], %s, %s);\n", data.param_str, data2.param_str);
         else
             shader_addline(buffer, "], %s);\n", data.param_str);
+        shader_cl_append_words_mark(buffer, resource_type, kind, memory, "wc", info);
+        shader_addline(buffer, "}\n");
         if (is_imm_instruction)
         {
             shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, data_type);
@@ -2562,6 +2619,95 @@ bool wined3d_glsl_build_cl_clear_kernel(uint8_t kind, const unsigned int *group_
     if (TRACE_ON(d3d_cl))
     {
         TRACE_(d3d_cl)("Clear kernel for kind %#x:\n", kind);
+        shader_cl_dump_source(buffer.buffer);
+    }
+    ret = wined3d_cl_build_kernel(buffer.buffer, group_size, handle);
+    string_buffer_free(&coord);
+    string_buffer_free(&buffer);
+    return ret;
+}
+
+/* WINESKIN: the store kernel of a buffer of an image of "kind"'s texels: it copies the tiles its map marks written
+ * back to the image and clears their marks (WINED3D_CL_TILE_*). */
+bool wined3d_glsl_build_cl_store_kernel(uint8_t kind, uint64_t *handle)
+{
+    static const enum wined3d_shader_resource_type types[] =
+    {
+        [WINED3D_CL_IMAGE_1D] = WINED3D_SHADER_RESOURCE_TEXTURE_1D,
+        [WINED3D_CL_IMAGE_1D_ARRAY] = WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY,
+        [WINED3D_CL_IMAGE_2D] = WINED3D_SHADER_RESOURCE_TEXTURE_2D,
+        [WINED3D_CL_IMAGE_2D_ARRAY] = WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY,
+        [WINED3D_CL_IMAGE_3D] = WINED3D_SHADER_RESOURCE_TEXTURE_3D,
+    };
+    unsigned int dim = WINED3D_CL_IMAGE_KIND_DIM(kind), group_size[3] = {1, 1, 1};
+    enum wined3d_shader_resource_type type;
+    struct wined3d_string_buffer buffer, coord;
+    bool ret;
+
+    type = dim < ARRAY_SIZE(types) ? types[dim] : WINED3D_SHADER_RESOURCE_NONE;
+    if (!type || WINED3D_CL_IMAGE_KIND_CHANNEL(kind) == WINED3D_CL_CHANNEL_DEPTH
+            || !shader_cl_image_kind_supported(kind, true))
+        return false;
+    if (!string_buffer_init(&buffer))
+        return false;
+    if (!string_buffer_init(&coord))
+    {
+        string_buffer_free(&buffer);
+        return false;
+    }
+    if (dim == WINED3D_CL_IMAGE_1D || dim == WINED3D_CL_IMAGE_1D_ARRAY)
+        group_size[0] = WINED3D_CL_TILE_GROUP_1D;
+    else
+        group_size[0] = group_size[1] = WINED3D_CL_TILE_GROUP_2D;
+    shader_cl_append_prelude(&buffer);
+    shader_addline(&buffer, "%s", shader_cl_prelude_formats);
+    shader_addline(&buffer, "__kernel __attribute__((reqd_work_group_size(%u, %u, %u)))\n"
+            "void wined3d_cs(__global uchar *cs_u0_w, write_only %s cs_u0, uint8 cs_u0_info)\n{\n"
+            "    uint tile = get_group_id(0) + get_num_groups(0) * (get_group_id(1) + get_num_groups(1) * get_group_id(2));\n"
+            "    uint8 wf = (uint8)(0u, 0u, ~0u, cs_u0_info.s6, 0u, 0u, 0u, 0u);\n"
+            "    int lx = get_local_id(0), ly = get_local_id(1), k;\n"
+            "    if (!cs_u0_w[cs_u0_info.s7 + tile])\n"
+            "        return;\n"
+            "    for (k = 0; k < 16; ++k)\n"
+            "    {\n"
+            "        int4 wc;\n",
+            group_size[0], group_size[1], group_size[2], shader_cl_image_type(kind));
+    /* Each thread copies 16 texels of the tile. */
+    switch (dim)
+    {
+        case WINED3D_CL_IMAGE_1D:
+        case WINED3D_CL_IMAGE_1D_ARRAY:
+            shader_addline(&buffer, "        wc = (int4)((int)get_group_id(0) * %d + lx + k * %d, (int)get_group_id(2), 0, 0);\n",
+                    1 << WINED3D_CL_TILE_SHIFT_1D, WINED3D_CL_TILE_GROUP_1D);
+            break;
+        case WINED3D_CL_IMAGE_3D:
+            shader_addline(&buffer, "        wc = (int4)((int)get_group_id(0) * %d + lx, (int)get_group_id(1) * %d + ly,"
+                    " (int)get_group_id(2) * %d + k, 0);\n", 1 << WINED3D_CL_TILE_SHIFT_3D,
+                    1 << WINED3D_CL_TILE_SHIFT_3D, 1 << WINED3D_CL_TILE_SHIFT_3D);
+            break;
+        default:
+            shader_addline(&buffer, "        wc = (int4)((int)get_group_id(0) * %d + lx + (k & 3) * %d,"
+                    " (int)get_group_id(1) * %d + ly + (k >> 2) * %d, (int)get_group_id(2), 0);\n",
+                    1 << WINED3D_CL_TILE_SHIFT_2D, WINED3D_CL_TILE_GROUP_2D,
+                    1 << WINED3D_CL_TILE_SHIFT_2D, WINED3D_CL_TILE_GROUP_2D);
+            break;
+    }
+    shader_addline(&buffer, "        if (");
+    shader_cl_append_image_bounds(&buffer, type, "wc", "cs_u0_info");
+    shader_addline(&buffer, ")\n        {\n            uint4 value = wfmt_ld(cs_u0_w, wf, ");
+    shader_cl_append_words_index(&buffer, type, kind, "wc", "cs_u0_info");
+    shader_addline(&buffer, ");\n            ");
+    shader_cl_append_image_coord(&coord, type, kind, "wc", "cs_u0_info", false);
+    shader_cl_append_image_write(&buffer, "cs_u0", kind, coord.buffer, "value");
+    shader_addline(&buffer, "        }\n"
+            "    }\n"
+            "    barrier(CLK_GLOBAL_MEM_FENCE);\n"
+            "    if (!lx && !ly)\n"
+            "        cs_u0_w[cs_u0_info.s7 + tile] = 0;\n"
+            "}\n");
+    if (TRACE_ON(d3d_cl))
+    {
+        TRACE_(d3d_cl)("Store kernel for kind %#x:\n", kind);
         shader_cl_dump_source(buffer.buffer);
     }
     ret = wined3d_cl_build_kernel(buffer.buffer, group_size, handle);

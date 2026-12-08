@@ -2008,6 +2008,7 @@ void wined3d_context_gl_load_compute_resources(struct wined3d_context_gl *contex
 const void *wined3d_cl_cb_host_data(const struct wined3d_state *state, const struct wined3d_shader_reg_maps *reg_maps,
         unsigned int slot, uint32_t *size);
 bool wined3d_glsl_build_cl_clear_kernel(uint8_t kind, const unsigned int *group_size, uint64_t *handle);
+bool wined3d_glsl_build_cl_store_kernel(uint8_t kind, uint64_t *handle);
 
 /* WINESKIN: see wined3d_context_gl_gen_texture() in context_gl.c */
 GLuint wined3d_context_gl_gen_texture(struct wined3d_context_gl *context_gl);
