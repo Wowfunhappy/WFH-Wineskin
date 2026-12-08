@@ -3381,9 +3381,12 @@ struct wined3d_device
     /* What wined3d_resource.cl_batch_serial is for the resources the open batch uses; never 0. */
     uint32_t cl_batch_serial;
     /* What wined3d_resource.cl_words_epoch is for textures whose words (WINED3D_CL_ARG_GL_TEXTURE_WORDS) are
-     * newer than their images while cl_words_dirty is set; never 0. Storing the words moves it on. */
+     * newer than their images while cl_words_dirty is set; never 0. Storing the words moves it on. Words of a
+     * shadow image (cl_words_shadow) are stored whenever the batch ends: the shadow goes back to its texture
+     * then (cl_copy_back_shadows()). */
     uint32_t cl_words_epoch;
     bool cl_words_dirty;
+    bool cl_words_shadow;
     /* Event queries issued while a batch is open: the batch's kernels are commands before them, so their
      * fences are issued once it is enqueued (wined3d_cl_batch_queries_issue()). */
     struct list cl_batch_queries;
@@ -3392,8 +3395,16 @@ struct wined3d_device
 /* WINESKIN: see struct wined3d_device. */
 void wined3d_cl_flush_batch(struct wined3d_device *device);
 void wined3d_cl_batch_queries_issue(struct wined3d_device *device);
-void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int opcode);
+void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int opcode, bool words);
 bool wined3d_cl_batch_uses_resource(const struct wined3d_device *device, const struct wined3d_resource *resource);
+bool wined3d_cl_words_dirty(const struct wined3d_device *device, const struct wined3d_resource *resource);
+
+/* WINESKIN: whether OpenGL may have to wait for OpenCL before touching an object: a batch is open, or
+ * words are newer than their images. */
+static inline bool wined3d_cl_pending(const struct wined3d_device *device)
+{
+    return device->cl_batch || device->cl_words_dirty;
+}
 extern LONGLONG wined3d_cs_stat_upload_bytes; /* WINESKIN: see cs_stat() in cs.c */
 
 /* WINESKIN: see hitch_log.c */
@@ -3453,6 +3464,7 @@ static inline void wined3d_op_ring_note(uint16_t kind, uint32_t a, uint32_t b, u
 }
 bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, const struct wined3d_state *state,
         const struct wined3d_buffer *indirect_buffer);
+bool wined3d_cl_draw_touches_words(const struct wined3d_device *device, const struct wined3d_state *state);
 
 void wined3d_device_cleanup(struct wined3d_device *device);
 BOOL device_context_add(struct wined3d_device *device, struct wined3d_context *context);
@@ -3817,6 +3829,11 @@ struct wined3d_texture
      * (cl_compute.c, view_copy_gl.c) are current while it is the value they
      * were made at. Accessed from the command stream worker thread. */
     uint32_t content_serial;
+    /* WINESKIN: the content_serial a dispatch left the texture at with the texels of an OpenCL image of it
+     * in a buffer (WINED3D_CL_ARG_GL_TEXTURE_WORDS), and that image's OpenGL name (0: none), target and
+     * level; see cl_dispatch_compute(). */
+    uint32_t cl_words_serial;
+    uint32_t cl_words_name, cl_words_target, cl_words_level;
     /* WINESKIN: the texture's copy in an array texture (texture_pool_gl.c): the array, the layer, whether
      * the copy holds the texture's contents, whether the texture can't have one, and how many times the
      * texture was uploaded whole since it got one. Accessed from the command stream worker thread. */

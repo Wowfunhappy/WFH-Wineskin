@@ -165,13 +165,14 @@ enum wined3d_cl_arg_type
 };
 
 /* WINESKIN: the texture's content serial before the dispatch (the buffer holds the image's contents when
- * that is what the last dispatch that had the buffer left) and after it, and whether the kernel needs
- * 4-byte texels, for atomics. */
+ * that is what the last dispatch that had the buffer left) and after it, whether the kernel needs
+ * 4-byte texels, for atomics, and whether it only loads them. */
 struct wined3d_cl_texture_words
 {
     UINT32 serial_before;
     UINT32 serial_after;
     UINT32 atomic;
+    UINT32 read_only; /* the kernel only loads from the buffer: its words are no newer than the image after it */
 };
 
 enum wined3d_cl_image_dim

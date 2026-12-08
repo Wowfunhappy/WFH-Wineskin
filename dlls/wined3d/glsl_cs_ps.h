@@ -1058,8 +1058,9 @@ bool wined3d_glsl_dispatch_as_draw(struct wined3d_context_gl *context_gl, const 
     if (x0 >= x1 || y0 >= y1 || z0 >= z1)
         return true;
 
-    /* A batch of OpenCL dispatches that uses the resources runs first. */
-    if (device->cl_batch)
+    /* A batch of OpenCL dispatches that uses the resources runs first, and words newer than their images go
+     * back to them. */
+    if (wined3d_cl_pending(device))
     {
         bool conflict = false;
 
@@ -1077,7 +1078,19 @@ bool wined3d_glsl_dispatch_as_draw(struct wined3d_context_gl *context_gl, const 
                 conflict = wined3d_cl_batch_uses_resource(device, view->resource);
         }
         if (conflict)
-            wined3d_cl_flush_batch_for_op(device, CS_PS_CL_FLUSH);
+        {
+            bool words = false;
+
+            for (i = 0; i < target_count && !words; ++i)
+                words = wined3d_cl_words_dirty(device, views[i]->resource);
+            for (i = 0; i < ARRAY_SIZE(reg_maps->resource_info) && !words; ++i)
+            {
+                if (reg_maps->resource_info[i].type
+                        && (view = state->shader_resource_view[WINED3D_SHADER_TYPE_COMPUTE][i]))
+                    words = wined3d_cl_words_dirty(device, view->resource);
+            }
+            wined3d_cl_flush_batch_for_op(device, CS_PS_CL_FLUSH, words);
+        }
     }
 
     wined3d_context_gl_load_compute_resources(context_gl, state);

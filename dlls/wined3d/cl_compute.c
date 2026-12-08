@@ -274,7 +274,7 @@ static void cl_flush_batch(struct wined3d_device *device, bool store_words)
     struct wined3d_context *context;
     bool batch = device->cl_batch;
 
-    store_words = store_words && device->cl_words_dirty;
+    store_words = (store_words || (batch && device->cl_words_shadow)) && device->cl_words_dirty;
     if (!batch && !store_words)
         return;
     context = context_acquire(device, NULL, 0);
@@ -296,6 +296,7 @@ static void cl_flush_batch(struct wined3d_device *device, bool store_words)
     if (store_words)
     {
         device->cl_words_dirty = false;
+        device->cl_words_shadow = false;
         if (!++device->cl_words_epoch)
             device->cl_words_epoch = 1;
     }
@@ -315,14 +316,16 @@ void wined3d_cl_flush_batch(struct wined3d_device *device)
 
 /* An operation of the command stream (enum wined3d_cs_op in cs.c, or the
  * stop operation when the stream waits), or a dispatch's own work
- * (CL_FLUSH_FOR_*), is about to touch OpenGL objects. With WINESKIN_CL_STATS=1
- * the reasons that end batches are counted. */
+ * (CL_FLUSH_FOR_*), is about to touch OpenGL objects; "words": a texture whose
+ * words are newer than its image among them (wined3d_cl_words_dirty()), or
+ * objects not known. With WINESKIN_CL_STATS=1 the reasons that end batches are
+ * counted. */
 #define CL_FLUSH_FOR_SHADOW 60
 #define CL_FLUSH_FOR_BUFFER 61
 #define CL_FLUSH_FOR_TEXTURE 62
 #define CL_FLUSH_FOR_INDIRECT 63
 
-void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int opcode)
+void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int opcode, bool words)
 {
     static unsigned int counts[64], total;
     static int stats = -1;
@@ -347,17 +350,21 @@ void wined3d_cl_flush_batch_for_op(struct wined3d_device *device, unsigned int o
             total = 0;
         }
     }
-    /* WINESKIN: reading a dispatch's indirect arguments, or loading a buffer for one, touches no
-     * texture: the words stay in their buffers. */
-    cl_flush_batch(device, opcode != CL_FLUSH_FOR_INDIRECT && opcode != CL_FLUSH_FOR_BUFFER);
+    /* WINESKIN: the words stay in their buffers while OpenGL touches none of their textures. */
+    cl_flush_batch(device, words);
+}
+
+/* WINESKIN: whether a texture's words are newer than its image (WINED3D_CL_ARG_GL_TEXTURE_WORDS). */
+bool wined3d_cl_words_dirty(const struct wined3d_device *device, const struct wined3d_resource *resource)
+{
+    return device->cl_words_dirty && resource->cl_words_epoch == device->cl_words_epoch;
 }
 
 /* WINESKIN: a texture whose words are newer than its image counts as used: OpenGL must not touch it
  * before they are stored (cl_flush_batch()). */
 bool wined3d_cl_batch_uses_resource(const struct wined3d_device *device, const struct wined3d_resource *resource)
 {
-    return resource->cl_batch_serial == device->cl_batch_serial
-            || (device->cl_words_dirty && resource->cl_words_epoch == device->cl_words_epoch);
+    return resource->cl_batch_serial == device->cl_batch_serial || wined3d_cl_words_dirty(device, resource);
 }
 
 static bool cl_batch_uses_buffer(const struct wined3d_device *device, const struct wined3d_buffer *buffer)
@@ -461,6 +468,45 @@ bool wined3d_cl_batch_uses_draw_resources(const struct wined3d_device *device, c
 
             if (reg_maps->resource_info[j].type && view && wined3d_cl_batch_uses_resource(device, view->resource))
                 return cl_draw_conflict(view->resource->type == WINED3D_RTYPE_BUFFER ? CL_DRAW_SRV_BUFFER : CL_DRAW_SRV);
+        }
+    }
+    return false;
+}
+
+/* WINESKIN: whether a draw touches a texture whose words are newer than its image: its render targets
+ * and depth buffer, the graphics unordered access views, and the views its shaders declare. */
+bool wined3d_cl_draw_touches_words(const struct wined3d_device *device, const struct wined3d_state *state)
+{
+    unsigned int i, j;
+
+    if (!device->cl_words_dirty)
+        return false;
+    for (i = 0; i < ARRAY_SIZE(state->fb.render_targets); ++i)
+    {
+        if (state->fb.render_targets[i] && wined3d_cl_words_dirty(device, state->fb.render_targets[i]->resource))
+            return true;
+    }
+    if (state->fb.depth_stencil && wined3d_cl_words_dirty(device, state->fb.depth_stencil->resource))
+        return true;
+    for (i = 0; i < MAX_UNORDERED_ACCESS_VIEWS; ++i)
+    {
+        const struct wined3d_unordered_access_view *view = state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS][i];
+
+        if (view && wined3d_cl_words_dirty(device, view->resource))
+            return true;
+    }
+    for (i = 0; i < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++i)
+    {
+        const struct wined3d_shader *shader = state->shader[i];
+
+        if (!shader)
+            continue;
+        for (j = 0; j < ARRAY_SIZE(shader->reg_maps.resource_info); ++j)
+        {
+            const struct wined3d_shader_resource_view *view = state->shader_resource_view[i][j];
+
+            if (shader->reg_maps.resource_info[j].type && view && wined3d_cl_words_dirty(device, view->resource))
+                return true;
         }
     }
     return false;
@@ -903,7 +949,8 @@ static void cl_shadow_copy(struct wined3d_context_gl *context_gl, struct cl_shad
             return;
         /* The copy draws to the shadow, which the open batch may use. */
         if (wined3d_cl_batch_uses_resource(device, &texture_gl->t.resource))
-            wined3d_cl_flush_batch_for_op(device, CL_FLUSH_FOR_SHADOW);
+            wined3d_cl_flush_batch_for_op(device, CL_FLUSH_FOR_SHADOW,
+                    wined3d_cl_words_dirty(device, &texture_gl->t.resource));
     }
     else if (device->cl_batch)
     {
@@ -1554,7 +1601,7 @@ static bool cl_read_indirect_args(struct wined3d_context_gl *context_gl, const s
     struct wined3d_buffer *buffer = indirect->buffer;
     struct wined3d_bo_gl *bo_gl;
 
-    wined3d_cl_flush_batch_for_op(context_gl->c.device, CL_FLUSH_FOR_INDIRECT);
+    wined3d_cl_flush_batch_for_op(context_gl->c.device, CL_FLUSH_FOR_INDIRECT, false);
     wined3d_cl_finish();
     wined3d_buffer_load_location(buffer, &context_gl->c, WINED3D_LOCATION_BUFFER);
     if (!buffer->buffer_object)
@@ -1577,7 +1624,7 @@ static void cl_flush_for_buffer(struct wined3d_context_gl *context_gl, const str
 {
     if (!(buffer->locations & WINED3D_LOCATION_BUFFER)
             || (write && buffer->buffer_object && buffer->buffer_object->refcount > 1))
-        wined3d_cl_flush_batch_for_op(context_gl->c.device, CL_FLUSH_FOR_BUFFER);
+        wined3d_cl_flush_batch_for_op(context_gl->c.device, CL_FLUSH_FOR_BUFFER, false);
 }
 
 static void cl_flush_for_texture(struct wined3d_context_gl *context_gl, const struct wined3d_texture *texture)
@@ -1590,7 +1637,8 @@ static void cl_flush_for_texture(struct wined3d_context_gl *context_gl, const st
     {
         if (!(texture->sub_resources[i].locations & WINED3D_LOCATION_TEXTURE_RGB))
         {
-            wined3d_cl_flush_batch_for_op(context_gl->c.device, CL_FLUSH_FOR_TEXTURE);
+            wined3d_cl_flush_batch_for_op(context_gl->c.device, CL_FLUSH_FOR_TEXTURE,
+                    wined3d_cl_words_dirty(context_gl->c.device, &texture->resource));
             return;
         }
     }
@@ -1648,6 +1696,39 @@ bool wined3d_cl_dispatch_compute(struct wined3d_context_gl *context_gl, const st
     return cl_dispatch_compute(context_gl, state, parameters, false);
 }
 
+/* WINESKIN: whether the buffer of an OpenCL image's texels (WINED3D_CL_ARG_GL_TEXTURE_WORDS) holds them as
+ * texture "texture" is at content serial "serial": the image is the one a dispatch last left them in, and
+ * nothing has written the texture since. */
+static bool cl_texels_current(const struct wined3d_texture *texture, const struct cl_texture_view *image,
+        uint32_t serial)
+{
+    return image->name && image->name == texture->cl_words_name && image->target == texture->cl_words_target
+            && image->level == texture->cl_words_level && texture->cl_words_serial == serial;
+}
+
+/* WINESKIN: whether a kernel loads texture shader resource view "idx" from the buffer of its texels
+ * (wined3d_cl_kernel_key.srv_texels): the view has one level, the shader only loads from it (no sampler
+ * reaches it, "sampled"), and the buffer holds the texels of the view's image as they are. */
+static bool cl_srv_reaches_texels(const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx,
+        const uint32_t *sampled, const struct wined3d_shader_resource_view *view, const struct cl_texture_view *image)
+{
+    const struct wined3d_texture *texture = texture_from_resource(view->resource);
+
+    switch (reg_maps->resource_info[idx].type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+        case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+            break;
+        default:
+            return false;
+    }
+    return !(sampled[idx / 32] & (1u << (idx % 32))) && view->desc.u.texture.level_count == 1
+            && cl_texels_current(texture, image, texture->content_serial);
+}
+
 /* WINESKIN: for comparisons, WINESKIN_CL_NO_FIRST_LEVEL=1 has kernels select levels at run time wherever
  * they read a texture view at a level of detail (wined3d_cl_kernel_key.srv_one_level). */
 #define CL_KEY_NO_FIRST_LEVEL 0x1
@@ -1660,6 +1741,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
     struct wined3d_unordered_access_view * const *uavs = state->unordered_access_view[WINED3D_PIPELINE_COMPUTE];
     struct cl_texture_view srv_images[MAX_SHADER_RESOURCE_VIEWS], uav_images[MAX_UNORDERED_ACCESS_VIEWS];
     struct wined3d_cl_texture_words words[MAX_UNORDERED_ACCESS_VIEWS]; /* WINESKIN */
+    uint32_t srv_serial[MAX_SHADER_RESOURCE_VIEWS], sampled[MAX_SHADER_RESOURCE_VIEWS / 32]; /* WINESKIN */
     const struct wined3d_shader_thread_group_size *group_size;
     const struct wined3d_shader_reg_maps *reg_maps;
     struct wined3d_cl_dispatch_params params;
@@ -1768,6 +1850,15 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             wined3d_context_gl_reference_buffer(context_gl, buffer);
         }
     }
+    /* WINESKIN: the views a sampler reaches (loads and size queries record the default sampler) */
+    memset(sampled, 0, sizeof(sampled));
+    for (i = 0; i < reg_maps->sampler_map.count; ++i)
+    {
+        const struct wined3d_shader_sampler_map_entry *entry = &reg_maps->sampler_map.entries[i];
+
+        if (entry->sampler_idx != WINED3D_SAMPLER_DEFAULT && entry->resource_idx < MAX_SHADER_RESOURCE_VIEWS)
+            sampled[entry->resource_idx / 32] |= 1u << (entry->resource_idx % 32);
+    }
     for (i = 0; i < ARRAY_SIZE(reg_maps->resource_info); ++i)
     {
         struct wined3d_shader_resource_view *view;
@@ -1808,6 +1899,11 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                             WINED3D_CL_CHANNEL_UINT);
                 }
                 key.srv[i] = srv_images[i].kind;
+                if (cl_srv_reaches_texels(reg_maps, i, sampled, view, &srv_images[i])) /* WINESKIN */
+                {
+                    key.srv_texels[i / 32] |= 1u << (i % 32);
+                    srv_serial[i] = texture_from_resource(view->resource)->content_serial;
+                }
                 if (srv_images[i].shadow)
                     cl_shadow_copy(context_gl, srv_images[i].shadow, srv_images[i].texture_gl, true);
             }
@@ -1839,6 +1935,13 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             if (cl_get_texture_view(context_gl, view->resource, &view->desc, true, &uav_images[i]))
             {
                 key.uav[i] = uav_images[i].kind;
+                /* WINESKIN: a view of an image whose texels the buffer holds as they are is reached there
+                 * too: through the image, the texels would go back to it first, and the next dispatch through
+                 * the buffer would copy them out again (Nex Machina's 512x512x512 voxel texture, 7-20 ms of
+                 * the GPU each way, every frame). */
+                if (!wined3d_cl_uav_texel_buffer(reg_maps, i)
+                        && cl_texels_current(texture, &uav_images[i], words[i].serial_before))
+                    key.uav_texels[i / 32] |= 1u << (i % 32);
                 if (uav_images[i].shadow)
                     cl_shadow_copy(context_gl, uav_images[i].shadow, uav_images[i].texture_gl, true);
             }
@@ -1847,6 +1950,14 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
             /* WINESKIN */
             words[i].serial_after = texture->content_serial;
             words[i].atomic = !!(reg_maps->uav_atomic_mask & ((uint64_t)1 << i));
+            words[i].read_only = 0;
+            if (wined3d_cl_uav_reaches_texels(reg_maps, &key, i))
+            {
+                texture->cl_words_serial = texture->content_serial;
+                texture->cl_words_name = uav_images[i].name;
+                texture->cl_words_target = uav_images[i].target;
+                texture->cl_words_level = uav_images[i].level;
+            }
         }
     }
     /* Unbound texture slots take a null image of the kind the shader declares. */
@@ -1966,6 +2077,14 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                     else
                     {
                         arg->type = WINED3D_CL_ARG_GL_TEXTURE;
+                        /* WINESKIN: see wined3d_cl_kernel_key.srv_texels */
+                        if (key.srv_texels[slot / 32] & (1u << (slot % 32)))
+                        {
+                            struct wined3d_cl_texture_words srv_words = {srv_serial[slot], srv_serial[slot], 0, 1};
+
+                            arg->type = WINED3D_CL_ARG_GL_TEXTURE_WORDS;
+                            memcpy(arg->data, &srv_words, sizeof(srv_words));
+                        }
                         arg->gl_name = srv_images[slot].name;
                         arg->gl_target = srv_images[slot].target;
                         arg->level = srv_images[slot].level;
@@ -1974,6 +2093,10 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                 else if (info)
                 {
                     cl_arg_value(arg, data, sizeof(data));
+                }
+                else if (key.srv_texels[slot / 32] & (1u << (slot % 32))) /* WINESKIN */
+                {
+                    arg->type = WINED3D_CL_ARG_NULL_BUFFER;
                 }
                 else
                 {
@@ -2105,12 +2228,14 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                     {
                         arg->type = WINED3D_CL_ARG_GL_TEXTURE;
                         /* WINESKIN: see WINED3D_CL_ARG_GL_TEXTURE_WORDS */
-                        if (wined3d_cl_uav_texel_buffer(reg_maps, slot))
+                        if (wined3d_cl_uav_reaches_texels(reg_maps, &key, slot))
                         {
                             arg->type = WINED3D_CL_ARG_GL_TEXTURE_WORDS;
                             memcpy(arg->data, &words[slot], sizeof(words[slot]));
                             view->resource->cl_words_epoch = context_gl->c.device->cl_words_epoch;
                             context_gl->c.device->cl_words_dirty = true;
+                            if (uav_images[slot].shadow)
+                                context_gl->c.device->cl_words_shadow = true;
                         }
                         arg->gl_name = uav_images[slot].name;
                         arg->gl_target = uav_images[slot].target;
@@ -2121,7 +2246,7 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                 {
                     cl_arg_value(arg, data, sizeof(data));
                 }
-                else if (wined3d_cl_uav_texel_buffer(reg_maps, slot)) /* WINESKIN */
+                else if (wined3d_cl_uav_reaches_texels(reg_maps, &key, slot)) /* WINESKIN */
                 {
                     arg->type = WINED3D_CL_ARG_NULL_BUFFER;
                 }

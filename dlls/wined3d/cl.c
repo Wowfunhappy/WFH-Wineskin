@@ -115,7 +115,7 @@ struct cl_words_copy
     struct cl_mem_entry *entry;
     cl_mem image, words;
     size_t region[3];
-    BOOL load;
+    BOOL load, write;
 };
 
 #define CL_BATCH_MAX_COPIES 256
@@ -283,7 +283,7 @@ static int cl_stats = -1;
 /* WINESKIN_CL_STATS=2 also times the batches' commands on the GPU (cl_prof_add()), and each kernel, numbered as
  * WINESKIN_CL_DUMP's files are, whose source's first line it prints when it is built. */
 static int cl_prof = -1;
-enum cl_prof_type {CL_PROF_WRITE, CL_PROF_ACQUIRE, CL_PROF_KERNEL, CL_PROF_COPY, CL_PROF_RELEASE, CL_PROF_COUNT};
+enum cl_prof_type {CL_PROF_WRITE, CL_PROF_ACQUIRE, CL_PROF_KERNEL, CL_PROF_COPY, CL_PROF_LOAD, CL_PROF_RELEASE, CL_PROF_COUNT};
 #define CL_PROF_MAX 8192
 static struct {cl_event event; enum cl_prof_type type; unsigned int kernel; size_t global[3];} cl_prof_events[CL_PROF_MAX];
 #define CL_PROF_KERNELS 1024
@@ -1891,7 +1891,7 @@ static cl_event *cl_prof_add(enum cl_prof_type type)
 
 static void cl_prof_print(void)
 {
-    static const char *names[CL_PROF_COUNT] = {"write", "acquire", "kernel", "copy", "release"};
+    static const char *names[CL_PROF_COUNT] = {"write", "acquire", "kernel", "copy", "load", "release"};
     cl_ulong t[4], busy[CL_PROF_COUNT] = {0}, latency[CL_PROF_COUNT] = {0}, span = 0, batch_start = 0;
     unsigned int i, counts[CL_PROF_COUNT] = {0};
     char line[512];
@@ -2519,7 +2519,7 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
             static const size_t origin[3];
 
             if (copy->load && (err = clEnqueueCopyImageToBuffer(ctx->queue, copy->image, copy->words, origin,
-                    copy->region, 0, 0, NULL, NULL)))
+                    copy->region, 0, 0, NULL, cl_prof_add(CL_PROF_LOAD))))
                 ERR("Failed to copy an image to its words, error %d.\n", err);
         }
         if ((err = clEnqueueNDRangeKernel(ctx->queue, dispatch->kernel->kernel, 3, NULL,
@@ -2533,7 +2533,7 @@ static void batch_flush(struct cl_device_context *ctx, struct cl_batch_state *b)
         {
             struct cl_mem_entry *entry = b->batch_copies[dispatch->copy_start + j].entry;
 
-            if (dirty_index(b, entry) < b->dirty_count)
+            if (!b->batch_copies[dispatch->copy_start + j].write || dirty_index(b, entry) < b->dirty_count)
                 continue;
             if (b->dirty_count < ARRAY_SIZE(b->dirty_words))
                 b->dirty_words[b->dirty_count++] = entry;
@@ -2770,6 +2770,7 @@ static NTSTATUS cl_dispatch(void *args)
                 copy->words = entry->words;
                 memcpy(copy->region, entry->words_region, sizeof(copy->region));
                 copy->load = !entry->words_current || entry->words_serial != words.serial_before;
+                copy->write = !words.read_only;
                 entry->words_serial = words.serial_after;
                 entry->words_current = TRUE;
                 memcpy(value->data, &entry->words, sizeof(cl_mem));

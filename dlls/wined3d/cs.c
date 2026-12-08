@@ -1878,7 +1878,8 @@ static void wined3d_cs_exec_set_unordered_access_views(struct wined3d_cs *cs, co
             if (!wined3d_cl_set_uav_counter(wined3d_context_gl(context), view, initial_count))
             {
                 if (wined3d_cl_batch_uses_resource(cs->c.device, view->resource))
-                    wined3d_cl_flush_batch(cs->c.device);
+                    wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_SET_UNORDERED_ACCESS_VIEWS,
+                            wined3d_cl_words_dirty(cs->c.device, view->resource));
                 wined3d_unordered_access_view_set_counter(view, initial_count);
             }
             context_release(context);
@@ -3094,7 +3095,7 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
         if (wined3d_buffer_upload_map_shadow_cl(buffer_from_resource(resource), box, &op->bo))
             return;
         if (wined3d_cl_batch_uses_resource(cs->c.device, resource))
-            wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_UPDATE_SUB_RESOURCE);
+            wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_UPDATE_SUB_RESOURCE, false);
         wined3d_buffer_upload_map_shadow(buffer_from_resource(resource), box, &op->bo);
         return;
     }
@@ -3120,7 +3121,7 @@ static void wined3d_cs_exec_update_sub_resource(struct wined3d_cs *cs, const voi
                 free((void *)op->bo.addr.addr);
             return;
         }
-        wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_UPDATE_SUB_RESOURCE);
+        wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_UPDATE_SUB_RESOURCE, false);
     }
 
     if (resource->type == WINED3D_RTYPE_BUFFER)
@@ -3310,7 +3311,8 @@ static void wined3d_cs_exec_set_uav_counter(struct wined3d_cs *cs, const void *d
     if (!wined3d_cl_set_uav_counter(wined3d_context_gl(context), op->view, op->value))
     {
         if (wined3d_cl_batch_uses_resource(cs->c.device, op->view->resource))
-            wined3d_cl_flush_batch(cs->c.device);
+            wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_SET_UAV_COUNTER,
+                    wined3d_cl_words_dirty(cs->c.device, op->view->resource));
         wined3d_unordered_access_view_set_counter(op->view, op->value);
     }
     context_release(context);
@@ -3414,11 +3416,14 @@ static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const vo
 /* WINESKIN: OpenGL must not touch the objects of an open batch of OpenCL
  * dispatches (struct wined3d_device.cl_batch). Operations that set state,
  * dispatch, issue a query, or draw with, clear, copy, write or map resources
- * the batch does not use leave the batch open; the others enqueue it first. */
+ * the batch does not use leave the batch open; the others enqueue it first,
+ * and put the words of textures they touch back into their images (all words
+ * when the operation's objects aren't known; wined3d_cl_words_dirty()). */
 static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
 {
     enum wined3d_cs_op opcode = *(const enum wined3d_cs_op *)data;
     struct wined3d_device *device = cs->c.device;
+    bool words = true;
 
     switch (opcode)
     {
@@ -3451,6 +3456,11 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
         case WINED3D_CS_OP_QUERY_ISSUE:
             return;
 
+        /* Resetting the state touches no texture's contents. */
+        case WINED3D_CS_OP_RESET_STATE:
+            words = false;
+            break;
+
         /* wined3d_cs_exec_copy_uav_counter() copies in the batch, or enqueues it. */
         case WINED3D_CS_OP_COPY_UAV_COUNTER:
             return;
@@ -3466,6 +3476,7 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
             if (!wined3d_cl_batch_uses_draw_resources(device, &cs->state,
                     op->parameters.indirect ? op->parameters.u.indirect.buffer : NULL))
                 return;
+            words = wined3d_cl_draw_touches_words(device, &cs->state);
             break;
         }
 
@@ -3480,6 +3491,7 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
             /* wined3d_cs_exec_update_sub_resource() updates buffers in the batch, or enqueues it. */
             if (!wined3d_cl_batch_uses_resource(device, op->resource) || op->resource->type == WINED3D_RTYPE_BUFFER)
                 return;
+            words = wined3d_cl_words_dirty(device, op->resource);
             break;
         }
 
@@ -3489,6 +3501,7 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
 
             if (!wined3d_cl_batch_uses_resource(device, op->resource))
                 return;
+            words = wined3d_cl_words_dirty(device, op->resource);
             break;
         }
 
@@ -3498,6 +3511,7 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
 
             if (!wined3d_cl_batch_uses_resource(device, op->resource))
                 return;
+            words = wined3d_cl_words_dirty(device, op->resource);
             break;
         }
 
@@ -3508,6 +3522,8 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
             if (!wined3d_cl_batch_uses_resource(device, op->dst_resource)
                     && (!op->src_resource || !wined3d_cl_batch_uses_resource(device, op->src_resource)))
                 return;
+            words = wined3d_cl_words_dirty(device, op->dst_resource)
+                    || (op->src_resource && wined3d_cl_words_dirty(device, op->src_resource));
             break;
         }
 
@@ -3524,13 +3540,16 @@ static void wined3d_cs_cl_before_op(struct wined3d_cs *cs, const void *data)
             if (i == op->rt_count && (!op->fb.depth_stencil
                     || !wined3d_cl_batch_uses_resource(device, op->fb.depth_stencil->resource)))
                 return;
+            words = op->fb.depth_stencil && wined3d_cl_words_dirty(device, op->fb.depth_stencil->resource);
+            for (i = 0; i < op->rt_count && !words; ++i)
+                words = op->fb.render_targets[i] && wined3d_cl_words_dirty(device, op->fb.render_targets[i]->resource);
             break;
         }
 
         default:
             break;
     }
-    wined3d_cl_flush_batch_for_op(device, opcode);
+    wined3d_cl_flush_batch_for_op(device, opcode, words);
 }
 
 static void (* const wined3d_cs_op_handlers[])(struct wined3d_cs *cs, const void *data) =
@@ -3704,7 +3723,7 @@ static void wined3d_cs_st_submit(struct wined3d_device_context *context, enum wi
     else
     {
         wined3d_cs_command_lock(cs); /* WINESKIN */
-        if (cs->c.device->cl_batch) /* WINESKIN */
+        if (wined3d_cl_pending(cs->c.device)) /* WINESKIN */
             wined3d_cs_cl_before_op(cs, &data[start]);
         wined3d_cs_op_handlers[opcode](cs, &data[start]);
         wined3d_cs_command_unlock(cs); /* WINESKIN */
@@ -4560,7 +4579,7 @@ static inline bool wined3d_cs_execute_next(struct wined3d_cs *cs, struct wined3d
             hitch_locked = cs->command_lock_depth ? wined3d_hitch_ticks() : hitch_start;
         if (cs_stats > 0) /* WINESKIN */
             cs_stat(CS_STAT_IDLE);
-        if (cs->c.device->cl_batch) /* WINESKIN */
+        if (wined3d_cl_pending(cs->c.device)) /* WINESKIN */
         {
             wined3d_cs_cl_before_op(cs, packet->data);
             if (cs_stats > 0)
@@ -4612,7 +4631,7 @@ static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const vo
             ERR("Invalid opcode %#x.\n", opcode);
         else
         {
-            if (cs->c.device->cl_batch) /* WINESKIN */
+            if (wined3d_cl_pending(cs->c.device)) /* WINESKIN */
                 wined3d_cs_cl_before_op(cs, packet->data);
             if (wined3d_op_ring) /* WINESKIN */
                 wined3d_cs_ring_op(opcode, packet->data);
@@ -4633,9 +4652,9 @@ static void wined3d_cs_flush_for_queries(struct wined3d_cs *cs, LONGLONG *idle_f
         *flushes_helped = 0;
         *flush_delay = long_flush_delay;
     }
-    /* event queries may be waiting for the open OpenCL batch */
+    /* event queries may be waiting for the open OpenCL batch; OpenGL touches no texture */
     if (cs->c.device->cl_batch)
-        wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_FLUSH);
+        wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_FLUSH, false);
     wined3d_cs_flush_deferred(cs);
     *idle_flush = wineskin_qpc();
     if (cs_stats > 0)
@@ -4729,12 +4748,14 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
             queue = &cs->queue[WINED3D_CS_QUEUE_DEFAULT];
             if (wined3d_cs_queue_is_empty(cs, queue))
             {
-                if (cs->c.device->cl_batch) /* WINESKIN: nothing more to add to the batch for now */
+                /* WINESKIN: nothing more to add to the batch for now; the words stay where they are until
+                 * an operation touches their textures */
+                if (cs->c.device->cl_batch)
                 {
                     wined3d_cs_command_lock(cs);
                     if (cs_stats > 0)
                         cs_stat(CS_STAT_IDLE);
-                    wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_STOP);
+                    wined3d_cl_flush_batch_for_op(cs->c.device, WINED3D_CS_OP_STOP, false);
                     if (cs_stats > 0)
                         cs_stat(CS_STAT_BATCH);
                     wined3d_cs_command_unlock(cs);

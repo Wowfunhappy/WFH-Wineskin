@@ -1773,6 +1773,12 @@ struct wined3d_cl_kernel_key
      * with; see shader_glsl_generate_cl_kernel(). Four bytes, so that the key has no padding: keys are
      * compared whole (memcmp()). */
     uint32_t indirect;
+    /* WINESKIN: the texture unordered access views the kernel reaches as texels in a buffer though it has no
+     * atomics on them nor loads after stores, and the shader resource views it loads from there: views of a
+     * texture whose texels the buffer holds as they are (cl_dispatch_compute()), so that the texels needn't
+     * go back to the image and be copied out again. */
+    uint32_t uav_texels[MAX_UNORDERED_ACCESS_VIEWS / 32];
+    uint32_t srv_texels[MAX_SHADER_RESOURCE_VIEWS / 32];
 };
 
 enum wined3d_cl_binding_type
@@ -1811,6 +1817,16 @@ static inline bool wined3d_cl_uav_texel_buffer(const struct wined3d_shader_reg_m
 {
     return reg_maps->uav_resource_info[idx].type > WINED3D_SHADER_RESOURCE_BUFFER
             && ((reg_maps->uav_atomic_mask | reg_maps->uav_load_after_store_mask) & ((uint64_t)1 << idx));
+}
+
+/* WINESKIN: whether a kernel built for "key" reaches texture unordered access view "idx" through a buffer
+ * (wined3d_cl_uav_texel_buffer(), wined3d_cl_kernel_key.uav_texels). */
+static inline bool wined3d_cl_uav_reaches_texels(const struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_cl_kernel_key *key, unsigned int idx)
+{
+    return wined3d_cl_uav_texel_buffer(reg_maps, idx)
+            || (reg_maps->uav_resource_info[idx].type > WINED3D_SHADER_RESOURCE_BUFFER
+            && (key->uav_texels[idx / 32] & (1u << (idx % 32))));
 }
 
 struct wined3d_cl_kernel
