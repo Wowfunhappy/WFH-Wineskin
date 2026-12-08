@@ -159,6 +159,7 @@ struct opengl_context
     GLuint                      draw_buffer_count;  /* number of draw buffers set */
     BOOLEAN                     initialized;        /* context has been initialized */
     BOOLEAN                     extensions[GL_EXTENSION_COUNT]; /* available extensions */
+    BOOLEAN                     legacy_gl30;        /* WINESKIN: a legacy (2.1) context presented as 3.0 */
 };
 
 static inline struct opengl_context *opengl_context_from_handle( HGLRC client_context )

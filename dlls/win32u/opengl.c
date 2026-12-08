@@ -307,6 +307,7 @@ static void opengl_context_init( struct opengl_context *context )
     struct opengl_client_context *client;
     BOOL doublebuffer;
     const char *str;
+    char version[64];
     size_t len;
 
     if (!(str = (const char *)funcs->p_glGetString( GL_VERSION ))) str = "1.0";
@@ -322,6 +323,19 @@ static void opengl_context_init( struct opengl_context *context )
     TRACE( "context %p attrs %s version %s\n", context, debugstr_opengl_context_attrs( &context->attrs ), str );
 
     parse_current_extensions( context->attrs.major, context->extensions );
+
+    /* WINESKIN: a legacy context asked for as version 3.0 (win32u_context_create()) reports 3.0; the driver
+     * gives the 3.0 functions on it (winemac.drv: current_legacy_context()). */
+    if (context->legacy_gl30 && context->attrs.major < 3)
+    {
+        const char *rest = strchr( str, ' ' );
+
+        snprintf( version, sizeof(version), "3.0%s", rest ? rest : "" );
+        str = version;
+        context->attrs.major = 3;
+        context->attrs.minor = 0;
+        TRACE( "context %p presented as version %s\n", context, str );
+    }
 
     if ((client = opengl_client_context_from_client( context->client_context )))
     {
@@ -3127,6 +3141,7 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
 {
     struct opengl_context_attrs attrs = { .major = -1, .minor = -1 };
     struct opengl_context *context, *root;
+    BOOLEAN legacy_gl30 = FALSE;
 
     TRACE( "hdc %p, attribs %p\n", hdc, attribs );
 
@@ -3140,7 +3155,7 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
 
     for (const int *attrib = attribs; attrib && *attrib; attrib += 2)
     {
-        TRACE( "- %#x %#x\n", attribs[0], attribs[1] );
+        TRACE( "- %#x %#x\n", attrib[0], attrib[1] );
         switch (attrib[0])
         {
         case WGL_CONTEXT_MAJOR_VERSION_ARB:     attrs.major    = attrib[1]; break;
@@ -3172,6 +3187,13 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
         attrs.flags &= WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB;
     }
 
+    /* WINESKIN: a context asked for as version 3.0 without the forward-compatible flag, or with neither a version
+     * nor a profile (an application that leaves the version to the driver, which on Windows gives its newest
+     * compatibility version), is a legacy context presented as 3.0 (opengl_context_init()). Other legacy contexts
+     * stay 2.1, the version programs written for wglCreateContext() (which opengl32 asks for as the compatibility
+     * profile without a version) run with here: the GLSL version stays 1.20. */
+    legacy_gl30 = (attrs.major == 3 && attrs.minor <= 0 && !attrs.flags) || (attrs.major < 0 && !attrs.profile);
+
     /* WINESKIN: no version and no profile is version 1.0, a legacy context (SketchUp 2017: macOS can't share
      * it with the core root context, so it failed, and SketchUp saw "OpenGL 0.0") */
     if ((attrs.major >= 0 && attrs.major < 3) || (attrs.major == 3 && attrs.minor <= 1 && !attrs.flags)
@@ -3202,8 +3224,10 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
     }
     context->root_context = root;
     context->attrs = attrs;
+    context->legacy_gl30 = legacy_gl30;
 
-    TRACE( "created context %p with attrs %s\n", context, debugstr_opengl_context_attrs( &attrs ) );
+    TRACE( "created context %p with attrs %s%s\n", context, debugstr_opengl_context_attrs( &attrs ),
+           legacy_gl30 ? ", presented as 3.0" : "" );
     return context;
 }
 

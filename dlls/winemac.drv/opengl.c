@@ -48,6 +48,13 @@ static struct gl_info gl_info;
    buffer, so names left when the context goes are only names. */
 #define BUFFER_NAME_BATCH 256
 
+/* WINESKIN: the range glMapBufferRange() mapped on a legacy context, by target (macdrv_glMapBufferRange()) */
+struct legacy_map
+{
+    GLenum                  target;
+    GLintptr                offset;
+};
+
 struct macdrv_context
 {
     struct opengl_context   base;
@@ -55,6 +62,8 @@ struct macdrv_context
     int                     swap_interval;
     GLuint                  buffer_names[BUFFER_NAME_BATCH]; /* WINESKIN: see BUFFER_NAME_BATCH */
     unsigned int            buffer_name_count; /* WINESKIN */
+    struct legacy_map       legacy_maps[8]; /* WINESKIN */
+    unsigned int            legacy_map_count; /* WINESKIN */
 };
 
 static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_context *base)
@@ -1773,6 +1782,352 @@ static void macdrv_glGenBuffers(GLsizei n, GLuint *buffers)
 }
 
 
+/* WINESKIN: OpenGL 3.0 on a legacy context. macOS has no compatibility profile above 2.1, and its 2.1 context has
+ * almost all that 3.0 adds as extensions (~/WineskinTests/sketchup/legacy-ext.txt). win32u presents some legacy
+ * contexts as 3.0 (win32u_context_create(), opengl_context_init()). macOS's 2.1 context has no entry for a 3.0 name (a
+ * call faults in GLEngine), so on such a context the 3.0 functions that 2.1 has under other names call those names,
+ * glMapBufferRange(), glFlushMappedBufferRange() and glClearBuffer*() are made of 2.1 calls, and glGet*() answers the
+ * four values only 3.0 has. On any other context the same names call the host's functions
+ * (~/WineskinTests/sketchup/gl30probe.c). current_legacy_context() is the current context if it is presented as 3.0. */
+static inline struct macdrv_context *current_legacy_context(void)
+{
+    struct opengl_context *base = NtCurrentTeb()->glReserved2;
+
+    return base && base->legacy_gl30 ? macdrv_context_from_opengl_context(base) : NULL;
+}
+
+/* name, legacy name, parameters, arguments */
+#define LEGACY_GL30_VOID_FUNCS \
+    X(glColorMaski, glColorMaskIndexedEXT, (GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a), (index, r, g, b, a)) \
+    X(glGetBooleani_v, glGetBooleanIndexedvEXT, (GLenum target, GLuint index, GLboolean *data), (target, index, data)) \
+    X(glGetIntegeri_v, glGetIntegerIndexedvEXT, (GLenum target, GLuint index, GLint *data), (target, index, data)) \
+    X(glEnablei, glEnableIndexedEXT, (GLenum target, GLuint index), (target, index)) \
+    X(glDisablei, glDisableIndexedEXT, (GLenum target, GLuint index), (target, index)) \
+    X(glBeginTransformFeedback, glBeginTransformFeedbackEXT, (GLenum mode), (mode)) \
+    X(glEndTransformFeedback, glEndTransformFeedbackEXT, (void), ()) \
+    X(glBindBufferRange, glBindBufferRangeEXT, (GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size), \
+            (target, index, buffer, offset, size)) \
+    X(glBindBufferBase, glBindBufferBaseEXT, (GLenum target, GLuint index, GLuint buffer), (target, index, buffer)) \
+    X(glTransformFeedbackVaryings, glTransformFeedbackVaryingsEXT, \
+            (GLuint program, GLsizei count, const GLchar *const *varyings, GLenum mode), (program, count, varyings, mode)) \
+    X(glGetTransformFeedbackVarying, glGetTransformFeedbackVaryingEXT, (GLuint program, GLuint index, GLsizei size, \
+            GLsizei *length, GLsizei *var_size, GLenum *type, GLchar *name), (program, index, size, length, var_size, type, name)) \
+    X(glClampColor, glClampColorARB, (GLenum target, GLenum clamp), (target, clamp)) \
+    X(glBeginConditionalRender, glBeginConditionalRenderNV, (GLuint id, GLenum mode), (id, mode)) \
+    X(glEndConditionalRender, glEndConditionalRenderNV, (void), ()) \
+    X(glVertexAttribIPointer, glVertexAttribIPointerEXT, (GLuint index, GLint size, GLenum type, GLsizei stride, \
+            const void *pointer), (index, size, type, stride, pointer)) \
+    X(glGetVertexAttribIiv, glGetVertexAttribIivEXT, (GLuint index, GLenum pname, GLint *params), (index, pname, params)) \
+    X(glGetVertexAttribIuiv, glGetVertexAttribIuivEXT, (GLuint index, GLenum pname, GLuint *params), (index, pname, params)) \
+    X(glVertexAttribI1i, glVertexAttribI1iEXT, (GLuint index, GLint x), (index, x)) \
+    X(glVertexAttribI2i, glVertexAttribI2iEXT, (GLuint index, GLint x, GLint y), (index, x, y)) \
+    X(glVertexAttribI3i, glVertexAttribI3iEXT, (GLuint index, GLint x, GLint y, GLint z), (index, x, y, z)) \
+    X(glVertexAttribI4i, glVertexAttribI4iEXT, (GLuint index, GLint x, GLint y, GLint z, GLint w), (index, x, y, z, w)) \
+    X(glVertexAttribI1ui, glVertexAttribI1uiEXT, (GLuint index, GLuint x), (index, x)) \
+    X(glVertexAttribI2ui, glVertexAttribI2uiEXT, (GLuint index, GLuint x, GLuint y), (index, x, y)) \
+    X(glVertexAttribI3ui, glVertexAttribI3uiEXT, (GLuint index, GLuint x, GLuint y, GLuint z), (index, x, y, z)) \
+    X(glVertexAttribI4ui, glVertexAttribI4uiEXT, (GLuint index, GLuint x, GLuint y, GLuint z, GLuint w), (index, x, y, z, w)) \
+    X(glVertexAttribI1iv, glVertexAttribI1ivEXT, (GLuint index, const GLint *v), (index, v)) \
+    X(glVertexAttribI2iv, glVertexAttribI2ivEXT, (GLuint index, const GLint *v), (index, v)) \
+    X(glVertexAttribI3iv, glVertexAttribI3ivEXT, (GLuint index, const GLint *v), (index, v)) \
+    X(glVertexAttribI4iv, glVertexAttribI4ivEXT, (GLuint index, const GLint *v), (index, v)) \
+    X(glVertexAttribI1uiv, glVertexAttribI1uivEXT, (GLuint index, const GLuint *v), (index, v)) \
+    X(glVertexAttribI2uiv, glVertexAttribI2uivEXT, (GLuint index, const GLuint *v), (index, v)) \
+    X(glVertexAttribI3uiv, glVertexAttribI3uivEXT, (GLuint index, const GLuint *v), (index, v)) \
+    X(glVertexAttribI4uiv, glVertexAttribI4uivEXT, (GLuint index, const GLuint *v), (index, v)) \
+    X(glVertexAttribI4bv, glVertexAttribI4bvEXT, (GLuint index, const GLbyte *v), (index, v)) \
+    X(glVertexAttribI4sv, glVertexAttribI4svEXT, (GLuint index, const GLshort *v), (index, v)) \
+    X(glVertexAttribI4ubv, glVertexAttribI4ubvEXT, (GLuint index, const GLubyte *v), (index, v)) \
+    X(glVertexAttribI4usv, glVertexAttribI4usvEXT, (GLuint index, const GLushort *v), (index, v)) \
+    X(glGetUniformuiv, glGetUniformuivEXT, (GLuint program, GLint location, GLuint *params), (program, location, params)) \
+    X(glBindFragDataLocation, glBindFragDataLocationEXT, (GLuint program, GLuint colour, const GLchar *name), \
+            (program, colour, name)) \
+    X(glUniform1ui, glUniform1uiEXT, (GLint location, GLuint v0), (location, v0)) \
+    X(glUniform2ui, glUniform2uiEXT, (GLint location, GLuint v0, GLuint v1), (location, v0, v1)) \
+    X(glUniform3ui, glUniform3uiEXT, (GLint location, GLuint v0, GLuint v1, GLuint v2), (location, v0, v1, v2)) \
+    X(glUniform4ui, glUniform4uiEXT, (GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3), (location, v0, v1, v2, v3)) \
+    X(glUniform1uiv, glUniform1uivEXT, (GLint location, GLsizei count, const GLuint *value), (location, count, value)) \
+    X(glUniform2uiv, glUniform2uivEXT, (GLint location, GLsizei count, const GLuint *value), (location, count, value)) \
+    X(glUniform3uiv, glUniform3uivEXT, (GLint location, GLsizei count, const GLuint *value), (location, count, value)) \
+    X(glUniform4uiv, glUniform4uivEXT, (GLint location, GLsizei count, const GLuint *value), (location, count, value)) \
+    X(glTexParameterIiv, glTexParameterIivEXT, (GLenum target, GLenum pname, const GLint *params), (target, pname, params)) \
+    X(glTexParameterIuiv, glTexParameterIuivEXT, (GLenum target, GLenum pname, const GLuint *params), (target, pname, params)) \
+    X(glGetTexParameterIiv, glGetTexParameterIivEXT, (GLenum target, GLenum pname, GLint *params), (target, pname, params)) \
+    X(glGetTexParameterIuiv, glGetTexParameterIuivEXT, (GLenum target, GLenum pname, GLuint *params), (target, pname, params)) \
+    X(glBindVertexArray, glBindVertexArrayAPPLE, (GLuint array), (array)) \
+    X(glDeleteVertexArrays, glDeleteVertexArraysAPPLE, (GLsizei n, const GLuint *arrays), (n, arrays)) \
+    X(glGenVertexArrays, glGenVertexArraysAPPLE, (GLsizei n, GLuint *arrays), (n, arrays))
+
+/* name, legacy name, return type, parameters, arguments */
+#define LEGACY_GL30_RET_FUNCS \
+    R(glIsEnabledi, glIsEnabledIndexedEXT, GLboolean, (GLenum target, GLuint index), (target, index)) \
+    R(glGetFragDataLocation, glGetFragDataLocationEXT, GLint, (GLuint program, const GLchar *name), (program, name)) \
+    R(glIsVertexArray, glIsVertexArrayAPPLE, GLboolean, (GLuint array), (array))
+
+#define X(name, legacy, params, args) \
+    static PFN_##name p_##name; \
+    static PFN_##legacy p_##legacy; \
+    static void macdrv_##name params \
+    { \
+        if (current_legacy_context()) p_##legacy args; \
+        else p_##name args; \
+    }
+LEGACY_GL30_VOID_FUNCS
+#undef X
+
+#define R(name, legacy, type, params, args) \
+    static PFN_##name p_##name; \
+    static PFN_##legacy p_##legacy; \
+    static type macdrv_##name params \
+    { \
+        if (current_legacy_context()) return p_##legacy args; \
+        return p_##name args; \
+    }
+LEGACY_GL30_RET_FUNCS
+#undef R
+
+#define LEGACY_GL30_OTHER_FUNCS \
+    L(glMapBufferRange) \
+    L(glFlushMappedBufferRange) \
+    L(glUnmapBuffer) \
+    L(glMapBuffer) \
+    L(glBufferData) \
+    L(glGetBufferParameteriv) \
+    L(glBufferParameteriAPPLE) \
+    L(glFlushMappedBufferRangeAPPLE) \
+    L(glClearBufferiv) \
+    L(glClearBufferuiv) \
+    L(glClearBufferfv) \
+    L(glClearBufferfi) \
+    L(glClear) \
+    L(glClearColor) \
+    L(glClearColorIiEXT) \
+    L(glClearColorIuiEXT) \
+    L(glClearDepth) \
+    L(glClearStencil) \
+    L(glGetFloatv) \
+    L(glGetBooleanv) \
+    L(glGetDoublev) \
+    L(glDrawBuffer) \
+    L(glDrawBuffers) \
+    L(glGetStringi)
+
+#define L(fn) static PFN_##fn p_##fn;
+LEGACY_GL30_OTHER_FUNCS
+#undef L
+
+/* the range mapped through glMapBufferRange() on a legacy context, by target */
+static struct legacy_map *legacy_map_entry(struct macdrv_context *context, GLenum target, BOOL add)
+{
+    unsigned int i;
+
+    for (i = 0; i < context->legacy_map_count; ++i)
+        if (context->legacy_maps[i].target == target) return &context->legacy_maps[i];
+    if (!add || context->legacy_map_count == ARRAY_SIZE(context->legacy_maps)) return NULL;
+    context->legacy_maps[context->legacy_map_count].target = target;
+    return &context->legacy_maps[context->legacy_map_count++];
+}
+
+/* glMapBufferRange() on a legacy context maps the whole buffer and returns the range's place in it. APPLE_flush_buffer_range
+ * gives the explicit flushes (GL_BUFFER_FLUSHING_UNMAP_APPLE off) and unsynchronized maps (GL_BUFFER_SERIALIZED_MODIFY_APPLE
+ * off), which glUnmapBuffer() turns back on; GL_MAP_INVALIDATE_BUFFER_BIT gives the buffer new storage first. */
+static void *macdrv_glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access)
+{
+    struct macdrv_context *context;
+    struct legacy_map *map;
+    GLenum mode;
+    char *ptr;
+
+    if (!(context = current_legacy_context())) return p_glMapBufferRange(target, offset, length, access);
+
+    if (access & GL_MAP_INVALIDATE_BUFFER_BIT)
+    {
+        GLint size, usage;
+
+        p_glGetBufferParameteriv(target, GL_BUFFER_SIZE, &size);
+        p_glGetBufferParameteriv(target, GL_BUFFER_USAGE, &usage);
+        p_glBufferData(target, size, NULL, usage);
+    }
+    if ((access & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT)) == (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT)) mode = GL_READ_WRITE;
+    else if (access & GL_MAP_READ_BIT) mode = GL_READ_ONLY;
+    else mode = GL_WRITE_ONLY;
+    p_glBufferParameteriAPPLE(target, GL_BUFFER_SERIALIZED_MODIFY_APPLE, !(access & GL_MAP_UNSYNCHRONIZED_BIT));
+    p_glBufferParameteriAPPLE(target, GL_BUFFER_FLUSHING_UNMAP_APPLE, !(access & GL_MAP_FLUSH_EXPLICIT_BIT));
+    if (!(ptr = p_glMapBuffer(target, mode))) return NULL;
+    if ((map = legacy_map_entry(context, target, TRUE))) map->offset = offset;
+    return ptr + offset;
+}
+
+static void macdrv_glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length)
+{
+    struct macdrv_context *context;
+    struct legacy_map *map;
+
+    if (!(context = current_legacy_context()))
+    {
+        p_glFlushMappedBufferRange(target, offset, length);
+        return;
+    }
+    map = legacy_map_entry(context, target, FALSE);
+    p_glFlushMappedBufferRangeAPPLE(target, (map ? map->offset : 0) + offset, length);
+}
+
+static GLboolean macdrv_glUnmapBuffer(GLenum target)
+{
+    struct macdrv_context *context;
+    struct legacy_map *map;
+    GLboolean ret;
+
+    ret = p_glUnmapBuffer(target);
+    if ((context = current_legacy_context()) && (map = legacy_map_entry(context, target, FALSE)))
+    {
+        p_glBufferParameteriAPPLE(target, GL_BUFFER_SERIALIZED_MODIFY_APPLE, GL_TRUE);
+        p_glBufferParameteriAPPLE(target, GL_BUFFER_FLUSHING_UNMAP_APPLE, GL_TRUE);
+        *map = context->legacy_maps[--context->legacy_map_count];
+    }
+    return ret;
+}
+
+/* glClearBuffer*() of a colour buffer on a legacy context: glClear() with that buffer the only draw buffer, under its
+ * own colour mask; the clear colour comes back afterwards (an integer one has no query in 2.1 and stays). */
+static void legacy_clear_colour(GLint drawbuffer, const GLfloat *f, const GLint *i, const GLuint *u)
+{
+    GLint draw_buffers[16], buffer, max = 1, count = 0, n;
+    GLboolean mask[4], mask0[4];
+    GLfloat colour[4];
+
+    pglGetIntegerv(GL_MAX_DRAW_BUFFERS, &max);
+    if (drawbuffer < 0 || drawbuffer >= max || max > ARRAY_SIZE(draw_buffers)) return;
+    for (n = 0; n < max; ++n)
+    {
+        pglGetIntegerv(GL_DRAW_BUFFER0 + n, &draw_buffers[n]);
+        if (draw_buffers[n] != GL_NONE) count = n + 1;
+    }
+    if ((buffer = draw_buffers[drawbuffer]) == GL_NONE) return;
+
+    p_glGetBooleanIndexedvEXT(GL_COLOR_WRITEMASK, drawbuffer, mask);
+    p_glGetBooleanIndexedvEXT(GL_COLOR_WRITEMASK, 0, mask0);
+    p_glDrawBuffer(buffer);
+    p_glColorMaskIndexedEXT(0, mask[0], mask[1], mask[2], mask[3]);
+    if (f)
+    {
+        p_glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
+        p_glClearColor(f[0], f[1], f[2], f[3]);
+        p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glClearColor(colour[0], colour[1], colour[2], colour[3]);
+    }
+    else
+    {
+        if (i) p_glClearColorIiEXT(i[0], i[1], i[2], i[3]);
+        else p_glClearColorIuiEXT(u[0], u[1], u[2], u[3]);
+        p_glClear(GL_COLOR_BUFFER_BIT);
+    }
+    p_glColorMaskIndexedEXT(0, mask0[0], mask0[1], mask0[2], mask0[3]);
+    if (count <= 1) p_glDrawBuffer(count ? draw_buffers[0] : GL_NONE);
+    else p_glDrawBuffers(count, (const GLenum *)draw_buffers);
+}
+
+static void legacy_clear_depth_stencil(const GLfloat *depth, const GLint *stencil)
+{
+    GLfloat old_depth = 1.0f;
+    GLint old_stencil = 0;
+
+    if (depth)
+    {
+        p_glGetFloatv(GL_DEPTH_CLEAR_VALUE, &old_depth);
+        p_glClearDepth(*depth);
+    }
+    if (stencil)
+    {
+        pglGetIntegerv(GL_STENCIL_CLEAR_VALUE, &old_stencil);
+        p_glClearStencil(*stencil);
+    }
+    p_glClear((depth ? GL_DEPTH_BUFFER_BIT : 0) | (stencil ? GL_STENCIL_BUFFER_BIT : 0));
+    if (depth) p_glClearDepth(old_depth);
+    if (stencil) p_glClearStencil(old_stencil);
+}
+
+static void macdrv_glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat *value)
+{
+    if (!current_legacy_context()) p_glClearBufferfv(buffer, drawbuffer, value);
+    else if (buffer == GL_COLOR) legacy_clear_colour(drawbuffer, value, NULL, NULL);
+    else if (buffer == GL_DEPTH && !drawbuffer) legacy_clear_depth_stencil(value, NULL);
+}
+
+static void macdrv_glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint *value)
+{
+    if (!current_legacy_context()) p_glClearBufferiv(buffer, drawbuffer, value);
+    else if (buffer == GL_COLOR) legacy_clear_colour(drawbuffer, NULL, value, NULL);
+    else if (buffer == GL_STENCIL && !drawbuffer) legacy_clear_depth_stencil(NULL, value);
+}
+
+static void macdrv_glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint *value)
+{
+    if (!current_legacy_context()) p_glClearBufferuiv(buffer, drawbuffer, value);
+    else if (buffer == GL_COLOR) legacy_clear_colour(drawbuffer, NULL, NULL, value);
+}
+
+static void macdrv_glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil)
+{
+    if (!current_legacy_context()) p_glClearBufferfi(buffer, drawbuffer, depth, stencil);
+    else if (buffer == GL_DEPTH_STENCIL && !drawbuffer) legacy_clear_depth_stencil(&depth, &stencil);
+}
+
+/* The four values of a glGet*() that 3.0 adds and 2.1 has under no name. opengl32 answers them from the context's own
+ * attributes after asking the driver, and a 2.1 context would take the name for an error (GL_INVALID_ENUM). */
+static BOOL legacy_gl30_value(GLenum pname, GLint *value)
+{
+    if (!current_legacy_context()) return FALSE;
+    switch (pname)
+    {
+    case GL_MAJOR_VERSION: *value = 3; return TRUE;
+    case GL_MINOR_VERSION: *value = 0; return TRUE;
+    case GL_CONTEXT_FLAGS: *value = 0; return TRUE;
+    case GL_NUM_EXTENSIONS: *value = 0; return TRUE;
+    }
+    return FALSE;
+}
+
+static void macdrv_glGetIntegerv(GLenum pname, GLint *data)
+{
+    GLint value;
+
+    if (legacy_gl30_value(pname, &value)) *data = value;
+    else pglGetIntegerv(pname, data);
+}
+
+static void macdrv_glGetBooleanv(GLenum pname, GLboolean *data)
+{
+    GLint value;
+
+    if (legacy_gl30_value(pname, &value)) *data = value != 0;
+    else p_glGetBooleanv(pname, data);
+}
+
+static void macdrv_glGetFloatv(GLenum pname, GLfloat *data)
+{
+    GLint value;
+
+    if (legacy_gl30_value(pname, &value)) *data = value;
+    else p_glGetFloatv(pname, data);
+}
+
+static void macdrv_glGetDoublev(GLenum pname, GLdouble *data)
+{
+    GLint value;
+
+    if (legacy_gl30_value(pname, &value)) *data = value;
+    else p_glGetDoublev(pname, data);
+}
+
+/* opengl32 answers GL_EXTENSIONS itself, the one name 3.0 has */
+static const GLubyte *macdrv_glGetStringi(GLenum name, GLuint index)
+{
+    if (current_legacy_context()) return NULL;
+    return p_glGetStringi(name, index);
+}
+
+
 /***********************************************************************
  *              macdrv_wglCreateContextAttribsARB
  *
@@ -2194,6 +2549,16 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
     LOAD_FUNCPTR(glReadPixels);
     LOAD_FUNCPTR(glCopyColorTable);
     LOAD_FUNCPTR(glGenBuffers); /* WINESKIN */
+    /* WINESKIN: see current_legacy_context() */
+#define X(fn, legacy, params, args) p_##fn = dlsym(opengl_handle, #fn); p_##legacy = dlsym(opengl_handle, #legacy);
+    LEGACY_GL30_VOID_FUNCS
+#undef X
+#define R(fn, legacy, type, params, args) p_##fn = dlsym(opengl_handle, #fn); p_##legacy = dlsym(opengl_handle, #legacy);
+    LEGACY_GL30_RET_FUNCS
+#undef R
+#define L(fn) p_##fn = dlsym(opengl_handle, #fn);
+    LEGACY_GL30_OTHER_FUNCS
+#undef L
 
     /* WINESKIN: see has_accelerated_renderer. */
     if ((software_only = !has_accelerated_renderer()))
@@ -2330,6 +2695,25 @@ static void *macdrv_get_proc_address(const char *name)
     if (!strcmp(name, "glCopyColorTable")) return macdrv_glCopyColorTable;
     /* WINESKIN: see BUFFER_NAME_BATCH */
     if (!strcmp(name, "glGenBuffers") || !strcmp(name, "glGenBuffersARB")) return macdrv_glGenBuffers;
+    /* WINESKIN: see current_legacy_context() */
+#define X(fn, legacy, params, args) if (!strcmp(name, #fn)) return p_##legacy ? (void *)macdrv_##fn : (void *)p_##fn;
+    LEGACY_GL30_VOID_FUNCS
+#undef X
+#define R(fn, legacy, type, params, args) if (!strcmp(name, #fn)) return p_##legacy ? (void *)macdrv_##fn : (void *)p_##fn;
+    LEGACY_GL30_RET_FUNCS
+#undef R
+    if (!strcmp(name, "glMapBufferRange")) return macdrv_glMapBufferRange;
+    if (!strcmp(name, "glFlushMappedBufferRange")) return macdrv_glFlushMappedBufferRange;
+    if (!strcmp(name, "glUnmapBuffer")) return macdrv_glUnmapBuffer;
+    if (!strcmp(name, "glClearBufferfv")) return macdrv_glClearBufferfv;
+    if (!strcmp(name, "glClearBufferiv")) return macdrv_glClearBufferiv;
+    if (!strcmp(name, "glClearBufferuiv")) return macdrv_glClearBufferuiv;
+    if (!strcmp(name, "glClearBufferfi")) return macdrv_glClearBufferfi;
+    if (!strcmp(name, "glGetStringi")) return macdrv_glGetStringi;
+    if (!strcmp(name, "glGetIntegerv")) return macdrv_glGetIntegerv;
+    if (!strcmp(name, "glGetBooleanv")) return macdrv_glGetBooleanv;
+    if (!strcmp(name, "glGetFloatv")) return macdrv_glGetFloatv;
+    if (!strcmp(name, "glGetDoublev")) return macdrv_glGetDoublev;
     return dlsym(opengl_handle, name);
 }
 
