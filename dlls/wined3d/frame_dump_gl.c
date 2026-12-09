@@ -702,8 +702,9 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
     fprintf(dump.log, "      (%u resources declared)\n", count);
 }
 
-/* WINESKIN_GPU_TIMES=1: what the GPU spends on each render target. Every 240th frame runs with a
- * GL_TIME_ELAPSED query around each run of draws to one render target; at the frame's end the times
+/* WINESKIN_GPU_TIMES=1: what the GPU spends on each render target. Every 240th frame (every <n>th with
+ * WINESKIN_GPU_TIMES_EVERY=<n>) runs with a GL_TIME_ELAPSED query around each run of draws to one
+ * render target; at the frame's end the times
  * are added up by target and printed, largest first, with the frame's own duration and, for each
  * target, the time the command stream took to issue its runs: a query's time runs from the GPU
  * reaching its start to the GPU reaching its end, so a run the command stream issues slowly, waiting
@@ -717,7 +718,7 @@ static void dump_shader_resources(const struct wined3d_state *state, enum wined3
 static struct
 {
     int enabled; /* 0: not looked up, 1: on, 2: by draw, -1: off */
-    unsigned int frame, pass_count;
+    unsigned int frame, pass_count, interval;
     bool query_open;
     LONGLONG frame_start;
     struct
@@ -821,6 +822,9 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
         const char *env = getenv("WINESKIN_GPU_TIMES");
 
         gpu_times.enabled = !env ? -1 : !strcmp(env, "draws") ? 2 : 1;
+        env = getenv("WINESKIN_GPU_TIMES_EVERY");
+        if (!env || !(gpu_times.interval = strtoul(env, NULL, 10)))
+            gpu_times.interval = GPU_TIMES_INTERVAL;
     }
     if (gpu_times.enabled < 0)
         return;
@@ -834,6 +838,27 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
             GL_EXTCALL(glEndQuery(GL_TIME_ELAPSED));
             gpu_times.query_open = false;
             gpu_times.passes[count - 1].cpu_time = now - gpu_times.passes[count - 1].cpu_start;
+        }
+        /* A query whose result doesn't come within a second costs this frame its sample: a blocking read of
+         * such a query can wait without end (Nex Machina, now and then). */
+        {
+            GLuint available = 1;
+            unsigned int tries = 0;
+
+            gl_info->gl_ops.gl.p_glFlush();
+            for (i = 0; i < count && available; ++i)
+            {
+                while ((GL_EXTCALL(glGetQueryObjectuiv(gpu_times.passes[i].query, GL_QUERY_RESULT_AVAILABLE,
+                        &available)), !available) && ++tries < 1000)
+                    Sleep(1);
+            }
+            if (!available)
+            {
+                MESSAGE("GPUTIMES frame skipped: its queries' results didn't come within a second.\n");
+                gpu_times.pass_count = 0;
+                gpu_times.frame_start = gpu_times_now();
+                return;
+            }
         }
         for (i = 0; i < count; ++i)
         {
@@ -891,7 +916,7 @@ static void gpu_times_present(struct wined3d_context_gl *context_gl)
     }
     gpu_times.pass_count = 0;
     gpu_times.frame_start = gpu_times_now();
-    if (!(++gpu_times.frame % GPU_TIMES_INTERVAL))
+    if (!(++gpu_times.frame % gpu_times.interval))
         wined3d_gl_gpu_times_active = true;
 }
 
