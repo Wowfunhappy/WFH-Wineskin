@@ -85,6 +85,11 @@ struct node *parse_script( const WCHAR *text, const WCHAR *file, BOOL incomplete
     flow = protect( parse_text, &state );
     if (state.ps.incomplete && incomplete_ok) return NULL;
     if (flow == FLOW_ERROR) raise_error( unwinding.error, TRUE );
+    if (state.ps.modules)
+    {
+        unsigned int i;
+        for (i = 0; i < state.ps.modules->count; i++) using_module( to_string( item( state.ps.modules, i ) ), file );
+    }
     if (state.ps.types) define_types( state.ps.types );
     return state.tree;
 }

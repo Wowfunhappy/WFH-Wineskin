@@ -321,6 +321,7 @@ struct parser
     BOOL incomplete;    /* the text ends inside a statement */
     BOOL no_comma;      /* in method arguments, where ',' separates arguments */
     struct script_type *types;          /* the classes and enums of the text, in order */
+    struct value *modules;              /* the modules of its using module statements, as written */
 };
 
 struct variable
@@ -615,6 +616,7 @@ struct value *convert_int( struct value *v, enum int_kind kind );
 /* error.c: sinks, the console and errors */
 
 extern struct sink null_sink;
+void using_module( const WCHAR *name, const WCHAR *file );
 extern UINT output_cp;
 extern HANDLE transcript;
 extern struct value *error_history;
@@ -926,6 +928,19 @@ void process_events(void);
 void engine_exiting(void);
 struct value *new_timer( struct value **args, unsigned int argc );
 struct value *timer_method( struct value *obj, const WCHAR *name );
+struct value *new_watcher( struct value **args, unsigned int argc );
+void queue_object_event( struct value *source, const WCHAR *event, struct value *args );
+
+/* pinvoke.c: Add-Type's [DllImport] declarations */
+
+struct native_type;
+struct value *add_native_types( const WCHAR *members, const WCHAR *name, const WCHAR *namespace,
+                                const WCHAR *definition );
+struct native_type *find_native_type( const WCHAR *name );
+const WCHAR *native_type_name( const WCHAR *name );
+struct value *native_static_call( struct native_type *t, const WCHAR *name, struct value **args, unsigned int argc );
+DWORD native_last_error(void);
+struct value *watcher_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc );
 void remote_failure( struct call *c, struct value *computers );
 void cmd_new_pssession( struct call *c );
 void cmd_enter_pssession( struct call *c );

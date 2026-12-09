@@ -17,6 +17,7 @@ SOURCES = \
 	main.c \
 	output.c \
 	parser.c \
+	pinvoke.c \
 	pipeline.c \
 	regex.c \
 	value.c

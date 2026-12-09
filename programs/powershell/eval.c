@@ -366,6 +366,9 @@ struct value *try_convert( struct value *v, const WCHAR *type )
     }
     if (same( type, custom_object )) return v->type == V_HASH ? hash_to_object( v ) : v;
     for (i = 0; i < ARRAY_SIZE(int_types); i++) if (same( type, int_types[i] )) return convert_int( v, i );
+    /* pointer-sized integers are numbers of 64 bits here, as IntPtr.Zero is */
+    if (same( type, L"System.IntPtr" )) return convert_int( v, I_INT64 );
+    if (same( type, L"System.UIntPtr" )) return convert_int( v, I_UINT64 );
     for (i = 0; i < ARRAY_SIZE(float_types); i++)
     {
         struct value *r, *n;

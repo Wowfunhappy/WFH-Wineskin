@@ -598,6 +598,7 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.Convert", L"convert" }, { L"System.BitConverter", L"bitconverter" },
     { L"System.Environment", L"environment" }, { L"System.Console", L"console" }, { L"System.GC", L"gc" },
     { L"System.Random", L"random" }, { L"System.Activator", L"activator" }, { L"System.IntPtr", L"intptr" },
+    { L"System.UIntPtr", NULL },
     { L"System.Collections.Hashtable", L"hashtable" }, { L"System.Collections.ArrayList", L"collections.arraylist" },
     { L"System.Collections.IDictionary", NULL }, { L"System.Collections.IEnumerable", NULL },
     { L"System.Collections.ICollection", NULL }, { L"System.Collections.IList", NULL },
@@ -626,7 +627,9 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.IO.Compression.ZipArchive", NULL }, { L"System.IO.Compression.ZipArchiveEntry", NULL },
     { L"System.Diagnostics.Process", NULL }, { L"System.Diagnostics.ProcessStartInfo", NULL },
     { L"System.Diagnostics.Stopwatch", NULL }, { L"System.Diagnostics.FileVersionInfo", NULL },
-    { L"System.Timers.Timer", NULL }, { L"System.Management.Automation.Job", NULL },
+    { L"System.Timers.Timer", NULL }, { L"System.IO.FileSystemWatcher", NULL },
+    { L"System.IO.FileSystemEventArgs", NULL }, { L"System.IO.RenamedEventArgs", NULL, L"System.IO.FileSystemEventArgs" },
+    { L"System.IO.WaitForChangedResult", NULL }, { L"System.Management.Automation.Job", NULL },
     { L"System.Management.Automation.PSRemotingJob", NULL, L"System.Management.Automation.Job" },
     { L"System.Management.Automation.PSRemotingChildJob", NULL, L"System.Management.Automation.Job" },
     { L"System.Management.Automation.PSEventJob", NULL, L"System.Management.Automation.Job" },
@@ -634,7 +637,11 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.Management.Automation.PSEventSubscriber", NULL },
     { L"System.Globalization.CultureInfo", L"cultureinfo" }, { L"System.Threading.Thread", NULL },
     { L"System.Threading.Mutex", NULL }, { L"System.Reflection.Assembly", NULL },
-    { L"System.Net.WebClient", NULL }, { L"System.Net.ServicePointManager", NULL }, { L"System.Net.Dns", NULL },
+    { L"System.Net.WebClient", NULL }, { L"System.Net.DownloadProgressChangedEventArgs", NULL },
+    { L"System.ComponentModel.AsyncCompletedEventArgs", NULL },
+    { L"System.Net.DownloadStringCompletedEventArgs", NULL, L"System.ComponentModel.AsyncCompletedEventArgs" },
+    { L"System.Net.DownloadDataCompletedEventArgs", NULL, L"System.ComponentModel.AsyncCompletedEventArgs" },
+    { L"System.Net.ServicePointManager", NULL }, { L"System.Net.Dns", NULL },
     { L"System.ServiceProcess.ServiceController", NULL },
     { L"System.Runtime.InteropServices.Marshal", NULL }, { L"System.Security.Principal.WindowsIdentity", NULL },
     { L"System.Security.Principal.WindowsPrincipal", NULL }, { L"System.Security.Principal.SecurityIdentifier", NULL },
@@ -732,6 +739,9 @@ static const struct enumeration enumerations[] =
     { L"System.IO.DriveType", L"Unknown=0,NoRootDirectory,Removable,Fixed,Network,CDRom,Ram" },
     { L"System.IO.Compression.CompressionLevel", L"Optimal=0,Fastest,NoCompression" },
     { L"System.IO.Compression.ZipArchiveMode", L"Read=0,Create,Update" },
+    { L"System.IO.NotifyFilters", L"FileName=1,DirectoryName=2,Attributes=4,Size=8,LastWrite=16,LastAccess=32,"
+      L"CreationTime=64,Security=256", TRUE },
+    { L"System.IO.WatcherChangeTypes", L"Created=1,Deleted=2,Changed=4,Renamed=8,All=15", TRUE },
     { L"System.Management.Automation.JobState", L"NotStarted=0,Running,Completed,Failed,Stopped,Blocked,Suspended,"
       L"Disconnected,Suspending,Stopping,AtBreakpoint" },
     { L"System.Text.RegularExpressions.RegexOptions", L"None=0,IgnoreCase=1,Multiline=2,ExplicitCapture=4,Compiled=8,"
@@ -853,6 +863,7 @@ const WCHAR *find_type( const WCHAR *name )
         return full;
     }
     if ((t = find_script_type( name ))) return t->name;
+    if ((full = native_type_name( name ))) return full;
     for (i = 0; i < ARRAY_SIZE(types); i++)
     {
         if (names_type( name, types[i].name ) || (types[i].alias && same( name, types[i].alias ))) return types[i].name;

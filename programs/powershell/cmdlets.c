@@ -1759,6 +1759,152 @@ static void cmd_measure_command( struct call *c )
     emit( c, new_span( performance_ticks() - start ) );
 }
 
+/* Modules. A path names a module's file (.psm1, .ps1, or a .psd1 manifest) or its folder; a name is a folder of
+ * $env:PSModulePath that holds <name>.psd1 or <name>.psm1, directly or in a version folder (the highest version).
+ * A manifest's NestedModules and RootModule (ModuleToProcess in older ones) are imported, from its folder. A module's
+ * script runs in the global scope; binary modules (.dll) can't be loaded. */
+
+static BOOL is_file( const WCHAR *path )
+{
+    DWORD attr = GetFileAttributesW( path );
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL version_greater( const WCHAR *a, const WCHAR *b )
+{
+    while (*a || *b)
+    {
+        unsigned long x = wcstoul( a, (WCHAR **)&a, 10 ), y = wcstoul( b, (WCHAR **)&b, 10 );
+        if (x != y) return x > y;
+        if (*a == '.') a++;
+        if (*b == '.') b++;
+        if (!iswdigit( *a ) && !iswdigit( *b )) break;
+    }
+    return FALSE;
+}
+
+static WCHAR *module_in_folder( const WCHAR *folder, const WCHAR *name )
+{
+    WCHAR *path, *best_version = NULL, *best = NULL;
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+
+    if (is_file( path = format( L"%s\\%s.psd1", folder, name ) )) return path;
+    if (is_file( path = format( L"%s\\%s.psm1", folder, name ) )) return path;
+    if ((find = FindFirstFileW( format( L"%s\\*", folder ), &data )) == INVALID_HANDLE_VALUE) return NULL;
+    do
+    {
+        WCHAR *found;
+
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !iswdigit( data.cFileName[0] )) continue;
+        if (best_version && !version_greater( data.cFileName, best_version )) continue;
+        if (!is_file( found = format( L"%s\\%s\\%s.psd1", folder, data.cFileName, name ) ) &&
+            !is_file( found = format( L"%s\\%s\\%s.psm1", folder, data.cFileName, name ) ))
+            continue;
+        best_version = xstrdup( data.cFileName );
+        best = found;
+    } while (FindNextFileW( find, &data ));
+    FindClose( find );
+    return best;
+}
+
+/* the module file "name" stands for, a relative path being base_dir's (or the current location's); a name is also
+ * base_dir's folder of that name when in_base is set (a manifest's modules); NULL if none */
+static WCHAR *find_module( const WCHAR *name, const WCHAR *base_dir, BOOL in_base )
+{
+    DWORD attr, len;
+    WCHAR *path, *list, *dir, *next, *found;
+
+    if (wcschr( name, '\\' ) || wcschr( name, '/' ) || one_of( path_extension( name ), L".psm1|.ps1|.psd1" ))
+    {
+        BOOL relative = name[0] != '\\' && name[0] != '/' && !(name[0] && name[1] == ':');
+
+        path = full_path( relative && base_dir ? format( L"%s\\%s", base_dir, name ) : name );
+        if ((attr = GetFileAttributesW( path )) == INVALID_FILE_ATTRIBUTES) return NULL;
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return path;
+        return module_in_folder( path, wcsrchr( path, '\\' ) ? wcsrchr( path, '\\' ) + 1 : path );
+    }
+    if (in_base && base_dir && (found = module_in_folder( format( L"%s\\%s", base_dir, name ), name ))) return found;
+    if (!(len = GetEnvironmentVariableW( L"PSModulePath", NULL, 0 ))) return NULL;
+    list = xalloc( len * sizeof(WCHAR) );
+    GetEnvironmentVariableW( L"PSModulePath", list, len );
+    for (dir = list; dir && *dir; dir = next)
+    {
+        if ((next = wcschr( dir, ';' ))) *next++ = 0;
+        if (*dir && (found = module_in_folder( format( L"%s\\%s", dir, name ), name ))) return found;
+    }
+    return NULL;
+}
+
+static BOOL load_module( const WCHAR *path, struct sink *out )
+{
+    struct context saved = ctx;
+    struct value *command_path, *script_root;
+
+    if (same( path_extension( path ), L".psd1" ))
+    {
+        struct value *manifest, *list, *root;
+        WCHAR *dir = path_parent( path ), *found;
+        unsigned int i;
+        BOOL ret = TRUE;
+
+        manifest = unwrap( invoke_block( new_block( parse_script( read_script( path ), path, FALSE ) ), NULL, 0, NULL ) );
+        if (manifest->type != V_HASH) return FALSE;
+        list = hash_get( manifest, L"NestedModules" );
+        for (i = 0; list && i < list_count( list ); i++)
+        {
+            if ((found = find_module( to_string( list_item( list, i ) ), dir, TRUE ))) ret = load_module( found, out ) && ret;
+            else ret = FALSE;
+        }
+        if (!(root = hash_get( manifest, L"RootModule" ))) root = hash_get( manifest, L"ModuleToProcess" );
+        if (root && root->type != V_NULL && *to_string( root ))
+        {
+            WCHAR *name = to_string( root );
+            if (!*path_extension( name ))
+            {
+                if (is_file( found = format( L"%s\\%s.psm1", dir, name ) )) return load_module( found, out ) && ret;
+                if (is_file( found = format( L"%s\\%s.ps1", dir, name ) )) return load_module( found, out ) && ret;
+            }
+            if (!(found = find_module( name, dir, TRUE ))) return FALSE;
+            return load_module( found, out ) && ret;
+        }
+        return ret;
+    }
+    if (!one_of( path_extension( path ), L".psm1|.ps1" ))
+    {
+        FIXME( "binary module %s is not loaded\n", debugstr_w(path) );
+        return FALSE;
+    }
+    ctx.scope = &global_scope;
+    command_path = get_variable( L"PSCommandPath" );
+    script_root = get_variable( L"PSScriptRoot" );
+    set_script_path( &global_scope, path );
+    run_item_block( script_block_of_file( path ), NULL, out );
+    set_scope_variable( &global_scope, L"PSCommandPath", command_path );
+    set_scope_variable( &global_scope, L"PSScriptRoot", script_root );
+    ctx = saved;
+    return TRUE;
+}
+
+/* using module <name or path> of a text (from "file", or NULL): imported once a session, before the text's classes
+ * are defined, so that its classes are there for them; a relative path is the file's folder's */
+void using_module( const WCHAR *name, const WCHAR *file )
+{
+    static struct value *imported;
+    WCHAR *path = find_module( name, file ? path_parent( full_path( file ) ) : NULL, FALSE );
+    unsigned int i;
+
+    if (!path)
+        throw_error( L"System.Management.Automation.ParseException", L"ParserError", L"ModuleNotFoundDuringParse",
+                     null, L"Could not find the module '%s'.", name );
+    if (!imported) imported = new_array();
+    for (i = 0; i < imported->count; i++) if (same( to_string( item( imported, i ) ), path )) return;
+    array_add( imported, new_string( path ) );
+    if (!load_module( path, &null_sink ))
+        throw_error( L"System.Management.Automation.ParseException", L"ParserError", L"ModuleNotFoundDuringParse",
+                     null, L"Could not find the module '%s'.", name );
+}
+
 static void cmd_import_module( struct call *c )
 {
     struct value *names = arg( c, L"Name" );
@@ -1767,33 +1913,33 @@ static void cmd_import_module( struct call *c )
     if (!names) names = c->input;
     for (i = 0; i < list_count( names ); i++)
     {
-        WCHAR *name = to_string( list_item( names, i ) );
-        const WCHAR *ext = path_extension( name );
-        struct context saved = ctx;
+        WCHAR *name = to_string( list_item( names, i ) ), *path;
 
         if (starts_with( name, L"Microsoft.PowerShell." ) || one_of( name, L"CimCmdlets|BitsTransfer|PSReadLine" ))
             continue;
-        if (!one_of( ext, L".psm1|.ps1" ) || GetFileAttributesW( name ) == INVALID_FILE_ATTRIBUTES)
-        {
+        if (!(path = find_module( name, NULL, FALSE )) || !load_module( path, c->out ))
             write_error( L"System.IO.FileNotFoundException", L"ResourceUnavailable", L"Modules_ModuleNotFound",
                          new_string( name ),
                          L"The specified module '%s' was not loaded because no valid module file was found in any "
                          L"module directory.", name );
-            continue;
-        }
-        ctx.scope = &global_scope;
-        set_script_path( &global_scope, full_path( name ) );
-        run_item_block( script_block_of_file( full_path( name ) ), NULL, c->out );
-        ctx = saved;
     }
 }
 
 static void cmd_add_type( struct call *c )
 {
-    if (!arg( c, L"TypeDefinition" ) && !arg( c, L"MemberDefinition" ) && !arg( c, L"Path" )) return;
-    FIXME( "source code is not compiled\n" );
-    throw_error( L"System.InvalidOperationException", L"InvalidData", L"SOURCE_CODE_ERROR", null,
-                 L"Cannot add type. Compilation errors occurred." );
+    WCHAR *members = string_arg( c, L"MemberDefinition" ), *definition = string_arg( c, L"TypeDefinition" );
+    struct value *types;
+    unsigned int i;
+
+    if (!definition && !members && !arg( c, L"Path" )) return;
+    if (!definition && !members)
+    {
+        FIXME( "source files are not compiled\n" );
+        throw_error( L"System.InvalidOperationException", L"InvalidData", L"SOURCE_CODE_ERROR", null,
+                     L"Cannot add type. Compilation errors occurred." );
+    }
+    types = add_native_types( members, string_arg( c, L"Name" ), string_arg( c, L"Namespace" ), definition );
+    if (flag_arg( c, L"PassThru" )) for (i = 0; i < types->count; i++) emit( c, item( types, i ) );
 }
 
 static void cmd_get_host( struct call *c ) { emit( c, get_variable( L"Host" ) ); }

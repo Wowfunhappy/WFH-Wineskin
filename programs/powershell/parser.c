@@ -1626,10 +1626,25 @@ static struct node *parse_statement( struct parser *ps )
         n->type = N_FUNCTION;
         return parse_function( ps, n, upper( n->start[1] ) == 'I' );
     }
-    if (take_keyword( ps, L"using" ))  /* using namespace ... */
+    if (take_keyword( ps, L"using" ))  /* using namespace ..., using assembly ...: nothing to do here */
     {
+        BOOL module = take_keyword( ps, L"module" );
+        const WCHAR *start;
+
+        while (is_blank( *ps->p )) ps->p++;
+        start = ps->p;
         while (*ps->p && *ps->p != ';' && !is_newline( *ps->p )) ps->p++;
         n->type = N_STATEMENTS;
+        if (module)  /* imported when the text has been parsed, before its classes are defined (main.c) */
+        {
+            WCHAR *name = trimmed( start, ps->p );
+            size_t len = wcslen( name );
+
+            if (len >= 2 && (name[0] == '\'' || name[0] == '"') && name[len - 1] == name[0])
+                name = xstrndup( name + 1, len - 2 );
+            if (!ps->modules) ps->modules = new_array();
+            array_add( ps->modules, new_string( name ) );
+        }
         return n;
     }
     if (peek_keyword( ps, L"class" ) || peek_keyword( ps, L"enum" ) || peek_keyword( ps, L"workflow" ) ||

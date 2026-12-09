@@ -817,15 +817,46 @@ WCHAR *response_text( const struct response *r )
 
 const WCHAR user_agent[] = L"Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.1";
 
+/* the events of an asynchronous WebClient call (DownloadFileAsync and the like), which ends before it returns
+ * here: they are raised between the statements that follow, as .NET raises them on another thread; an error is the
+ * completed event's, not thrown */
+static void web_client_events( struct value *obj, const WCHAR *name, struct response *r, const WCHAR *error,
+                               struct value *user_state )
+{
+    const WCHAR *kind = same( name, L"DownloadFileAsync" ) ? L"File" : same( name, L"DownloadDataAsync" ) ? L"Data" : L"String";
+    struct value *progress, *completed;
+
+    if (!error)
+    {
+        progress = new_object( L"System.Net.DownloadProgressChangedEventArgs" );
+        object_set( progress, L"BytesReceived", new_number( r->body->count, I_INT64 ) );
+        object_set( progress, L"TotalBytesToReceive", new_number( r->body->count, I_INT64 ) );
+        object_set( progress, L"ProgressPercentage", new_int( 100 ) );
+        object_set( progress, L"UserState", user_state );
+        queue_object_event( obj, L"DownloadProgressChanged", progress );
+    }
+    completed = new_object( same( kind, L"File" ) ? L"System.ComponentModel.AsyncCompletedEventArgs" :
+                            same( kind, L"Data" ) ? L"System.Net.DownloadDataCompletedEventArgs" :
+                                                    L"System.Net.DownloadStringCompletedEventArgs" );
+    object_set( completed, L"Cancelled", new_bool( FALSE ) );
+    object_set( completed, L"Error", error ? new_exception( L"System.Net.WebException", error, NULL ) : null );
+    object_set( completed, L"UserState", user_state );
+    if (!same( kind, L"File" ))
+        object_set( completed, L"Result", error ? null : same( kind, L"Data" ) ? r->body : new_string( response_text( r ) ) );
+    queue_object_event( obj, format( L"Download%sCompleted", kind ), completed );
+}
+
 static struct value *web_client_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
 {
     struct value *headers = object_get( obj, L"Headers" ), *body = NULL;
     const WCHAR *method = L"GET";
     struct response r;
+    BOOL async = one_of( name, L"DownloadFileAsync|DownloadStringAsync|DownloadDataAsync" );
 
     if (one_of( name, L"Dispose" )) return &empty_value;
+    if (same( name, L"CancelAsync" )) return &empty_value;  /* every call has ended before it returns */
     if (!argc || !one_of( name, L"DownloadFile|DownloadString|DownloadData|UploadString|DownloadFileTaskAsync|"
-                                L"DownloadFileAsync" ))
+                                L"DownloadFileAsync|DownloadStringAsync|DownloadDataAsync" ))
         return NULL;
     if (same( name, L"UploadString" ) && argc > 1)
     {
@@ -833,13 +864,29 @@ static struct value *web_client_method( struct value *obj, const WCHAR *name, st
         body = encode_text( to_string( args[argc - 1] ), wcslen( to_string( args[argc - 1] ) ), CP_UTF8 );
     }
     r = http_request( to_string( args[0] ), method, headers, body ? body->bytes : NULL, body ? body->count : 0, NULL );
-    if (r.error) throw_method( L"System.Net.WebException", L"%s", r.error );
+    if (r.error)
+    {
+        if (!async) throw_method( L"System.Net.WebException", L"%s", r.error );
+        web_client_events( obj, name, &r, r.error, argc > (same( name, L"DownloadFileAsync" ) ? 2u : 1u) ?
+                           args[same( name, L"DownloadFileAsync" ) ? 2 : 1] : null );
+        return &empty_value;
+    }
     if (same( name, L"DownloadData" )) return r.body;
     if (starts_with( name, L"DownloadFile" ) && argc > 1)
     {
         WCHAR *path = full_path( to_string( args[1] ) );
         if (!write_file( path, r.body->bytes, r.body->count, FALSE ))
-            throw_method( L"System.Net.WebException", L"An exception occurred during a WebClient request." );
+        {
+            if (!async) throw_method( L"System.Net.WebException", L"An exception occurred during a WebClient request." );
+            web_client_events( obj, name, &r, L"An exception occurred during a WebClient request.", argc > 2 ? args[2] : null );
+            return &empty_value;
+        }
+        if (async) web_client_events( obj, name, &r, NULL, argc > 2 ? args[2] : null );
+        return &empty_value;
+    }
+    if (async)
+    {
+        web_client_events( obj, name, &r, NULL, argc > 1 ? args[1] : null );
         return &empty_value;
     }
     return new_string( response_text( &r ) );
@@ -1103,6 +1150,7 @@ static struct value *object_method( struct value *obj, const WCHAR *name, struct
     }
     if (is_script_instance( obj )) return script_method( obj, NULL, name, args, argc );
     if (same( class_name, L"System.Timers.Timer" )) return timer_method( obj, name );
+    if (same( class_name, L"System.IO.FileSystemWatcher" )) return watcher_method( obj, name, args, argc );
     if (starts_with( class_name, L"System.IO.Compression." )) return archive_method( obj, name, args, argc );
     if (same( class_name, L"System.Text.RegularExpressions.Regex" ))
         return regex_method( obj->obj->data, name, args, argc );
@@ -1568,6 +1616,11 @@ struct value *static_member( const WCHAR *type, const WCHAR *name )
     if (same( type, L"System.IntPtr" ))
     {
         if (same( name, L"Zero" )) return new_number( 0, I_INT64 );
+        if (same( name, L"Size" )) return new_int( sizeof(void *) );
+    }
+    if (same( type, L"System.UIntPtr" ))
+    {
+        if (same( name, L"Zero" )) return new_number( 0, I_UINT64 );
         if (same( name, L"Size" )) return new_int( sizeof(void *) );
     }
     if (derives_from( type, L"System.Text.Encoding" )) return encoding_member( name );
@@ -2255,6 +2308,7 @@ struct value *static_call( const WCHAR *type, const WCHAR *name, struct value **
     unsigned int i;
 
     if (t && !t->is_enum) return script_static_call( t, name, args, argc );
+    if (find_native_type( type )) return native_static_call( find_native_type( type ), name, args, argc );
     if (same( type, L"System.IO.Path" )) return path_call( name, args, argc );
     if (starts_with( type, L"System.IO.Compression." )) return archive_static_call( type, name, args, argc );
     if (same( type, L"System.IO.File" )) return file_call( name, args, argc, FALSE );
@@ -2548,7 +2602,7 @@ struct value *static_call( const WCHAR *type, const WCHAR *name, struct value **
     if (same( type, L"System.Runtime.InteropServices.Marshal" ))
     {
         if (one_of( name, L"ReleaseComObject|FinalReleaseComObject" )) return new_int( 0 );
-        if (same( name, L"GetLastWin32Error" )) return new_int( GetLastError() );
+        if (same( name, L"GetLastWin32Error" )) return new_int( native_last_error() );
     }
     if (same( type, L"System.GC" ))
         return same( name, L"GetTotalMemory" ) ? new_number( bytes_live + bytes_allocated, I_INT64 ) : &empty_value;
@@ -2714,6 +2768,8 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
         struct text *t = xalloc( sizeof(*t) );
         v = new_object( type );
         if (argc && args[0]->type != V_INT) text_add( t, a );
+        if (argc && args[0]->type == V_INT) object_set( v, L"Capacity", args[0] );
+        else if (argc > 1 && args[1]->type == V_INT) object_set( v, L"Capacity", args[1] );
         v->obj->data = t;
         v->obj->text = text_get( t );
         object_set( v, L"Length", new_int( t->len ) );
@@ -2811,6 +2867,7 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
         return v;
     }
     if (same( type, L"System.Timers.Timer" )) return new_timer( args, argc );
+    if (same( type, L"System.IO.FileSystemWatcher" )) return new_watcher( args, argc );
     if (same( type, L"System.Diagnostics.Stopwatch" ))
     {
         v = new_object( type );
@@ -2828,6 +2885,7 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
         object_set( v, L"Credentials", null );
         object_set( v, L"UseDefaultCredentials", new_bool( FALSE ) );
         object_set( v, L"BaseAddress", new_string( L"" ) );
+        object_set( v, L"IsBusy", new_bool( FALSE ) );
         return v;
     }
     if (same( type, L"System.Threading.Mutex" ))

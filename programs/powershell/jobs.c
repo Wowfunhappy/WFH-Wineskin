@@ -769,8 +769,9 @@ int run_job_server(void)
 }
 
 /* Events. Register-EngineEvent and New-Event raise events of the engine (PowerShell.Exiting when the shell ends);
- * Register-ObjectEvent takes the Exited event of processes and the Elapsed event of System.Timers.Timer objects, the
- * sources this shell has. Events go to the queue (Get-Event, Wait-Event), or to the action of their subscription,
+ * Register-ObjectEvent takes the Exited event of processes, the Elapsed event of System.Timers.Timer objects, the
+ * Created, Changed, Deleted and Renamed events of System.IO.FileSystemWatcher objects and the events of
+ * System.Net.WebClient's asynchronous calls (queue_object_event()), the sources this shell has. Events go to the queue (Get-Event, Wait-Event), or to the action of their subscription,
  * which runs as an event job between statements and while the shell waits. */
 
 struct subscription
@@ -912,12 +913,239 @@ static void raise_event( struct subscription *s, struct value *sender, struct va
     if (s->max_triggers && s->triggers >= s->max_triggers) remove_subscription( s );
 }
 
+/* System.IO.FileSystemWatcher. While EnableRaisingEvents is set and a subscription takes one of its change events,
+ * a ReadDirectoryChangesW() read stays pending on its directory, and process_events() raises what the read found.
+ * The Filter matches an item's name (either name of a rename), "*.*" or "" every name, as in .NET. */
+
+struct watch
+{
+    struct value *watcher;
+    HANDLE dir;
+    OVERLAPPED ov;
+    WCHAR *path;                        /* what the pending read watches */
+    BOOL subtree;
+    DWORD filter;
+    BOOL wanted;
+    DWORD buffer[16384];
+};
+
+static struct watch **watches;
+static unsigned int watch_count;
+
+static const WCHAR *watcher_path( struct value *watcher )
+{
+    struct value *v = object_get( watcher, L"Path" );
+    return v && v->type != V_NULL ? to_string( v ) : L"";
+}
+
+static BOOL watcher_matches( struct value *watcher, const WCHAR *name )
+{
+    struct value *v = object_get( watcher, L"Filter" );
+    const WCHAR *filter = v && v->type != V_NULL ? to_string( v ) : L"", *base = wcsrchr( name, '\\' );
+
+    if (!filter[0] || !wcscmp( filter, L"*.*" ) || !wcscmp( filter, L"*" )) return TRUE;
+    return wildcard_match( filter, base ? base + 1 : name, FALSE );
+}
+
+static void stop_watch( struct watch *w )
+{
+    DWORD size;
+
+    if (!w->dir) return;
+    CancelIoEx( w->dir, &w->ov );
+    GetOverlappedResult( w->dir, &w->ov, &size, TRUE );
+    CloseHandle( w->dir );
+    w->dir = NULL;
+}
+
+static HANDLE open_watched_dir( const WCHAR *path, BOOL overlapped )
+{
+    return CreateFileW( path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (overlapped ? FILE_FLAG_OVERLAPPED : 0), NULL );
+}
+
+static WCHAR *full_name( const WCHAR *dir, const WCHAR *name, size_t len )
+{
+    size_t dir_len = wcslen( dir );
+    WCHAR *ret = xalloc( (dir_len + len + 2) * sizeof(WCHAR) );
+
+    memcpy( ret, dir, dir_len * sizeof(WCHAR) );
+    if (dir_len && dir[dir_len - 1] != '\\') ret[dir_len++] = '\\';
+    memcpy( ret + dir_len, name, len * sizeof(WCHAR) );
+    ret[dir_len + len] = 0;
+    return ret;
+}
+
+/* the change records of a completed read, one call for each change (a rename's two records make one) */
+static void parse_changes( const DWORD *buffer, DWORD size,
+                           void (*report)( void *ctx, LONGLONG type, const WCHAR *name, const WCHAR *old_name ),
+                           void *ctx )
+{
+    const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)buffer;
+    WCHAR *name, *old_name = NULL;
+    LONGLONG type;
+
+    if (!size) return;
+    for (;;)
+    {
+        name = xalloc( fni->FileNameLength + sizeof(WCHAR) );
+        memcpy( name, fni->FileName, fni->FileNameLength );
+        name[fni->FileNameLength / sizeof(WCHAR)] = 0;
+        switch (fni->Action)
+        {
+        case FILE_ACTION_ADDED: type = 1; break;
+        case FILE_ACTION_REMOVED: type = 2; break;
+        case FILE_ACTION_MODIFIED: type = 4; break;
+        case FILE_ACTION_RENAMED_OLD_NAME: type = 0; old_name = name; break;
+        case FILE_ACTION_RENAMED_NEW_NAME: type = 8; break;
+        default: type = 0; break;
+        }
+        if (type) report( ctx, type, name, type == 8 ? old_name : NULL );
+        if (type) old_name = NULL;
+        if (!fni->NextEntryOffset) break;
+        fni = (const FILE_NOTIFY_INFORMATION *)((const char *)fni + fni->NextEntryOffset);
+    }
+}
+
+static void raise_change( void *ctx, LONGLONG type, const WCHAR *name, const WCHAR *old_name )
+{
+    static const WCHAR *events[] = { NULL, L"Created", L"Deleted", NULL, L"Changed", NULL, NULL, NULL, L"Renamed" };
+    struct value *watcher = ctx, *args;
+    const WCHAR *path = watcher_path( watcher );
+    unsigned int i, count;
+
+    if (!watcher_matches( watcher, name ) && !(old_name && watcher_matches( watcher, old_name ))) return;
+    args = new_object( old_name ? L"System.IO.RenamedEventArgs" : L"System.IO.FileSystemEventArgs" );
+    object_set( args, L"ChangeType", new_enum( find_enumeration( L"System.IO.WatcherChangeTypes" ), type ) );
+    object_set( args, L"FullPath", new_string( full_name( path, name, wcslen( name ) ) ) );
+    object_set( args, L"Name", new_string( name ) );
+    if (old_name)
+    {
+        object_set( args, L"OldFullPath", new_string( full_name( path, old_name, wcslen( old_name ) ) ) );
+        object_set( args, L"OldName", new_string( old_name ) );
+    }
+    for (i = 0; subscriptions && i < subscriptions->count; i++)
+    {
+        struct subscription *s = item( subscriptions, i )->obj->data;
+        if (s->source != watcher || !same( s->event_name, events[type] )) continue;
+        count = subscriptions->count;
+        raise_event( s, watcher, args );
+        if (subscriptions->count < count) i--;
+    }
+}
+
+static void poll_watchers(void)
+{
+    unsigned int i, j;
+    DWORD size;
+
+    for (i = 0; i < watch_count; i++) watches[i]->wanted = FALSE;
+    for (i = 0; subscriptions && i < subscriptions->count; i++)
+    {
+        struct subscription *s = item( subscriptions, i )->obj->data;
+        struct watch *w = NULL;
+
+        if (!s->source || !same( s->source->class_name, L"System.IO.FileSystemWatcher" ) ||
+            !one_of( s->event_name, L"Created|Changed|Deleted|Renamed" ))
+            continue;
+        for (j = 0; j < watch_count; j++) if (watches[j]->watcher == s->source) w = watches[j];
+        if (!w)
+        {
+            w = xalloc( sizeof(*w) );
+            memset( w, 0, sizeof(*w) );
+            w->watcher = s->source;
+            w->ov.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL );
+            watches = realloc( watches, (watch_count + 1) * sizeof(*watches) );
+            watches[watch_count++] = w;
+        }
+        w->wanted = TRUE;
+    }
+
+    for (i = 0; i < watch_count; i++)
+    {
+        struct watch *w = watches[i];
+        const WCHAR *path = watcher_path( w->watcher );
+        BOOL subtree = to_bool( object_get( w->watcher, L"IncludeSubdirectories" ) );
+        DWORD filter = to_int( object_get( w->watcher, L"NotifyFilter" ) );
+
+        if (!w->wanted || !to_bool( object_get( w->watcher, L"EnableRaisingEvents" ) ) ||
+            (w->dir && (wcscmp( w->path, path ) || w->subtree != subtree || w->filter != filter)))
+            stop_watch( w );
+        if (!w->wanted)
+        {
+            CloseHandle( w->ov.hEvent );
+            watches[i--] = watches[--watch_count];
+            continue;
+        }
+        if (!to_bool( object_get( w->watcher, L"EnableRaisingEvents" ) )) continue;
+        if (w->dir)
+        {
+            if (!HasOverlappedIoCompleted( &w->ov )) continue;
+            if (GetOverlappedResult( w->dir, &w->ov, &size, FALSE ))
+                parse_changes( w->buffer, size, raise_change, w->watcher );
+        }
+        else
+        {
+            if ((w->dir = open_watched_dir( path, TRUE )) == INVALID_HANDLE_VALUE)
+            {
+                w->dir = NULL;
+                continue;
+            }
+            w->path = xstrdup( path );
+            w->subtree = subtree;
+            w->filter = filter;
+        }
+        ResetEvent( w->ov.hEvent );
+        if (!ReadDirectoryChangesW( w->dir, w->buffer, sizeof(w->buffer), w->subtree, w->filter, NULL, &w->ov, NULL ))
+            stop_watch( w );
+    }
+}
+
+/* events of objects that came about in a call, for process_events() to raise */
+static struct value *queued_events;
+
+void queue_object_event( struct value *source, const WCHAR *event, struct value *args )
+{
+    struct value *e = new_object( L"System.EventArgs" );
+
+    object_set( e, L"Source", source );
+    object_set( e, L"Name", new_string( event ) );
+    object_set( e, L"Args", args );
+    if (!queued_events) queued_events = new_array();
+    array_add( queued_events, e );
+}
+
+static void raise_queued_events(void)
+{
+    struct value *queued = queued_events;
+    unsigned int i, j, count;
+
+    queued_events = NULL;
+    for (i = 0; queued && i < queued->count; i++)
+    {
+        struct value *e = item( queued, i ), *source = object_get( e, L"Source" );
+        const WCHAR *name = to_string( object_get( e, L"Name" ) );
+
+        for (j = 0; subscriptions && j < subscriptions->count; j++)
+        {
+            struct subscription *s = item( subscriptions, j )->obj->data;
+            if (s->source != source || !same( s->event_name, name )) continue;
+            count = subscriptions->count;
+            raise_event( s, source, object_get( e, L"Args" ) );
+            if (subscriptions->count < count) j--;
+        }
+    }
+}
+
 /* looks at the sources of the subscriptions; actions run here */
 void process_events(void)
 {
     unsigned int i;
 
-    if (!subscriptions || !subscriptions->count || in_action) return;
+    if (!subscriptions || !subscriptions->count) { queued_events = NULL; return; }  /* no one takes them */
+    if (in_action) return;
+    raise_queued_events();
+    poll_watchers();
     for (i = 0; i < subscriptions->count; i++)
     {
         struct subscription *s = item( subscriptions, i )->obj->data;
@@ -1003,6 +1231,13 @@ void cmd_register_object_event( struct call *c )
         known = TRUE;
     else if (source->type == V_OBJECT && same( source->class_name, L"System.Timers.Timer" ) &&
              one_of( event, L"Elapsed|Disposed" ))
+        known = TRUE;
+    else if (source->type == V_OBJECT && same( source->class_name, L"System.IO.FileSystemWatcher" ) &&
+             one_of( event, L"Created|Changed|Deleted|Renamed|Error|Disposed" ))
+        known = TRUE;
+    else if (source->type == V_OBJECT && same( source->class_name, L"System.Net.WebClient" ) &&
+             one_of( event, L"DownloadProgressChanged|DownloadFileCompleted|DownloadStringCompleted|"
+                            L"DownloadDataCompleted|UploadProgressChanged|UploadStringCompleted|Disposed" ))
         known = TRUE;
     else if (source->type == V_OBJECT && one_of( event, L"Disposed" )) known = TRUE;
     if (!known)
@@ -1181,6 +1416,109 @@ struct value *timer_method( struct value *obj, const WCHAR *name )
 {
     if (same( name, L"Start" )) { object_set( obj, L"Enabled", new_bool( TRUE ) ); obj->obj->num = 0; return &empty_value; }
     if (one_of( name, L"Stop|Close|Dispose" )) { object_set( obj, L"Enabled", new_bool( FALSE ) ); return &empty_value; }
+    return NULL;
+}
+
+static void check_watcher_path( const WCHAR *path )
+{
+    DWORD attr = GetFileAttributesW( path );
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        throw_method( L"System.ArgumentException", L"The directory name %s is invalid.", path );
+}
+
+/* a System.IO.FileSystemWatcher: new FileSystemWatcher( [path [, filter]] ) */
+struct value *new_watcher( struct value **args, unsigned int argc )
+{
+    struct value *v = new_object( L"System.IO.FileSystemWatcher" );
+    const WCHAR *path = argc ? to_string( args[0] ) : L"";
+
+    if (argc) check_watcher_path( path );
+    object_set( v, L"Path", new_string( path ) );
+    object_set( v, L"Filter", new_string( argc > 1 ? to_string( args[1] ) : L"*.*" ) );
+    object_set( v, L"NotifyFilter", new_enum( find_enumeration( L"System.IO.NotifyFilters" ), 1 | 2 | 16 ) );
+    object_set( v, L"IncludeSubdirectories", new_bool( FALSE ) );
+    object_set( v, L"EnableRaisingEvents", new_bool( FALSE ) );
+    object_set( v, L"InternalBufferSize", new_int( 8192 ) );
+    object_set( v, L"Site", null );
+    object_set( v, L"SynchronizingObject", null );
+    object_set( v, L"Container", null );
+    return v;
+}
+
+struct changed_result
+{
+    struct value *watcher;
+    LONGLONG types;
+    struct value *result;
+};
+
+static void take_change( void *ctx, LONGLONG type, const WCHAR *name, const WCHAR *old_name )
+{
+    struct changed_result *r = ctx;
+
+    if (r->result || !(type & r->types)) return;
+    if (!watcher_matches( r->watcher, name ) && !(old_name && watcher_matches( r->watcher, old_name ))) return;
+    r->result = new_object( L"System.IO.WaitForChangedResult" );
+    object_set( r->result, L"Name", new_string( name ) );
+    object_set( r->result, L"OldName", old_name ? new_string( old_name ) : null );
+    object_set( r->result, L"ChangeType", new_enum( find_enumeration( L"System.IO.WatcherChangeTypes" ), type ) );
+    object_set( r->result, L"TimedOut", new_bool( FALSE ) );
+}
+
+/* WaitForChanged( changeType [, timeout] ): the first change of those types, or a result that timed out */
+static struct value *wait_for_changed( struct value *obj, struct value **args, unsigned int argc )
+{
+    struct changed_result r = { obj };
+    DWORD timeout = INFINITE, start = GetTickCount(), size, buffer[16384], ret;
+    const WCHAR *path = watcher_path( obj );
+    OVERLAPPED ov = { 0 };
+    HANDLE dir;
+
+    r.types = argc ? convert_to( args[0], L"System.IO.WatcherChangeTypes" )->i : 15;
+    if (argc > 1 && to_int( args[1] ) >= 0) timeout = to_int( args[1] );
+    check_watcher_path( path );
+    if ((dir = open_watched_dir( path, TRUE )) == INVALID_HANDLE_VALUE)
+        throw_method( L"System.ArgumentException", L"The directory name %s is invalid.", path );
+    ov.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL );
+    while (!r.result)
+    {
+        DWORD elapsed = GetTickCount() - start;
+
+        if (timeout != INFINITE && elapsed >= timeout) break;
+        ResetEvent( ov.hEvent );
+        if (!ReadDirectoryChangesW( dir, buffer, sizeof(buffer), to_bool( object_get( obj, L"IncludeSubdirectories" ) ),
+                                    to_int( object_get( obj, L"NotifyFilter" ) ), NULL, &ov, NULL ))
+            break;
+        ret = WaitForSingleObject( ov.hEvent, timeout == INFINITE ? INFINITE : timeout - elapsed );
+        if (ret != WAIT_OBJECT_0)
+        {
+            CancelIoEx( dir, &ov );
+            GetOverlappedResult( dir, &ov, &size, TRUE );
+            break;
+        }
+        if (GetOverlappedResult( dir, &ov, &size, FALSE )) parse_changes( buffer, size, take_change, &r );
+    }
+    CloseHandle( ov.hEvent );
+    CloseHandle( dir );
+    if (!r.result)
+    {
+        r.result = new_object( L"System.IO.WaitForChangedResult" );
+        object_set( r.result, L"Name", null );
+        object_set( r.result, L"OldName", null );
+        object_set( r.result, L"ChangeType", new_enum( find_enumeration( L"System.IO.WatcherChangeTypes" ), 0 ) );
+        object_set( r.result, L"TimedOut", new_bool( TRUE ) );
+    }
+    return r.result;
+}
+
+struct value *watcher_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
+{
+    if (same( name, L"WaitForChanged" )) return wait_for_changed( obj, args, argc );
+    if (one_of( name, L"Dispose|EndInit|BeginInit" ))
+    {
+        if (same( name, L"Dispose" )) object_set( obj, L"EnableRaisingEvents", new_bool( FALSE ) );
+        return &empty_value;
+    }
     return NULL;
 }
 
