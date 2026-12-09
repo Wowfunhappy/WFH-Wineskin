@@ -417,6 +417,18 @@ struct shader_glsl_ctx_priv
      * its marker. */
     bool nvfp_query;
     unsigned int nvfp_query_loc, nvfp_query_marker;
+    /* WINESKIN: the comparison that the instruction just written stored in one component of a temporary
+     * register, which a branch on that component right after takes as its condition instead of the stored
+     * bits (shader_glsl_generate_condition()): NVIDIA's GLSL compiler makes faster loops of the comparison
+     * than of a test of the bits (~/WineskinTests/nexshader/psbench.c, 4-12 %), and the form doesn't meet its
+     * bug with conditions held in integer variables (shader_track_temp_types()). "set" marks the
+     * instruction being written as the one that stored it. */
+    struct
+    {
+        bool valid, set;
+        unsigned int reg, component;
+        char expr[400];
+    } last_cmp;
 };
 
 struct glsl_context_data
@@ -5513,6 +5525,38 @@ static void shader_glsl_binop(const struct wined3d_shader_instruction *ins)
     shader_addline(buffer, "%s %s %s);\n", src0_param.param_str, op, src1_param.param_str);
 }
 
+/* WINESKIN: see shader_glsl_ctx_priv.last_cmp. Only a component of a temporary register that the comparison's
+ * own operands don't read (the branch evaluates them again, after the store), without relative addressing or
+ * a modifier, and not in an OpenCL kernel. */
+static void shader_glsl_note_comparison(const struct wined3d_shader_instruction *ins, const char *src0,
+        const char *op, const char *src1)
+{
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    const struct wined3d_shader_dst_param *dst = &ins->dst[0];
+    unsigned int i, component;
+    int len;
+
+    if (priv->cl_key || dst->reg.type != WINED3DSPR_TEMP || dst->reg.idx[0].rel_addr || dst->modifiers
+            || dst->shift || ins->dst_count != 1)
+        return;
+    component = wined3d_log2i(dst->write_mask);
+    for (i = 0; i < ins->src_count; ++i)
+    {
+        /* An operand's component that goes into the written component is the one it reads. */
+        if (ins->src[i].reg.idx[0].rel_addr || ins->src[i].reg.idx[1].rel_addr
+                || (ins->src[i].reg.type == WINED3DSPR_TEMP && ins->src[i].reg.idx[0].offset == dst->reg.idx[0].offset
+                && ((ins->src[i].swizzle >> (2 * component)) & 3) == component))
+            return;
+    }
+    len = snprintf(priv->last_cmp.expr, sizeof(priv->last_cmp.expr), "(%s) %s %s", src0, op, src1);
+    if (len < 0 || len >= sizeof(priv->last_cmp.expr))
+        return;
+    priv->last_cmp.reg = dst->reg.idx[0].offset;
+    priv->last_cmp.component = component;
+    priv->last_cmp.valid = true;
+    priv->last_cmp.set = true;
+}
+
 static void shader_glsl_relop(const struct wined3d_shader_instruction *ins)
 {
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
@@ -5599,6 +5643,7 @@ static void shader_glsl_relop(const struct wined3d_shader_instruction *ins)
                 src0_param.param_str, op, src1_param.param_str); */
         shader_addline(buffer, "(%s%s) %s %s ? 0xffffffffu : 0u);\n",
                 src0_param.param_str, opaque, op, src1_param.param_str); /* WINESKIN */
+        shader_glsl_note_comparison(ins, src0_param.param_str, op, src1_param.param_str); /* WINESKIN */
     }
 }
 
@@ -7238,8 +7283,20 @@ static void shader_glsl_default(const struct wined3d_shader_instruction *ins)
 
 static void shader_glsl_generate_condition(const struct wined3d_shader_instruction *ins)
 {
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    const struct wined3d_shader_src_param *src = &ins->src[0];
     struct glsl_src_param src_param;
     const char *condition;
+
+    /* WINESKIN: see shader_glsl_ctx_priv.last_cmp. */
+    if (priv->last_cmp.valid && src->reg.type == WINED3DSPR_TEMP && !src->reg.idx[0].rel_addr
+            && src->reg.idx[0].offset == priv->last_cmp.reg && src->modifiers == WINED3DSPSM_NONE
+            && (src->swizzle & 3) == priv->last_cmp.component)
+    {
+        shader_addline(ins->ctx->buffer, "if (%s(%s))\n",
+                ins->flags == WINED3D_SHADER_CONDITIONAL_OP_NZ ? "" : "!", priv->last_cmp.expr);
+        return;
+    }
 
     condition = ins->flags == WINED3D_SHADER_CONDITIONAL_OP_NZ ? "bool" : "!bool";
     shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_0, &src_param);
@@ -19170,6 +19227,14 @@ static void shader_glsl_handle_instruction(const struct wined3d_shader_instructi
         hw_fct(ins);
 
     shader_glsl_add_instruction_modifiers(ins);
+    /* WINESKIN: see shader_glsl_ctx_priv.last_cmp; a comparison is the condition of the next instruction only. */
+    {
+        struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+
+        if (!priv->last_cmp.set)
+            priv->last_cmp.valid = false;
+        priv->last_cmp.set = false;
+    }
 
     /* WINESKIN: see shader_glsl_generate_hull_shader(). */
     {
