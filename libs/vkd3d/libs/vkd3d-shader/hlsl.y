@@ -6653,6 +6653,97 @@ static bool add_store_method_call(struct hlsl_ctx *ctx, struct hlsl_block *block
     return true;
 }
 
+/* The Interlocked*() methods of RWByteAddressBuffer: the operation on the 32-bit word at a byte address. */
+static bool add_interlocked_method_call(struct hlsl_ctx *ctx, struct hlsl_block *block, struct hlsl_ir_node *object,
+        const char *name, const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
+{
+    static const struct
+    {
+        const char *name;
+        enum hlsl_interlocked_op op;
+        unsigned int min_args, max_args; /* the output argument is the last */
+        bool compare;
+    }
+    ops[] =
+    {
+        {"InterlockedAdd",             HLSL_INTERLOCKED_ADD,      2, 3},
+        {"InterlockedAnd",             HLSL_INTERLOCKED_AND,      2, 3},
+        {"InterlockedCompareExchange", HLSL_INTERLOCKED_CMP_EXCH, 4, 4, true},
+        {"InterlockedCompareStore",    HLSL_INTERLOCKED_CMP_EXCH, 3, 3, true},
+        {"InterlockedExchange",        HLSL_INTERLOCKED_EXCH,     3, 3},
+        {"InterlockedMax",             HLSL_INTERLOCKED_MAX,      2, 3},
+        {"InterlockedMin",             HLSL_INTERLOCKED_MIN,      2, 3},
+        {"InterlockedOr",              HLSL_INTERLOCKED_OR,       2, 3},
+        {"InterlockedXor",             HLSL_INTERLOCKED_XOR,      2, 3},
+    };
+    struct hlsl_ir_node *offset, *cmp_value = NULL, *value, *orig_value = NULL, *interlocked;
+    struct hlsl_type *value_type, *ret_type = NULL;
+    struct hlsl_deref resource_deref;
+    unsigned int i, value_arg;
+
+    for (i = 0; i < ARRAY_SIZE(ops); ++i)
+    {
+        if (!strcmp(name, ops[i].name))
+            break;
+    }
+    VKD3D_ASSERT(i < ARRAY_SIZE(ops));
+
+    if (params->args_count < ops[i].min_args || params->args_count > ops[i].max_args)
+    {
+        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_WRONG_PARAMETER_COUNT,
+                "Wrong number of arguments to method '%s': expected %u.", name,
+                params->args_count < ops[i].min_args ? ops[i].min_args : ops[i].max_args);
+        return false;
+    }
+
+    if (hlsl_version_lt(ctx, 5, 0))
+        hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INCOMPATIBLE_PROFILE,
+                "Interlocked functions can only be used in shader model 5.0 or higher.");
+
+    value_arg = ops[i].compare ? 2 : 1;
+    /* InterlockedMax() and InterlockedMin() take int or uint values, and compare as signed for int;
+     * the others take uint. */
+    value_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT);
+    if ((ops[i].op == HLSL_INTERLOCKED_MAX || ops[i].op == HLSL_INTERLOCKED_MIN)
+            && params->args[value_arg]->data_type->class <= HLSL_CLASS_LAST_NUMERIC
+            && params->args[value_arg]->data_type->e.numeric.type != HLSL_TYPE_UINT
+            && params->args[value_arg]->data_type->e.numeric.type != HLSL_TYPE_BOOL)
+        value_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_INT);
+
+    if (!(offset = add_implicit_conversion(ctx, block, params->args[0],
+            hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT), loc)))
+        return false;
+    if (ops[i].compare && !(cmp_value = add_implicit_conversion(ctx, block, params->args[1], value_type, loc)))
+        return false;
+    if (!(value = add_implicit_conversion(ctx, block, params->args[value_arg], value_type, loc)))
+        return false;
+    if (params->args_count > value_arg + 1)
+    {
+        orig_value = params->args[value_arg + 1];
+        ret_type = hlsl_get_scalar_type(ctx, HLSL_TYPE_UINT);
+    }
+
+    if (!hlsl_deref_init_from_index_chain(&resource_deref, object, ctx))
+        return false;
+    interlocked = hlsl_new_interlocked(ctx, ops[i].op, ret_type, &resource_deref, offset, cmp_value, value, loc);
+    hlsl_deref_cleanup(&resource_deref);
+    if (!interlocked)
+        return false;
+    hlsl_block_add_instr(block, interlocked);
+
+    if (orig_value)
+    {
+        if (orig_value->data_type->modifiers & HLSL_MODIFIER_CONST)
+            hlsl_error(ctx, &orig_value->loc, VKD3D_SHADER_ERROR_HLSL_MODIFIES_CONST,
+                    "Output argument to '%s' is const.", name);
+        if (!add_assignment(ctx, block, orig_value, ASSIGN_OP_ASSIGN, interlocked, true))
+            return false;
+    }
+
+    add_void_expr(ctx, block, loc);
+    return true;
+}
+
 static bool add_so_append_method_call(struct hlsl_ctx *ctx, struct hlsl_block *block, struct hlsl_ir_node *object,
         const char *name, const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
@@ -6736,6 +6827,15 @@ texture_methods[] =
 
 static const struct method_function uav_methods[] =
 {
+    { "InterlockedAdd",             add_interlocked_method_call, "00000000000001" },
+    { "InterlockedAnd",             add_interlocked_method_call, "00000000000001" },
+    { "InterlockedCompareExchange", add_interlocked_method_call, "00000000000001" },
+    { "InterlockedCompareStore",    add_interlocked_method_call, "00000000000001" },
+    { "InterlockedExchange",        add_interlocked_method_call, "00000000000001" },
+    { "InterlockedMax",             add_interlocked_method_call, "00000000000001" },
+    { "InterlockedMin",             add_interlocked_method_call, "00000000000001" },
+    { "InterlockedOr",              add_interlocked_method_call, "00000000000001" },
+    { "InterlockedXor",             add_interlocked_method_call, "00000000000001" },
     { "Store",  add_store_method_call, "00000000000001" },
     { "Store2", add_store_method_call, "00000000000001" },
     { "Store3", add_store_method_call, "00000000000001" },
