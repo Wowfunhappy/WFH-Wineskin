@@ -27,6 +27,7 @@ enum macdrv_funcs
     unix_file_panel_poll,       /* WINESKIN */
     unix_file_panel_release,    /* WINESKIN */
     unix_system_icon,           /* WINESKIN: macdrv_system_icon */
+    unix_web_view,              /* WINESKIN: macdrv_web_view */
     unix_funcs_count
 };
 
@@ -68,6 +69,15 @@ struct file_panel_begin_params
     UINT32 filter_count;
     UINT32 filter_index;
     UINT64 panel;           /* out: the panel, for macdrv_file_panel_poll and _release */
+};
+
+/* WINESKIN: macdrv_web_view params (web_view.c); the same layout for 32-bit callers */
+struct web_view_params
+{
+    UINT32 hwnd;
+    UINT32 size;            /* of data */
+    UINT64 url;             /* a URL WebKit loads, or the Unix path of a file, UTF-8; or 0 */
+    UINT64 data;            /* or the page's HTML */
 };
 
 /* WINESKIN: macdrv_system_icon params (cocoa_system_icon.m); the same layout for 32-bit callers */

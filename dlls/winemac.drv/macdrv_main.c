@@ -631,6 +631,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     macdrv_file_panel_poll,     /* WINESKIN */
     macdrv_file_panel_release,  /* WINESKIN */
     macdrv_system_icon,         /* WINESKIN */
+    macdrv_web_view,            /* WINESKIN */
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
@@ -666,6 +667,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     macdrv_file_panel_poll,
     macdrv_file_panel_release,
     macdrv_system_icon,
+    macdrv_web_view,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );

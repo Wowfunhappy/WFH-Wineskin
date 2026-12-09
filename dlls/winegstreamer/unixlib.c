@@ -258,9 +258,18 @@ static ULONG popcount(ULONG val)
 #endif
 }
 
+/* WINESKIN: the variables GStreamer reads in gst_init(), which Wine sets for that call alone: another
+ * GStreamer in the process would read them too (the one a Mac's WebKit may carry, in winemac.drv's web
+ * view), and load Wine's plugins against its own libraries. */
+static const char *const wineskin_gstreamer_variables[] =
+{
+    "GST_DEBUG", "GST_DEBUG_NO_COLOR", "GST_PLUGIN_SYSTEM_PATH_1_0", "GST_REGISTRY_1_0",
+};
+
 /* WINESKIN: an engine that carries its own GStreamer runtime has it in lib/gstreamer-1.0, two levels
- * above this module (lib/wine/<arch>-unix). Unless the environment names them, GStreamer loads plugins
- * from there alone, and keeps its registry in the prefix, one file per architecture. */
+ * above this module (lib/wine/<arch>-unix), or in the folder WINESKIN_GST_PLUGIN_PATH names (a wrapper's
+ * launcher unpacks the engine's libraries there). Unless the environment names them, GStreamer loads
+ * plugins from there alone, and keeps its registry in the prefix, one file per architecture. */
 static void wineskin_set_gstreamer_paths(void)
 {
 #ifdef __x86_64__
@@ -272,10 +281,15 @@ static void wineskin_set_gstreamer_paths(void)
     const char *prefix;
     Dl_info info;
 
-    if (!dladdr(wineskin_set_gstreamer_paths, &info) || !info.dli_fname) return;
-    module_dir = g_path_get_dirname(info.dli_fname);
-    plugin_dir = g_build_filename(module_dir, "..", "..", "gstreamer-1.0", NULL);
-    g_free(module_dir);
+    if ((prefix = getenv("WINESKIN_GST_PLUGIN_PATH")) && *prefix)
+        plugin_dir = g_strdup(prefix);
+    else
+    {
+        if (!dladdr(wineskin_set_gstreamer_paths, &info) || !info.dli_fname) return;
+        module_dir = g_path_get_dirname(info.dli_fname);
+        plugin_dir = g_build_filename(module_dir, "..", "..", "gstreamer-1.0", NULL);
+        g_free(module_dir);
+    }
     if (!g_file_test(plugin_dir, G_FILE_TEST_IS_DIR))
     {
         g_free(plugin_dir);
@@ -304,6 +318,12 @@ NTSTATUS wg_init_gstreamer(void *arg)
     char **argv = args;
     GError *err;
     DWORD_PTR process_mask;
+    BOOL was_set[ARRAY_SIZE(wineskin_gstreamer_variables)]; /* WINESKIN */
+    BOOL ret; /* WINESKIN */
+    unsigned int i; /* WINESKIN */
+
+    for (i = 0; i < ARRAY_SIZE(wineskin_gstreamer_variables); i++) /* WINESKIN */
+        was_set[i] = getenv(wineskin_gstreamer_variables[i]) != NULL;
 
     if (params->trace_on)
         setenv("GST_DEBUG", "WINE:9,4", FALSE);
@@ -322,7 +342,10 @@ NTSTATUS wg_init_gstreamer(void *arg)
 
     wineskin_set_gstreamer_paths(); /* WINESKIN */
 
-    if (!gst_init_check(&argc, &argv, &err))
+    ret = gst_init_check(&argc, &argv, &err);
+    for (i = 0; i < ARRAY_SIZE(wineskin_gstreamer_variables); i++) /* WINESKIN */
+        if (!was_set[i]) unsetenv(wineskin_gstreamer_variables[i]);
+    if (!ret)
     {
         fprintf(stderr, "winegstreamer: failed to initialize GStreamer: %s\n", err->message);
         g_error_free(err);

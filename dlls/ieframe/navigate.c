@@ -26,10 +26,186 @@
 #include "mshtml.h"
 #include "perhist.h"
 #include "resource.h"
+#include "wine/wineskin_web_view.h" /* WINESKIN */
 
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ieframe);
+
+/* WINESKIN: the WebKit view of winemac.drv (include/wine/wineskin_web_view.h) shows a page no document
+ * object can be made for: the wrappers have no HTML engine of their own. The program gets no document
+ * for the page, and of the events of its loading only DownloadBegin and DownloadComplete. */
+static wineskin_web_view_func get_web_view_func(void)
+{
+    static wineskin_web_view_func func;
+    static LONG looked;
+    HMODULE module;
+
+    if (ReadAcquire(&looked)) return func;
+    if (!(module = GetModuleHandleW(L"winemac.drv")))
+    {
+        ReleaseDC(0, GetDC(0)); /* loads the display driver */
+        module = GetModuleHandleW(L"winemac.drv");
+    }
+    if (module) func = (wineskin_web_view_func)GetProcAddress(module, "wineskin_web_view");
+    WriteRelease(&looked, 1);
+    return func;
+}
+
+/* An about: page as mshtml makes it: the text after "about:", unescaped, in an HTML element; nothing for
+ * about:blank. */
+static BYTE *read_about_page(const WCHAR *url, ULONG *size)
+{
+    WCHAR *page;
+
+    *size = (lstrlenW(L"\xfeff<HTML></HTML>") + lstrlenW(url + 6)) * sizeof(WCHAR);
+    if (!(page = malloc(*size + sizeof(WCHAR)))) return NULL;
+    lstrcpyW(page, L"\xfeff<HTML>");
+    if (wcsicmp(url + 6, L"blank"))
+    {
+        lstrcatW(page, url + 6);
+        UrlUnescapeW(page, NULL, NULL, URL_UNESCAPE_INPLACE);
+    }
+    lstrcatW(page, L"</HTML>");
+    *size = lstrlenW(page) * sizeof(WCHAR);
+    return (BYTE *)page;
+}
+
+static HRSRC find_page_resource(HMODULE module, const WCHAR *name, const WCHAR *type)
+{
+    HRSRC src;
+
+    if (type) return FindResourceW(module, name, type);
+    if ((src = FindResourceW(module, name, MAKEINTRESOURCEW(RT_HTML)))) return src;
+    return FindResourceW(module, name, MAKEINTRESOURCEW(2110 /* RT_FILE */));
+}
+
+/* A res: page, res://<module>[/<type>]/<name>, as mshtml finds it: of type RT_HTML or RT_FILE (2110) when
+ * the URL names no type; the name or type may be a number. */
+static BYTE *read_res_page(const WCHAR *url, ULONG *size)
+{
+    WCHAR *copy, *module_name, *type, *name, *end;
+    BYTE *data = NULL;
+    HMODULE module;
+    HRSRC src;
+    DWORD len = lstrlenW(url) + 1, id;
+
+    if (!(copy = malloc(len * sizeof(WCHAR)))) return NULL;
+    lstrcpyW(copy, url);
+    UrlUnescapeW(copy, NULL, NULL, URL_UNESCAPE_INPLACE);
+    module_name = copy + 6;
+    if (!(type = wcschr(module_name, '/'))) goto done;
+    *type++ = 0;
+    if ((name = wcschr(type, '/')))
+    {
+        *name++ = 0;
+        id = wcstoul(type, &end, 10);
+        if (!*end) type = MAKEINTRESOURCEW(id);
+    }
+    else
+    {
+        name = type;
+        type = NULL;
+    }
+    if ((end = wcschr(name, '?'))) *end = 0;
+    if (*name && (end = wcschr(name + 1, '#'))) *end = 0;
+
+    if (!(module = LoadLibraryExW(module_name, NULL, LOAD_LIBRARY_AS_DATAFILE))) goto done;
+    if (!(src = find_page_resource(module, name, type)))
+    {
+        id = wcstoul(name, &end, 10);
+        if (*name && !*end) src = find_page_resource(module, MAKEINTRESOURCEW(id), type);
+    }
+    if (src && (data = malloc(max(1, SizeofResource(module, src)))))
+    {
+        *size = SizeofResource(module, src);
+        memcpy(data, LoadResource(module, src), *size);
+    }
+    FreeLibrary(module);
+done:
+    free(copy);
+    return data;
+}
+
+/* What urlmon reads at a URL. */
+static BYTE *read_url(const WCHAR *url, ULONG *size)
+{
+    IStream *stream;
+    BYTE *data = NULL, *new_data;
+    ULONG read;
+    HRESULT hres;
+
+    *size = 0;
+    if (FAILED(URLOpenBlockingStreamW(NULL, url, &stream, 0, NULL))) return NULL;
+    for (;;)
+    {
+        if (!(new_data = realloc(data, *size + 65536))) break;
+        data = new_data;
+        hres = IStream_Read(stream, data + *size, 65536, &read);
+        *size += read;
+        if (FAILED(hres) || !read) break;
+    }
+    IStream_Release(stream);
+    return data;
+}
+
+/* The page at This->url: WebKit loads http, https and file URLs itself, and is given the contents of
+ * others. mshtml has the about: and res: protocols, and the view reads those pages as it does. */
+static BOOL show_web_view(DocHost *This)
+{
+    struct wineskin_web_view view = { This->hwnd };
+    wineskin_web_view_func func;
+    WCHAR scheme[16];
+    BYTE *data = NULL;
+    ULONG size = 0;
+    HRESULT hres;
+
+    if (!This->hwnd || !This->url || !(func = get_web_view_func())) return FALSE;
+    if (FAILED(CoInternetParseUrl(This->url, PARSE_SCHEMA, 0, scheme, ARRAY_SIZE(scheme), NULL, 0))) return FALSE;
+
+    if (!wcsicmp(scheme, L"http") || !wcsicmp(scheme, L"https") || !wcsicmp(scheme, L"file"))
+        view.url = This->url;
+    else
+    {
+        if (!wcsicmp(scheme, L"about")) data = read_about_page(This->url, &size);
+        else if (!wcsicmp(scheme, L"res")) data = read_res_page(This->url, &size);
+        else data = read_url(This->url, &size);
+        if (!data) return FALSE;
+        view.data = data;
+        view.size = size;
+    }
+
+    TRACE("showing %s in WebKit\n", debugstr_w(This->url));
+    hres = func(&view);
+    free(data);
+    if (FAILED(hres))
+    {
+        WARN("WebKit view failed: %08lx\n", hres);
+        return FALSE;
+    }
+    This->web_view = This->web_view_bind = TRUE;
+    return TRUE;
+}
+
+/* mshtml's own protocols, which urlmon has no handler for while mshtml is off. */
+static BOOL is_mshtml_protocol(const WCHAR *url)
+{
+    WCHAR scheme[16];
+
+    return url && SUCCEEDED(CoInternetParseUrl(url, PARSE_SCHEMA, 0, scheme, ARRAY_SIZE(scheme), NULL, 0)) &&
+           (!wcsicmp(scheme, L"about") || !wcsicmp(scheme, L"res"));
+}
+
+/* A document object shows the page instead. */
+void hide_web_view(DocHost *This)
+{
+    struct wineskin_web_view view = { This->hwnd };
+    wineskin_web_view_func func;
+
+    if (!This->web_view) return;
+    This->web_view = FALSE;
+    if (This->hwnd && (func = get_web_view_func())) func(&view);
+}
 
 static const WCHAR emptyW[] = {0};
 
@@ -406,7 +582,10 @@ static HRESULT WINAPI BindStatusCallback_OnStopBinding(IBindStatusCallback *ifac
 
     if(!This->doc_host->olecmd)
         notify_download_state(This->doc_host, FALSE);
-    if(FAILED(hresult))
+    /* WINESKIN: no object could be made for the page, or it is one of mshtml's (mshtml is off in the
+     * wrappers): the WebKit view shows it */
+    if(FAILED(hresult) && !((hresult == REGDB_E_CLASSNOTREG || hresult == INET_E_CANNOT_INSTANTIATE_OBJECT
+                             || is_mshtml_protocol(This->doc_host->url)) && show_web_view(This->doc_host)))
         handle_navigation_error(This->doc_host, hresult, This->url, NULL);
 
     IOleClientSite_Release(&This->doc_host->IOleClientSite_iface);
@@ -756,11 +935,14 @@ static HRESULT bind_to_object(DocHost *This, IMoniker *mon, LPCWSTR url, IBindCt
     IBindCtx_RegisterObjectParam(bindctx, (LPOLESTR)SZ_HTML_CLIENTSITE_OBJECTPARAM,
                                  (IUnknown*)&This->IOleClientSite_iface);
 
+    This->web_view_bind = FALSE; /* WINESKIN */
     hres = IMoniker_BindToObject(mon, bindctx, NULL, &IID_IUnknown, (void**)&unk);
     if(SUCCEEDED(hres)) {
         hres = S_OK;
         if(unk)
             IUnknown_Release(unk);
+    }else if(This->web_view_bind) { /* WINESKIN: BindStatusCallback_OnStopBinding() showed it */
+        hres = S_OK;
     }else if(try_application_url(url)) {
         hres = S_OK;
     }else {

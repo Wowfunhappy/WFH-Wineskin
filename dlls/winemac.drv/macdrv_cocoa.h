@@ -600,6 +600,12 @@ extern void macdrv_dispose_view(WineContentView *view);
 extern void macdrv_set_view_frame(WineContentView *view, CGRect rect);
 extern void macdrv_set_view_superview(WineContentView *view, WineContentView *parent, WineWindow *window, WineContentView *prev, WineContentView *next);
 extern void macdrv_set_view_hidden(WineContentView *view, bool hidden);
+
+/* WINESKIN: cocoa_web_view.m */
+typedef struct __macdrv_webkit_view *macdrv_webkit_view;
+extern macdrv_webkit_view macdrv_create_web_view(WineContentView *parent);
+extern void macdrv_web_view_load(macdrv_webkit_view web_view, const char *url, const void *data, size_t size);
+extern void macdrv_dispose_web_view(macdrv_webkit_view web_view);
 extern void macdrv_add_view_opengl_context(WineContentView *view, WineOpenGLContext *context);
 /* WINESKIN: see -[WineContentView wine_attachPendingGLContexts]. */
 extern void macdrv_attach_pending_view_opengl_context(WineContentView *view, WineOpenGLContext *context);

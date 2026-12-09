@@ -345,6 +345,8 @@ HRESULT dochost_object_available(DocHost *This, IUnknown *doc)
     IOleObject *oleobj;
     HRESULT hres;
 
+    hide_web_view(This); /* WINESKIN */
+
     IUnknown_AddRef(doc);
     This->document = doc;
 
@@ -665,6 +667,7 @@ void release_dochost_client(DocHost *This)
     if(This->hwnd) {
         DestroyWindow(This->hwnd);
         This->hwnd = NULL;
+        This->web_view = FALSE; /* WINESKIN: the view goes with the window */
     }
 
     if(This->hostui) {

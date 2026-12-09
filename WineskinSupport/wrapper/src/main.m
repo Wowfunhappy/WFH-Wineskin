@@ -273,7 +273,7 @@ unsigned ZSTD_isError(size_t code);
    "packed files" (WineskinSupport/scripts/pack-engine.py: a 96-byte header, then a Zstandard frame):
    dyld can't read them. Before Wine starts, they are unpacked into a folder that all wrappers with the
    same libraries share, ~/Library/Caches/Wineskin/Libraries/<hash of their names and contents>, and
-   DYLD_FALLBACK_LIBRARY_PATH and GStreamer's plugin path name it. A file missing there, or of the wrong
+   DYLD_FALLBACK_LIBRARY_PATH and WINESKIN_GST_PLUGIN_PATH (winegstreamer's plugin folder) name it. A file missing there, or of the wrong
    size, is unpacked again; every file's access time is set, so that the cache's pruning (prune_unpacked_files()
    in server/main.c) leaves what a running wrapper may still load. Returns nil when the engine's libraries
    are not packed or can't be unpacked. */
@@ -484,7 +484,7 @@ static NSString *UnpackedLibraries(NSString *lib)
     if (unpacked)
     {
         env[@"DYLD_FALLBACK_LIBRARY_PATH"] = [NSString stringWithFormat:@"%@:%@:/usr/lib", unpacked, lib];
-        env[@"GST_PLUGIN_SYSTEM_PATH_1_0"] = [unpacked stringByAppendingPathComponent:@"gstreamer-1.0"];
+        env[@"WINESKIN_GST_PLUGIN_PATH"] = [unpacked stringByAppendingPathComponent:@"gstreamer-1.0"];
     }
     /* The wrapper is offline-first: Mono ships in the engine, and Gecko is off, so Wine never offers to
        download either. winemenubuilder is off: a wrapper exports no menu entries or file associations

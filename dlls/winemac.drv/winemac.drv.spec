@@ -2,3 +2,5 @@
 @ cdecl wineskin_file_panel(ptr)
 # WINESKIN: the Mac's alert icons for Windows' stock icons (include/wine/wineskin_system_icon.h)
 @ cdecl wineskin_system_icon(long long long ptr)
+# WINESKIN: a WebKit view for the WebBrowser control (include/wine/wineskin_web_view.h)
+@ cdecl wineskin_web_view(ptr)

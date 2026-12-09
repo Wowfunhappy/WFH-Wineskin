@@ -290,6 +290,9 @@ W32KAPI void client_surface_release( struct client_surface *surface );
 W32KAPI void client_surface_present( struct client_surface *surface );
 W32KAPI void update_client_surfaces( HWND hwnd );
 W32KAPI void detach_client_surfaces( HWND hwnd );
+/* WINESKIN: a driver's own surface (winemac.drv's WebKit view, include/wine/wineskin_web_view.h) follows its
+ * window's geometry while it is used */
+W32KAPI void use_window_client_surface( struct client_surface *surface, BOOL use );
 
 static inline const char *debugstr_client_surface( struct client_surface *surface )
 {

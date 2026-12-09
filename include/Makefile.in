@@ -1,8 +1,10 @@
 # WINESKIN: wine/wineskin_file_panel.h is the native file panel interface of winemac.drv.
 # WINESKIN: wine/wineskin_system_icon.h is winemac.drv's interface for the Mac's alert icons.
+# WINESKIN: wine/wineskin_web_view.h is winemac.drv's WebKit view for the WebBrowser control.
 SOURCES = \
 	wine/wineskin_file_panel.h \
 	wine/wineskin_system_icon.h \
+	wine/wineskin_web_view.h \
 	accctrl.h \
 	access.idl \
 	aclapi.h \

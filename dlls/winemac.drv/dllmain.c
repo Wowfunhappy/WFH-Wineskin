@@ -29,9 +29,11 @@
 #include "ntgdi.h"
 #include "macdrv_res.h"
 #include "shellapi.h"
+#include "shlwapi.h"
 #include "unixlib.h"
 #include "wine/debug.h"
 #include "wine/wineskin_file_panel.h" /* WINESKIN */
+#include "wine/wineskin_web_view.h" /* WINESKIN */
 
 extern NTSTATUS WINAPI macdrv_toolkit_menu(void *arg, ULONG size); /* WINESKIN: toolkit_menu.c */
 
@@ -478,6 +480,41 @@ BOOL CDECL wineskin_system_icon(UINT id, UINT width, UINT height, DWORD *bits)
 {
     struct system_icon_params params = { id, width, height, 0, (UINT_PTR)bits };
     return !MACDRV_CALL(system_icon, &params);
+}
+
+/***********************************************************************
+ *              wineskin_web_view   (MACDRV.@)
+ *
+ * WINESKIN: a WebKit view for the WebBrowser control (include/wine/wineskin_web_view.h). A file
+ * URL is passed on as the Unix path of its file, which cocoa_web_view.m makes a URL of again.
+ */
+HRESULT CDECL wineskin_web_view(const struct wineskin_web_view *view)
+{
+    struct web_view_params params = { HandleToUlong(view->hwnd), view->size, 0, (UINT_PTR)view->data };
+    char *url = NULL;
+    NTSTATUS status;
+
+    if (view->url && UrlIsFileUrlW(view->url))
+    {
+        WCHAR path[MAX_PATH];
+        DWORD len = ARRAY_SIZE(path);
+
+        if (FAILED(PathCreateFromUrlW(view->url, path, &len, 0)) || !(url = wine_get_unix_file_name(path)))
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    else if (view->url)
+    {
+        int len = WideCharToMultiByte(CP_UTF8, 0, view->url, -1, NULL, 0, NULL, NULL);
+
+        if (!(url = HeapAlloc(GetProcessHeap(), 0, len))) return E_OUTOFMEMORY;
+        WideCharToMultiByte(CP_UTF8, 0, view->url, -1, url, len, NULL, NULL);
+    }
+    else if (!view->data) params.size = 0;
+
+    params.url = (UINT_PTR)url;
+    status = MACDRV_CALL(web_view, &params);
+    HeapFree(GetProcessHeap(), 0, url);
+    return status ? HRESULT_FROM_NT(status) : S_OK;
 }
 
 /* WINESKIN: the native file panel (include/wine/wineskin_file_panel.h) */
