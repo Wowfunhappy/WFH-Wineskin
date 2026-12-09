@@ -309,6 +309,7 @@ extern NTSTATUS macdrv_file_panel_poll(void *arg);
 extern NTSTATUS macdrv_file_panel_release(void *arg);
 extern NTSTATUS macdrv_system_icon(void *arg); /* WINESKIN */
 extern NTSTATUS macdrv_web_view(void *arg); /* WINESKIN */
+extern NTSTATUS macdrv_web_view_state(void *arg); /* WINESKIN */
 
 /* menu.c (WINESKIN) */
 extern void macdrv_sync_window_menu(struct macdrv_win_data *data);

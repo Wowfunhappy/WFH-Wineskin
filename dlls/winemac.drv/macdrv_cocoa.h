@@ -603,9 +603,17 @@ extern void macdrv_set_view_hidden(WineContentView *view, bool hidden);
 
 /* WINESKIN: cocoa_web_view.m */
 typedef struct __macdrv_webkit_view *macdrv_webkit_view;
-extern macdrv_webkit_view macdrv_create_web_view(WineContentView *parent);
-extern void macdrv_web_view_load(macdrv_webkit_view web_view, const char *url, const void *data, size_t size);
+/* a view's load state, as enum wineskin_web_view_load has it */
+#define MACDRV_WEB_VIEW_LOADING 1
+#define MACDRV_WEB_VIEW_LOADED  2
+#define MACDRV_WEB_VIEW_FAILED  3
+extern macdrv_webkit_view macdrv_create_web_view(WineContentView *parent, volatile int *load_state);
+extern int macdrv_web_view_load(macdrv_webkit_view web_view, const char *url, const void *data, size_t size,
+                                int number);
 extern void macdrv_dispose_web_view(macdrv_webkit_view web_view);
+#ifdef __OBJC__
+extern int macdrv_responder_in_web_view(id responder);
+#endif
 extern void macdrv_add_view_opengl_context(WineContentView *view, WineOpenGLContext *context);
 /* WINESKIN: see -[WineContentView wine_attachPendingGLContexts]. */
 extern void macdrv_attach_pending_view_opengl_context(WineContentView *view, WineOpenGLContext *context);

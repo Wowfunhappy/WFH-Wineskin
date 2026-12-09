@@ -2872,7 +2872,17 @@ static BOOL wineskin_layer_views(void)
            views.  We want to bypass that feature, so directly route key-down
            events to -keyDown:. */
         if (type == NSEventTypeKeyDown)
-            [[self firstResponder] keyDown:event];
+        {
+            id responder = [self firstResponder];
+
+            keyDownReachedWindow = NO;
+            [responder keyDown:event];
+            /* WINESKIN: a WebKit view (cocoa_web_view.m) passes on the keys a page has no use for, but keeps
+               Escape (cancelOperation:): Wine gets it too, as the program's dialog does on Windows */
+            if (!keyDownReachedWindow && event.keyCode == kVK_Escape && ![event isARepeat] && responder != self &&
+                macdrv_responder_in_web_view(responder))
+                [self postKeyEvent:event];
+        }
         else
         {
             if (!draggingPhase && maximized && ![self isMovable] &&
@@ -3193,6 +3203,7 @@ static BOOL wineskin_layer_views(void)
      */
     - (void) keyDown:(NSEvent *)theEvent
     {
+        keyDownReachedWindow = YES;
         if ([theEvent isARepeat])
         {
             if (!allowKeyRepeats)

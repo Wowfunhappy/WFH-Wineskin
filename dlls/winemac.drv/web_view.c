@@ -29,6 +29,7 @@
 #include "config.h"
 
 #include "macdrv.h"
+#include "wine/wineskin_web_view.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
@@ -38,8 +39,15 @@ struct web_view_surface
     struct client_surface client;
     WineContentView      *cocoa_view;
     macdrv_webkit_view    web_view;     /* NULL while the window shows no page */
+    volatile int          load_state;   /* of its page: an enum wineskin_web_view_load in two bits, which
+                                           cocoa_web_view.m sets, with the number of the load above them */
+    int                   load_number;  /* of the current load */
     struct list           entry;        /* in web_views, or in detached_web_views */
 };
+
+C_ASSERT( MACDRV_WEB_VIEW_LOADING == WINESKIN_WEB_VIEW_LOADING );
+C_ASSERT( MACDRV_WEB_VIEW_LOADED == WINESKIN_WEB_VIEW_LOADED );
+C_ASSERT( MACDRV_WEB_VIEW_FAILED == WINESKIN_WEB_VIEW_FAILED );
 
 /* The views of windows that are there, and the surfaces of windows that went, each with the reference
  * macdrv_web_view() took when it made it. win32u calls the surfaces' functions with its own lock held,
@@ -167,7 +175,7 @@ NTSTATUS macdrv_web_view(void *arg)
 
     if (show && !found->web_view && found->cocoa_view)
     {
-        web_view = macdrv_create_web_view(found->cocoa_view);
+        web_view = macdrv_create_web_view(found->cocoa_view, &found->load_state);
         pthread_mutex_lock(&web_views_lock);
         found->web_view = web_view;
         pthread_mutex_unlock(&web_views_lock);
@@ -178,13 +186,20 @@ NTSTATUS macdrv_web_view(void *arg)
     if (show)
     {
         if ((web_view = found->web_view))
-            macdrv_web_view_load(web_view, (const char *)(UINT_PTR)params->url,
-                                 (const void *)(UINT_PTR)params->data, params->size);
+        {
+            int number = found->load_number = (found->load_number + 1) & 0x1fffffff;
+
+            found->load_state = (number << 2) | WINESKIN_WEB_VIEW_LOADING;
+            if (!macdrv_web_view_load(web_view, (const char *)(UINT_PTR)params->url,
+                                      (const void *)(UINT_PTR)params->data, params->size, number))
+                found->load_state = (number << 2) | WINESKIN_WEB_VIEW_FAILED;
+        }
     }
     else
     {
         old_web_view = found->web_view;
         found->web_view = NULL;
+        found->load_state = WINESKIN_WEB_VIEW_NONE;
     }
     if (found->cocoa_view)
         macdrv_set_view_hidden(found->cocoa_view, !found->web_view || !visible);
@@ -194,4 +209,33 @@ NTSTATUS macdrv_web_view(void *arg)
     client_surface_release(&found->client);
 
     return !show || web_view ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+
+/***********************************************************************
+ *              macdrv_web_view_state
+ *
+ * How the page shown in a window's WebKit view has loaded.
+ */
+NTSTATUS macdrv_web_view_state(void *arg)
+{
+    struct web_view_state_params *params = arg;
+    HWND hwnd = UlongToHandle(params->hwnd);
+    struct web_view_surface *surface;
+
+    params->state = WINESKIN_WEB_VIEW_NONE;
+    pthread_mutex_lock(&web_views_lock);
+    LIST_FOR_EACH_ENTRY(surface, &web_views, struct web_view_surface, entry)
+    {
+        if (surface->client.hwnd != hwnd) continue;
+        if (surface->web_view)
+        {
+            int state = surface->load_state;
+            /* an end reported for an earlier load: the current one is still loading */
+            params->state = (state >> 2) == surface->load_number ? state & 3 : WINESKIN_WEB_VIEW_LOADING;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&web_views_lock);
+    return STATUS_SUCCESS;
 }

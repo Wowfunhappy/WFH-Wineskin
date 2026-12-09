@@ -27,6 +27,7 @@
 #include "initguid.h"
 
 #include "wine/debug.h"
+#include "wine/wineskin_web_view.h" /* WINESKIN */
 
 WINE_DEFAULT_DEBUG_CHANNEL(ieframe);
 
@@ -400,6 +401,29 @@ static LRESULT resize_document(DocHost *This, LONG width, LONG height)
     return 0;
 }
 
+/* WINESKIN: the page in the WebKit view (navigate.c) has loaded, as a document object's would: its
+ * navigation completes (NavigateComplete2, DocumentComplete, ReadyState). A page that failed to load
+ * is a navigation error, whose error page the view then shows, and the navigation completes with it. */
+static void web_view_load_timer(DocHost *This)
+{
+    UINT state = web_view_load_state(This);
+
+    if (state == WINESKIN_WEB_VIEW_LOADING) return;
+    KillTimer(This->hwnd, WEB_VIEW_LOAD_TIMER);
+    if (state == WINESKIN_WEB_VIEW_NONE) return;
+    /* the program's event handlers may release the control */
+    This->container_vtbl->addref(This);
+    if (state == WINESKIN_WEB_VIEW_FAILED)
+    {
+        BSTR url = SysAllocString(This->url);
+        handle_navigation_error(This, INET_E_RESOURCE_NOT_FOUND, url, NULL);
+        SysFreeString(url);
+        state = web_view_load_state(This);
+    }
+    if (state != WINESKIN_WEB_VIEW_LOADING) update_ready_state(This, READYSTATE_COMPLETE);
+    This->container_vtbl->release(This);
+}
+
 static LRESULT WINAPI doc_view_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     DocHost *This;
@@ -414,6 +438,12 @@ static LRESULT WINAPI doc_view_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     switch(msg) {
     case WM_SIZE:
         return resize_document(This, LOWORD(lParam), HIWORD(lParam));
+    case WM_TIMER: /* WINESKIN */
+        if(wParam == WEB_VIEW_LOAD_TIMER && This) {
+            web_view_load_timer(This);
+            return 0;
+        }
+        break;
     }
 
     return DefWindowProcW(hwnd, msg, wParam, lParam);

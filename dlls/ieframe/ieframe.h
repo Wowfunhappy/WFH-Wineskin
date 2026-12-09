@@ -292,6 +292,9 @@ void handle_navigation_error(DocHost*,HRESULT,BSTR,IHTMLWindow2*);
 const WCHAR *error_url_frag(const WCHAR*);
 HRESULT dochost_object_available(DocHost*,IUnknown*);
 void hide_web_view(DocHost*); /* WINESKIN */
+/* WINESKIN: the timer of the DocHost window that watches the WebKit view's page load (navigate.c) */
+#define WEB_VIEW_LOAD_TIMER 0x5745
+UINT web_view_load_state(DocHost*); /* WINESKIN */
 void set_doc_state(DocHost*,READYSTATE);
 void activate_document(DocHost*);
 void deactivate_document(DocHost*);

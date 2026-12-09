@@ -4,3 +4,4 @@
 @ cdecl wineskin_system_icon(long long long ptr)
 # WINESKIN: a WebKit view for the WebBrowser control (include/wine/wineskin_web_view.h)
 @ cdecl wineskin_web_view(ptr)
+@ cdecl wineskin_web_view_state(long)

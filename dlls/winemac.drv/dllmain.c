@@ -517,6 +517,19 @@ HRESULT CDECL wineskin_web_view(const struct wineskin_web_view *view)
     return status ? HRESULT_FROM_NT(status) : S_OK;
 }
 
+/***********************************************************************
+ *              wineskin_web_view_state   (MACDRV.@)
+ *
+ * WINESKIN: how the page shown in a window's WebKit view has loaded (enum wineskin_web_view_load).
+ */
+UINT CDECL wineskin_web_view_state(HWND hwnd)
+{
+    struct web_view_state_params params = { HandleToUlong(hwnd) };
+
+    if (MACDRV_CALL(web_view_state, &params)) return WINESKIN_WEB_VIEW_NONE;
+    return params.state;
+}
+
 /* WINESKIN: the native file panel (include/wine/wineskin_file_panel.h) */
 
 /***********************************************************************

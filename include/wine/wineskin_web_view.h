@@ -36,4 +36,15 @@ struct wineskin_web_view
 /* Called on the thread of the window. Returns S_OK when the view shows the page, and a failure when it can't. */
 typedef HRESULT (CDECL *wineskin_web_view_func)(const struct wineskin_web_view *view);
 
+/* how the page a window's view was last given has loaded: WINESKIN_WEB_VIEW_NONE when the window shows no page */
+enum wineskin_web_view_load
+{
+    WINESKIN_WEB_VIEW_NONE,
+    WINESKIN_WEB_VIEW_LOADING,
+    WINESKIN_WEB_VIEW_LOADED,
+    WINESKIN_WEB_VIEW_FAILED,
+};
+
+typedef UINT (CDECL *wineskin_web_view_state_func)(HWND hwnd);
+
 #endif /* __WINE_WINESKIN_WEB_VIEW_H */

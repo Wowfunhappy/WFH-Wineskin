@@ -28,6 +28,7 @@ enum macdrv_funcs
     unix_file_panel_release,    /* WINESKIN */
     unix_system_icon,           /* WINESKIN: macdrv_system_icon */
     unix_web_view,              /* WINESKIN: macdrv_web_view */
+    unix_web_view_state,        /* WINESKIN: macdrv_web_view_state */
     unix_funcs_count
 };
 
@@ -78,6 +79,13 @@ struct web_view_params
     UINT32 size;            /* of data */
     UINT64 url;             /* a URL WebKit loads, or the Unix path of a file, UTF-8; or 0 */
     UINT64 data;            /* or the page's HTML */
+};
+
+/* WINESKIN: macdrv_web_view_state params (web_view.c); the same layout for 32-bit callers */
+struct web_view_state_params
+{
+    UINT32 hwnd;
+    UINT32 state;           /* out: an enum wineskin_web_view_load */
 };
 
 /* WINESKIN: macdrv_system_icon params (cocoa_system_icon.m); the same layout for 32-bit callers */

@@ -78,6 +78,7 @@
     NSTimeInterval lastDockIconSnapshot;
 
     BOOL allowKeyRepeats;
+    BOOL keyDownReachedWindow; /* WINESKIN: the key-down being sent came to -keyDown: (see -sendEvent:) */
 
     BOOL ignore_windowDeminiaturize;
     BOOL ignore_windowResize;

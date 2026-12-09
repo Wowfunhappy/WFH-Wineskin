@@ -52,6 +52,19 @@ static wineskin_web_view_func get_web_view_func(void)
     return func;
 }
 
+/* How the page in the view has loaded (enum wineskin_web_view_load): the DocHost window's timer looks
+ * while it loads, and the navigation completes when it has (dochost.c). */
+UINT web_view_load_state(DocHost *This)
+{
+    static wineskin_web_view_state_func func;
+    HMODULE module;
+
+    if (!This->web_view || !This->hwnd) return WINESKIN_WEB_VIEW_NONE;
+    if (!func && (module = GetModuleHandleW(L"winemac.drv")))
+        func = (wineskin_web_view_state_func)GetProcAddress(module, "wineskin_web_view_state");
+    return func ? func(This->hwnd) : WINESKIN_WEB_VIEW_NONE;
+}
+
 /* An about: page as mshtml makes it: the text after "about:", unescaped, in an HTML element; nothing for
  * about:blank. */
 static BYTE *read_about_page(const WCHAR *url, ULONG *size)
@@ -96,6 +109,12 @@ static BYTE *read_res_page(const WCHAR *url, ULONG *size)
     module_name = copy + 6;
     if (!(type = wcschr(module_name, '/'))) goto done;
     *type++ = 0;
+    /* the query and the fragment (an error page's is the URL that failed, slashes and all) go first; a '#'
+     * that starts a part of the path is a resource number's */
+    for (end = type; *end; end++)
+    {
+        if (*end == '?' || (*end == '#' && end > type && end[-1] != '/')) { *end = 0; break; }
+    }
     if ((name = wcschr(type, '/')))
     {
         *name++ = 0;
@@ -107,8 +126,6 @@ static BYTE *read_res_page(const WCHAR *url, ULONG *size)
         name = type;
         type = NULL;
     }
-    if ((end = wcschr(name, '?'))) *end = 0;
-    if (*name && (end = wcschr(name + 1, '#'))) *end = 0;
 
     if (!(module = LoadLibraryExW(module_name, NULL, LOAD_LIBRARY_AS_DATAFILE))) goto done;
     if (!(src = find_page_resource(module, name, type)))
@@ -149,9 +166,10 @@ static BYTE *read_url(const WCHAR *url, ULONG *size)
     return data;
 }
 
-/* The page at This->url: WebKit loads http, https and file URLs itself, and is given the contents of
- * others. mshtml has the about: and res: protocols, and the view reads those pages as it does. */
-static BOOL show_web_view(DocHost *This)
+/* A page, of This->url or the error page of its navigation: WebKit loads http, https and file URLs
+ * itself, and is given the contents of others. mshtml has the about: and res: protocols, and the view
+ * reads those pages as it does. */
+static BOOL show_web_view_page(DocHost *This, const WCHAR *page)
 {
     struct wineskin_web_view view = { This->hwnd };
     wineskin_web_view_func func;
@@ -160,22 +178,22 @@ static BOOL show_web_view(DocHost *This)
     ULONG size = 0;
     HRESULT hres;
 
-    if (!This->hwnd || !This->url || !(func = get_web_view_func())) return FALSE;
-    if (FAILED(CoInternetParseUrl(This->url, PARSE_SCHEMA, 0, scheme, ARRAY_SIZE(scheme), NULL, 0))) return FALSE;
+    if (!This->hwnd || !page || !(func = get_web_view_func())) return FALSE;
+    if (FAILED(CoInternetParseUrl(page, PARSE_SCHEMA, 0, scheme, ARRAY_SIZE(scheme), NULL, 0))) return FALSE;
 
     if (!wcsicmp(scheme, L"http") || !wcsicmp(scheme, L"https") || !wcsicmp(scheme, L"file"))
-        view.url = This->url;
+        view.url = page;
     else
     {
-        if (!wcsicmp(scheme, L"about")) data = read_about_page(This->url, &size);
-        else if (!wcsicmp(scheme, L"res")) data = read_res_page(This->url, &size);
-        else data = read_url(This->url, &size);
+        if (!wcsicmp(scheme, L"about")) data = read_about_page(page, &size);
+        else if (!wcsicmp(scheme, L"res")) data = read_res_page(page, &size);
+        else data = read_url(page, &size);
         if (!data) return FALSE;
         view.data = data;
         view.size = size;
     }
 
-    TRACE("showing %s in WebKit\n", debugstr_w(This->url));
+    TRACE("showing %s in WebKit\n", debugstr_w(page));
     hres = func(&view);
     free(data);
     if (FAILED(hres))
@@ -184,7 +202,13 @@ static BOOL show_web_view(DocHost *This)
         return FALSE;
     }
     This->web_view = This->web_view_bind = TRUE;
+    SetTimer(This->hwnd, WEB_VIEW_LOAD_TIMER, 50, NULL);
     return TRUE;
+}
+
+static BOOL show_web_view(DocHost *This)
+{
+    return show_web_view_page(This, This->url);
 }
 
 /* mshtml's own protocols, which urlmon has no handler for while mshtml is off. */
@@ -204,6 +228,7 @@ void hide_web_view(DocHost *This)
 
     if (!This->web_view) return;
     This->web_view = FALSE;
+    if (This->hwnd) KillTimer(This->hwnd, WEB_VIEW_LOAD_TIMER);
     if (This->hwnd && (func = get_web_view_func())) func(&view);
 }
 
@@ -541,7 +566,7 @@ void handle_navigation_error(DocHost* doc_host, HRESULT status_code, BSTR url, I
                 }
             }
         }
-        if(SUCCEEDED(hres)) {
+        {
             /* Error page navigation URL is a local resource (varies on native, also depending on error),
              * with the fragment being the original URL of the page that failed to load. We add a query
              * with the error code so the generic error page can display the actual error code there. */
@@ -560,10 +585,14 @@ void handle_navigation_error(DocHost* doc_host, HRESULT status_code, BSTR url, I
             nav_url = SysAllocStringLen(NULL, len);
             if(nav_url) {
                 swprintf(nav_url, len + 1, L"res://%s\\shdoclc.dll/%s#%s", sysdirbuf, buf, url);
-                IHTMLPrivateWindow_SuperNavigate(priv_window, nav_url, NULL, NULL, NULL, NULL, NULL, 2);
+                if(SUCCEEDED(hres))
+                    IHTMLPrivateWindow_SuperNavigate(priv_window, nav_url, NULL, NULL, NULL, NULL, NULL, 2);
+                else if(!win2) /* WINESKIN: with no document, the page shows in the WebKit view */
+                    show_web_view_page(doc_host, nav_url);
                 SysFreeString(nav_url);
             }
-            IHTMLPrivateWindow_Release(priv_window);
+            if(SUCCEEDED(hres))
+                IHTMLPrivateWindow_Release(priv_window);
         }
     }
 }
