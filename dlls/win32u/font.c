@@ -3937,6 +3937,10 @@ static DWORD font_GetFontData( PHYSDEV dev, DWORD table, DWORD offset, void *buf
         dev = GET_NEXT_PHYSDEV( dev, pGetFontData );
         return dev->funcs->pGetFontData( dev, table, offset, buf, size );
     }
+    /* WINESKIN: a raster font has no font data, as on Windows, though it is an sfnt of bitmaps only (Apple Color
+     * Emoji, GB18030 Bitmap): programs take a font whose tables they can read for one with outlines (Qt reads its
+     * outline metrics, which it has none of) */
+    if (!physdev->font->scalable) return GDI_ERROR;
     return font_funcs->get_font_data( physdev->font, table, offset, buf, size );
 }
 
