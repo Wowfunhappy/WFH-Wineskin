@@ -1668,9 +1668,9 @@ static void cl_flush_for_texture(struct wined3d_context_gl *context_gl, const st
  * GPU taking turns). A kernel built for it (wined3d_cl_kernel_key.indirect) reads the counts
  * itself and runs every thread group in however many work groups it is launched with, so the
  * number launched only sets how parallel the dispatch is: twice the total a read-back last saw
- * for the shader, between 16 and 4096. A shader's dispatch reads the counts back, as a direct
- * dispatch, the first time and every CL_INDIRECT_REFRESH dispatches after that, and whenever
- * the kernel is not there to run. A thread group split into several work groups (shader_cl_split_groups())
+ * for the shader, and enough for 16384 threads, between 16 and 4096. A shader's dispatch reads
+ * the counts back, as a direct dispatch, the first time and every CL_INDIRECT_REFRESH dispatches
+ * after that, and whenever the kernel is not there to run. A thread group split into several work groups (shader_cl_split_groups())
  * is that many units to the kernel, and its launch is a row of work groups too. A shader keeps its
  * entry until 256 other shaders have been dispatched indirectly since its last dispatch: Nex Machina
  * dispatches 31 shaders indirectly a frame, and with 16 entries nearly every dispatch read back. */
@@ -1803,10 +1803,13 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
         seen = cl_indirect_slot(shader);
         if (!read_back && cl_batch_enabled() && cl_indirect_seen[seen].age < CL_INDIRECT_REFRESH)
         {
-            unsigned int launch = 16;
+            unsigned int launch = 16, threads = group_size->x * group_size->y * group_size->z;
 
             ++cl_indirect_seen[seen].age;
-            while (launch < 4096 && launch < 2 * cl_indirect_seen[seen].total)
+            /* At least enough work groups to fill the GPU, 16384 threads: the counts grow between read-backs
+             * (a launch of 1,024 threads for a Nex Machina shader of 64-thread groups takes 3.7 ms), and a work
+             * group past the last thread group ends at once. */
+            while (launch < 4096 && (launch < 2 * cl_indirect_seen[seen].total || launch * threads < 16384))
                 launch *= 2;
             counts[0] = launch;
             counts[1] = counts[2] = 1;
