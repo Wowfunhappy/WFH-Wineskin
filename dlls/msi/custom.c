@@ -481,6 +481,12 @@ static UINT custom_proc_wrapper( MsiCustomActionEntryPoint entry, MSIHANDLE hins
 }
 #endif
 
+static BOOL is_script_type( INT type )
+{
+    type &= msidbCustomActionTypeJScript | msidbCustomActionTypeVBScript;
+    return type == msidbCustomActionTypeJScript || type == msidbCustomActionTypeVBScript;
+}
+
 UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
 {
     MsiCustomActionEntryPoint fn;
@@ -528,6 +534,21 @@ UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
         midl_user_free( dll );
         midl_user_free( proc );
         return ERROR_INSTALL_FAILURE;
+    }
+
+    if (is_script_type( type ))
+    {
+        /* the script's text is in place of the dll name, its function (or "" for none) in place of the proc */
+        WCHAR *function = strdupAtoW( proc );
+
+        handle_msi_break( action );
+        r = call_script( hPackage, type, dll, function, action );
+        free( function );
+        midl_user_free( action );
+        midl_user_free( dll );
+        midl_user_free( proc );
+        MsiCloseAllHandles();
+        return r;
     }
 
     hModule = LoadLibraryW( dll );
@@ -760,11 +781,38 @@ static BOOL get_binary_type( const WCHAR *name, DWORD *type )
     }
 }
 
+static BOOL start_rpc_server( MSIPACKAGE *package )
+{
+    WCHAR endpoint[12];
+    RPC_STATUS status;
+
+    if (package->rpc_server_started) return TRUE;
+
+    swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
+    status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
+        endpoint, NULL);
+    if (status != RPC_S_OK)
+    {
+        ERR("RpcServerUseProtseqEp failed: %#lx\n", status);
+        return FALSE;
+    }
+
+    status = RpcServerRegisterIfEx(s_IWineMsiRemote_v0_0_s_ifspec, NULL, NULL,
+        RPC_IF_AUTOLISTEN, RPC_C_LISTEN_MAX_CALLS_DEFAULT, NULL);
+    if (status != RPC_S_OK)
+    {
+        ERR("RpcServerRegisterIfEx failed: %#lx\n", status);
+        return FALSE;
+    }
+
+    package->rpc_server_started = 1;
+    return TRUE;
+}
+
 static custom_action_info *do_msidbCustomActionTypeDll(
     MSIPACKAGE *package, INT type, LPCWSTR source, LPCWSTR target, LPCWSTR action )
 {
     custom_action_info *info;
-    RPC_STATUS status;
     BOOL ret;
 
     if (!(info = calloc( 1, sizeof(*info) ))) return NULL;
@@ -781,30 +829,10 @@ static custom_action_info *do_msidbCustomActionTypeDll(
     list_add_tail( &pending_custom_actions, &info->entry );
     LeaveCriticalSection( &custom_action_cs );
 
-    if (!package->rpc_server_started)
+    if (!start_rpc_server( package ))
     {
-        WCHAR endpoint[12];
-
-        swprintf(endpoint, ARRAY_SIZE(endpoint), L"msi%x", GetCurrentProcessId());
-        status = RpcServerUseProtseqEpW((WCHAR *)L"ncalrpc", RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
-            endpoint, NULL);
-        if (status != RPC_S_OK)
-        {
-            ERR("RpcServerUseProtseqEp failed: %#lx\n", status);
-            free_custom_action_data( info );
-            return NULL;
-        }
-
-        status = RpcServerRegisterIfEx(s_IWineMsiRemote_v0_0_s_ifspec, NULL, NULL,
-            RPC_IF_AUTOLISTEN, RPC_C_LISTEN_MAX_CALLS_DEFAULT, NULL);
-        if (status != RPC_S_OK)
-        {
-            ERR("RpcServerRegisterIfEx failed: %#lx\n", status);
-            free_custom_action_data( info );
-            return NULL;
-        }
-
-        info->package->rpc_server_started = 1;
+        free_custom_action_data( info );
+        return NULL;
     }
 
     ret = get_binary_type(source, &info->arch);
@@ -1221,7 +1249,7 @@ static custom_action_info *do_msidbCustomActionTypeScript(
 {
     custom_action_info *info;
 
-    info = malloc( sizeof *info );
+    info = calloc( 1, sizeof *info );
     if (!info)
         return NULL;
 
@@ -1237,7 +1265,25 @@ static custom_action_info *do_msidbCustomActionTypeScript(
     list_add_tail( &pending_custom_actions, &info->entry );
     LeaveCriticalSection( &custom_action_cs );
 
-    info->handle = CreateThread( NULL, 0, ScriptThread, &info->guid, 0, NULL );
+    /* As on Windows, a script runs as 64-bit code only when its type asks for it. One of another
+     * bitness than this process runs in the custom action server of its own. */
+    if ((type & msidbCustomActionType64BitScript) && (sizeof(void *) == 8 || is_wow64))
+        info->arch = SCS_64BIT_BINARY;
+    else
+        info->arch = SCS_32BIT_BINARY;
+
+    if (info->arch != (sizeof(void *) == 8 ? SCS_64BIT_BINARY : SCS_32BIT_BINARY))
+    {
+        if (!start_rpc_server( package ))
+        {
+            free_custom_action_data( info );
+            return NULL;
+        }
+        custom_start_server( package, info->arch );
+        info->handle = CreateThread( NULL, 0, custom_client_thread, info, 0, NULL );
+    }
+    else
+        info->handle = CreateThread( NULL, 0, ScriptThread, &info->guid, 0, NULL );
     if (!info->handle)
     {
         free_custom_action_data( info );
@@ -1646,7 +1692,7 @@ UINT __cdecl s_remote_GetActionInfo(const GUID *guid, WCHAR **name, int *type, W
     *type = info->type;
     *hinst = alloc_msihandle(&info->package->hdr);
     *dll = wcsdup(info->source);
-    *func = strdupWtoA(info->target);
+    *func = strdupWtoA(info->target ? info->target : L"");
 
     return ERROR_SUCCESS;
 }
