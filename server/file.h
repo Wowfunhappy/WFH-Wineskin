@@ -223,6 +223,7 @@ extern struct object *create_unix_device( struct object *root, struct unicode_st
 /* change notification functions */
 
 extern void do_change_notify( int unix_fd );
+extern void dir_flush_changes(void);
 extern void sigio_callback(void);
 extern struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode );
 extern struct dir *get_dir_obj( struct process *process, obj_handle_t handle, unsigned int access );

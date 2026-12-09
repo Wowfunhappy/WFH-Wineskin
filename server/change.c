@@ -39,6 +39,8 @@
 #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
 #include <string.h>
 #include <strings.h>
+#include <stdint.h>
+#include <sys/event.h>
 #include "fsevents_mac.h"
 #endif
 
@@ -105,11 +107,14 @@ struct dir
     char          *fsevents_path;    /* the directory's path, as the events give it */
     unsigned int   rename_cookie;    /* cookie of a FILE_ACTION_RENAMED_OLD_NAME awaiting its new name */
     struct list   *known;            /* the items known to exist, by name (hash buckets) */
+    int            vnode_unix_fd;    /* the directory's fd its kqueue vnode event is registered on, or -1 */
 #endif
 };
 
 #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
 static void free_known( struct dir *dir );
+static void unwatch_vnode( struct dir *dir );
+static void release_watch_fds(void);
 #endif
 static struct fd *dir_get_fd( struct object *obj );
 static struct security_descriptor *dir_get_sd( struct object *obj );
@@ -439,6 +444,7 @@ static void dir_destroy( struct object *obj )
         free_inode( dir->inode );
     }
 #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
+    unwatch_vnode( dir );
     if (dir->fsevents_stream) mac_fsevents_unwatch( dir->fsevents_stream );
     free( dir->fsevents_path );
     free_known( dir );
@@ -454,6 +460,9 @@ static void dir_destroy( struct object *obj )
         release_object( inotify_fd );
         inotify_fd = NULL;
     }
+#if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
+    if (list_empty( &change_list )) release_watch_fds();
+#endif
 }
 
 static struct list *dir_get_kernel_obj_list( struct object *obj )
@@ -1116,6 +1125,10 @@ static void dir_add_to_existing_notify( struct dir *dir )
     free( link );
 }
 
+void dir_flush_changes(void)
+{
+}
+
 #elif defined(__APPLE__)
 
 /* WINESKIN: macOS has no inotify; FSEvents (fsevents_mac.c) reports the changes. Each watched
@@ -1128,7 +1141,17 @@ static void dir_add_to_existing_notify( struct dir *dir )
  * appears is added, one that disappears is removed, one whose inode changed is replaced, one that
  * stays is modified if the flags say so. FSEvents gives a rename as its old name and then its new
  * one; the pair shares a cookie. When FSEvents dropped events, the directory's entries are compared
- * afresh. */
+ * afresh.
+ *
+ * FSEvents delivers an event about 12 ms after the change, and its flags are the history of the
+ * path (a file created where one of its name was renamed and removed shows all three), so neither
+ * tells the directory's own entries apart in time or kind. A kqueue vnode event on the directory
+ * (NOTE_WRITE) comes in the syscall that adds, removes or renames one of them, and the server makes
+ * most such changes itself (creating, renaming, deleting at the last close): the entries are then
+ * compared with what is known before the server replies (dir_flush_changes()), as Windows reports a
+ * change by the time the call that made it returns. The comparison pairs a name gone with one come
+ * of the same inode as a rename. FSEvents still reports modifications, and everything below the
+ * directory's own entries for a subtree watch. */
 
 #define FSEVENTS_HASH_SIZE 64
 
@@ -1137,11 +1160,15 @@ struct known_item
     struct list  entry;
     ino_t        ino;
     unsigned int scan;   /* the rescan that last saw the entry */
+    int          is_dir;
     size_t       len;
     char         name[1];
 };
 
 static struct fd *fsevents_fd;
+static int vnode_kqueue = -1;      /* the watched directories' vnode events */
+static struct fd *vnode_fd;
+static unsigned int vnode_watches;
 static int fsevents_next_id;
 static unsigned int fsevents_next_cookie;
 static unsigned int fsevents_scan;
@@ -1172,15 +1199,24 @@ static struct known_item *find_known( struct dir *dir, const char *name, size_t 
     return NULL;
 }
 
-static struct known_item *add_known( struct dir *dir, const char *name, size_t len, ino_t ino )
+static struct known_item *new_known( const char *name, size_t len, ino_t ino, int is_dir )
 {
     struct known_item *item;
 
     if (!(item = malloc( offsetof(struct known_item, name[len]) ))) return NULL;
     item->ino = ino;
     item->scan = fsevents_scan;
+    item->is_dir = is_dir;
     item->len = len;
     memcpy( item->name, name, len );
+    return item;
+}
+
+static struct known_item *add_known( struct dir *dir, const char *name, size_t len, ino_t ino, int is_dir )
+{
+    struct known_item *item;
+
+    if (!(item = new_known( name, len, ino, is_dir ))) return NULL;
     list_add_tail( known_bucket( dir, name, len ), &item->entry );
     return item;
 }
@@ -1240,14 +1276,24 @@ static unsigned int name_filter( int is_dir )
     return is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
 }
 
-/* compares the directory's entries with what is known of them, and reports the difference */
+static unsigned int new_cookie(void)
+{
+    if (!++fsevents_next_cookie) ++fsevents_next_cookie;
+    return fsevents_next_cookie;
+}
+
+/* compares the directory's entries with what is known of them, and reports the difference: a name
+ * gone and one come of the same inode are a rename, other names gone are removed (first, as a
+ * rename over an existing name removes it first on Windows), other names come are added */
 static void fsevents_rescan( struct dir *dir, int notify )
 {
-    struct known_item *item;
+    struct list appeared = LIST_INIT( appeared );
+    struct known_item *item, *found, *next;
     struct dirent *de;
     struct stat st;
     char path[PATH_MAX];
-    unsigned int i;
+    unsigned int i, pass, cookie;
+    int is_dir;
     size_t len;
     DIR *d;
 
@@ -1257,30 +1303,60 @@ static void fsevents_rescan( struct dir *dir, int notify )
     {
         if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
         len = strlen( de->d_name );
-        if ((item = find_known( dir, de->d_name, len )))
+        if ((item = find_known( dir, de->d_name, len )) && item->ino == de->d_ino)
         {
             item->scan = fsevents_scan;
             continue;
         }
-        if (!add_known( dir, de->d_name, len, de->d_ino ) || !notify) continue;
-        snprintf( path, sizeof(path), "%s/%s", dir->fsevents_path, de->d_name );
-        if (!lstat( path, &st ) && (dir->filter & (name_filter( S_ISDIR(st.st_mode) ) | FILE_NOTIFY_CHANGE_CREATION)))
-            fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, de->d_name, len );
+        /* a known name of another inode is a removal and an addition (or the new name of a rename) */
+        if (de->d_type == DT_UNKNOWN)
+        {
+            snprintf( path, sizeof(path), "%s/%s", dir->fsevents_path, de->d_name );
+            is_dir = !lstat( path, &st ) && S_ISDIR(st.st_mode);
+        }
+        else is_dir = de->d_type == DT_DIR;
+        if ((item = new_known( de->d_name, len, de->d_ino, is_dir ))) list_add_tail( &appeared, &item->entry );
     }
     closedir( d );
 
-    for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
+    for (pass = 0; pass < 2; pass++)
     {
-        /* remove_known() frees what is known below the item too, in this bucket as well: start the bucket over */
-    restart:
-        LIST_FOR_EACH_ENTRY( item, &dir->known[i], struct known_item, entry )
+        for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
         {
-            if (item->scan == fsevents_scan || memchr( item->name, '/', item->len )) continue;
-            if (notify && (dir->filter & (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME)))
-                fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, item->name, item->len );
-            remove_known( dir, item );
-            goto restart;
+            /* remove_known() frees what is known below the item too, in this bucket as well: start the bucket over */
+        restart:
+            LIST_FOR_EACH_ENTRY( item, &dir->known[i], struct known_item, entry )
+            {
+                if (item->scan == fsevents_scan || memchr( item->name, '/', item->len )) continue;
+                found = NULL;
+                LIST_FOR_EACH_ENTRY( next, &appeared, struct known_item, entry )
+                    if (next->ino == item->ino && next->scan == fsevents_scan) { found = next; break; }
+                if (!pass && found) continue;
+                if (notify && found)
+                {
+                    found->scan = 0;  /* its addition is the rename's new name */
+                    if (dir->filter & name_filter( found->is_dir ))
+                    {
+                        cookie = new_cookie();
+                        fsevents_change_notify( dir, FILE_ACTION_RENAMED_OLD_NAME, cookie, item->name, item->len );
+                        fsevents_change_notify( dir, FILE_ACTION_RENAMED_NEW_NAME, cookie, found->name, found->len );
+                    }
+                }
+                else if (notify && (dir->filter & name_filter( item->is_dir )))
+                    fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, item->name, item->len );
+                remove_known( dir, item );
+                goto restart;
+            }
         }
+    }
+
+    LIST_FOR_EACH_ENTRY_SAFE( item, next, &appeared, struct known_item, entry )
+    {
+        list_remove( &item->entry );
+        if (notify && item->scan && (dir->filter & (name_filter( item->is_dir ) | FILE_NOTIFY_CHANGE_CREATION)))
+            fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, item->name, item->len );
+        item->scan = fsevents_scan;
+        list_add_tail( known_bucket( dir, item->name, item->len ), &item->entry );
     }
 }
 
@@ -1326,15 +1402,21 @@ static void fsevents_dispatch( const struct mac_fsevent *event, const char *path
         modify_filter |= FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY;
     if (is_dir) modify_filter &= ~(FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
 
+    if (!memchr( relpath, '/', len ))
+    {
+        /* one of the directory's own entries: their names come from the comparison (see above); an
+           event that disagrees with what is known is about a change it hasn't seen */
+        if (exists != !!known || (known && known->ino != st.st_ino)) fsevents_rescan( dir, 1 );
+        else if (known && (modify_filter & dir->filter))
+            fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
+        return;
+    }
+
     if (!exists)
     {
+        /* an item below the directory's own entries that no event showed may still have existed */
         if (!known && !(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_REMOVED | MAC_FSEVENT_ITEM_RENAMED)))
             return;
-        /* An entry neither known nor there came and went before the event was read, or the event
-           is from before the watch: fseventsd numbers events as it reads them, so changes made just
-           before a stream starts still reach it. The two look the same; neither is reported. */
-        if (!known && !memchr( relpath, '/', len )) return;
-        /* an item below the directory's own entries that no event showed may still have existed */
         if (known) remove_known( dir, known );
         if (!(dir->filter & name_filter( is_dir ))) return;
         if (flags & MAC_FSEVENT_ITEM_RENAMED)
@@ -1364,8 +1446,8 @@ static void fsevents_dispatch( const struct mac_fsevent *event, const char *path
         return;
     }
 
-    add_known( dir, relpath, len, st.st_ino );
-    if (memchr( relpath, '/', len ) && !(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_RENAMED)))
+    add_known( dir, relpath, len, st.st_ino, is_dir );
+    if (!(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_RENAMED)))
     {
         /* first seen below the directory's own entries, but not new */
         if (modify_filter & dir->filter) fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
@@ -1431,6 +1513,86 @@ static const struct fd_ops fsevents_fd_ops =
     .poll_event      = fsevents_poll_event,
 };
 
+/* compares the entries of each watched directory a vnode event came for with what is known */
+void dir_flush_changes(void)
+{
+    static const struct timespec zero;
+    struct kevent events[16];
+    struct dir *dir;
+    int i, count;
+
+    if (!vnode_watches) return;
+    do
+    {
+        if ((count = kevent( vnode_kqueue, NULL, 0, events, ARRAY_SIZE(events), &zero )) <= 0) return;
+        for (i = 0; i < count; i++)
+        {
+            LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+            {
+                if (dir->vnode_unix_fd == -1 || dir->fsevents_id != (intptr_t)events[i].udata) continue;
+                if (dir->known) fsevents_rescan( dir, 1 );
+                break;
+            }
+        }
+    } while (count == ARRAY_SIZE(events));
+}
+
+static void vnode_poll_event( struct fd *fd, int event )
+{
+    dir_flush_changes();
+}
+
+static const struct fd_ops vnode_fd_ops =
+{
+    .get_poll_events = fsevents_get_poll_events,
+    .poll_event      = vnode_poll_event,
+};
+
+static void watch_vnode( struct dir *dir )
+{
+    struct kevent ev;
+    int unix_fd;
+
+    if (!vnode_fd || (unix_fd = get_unix_fd( dir->fd )) == -1) return;
+    EV_SET( &ev, unix_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, (void *)(intptr_t)dir->fsevents_id );
+    if (kevent( vnode_kqueue, &ev, 1, NULL, 0, NULL ) == -1) return;
+    dir->vnode_unix_fd = unix_fd;
+    vnode_watches++;
+}
+
+static void unwatch_vnode( struct dir *dir )
+{
+    unsigned int error = get_error();
+    struct kevent ev;
+
+    if (dir->vnode_unix_fd == -1) return;
+    /* an unmount closed the fd, and its event with it: the number may be another fd's by now */
+    if (get_unix_fd( dir->fd ) == dir->vnode_unix_fd)
+    {
+        EV_SET( &ev, dir->vnode_unix_fd, EVFILT_VNODE, EV_DELETE, 0, 0, NULL );
+        kevent( vnode_kqueue, &ev, 1, NULL, 0, NULL );
+    }
+    set_error( error );  /* get_unix_fd() of a closed fd sets one; this may run inside another request */
+    dir->vnode_unix_fd = -1;
+    vnode_watches--;
+}
+
+/* with no directory watched, the fds that report changes go, as the inotify fd does */
+static void release_watch_fds(void)
+{
+    if (vnode_fd)
+    {
+        release_object( vnode_fd );  /* closes the queue */
+        vnode_fd = NULL;
+        vnode_kqueue = -1;
+    }
+    if (fsevents_fd)
+    {
+        release_object( fsevents_fd );  /* the pipe's read end stays open in fsevents_mac.c */
+        fsevents_fd = NULL;
+    }
+}
+
 static int init_inotify( void )
 {
     int unix_fd;
@@ -1439,6 +1601,13 @@ static int init_inotify( void )
     if ((unix_fd = mac_fsevents_init()) == -1) return 0;
     if (!(fsevents_fd = create_anonymous_fd( &fsevents_fd_ops, dup( unix_fd ), NULL, 0 ))) return 0;
     set_fd_events( fsevents_fd, POLLIN );
+    if (!vnode_fd && (unix_fd = kqueue()) != -1)
+    {
+        fcntl( unix_fd, F_SETFD, FD_CLOEXEC );
+        vnode_kqueue = unix_fd;
+        if ((vnode_fd = create_anonymous_fd( &vnode_fd_ops, unix_fd, NULL, 0 ))) set_fd_events( vnode_fd, POLLIN );
+        else vnode_kqueue = -1;
+    }
     return 1;
 }
 
@@ -1463,7 +1632,8 @@ static int inotify_adjust_changes( struct dir *dir )
     }
     for (i = 0; i < FSEVENTS_HASH_SIZE; i++) list_init( &dir->known[i] );
     dir->fsevents_path = path;
-    /* the stream first: an item made between the two is then both known and reported */
+    /* the stream and the vnode event first: an item made between them and the comparison is then both
+       known and reported */
     if (!(dir->fsevents_stream = mac_fsevents_watch( path, dir->fsevents_id )))
     {
         free_known( dir );
@@ -1471,6 +1641,7 @@ static int inotify_adjust_changes( struct dir *dir )
         dir->fsevents_path = NULL;
         return 0;
     }
+    watch_vnode( dir );
     fsevents_rescan( dir, 0 );
     return 1;
 }
@@ -1487,9 +1658,14 @@ static void dir_add_to_existing_notify( struct dir *dir )
     dir->fsevents_id = 0;
     dir->rename_cookie = 0;
     dir->known = NULL;
+    dir->vnode_unix_fd = -1;
 }
 
 #else
+
+void dir_flush_changes(void)
+{
+}
 
 static int init_inotify( void )
 {

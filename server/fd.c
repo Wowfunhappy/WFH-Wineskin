@@ -622,7 +622,9 @@ static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
             close( kqueue_fd );
             kqueue_fd = -1;
         }
-        else perror( "kevent" );  /* should not happen */
+        /* WINESKIN: a kqueue (change.c's vnode events) has no write filter, and its read filter is set all
+           the same */
+        else if (errno != EPERM || (events & POLLOUT)) perror( "kevent" );  /* should not happen */
     }
 }
 
@@ -1053,6 +1055,7 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     {
         if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
+        dir_flush_changes();
     }
 }
 
@@ -1922,6 +1925,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
                 goto error;
             }
         }
+        else dir_flush_changes();
         flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
     }
 
@@ -1956,6 +1960,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     fd->unix_name = NULL;
     fstat( fd->unix_fd, &st );
     *mode = st.st_mode;
+    if (flags & O_CREAT) dir_flush_changes();
 
     /* only bother with an inode for normal files and directories */
     if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
@@ -2440,6 +2445,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
             free( reparse_name );
             return;
         }
+        dir_flush_changes();
         free( fd->unix_name );
         fd->closed->unix_name = fd->unix_name = reparse_name;
     }
@@ -2537,6 +2543,7 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
         free( base_name );
         return;
     }
+    dir_flush_changes();
 
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = base_name;
@@ -2929,6 +2936,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     {
         if (link( fd->unix_name, name ))
             file_set_error();
+        dir_flush_changes();
         free( name );
         return;
     }
@@ -2957,6 +2965,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
 #ifdef __APPLE__
 renamed:
 #endif
+    dir_flush_changes();
 
     if (is_file_executable( fd->unix_name ) != is_file_executable( name ) && !fstat( fd->unix_fd, &st ))
     {
@@ -2978,6 +2987,7 @@ renamed:
     return;
 
 failed:
+    dir_flush_changes();  /* a name it replaced may be gone */
     free( name );
 }
 
