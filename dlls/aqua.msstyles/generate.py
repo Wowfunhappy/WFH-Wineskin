@@ -604,17 +604,18 @@ def gen_listbox():
 
 # --- combo box drop-down button ---------------------------------------------
 
-def gen_combo_button():
+def gen_combo_button(left=False):
     w, h = 15, 17
 
-    # CBXS_NORMAL, CBXS_HOT, CBXS_PRESSED, CBXS_DISABLED
+    # CBXS_NORMAL, CBXS_HOT, CBXS_PRESSED, CBXS_DISABLED. The divider is on the side facing the text: the
+    # left for a button at the right end of the field, the right for one at its left end (right-to-left).
     def draw(cv, i):
         fill = LIGHT_PRESSED if i == 2 else LIGHT
         if i == 3:
             fill = fade(LIGHT, 0.5)
-        cv.fill(rect(1, 0, w - 1, h), sub_range(fill, 0.1, 1.0))
+        cv.fill(rect(0 if left else 1, 0, w - 1, h), sub_range(fill, 0.1, 1.0))
         line = stops((0, C(152)), (1, C(179))) if i != 3 else stops((0, C(206)), (1, C(214)))
-        cv.fill(rect(0, 0, 1, h), line)
+        cv.fill(rect(w - 1 if left else 0, 0, 1, h), line)
     return frames_of(w, h, 4, draw)
 
 
@@ -1208,18 +1209,24 @@ def build_ini(color_name):
                 'ImageCount = 6',
                 'ImageLayout = Vertical',
                 comment='ComboBox')
-    ini.section('ComboBox.DropDownButton',
-                'BgType = ImageFile',
-                'SizingType = Stretch',
-                'SizingMargins = 2, 2, 3, 3',
-                'ContentMargins = 0, 0, 0, 0',
-                'ImageFile = aqua_combobox_button.bmp',
-                'ImageCount = 4',
-                'ImageLayout = Vertical',
-                'GlyphType = ImageGlyph',
-                'GlyphTransparent = True',
-                'ImageSelectType = Dpi',
-                dpi_files('aqua_combobox_glyph'))
+    # DropDownButtonRight and DropDownButtonLeft are the button of a combo box whose frame a program draws
+    # itself (Qt's Vista style, for an editable combo box, with the Edit class's frame); without them uxtheme
+    # takes the class part's image, a blank text field, for the button.
+    for part, image in (('DropDownButton', 'aqua_combobox_button.bmp'),
+                        ('DropDownButtonRight', 'aqua_combobox_button.bmp'),
+                        ('DropDownButtonLeft', 'aqua_combobox_button_left.bmp')):
+        ini.section('ComboBox.' + part,
+                    'BgType = ImageFile',
+                    'SizingType = Stretch',
+                    'SizingMargins = 2, 2, 3, 3',
+                    'ContentMargins = 0, 0, 0, 0',
+                    'ImageFile = ' + image,
+                    'ImageCount = 4',
+                    'ImageLayout = Vertical',
+                    'GlyphType = ImageGlyph',
+                    'GlyphTransparent = True',
+                    'ImageSelectType = Dpi',
+                    dpi_files('aqua_combobox_glyph'))
     ini.section('ComboBox.CueBanner', 'TextColor = 160 160 160')
 
     # Edit
@@ -1565,6 +1572,7 @@ def generate_bitmaps():
     emit('aqua_edit.bmp', gen_edit())
     emit('aqua_listbox.bmp', gen_listbox())
     emit('aqua_combobox_button.bmp', gen_combo_button())
+    emit('aqua_combobox_button_left.bmp', gen_combo_button(left=True))
     emit('aqua_header_item.bmp', gen_header_item())
     track = gen_progress_track()
     emit('aqua_progress_track.bmp', track)
