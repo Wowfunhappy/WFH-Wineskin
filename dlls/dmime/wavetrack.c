@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <math.h>
 #include "dmime_private.h"
 #include "dmusic_wave.h"
 
@@ -31,6 +32,17 @@ struct wave_part {
     struct list entry;
     DMUS_IO_WAVE_PART_HEADER header;
     struct list items;
+    /* WINESKIN: the variation the part played last (-1 before its first), and those played since the row began
+     * (DMUS_VARIATIONT_RANDOM_ROW); see wave_track_InitPlay() */
+    int last_variation;
+    DWORD row;
+};
+
+/* WINESKIN: a play of the track: the variation each part plays, in the order of the parts; -1 plays every item */
+struct wave_track_state
+{
+    unsigned int count;
+    int variations[];
 };
 
 /* WINESKIN: a wave of the track downloaded to a port, counted once for each download of the track that has it there */
@@ -261,20 +273,110 @@ static HRESULT WINAPI wave_track_Init(IDirectMusicTrack8 *iface, IDirectMusicSeg
     return S_OK;
 }
 
+/* WINESKIN: the variation a part plays next, of those its mask enables (bits 0-31), by its variation mode
+ * (the DMUS_VARIATIONT_TYPES of its flags) and what it played before. */
+static int wave_part_next_variation(struct wave_part *part)
+{
+    DWORD enabled = part->header.dwVariations, choices;
+    unsigned int count = 0, i, pick;
+    int last = part->last_variation, v;
+
+    for (i = 0; i < 32; ++i)
+        if (enabled & (1u << i)) ++count;
+    if (!count) return -1;
+
+    switch (part->header.dwFlags & 0xf)
+    {
+        case DMUS_VARIATIONT_RANDOM_START:
+            if (last < 0) break; /* the first is random */
+            /* fall through */
+        case DMUS_VARIATIONT_SEQUENTIAL:
+            for (i = 1; i <= 32; ++i)
+            {
+                v = (last + i) & 31;
+                if (enabled & (1u << v)) return part->last_variation = v;
+            }
+            return -1;
+        case DMUS_VARIATIONT_NO_REPEAT:
+            if (count > 1 && last >= 0) enabled &= ~(1u << last);
+            break;
+        case DMUS_VARIATIONT_RANDOM_ROW:
+            if (!(enabled & ~part->row)) part->row = 0;
+            enabled &= ~part->row;
+            break;
+        default: /* DMUS_VARIATIONT_RANDOM */
+            break;
+    }
+
+    choices = enabled;
+    for (count = 0, i = 0; i < 32; ++i)
+        if (choices & (1u << i)) ++count;
+    pick = rand() % count;
+    for (i = 0; i < 32; ++i)
+    {
+        if (!(choices & (1u << i))) continue;
+        if (!pick--) break;
+    }
+    part->row |= 1u << i;
+    return part->last_variation = i;
+}
+
+/* WINESKIN: each play chooses a variation for every part; parts locked to the same part (dwLockToPart, not 0)
+ * play the variation the first of them chose. */
 static HRESULT WINAPI wave_track_InitPlay(IDirectMusicTrack8 *iface,
         IDirectMusicSegmentState *pSegmentState, IDirectMusicPerformance *pPerformance,
         void **ppStateData, DWORD dwVirtualTrack8ID, DWORD dwFlags)
 {
     struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
-    FIXME("(%p, %p, %p, %p, %ld, %ld): stub\n", This, pSegmentState, pPerformance, ppStateData,
+    struct wave_part *part, *other;
+    struct wave_track_state *state;
+    unsigned int count = 0, i, j;
+
+    TRACE("(%p, %p, %p, %p, %ld, %ld)\n", This, pSegmentState, pPerformance, ppStateData,
             dwVirtualTrack8ID, dwFlags);
+
+    if (This->header.dwFlags & DMUS_WAVETRACKF_SYNC_VAR)
+        FIXME("Variations synchronised with a pattern track are chosen on their own.\n");
+
+    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry) ++count;
+    if (!(state = calloc(1, offsetof(struct wave_track_state, variations[count])))) return E_OUTOFMEMORY;
+    state->count = count;
+
+    EnterCriticalSection(&This->cs);
+    i = 0;
+    LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
+    {
+        state->variations[i] = -2;
+        if (part->header.dwLockToPart)
+        {
+            j = 0;
+            LIST_FOR_EACH_ENTRY(other, &This->parts, struct wave_part, entry)
+            {
+                if (j == i) break;
+                if (other->header.dwLockToPart == part->header.dwLockToPart)
+                {
+                    state->variations[i] = state->variations[j];
+                    break;
+                }
+                ++j;
+            }
+        }
+        if (state->variations[i] == -2) state->variations[i] = wave_part_next_variation(part);
+        TRACE("part %u (PChannel %lu) plays variation %d\n", i, part->header.dwPChannel, state->variations[i]);
+        ++i;
+    }
+    LeaveCriticalSection(&This->cs);
+
+    *ppStateData = state;
     return S_OK;
 }
 
 static HRESULT WINAPI wave_track_EndPlay(IDirectMusicTrack8 *iface, void *pStateData)
 {
     struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
-    FIXME("(%p, %p): stub\n", This, pStateData);
+
+    TRACE("(%p, %p)\n", This, pStateData);
+    free(pStateData); /* WINESKIN: see wave_track_InitPlay() */
     return S_OK;
 }
 
@@ -284,6 +386,8 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
 {
     static const DWORD handled_track_flags = DMUS_TRACKF_START | DMUS_TRACKF_SEEK | DMUS_TRACKF_DIRTY | DMUS_TRACKF_LOOP;
     struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
+    const struct wave_track_state *state = state_data; /* WINESKIN: see wave_track_InitPlay() */
+    unsigned int part_index = 0; /* WINESKIN */
     IDirectMusicAudioPath *audio_path; /* WINESKIN */
     LONG volume = This->header.lVolume;
     IDirectMusicGraph *graph;
@@ -310,7 +414,10 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
     LIST_FOR_EACH_ENTRY(part, &This->parts, struct wave_part, entry)
     {
         IDirectMusicPort *port = NULL; /* WINESKIN */
+        /* WINESKIN: the part's variation in this play; an item plays in the variations its mask has */
+        int variation = state && part_index < state->count ? state->variations[part_index] : -1;
 
+        ++part_index;
         volume += part->header.lVolume;
 
         LIST_FOR_EACH_ENTRY(item, &part->items, struct wave_item, entry)
@@ -320,8 +427,32 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
             DMUS_WAVE_PMSG *msg;
             DWORD id = 0;
 
-            if (item->header.rtTime < start_time) continue;
+            REFERENCE_TIME elapsed = 0; /* WINESKIN: of a wave that started before the segment's start */
+
             if (item->header.rtTime >= end_time) continue;
+            if (variation >= 0 && item->header.dwVariations && !(item->header.dwVariations & (1u << variation)))
+                continue; /* WINESKIN */
+            /* WINESKIN: a segment that starts in the middle of a wave (its start point, or a seek to its start)
+               plays the rest of it */
+            if (item->header.rtTime < start_time)
+            {
+                if (!(track_flags & DMUS_TRACKF_START)) continue;
+                if (item->header.rtDuration > 0 && start_time - item->header.rtTime >= item->header.rtDuration) continue;
+                if (This->clock_time)
+                    elapsed = start_time - item->header.rtTime;
+                else
+                {
+                    REFERENCE_TIME begin, now;
+
+                    if (FAILED(IDirectMusicPerformance_MusicToReferenceTime(performance,
+                            item->header.rtTime + time_offset, &begin))
+                            || FAILED(IDirectMusicPerformance_MusicToReferenceTime(performance,
+                            start_time + time_offset, &now)))
+                        continue;
+                    elapsed = now - begin;
+                }
+                if (elapsed <= 0) continue;
+            }
 
             /* WINESKIN: a wave plays from the port of its part's PChannel, if it is downloaded there (see
                wave_track_download()), as a voice of the port's synthesizer (struct wave_voice) */
@@ -360,7 +491,7 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
                 break;
             }
 
-            msg->mtTime = item->header.rtTime + time_offset;
+            msg->mtTime = (elapsed ? start_time : item->header.rtTime) + time_offset; /* WINESKIN */
             msg->dwFlags = DMUS_PMSGF_MUSICTIME;
             if (This->clock_time) msg->dwFlags |= DMUS_PMSGF_LOCKTOREFTIME; /* WINESKIN: its duration is a reference time */
             msg->dwPChannel = part->header.dwPChannel;
@@ -370,6 +501,12 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
 
             msg->rtStartOffset = item->header.rtStartOffset;
             msg->rtDuration = item->header.rtDuration;
+            if (elapsed) /* WINESKIN: the wave's own time passes at its pitch */
+            {
+                msg->rtStartOffset += elapsed * pow(2, item->header.lPitch / 1200.);
+                if (msg->rtDuration > 0)
+                    msg->rtDuration -= This->clock_time ? elapsed : start_time - item->header.rtTime;
+            }
             msg->lVolume = volume + item->header.lVolume;
             msg->lPitch = item->header.lPitch;
 
@@ -709,6 +846,7 @@ static HRESULT parse_wave_part(struct wave_track *This, IStream *stream, struct 
 
     if (!(part = calloc(1, sizeof(*part)))) return E_OUTOFMEMORY;
     list_init(&part->items);
+    part->last_variation = -1; /* WINESKIN */
 
     if (FAILED(hr = stream_chunk_get_data(stream, &chunk, &part->header, sizeof(part->header)))) {
         WARN("Failed to read data of %s\n", debugstr_chunk(&chunk));
