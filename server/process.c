@@ -33,6 +33,10 @@
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/resource.h>
+#endif
 #include <poll.h>
 #ifdef __APPLE__  /* WINESKIN: remove_application_entry() */
 #include <sys/wait.h>
@@ -1737,6 +1741,23 @@ DECL_HANDLER(get_process_vm_counters)
             }
             else set_error( STATUS_ACCESS_DENIED );
             procstat_close( procstat );
+        }
+        else set_error( STATUS_ACCESS_DENIED );
+#elif defined(__APPLE__)
+        /* WINESKIN: libproc's view of a process of the same user; the pagefile usage is its private memory, the
+         * physical footprint (resident, compressed or swapped), as Linux's RssAnon + VmSwap above */
+        struct proc_taskinfo task;
+        struct rusage_info_v0 usage;
+
+        if (proc_pidinfo( process->unix_pid, PROC_PIDTASKINFO, 0, &task, sizeof(task) ) == sizeof(task))
+        {
+            reply->virtual_size = task.pti_virtual_size;
+            reply->peak_virtual_size = reply->virtual_size;
+            reply->working_set_size = task.pti_resident_size;
+            reply->peak_working_set_size = reply->working_set_size;
+            if (!proc_pid_rusage( process->unix_pid, RUSAGE_INFO_V0, (rusage_info_t *)&usage ))
+                reply->pagefile_usage = usage.ri_phys_footprint;
+            reply->peak_pagefile_usage = reply->pagefile_usage;
         }
         else set_error( STATUS_ACCESS_DENIED );
 #endif

@@ -1525,7 +1525,6 @@ static void test_NtAreMappedFilesTheSame(void)
     status = pNtAreMappedFilesTheSame( ptr, GetModuleHandleA("kernel32.dll") );
     ok( status == STATUS_NOT_SAME_DEVICE, "NtAreMappedFilesTheSame returned %lx\n", status );
     status = pNtAreMappedFilesTheSame( GetModuleHandleA("kernel32.dll"), ptr );
-    todo_wine
     ok( status == STATUS_SUCCESS, "NtAreMappedFilesTheSame returned %lx\n", status );
     UnmapViewOfFile( ptr );
     CloseHandle( mapping );
@@ -2654,11 +2653,9 @@ static void test_guard_page(void)
     SetLastError( 0xdeadbeef );
     success = VirtualLock( base, size );
     ok( !success, "VirtualLock unexpectedly succeeded\n" );
-    todo_wine
     ok( GetLastError() == STATUS_GUARD_PAGE_VIOLATION, "wrong error %lu\n", GetLastError() );
 
     success = VirtualLock( base, size );
-    todo_wine
     ok( success, "VirtualLock failed %lu\n", GetLastError() );
     if (success)
     {
@@ -2674,13 +2671,11 @@ static void test_guard_page(void)
     ok( info.AllocationProtect == (PAGE_READWRITE | PAGE_GUARD), "wrong AllocationProtect %lx\n", info.AllocationProtect );
     ok( info.RegionSize == size, "wrong RegionSize 0x%Ix\n", info.RegionSize );
     ok( info.State == MEM_COMMIT, "wrong State 0x%lx\n", info.State );
-    todo_wine
     ok( info.Protect == PAGE_READWRITE, "wrong Protect 0x%lx\n", info.Protect );
     ok( info.Type == MEM_PRIVATE, "wrong Type 0x%lx\n", info.Type );
 
     success = VirtualProtect( base, size, PAGE_READWRITE | PAGE_GUARD, &old_prot );
     ok( success, "VirtualProtect failed %lu\n", GetLastError() );
-    todo_wine
     ok( old_prot == PAGE_READWRITE, "wrong old prot %lx\n", old_prot );
 
     /* test directly accessing the memory - we need to setup an exception handler first */
@@ -2806,7 +2801,6 @@ static void test_guard_page(void)
     SetLastError( 0xdeadbeef );
     success = VirtualLock( base, size );
     ok( !success, "VirtualLock unexpectedly succeeded\n" );
-    todo_wine
     ok( GetLastError() == STATUS_GUARD_PAGE_VIOLATION, "wrong error %lu\n", GetLastError() );
 
     count = 64;
@@ -2815,7 +2809,6 @@ static void test_guard_page(void)
     ok( count == 0, "wrong count %Iu\n", count );
 
     success = VirtualLock( base, size );
-    todo_wine
     ok( success, "VirtualLock failed %lu\n", GetLastError() );
     if (success)
     {

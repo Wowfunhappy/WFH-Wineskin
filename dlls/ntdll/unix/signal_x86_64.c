@@ -326,6 +326,21 @@ static inline const WORD *SS_sig_ptr( const ucontext_t *context )
 
 #define XState_sig(context)  NULL
 
+/* WINESKIN: the upper halves of the YMM registers in a signal context. The AVX flavours of the mcontext keep them in
+ * __fpu_ymmh0-15 after the legacy FXSAVE image; it is no XSAVE image, so XState_sig() can't point into it, and
+ * save_context() and restore_context() copy them (ws2gaps/native/avxsig.c: 10.9 gives a handler the AVX mcontext
+ * and applies its edits at sigreturn). NULL for a context without them. */
+C_ASSERT( offsetof( _STRUCT_X86_AVX512_STATE64, __fpu_ymmh0 ) == offsetof( _STRUCT_X86_AVX_STATE64, __fpu_ymmh0 ) );
+static inline void *YMMH_sig( const ucontext_t *context )
+{
+    if (context->uc_mcsize != sizeof(_STRUCT_MCONTEXT_AVX64) &&
+        context->uc_mcsize != sizeof(_STRUCT_MCONTEXT_AVX64_FULL) &&
+        context->uc_mcsize != sizeof(_STRUCT_MCONTEXT_AVX512_64_FULL))
+        return NULL;
+    return (char *)FPU_sig( context ) + offsetof( _STRUCT_X86_AVX_STATE64, __fpu_ymmh0 )
+                                      - offsetof( _STRUCT_X86_AVX_STATE64, __fpu_fcw );
+}
+
 #else
 #error You must define the signal context functions for your platform
 #endif
@@ -529,6 +544,14 @@ struct xcontext
 {
     CONTEXT c;
     CONTEXT_EX c_ex;
+#ifdef __APPLE__
+    /* WINESKIN: the extended state of a signal context, see YMMH_sig(); xstate_size bytes of it are the context's */
+    union
+    {
+        XSTATE xstate;
+        BYTE bytes[1024];
+    } xstate;
+#endif
 };
 
 static inline XSAVE_AREA_HEADER *xstate_from_context( const CONTEXT *context )
@@ -901,6 +924,26 @@ static void save_context( struct thread_data *data, struct xcontext *xcontext,
             context_init_xstate( context, xs );
             assert( xcontext->c_ex.XState.Offset == (BYTE *)xs - (BYTE *)&xcontext->c_ex );
         }
+#ifdef __APPLE__
+        /* WINESKIN: see YMMH_sig(); AVX is the only extended feature it carries */
+        else if (xstate_extended_features == XSTATE_MASK_AVX && xstate_size <= sizeof(xcontext->xstate) &&
+                 YMMH_sig( sigcontext ))
+        {
+            XSTATE *xstate = &xcontext->xstate.xstate;
+            const ULONG64 *ymmh = YMMH_sig( sigcontext );
+            unsigned int i;
+
+            memset( xstate, 0, xstate_size );
+            /* as XSAVEOPT gives it: the AVX state is in use unless it is in its initial state, zero */
+            xstate->Mask = XSTATE_MASK_LEGACY;
+            for (i = 0; i < sizeof(xstate->YmmContext) / sizeof(*ymmh); i++)
+                if (ymmh[i]) xstate->Mask |= XSTATE_MASK_AVX;
+            if (user_shared_data->XState.CompactionEnabled)
+                xstate->CompactionMask = 0x8000000000000000 | user_shared_data->XState.EnabledFeatures;
+            memcpy( &xstate->YmmContext, ymmh, sizeof(xstate->YmmContext) );
+            context_init_xstate( context, xstate );
+        }
+#endif
     }
     if (is_16bit( sigcontext ))  /* get the actual selector values */
     {
@@ -963,6 +1006,20 @@ static void restore_context( struct thread_data *data, const struct xcontext *xc
     }
     set_sigcontext( context, sigcontext );
     if (FPU_sig(sigcontext)) memcpy( FPU_sig(sigcontext), &context->FltSave, sizeof(context->FltSave) );
+#ifdef __APPLE__
+    /* WINESKIN: see YMMH_sig(); YMM state absent from the context's mask is in its initial state, zero */
+    {
+        XSTATE *xstate = (XSTATE *)xstate_from_context( context );
+        void *ymmh = YMMH_sig( sigcontext );
+
+        if (xstate && ymmh && xstate_extended_features == XSTATE_MASK_AVX &&
+            (!xstate->CompactionMask || (xstate->CompactionMask & XSTATE_MASK_AVX)))
+        {
+            if (xstate->Mask & XSTATE_MASK_AVX) memcpy( ymmh, &xstate->YmmContext, sizeof(xstate->YmmContext) );
+            else memset( ymmh, 0, sizeof(xstate->YmmContext) );
+        }
+    }
+#endif
     leave_handler( data, sigcontext );
 }
 
@@ -1203,6 +1260,11 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
         XSAVE_AREA_HEADER *xstate = (XSAVE_AREA_HEADER *)((char *)context_ex + context_ex->XState.Offset);
         UINT64 mask;
 
+        /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
+        /* WINESKIN: whatever the mask and whether the call succeeds: macOS's own routines in it use AVX too (and end
+         * with vzeroupper), and a thread reading its own context gets its vector registers back as they were */
+        frame->restore_flags |= CONTEXT_XSTATE;
+
         if (context_ex->XState.Length < sizeof(XSAVE_AREA_HEADER) ||
             context_ex->XState.Length > xstate_size)
             return STATUS_INVALID_PARAMETER;
@@ -1226,8 +1288,6 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
             if (context_ex->XState.Length < xstate_get_size( xstate->CompactionMask, xstate->Mask ))
                 return STATUS_BUFFER_OVERFLOW;
             copy_xstate( xstate, &frame->xstate, xstate->Mask );
-            /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
-            frame->restore_flags |= CONTEXT_XSTATE;
         }
     }
     /* update the cached version of the debug registers */
@@ -1434,6 +1494,11 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
         XSAVE_AREA_HEADER *xstate = (XSAVE_AREA_HEADER *)((char *)context_ex + context_ex->XState.Offset);
         UINT64 mask;
 
+        /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
+        /* WINESKIN: whatever the mask and whether the call succeeds: macOS's own routines in it use AVX too (and end
+         * with vzeroupper), and a thread reading its own context gets its vector registers back as they were */
+        frame->restore_flags |= CONTEXT_XSTATE;
+
         if (context_ex->XState.Length < sizeof(XSAVE_AREA_HEADER) ||
             context_ex->XState.Length > xstate_size)
             return STATUS_INVALID_PARAMETER;
@@ -1457,8 +1522,6 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
             if (context_ex->XState.Length < xstate_get_size( xstate->CompactionMask, xstate->Mask ))
                 return STATUS_BUFFER_OVERFLOW;
             copy_xstate( xstate, &frame->xstate, xstate->Mask );
-            /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
-            frame->restore_flags |= CONTEXT_XSTATE;
         }
     }
     set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
@@ -2180,7 +2243,13 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
         R10_sig( sigcontext ) = RCX_sig( sigcontext );
         fixup_frame_fpu_state( frame, sigcontext );
     }
-    else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ &&
+    else if ((siginfo->si_code == 4 /* TRAP_HWBKPT */
+#ifdef __APPLE__
+              /* WINESKIN: macOS gives a debug register's hit no TRAP_HWBKPT code; a debug exception inside a
+               * syscall is one, a single step being stopped at the dispatcher's entry above */
+              || TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP
+#endif
+             ) &&
              (is_inside_syscall( data, RSP_sig(sigcontext) ) ||
               is_inside_signal_stack( data, (void *)RSP_sig(sigcontext) )))
     {
@@ -2726,6 +2795,152 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 #endif
 
 
+#ifdef __APPLE__
+/***********************************************************************
+ *           WINESKIN: direct system calls on macOS before 14
+ *
+ * A syscall instruction with a Windows system call number (no class in bits 24-31) makes XNU raise EXC_SYSCALL;
+ * macOS 14 and later send SIGSYS instead (sigsys_handler()). BSD maps EXC_SYSCALL to no signal, so the call would
+ * return without doing anything. mach_syscall_thread() waits for the exception on the task's exception port and
+ * sends the thread to mach_syscall_trampoline, which sets up the syscall frame as sigsys_handler() does and enters
+ * the dispatcher (ws2gaps/native/excsys.c: at EXC_SYSCALL rip is the instruction after the syscall, r11 the flags,
+ * and the state a handler replies with is the thread's). The trampoline runs on the thread itself, where %gs gives
+ * its TEB: rcx holds the return address and r11 the restore flags to set (0x100 in it: the thread was
+ * single-stepping, the flags it returns with keep TF); Windows code keeps nothing below rsp.
+ */
+C_ASSERT( CONTEXT_CONTROL == 0x100001 );
+C_ASSERT( RESTORE_FLAGS_INSTRUMENTATION == 0x10000 );
+C_ASSERT( offsetof( struct syscall_frame, rcx ) == 0x10 );
+C_ASSERT( offsetof( struct syscall_frame, rip ) == 0x70 );
+C_ASSERT( offsetof( struct syscall_frame, eflags ) == 0x80 );
+C_ASSERT( offsetof( struct syscall_frame, restore_flags ) == 0xb4 );
+extern void mach_syscall_trampoline(void);
+__ASM_GLOBAL_FUNC( mach_syscall_trampoline,
+                   "pushq %r11\n\t"
+                   "movq %gs:0x30,%r11\n\t"          /* teb */
+                   "movq 0x378(%r11),%r11\n\t"       /* thread_data->syscall_frame */
+                   "movq %rcx,0x10(%r11)\n\t"        /* frame->rcx */
+                   "leaq 0xb(%rcx),%rcx\n\t"
+                   "movq %rcx,0x70(%r11)\n\t"        /* frame->rip, which the dispatcher takes 0xb off */
+                   "popq %rcx\n\t"
+                   "movl %ecx,0xb4(%r11)\n\t"        /* frame->restore_flags */
+                   "pushfq\n\t"
+                   "popq 0x80(%r11)\n\t"             /* frame->eflags */
+                   "testl $0x100,%ecx\n\t"
+                   "jz 1f\n\t"
+                   "orq $0x100,0x80(%r11)\n\t"       /* the thread was single-stepping */
+                   "andl $~0x100,0xb4(%r11)\n"
+                   "1:\tmovq %r11,%rcx\n\t"          /* frame */
+                   "movq 0x80(%rcx),%r11\n\t"        /* frame->eflags */
+                   "jmp *" __ASM_NAME("__wine_syscall_dispatcher_prolog_end_ptr") "(%rip)" )
+
+#define MSG_ID_EXCEPTION_RAISE_STATE_IDENTITY 2403
+
+struct mach_exc_request
+{
+    mach_msg_header_t          head;
+    mach_msg_body_t            body;
+    mach_msg_port_descriptor_t thread;
+    mach_msg_port_descriptor_t task;
+    NDR_record_t               ndr;
+    exception_type_t           exception;
+    mach_msg_type_number_t     code_count;
+    integer_t                  data[2 + 2 + x86_THREAD_STATE64_COUNT + 64]; /* codes, flavor, state, trailer */
+};
+
+struct mach_exc_reply
+{
+    mach_msg_header_t      head;
+    NDR_record_t           ndr;
+    kern_return_t          ret;
+    int                    flavor;
+    mach_msg_type_number_t state_count;
+    natural_t              state[x86_THREAD_STATE64_COUNT];
+};
+
+static void *mach_syscall_thread( void *arg )
+{
+    mach_port_t port = (mach_port_t)(ULONG_PTR)arg;
+
+    for (;;)
+    {
+        struct mach_exc_request req;
+        struct mach_exc_reply reply;
+        x86_thread_state64_t *state;
+        integer_t *p;
+
+        if (mach_msg( &req.head, MACH_RCV_MSG, 0, sizeof(req), port, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL ))
+            continue;
+
+        memset( &reply, 0, sizeof(reply) );
+        reply.head.msgh_bits = MACH_MSGH_BITS( MACH_MSGH_BITS_REMOTE( req.head.msgh_bits ), 0 );
+        reply.head.msgh_remote_port = req.head.msgh_remote_port;
+        reply.head.msgh_id = req.head.msgh_id + 100;
+        reply.head.msgh_size = offsetof( struct mach_exc_reply, flavor );
+        reply.ndr = NDR_record;
+        reply.ret = KERN_FAILURE;
+
+        p = req.data + min( req.code_count, 2 );
+        state = (x86_thread_state64_t *)(p + 2);
+        /* only a Windows system call of one of this process's threads (a child that inherited the port gets
+         * the default treatment) */
+        if (req.head.msgh_id == MSG_ID_EXCEPTION_RAISE_STATE_IDENTITY && req.exception == EXC_SYSCALL &&
+            req.task.name == mach_task_self() && p[0] == x86_THREAD_STATE64 &&
+            p[1] == x86_THREAD_STATE64_COUNT && !(state->__rax >> 24))
+        {
+            ULONG64 restore_flags = instrumentation_callback ? RESTORE_FLAGS_INSTRUMENTATION : 0;
+
+            if (state->__rflags & 0x100)
+            {
+                state->__rflags &= ~0x100;  /* clear single-step flag */
+                restore_flags |= CONTEXT_CONTROL | 0x100;
+            }
+            state->__rcx = state->__rip;
+            state->__r11 = restore_flags;
+            state->__rip = (ULONG64)mach_syscall_trampoline;
+            reply.ret = KERN_SUCCESS;
+            reply.flavor = x86_THREAD_STATE64;
+            reply.state_count = x86_THREAD_STATE64_COUNT;
+            memcpy( reply.state, state, sizeof(reply.state) );
+            reply.head.msgh_size = sizeof(reply);
+        }
+        mach_msg( &reply.head, MACH_SEND_MSG, reply.head.msgh_size, 0, MACH_PORT_NULL,
+                  MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL );
+        mach_port_deallocate( mach_task_self(), req.thread.name );
+        mach_port_deallocate( mach_task_self(), req.task.name );
+    }
+    return NULL;
+}
+
+static void mach_syscall_init(void)
+{
+    mach_port_t port;
+    pthread_attr_t attr;
+    pthread_t thread;
+    sigset_t all, old;
+
+    if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port )) return;
+    if (mach_port_insert_right( mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND ) ||
+        task_set_exception_ports( mach_task_self(), EXC_MASK_SYSCALL, port, EXCEPTION_STATE_IDENTITY,
+                                  x86_THREAD_STATE64 ))
+    {
+        WARN_(seh)( "no exception port for direct system calls\n" );
+        return;
+    }
+    /* the thread takes no signals: Wine's handlers are for Wine threads */
+    sigfillset( &all );
+    pthread_sigmask( SIG_SETMASK, &all, &old );
+    pthread_attr_init( &attr );
+    pthread_attr_setstacksize( &attr, 64 * 1024 );
+    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+    if (pthread_create( &thread, &attr, mach_syscall_thread, (void *)(ULONG_PTR)port ))
+        WARN_(seh)( "no thread for direct system calls\n" );
+    pthread_attr_destroy( &attr );
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+}
+#endif
+
+
 /***********************************************************************
  *           ldt_set_entry
  */
@@ -2967,6 +3182,9 @@ void signal_init_process( TEB *teb )
 #if defined(__APPLE__) || defined(__linux__)
     sig_act.sa_sigaction = sigsys_handler;
     if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
+#endif
+#ifdef __APPLE__
+    mach_syscall_init();  /* WINESKIN */
 #endif
 
 #ifdef __linux__

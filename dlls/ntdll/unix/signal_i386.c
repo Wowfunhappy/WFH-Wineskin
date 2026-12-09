@@ -319,6 +319,16 @@ static inline int set_thread_area( struct modify_ldt_s *ptr )
 #define FPUX_sig(context)    ((void *)&(context)->uc_mcontext->__fs.__fpu_fcw)
 #define XState_sig(context)  NULL  /* FIXME */
 
+/* WINESKIN: the upper halves of the YMM registers (8 here) in a signal context: the AVX mcontext keeps them in
+ * __fpu_ymmh0-7 after the legacy FXSAVE image, which is no XSAVE image; save_context() and restore_context() copy
+ * them (as signal_x86_64.c's YMMH_sig()). NULL for a context without them. */
+static inline void *YMMH_sig( const ucontext_t *context )
+{
+    if (context->uc_mcsize != sizeof(_STRUCT_MCONTEXT_AVX32)) return NULL;
+    return &((_STRUCT_MCONTEXT_AVX32 *)context->uc_mcontext)->__fs.__fpu_ymmh0;
+}
+#define YMMH_COUNT 8
+
 #elif defined(__NetBSD__)
 
 #include <machine/segments.h>
@@ -598,6 +608,14 @@ struct xcontext
 {
     CONTEXT c;
     CONTEXT_EX c_ex;
+#ifdef __APPLE__
+    /* WINESKIN: the extended state of a signal context, see YMMH_sig(); xstate_size bytes of it are the context's */
+    union
+    {
+        XSTATE xstate;
+        BYTE bytes[1024];
+    } xstate;
+#endif
 };
 
 static inline XSAVE_AREA_HEADER *xstate_from_context( const CONTEXT *context )
@@ -809,8 +827,38 @@ static void save_context( struct thread_data *data, CONTEXT *context, const ucon
 
         context->ContextFlags |= CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
         memcpy( context->ExtendedRegisters, fpux, sizeof(context->ExtendedRegisters) );
-        if (!fpu) fpux_to_fpu( &context->FloatSave, (XSAVE_FORMAT *)&context->ExtendedRegisters );
+        if (!fpu)
+        {
+            /* WINESKIN: through an aligned copy, as in NtGetContextThread() */
+            XSAVE_FORMAT xsave;
+
+            memcpy( &xsave, context->ExtendedRegisters, sizeof(xsave) );
+            fpux_to_fpu( &context->FloatSave, &xsave );
+        }
         if (xstate_extended_features && (xs = XState_sig(fpux))) context_init_xstate( context, xs );
+#ifdef __APPLE__
+        /* WINESKIN: see YMMH_sig(); every caller's context is an xcontext's, and AVX is the only extended feature */
+        else if (xstate_extended_features == XSTATE_MASK_AVX && YMMH_sig( sigcontext ))
+        {
+            struct xcontext *xcontext = CONTAINING_RECORD( context, struct xcontext, c );
+            XSTATE *xstate = &xcontext->xstate.xstate;
+            const ULONG64 *ymmh = YMMH_sig( sigcontext );
+            unsigned int i;
+
+            if (xstate_size <= sizeof(xcontext->xstate))
+            {
+                memset( xstate, 0, xstate_size );
+                /* as XSAVEOPT gives it: the AVX state is in use unless it is in its initial state, zero */
+                xstate->Mask = XSTATE_MASK_LEGACY;
+                for (i = 0; i < YMMH_COUNT * 2; i++)
+                    if (ymmh[i]) xstate->Mask |= XSTATE_MASK_AVX;
+                if (user_shared_data->XState.CompactionEnabled)
+                    xstate->CompactionMask = 0x8000000000000000 | user_shared_data->XState.EnabledFeatures;
+                memcpy( &xstate->YmmContext, ymmh, YMMH_COUNT * sizeof(M128A) );
+                context_init_xstate( context, xstate );
+            }
+        }
+#endif
     }
     if (!fpu && !fpux)
     {
@@ -909,6 +957,20 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
     if (fpu) *fpu = context->FloatSave;
     if (fpux) memcpy( fpux, context->ExtendedRegisters, sizeof(context->ExtendedRegisters) );
     if (!fpu && !fpux) restore_fpu( context );
+#ifdef __APPLE__
+    /* WINESKIN: see YMMH_sig(); YMM state absent from the context's mask is in its initial state, zero */
+    {
+        XSTATE *xstate = (XSTATE *)xstate_from_context( context );
+        void *ymmh = YMMH_sig( sigcontext );
+
+        if (xstate && ymmh && xstate_extended_features == XSTATE_MASK_AVX &&
+            (!xstate->CompactionMask || (xstate->CompactionMask & XSTATE_MASK_AVX)))
+        {
+            if (xstate->Mask & XSTATE_MASK_AVX) memcpy( ymmh, &xstate->YmmContext, YMMH_COUNT * sizeof(M128A) );
+            else memset( ymmh, 0, YMMH_COUNT * sizeof(M128A) );
+        }
+    }
+#endif
 }
 
 
@@ -1133,8 +1195,14 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
         }
         if (needed_flags & CONTEXT_EXTENDED_REGISTERS)
         {
-            XSAVE_FORMAT *xs = (XSAVE_FORMAT *)context->ExtendedRegisters;
+            /* WINESKIN: built in an aligned copy: ExtendedRegisters is only as aligned as the CONTEXT (4 bytes) and
+             * XSAVE_FORMAT is 16-byte aligned, so stores through a pointer to it can be aligned SSE stores, which
+             * fault where ExtendedRegisters isn't 16-byte aligned (a CONTEXT at a 64-byte boundary, as
+             * InitializeContext() places one) */
+            XSAVE_FORMAT xs_buffer, *xs = &xs_buffer;
 
+            C_ASSERT( sizeof(xs_buffer) == sizeof(context->ExtendedRegisters) );
+            memcpy( xs, context->ExtendedRegisters, sizeof(*xs) );
             if (!user_shared_data->XState.CompactionEnabled ||
                 (frame->xstate.Mask & XSTATE_MASK_LEGACY_FLOATING_POINT))
             {
@@ -1163,6 +1231,7 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
                 xs->MxCsr_Mask = 0x2ffff;
             }
 
+            memcpy( context->ExtendedRegisters, xs, sizeof(*xs) );
             context->ContextFlags |= CONTEXT_EXTENDED_REGISTERS;
         }
         if ((needed_flags & CONTEXT_XSTATE) && xstate_extended_features)
@@ -1171,6 +1240,10 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
             XSAVE_AREA_HEADER *xstate = (XSAVE_AREA_HEADER *)((char *)context_ex + context_ex->XState.Offset);
             UINT64 mask;
 
+            /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
+            /* WINESKIN: whatever the mask and whether the call succeeds: macOS's own routines in it use AVX too
+             * (and end with vzeroupper), and a thread reading its own context gets its vector registers back */
+            frame->restore_flags |= CONTEXT_XSTATE;
             if (context_ex->XState.Length < sizeof(XSAVE_AREA_HEADER) ||
                 context_ex->XState.Length > xstate_size)
                 return STATUS_INVALID_PARAMETER;
@@ -1195,8 +1268,6 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
                 if (context_ex->XState.Length < xstate_get_size( xstate->CompactionMask, xstate->Mask ))
                     return STATUS_BUFFER_OVERFLOW;
                 copy_xstate( xstate, &frame->xstate, xstate->Mask );
-                /* copy_xstate may use avx in memcpy, restore xstate not to break the tests. */
-                frame->restore_flags |= CONTEXT_XSTATE;
             }
         }
         /* update the cached version of the debug registers */
@@ -1580,7 +1651,14 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
  */
 void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
-    get_syscall_frame(data)->eip = (DWORD)pKiRaiseUserExceptionDispatcher;
+    struct syscall_frame *frame = get_syscall_frame(data);
+
+    /* WINESKIN: KiRaiseUserExceptionDispatcher returns into the syscall stub, as on Windows, whose ret $N
+     * pops the caller's arguments: the stub's return address goes back on the user stack, where the
+     * dispatcher took it from. */
+    frame->esp -= sizeof(DWORD);
+    *(DWORD *)frame->esp = frame->eip;
+    frame->eip = (DWORD)pKiRaiseUserExceptionDispatcher;
 }
 
 
@@ -1949,7 +2027,13 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
         EIP_sig( sigcontext ) = (ULONG)__wine_unix_call_dispatcher_prolog_end_ptr;
         fixup_frame_fpu_state( frame, sigcontext );
     }
-    else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ &&
+    else if ((siginfo->si_code == 4 /* TRAP_HWBKPT */
+#ifdef __APPLE__
+              /* WINESKIN: macOS gives a debug register's hit no TRAP_HWBKPT code; a debug exception inside a
+               * syscall is one, a single step being stopped at the dispatcher's entry above */
+              || TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP
+#endif
+             ) &&
              (is_inside_syscall( data, ESP_sig(sigcontext) ) ||
               is_inside_signal_stack( data, (void *)ESP_sig(sigcontext) )))
     {

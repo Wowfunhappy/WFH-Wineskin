@@ -59,6 +59,8 @@
 #include <dlfcn.h>  /* WINESKIN */
 #ifdef __APPLE__
 #include <mach-o/dyld.h>  /* WINESKIN */
+#include <libproc.h>  /* WINESKIN: fill_vm_counters() */
+#include <sys/resource.h>
 #endif
 #ifdef HAVE_MACH_MACH_H
 # include <mach/mach.h>
@@ -1101,14 +1103,20 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
 #if defined(MACH_TASK_BASIC_INFO)
     struct mach_task_basic_info info;
     mach_msg_type_number_t infoCount;
+    struct rusage_info_v0 usage;
 
     if (unix_pid != -1) return; /* FIXME: Retrieve information for other processes. */
 
     infoCount = MACH_TASK_BASIC_INFO_COUNT;
     if(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &infoCount) == KERN_SUCCESS)
     {
-        pvmi->VirtualSize = info.resident_size + info.virtual_size;
-        pvmi->PagefileUsage = info.virtual_size;
+        /* WINESKIN: as the server gives them for any process (get_process_vm_counters): the pagefile usage is
+         * the private memory, the physical footprint */
+        pvmi->VirtualSize = info.virtual_size;
+        pvmi->PeakVirtualSize = info.virtual_size;
+        if (!proc_pid_rusage( getpid(), RUSAGE_INFO_V0, (rusage_info_t *)&usage ))
+            pvmi->PagefileUsage = usage.ri_phys_footprint;
+        pvmi->PeakPagefileUsage = pvmi->PagefileUsage;
         pvmi->WorkingSetSize = info.resident_size;
         pvmi->PeakWorkingSetSize = info.resident_size_max;
     }

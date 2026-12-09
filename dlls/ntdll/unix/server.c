@@ -1699,6 +1699,11 @@ void server_init_process( struct thread_data *data )
 
         fd_socket = server_connect();
     }
+#ifdef __APPLE__
+    /* WINESKIN: from here on, so that a server gone during the start (the main thread waits for its first replies
+     * with its own end of the reply pipe open, which keeps that read from ever ending) ends the process too */
+    start_server_watch();
+#endif
 
     /* setup the signal mask */
     sigemptyset( &server_block_set );
@@ -1772,9 +1777,6 @@ void server_init_process( struct thread_data *data )
     close( reply_pipe );
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
-#ifdef __APPLE__
-    start_server_watch(); /* WINESKIN */
-#endif
 
     if (!supported_machines_count)
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",

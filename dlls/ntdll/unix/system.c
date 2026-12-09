@@ -540,8 +540,11 @@ static void init_xstate_features( XSTATE_CONFIGURATION *xstate )
                xstate->Features[i].Offset, xstate->Features[i].Size, !!(regs[2] & 2) );
     }
 
-    xstate->Size = xstate->CompactionEnabled ? off :
-           offsetof( XSAVE_FORMAT, XmmRegisters ) + xstate->Features[i - 1].Offset + xstate->Features[i - 1].Size;
+    /* WINESKIN: the standard format's size is where its last feature ends (cpuid gives offsets from the start of the
+     * area), or the legacy area and the header without extended features: 832 with AVX, 576 without */
+    if (xstate->CompactionEnabled) xstate->Size = off;
+    else if (i > 2) xstate->Size = xstate->Features[i - 1].Offset + xstate->Features[i - 1].Size;
+    else xstate->Size = sizeof(XSAVE_FORMAT) + sizeof(XSAVE_AREA_HEADER);
     TRACE( "xstate size %x, compacted %d, optimized %d.\n",
            xstate->Size, xstate->CompactionEnabled, xstate->OptimizedSave );
 }

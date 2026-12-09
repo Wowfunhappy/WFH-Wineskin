@@ -1367,6 +1367,8 @@ static unsigned int server_get_unix_name( HANDLE handle, char **unix_name );
 
 
 /* get the stat info and file attributes for a file (by file descriptor) */
+static BOOL is_packed_store_fd( int fd ); /* WINESKIN */
+
 static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
@@ -1378,6 +1380,10 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
     ret = fstat( fd, st );
     if (ret == -1) return ret;
     *attr |= get_file_attributes( st );
+    /* WINESKIN: a file of the packed-file store is read-only to keep the shared store whole, not as the engine
+     * file it stands for: a system32 builtin isn't a read-only file (CopyFile() gives its copy the attribute) */
+    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_packed_store_fd( fd ))
+        *attr &= ~FILE_ATTRIBUTE_READONLY;
     if (reparse_tag) *reparse_tag = 0;
     /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
     if (options & FILE_OPEN_REPARSE_POINT)
@@ -3300,6 +3306,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     {
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+        /* WINESKIN: a part of the path before this name is a file: the path isn't there, as the directory scan
+         * below finds too (where check_case skips it, on a case-insensitive volume, it would be the name) */
+        if (errno == ENOTDIR) return STATUS_OBJECT_PATH_NOT_FOUND;
     }
     if (check_case) goto not_found;  /* we want an exact match */
 
@@ -5022,6 +5031,20 @@ done:
     return ret;
 }
 
+/* whether fd is a file of the store (see above) */
+static BOOL is_packed_store_fd( int fd )
+{
+    char path[PATH_MAX], *store;
+    const char *home = getenv( "HOME" );
+    BOOL ret;
+
+    if (!home || fcntl( fd, F_GETPATH, path ) == -1) return FALSE;
+    if (asprintf( &store, "%s/Library/Caches/Wineskin/Files/", home ) == -1) return FALSE;
+    ret = !strncmp( path, store, strlen( store ) );
+    free( store );
+    return ret;
+}
+
 /* The path of the file that holds the contents of the packed file at "path", unpacking them
  * first if the store does not have them; NULL if "path" is not a packed file, or its contents
  * are not to be had. */
@@ -5105,6 +5128,7 @@ static void set_packed_file_size( const char *path, struct stat *st )
 }
 #else
 char *get_unpacked_file_path( const char *path ) { return NULL; }
+static BOOL is_packed_store_fd( int fd ) { return FALSE; }
 static void set_packed_file_size( const char *path, struct stat *st ) {}
 #endif
 

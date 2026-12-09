@@ -415,7 +415,10 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
     }
 
     ret = mach_vm_read_overwrite( process_port, (mach_vm_address_t)ptr, (mach_vm_size_t)size, (mach_vm_address_t)dest, &bytes_read );
-    mach_set_error( ret );
+    /* WINESKIN: memory the process doesn't have, or can't read: what Windows (and the Linux reader) give a read
+     * that falls short */
+    if (ret == KERN_INVALID_ADDRESS || ret == KERN_PROTECTION_FAILURE) set_error( STATUS_PARTIAL_COPY );
+    else mach_set_error( ret );
     return (ret == KERN_SUCCESS);
 }
 

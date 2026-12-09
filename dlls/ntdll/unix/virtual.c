@@ -1918,6 +1918,48 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
 }
 
 
+#ifdef __APPLE__
+/***********************************************************************
+ *           make_pages_private
+ *
+ * WINESKIN: a read-only view of a file is mapped shared, so that it shows later changes of the file as on Windows
+ * (map_file_into_view(): a private mapping of a file on macOS is a snapshot, ws2gaps/native/privmap.c); the
+ * mapping can't be made writable, so write-copy access to its pages gives them their own memory now, holding
+ * what they show, rather than at their first write. Each copy replaces its pages in one step (mach_vm_remap()),
+ * so other threads never see them empty; it is made a megabyte at a time, so that a large range needs no
+ * second range of its size, which a 32-bit process may not have.
+ */
+static BOOL make_pages_private( void *base, size_t size )
+{
+    char *start = ROUND_ADDR( base, host_page_mask ), *end = start + ROUND_SIZE( base, size, host_page_mask ), *p;
+    vm_prot_t cur, max;
+    kern_return_t kr;
+    size_t len;
+    char *copy;
+
+    if (mprotect( start, end - start, PROT_READ )) return FALSE;
+    for (p = start; p < end; p += len)
+    {
+        mach_vm_address_t target = (mach_vm_address_t)p;
+
+        len = min( (size_t)(end - p), 1024 * 1024 );
+        if ((copy = mmap( NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 )) == MAP_FAILED)
+            return FALSE;
+        memcpy( copy, p, len );
+        kr = mach_vm_remap( mach_task_self(), &target, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                            (mach_vm_address_t)copy, FALSE, &cur, &max, VM_INHERIT_COPY );
+        munmap( copy, len );
+        if (kr != KERN_SUCCESS || target != (mach_vm_address_t)p)
+        {
+            WARN( "mach_vm_remap failed %#x\n", kr );
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+#endif
+
+
 /***********************************************************************
  *           set_protection
  *
@@ -1939,7 +1981,16 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
     }
 
-    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
+    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
+    {
+#ifdef __APPLE__
+        /* WINESKIN: see make_pages_private() */
+        if ((vprot & VPROT_WRITECOPY) && !(view->protect & SEC_IMAGE) && make_pages_private( base, size )
+            && set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
+            return STATUS_SUCCESS;
+#endif
+        return STATUS_ACCESS_DENIED;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -6245,6 +6296,39 @@ NTSTATUS WINAPI NtLockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, 
 
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
+
+    /* WINESKIN: a lock touches the pages as on Windows: the first guard page loses its guard, as at an
+     * access, and the lock fails (mlock() doesn't trip it, and wires guard pages for good on i386). Only the
+     * pages of views can be guard pages: the views in the range are looked at, in address order. */
+    {
+        char *start = ROUND_ADDR( *addr, host_page_mask ), *end = (char *)*addr + *size, *page, *view_end;
+        struct wine_rb_entry *ptr = views_tree.root;
+        struct file_view *view = NULL;
+        sigset_t sigset;
+
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        while (ptr)  /* the lowest view that ends after start */
+        {
+            struct file_view *v = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
+            if ((char *)v->base + v->size > start) { view = v; ptr = ptr->left; }
+            else ptr = ptr->right;
+        }
+        for ( ; view && (char *)view->base < end && !status;
+              view = (ptr = rb_next( &view->entry )) ? WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry ) : NULL)
+        {
+            view_end = min( (char *)view->base + view->size, end );
+            for (page = max( (char *)view->base, start ); page < view_end; page += host_page_size)
+            {
+                if (!(get_host_page_vprot( page ) & VPROT_GUARD)) continue;
+                set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
+                mprotect_range( page, host_page_size, 0, 0 );
+                status = STATUS_GUARD_PAGE_VIOLATION;
+                break;
+            }
+        }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        if (status) return status;
+    }
 
     if (mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
