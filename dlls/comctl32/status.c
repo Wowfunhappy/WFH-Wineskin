@@ -104,7 +104,9 @@ STATUSBAR_ComputeHeight(STATUS_INFO *infoPtr)
 
     COMCTL32_GetFontMetrics(infoPtr->hFont ? infoPtr->hFont : infoPtr->hDefaultFont, &tm);
     margin = (tm.tmInternalLeading ? tm.tmInternalLeading : 2);
-    height = max(tm.tmHeight + margin + 2*GetSystemMetrics(SM_CYBORDER), infoPtr->minHeight) + infoPtr->verticalBorder;
+    /* WINESKIN: compared as signed: a font whose internal leading is far below zero (macOS's Damascus, its OS/2
+     * winAscent a tenth of its em) makes the text's share negative, and the minimum height applies */
+    height = max((INT)(tm.tmHeight + margin + 2*GetSystemMetrics(SM_CYBORDER)), (INT)infoPtr->minHeight) + infoPtr->verticalBorder;
 
     TRACE("    textHeight=%ld+%ld, final height=%d\n", tm.tmHeight, tm.tmInternalLeading, height);
     return height;
