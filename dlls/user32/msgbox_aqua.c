@@ -134,12 +134,19 @@ static HFONT create_font( HWND hwnd, int points, LONG weight, UINT dpi )
     return CreateFontIndirectW( &lf );
 }
 
-/* The program's own icon: the first icon group of its executable. */
+/* The program's own icon: the first icon group of its executable, whose name may be the integer 0. */
+struct first_icon
+{
+    BOOL found;
+    LPWSTR name;
+};
+
 static BOOL CALLBACK first_icon_proc( HMODULE module, LPCWSTR type, LPWSTR name, LONG_PTR param )
 {
-    LPWSTR *out = (LPWSTR *)param;
+    struct first_icon *first = (struct first_icon *)param;
 
-    *out = IS_INTRESOURCE(name) ? name : wcsdup( name );
+    first->name = IS_INTRESOURCE(name) ? name : wcsdup( name );
+    first->found = TRUE;
     return FALSE;
 }
 
@@ -183,7 +190,7 @@ static HICON load_icon( const MSGBOXPARAMSW *mb, UINT dpi, int *actual )
     int size = scale( ICON_SIZE, dpi );
     LPCWSTR name = NULL;
     HINSTANCE inst;
-    LPWSTR first = NULL;
+    struct first_icon first = { 0 };
     HICON icon;
 
     /* The alert types' icons are the Mac's own at any size (user32's create_mac_system_icon). */
@@ -202,8 +209,8 @@ static HICON load_icon( const MSGBOXPARAMSW *mb, UINT dpi, int *actual )
 
     inst = GetModuleHandleW( NULL );
     EnumResourceNamesW( inst, (LPCWSTR)RT_GROUP_ICON, first_icon_proc, (LONG_PTR)&first );
-    icon = first ? load_own_icon( inst, first, size, actual ) : 0;
-    if (first && !IS_INTRESOURCE(first)) free( first );
+    icon = first.found ? load_own_icon( inst, first.name, size, actual ) : 0;
+    if (first.found && !IS_INTRESOURCE(first.name)) free( first.name );
     if (!icon) icon = load_own_icon( user32_module, (LPCWSTR)IDI_APPLICATION, size, actual );
     return icon;
 }
