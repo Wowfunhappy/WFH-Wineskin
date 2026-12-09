@@ -1592,7 +1592,10 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
  * - a byte-valued IP option (TTL, TOS, multicast TTL/loop) takes and gives only a byte or an int -- Linux reads
  *   the low byte of a shorter value and gives a byte to a buffer shorter than an int, as Windows does; Linux
  *   refuses a TTL above 255 and takes any non-zero multicast loop value as 1 (BSD keeps its low byte);
- * - an int-valued IPv6 option refuses a longer value -- Linux reads its first int. */
+ * - an int-valued IPv6 option refuses a longer value -- Linux reads its first int;
+ * - IPV6_MULTICAST_IF refuses interface 0 with EADDRNOTAVAIL -- Linux takes it as the default interface, as
+ *   Windows does. A socket starts with no interface and BSD has no way back to none once one is set, so 0 is
+ *   taken while no interface is set and refused after one was. */
 static BOOL is_flag_option( int level, int option )
 {
     if (level == SOL_SOCKET)
@@ -1620,6 +1623,13 @@ static int linux_setsockopt( int fd, int level, int option, const void *optval, 
     int value;
 
     if (is_ipv6_int_option( level, option ) && optlen > sizeof(int)) optlen = sizeof(int);
+    if (level == IPPROTO_IPV6 && option == IPV6_MULTICAST_IF && optlen >= sizeof(int))
+    {
+        socklen_t len = sizeof(value);
+
+        memcpy( &value, optval, sizeof(value) );
+        if (!value && !getsockopt( fd, level, option, &value, &len ) && !value) return 0;
+    }
     if (!is_ip_byte_option( level, option ) || optlen < 1) return setsockopt( fd, level, option, optval, optlen );
     if (optlen < sizeof(int)) value = *(const unsigned char *)optval;
     else memcpy( &value, optval, sizeof(value) );
@@ -2479,6 +2489,34 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
         case IOCTL_AFD_WINE_SET_IP_UNICAST_IF:
             return do_setsockopt( handle, io, IPPROTO_IP, IP_UNICAST_IF, in_buffer, in_size );
+#elif defined(IP_BOUND_IF)
+        /* WINESKIN: macOS's IP_BOUND_IF sends through the interface, as IP_UNICAST_IF does, and as it limits
+         * nothing received (ws2gaps/native/ifopts.c); it gives the index in host byte order, IP_UNICAST_IF in
+         * network byte order. */
+        case IOCTL_AFD_WINE_GET_IP_UNICAST_IF:
+        {
+            NTSTATUS status = do_getsockopt( handle, io, IPPROTO_IP, IP_BOUND_IF, out_buffer, out_size );
+            UINT32 index;
+
+            if (!status && io->Information >= sizeof(index))
+            {
+                memcpy( &index, out_buffer, sizeof(index) );
+                index = htonl( index );
+                memcpy( out_buffer, &index, sizeof(index) );
+            }
+            return status;
+        }
+
+        case IOCTL_AFD_WINE_SET_IP_UNICAST_IF:
+        {
+            UINT32 index;
+
+            if (in_size < sizeof(index))
+                return do_setsockopt( handle, io, IPPROTO_IP, IP_BOUND_IF, in_buffer, in_size );
+            memcpy( &index, in_buffer, sizeof(index) );
+            index = ntohl( index );
+            return do_setsockopt( handle, io, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index) );
+        }
 #endif
 
 #ifdef IPV6_ADD_MEMBERSHIP
@@ -2666,6 +2704,13 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
         case IOCTL_AFD_WINE_SET_IPV6_UNICAST_IF:
             return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_UNICAST_IF, in_buffer, in_size );
+#elif defined(IPV6_BOUND_IF)
+        /* WINESKIN: see IOCTL_AFD_WINE_GET_IP_UNICAST_IF; IPV6_UNICAST_IF's index is in host byte order. */
+        case IOCTL_AFD_WINE_GET_IPV6_UNICAST_IF:
+            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_BOUND_IF, out_buffer, out_size );
+
+        case IOCTL_AFD_WINE_SET_IPV6_UNICAST_IF:
+            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_BOUND_IF, in_buffer, in_size );
 #endif
 
         case IOCTL_AFD_WINE_GET_IPV6_V6ONLY:

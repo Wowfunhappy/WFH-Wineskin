@@ -236,12 +236,19 @@ int WINAPI getaddrinfo( const char *node, const char *service,
 
     if (ret && (!hints || !(hints->ai_flags & AI_NUMERICHOST)) && node)
     {
+        BOOL own_name;
+
         if (!fqdn && !(fqdn = get_fqdn()))
         {
             free( nodev6 );
             return WSA_NOT_ENOUGH_MEMORY;
         }
-        if (!strcmp( fqdn, node ) || (!strncmp( fqdn, node, strlen( node ) ) && fqdn[strlen( node )] == '.'))
+        /* WINESKIN: host names compare without regard to case */
+        own_name = !_stricmp( fqdn, node ) || (!_strnicmp( fqdn, node, strlen( node ) ) && fqdn[strlen( node )] == '.');
+        /* WINESKIN: the host name without its domain, which macOS doesn't resolve: it knows the host by its fully
+         * qualified name only (in .local, through multicast DNS), which gives what "" gives. */
+        if (own_name && _stricmp( fqdn, node )) ret = do_getaddrinfo( fqdn, service, hints, info );
+        if (ret && own_name)
         {
             /* If it didn't work it means the host name IP is not in /etc/hosts, try again
              * by sending a NULL host and avoid sending a NULL servname too because that

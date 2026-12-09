@@ -574,7 +574,7 @@ static VOID WINAPI oob_server ( server_params *par )
     do_synchronous_recv ( mem->sock[0].s, mem->sock[0].buf, n_expected, 0, par->buflen );
 
     ioctlsocket ( mem->sock[0].s, SIOCATMARK, &atmark );
-    todo_wine ok ( atmark == 0, "oob_server (%x): not at the OOB mark: %li\n", id, atmark );
+    ok ( atmark == 0, "oob_server (%x): not at the OOB mark: %li\n", id, atmark );
 
     /* cleanup */
     wsa_ok ( closesocket ( mem->sock[0].s ),  0 ==, "oob_server (%lx): closesocket error: %d\n" );
@@ -4748,8 +4748,8 @@ static void test_select(void)
      * data to be received twice. Avoid that messing with further tests by
      * calling recv() here. */
     ret = recv(fdRead, tmp_buf, sizeof(tmp_buf), 0);
-    todo_wine ok(ret == -1, "got %d\n", ret);
-    todo_wine ok(GetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+    ok(ret == -1, "got %d\n", ret);
+    ok(GetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
 
     /* When the connection is closed the socket is set in the read descriptor */
     ret = closesocket(fdRead);
@@ -5690,12 +5690,12 @@ static void test_fionread_siocatmark(void)
     ret = send(server, "a", 1, MSG_OOB);
     ok(ret == 1, "got %d\n", ret);
 
-    check_fionread_siocatmark_todo(client, 5, FALSE);
+    check_fionread_siocatmark_todo_oob(client, 5, FALSE);
 
     ret = recv(client, buffer, 3, 0);
     ok(ret == 3, "got %d\n", ret);
 
-    check_fionread_siocatmark_todo(client, 2, FALSE);
+    check_fionread_siocatmark_todo_oob(client, 2, FALSE);
 
     ret = recv(client, buffer, 1, MSG_OOB);
     ok(ret == 1, "got %d\n", ret);
@@ -5703,10 +5703,10 @@ static void test_fionread_siocatmark(void)
     /* wait for the data to be available */
     check_poll_mask_todo(client, POLLRDBAND, POLLRDBAND);
 
-    check_fionread_siocatmark_todo(client, 2, FALSE);
+    check_fionread_siocatmark_todo_oob(client, 2, FALSE);
 
     ret = recv(client, buffer, 5, 0);
-    todo_wine ok(ret == 2, "got %d\n", ret);
+    ok(ret == 2, "got %d\n", ret);
 
     check_fionread_siocatmark(client, 0, FALSE);
 
@@ -8627,7 +8627,7 @@ static void test_WSAPoll(void)
     ok(buffer[0] == 'A', "got %#x\n", buffer[0]);
 
     check_poll(client, POLLWRNORM);
-    check_poll_todo(server, POLLWRNORM);
+    check_poll(server, POLLWRNORM);
 
     /* Test shutdown. */
 
@@ -8635,14 +8635,14 @@ static void test_WSAPoll(void)
     ok(!ret, "got error %u\n", WSAGetLastError());
 
     check_poll(client, POLLWRNORM);
-    check_poll_todo(server, POLLWRNORM);
+    check_poll(server, POLLWRNORM);
 
     ret = shutdown(client, SD_SEND);
     ok(!ret, "got error %u\n", WSAGetLastError());
 
     check_poll(client, POLLWRNORM);
-    check_poll_mask_todo(server, 0, POLLHUP);
-    check_poll_todo(server, POLLWRNORM | POLLHUP);
+    check_poll_mask(server, 0, POLLHUP);
+    check_poll(server, POLLWRNORM | POLLHUP);
 
     closesocket(client);
     closesocket(server);

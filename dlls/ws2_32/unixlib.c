@@ -751,6 +751,22 @@ static NTSTATUS unix_getaddrinfo( void *args )
     }
 
     ret = getaddrinfo( params->node, service, hints ? &unix_hints : NULL, &unix_info );
+#ifdef __APPLE__
+    /* WINESKIN: macOS gives a service it doesn't know as EAI_NONAME, the error of a host it can't find (Linux
+     * gives EAI_SERVICE, Windows WSATYPE_NOT_FOUND). Without a host only the service can be unknown; with one, a
+     * lookup of the service alone (local, the services database) tells which of the two failed. A non-numeric
+     * service with AI_NUMERICSERV is EAI_NONAME everywhere. */
+    if (ret == EAI_NONAME && service && !(unix_hints.ai_flags & AI_NUMERICSERV))
+    {
+        struct addrinfo check = unix_hints, *check_info;
+        int check_ret;
+
+        check.ai_flags = 0;
+        if (!params->node) ret = EAI_SERVICE;
+        else if (!(check_ret = getaddrinfo( NULL, service, &check, &check_info ))) freeaddrinfo( check_info );
+        else if (check_ret == EAI_NONAME) ret = EAI_SERVICE;
+    }
+#endif
     if (ret)
         return addrinfo_err_from_unix( ret );
 

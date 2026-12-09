@@ -1622,6 +1622,12 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             if (!convert_index_to_luid( entry.if_index, &entry.luid )) continue;
             entry.protocol = (rtm->rtm_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
             entry.metric = rtm->rtm_rmx.rmx_hopcount;
+            /* WINESKIN: each route has its own addresses: a host route has no netmask (it is a /32), and one
+             * without a gateway is on-link, whose next hop Windows gives as 0.0.0.0 (BSD gives the interface's
+             * own address or a link address) */
+            entry.prefix.s_addr = 0;
+            entry.next_hop.s_addr = 0;
+            entry.prefix_len = (rtm->rtm_flags & RTF_HOST) ? 32 : 0;
 
             addr_ptr = (char *)(rtm + 1);
 
@@ -1678,7 +1684,9 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
                     entry.prefix = addr;
                     dst_family = sa->sa_family;
                     break;
-                case RTA_GATEWAY: entry.next_hop = addr; break;
+                case RTA_GATEWAY:
+                    if (rtm->rtm_flags & RTF_GATEWAY) entry.next_hop = addr; /* WINESKIN: see above */
+                    break;
                 case RTA_NETMASK: entry.prefix_len = mask_v4_to_prefix( &addr ); break;
                 default:
                     WARN( "Unexpected address type 0x%x\n", i );

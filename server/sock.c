@@ -62,6 +62,10 @@
 #ifdef HAVE_LINUX_RTNETLINK_H
 # include <linux/rtnetlink.h>
 #endif
+#ifdef __APPLE__
+# include <sys/ioctl.h>
+# include <sys/kern_event.h>
+#endif
 
 #ifdef HAVE_NETIPX_IPX_H
 # include <netipx/ipx.h>
@@ -2131,6 +2135,13 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
             set_win32_error( WSAEAFNOSUPPORT );
         return -1;
     }
+    /* WINESKIN: a type no host socket has: what Linux's socket() gives as EINVAL below; macOS's gives other
+     * errors (EPROTONOSUPPORT, EPROTOTYPE, EAFNOSUPPORT for AF_UNSPEC) */
+    if (unix_type < 0)
+    {
+        set_win32_error( WSAESOCKTNOSUPPORT );
+        return -1;
+    }
 
     sockfd = socket( unix_family, unix_type, unix_protocol );
 #ifdef linux
@@ -2162,6 +2173,9 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
     if (sockfd == -1)
     {
         if (errno == EINVAL) set_win32_error( WSAESOCKTNOSUPPORT );
+        /* WINESKIN: macOS gives a protocol of another type of socket (a stream of UDP) as EPROTOTYPE; Linux and
+         * Windows as EPROTONOSUPPORT */
+        else if (errno == EPROTOTYPE) set_win32_error( WSAEPROTONOSUPPORT );
 #ifdef AF_BLUETOOTH
         else if (errno == ESOCKTNOSUPPORT && unix_family == AF_BLUETOOTH)
             set_win32_error( WSAEAFNOSUPPORT );
@@ -3015,6 +3029,14 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
 #endif
         ret = connect( unix_fd, &unix_addr.addr, unix_len );
+#ifdef __APPLE__
+        /* WINESKIN: an AF_UNSPEC address dissolves a datagram socket's association (connected or not, as on
+         * Linux); macOS's connect() dissolves it, keeping the local address, and then fails on the address
+         * (EAFNOSUPPORT, or EINVAL when its length is not the socket's own; ws2gaps/native/udpunspec.c) */
+        if (ret < 0 && sock->type == WS_SOCK_DGRAM && unix_addr.addr.sa_family == AF_UNSPEC
+                && (errno == EAFNOSUPPORT || errno == EINVAL))
+            ret = 0;
+#endif
         if (ret < 0 && errno == ECONNABORTED)
         {
             /* On Linux with nonblocking socket if the previous connect() failed for any reason (including
@@ -3403,6 +3425,17 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         {
             if (errno == EADDRINUSE && sock->reuseaddr)
                 errno = EACCES;
+#ifdef __APPLE__
+            /* WINESKIN: macOS refuses an IPv6 address whose scope is no interface's index with EINVAL; Windows
+             * takes it as an address that isn't there */
+            {
+                char ifname[IF_NAMESIZE];
+
+                if (errno == EINVAL && bind_addr.addr.sa_family == AF_INET6 && bind_addr.in6.sin6_scope_id
+                        && !if_indextoname( bind_addr.in6.sin6_scope_id, ifname ))
+                    errno = EADDRNOTAVAIL;
+            }
+#endif
 
             set_error( sock_get_ntstatus( errno ) );
             return;
@@ -3989,7 +4022,7 @@ static void poll_socket( struct sock *poll_sock, struct async *async, int exclus
     set_error( STATUS_PENDING );
 }
 
-#ifdef HAVE_LINUX_RTNETLINK_H
+#if defined(HAVE_LINUX_RTNETLINK_H) || defined(__APPLE__) /* WINESKIN: see ifchange_poll_event() */
 
 /* only keep one ifchange object around, all sockets waiting for wakeups will look to it */
 static struct object *ifchange_object;
@@ -4053,7 +4086,8 @@ static int ifchange_get_poll_events( struct fd *fd )
 }
 
 /* wake up all the sockets waiting for a change notification event */
-static void ifchange_wake_up( struct object *obj, unsigned int status )
+/* WINESKIN: only those of the address family (WS_AF_*) whose addresses changed, unless it is 0 */
+static void ifchange_wake_up( struct object *obj, unsigned int status, int family )
 {
     struct ifchange *ifchange = (struct ifchange *)obj;
     struct list *ptr, *next;
@@ -4064,12 +4098,67 @@ static void ifchange_wake_up( struct object *obj, unsigned int status )
     {
         struct sock *sock = LIST_ENTRY( ptr, struct sock, ifchange_entry );
 
+        if (family && sock->family != family) continue; /* WINESKIN */
         assert( sock->ifchange_obj );
         async_wake_up( &sock->ifchange_q, status ); /* issue ifchange notification for the socket */
         sock_release_ifchange( sock ); /* remove socket from list and decrement ifchange refcount */
     }
 }
 
+#ifdef __APPLE__
+/* WINESKIN: the kernel's network events (the source of nsiproxy's address change notifications too), one event a
+ * read (a longer one is cut short): an address added to, changed on or removed from an interface wakes the
+ * sockets of its family, as on Windows (each family has its own address list there). */
+static void ifchange_poll_event( struct fd *fd, int event )
+{
+    struct object *ifchange = get_fd_user( fd );
+    unsigned int status = STATUS_PENDING;
+    struct kern_event_msg msg;
+    int r, family = 0;
+
+    r = recv( get_unix_fd( fd ), &msg, sizeof(msg), MSG_DONTWAIT );
+    if (r < 0)
+    {
+        if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR)
+            return;  /* retry when poll() says the socket is ready */
+        status = sock_get_ntstatus( errno );
+    }
+    else if (r >= offsetof( struct kern_event_msg, event_data ))
+    {
+        if (msg.vendor_code != KEV_VENDOR_APPLE || msg.kev_class != KEV_NETWORK_CLASS)
+            return;
+        if (msg.kev_subclass == KEV_INET_SUBCLASS)
+        {
+            switch (msg.event_code)
+            {
+            case KEV_INET_NEW_ADDR:
+            case KEV_INET_CHANGED_ADDR:
+            case KEV_INET_ADDR_DELETED:
+                status = STATUS_SUCCESS;
+                family = WS_AF_INET;
+                break;
+            }
+        }
+        else if (msg.kev_subclass == KEV_INET6_SUBCLASS)
+        {
+            switch (msg.event_code)
+            {
+            case KEV_INET6_NEW_USER_ADDR:
+            case KEV_INET6_CHANGED_ADDR:
+            case KEV_INET6_ADDR_DELETED:
+            case KEV_INET6_NEW_LL_ADDR:
+            case KEV_INET6_NEW_RTADV_ADDR:
+                status = STATUS_SUCCESS;
+                family = WS_AF_INET6;
+                break;
+            }
+        }
+    }
+    else if (!r) status = STATUS_CANCELLED;
+
+    if (status != STATUS_PENDING) ifchange_wake_up( ifchange, status, family );
+}
+#else
 static void ifchange_poll_event( struct fd *fd, int event )
 {
     struct object *ifchange = get_fd_user( fd );
@@ -4098,8 +4187,9 @@ static void ifchange_poll_event( struct fd *fd, int event )
     }
     else status = STATUS_CANCELLED;
 
-    if (status != STATUS_PENDING) ifchange_wake_up( ifchange, status );
+    if (status != STATUS_PENDING) ifchange_wake_up( ifchange, status, 0 );
 }
+#endif /* __APPLE__ */
 
 #endif
 
@@ -4107,9 +4197,18 @@ static void ifchange_poll_event( struct fd *fd, int event )
  * it will wake up when a notification event occurs */
  static struct object *get_ifchange( void )
  {
-#ifdef HAVE_LINUX_RTNETLINK_H
+#if defined(HAVE_LINUX_RTNETLINK_H) || defined(__APPLE__) /* WINESKIN */
     struct ifchange *ifchange;
+#ifdef __APPLE__
+    static const struct kev_request req =
+    {
+        .vendor_code = KEV_VENDOR_APPLE,
+        .kev_class = KEV_NETWORK_CLASS,
+        .kev_subclass = KEV_ANY_SUBCLASS,
+    };
+#else
     struct sockaddr_nl addr;
+#endif
     int unix_fd;
 
     if (ifchange_object)
@@ -4118,6 +4217,22 @@ static void ifchange_poll_event( struct fd *fd, int event )
         return grab_object( ifchange_object );
     }
 
+#ifdef __APPLE__
+    /* WINESKIN: see ifchange_poll_event() */
+    unix_fd = socket( PF_SYSTEM, SOCK_RAW, SYSPROTO_EVENT );
+    if (unix_fd == -1)
+    {
+        set_error( sock_get_ntstatus( errno ));
+        return NULL;
+    }
+    if (ioctl( unix_fd, SIOCSKEVFILT, &req ) == -1)
+    {
+        close( unix_fd );
+        set_error( sock_get_ntstatus( errno ));
+        return NULL;
+    }
+    fcntl( unix_fd, F_SETFL, O_NONBLOCK ); /* make socket nonblocking */
+#else
     /* create the socket we need for processing interface change notifications */
     unix_fd = socket( PF_NETLINK, SOCK_RAW, NETLINK_ROUTE );
     if (unix_fd == -1)
@@ -4136,6 +4251,7 @@ static void ifchange_poll_event( struct fd *fd, int event )
         set_error( sock_get_ntstatus( errno ));
         return NULL;
     }
+#endif
     if (!(ifchange = alloc_object( &ifchange_ops )))
     {
         close( unix_fd );
@@ -4163,7 +4279,7 @@ static void ifchange_poll_event( struct fd *fd, int event )
 /* add the socket to the interface change notification list */
 static void ifchange_add_sock( struct object *obj, struct sock *sock )
 {
-#ifdef HAVE_LINUX_RTNETLINK_H
+#if defined(HAVE_LINUX_RTNETLINK_H) || defined(__APPLE__) /* WINESKIN */
     struct ifchange *ifchange = (struct ifchange *)obj;
 
     list_add_tail( &ifchange->sockets, &sock->ifchange_entry );
@@ -4278,6 +4394,13 @@ DECL_HANDLER(recv_socket)
         status = STATUS_PIPE_DISCONNECTED;
     else if (sock->reset)
         status = STATUS_CONNECTION_RESET;
+#ifdef __APPLE__
+    /* WINESKIN: a stream socket that is not connected. Linux's poll() reports one as hung up and the client's
+     * receive fails at once (ENOTCONN), as on Windows; macOS's reports nothing, and the receive would wait for
+     * a connection. */
+    else if (sock->type == WS_SOCK_STREAM && sock->state == SOCK_UNCONNECTED)
+        status = STATUS_ALERTED;
+#endif
     else if (!async_queued( &sock->read_q ))
     {
         /* If read_q is not empty, we cannot really tell if the already queued
