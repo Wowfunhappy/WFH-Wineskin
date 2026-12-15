@@ -69,7 +69,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_texture1d_QueryInterface(ID3D11Texture1D 
 static ULONG STDMETHODCALLTYPE d3d11_texture1d_AddRef(ID3D11Texture1D *iface)
 {
     struct d3d_texture1d *texture = impl_from_ID3D11Texture1D(iface);
-    ULONG refcount = InterlockedIncrement(&texture->refcount);
+    BOOL wrapper = !!texture->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedIncrement(&texture->refcount);
 
     TRACE("%p increasing refcount to %lu.\n", texture, refcount);
 
@@ -77,7 +82,11 @@ static ULONG STDMETHODCALLTYPE d3d11_texture1d_AddRef(ID3D11Texture1D *iface)
     {
         ID3D11Device5_AddRef(texture->device);
         wined3d_texture_incref(texture->wined3d_texture);
+        if (wrapper)
+            ++texture->wrapper.holds;
     }
+    if (wrapper)
+        wined3d_mutex_unlock();
 
     return refcount;
 }
@@ -85,7 +94,12 @@ static ULONG STDMETHODCALLTYPE d3d11_texture1d_AddRef(ID3D11Texture1D *iface)
 static ULONG STDMETHODCALLTYPE d3d11_texture1d_Release(ID3D11Texture1D *iface)
 {
     struct d3d_texture1d *texture = impl_from_ID3D11Texture1D(iface);
-    ULONG refcount = InterlockedDecrement(&texture->refcount);
+    BOOL wrapper = !!texture->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedDecrement(&texture->refcount);
 
     TRACE("%p decreasing refcount to %lu.\n", texture, refcount);
 
@@ -93,9 +107,18 @@ static ULONG STDMETHODCALLTYPE d3d11_texture1d_Release(ID3D11Texture1D *iface)
     {
         ID3D11Device5 *device = texture->device;
         wined3d_texture_decref(texture->wined3d_texture);
+        if (wrapper)
+        {
+            d3d_wrapper_unhold(&texture->wrapper);
+            wined3d_mutex_unlock();
+        }
         /* Release the device last, it may cause the wined3d device to be
          * destroyed. */
         ID3D11Device5_Release(device);
+    }
+    else if (wrapper)
+    {
+        wined3d_mutex_unlock();
     }
 
     return refcount;
@@ -438,7 +461,8 @@ HRESULT d3d_device_create_dxgi_resource(IUnknown *device, struct wined3d_resourc
 }
 
 HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DESC *desc,
-        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture1d **out)
+        struct wined3d_texture *wined3d_texture, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_texture1d **out)
 {
     struct wined3d_resource_desc wined3d_desc;
     struct d3d_texture1d *texture;
@@ -476,8 +500,11 @@ HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DE
     wined3d_mutex_lock();
     if (wined3d_texture)
     {
-        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
-                texture, &d3d_texture1d_wined3d_parent_ops);
+        if (wrapper)
+            d3d_wrapper_init(&texture->wrapper, texture, &texture->dxgi_resource);
+        else
+            wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
+                    texture, &d3d_texture1d_wined3d_parent_ops);
         wined3d_texture_incref(wined3d_texture);
         texture->wined3d_texture = wined3d_texture;
     }
@@ -501,6 +528,8 @@ HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DE
     {
         ERR("Failed to create DXGI resource, returning %#.lx\n", hr);
         wined3d_texture_decref(texture->wined3d_texture);
+        if (wrapper)
+            free(texture);
         wined3d_mutex_unlock();
         return hr;
     }
@@ -555,7 +584,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_texture2d_QueryInterface(ID3D11Texture2D 
 static ULONG STDMETHODCALLTYPE d3d11_texture2d_AddRef(ID3D11Texture2D *iface)
 {
     struct d3d_texture2d *texture = impl_from_ID3D11Texture2D(iface);
-    ULONG refcount = InterlockedIncrement(&texture->refcount);
+    BOOL wrapper = !!texture->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedIncrement(&texture->refcount);
 
     TRACE("%p increasing refcount to %lu.\n", texture, refcount);
 
@@ -565,7 +599,11 @@ static ULONG STDMETHODCALLTYPE d3d11_texture2d_AddRef(ID3D11Texture2D *iface)
         wined3d_texture_incref(texture->wined3d_texture);
         if (texture->swapchain)
             wined3d_swapchain_incref(texture->swapchain);
+        if (wrapper)
+            ++texture->wrapper.holds;
     }
+    if (wrapper)
+        wined3d_mutex_unlock();
 
     return refcount;
 }
@@ -573,7 +611,12 @@ static ULONG STDMETHODCALLTYPE d3d11_texture2d_AddRef(ID3D11Texture2D *iface)
 static ULONG STDMETHODCALLTYPE d3d11_texture2d_Release(ID3D11Texture2D *iface)
 {
     struct d3d_texture2d *texture = impl_from_ID3D11Texture2D(iface);
-    ULONG refcount = InterlockedDecrement(&texture->refcount);
+    BOOL wrapper = !!texture->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedDecrement(&texture->refcount);
 
     TRACE("%p decreasing refcount to %lu.\n", texture, refcount);
 
@@ -585,9 +628,18 @@ static ULONG STDMETHODCALLTYPE d3d11_texture2d_Release(ID3D11Texture2D *iface)
         /* Releasing the texture may free the d3d11 object, so do not access it
          * after releasing the texture. */
         wined3d_texture_decref(texture->wined3d_texture);
+        if (wrapper)
+        {
+            d3d_wrapper_unhold(&texture->wrapper);
+            wined3d_mutex_unlock();
+        }
         /* Release the device last, it may cause the wined3d device to be
          * destroyed. */
         ID3D11Device5_Release(device);
+    }
+    else if (wrapper)
+    {
+        wined3d_mutex_unlock();
     }
 
     return refcount;
@@ -967,7 +1019,8 @@ static BOOL validate_texture2d_desc(const D3D11_TEXTURE2D_DESC *desc, D3D_FEATUR
 }
 
 HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DESC *desc,
-        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture2d **out)
+        struct wined3d_texture *wined3d_texture, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_texture2d **out)
 {
     struct d3d_texture2d *texture;
     BOOL needs_surface;
@@ -991,8 +1044,11 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
 
     if (wined3d_texture)
     {
-        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
-                texture, &d3d_texture2d_wined3d_parent_ops);
+        if (wrapper)
+            d3d_wrapper_init(&texture->wrapper, texture, &texture->dxgi_resource);
+        else
+            wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
+                    texture, &d3d_texture2d_wined3d_parent_ops);
         wined3d_texture_incref(wined3d_texture);
         texture->wined3d_texture = wined3d_texture;
 
@@ -1043,7 +1099,11 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     if (FAILED(hr))
     {
         ERR("Failed to create DXGI resource, returning %#.lx\n", hr);
+        if (wrapper && texture->swapchain)
+            wined3d_swapchain_decref(texture->swapchain);
         wined3d_texture_decref(texture->wined3d_texture);
+        if (wrapper)
+            free(texture);
         wined3d_mutex_unlock();
         return hr;
     }
@@ -1103,7 +1163,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_texture3d_QueryInterface(ID3D11Texture3D 
 static ULONG STDMETHODCALLTYPE d3d11_texture3d_AddRef(ID3D11Texture3D *iface)
 {
     struct d3d_texture3d *texture = impl_from_ID3D11Texture3D(iface);
-    ULONG refcount = InterlockedIncrement(&texture->refcount);
+    BOOL wrapper = !!texture->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedIncrement(&texture->refcount);
 
     TRACE("%p increasing refcount to %lu.\n", texture, refcount);
 
@@ -1111,7 +1176,11 @@ static ULONG STDMETHODCALLTYPE d3d11_texture3d_AddRef(ID3D11Texture3D *iface)
     {
         ID3D11Device5_AddRef(texture->device);
         wined3d_texture_incref(texture->wined3d_texture);
+        if (wrapper)
+            ++texture->wrapper.holds;
     }
+    if (wrapper)
+        wined3d_mutex_unlock();
 
     return refcount;
 }
@@ -1128,7 +1197,12 @@ static void STDMETHODCALLTYPE d3d_texture3d_wined3d_object_released(void *parent
 static ULONG STDMETHODCALLTYPE d3d11_texture3d_Release(ID3D11Texture3D *iface)
 {
     struct d3d_texture3d *texture = impl_from_ID3D11Texture3D(iface);
-    ULONG refcount = InterlockedDecrement(&texture->refcount);
+    BOOL wrapper = !!texture->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedDecrement(&texture->refcount);
 
     TRACE("%p decreasing refcount to %lu.\n", texture, refcount);
 
@@ -1137,9 +1211,18 @@ static ULONG STDMETHODCALLTYPE d3d11_texture3d_Release(ID3D11Texture3D *iface)
         ID3D11Device5 *device = texture->device;
 
         wined3d_texture_decref(texture->wined3d_texture);
+        if (wrapper)
+        {
+            d3d_wrapper_unhold(&texture->wrapper);
+            wined3d_mutex_unlock();
+        }
         /* Release the device last, it may cause the wined3d device to be
          * destroyed. */
         ID3D11Device5_Release(device);
+    }
+    else if (wrapper)
+    {
+        wined3d_mutex_unlock();
     }
 
     return refcount;
@@ -1446,7 +1529,8 @@ static const struct wined3d_parent_ops d3d_texture3d_wined3d_parent_ops =
 };
 
 static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_device *device,
-        const D3D11_TEXTURE3D_DESC *desc, struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data)
+        const D3D11_TEXTURE3D_DESC *desc, struct wined3d_texture *wined3d_texture, BOOL wrapper,
+        const D3D11_SUBRESOURCE_DATA *data)
 {
     struct wined3d_resource_desc wined3d_desc;
     unsigned int levels;
@@ -1483,8 +1567,11 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
 
     if (wined3d_texture)
     {
-        wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
-                texture, &d3d_texture3d_wined3d_parent_ops);
+        if (wrapper)
+            d3d_wrapper_init(&texture->wrapper, texture, &texture->dxgi_resource);
+        else
+            wined3d_resource_set_parent(wined3d_texture_get_resource(wined3d_texture),
+                    texture, &d3d_texture3d_wined3d_parent_ops);
         wined3d_texture_incref(wined3d_texture);
         texture->wined3d_texture = wined3d_texture;
     }
@@ -1518,7 +1605,8 @@ static HRESULT d3d_texture3d_init(struct d3d_texture3d *texture, struct d3d_devi
 }
 
 HRESULT d3d_texture3d_create(struct d3d_device *device, const D3D11_TEXTURE3D_DESC *desc,
-        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture3d **texture)
+        struct wined3d_texture *wined3d_texture, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_texture3d **texture)
 {
     struct d3d_texture3d *object;
     HRESULT hr;
@@ -1526,7 +1614,7 @@ HRESULT d3d_texture3d_create(struct d3d_device *device, const D3D11_TEXTURE3D_DE
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    if (FAILED(hr = d3d_texture3d_init(object, device, desc, wined3d_texture, data)))
+    if (FAILED(hr = d3d_texture3d_init(object, device, desc, wined3d_texture, wrapper, data)))
     {
         WARN("Failed to initialise texture, hr %#lx.\n", hr);
         free(object);

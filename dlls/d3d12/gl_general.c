@@ -114,8 +114,9 @@ void d3d12_gl_general_root_destroy(struct d3d12_gl_general_root *root)
 {
     UINT i;
     if (!root) return;
-    for (i = 0; i < root->parameter_count; ++i) free(root->parameters[i].ranges);
-    for (i = 0; i < root->static_sampler_count; ++i)
+    /* A root signature whose creation failed can have counts without arrays. */
+    for (i = 0; root->parameters && i < root->parameter_count; ++i) free(root->parameters[i].ranges);
+    for (i = 0; root->static_samplers && i < root->static_sampler_count; ++i)
         d3d12_gl_sampler_release(root->static_samplers[i].state);
     free(root->parameters);
     free(root->static_samplers);

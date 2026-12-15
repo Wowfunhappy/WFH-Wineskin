@@ -81,7 +81,6 @@ static ULONG STDMETHODCALLTYPE gl_device_Release(ID3D12Device9 *iface)
         d3d12_gl_index_cache_destroy(device);
         d3d12_gl_view_cache_destroy(device);
         d3d12_gl_resolve_destroy(device);
-        d3d12_gl_wrapped_destroy(device);
         IUnknown_Release(device->dxgi_device);
         DeleteCriticalSection(&device->mutex);
         free(device);
@@ -231,8 +230,8 @@ static void STDMETHODCALLTYPE on12_AcquireResources(IWineD3D12GLOn12 *iface, ID3
     }
 }
 
-static void STDMETHODCALLTYPE on12_ReleaseResources(IWineD3D12GLOn12 *iface, ID3D11Resource *const *resources,
-        UINT count)
+static void STDMETHODCALLTYPE on12_ReleaseResources(IWineD3D12GLOn12 *iface,
+        struct wined3d_resource *const *resources, UINT count)
 {
     d3d12_gl_wrapped_written(impl_from_IWineD3D12GLOn12(iface), resources, count);
 }

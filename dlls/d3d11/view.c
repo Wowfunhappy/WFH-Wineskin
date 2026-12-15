@@ -1192,6 +1192,8 @@ static void STDMETHODCALLTYPE d3d_depth_stencil_view_wined3d_object_destroyed(vo
 {
     struct d3d_depthstencil_view *view = parent;
 
+    if (view->wrapper_hold)
+        d3d11_resource_wrapper_unhold(view->resource);
     wined3d_private_store_cleanup(&view->private_store);
     free(parent);
 }
@@ -1274,6 +1276,12 @@ static HRESULT d3d_depthstencil_view_init(struct d3d_depthstencil_view *view, st
     view->ID3D10DepthStencilView_iface.lpVtbl = &d3d10_depthstencil_view_vtbl;
     view->refcount = 1;
 
+    if (!d3d11_resource_allows_bind(resource, D3D11_BIND_DEPTH_STENCIL))
+    {
+        WARN("Resource %p was not wrapped for this kind of view.\n", resource);
+        return E_INVALIDARG;
+    }
+
     if (!desc)
     {
         hr = set_dsv_desc_from_resource(&view->desc, resource);
@@ -1306,6 +1314,7 @@ static HRESULT d3d_depthstencil_view_init(struct d3d_depthstencil_view *view, st
     wined3d_private_store_init(&view->private_store);
     wined3d_mutex_unlock();
     view->resource = resource;
+    view->wrapper_hold = d3d11_resource_wrapper_hold(resource);
     ID3D11Device5_AddRef(view->device = &device->ID3D11Device5_iface);
 
     return S_OK;
@@ -1627,6 +1636,8 @@ static void STDMETHODCALLTYPE d3d_render_target_view_wined3d_object_destroyed(vo
 {
     struct d3d_rendertarget_view *view = parent;
 
+    if (view->wrapper_hold)
+        d3d11_resource_wrapper_unhold(view->resource);
     wined3d_private_store_cleanup(&view->private_store);
     free(parent);
 }
@@ -1717,6 +1728,12 @@ static HRESULT d3d_rendertarget_view_init(struct d3d_rendertarget_view *view, st
     view->ID3D10RenderTargetView_iface.lpVtbl = &d3d10_rendertarget_view_vtbl;
     view->refcount = 1;
 
+    if (!d3d11_resource_allows_bind(resource, D3D11_BIND_RENDER_TARGET))
+    {
+        WARN("Resource %p was not wrapped for this kind of view.\n", resource);
+        return E_INVALIDARG;
+    }
+
     if (!desc)
     {
         hr = set_rtv_desc_from_resource(&view->desc, resource);
@@ -1752,6 +1769,7 @@ static HRESULT d3d_rendertarget_view_init(struct d3d_rendertarget_view *view, st
     wined3d_private_store_init(&view->private_store);
     wined3d_mutex_unlock();
     view->resource = resource;
+    view->wrapper_hold = d3d11_resource_wrapper_hold(resource);
     ID3D11Device5_AddRef(view->device = &device->ID3D11Device5_iface);
 
     return S_OK;
@@ -2087,6 +2105,8 @@ static void STDMETHODCALLTYPE d3d_shader_resource_view_wined3d_object_destroyed(
 {
     struct d3d_shader_resource_view *view = parent;
 
+    if (view->wrapper_hold)
+        d3d11_resource_wrapper_unhold(view->resource);
     wined3d_private_store_cleanup(&view->private_store);
     free(parent);
 }
@@ -2214,6 +2234,12 @@ static HRESULT d3d_shader_resource_view_init(struct d3d_shader_resource_view *vi
     view->ID3D10ShaderResourceView1_iface.lpVtbl = &d3d10_shader_resource_view_vtbl;
     view->refcount = 1;
 
+    if (!d3d11_resource_allows_bind(resource, D3D11_BIND_SHADER_RESOURCE))
+    {
+        WARN("Resource %p was not wrapped for this kind of view.\n", resource);
+        return E_INVALIDARG;
+    }
+
     if (!desc)
     {
         hr = set_srv_desc_from_resource(&view->desc, resource);
@@ -2253,6 +2279,7 @@ static HRESULT d3d_shader_resource_view_init(struct d3d_shader_resource_view *vi
     wined3d_private_store_init(&view->private_store);
     wined3d_mutex_unlock();
     view->resource = resource;
+    view->wrapper_hold = d3d11_resource_wrapper_hold(resource);
     ID3D11Device5_AddRef(view->device = &device->ID3D11Device5_iface);
 
     return S_OK;
@@ -2437,6 +2464,8 @@ static void STDMETHODCALLTYPE d3d11_unordered_access_view_wined3d_object_destroy
 {
     struct d3d11_unordered_access_view *view = parent;
 
+    if (view->wrapper_hold)
+        d3d11_resource_wrapper_unhold(view->resource);
     wined3d_private_store_cleanup(&view->private_store);
     free(parent);
 }
@@ -2522,6 +2551,12 @@ static HRESULT d3d11_unordered_access_view_init(struct d3d11_unordered_access_vi
     view->ID3D11UnorderedAccessView_iface.lpVtbl = &d3d11_unordered_access_view_vtbl;
     view->refcount = 1;
 
+    if (!d3d11_resource_allows_bind(resource, D3D11_BIND_UNORDERED_ACCESS))
+    {
+        WARN("Resource %p was not wrapped for this kind of view.\n", resource);
+        return E_INVALIDARG;
+    }
+
     if (!desc)
     {
         hr = set_uav_desc_from_resource(&view->desc, resource);
@@ -2556,6 +2591,7 @@ static HRESULT d3d11_unordered_access_view_init(struct d3d11_unordered_access_vi
     wined3d_private_store_init(&view->private_store);
     wined3d_mutex_unlock();
     view->resource = resource;
+    view->wrapper_hold = d3d11_resource_wrapper_hold(resource);
     ID3D11Device5_AddRef(view->device = &device->ID3D11Device5_iface);
 
     return S_OK;

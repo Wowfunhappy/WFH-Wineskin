@@ -20,7 +20,6 @@ struct gl_buffer_cache_entry;
 struct gl_index_cache;
 struct gl_signal_worker;
 struct gl_cpu_memory;
-struct gl_wrapped;
 struct gl_resolve;
 struct gl_sampler;
 struct gl_state;
@@ -100,10 +99,9 @@ struct d3d12_gl_device
     BOOL strip_cut_known, primitive_restart;
     /* D3D11On12: once a Direct3D 11 device of D3D11On12 exists, "on12" is set for good and the device lock also holds
      * the wined3d lock, taken first. Each Direct3D 11 device has a wined3d shared context of its own beside the
-     * frontend's immediate context. "wrapped" lists the resources D3D11On12 wrapped. */
+     * frontend's immediate context. */
     IWineD3D12GLOn12 IWineD3D12GLOn12_iface;
     LONG on12;
-    struct gl_wrapped *wrapped;
     /* Shaders, states and scratch textures of ResolveSubresourceRegion() (gl_resource.c). */
     struct gl_resolve *resolve;
 };
@@ -719,8 +717,7 @@ HRESULT d3d12_gl_queue_check_on12(struct d3d12_gl_device *, IUnknown *);
 BOOL d3d12_gl_queues_resume_on12(struct d3d12_gl_device *, ID3D12CommandQueue *const *, UINT);
 HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *, IWineD3D11Frontend *, IUnknown *, const D3D11_RESOURCE_FLAGS *,
         REFIID, void **);
-void d3d12_gl_wrapped_written(struct d3d12_gl_device *, ID3D11Resource *const *, UINT);
-void d3d12_gl_wrapped_destroy(struct d3d12_gl_device *);
+void d3d12_gl_wrapped_written(struct d3d12_gl_device *, struct wined3d_resource *const *, UINT);
 HRESULT d3d12_gl_aliasing_barrier(struct d3d12_gl_device *, ID3D12Resource *, ID3D12Resource *, BOOL);
 HRESULT d3d12_gl_memory_heap_create(struct d3d12_gl_device *, const D3D12_HEAP_DESC *, REFIID, void **);
 HRESULT d3d12_gl_existing_heap_create(struct d3d12_gl_device *, void *, SIZE_T, BOOL, REFIID, void **);

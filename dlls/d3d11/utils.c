@@ -749,6 +749,104 @@ struct wined3d_resource *wined3d_resource_from_d3d11_resource(ID3D11Resource *re
     }
 }
 
+void d3d_wrapper_init(struct d3d_wrapper *wrapper, void *object, IUnknown **dxgi_resource)
+{
+    wrapper->object = object;
+    wrapper->dxgi_resource = dxgi_resource;
+    wrapper->holds = 1;
+}
+
+/* Caller holds the wined3d lock. */
+void d3d_wrapper_unhold(struct d3d_wrapper *wrapper)
+{
+    if (--wrapper->holds)
+        return;
+    if (*wrapper->dxgi_resource)
+        IUnknown_Release(*wrapper->dxgi_resource);
+    free(wrapper->object);
+}
+
+/* The wrapper state of a resource object that is a wrapper. */
+static struct d3d_wrapper *d3d11_resource_wrapper(ID3D11Resource *resource, UINT *bind_flags)
+{
+    D3D11_RESOURCE_DIMENSION dimension;
+    struct d3d_wrapper *wrapper;
+    struct d3d_texture1d *texture1d;
+    struct d3d_texture2d *texture2d;
+    struct d3d_texture3d *texture3d;
+    struct d3d_buffer *buffer;
+
+    ID3D11Resource_GetType(resource, &dimension);
+
+    switch (dimension)
+    {
+        case D3D11_RESOURCE_DIMENSION_BUFFER:
+            buffer = unsafe_impl_from_ID3D11Buffer((ID3D11Buffer *)resource);
+            wrapper = &buffer->wrapper;
+            *bind_flags = buffer->desc.BindFlags;
+            break;
+
+        case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+            texture1d = unsafe_impl_from_ID3D11Texture1D((ID3D11Texture1D *)resource);
+            wrapper = &texture1d->wrapper;
+            *bind_flags = texture1d->desc.BindFlags;
+            break;
+
+        case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+            texture2d = unsafe_impl_from_ID3D11Texture2D((ID3D11Texture2D *)resource);
+            wrapper = &texture2d->wrapper;
+            *bind_flags = texture2d->desc.BindFlags;
+            break;
+
+        case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+            texture3d = unsafe_impl_from_ID3D11Texture3D((ID3D11Texture3D *)resource);
+            wrapper = &texture3d->wrapper;
+            *bind_flags = texture3d->desc.BindFlags;
+            break;
+
+        default:
+            return NULL;
+    }
+    return wrapper->object ? wrapper : NULL;
+}
+
+/* Holds a resource object for a view of it if it is a wrapper; whether it is. */
+BOOL d3d11_resource_wrapper_hold(ID3D11Resource *resource)
+{
+    struct d3d_wrapper *wrapper;
+    UINT bind_flags;
+
+    if (!(wrapper = d3d11_resource_wrapper(resource, &bind_flags)))
+        return FALSE;
+    wined3d_mutex_lock();
+    ++wrapper->holds;
+    wined3d_mutex_unlock();
+    return TRUE;
+}
+
+void d3d11_resource_wrapper_unhold(ID3D11Resource *resource)
+{
+    struct d3d_wrapper *wrapper;
+    UINT bind_flags;
+
+    if (!(wrapper = d3d11_resource_wrapper(resource, &bind_flags)))
+        return;
+    wined3d_mutex_lock();
+    d3d_wrapper_unhold(wrapper);
+    wined3d_mutex_unlock();
+}
+
+/* A wrapper serves the uses its own D3D11_RESOURCE_FLAGS named, which can be fewer than those of the wined3d resource
+ * it shares; wined3d checks the uses of every other resource. */
+BOOL d3d11_resource_allows_bind(ID3D11Resource *resource, UINT bind_flags)
+{
+    UINT resource_flags;
+
+    if (!d3d11_resource_wrapper(resource, &resource_flags))
+        return TRUE;
+    return (resource_flags & bind_flags) == bind_flags;
+}
+
 struct wined3d_resource *wined3d_resource_from_d3d10_resource(ID3D10Resource *resource)
 {
     D3D10_RESOURCE_DIMENSION dimension;

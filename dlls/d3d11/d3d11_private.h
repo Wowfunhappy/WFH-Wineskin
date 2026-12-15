@@ -39,6 +39,7 @@
 #include "wine/d3d12_gl.h"
 #include "wine/winedxgi.h"
 #include "wine/rbtree.h"
+#include "wine/list.h"
 
 struct d3d_device;
 
@@ -115,6 +116,23 @@ static inline UINT d3d11_bind_flags_from_wined3d(unsigned int bind_flags)
             | WINED3D_BIND_UNORDERED_ACCESS);
 }
 
+/* What makes a buffer or texture object a wrapper: an object of D3D11On12 over a wined3d buffer or texture of the
+ * Direct3D 12 frontend, which may have several. A wrapper is not the wined3d object's parent: it is freed when nothing
+ * holds it. Its references together are one hold and each view of it is one. Holds, and reference counts moving from
+ * and to 0, change under the wined3d lock. */
+struct d3d_wrapper
+{
+    void *object;
+    IUnknown **dxgi_resource;
+    unsigned int holds;
+};
+
+void d3d_wrapper_init(struct d3d_wrapper *wrapper, void *object, IUnknown **dxgi_resource);
+void d3d_wrapper_unhold(struct d3d_wrapper *wrapper);
+BOOL d3d11_resource_wrapper_hold(ID3D11Resource *resource);
+void d3d11_resource_wrapper_unhold(ID3D11Resource *resource);
+BOOL d3d11_resource_allows_bind(ID3D11Resource *resource, UINT bind_flags);
+
 /* ID3D11Texture1D, ID3D10Texture1D */
 struct d3d_texture1d
 {
@@ -126,10 +144,13 @@ struct d3d_texture1d
     struct wined3d_texture *wined3d_texture;
     D3D11_TEXTURE1D_DESC desc;
     ID3D11Device5 *device;
+    struct d3d_wrapper wrapper;
 };
 
+/* With "wrapper", the object is a wrapper of "wined3d_texture" (struct d3d_wrapper). */
 HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DESC *desc,
-        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture1d **texture);
+        struct wined3d_texture *wined3d_texture, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_texture1d **texture);
 struct d3d_texture1d *unsafe_impl_from_ID3D11Texture1D(ID3D11Texture1D *iface);
 struct d3d_texture1d *unsafe_impl_from_ID3D10Texture1D(ID3D10Texture1D *iface);
 
@@ -145,6 +166,7 @@ struct d3d_texture2d
     struct wined3d_swapchain *swapchain;
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Device5 *device;
+    struct d3d_wrapper wrapper;
 };
 
 static inline struct d3d_texture2d *impl_from_ID3D11Texture2D(ID3D11Texture2D *iface)
@@ -153,7 +175,7 @@ static inline struct d3d_texture2d *impl_from_ID3D11Texture2D(ID3D11Texture2D *i
 }
 
 HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DESC *desc,
-        struct wined3d_texture *wined3d_texture,
+        struct wined3d_texture *wined3d_texture, BOOL wrapper,
         const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture2d **out);
 struct d3d_texture2d *unsafe_impl_from_ID3D11Texture2D(ID3D11Texture2D *iface);
 struct d3d_texture2d *unsafe_impl_from_ID3D10Texture2D(ID3D10Texture2D *iface);
@@ -169,10 +191,12 @@ struct d3d_texture3d
     struct wined3d_texture *wined3d_texture;
     D3D11_TEXTURE3D_DESC desc;
     ID3D11Device5 *device;
+    struct d3d_wrapper wrapper;
 };
 
 HRESULT d3d_texture3d_create(struct d3d_device *device, const D3D11_TEXTURE3D_DESC *desc,
-        struct wined3d_texture *wined3d_texture, const D3D11_SUBRESOURCE_DATA *data, struct d3d_texture3d **texture);
+        struct wined3d_texture *wined3d_texture, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_texture3d **texture);
 struct d3d_texture3d *unsafe_impl_from_ID3D11Texture3D(ID3D11Texture3D *iface);
 struct d3d_texture3d *unsafe_impl_from_ID3D10Texture3D(ID3D10Texture3D *iface);
 
@@ -187,10 +211,14 @@ struct d3d_buffer
     struct wined3d_buffer *wined3d_buffer;
     D3D11_BUFFER_DESC desc;
     ID3D11Device5 *device;
+    /* A wrapper that is referenced is in its device's "wrapper_buffers". */
+    struct d3d_wrapper wrapper;
+    struct list wrapper_entry;
 };
 
 HRESULT d3d_buffer_create(struct d3d_device *device, const D3D11_BUFFER_DESC *desc,
-        struct wined3d_buffer *wined3d_buffer, const D3D11_SUBRESOURCE_DATA *data, struct d3d_buffer **buffer);
+        struct wined3d_buffer *wined3d_buffer, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_buffer **buffer);
 struct d3d_buffer *unsafe_impl_from_ID3D11Buffer(ID3D11Buffer *iface);
 struct d3d_buffer *unsafe_impl_from_ID3D10Buffer(ID3D10Buffer *iface);
 
@@ -205,6 +233,8 @@ struct d3d_depthstencil_view
     struct wined3d_rendertarget_view *wined3d_view;
     D3D11_DEPTH_STENCIL_VIEW_DESC desc;
     ID3D11Resource *resource;
+    /* The view holds its resource, a wrapper (struct d3d_wrapper). */
+    BOOL wrapper_hold;
     ID3D11Device5 *device;
 };
 
@@ -224,6 +254,8 @@ struct d3d_rendertarget_view
     struct wined3d_rendertarget_view *wined3d_view;
     D3D11_RENDER_TARGET_VIEW_DESC desc;
     ID3D11Resource *resource;
+    /* The view holds its resource, a wrapper (struct d3d_wrapper). */
+    BOOL wrapper_hold;
     ID3D11Device5 *device;
 };
 
@@ -243,6 +275,8 @@ struct d3d_shader_resource_view
     struct wined3d_shader_resource_view *wined3d_view;
     D3D11_SHADER_RESOURCE_VIEW_DESC desc;
     ID3D11Resource *resource;
+    /* The view holds its resource, a wrapper (struct d3d_wrapper). */
+    BOOL wrapper_hold;
     ID3D11Device5 *device;
 };
 
@@ -263,6 +297,8 @@ struct d3d11_unordered_access_view
     struct wined3d_unordered_access_view *wined3d_view;
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
     ID3D11Resource *resource;
+    /* The view holds its resource, a wrapper (struct d3d_wrapper). */
+    BOOL wrapper_hold;
     ID3D11Device5 *device;
 };
 
@@ -589,6 +625,8 @@ struct d3d_device
     ID3D12Device *d3d12_device;
     ID3D12CommandQueue **d3d12_queues;
     UINT d3d12_queue_count;
+    /* The device's referenced wrappers of buffers (struct d3d_buffer), newest first. Under the wined3d lock. */
+    struct list wrapper_buffers;
 
     struct d3d_device_context_state *state;
     struct d3d11_device_context immediate_context;

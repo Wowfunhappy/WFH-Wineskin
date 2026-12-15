@@ -2244,6 +2244,13 @@ static HRESULT queue_signal_now(struct gl_queue *object, ID3D12Fence *fence, UIN
     return hr;
 }
 
+/* A signal that fails covers no readback: what the GPU wrote to CPU-visible memory so far is fetched now, and the
+ * readbacks let their resources go. */
+static void queue_signal_failed(struct gl_queue *object)
+{
+    d3d12_gl_readbacks_complete(d3d12_gl_readbacks_take(object->device));
+}
+
 /* Whether work after a Wait for the value may run: the fence has the value, or a queue signal of the value
  * is already ahead of it on the wined3d context. */
 static BOOL fence_reached(struct gl_fence *fence, UINT64 value)
@@ -2271,7 +2278,10 @@ static void queue_resume(struct gl_queue *queue)
         if (!(queue->ops = op->next)) queue->ops_tail = &queue->ops;
         InterlockedDecrement(&queue->device->held_queue_ops);
         if (op->type == GL_QUEUE_OP_EXECUTE) queue_execute_now(queue, op->list_count, op->lists);
-        else if (op->type == GL_QUEUE_OP_SIGNAL) queue_signal_now(queue, op->fence, op->value);
+        else if (op->type == GL_QUEUE_OP_SIGNAL)
+        {
+            if (FAILED(queue_signal_now(queue, op->fence, op->value))) queue_signal_failed(queue);
+        }
         else if (op->type == GL_QUEUE_OP_PRESENT) op->present(op->swapchain, op->interval, op->flags);
         if (op->swapchain) IUnknown_Release(op->swapchain);
         if (op->type == GL_QUEUE_OP_SIGNAL)
@@ -2401,6 +2411,7 @@ static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This,
     else if (!object->ops) hr = queue_signal_now(object, fence, value);
     else hr = queue_hold(object, GL_QUEUE_OP_SIGNAL, 0, NULL, fence, value);
     d3d12_gl_device_unlock(object->device);
+    if (FAILED(hr)) queue_signal_failed(object);
     /* Queues held back for this value may follow the signal, which is ahead of them on the context. */
     device_resume_queues(object->device);
     return hr;

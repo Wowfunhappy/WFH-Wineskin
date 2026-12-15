@@ -66,7 +66,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_buffer_QueryInterface(ID3D11Buffer *iface
 static ULONG STDMETHODCALLTYPE d3d11_buffer_AddRef(ID3D11Buffer *iface)
 {
     struct d3d_buffer *buffer = impl_from_ID3D11Buffer(iface);
-    ULONG refcount = InterlockedIncrement(&buffer->refcount);
+    BOOL wrapper = !!buffer->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedIncrement(&buffer->refcount);
 
     TRACE("%p increasing refcount to %lu.\n", buffer, refcount);
 
@@ -74,7 +79,14 @@ static ULONG STDMETHODCALLTYPE d3d11_buffer_AddRef(ID3D11Buffer *iface)
     {
         ID3D11Device5_AddRef(buffer->device);
         wined3d_buffer_incref(buffer->wined3d_buffer);
+        if (wrapper)
+        {
+            ++buffer->wrapper.holds;
+            list_add_head(&impl_from_ID3D11Device5(buffer->device)->wrapper_buffers, &buffer->wrapper_entry);
+        }
     }
+    if (wrapper)
+        wined3d_mutex_unlock();
 
     return refcount;
 }
@@ -82,7 +94,12 @@ static ULONG STDMETHODCALLTYPE d3d11_buffer_AddRef(ID3D11Buffer *iface)
 static ULONG STDMETHODCALLTYPE d3d11_buffer_Release(ID3D11Buffer *iface)
 {
     struct d3d_buffer *buffer = impl_from_ID3D11Buffer(iface);
-    ULONG refcount = InterlockedDecrement(&buffer->refcount);
+    BOOL wrapper = !!buffer->wrapper.object;
+    ULONG refcount;
+
+    if (wrapper)
+        wined3d_mutex_lock();
+    refcount = InterlockedDecrement(&buffer->refcount);
 
     TRACE("%p decreasing refcount to %lu.\n", buffer, refcount);
 
@@ -91,9 +108,19 @@ static ULONG STDMETHODCALLTYPE d3d11_buffer_Release(ID3D11Buffer *iface)
         ID3D11Device5 *device = buffer->device;
 
         wined3d_buffer_decref(buffer->wined3d_buffer);
+        if (wrapper)
+        {
+            list_remove(&buffer->wrapper_entry);
+            d3d_wrapper_unhold(&buffer->wrapper);
+            wined3d_mutex_unlock();
+        }
         /* Release the device last, it may cause the wined3d device to be
          * destroyed. */
         ID3D11Device5_Release(device);
+    }
+    else if (wrapper)
+    {
+        wined3d_mutex_unlock();
     }
 
     return refcount;
@@ -453,7 +480,8 @@ static BOOL validate_buffer_desc(D3D11_BUFFER_DESC *desc, D3D_FEATURE_LEVEL feat
 }
 
 static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *device,
-        const D3D11_BUFFER_DESC *desc, struct wined3d_buffer *wined3d_buffer, const D3D11_SUBRESOURCE_DATA *data)
+        const D3D11_BUFFER_DESC *desc, struct wined3d_buffer *wined3d_buffer, BOOL wrapper,
+        const D3D11_SUBRESOURCE_DATA *data)
 {
     struct wined3d_buffer_desc wined3d_desc;
     HRESULT hr;
@@ -477,7 +505,11 @@ static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *dev
 
     if (wined3d_buffer)
     {
-        wined3d_resource_set_parent(wined3d_buffer_get_resource(wined3d_buffer), buffer, &d3d_buffer_wined3d_parent_ops);
+        if (wrapper)
+            d3d_wrapper_init(&buffer->wrapper, buffer, &buffer->dxgi_resource);
+        else
+            wined3d_resource_set_parent(wined3d_buffer_get_resource(wined3d_buffer), buffer,
+                    &d3d_buffer_wined3d_parent_ops);
         wined3d_buffer_incref(wined3d_buffer);
         buffer->wined3d_buffer = wined3d_buffer;
     }
@@ -500,6 +532,8 @@ static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *dev
         wined3d_mutex_unlock();
         return hr;
     }
+    if (wrapper)
+        list_add_head(&device->wrapper_buffers, &buffer->wrapper_entry);
     wined3d_mutex_unlock();
 
     ID3D11Device5_AddRef(buffer->device = &device->ID3D11Device5_iface);
@@ -508,7 +542,8 @@ static HRESULT d3d_buffer_init(struct d3d_buffer *buffer, struct d3d_device *dev
 }
 
 HRESULT d3d_buffer_create(struct d3d_device *device, const D3D11_BUFFER_DESC *desc,
-        struct wined3d_buffer *wined3d_buffer, const D3D11_SUBRESOURCE_DATA *data, struct d3d_buffer **buffer)
+        struct wined3d_buffer *wined3d_buffer, BOOL wrapper, const D3D11_SUBRESOURCE_DATA *data,
+        struct d3d_buffer **buffer)
 {
     struct d3d_buffer *object;
     HRESULT hr;
@@ -516,7 +551,7 @@ HRESULT d3d_buffer_create(struct d3d_device *device, const D3D11_BUFFER_DESC *de
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    if (FAILED(hr = d3d_buffer_init(object, device, desc, wined3d_buffer, data)))
+    if (FAILED(hr = d3d_buffer_init(object, device, desc, wined3d_buffer, wrapper, data)))
     {
         WARN("Failed to initialise buffer, hr %#lx.\n", hr);
         free(object);

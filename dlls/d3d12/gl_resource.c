@@ -955,6 +955,8 @@ struct gl_resource
     D3D12_HEAP_PROPERTIES properties;
     D3D12_HEAP_FLAGS flags;
     BOOL reserved;
+    /* The readbacks in the device's list that refer to the resource. Under the device lock. */
+    UINT queued_readbacks;
     /* Textures: the wined3d texture of the resource's dimension. */
     struct wined3d_texture *texture;
     struct gl_memory_heap *heap;
@@ -1071,8 +1073,6 @@ static void memory_heap_release_internal(struct gl_memory_heap *heap)
     if (!InterlockedDecrement(&heap->internal)) memory_heap_destroy(heap);
 }
 
-static void wrapped_forget(struct d3d12_gl_device *device, struct gl_resource *resource);
-
 static HRESULT STDMETHODCALLTYPE resource_QueryInterface(ID3D12Resource *iface, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -1099,6 +1099,7 @@ static void view_cache_purge(struct d3d12_gl_device *device, struct wined3d_reso
     d3d12_gl_view_cache_purge(device, target);
     d3d12_gl_device_unlock(device);
 }
+static void readbacks_complete_for(struct d3d12_gl_device *device, struct gl_resource *resource);
 static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
 {
     struct gl_resource *resource = resource_from_iface(iface), **cursor;
@@ -1114,6 +1115,17 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
      * registry entry atomically with the final release to prevent resurrection. */
     d3d12_gl_device_lock(device);
     ref = InterlockedDecrement(&resource->refcount);
+    /* Only queued readbacks refer to the resource: no Map() will ask for them, and a signal may never come. They
+     * are completed, which lets the resource go. */
+    if (ref && ref == resource->queued_readbacks)
+    {
+        /* The resource's reference on the device goes with it. */
+        ID3D12Device9_AddRef(&device->ID3D12Device_iface);
+        d3d12_gl_device_unlock(device);
+        readbacks_complete_for(device, resource);
+        ID3D12Device9_Release(&device->ID3D12Device_iface);
+        return 0;
+    }
     if (!ref && is_buffer(resource) && resource->gpu_address)
     {
         for (cursor = &device->buffers; *cursor; cursor = &(*cursor)->next)
@@ -1124,7 +1136,6 @@ static ULONG STDMETHODCALLTYPE resource_Release(ID3D12Resource *iface)
     if (!ref && resource->buffer_slot && !--resource->buffer_slot->users)
         resource->heap->unused_buffer_bytes += resource->buffer_slot->size;
     if (!ref && resource->memory == &resource->own_memory) cpu_memory_cleanup(device, &resource->own_memory);
-    if (!ref) wrapped_forget(device, resource);
     d3d12_gl_device_unlock(device);
     if (!ref)
     {
@@ -1186,7 +1197,6 @@ static HRESULT STDMETHODCALLTYPE resource_GetDevice(ID3D12Resource *iface, REFII
  * every Map returns the same pointer and mapping nests freely. Textures in
  * CPU-visible heaps are mapped without an address and accessed through
  * WriteToSubresource and ReadFromSubresource. */
-static void readbacks_complete_for(struct d3d12_gl_device *device, struct gl_resource *resource);
 static HRESULT STDMETHODCALLTYPE resource_Map(ID3D12Resource *iface, UINT subresource, const D3D12_RANGE *range, void **out)
 {
     struct gl_resource *resource = resource_from_iface(iface);
@@ -2192,6 +2202,16 @@ struct gl_readback
     void *context;
 };
 
+/* Puts a readback, which refers to its resource, into the device's list. */
+static void readback_queue(struct d3d12_gl_device *device, struct gl_readback *readback)
+{
+    d3d12_gl_device_lock(device);
+    readback->next = device->readbacks;
+    device->readbacks = readback;
+    ++resource_from_iface(readback->resource)->queued_readbacks;
+    d3d12_gl_device_unlock(device);
+}
+
 /* A texture region bound for CPU-visible memory: copied into staging in command order, read once the GPU has passed the
  * copy (struct gl_readback). */
 static HRESULT texture_read_deferred(struct d3d12_gl_device *device, struct gl_resource *texture, UINT sub,
@@ -2233,8 +2253,7 @@ static HRESULT texture_read_deferred(struct d3d12_gl_device *device, struct gl_r
     readback->cpu = data;
     readback->resource = &destination->ID3D12Resource_iface;
     ID3D12Resource_AddRef(readback->resource);
-    readback->next = device->readbacks;
-    device->readbacks = readback;
+    readback_queue(device, readback);
     return S_OK;
 }
 
@@ -3428,10 +3447,12 @@ static void readback_complete(struct gl_readback *readback)
 /* The readbacks the next fence signal covers. */
 struct gl_readback *d3d12_gl_readbacks_take(struct d3d12_gl_device *device)
 {
-    struct gl_readback *list;
+    struct gl_readback *list, *readback;
     d3d12_gl_device_lock(device);
     list = device->readbacks;
     device->readbacks = NULL;
+    for (readback = list; readback; readback = readback->next)
+        --resource_from_iface(readback->resource)->queued_readbacks;
     d3d12_gl_device_unlock(device);
     return list;
 }
@@ -3455,6 +3476,7 @@ static void readbacks_complete_for(struct d3d12_gl_device *device, struct gl_res
     {
         if (readback->resource != &resource->ID3D12Resource_iface) { cursor = &readback->next; continue; }
         *cursor = readback->next;
+        --resource->queued_readbacks;
         readback_complete(readback);
     }
     d3d12_gl_device_unlock(device);
@@ -3473,10 +3495,7 @@ static HRESULT readback_defer(struct d3d12_gl_device *device, struct wined3d_buf
     ID3D12Resource_AddRef(readback->resource);
     readback->cpu = cpu;
     readback->size = size;
-    d3d12_gl_device_lock(device);
-    readback->next = device->readbacks;
-    device->readbacks = readback;
-    d3d12_gl_device_unlock(device);
+    readback_queue(device, readback);
     return S_OK;
 }
 
@@ -3527,8 +3546,7 @@ static void buffer_gpu_readback(struct d3d12_gl_device *device, struct gl_resour
     ID3D12Resource_AddRef(readback->resource);
     readback->cpu = resource->cpu + (SIZE_T)offset;
     readback->size = size;
-    readback->next = device->readbacks;
-    device->readbacks = readback;
+    readback_queue(device, readback);
 }
 
 /* "iface" may name a released resource (descriptors do not keep theirs):
@@ -3557,40 +3575,6 @@ void d3d12_gl_buffer_gpu_written(struct d3d12_gl_device *device, D3D12_GPU_VIRTU
     d3d12_gl_device_unlock(device);
 }
 
-/* D3D11On12's wrapped resources: the Direct3D 11 resource D3D11On12 gave for each resource, so that work
- * Direct3D 11 did on it reaches the frontend's knowledge of the resource (d3d12_gl_wrapped_written()). An
- * entry lives as long as its resource; neither is referenced. */
-struct gl_wrapped
-{
-    struct gl_wrapped *next;
-    ID3D11Resource *native;
-    struct gl_resource *resource;
-};
-
-/* Caller holds the device lock. */
-static void wrapped_forget(struct d3d12_gl_device *device, struct gl_resource *resource)
-{
-    struct gl_wrapped **cursor, *entry;
-
-    for (cursor = &device->wrapped; (entry = *cursor);)
-    {
-        if (entry->resource != resource) { cursor = &entry->next; continue; }
-        *cursor = entry->next;
-        free(entry);
-    }
-}
-
-void d3d12_gl_wrapped_destroy(struct d3d12_gl_device *device)
-{
-    struct gl_wrapped *entry;
-
-    while ((entry = device->wrapped))
-    {
-        device->wrapped = entry->next;
-        free(entry);
-    }
-}
-
 static UINT wrapped_buffer_misc_flags(const struct wined3d_resource_desc *desc)
 {
     return D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
@@ -3598,19 +3582,19 @@ static UINT wrapped_buffer_misc_flags(const struct wined3d_resource_desc *desc)
 }
 
 static HRESULT wrapped_buffer_create(IWineD3D11Frontend *d3d11, struct gl_resource *resource,
-        const struct wined3d_resource_desc *wined3d_desc, ID3D11Resource **out)
+        const struct wined3d_resource_desc *wined3d_desc, UINT bind_flags, UINT misc_flags, ID3D11Resource **out)
 {
     D3D11_BUFFER_DESC desc = {0};
 
     desc.ByteWidth = wined3d_desc->size;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = wined3d_desc->bind_flags & ~WINED3D_BIND_INDIRECT_BUFFER;
-    desc.MiscFlags = wrapped_buffer_misc_flags(wined3d_desc);
+    desc.BindFlags = bind_flags;
+    desc.MiscFlags = misc_flags;
     return d3d11->lpVtbl->WrapBuffer(d3d11, &desc, resource->buffer, out);
 }
 
-static HRESULT wrapped_texture_create(IWineD3D11Frontend *d3d11, struct gl_resource *resource,
-        const struct wined3d_resource_desc *wined3d_desc, UINT misc_flags, ID3D11Resource **out)
+static HRESULT wrapped_texture_create(IWineD3D11Frontend *d3d11, struct gl_resource *resource, UINT bind_flags,
+        UINT misc_flags, ID3D11Resource **out)
 {
     const D3D12_RESOURCE_DESC *desc = &resource->desc;
     union
@@ -3629,7 +3613,7 @@ static HRESULT wrapped_texture_create(IWineD3D11Frontend *d3d11, struct gl_resou
             d.t1.ArraySize = desc->DepthOrArraySize;
             d.t1.Format = texture_storage_format(desc);
             d.t1.Usage = D3D11_USAGE_DEFAULT;
-            d.t1.BindFlags = wined3d_desc->bind_flags;
+            d.t1.BindFlags = bind_flags;
             d.t1.MiscFlags = misc_flags;
             return d3d11->lpVtbl->WrapTexture(d3d11, D3D11_RESOURCE_DIMENSION_TEXTURE1D, &d, resource->texture, out);
         case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
@@ -3639,7 +3623,7 @@ static HRESULT wrapped_texture_create(IWineD3D11Frontend *d3d11, struct gl_resou
             d.t3.MipLevels = texture_level_count(desc);
             d.t3.Format = texture_storage_format(desc);
             d.t3.Usage = D3D11_USAGE_DEFAULT;
-            d.t3.BindFlags = wined3d_desc->bind_flags;
+            d.t3.BindFlags = bind_flags;
             d.t3.MiscFlags = misc_flags;
             return d3d11->lpVtbl->WrapTexture(d3d11, D3D11_RESOURCE_DIMENSION_TEXTURE3D, &d, resource->texture, out);
         default:
@@ -3650,24 +3634,23 @@ static HRESULT wrapped_texture_create(IWineD3D11Frontend *d3d11, struct gl_resou
             d.t2.Format = texture_storage_format(desc);
             d.t2.SampleDesc = desc->SampleDesc;
             d.t2.Usage = D3D11_USAGE_DEFAULT;
-            d.t2.BindFlags = wined3d_desc->bind_flags;
+            d.t2.BindFlags = bind_flags;
             d.t2.MiscFlags = misc_flags;
             return d3d11->lpVtbl->WrapTexture(d3d11, D3D11_RESOURCE_DIMENSION_TEXTURE2D, &d, resource->texture, out);
     }
 }
 
-/* What D3D11On12CreateWrappedResource() of "d3d11" gives: a Direct3D 11 object of the resource's own wined3d resource,
- * for the Direct3D 11 bindings and misc flags it has. Buffers of CPU-visible memory, whose bytes live on the CPU, and
- * buffers placed at an offset in a heap are not wrapped. */
+/* What D3D11On12CreateWrappedResource() of "d3d11" gives: a new Direct3D 11 object over the resource's own wined3d
+ * resource, for the Direct3D 11 bindings and misc flags "flags" names, which the resource must have. Buffers of
+ * CPU-visible memory, whose bytes live on the CPU, and buffers placed at an offset in a heap are not wrapped. */
 HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *device, IWineD3D11Frontend *d3d11, IUnknown *iface,
         const D3D11_RESOURCE_FLAGS *flags, REFIID iid, void **out)
 {
     struct wined3d_resource_desc desc;
-    UINT bind_flags, misc_flags, allowed_misc;
+    UINT bind_flags, allowed_misc;
     struct gl_resource *resource;
     ID3D12Resource *d3d12;
     ID3D11Resource *native;
-    struct gl_wrapped *entry;
     HRESULT hr;
 
     *out = NULL;
@@ -3699,55 +3682,47 @@ HRESULT d3d12_gl_resource_wrap(struct d3d12_gl_device *device, IWineD3D11Fronten
         }
         d3d12_gl_buffer_desc(resource->buffer, &desc);
         bind_flags = desc.bind_flags & ~WINED3D_BIND_INDIRECT_BUFFER;
-        misc_flags = allowed_misc = wrapped_buffer_misc_flags(&desc);
+        allowed_misc = wrapped_buffer_misc_flags(&desc);
     }
     else
     {
         wined3d_resource_get_desc(texture_wined3d(resource), &desc);
         bind_flags = desc.bind_flags;
-        misc_flags = allowed_misc = cube_capable_desc(&resource->desc) ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
+        allowed_misc = cube_capable_desc(&resource->desc) ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
         if (resource->compressed)
             FIXME("Direct3D 12 copies and readbacks of this texture do not see what Direct3D 11 writes to it.\n");
     }
     if ((flags->BindFlags & ~bind_flags) || (flags->MiscFlags & ~allowed_misc))
     {
         WARN("Bindings %#x and misc flags %#x requested; the resource has %#x and %#x.\n",
-                flags->BindFlags, flags->MiscFlags, bind_flags, misc_flags);
+                flags->BindFlags, flags->MiscFlags, bind_flags, allowed_misc);
         return E_INVALIDARG;
     }
-    if (FAILED(hr = is_buffer(resource) ? wrapped_buffer_create(d3d11, resource, &desc, &native)
-            : wrapped_texture_create(d3d11, resource, &desc, misc_flags, &native))) return hr;
+    if (FAILED(hr = is_buffer(resource)
+            ? wrapped_buffer_create(d3d11, resource, &desc, flags->BindFlags, flags->MiscFlags, &native)
+            : wrapped_texture_create(d3d11, resource, flags->BindFlags, flags->MiscFlags, &native))) return hr;
     hr = ID3D11Resource_QueryInterface(native, iid, out);
-    /* The wined3d resource, which "resource" keeps, keeps "native" in memory. */
     ID3D11Resource_Release(native);
-    if (FAILED(hr)) return hr;
-    d3d12_gl_device_lock(device);
-    for (entry = device->wrapped; entry; entry = entry->next)
-        if (entry->resource == resource) break;
-    if (!entry && (entry = calloc(1, sizeof(*entry))))
-    {
-        entry->resource = resource;
-        entry->next = device->wrapped;
-        device->wrapped = entry;
-    }
-    if (entry) entry->native = native;
-    d3d12_gl_device_unlock(device);
-    return S_OK;
+    return hr;
 }
 
-/* Direct3D 11 may have written the wrapped resources: what the frontend keeps of a buffer's contents goes. */
-void d3d12_gl_wrapped_written(struct d3d12_gl_device *device, ID3D11Resource *const *natives, UINT count)
+/* Direct3D 11 may have written the resources of "wined3d_resources": what the frontend keeps of a buffer's contents
+ * goes. */
+void d3d12_gl_wrapped_written(struct d3d12_gl_device *device, struct wined3d_resource *const *wined3d_resources,
+        UINT count)
 {
-    struct gl_wrapped *entry;
+    struct gl_resource *resource;
     UINT i;
 
     d3d12_gl_device_lock(device);
-    for (i = 0; i < count; ++i)
+    for (resource = device->buffers; resource; resource = resource->next)
     {
-        for (entry = device->wrapped; entry; entry = entry->next)
+        if (!resource->buffer) continue;
+        for (i = 0; i < count; ++i)
         {
-            if (entry->native != natives[i]) continue;
-            if (is_buffer(entry->resource)) buffer_gpu_written(device, entry->resource, 0, entry->resource->desc.Width);
+            if (wined3d_buffer_get_resource(resource->buffer) != wined3d_resources[i]) continue;
+            buffer_gpu_written(device, resource, 0, resource->desc.Width);
+            break;
         }
     }
     d3d12_gl_device_unlock(device);
@@ -5737,10 +5712,7 @@ BOOL d3d12_gl_readback_callback(struct d3d12_gl_device *device, ID3D12Resource *
     readback->cpu = resource->cpu + (SIZE_T)offset;
     readback->callback = callback;
     readback->context = context;
-    d3d12_gl_device_lock(device);
-    readback->next = device->readbacks;
-    device->readbacks = readback;
-    d3d12_gl_device_unlock(device);
+    readback_queue(device, readback);
     return TRUE;
 }
 
