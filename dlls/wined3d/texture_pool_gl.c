@@ -350,6 +350,10 @@ static struct wined3d_texture *pool_entry_texture(const struct wined3d_shader *s
     if (entry->sampler_idx >= MAX_SAMPLER_OBJECTS
             || (shader->reg_maps.sampler_comparison_mode & (1u << entry->sampler_idx)))
         return stats ? pool_stat(POOL_STAT_COMPARISON), NULL : NULL;
+    /* The shader computes a minimum or maximum filter from the texture's own texels
+     * (wined3d_sampler_emulates_minmax()). */
+    if (state->sampler[type][entry->sampler_idx] && wined3d_sampler_emulates_minmax(state->sampler[type][entry->sampler_idx]))
+        return stats ? pool_stat(POOL_STAT_OTHER), NULL : NULL;
     info = &shader->reg_maps.resource_info[entry->resource_idx];
     if (info->type != WINED3D_SHADER_RESOURCE_TEXTURE_2D
             || (info->data_type != WINED3D_DATA_FLOAT && info->data_type != WINED3D_DATA_UNORM

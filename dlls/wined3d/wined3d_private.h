@@ -1694,8 +1694,12 @@ struct ps_compile_args
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
     uint16_t pool_padding;
+    /* WINESKIN: the sampler map entries sampled with a minimum or maximum filter that the shader computes
+     * (wined3d_shader_get_minmax_mask()). */
+    uint32_t minmax_mask;
+    uint32_t minmax_padding;
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
-     * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). At an offset of 88 bytes, so that the
+     * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). At an offset of 128 bytes, so that the
      * structure has no padding: variants are compared whole (memcmp()). */
     uint64_t nvfp_shadow_mask;
     /* WINESKIN: the formats of the buffer views in reg_maps.nvfp_typed_store_mask, in its order, as
@@ -1729,6 +1733,7 @@ struct vs_compile_args
     BYTE padding : 1;
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
+    uint32_t minmax_mask; /* WINESKIN: as ps_compile_args.minmax_mask */
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.vs_nvfp_shadow_mask). */
     uint64_t nvfp_shadow_mask;
@@ -1748,6 +1753,10 @@ struct ds_compile_args
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.ds_nvfp_shadow_mask). */
     uint64_t nvfp_shadow_mask;
+    /* WINESKIN: as ps_compile_args.minmax_mask; with its padding the structure, which variants are
+     * compared by, has none of the compiler's. */
+    uint32_t minmax_mask;
+    uint32_t minmax_padding;
 };
 
 struct gs_compile_args
@@ -1759,7 +1768,7 @@ struct gs_compile_args
     uint32_t forced_samples; /* WINESKIN: see wined3d_state_forced_samples(). */
     uint32_t depth_bias; /* WINESKIN: see wined3d_state_depth_bias_gs(). */
     uint32_t frag_z; /* WINESKIN: see wined3d_shader_frag_z() */
-    uint32_t padding;
+    uint32_t minmax_mask; /* WINESKIN: as ps_compile_args.minmax_mask */
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.gs_nvfp_shadow_mask); at an offset of 40 bytes, so that the
      * structure, which variants are compared by, has no padding. */
@@ -4032,6 +4041,21 @@ struct wined3d_sampler
     unsigned int serial; /* WINESKIN: see wined3d_object_serial() */
 };
 
+/* WINESKIN: the number of samplers alive that wined3d_sampler_emulates_minmax() is true for. */
+extern LONG wined3d_minmax_sampler_count;
+
+/* WINESKIN: whether the sampler takes the minimum or maximum of the texels it filters where the adapter has
+ * no such filter (OpenGL without ARB_texture_filter_minmax). The shaders that sample with it then compute
+ * the result from the texels themselves (glsl_shader.c shader_glsl_generate_minmax_functions()), and the
+ * sampler object only fetches texels for them: it filters by point at the level of detail it is given, with
+ * the sampler's address modes and border colour. */
+static inline bool wined3d_sampler_emulates_minmax(const struct wined3d_sampler *sampler)
+{
+    return (sampler->desc.reduction_mode == WINED3D_FILTER_REDUCTION_MINIMUM
+            || sampler->desc.reduction_mode == WINED3D_FILTER_REDUCTION_MAXIMUM)
+            && !sampler->device->adapter->d3d_info.min_max_filtering;
+}
+
 struct wined3d_vertex_declaration_element
 {
     const struct wined3d_format *format;
@@ -4887,6 +4911,7 @@ void wined3d_shader_resource_view_buffer_range(const struct wined3d_shader_resou
         unsigned int *offset, unsigned int *size) /* WINESKIN */;
 bool wined3d_shader_resource_view_gl_constant(struct wined3d_shader_resource_view *view,
         enum wined3d_data_type data_type, uint32_t value[4]); /* WINESKIN */
+uint32_t wined3d_shader_get_minmax_mask(const struct wined3d_shader *shader, const struct wined3d_state *state);
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,
         unsigned int unit_count, uint8_t *alias);
 unsigned int wined3d_sampler_alias_unit(const uint8_t *alias, unsigned int idx);

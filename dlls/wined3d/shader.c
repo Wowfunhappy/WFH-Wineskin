@@ -3352,6 +3352,7 @@ void find_vs_compile_args(const struct wined3d_state *state, const struct wined3
     args->swizzle_map = swizzle_map;
     args->r11g11b10_map = context->stream_info.r11g11b10_map; /* WINESKIN */
     args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.vs_nvfp_shadow_mask */
+    args->minmax_mask = 0; /* WINESKIN: see ps_compile_args.minmax_mask */
     if (d3d_info->emulated_flatshading)
         args->flatshading = state->extra_vs_args.flat_shading;
     else
@@ -3467,6 +3468,8 @@ void find_ds_compile_args(const struct wined3d_state *state, const struct wined3
             args->next_shader_type == WINED3D_SHADER_TYPE_PIXEL ? pixel_shader : NULL, context->d3d_info);
 
     args->padding = 0;
+    args->minmax_mask = 0; /* WINESKIN */
+    args->minmax_padding = 0;
     args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.ds_nvfp_shadow_mask */
 }
 
@@ -3504,7 +3507,7 @@ void find_gs_compile_args(const struct wined3d_state *state, const struct wined3
     args->depth_bias = wined3d_state_depth_bias_gs(state, context->d3d_info); /* WINESKIN */
     /* WINESKIN: a stream-output shader that disables rasterization feeds no pixel shader. */
     args->frag_z = !is_rasterization_disabled(shader) && wined3d_shader_frag_z(pixel_shader, context->d3d_info);
-    args->padding = 0;
+    args->minmax_mask = 0; /* WINESKIN */
     args->nvfp_shadow_mask = 0; /* WINESKIN: see wined3d_context_gl.gs_nvfp_shadow_mask */
 }
 
@@ -3726,6 +3729,51 @@ static unsigned int shader_get_sampler_aliases(const struct wined3d_shader *shad
     for (i = 0; wrong; ++i)
         wrong &= wrong - 1;
     return i + (owner_count > unit_count ? owner_count - unit_count : 0);
+}
+
+/* WINESKIN: the sampler map entries of "shader" (the first 32) that the state samples with a minimum or
+ * maximum filter the shader has to compute (wined3d_sampler_emulates_minmax()), as a mask: float textures
+ * of one sample sampled without comparison. */
+uint32_t wined3d_shader_get_minmax_mask(const struct wined3d_shader *shader, const struct wined3d_state *state)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    enum wined3d_shader_type type = reg_maps->shader_version.type;
+    const struct wined3d_shader_sampler_map_entry *entry;
+    const struct wined3d_shader_resource_info *info;
+    const struct wined3d_sampler *sampler;
+    unsigned int i, count;
+    uint32_t mask = 0;
+
+    if (reg_maps->shader_version.major < 4)
+        return 0;
+    count = min(reg_maps->sampler_map.count, 32);
+    for (i = 0; i < count; ++i)
+    {
+        entry = &reg_maps->sampler_map.entries[i];
+        if (entry->sampler_idx >= MAX_SAMPLER_OBJECTS || entry->resource_idx >= ARRAY_SIZE(reg_maps->resource_info)
+                || !(sampler = state->sampler[type][entry->sampler_idx]) || !wined3d_sampler_emulates_minmax(sampler)
+                || (reg_maps->sampler_comparison_mode & (1u << entry->sampler_idx)))
+            continue;
+        info = &reg_maps->resource_info[entry->resource_idx];
+        if (info->data_type != WINED3D_DATA_FLOAT && info->data_type != WINED3D_DATA_UNORM
+                && info->data_type != WINED3D_DATA_SNORM)
+            continue;
+        switch (info->type)
+        {
+            case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+            case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+            case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+            case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+            case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+            case WINED3D_SHADER_RESOURCE_TEXTURE_CUBE:
+            case WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY:
+                mask |= 1u << i;
+                break;
+            default:
+                break;
+        }
+    }
+    return mask;
 }
 
 bool wined3d_shader_get_sampler_aliases(const struct wined3d_shader *shader, const struct wined3d_state *state,

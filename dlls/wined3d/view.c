@@ -1579,6 +1579,9 @@ static void wined3d_shader_resource_view_gl_bind_min_lod(const struct wined3d_sh
     if (view_gl->v.min_lod <= 0.0f || !gl_info->supported[ARB_SAMPLER_OBJECTS] || !source
             || view_gl->v.resource->type == WINED3D_RTYPE_BUFFER)
         return;
+    /* The shader applies the view's minimum itself (wined3d_sampler_emulates_minmax()). */
+    if (wined3d_sampler_emulates_minmax(&sampler_gl->s))
+        return;
     /* The sampler's minimum is relative to the view's first level, as the texture's base level is. */
     min_lod = view_gl->v.min_lod - view_gl->v.desc.u.texture.level_idx;
     if (min_lod <= sampler_gl->s.desc.min_lod)

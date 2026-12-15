@@ -83,6 +83,8 @@ static void wined3d_sampler_init(struct wined3d_sampler *sampler, struct wined3d
     sampler->serial = wined3d_object_serial(); /* WINESKIN */
 }
 
+LONG wined3d_minmax_sampler_count = 0; /* WINESKIN */
+
 static void wined3d_sampler_gl_cs_init(void *object)
 {
     struct wined3d_sampler_gl *sampler_gl = object;
@@ -106,22 +108,29 @@ static void wined3d_sampler_gl_cs_init(void *object)
     GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_WRAP_R,
             gl_info->wrap_lookup[desc->address_w - WINED3D_TADDRESS_WRAP]));
     GL_EXTCALL(glSamplerParameterfv(name, GL_TEXTURE_BORDER_COLOR, &desc->border_color[0]));
-    GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MAG_FILTER,
-            wined3d_gl_mag_filter(desc->mag_filter)));
-    GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MIN_FILTER,
-            wined3d_gl_min_mip_filter(desc->min_filter, desc->mip_filter)));
-    GL_EXTCALL(glSamplerParameterf(name, GL_TEXTURE_LOD_BIAS, desc->lod_bias));
-    GL_EXTCALL(glSamplerParameterf(name, GL_TEXTURE_MIN_LOD, desc->min_lod));
-    GL_EXTCALL(glSamplerParameterf(name, GL_TEXTURE_MAX_LOD, desc->max_lod));
-    if (gl_info->supported[ARB_TEXTURE_FILTER_ANISOTROPIC])
-        GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MAX_ANISOTROPY, desc->max_anisotropy));
+    /* WINESKIN: see wined3d_sampler_emulates_minmax() */
+    if (wined3d_sampler_emulates_minmax(&sampler_gl->s))
+    {
+        GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+        GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST));
+    }
+    else
+    {
+        GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MAG_FILTER,
+                wined3d_gl_mag_filter(desc->mag_filter)));
+        GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MIN_FILTER,
+                wined3d_gl_min_mip_filter(desc->min_filter, desc->mip_filter)));
+        GL_EXTCALL(glSamplerParameterf(name, GL_TEXTURE_LOD_BIAS, desc->lod_bias));
+        GL_EXTCALL(glSamplerParameterf(name, GL_TEXTURE_MIN_LOD, desc->min_lod));
+        GL_EXTCALL(glSamplerParameterf(name, GL_TEXTURE_MAX_LOD, desc->max_lod));
+        if (gl_info->supported[ARB_TEXTURE_FILTER_ANISOTROPIC])
+            GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_MAX_ANISOTROPY, desc->max_anisotropy));
+    }
     if (desc->reduction_mode == WINED3D_FILTER_REDUCTION_COMPARISON)
         GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE));
     reduction_mode = wined3d_gl_filter_reduction_mode(desc->reduction_mode);
     if (gl_info->supported[ARB_TEXTURE_FILTER_MINMAX])
         GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_REDUCTION_MODE_ARB, reduction_mode));
-    else if (reduction_mode != GL_WEIGHTED_AVERAGE_ARB)
-        WARN("Sampler min/max reduction filtering is not supported.\n");
     GL_EXTCALL(glSamplerParameteri(name, GL_TEXTURE_COMPARE_FUNC,
             wined3d_gl_compare_func(desc->comparison_func)));
     if ((context->d3d_info->wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL)
@@ -255,6 +264,8 @@ void wined3d_sampler_gl_init(struct wined3d_sampler_gl *sampler_gl, struct wined
             sampler_gl, device, desc, parent, parent_ops);
 
     wined3d_sampler_init(&sampler_gl->s, device, desc, parent, parent_ops);
+    if (wined3d_sampler_emulates_minmax(&sampler_gl->s)) /* WINESKIN */
+        InterlockedIncrement(&wined3d_minmax_sampler_count);
 
     if (wined3d_adapter_gl(device->adapter)->gl_info.supported[ARB_SAMPLER_OBJECTS])
         wined3d_cs_init_object(device->cs, wined3d_sampler_gl_cs_init, sampler_gl);

@@ -302,6 +302,9 @@ struct glsl_shader_prog_link
     /* WINESKIN: see shader_glsl_load_level_counts(). */
     GLint levels_location[WINED3D_SHADER_TYPE_COUNT];
     bool uses_levels;
+    /* WINESKIN: the locations of the <prefix>_minmax<n>_p uniforms, by shader type and sampler map entry;
+     * allocated for a program that has some (shader_glsl_load_minmax()). */
+    GLint (*minmax_locations)[32];
     /* WINESKIN: the program that streams out without transform feedback; see so_emu_gl.c. */
     GLuint so_emu_id;
     GLint so_emu_scale_location;
@@ -361,6 +364,7 @@ struct shader_glsl_ctx_priv
     const struct vs_compile_args    *cur_vs_args;
     const struct ds_compile_args    *cur_ds_args;
     const struct gs_compile_args    *cur_gs_args; /* WINESKIN */
+    uint32_t hs_minmax_mask; /* WINESKIN: a hull shader's ps_compile_args.minmax_mask */
     bool gs_culls; /* WINESKIN: the shader has shader_glsl_generate_cull_functions()'s functions */
     const struct ps_compile_args    *cur_ps_args;
     struct wined3d_string_buffer_list *string_buffers;
@@ -438,6 +442,10 @@ struct glsl_context_data
     BOOL rasterization_disabled;
     /* WINESKIN: whether the last draw wrote sRGB; see shader_glsl_apply_draw_state(). */
     BOOL srgb_write;
+    /* WINESKIN: by shader type, the sampler map entries the selected program's shader computes a minimum or
+     * maximum filter for (shader_glsl_update_minmax()). */
+    uint32_t minmax_mask[WINED3D_SHADER_TYPE_GRAPHICS_COUNT];
+    bool minmax;
 };
 
 struct glsl_ps_compiled_shader
@@ -459,6 +467,7 @@ struct glsl_hs_compiled_shader
     GLuint id;
     struct glsl_nvfp_program *nvfp; /* WINESKIN */
     uint64_t nvfp_shadow_mask; /* WINESKIN: the variant's, see wined3d_context_gl.hs_nvfp_shadow_mask */
+    uint32_t minmax_mask; /* WINESKIN: the variant's, as ps_compile_args.minmax_mask */
 };
 
 struct glsl_ds_compiled_shader
@@ -581,6 +590,232 @@ static uint32_t shader_glsl_pool_mask(const struct shader_glsl_ctx_priv *priv, e
     if (type == WINED3D_SHADER_TYPE_VERTEX && priv->cur_vs_args)
         return priv->cur_vs_args->pool_mask;
     return 0;
+}
+
+/* WINESKIN: whether sampler map entry "entry" of the shader being generated is sampled with a minimum or
+ * maximum filter the shader computes (wined3d_shader_get_minmax_mask()) through a sampler of its own. */
+static bool shader_glsl_entry_minmax(const struct shader_glsl_ctx_priv *priv,
+        const struct wined3d_shader_version *version, unsigned int entry)
+{
+    uint32_t mask = 0;
+
+    if (entry >= 32)
+        return false;
+    switch (version->type)
+    {
+        case WINED3D_SHADER_TYPE_PIXEL:
+            if (!priv->cur_ps_args)
+                return false;
+            mask = priv->cur_ps_args->minmax_mask;
+            if (entry < WINED3D_MAX_SAMPLER_ALIASES
+                    && (priv->cur_ps_args->sampler_alias[entry] == 1 + WINED3D_SAMPLER_ALIAS_CONSTANT
+                    || priv->cur_ps_args->sampler_alias[entry] == 1 + WINED3D_SAMPLER_ALIAS_MERGED))
+                return false;
+            break;
+        case WINED3D_SHADER_TYPE_VERTEX:
+            if (priv->cur_vs_args)
+                mask = priv->cur_vs_args->minmax_mask;
+            break;
+        case WINED3D_SHADER_TYPE_HULL:
+            mask = priv->hs_minmax_mask;
+            break;
+        case WINED3D_SHADER_TYPE_DOMAIN:
+            if (priv->cur_ds_args)
+                mask = priv->cur_ds_args->minmax_mask;
+            break;
+        case WINED3D_SHADER_TYPE_GEOMETRY:
+            if (priv->cur_gs_args)
+                mask = priv->cur_gs_args->minmax_mask;
+            break;
+        default:
+            break;
+    }
+    return !!(mask & (1u << entry));
+}
+
+/* WINESKIN: the functions of a sampler map entry sampled with a minimum or maximum filter where OpenGL has
+ * none (wined3d_sampler_emulates_minmax()). Direct3D gives the minimum or maximum, by component, of the
+ * texels the filter would weigh; texels of weight zero don't count.
+ *
+ * <prefix>_minmax<n>(coordinates, level of detail, texel offset) is the sample: the level of detail is the
+ * one the instruction computes or gives, before the sampler's bias and limits. <prefix>_minmax<n>_g(coordinates,
+ * dx, dy) is that level for sample_grad's derivatives, <prefix>_minmax<n>_q(level of detail) what the lod
+ * instruction returns for a level computed without the sampler. The uniform <prefix>_minmax<n>_p holds the sampler:
+ * [0] its bias, lowest and highest level of detail (the view's lowest counted in) and -1 for a minimum or 1 for
+ * a maximum; [1] whether its magnification, minification and mip filters are linear, and its maximum
+ * anisotropy.
+ *
+ * The bound sampler object fetches by point at the level asked for (sampler.c), so textureLod() at a texel's
+ * centre is that texel, through the sampler's address modes and border colour. A linear filter weighs the
+ * texels around the sample position, two an axis, of one level or two; positions and levels of detail have
+ * eight fractional bits, as Direct3D's, so a position at a texel's centre weighs that texel alone on the axis.
+ * An anisotropic filter of a 2D texture or 2D array samples its footprint (<prefix>_minmax<n>_d()); of other
+ * textures, and for sample_l, it is computed as a linear one. Cube faces are filtered across their edges: a
+ * texel centre past an edge is a direction into the neighbouring face. */
+static void shader_glsl_generate_minmax_functions(struct wined3d_string_buffer *buffer, const char *prefix,
+        unsigned int bind_idx, enum wined3d_shader_resource_type type, bool query_levels)
+{
+    static const struct
+    {
+        const char *coord_type, *spatial_type, *deriv_type, *size_swizzle, *spatial_swizzle, *fetch_head, *fetch_tail;
+        unsigned int dims;
+    }
+    info[] =
+    {
+        [WINED3D_SHADER_RESOURCE_TEXTURE_1D]        = {"float", "float", "float", "", "", "", "", 1},
+        [WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY]   = {"vec2", "float", "float", ".x", ".x", "vec2(", ", c.y)", 1},
+        [WINED3D_SHADER_RESOURCE_TEXTURE_2D]        = {"vec2", "vec2", "vec2", "", "", "", "", 2},
+        [WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY]   = {"vec3", "vec2", "vec2", ".xy", ".xy", "vec3(", ", c.z)", 2},
+        [WINED3D_SHADER_RESOURCE_TEXTURE_3D]        = {"vec3", "vec3", "vec3", "", "", "", "", 3},
+        [WINED3D_SHADER_RESOURCE_TEXTURE_CUBE]      = {"vec3", "vec2", "vec3", ".x", "", "", "", 0},
+        [WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY] = {"vec4", "vec2", "vec3", ".x", "", "vec4(", ", c.w)", 0},
+    };
+    const char *ct, *st, *dt, *fh, *ft;
+    char f[48], sampler[48], levels[80];
+    unsigned int dims, i;
+
+    if (type >= ARRAY_SIZE(info) || !info[type].coord_type)
+        return;
+    ct = info[type].coord_type;
+    st = info[type].spatial_type;
+    dt = info[type].deriv_type;
+    fh = info[type].fetch_head;
+    ft = info[type].fetch_tail;
+    dims = info[type].dims;
+    snprintf(f, sizeof(f), "%s_minmax%u", prefix, bind_idx);
+    snprintf(sampler, sizeof(sampler), "%s_sampler%u", prefix, bind_idx);
+    /* See shader_glsl_load_level_counts(). */
+    if (query_levels)
+        snprintf(levels, sizeof(levels), "textureQueryLevels(%s)", sampler);
+    else
+        snprintf(levels, sizeof(levels), "%s_levels[%u]", prefix, bind_idx);
+
+    shader_addline(buffer, "uniform vec4 %s_p[2];\n", f);
+
+    if (!dims)
+    {
+        /* The face of direction "d": its axis in "n", the axes of its coordinates in "u" and "v". */
+        shader_addline(buffer, "void %s_face(vec3 d, out vec3 n, out vec3 u, out vec3 v)\n{\n", f);
+        shader_addline(buffer, "    vec3 a = abs(d);\n");
+        shader_addline(buffer, "    if (a.x >= a.y && a.x >= a.z) { n = vec3(d.x < 0.0 ? -1.0 : 1.0, 0.0, 0.0);"
+                " u = vec3(0.0, 1.0, 0.0); v = vec3(0.0, 0.0, 1.0); }\n");
+        shader_addline(buffer, "    else if (a.y >= a.z) { n = vec3(0.0, d.y < 0.0 ? -1.0 : 1.0, 0.0);"
+                " u = vec3(1.0, 0.0, 0.0); v = vec3(0.0, 0.0, 1.0); }\n");
+        shader_addline(buffer, "    else { n = vec3(0.0, 0.0, d.z < 0.0 ? -1.0 : 1.0);"
+                " u = vec3(1.0, 0.0, 0.0); v = vec3(0.0, 1.0, 0.0); }\n}\n");
+
+        shader_addline(buffer, "vec4 %s_l(%s c, int l, bool lin)\n{\n", f, ct);
+        shader_addline(buffer, "    float sgn = %s_p[0].w;\n", f);
+        shader_addline(buffer, "    if (!lin) return sgn * textureLod(%s, c, float(l));\n", sampler);
+        shader_addline(buffer, "    float size = float(textureSize(%s, l).x);\n", sampler);
+        shader_addline(buffer, "    vec3 n, u, v;\n    %s_face(c.xyz, n, u, v);\n", f);
+        shader_addline(buffer, "    vec2 t = (vec2(dot(c.xyz, u), dot(c.xyz, v)) / dot(c.xyz, n) * 0.5 + 0.5) * size - 0.5;\n");
+        shader_addline(buffer, "    t = floor(t * 256.0 + 0.5) / 256.0;\n");
+        shader_addline(buffer, "    vec2 b = (floor(t) + 0.5) / size * 2.0 - 1.0, e = b + 2.0 / size;\n");
+        shader_addline(buffer, "    bvec2 m = notEqual(t, floor(t));\n");
+        shader_addline(buffer, "    vec4 r = sgn * textureLod(%s, %sn + b.x * u + b.y * v%s, float(l));\n", sampler, fh, ft);
+        shader_addline(buffer, "    if (m.x) r = max(r, sgn * textureLod(%s, %sn + e.x * u + b.y * v%s, float(l)));\n",
+                sampler, fh, ft);
+        shader_addline(buffer, "    if (m.y) r = max(r, sgn * textureLod(%s, %sn + b.x * u + e.y * v%s, float(l)));\n",
+                sampler, fh, ft);
+        shader_addline(buffer, "    if (m.x && m.y) r = max(r, sgn * textureLod(%s, %sn + e.x * u + e.y * v%s, float(l)));\n",
+                sampler, fh, ft);
+        shader_addline(buffer, "    return r;\n}\n");
+
+        shader_addline(buffer, "float %s_g(%s c, vec3 dx, vec3 dy)\n{\n", f, ct);
+        shader_addline(buffer, "    float size = 0.5 * float(textureSize(%s, 0).x);\n", sampler);
+        shader_addline(buffer, "    vec3 n, u, v;\n    %s_face(c.xyz, n, u, v);\n", f);
+        shader_addline(buffer, "    vec3 cx = c.xyz + dx, cy = c.xyz + dy;\n");
+        shader_addline(buffer, "    vec2 p = vec2(dot(c.xyz, u), dot(c.xyz, v)) / dot(c.xyz, n);\n");
+        shader_addline(buffer, "    vec2 x = (vec2(dot(cx, u), dot(cx, v)) / dot(cx, n) - p) * size;\n");
+        shader_addline(buffer, "    vec2 y = (vec2(dot(cy, u), dot(cy, v)) / dot(cy, n) - p) * size;\n");
+        shader_addline(buffer, "    return 0.5 * log2(max(dot(x, x), dot(y, y)));\n}\n");
+    }
+    else
+    {
+        static const char *const steps[] = {"0.5", "1.5"};
+
+        shader_addline(buffer, "vec4 %s_l(%s c, int l, bool lin, i%s off)\n{\n", f, ct, dims == 1 ? "nt" : st);
+        shader_addline(buffer, "    float sgn = %s_p[0].w;\n", f);
+        shader_addline(buffer, "    %s size = %s(textureSize(%s, l)%s);\n", st, st, sampler, info[type].size_swizzle);
+        shader_addline(buffer, "    %s t = c%s * size + %s(off);\n", st, info[type].spatial_swizzle, st);
+        shader_addline(buffer, "    if (!lin) return sgn * textureLod(%s, %st / size%s, float(l));\n", sampler, fh, ft);
+        shader_addline(buffer, "    t = floor((t - 0.5) * 256.0 + 0.5) / 256.0;\n");
+        shader_addline(buffer, "    %s b = floor(t);\n", st);
+        if (dims == 1)
+        {
+            shader_addline(buffer, "    vec4 r = sgn * textureLod(%s, %s(b + 0.5) / size%s, float(l));\n", sampler, fh, ft);
+            shader_addline(buffer, "    if (t != b) r = max(r, sgn * textureLod(%s, %s(b + 1.5) / size%s, float(l)));\n",
+                    sampler, fh, ft);
+        }
+        else
+        {
+            shader_addline(buffer, "    bvec%u m = notEqual(t, b);\n", dims);
+            shader_addline(buffer, "    vec4 r = sgn * textureLod(%s, %s(b + 0.5) / size%s, float(l));\n", sampler, fh, ft);
+            for (i = 1; i < (1u << dims); ++i)
+            {
+                shader_addline(buffer, "    if (%s%s%s%s%s) r = max(r, sgn * textureLod(%s, %s(b + vec%u(%s, %s",
+                        i & 1 ? "m.x" : "", (i & 1) && (i & 2) ? " && " : "", i & 2 ? "m.y" : "",
+                        (i & 4) && (i & 3) ? " && " : "", i & 4 ? "m.z" : "", sampler, fh, dims,
+                        steps[i & 1], steps[(i >> 1) & 1]);
+                if (dims == 3)
+                    shader_addline(buffer, ", %s", steps[(i >> 2) & 1]);
+                shader_addline(buffer, ")) / size%s, float(l)));\n", ft);
+            }
+        }
+        shader_addline(buffer, "    return r;\n}\n");
+
+        shader_addline(buffer, "float %s_g(%s c, %s dx, %s dy)\n{\n", f, ct, dt, dt);
+        shader_addline(buffer, "    %s size = %s(textureSize(%s, 0)%s);\n", st, st, sampler, info[type].size_swizzle);
+        shader_addline(buffer, "    dx *= size;\n    dy *= size;\n");
+        shader_addline(buffer, "    return 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));\n}\n");
+    }
+
+    if (dims)
+        shader_addline(buffer, "vec4 %s(%s c, float lod, i%s off)\n{\n", f, ct, dims == 1 ? "nt" : st);
+    else
+        shader_addline(buffer, "vec4 %s(%s c, float lod)\n{\n", f, ct);
+    shader_addline(buffer, "    lod = clamp(lod + %s_p[0].x, %s_p[0].y, %s_p[0].z);\n", f, f, f);
+    shader_addline(buffer, "    bool lin = (lod <= 0.0 ? %s_p[1].x : %s_p[1].y) != 0.0;\n", f, f);
+    shader_addline(buffer, "    lod = floor(clamp(lod, 0.0, float(max(%s, 1) - 1)) * 256.0 + 0.5) / 256.0;\n", levels);
+    shader_addline(buffer, "    bool mip = %s_p[1].z != 0.0;\n", f);
+    shader_addline(buffer, "    int l = int(floor(mip ? lod : lod + 0.5));\n");
+    shader_addline(buffer, "    vec4 r = %s_l(c, l, lin%s);\n", f, dims ? ", off" : "");
+    shader_addline(buffer, "    if (mip && lod != float(l)) r = max(r, %s_l(c, l + 1, lin%s));\n", f, dims ? ", off" : "");
+    shader_addline(buffer, "    return r * %s_p[0].w;\n}\n", f);
+
+    /* An anisotropic filter of a 2D texture, for a sample with derivatives: the footprint is as long as the
+     * longer derivative and as wide as the shorter one, in texels of the first level. It is sampled along
+     * its length at as many positions as it is longer than wide (rounded up, less a hundredth, so that
+     * derivatives of one length give one), up to the sampler's maximum anisotropy,
+     * at the level of detail where a position's texels span its width; a footprint at most a texel long is
+     * sampled at its centre. "lod" is the level of detail of a sampler that is not anisotropic. */
+    if (dims == 2)
+    {
+        shader_addline(buffer, "vec4 %s_d(%s c, vec2 dx, vec2 dy, float lod, float bias, ivec2 off)\n{\n", f, ct);
+        shader_addline(buffer, "    if (%s_p[1].w <= 1.0) return %s(c, lod + bias, off);\n", f, f);
+        shader_addline(buffer, "    vec2 size = vec2(textureSize(%s, 0)%s);\n", sampler, info[type].size_swizzle);
+        shader_addline(buffer, "    vec2 x = dx * size, y = dy * size;\n");
+        shader_addline(buffer, "    float lx = dot(x, x), ly = dot(y, y);\n");
+        shader_addline(buffer, "    vec2 major = lx >= ly ? dx : dy;\n");
+        shader_addline(buffer, "    float lmax = sqrt(max(lx, ly)), lmin = sqrt(min(lx, ly));\n");
+        shader_addline(buffer, "    if (lmax <= 1.0) return %s(c, log2(lmax) + bias, off);\n", f);
+        shader_addline(buffer, "    float n = clamp(ceil(lmax / max(lmin, lmax / 16.0) - 0.01), 1.0, %s_p[1].w);\n", f);
+        shader_addline(buffer, "    lod = log2(lmax / n) + bias;\n");
+        shader_addline(buffer, "    vec4 r = vec4(0.0);\n");
+        shader_addline(buffer, "    for (float i = 0.0; i < n; i += 1.0)\n    {\n");
+        shader_addline(buffer, "        %s p = c;\n", ct);
+        shader_addline(buffer, "        p.xy += major * ((i + 0.5) / n - 0.5);\n");
+        shader_addline(buffer, "        vec4 t = %s_p[0].w * %s(p, lod, off);\n", f, f);
+        shader_addline(buffer, "        r = i == 0.0 ? t : max(r, t);\n    }\n");
+        shader_addline(buffer, "    return r * %s_p[0].w;\n}\n", f);
+    }
+
+    /* The lod instruction's levels of detail, clamped and not, for textureQueryLOD()'s unclamped one. */
+    shader_addline(buffer, "vec2 %s_q(float lod)\n{\n", f);
+    shader_addline(buffer, "    lod += %s_p[0].x;\n", f);
+    shader_addline(buffer, "    return vec2(clamp(clamp(lod, %s_p[0].y, %s_p[0].z), 0.0, float(max(%s, 1) - 1)), lod);\n}\n",
+            f, f, levels);
 }
 
 /* WINESKIN: the length of the uniform array constant buffer "idx" of the shader being generated is read from, 0
@@ -3701,6 +3936,16 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
     /* WINESKIN: see shader_glsl_load_level_counts(). */
     if (version->major >= 4 && !gl_info->supported[ARB_TEXTURE_QUERY_LEVELS] && reg_maps->sampler_map.count)
         shader_addline(buffer, "uniform int %s_levels[%u];\n", prefix, (unsigned int)reg_maps->sampler_map.count);
+
+    /* WINESKIN: see shader_glsl_generate_minmax_functions(). */
+    for (i = 0; i < reg_maps->sampler_map.count && i < 32; ++i)
+    {
+        const struct wined3d_shader_sampler_map_entry *entry = &reg_maps->sampler_map.entries[i];
+
+        if (shader_glsl_entry_minmax(ctx_priv, version, i))
+            shader_glsl_generate_minmax_functions(buffer, prefix, entry->bind_idx,
+                    reg_maps->resource_info[entry->resource_idx].type, gl_info->supported[ARB_TEXTURE_QUERY_LEVELS]);
+    }
 
     /* WINESKIN: see shader_glsl_sample_pos(). */
     if (reg_maps->sample_pos)
@@ -8578,7 +8823,9 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
         if (args->sampler_alias[i])
             samplers.alias = args->sampler_alias;
     samplers.pool_mask = args->pool_mask;
-    if (!wined3d_nvfp_generate_body(shader, &samplers, &body, &program->uses))
+    /* A sample through a minimum or maximum filter is the GLSL's alone (shader_glsl_generate_minmax_functions()). */
+    if (!wined3d_nvfp_generate_body(shader, &samplers, &body, &program->uses)
+            || (program->uses.sampler_mask & args->minmax_mask))
     {
         TRACE_(d3d_nvfp)("pixel shader %p: not translated.\n", shader);
         goto done;
@@ -8863,7 +9110,8 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_vs(const struct wine
 
     vs_samplers.alias = NULL;
     vs_samplers.pool_mask = args->pool_mask;
-    if (!wined3d_nvfp_generate_body(shader, &vs_samplers, &body, &program->uses) || !program->uses.uav_mask)
+    if (!wined3d_nvfp_generate_body(shader, &vs_samplers, &body, &program->uses) || !program->uses.uav_mask
+            || (program->uses.sampler_mask & args->minmax_mask))
     {
         TRACE_(d3d_nvfp)("vertex shader %p: not translated.\n", shader);
         goto done;
@@ -8988,7 +9236,8 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_gs(const struct wine
         return NULL;
     }
 
-    if (!wined3d_nvfp_generate_body(shader, NULL, &body, &program->uses) || !program->uses.uav_mask)
+    if (!wined3d_nvfp_generate_body(shader, NULL, &body, &program->uses) || !program->uses.uav_mask
+            || (program->uses.sampler_mask & args->minmax_mask))
     {
         TRACE_(d3d_nvfp)("geometry shader %p: not translated.\n", shader);
         goto done;
@@ -9085,7 +9334,8 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate_ds(const struct wine
         return NULL;
     }
 
-    if (!wined3d_nvfp_generate_body(shader, NULL, &body, &program->uses) || !program->uses.uav_mask)
+    if (!wined3d_nvfp_generate_body(shader, NULL, &body, &program->uses) || !program->uses.uav_mask
+            || (program->uses.sampler_mask & args->minmax_mask))
     {
         TRACE_(d3d_nvfp)("domain shader %p: not translated.\n", shader);
         goto done;
@@ -11019,6 +11269,101 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
     shader_glsl_release_sample_function(ins->ctx, &sample_function);
 }
 
+/* WINESKIN: writes a sample, sample_b, sample_l or sample_grad through the functions of a sampler map entry
+ * whose sampler takes a minimum or maximum (shader_glsl_generate_minmax_functions()); returns false for
+ * other entries. An instruction without a level of detail of its own takes the one the coordinates'
+ * derivatives give in a pixel shader (textureQueryLOD()'s unclamped one) and level 0 in other stages. */
+static bool shader_glsl_sample_minmax(const struct wined3d_shader_instruction *ins, unsigned int resource_idx,
+        unsigned int sampler_idx, unsigned int sampler_bind_idx, const struct glsl_sample_function *sample_function,
+        const char *coord, const char *lod, const char *dx, const char *dy)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = ins->ctx->reg_maps;
+    const struct wined3d_shader_sampler_map *map = &reg_maps->sampler_map;
+    const struct wined3d_shader_version *version = &reg_maps->shader_version;
+    const char *prefix = shader_glsl_get_prefix(version->type), *lod_swizzle = "";
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    unsigned int i, offset_size = 0;
+    bool footprint = false;
+    char dst_swizzle[6];
+
+    for (i = 0; i < map->count && i < 32; ++i)
+    {
+        if (map->entries[i].resource_idx == resource_idx && map->entries[i].sampler_idx == sampler_idx)
+            break;
+    }
+    if (i >= map->count || !shader_glsl_entry_minmax(ins->ctx->backend_data, version, i))
+        return false;
+
+    switch (reg_maps->resource_info[resource_idx].type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1D:
+            offset_size = 1;
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_1DARRAY:
+            offset_size = 1;
+            lod_swizzle = ".x";
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+            offset_size = 2;
+            footprint = true;
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+            offset_size = 2;
+            lod_swizzle = ".xy";
+            footprint = true;
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_3D:
+            offset_size = 3;
+            break;
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBEARRAY:
+            lod_swizzle = ".xyz";
+            break;
+        default:
+            break;
+    }
+    /* A sample with derivatives of a 2D texture takes the anisotropic footprint. */
+    if (ins->handler_idx == WINED3DSIH_SAMPLE_LOD || (ins->handler_idx != WINED3DSIH_SAMPLE_GRAD
+            && version->type != WINED3D_SHADER_TYPE_PIXEL))
+        footprint = false;
+
+    shader_glsl_swizzle_to_str(ins->src[1].swizzle, FALSE, shader_is_scalar(&ins->dst[0].reg)
+            ? WINED3DSP_WRITEMASK_0 : ins->dst[0].write_mask, dst_swizzle);
+    shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, sample_function->data_type);
+    shader_addline(buffer, "%s_minmax%u%s(%s, ", prefix, sampler_bind_idx, footprint ? "_d" : "", coord);
+    if (footprint && ins->handler_idx == WINED3DSIH_SAMPLE_GRAD)
+        shader_addline(buffer, "%s, %s, ", dx, dy);
+    else if (footprint)
+        shader_addline(buffer, "dFdx((%s).xy), dFdy((%s).xy), ", coord, coord);
+    if (ins->handler_idx == WINED3DSIH_SAMPLE_LOD)
+    {
+        shader_addline(buffer, "%s", lod);
+    }
+    else if (ins->handler_idx == WINED3DSIH_SAMPLE_GRAD)
+    {
+        shader_addline(buffer, "%s_minmax%u_g(%s, %s, %s)", prefix, sampler_bind_idx, coord, dx, dy);
+    }
+    else
+    {
+        if (version->type == WINED3D_SHADER_TYPE_PIXEL)
+            shader_addline(buffer, "textureQueryLOD(%s_sampler%u, (%s)%s).y", prefix, sampler_bind_idx, coord, lod_swizzle);
+        else
+            shader_addline(buffer, "0.0");
+        if (ins->handler_idx == WINED3DSIH_SAMPLE_B)
+            shader_addline(buffer, "%s%s", footprint ? ", " : " + ", lod);
+    }
+    if (footprint && ins->handler_idx != WINED3DSIH_SAMPLE_B)
+        shader_addline(buffer, ", 0.0");
+    if (offset_size)
+    {
+        int offset_immdata[4] = {ins->texel_offset.u, ins->texel_offset.v, ins->texel_offset.w};
+
+        shader_addline(buffer, ", ");
+        shader_glsl_append_imm_ivec(buffer, offset_immdata, offset_size);
+    }
+    shader_addline(buffer, ")%s);\n", dst_swizzle);
+    return true;
+}
+
 static void shader_glsl_sample(const struct wined3d_shader_instruction *ins)
 {
     const char *lod_param_str = NULL, *dx_param_str = NULL, *dy_param_str = NULL;
@@ -11075,6 +11420,13 @@ static void shader_glsl_sample(const struct wined3d_shader_instruction *ins)
     }
 
     sampler_bind_idx = shader_glsl_find_sampler(&ins->ctx->reg_maps->sampler_map, resource_idx, sampler_idx);
+    /* WINESKIN: the sampler's filter is a minimum or maximum (shader_glsl_generate_minmax_functions()) */
+    if (shader_glsl_sample_minmax(ins, resource_idx, sampler_idx, sampler_bind_idx, &sample_function,
+            coord_param.param_str, lod_param_str, dx_param_str, dy_param_str))
+    {
+        shader_glsl_release_sample_function(ins->ctx, &sample_function);
+        return;
+    }
     /* WINESKIN: the sampler reads a texture's copy in an array (texture_pool_gl.c) */
     {
         const struct wined3d_shader_sampler_map *map = &ins->ctx->reg_maps->sampler_map;
@@ -11331,6 +11683,7 @@ static void shader_glsl_lod(const struct wined3d_shader_instruction *ins)
     const char *const_name;
     char dst_swizzle[6];
     DWORD write_mask;
+    unsigned int i;
 
     if (!priv->gl_info->supported[ARB_TEXTURE_QUERY_LOD])
     {
@@ -11373,6 +11726,20 @@ static void shader_glsl_lod(const struct wined3d_shader_instruction *ins)
     {
         shader_addline(buffer, "vec4(0.0, log2(max(length(dFdx(%s)), length(dFdy(%s)))), 0.0, 0.0)%s);\n",
                 coord_param.param_str, coord_param.param_str, dst_swizzle);
+        return;
+    }
+    /* WINESKIN: the sampler object of a minimum or maximum filter has neither the sampler's bias nor its
+     * limits (shader_glsl_generate_minmax_functions()). */
+    for (i = 0; i < reg_maps->sampler_map.count && i < 32; ++i)
+    {
+        if (reg_maps->sampler_map.entries[i].resource_idx == resource_idx
+                && reg_maps->sampler_map.entries[i].sampler_idx == sampler_idx)
+            break;
+    }
+    if (i < reg_maps->sampler_map.count && shader_glsl_entry_minmax(priv, &reg_maps->shader_version, i))
+    {
+        shader_addline(buffer, "vec4(%s_minmax%u_q(textureQueryLOD(%s_sampler%u, %s).y), 0.0, 0.0)%s);\n",
+                prefix, sampler_bind_idx, prefix, sampler_bind_idx, coord_param.param_str, dst_swizzle);
         return;
     }
     shader_addline(buffer, "vec4(textureQueryLOD(%s_sampler%u, %s), 0.0, 0.0)%s);\n",
@@ -12167,6 +12534,7 @@ static void delete_glsl_program_entry(struct shader_glsl_priv *priv, const struc
     }
     wined3d_cb_uniforms_cleanup(&entry->cb_uniforms); /* WINESKIN */
     wined3d_cb_uniforms_cleanup(&entry->so_emu_cb_uniforms); /* WINESKIN */
+    free(entry->minmax_locations); /* WINESKIN */
     if (entry->vs.id)
         list_remove(&entry->vs.shader_entry);
     if (entry->hs.id)
@@ -13908,7 +14276,8 @@ static void shader_glsl_generate_shader_phase_invocation(struct wined3d_string_b
 }
 
 static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *context_gl,
-        struct shader_glsl_priv *priv, const struct wined3d_shader *shader, uint64_t nvfp_shadow_mask)
+        struct shader_glsl_priv *priv, const struct wined3d_shader *shader, uint64_t nvfp_shadow_mask,
+        uint32_t minmax_mask)
 {
     struct wined3d_string_buffer_list *string_buffers = &priv->string_buffers;
     const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
@@ -13931,6 +14300,7 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     memset(&priv_ctx, 0, sizeof(priv_ctx));
     priv_ctx.gl_info = gl_info;
     priv_ctx.string_buffers = string_buffers;
+    priv_ctx.hs_minmax_mask = minmax_mask; /* WINESKIN */
 
     shader_glsl_add_version_declaration(buffer, gl_info);
 
@@ -13995,8 +14365,9 @@ static GLuint shader_glsl_generate_hull_shader(const struct wined3d_context_gl *
     }
 
     /* WINESKIN: the views' bases and counters of the NVIDIA fast path's
-     * translation (shader_glsl_nvfp_translate_hs()), as for a vertex shader. */
-    if (gl_info->nv_fastpath && reg_maps->uav_mask && wined3d_glsl_nvfp_translate_enabled()
+     * translation (shader_glsl_nvfp_translate_hs()), as for a vertex shader. A variant that computes a
+     * minimum or maximum filter is the GLSL's alone (shader_glsl_generate_minmax_functions()). */
+    if (gl_info->nv_fastpath && reg_maps->uav_mask && wined3d_glsl_nvfp_translate_enabled() && !minmax_mask
             && !priv->nvfp_suppress && (nvfp_keep = string_buffer_get(string_buffers))
             && (nvfp_branch = string_buffer_get(string_buffers)))
     {
@@ -15428,6 +15799,8 @@ static BOOL vs_args_equal(const struct vs_compile_args *stored, const struct vs_
         return FALSE;
     if (stored->pool_mask != new->pool_mask) /* WINESKIN */
         return FALSE;
+    if (stored->minmax_mask != new->minmax_mask) /* WINESKIN */
+        return FALSE;
     if (memcmp(stored->cb_dynamic, new->cb_dynamic, sizeof(new->cb_dynamic))) /* WINESKIN */
         return FALSE;
     return !memcmp(stored->interpolation_mode, new->interpolation_mode, sizeof(new->interpolation_mode));
@@ -15507,7 +15880,8 @@ static GLuint find_glsl_vertex_shader(const struct wined3d_context_gl *context_g
 }
 
 static GLuint find_glsl_hull_shader(const struct wined3d_context_gl *context_gl,
-        struct shader_glsl_priv *priv, struct wined3d_shader *shader, uint64_t nvfp_shadow_mask)
+        struct shader_glsl_priv *priv, struct wined3d_shader *shader, uint64_t nvfp_shadow_mask,
+        uint32_t minmax_mask)
 {
     struct glsl_hs_compiled_shader *gl_shaders, *new_array;
     struct glsl_shader_private *shader_data;
@@ -15526,10 +15900,11 @@ static GLuint find_glsl_hull_shader(const struct wined3d_context_gl *context_gl,
     gl_shaders = shader_data->gl_shaders.hs;
 
     /* WINESKIN: a hull shader has a variant for each set of texture views with
-     * a linear shadow (wined3d_context_gl.hs_nvfp_shadow_mask). */
+     * a linear shadow (wined3d_context_gl.hs_nvfp_shadow_mask) and of sampler map entries with a minimum
+     * or maximum filter (wined3d_shader_get_minmax_mask()). */
     for (i = 0; i < shader_data->num_gl_shaders; ++i)
     {
-        if (gl_shaders[i].nvfp_shadow_mask == nvfp_shadow_mask)
+        if (gl_shaders[i].nvfp_shadow_mask == nvfp_shadow_mask && gl_shaders[i].minmax_mask == minmax_mask)
             return gl_shaders[i].id;
     }
 
@@ -15555,18 +15930,19 @@ static GLuint find_glsl_hull_shader(const struct wined3d_context_gl *context_gl,
     gl_shaders = new_array;
 
     string_buffer_clear(&priv->shader_buffer);
-    ret = shader_glsl_generate_hull_shader(context_gl, priv, shader, nvfp_shadow_mask);
+    ret = shader_glsl_generate_hull_shader(context_gl, priv, shader, nvfp_shadow_mask, minmax_mask);
     /* WINESKIN: see shader_glsl_nvfp_keep_carrier(). */
     if (priv->nvfp_pending && ret && !shader_glsl_nvfp_carrier_compiled(context_gl->gl_info, priv, shader, ret))
     {
         shader_glsl_release_object(context_gl->gl_info, ret);
         string_buffer_clear(&priv->shader_buffer);
         priv->nvfp_suppress = true;
-        ret = shader_glsl_generate_hull_shader(context_gl, priv, shader, nvfp_shadow_mask);
+        ret = shader_glsl_generate_hull_shader(context_gl, priv, shader, nvfp_shadow_mask, minmax_mask);
         priv->nvfp_suppress = false;
     }
     gl_shaders[shader_data->num_gl_shaders].nvfp = shader_glsl_nvfp_keep_carrier(priv, ret); /* WINESKIN */
     gl_shaders[shader_data->num_gl_shaders].nvfp_shadow_mask = nvfp_shadow_mask;
+    gl_shaders[shader_data->num_gl_shaders].minmax_mask = minmax_mask;
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
 
     return ret;
@@ -17050,6 +17426,7 @@ static HRESULT shader_glsl_compile_compute_shader(struct shader_glsl_priv *priv,
     entry->constant_version = 0;
     entry->shader_controlled_clip_distances = 0;
     entry->so_emu_id = 0; /* WINESKIN */
+    entry->minmax_locations = NULL; /* WINESKIN */
     memset(entry->nvfp, 0, sizeof(entry->nvfp)); /* WINESKIN */
     for (i = 0; i < ARRAY_SIZE(entry->nvfp); ++i) /* WINESKIN */
         entry->nvfp[i].base_location = entry->nvfp[i].ctr_location = -1;
@@ -17253,6 +17630,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         find_vs_compile_args(state, vshader, &vs_compile_args, &context_gl->c);
         vs_compile_args.nvfp_shadow_mask = context_gl->vs_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
         vs_compile_args.pool_mask = context_gl->vs_pool_mask; /* WINESKIN: texture_pool_gl.c */
+        vs_compile_args.minmax_mask = ctx_data->minmax_mask[WINED3D_SHADER_TYPE_VERTEX]; /* WINESKIN */
         memcpy(vs_compile_args.cb_dynamic, context_gl->cb_dynamic[WINED3D_SHADER_TYPE_VERTEX],
                 sizeof(vs_compile_args.cb_dynamic)); /* WINESKIN: cb_uniforms_gl.c */
         vs_id = find_glsl_vertex_shader(context_gl, priv, vshader, &vs_compile_args);
@@ -17273,7 +17651,8 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     if (!(context_gl->c.shader_update_mask & (1u << WINED3D_SHADER_TYPE_HULL)) && ctx_data->glsl_program)
         hs_id = ctx_data->glsl_program->hs.id;
     else if (hshader)
-        hs_id = find_glsl_hull_shader(context_gl, priv, hshader, context_gl->hs_nvfp_shadow_mask); /* WINESKIN */
+        hs_id = find_glsl_hull_shader(context_gl, priv, hshader, context_gl->hs_nvfp_shadow_mask,
+                ctx_data->minmax_mask[WINED3D_SHADER_TYPE_HULL]); /* WINESKIN */
 
     dshader = state->shader[WINED3D_SHADER_TYPE_DOMAIN];
     if (!(context_gl->c.shader_update_mask & (1u << WINED3D_SHADER_TYPE_DOMAIN)) && ctx_data->glsl_program)
@@ -17286,6 +17665,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
 
         find_ds_compile_args(state, dshader, &args, &context_gl->c);
         args.nvfp_shadow_mask = context_gl->ds_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
+        args.minmax_mask = ctx_data->minmax_mask[WINED3D_SHADER_TYPE_DOMAIN]; /* WINESKIN */
         ds_id = find_glsl_domain_shader(context_gl, priv, dshader, &args);
     }
 
@@ -17301,6 +17681,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         find_gs_compile_args(state, gshader, &args, &context_gl->c);
         args.layer_pass = context_gl->layered_mip_mode; /* WINESKIN */
         args.nvfp_shadow_mask = context_gl->gs_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
+        args.minmax_mask = ctx_data->minmax_mask[WINED3D_SHADER_TYPE_GEOMETRY]; /* WINESKIN */
         gs_id = find_glsl_geometry_shader(context_gl, priv, gshader, &args);
     }
 
@@ -17326,6 +17707,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
                 &ps_compile_args, &context_gl->c);
         shader_glsl_find_ps_sampler_aliases(context_gl, state, pshader, &ps_compile_args); /* WINESKIN */
         ps_compile_args.pool_mask = context_gl->ps_pool_mask; /* WINESKIN: texture_pool_gl.c */
+        ps_compile_args.minmax_mask = ctx_data->minmax_mask[WINED3D_SHADER_TYPE_PIXEL]; /* WINESKIN */
         memcpy(ps_compile_args.cb_dynamic, context_gl->cb_dynamic[WINED3D_SHADER_TYPE_PIXEL],
                 sizeof(ps_compile_args.cb_dynamic)); /* WINESKIN: cb_uniforms_gl.c */
         ps_compile_args.nvfp_shadow_mask = context_gl->ps_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
@@ -17381,6 +17763,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     for (i = 0; i < ARRAY_SIZE(entry->nvfp); ++i) /* WINESKIN */
         entry->nvfp[i].base_location = entry->nvfp[i].ctr_location = -1;
     entry->so_emu_state = 0; /* WINESKIN */
+    entry->minmax_locations = NULL; /* WINESKIN */
     memset(&entry->cb_uniforms, 0, sizeof(entry->cb_uniforms)); /* WINESKIN */
     memset(&entry->so_emu_cb_uniforms, 0, sizeof(entry->so_emu_cb_uniforms)); /* WINESKIN */
     /* Add the hash table entry */
@@ -18242,6 +18625,104 @@ static void shader_glsl_count_program_draw(struct wined3d_context_gl *context_gl
     wined3d_op_ring_note(WINED3D_OP_RING_PROGRAM_DRAW, program->id, program->draws, 0, 1);
 }
 
+/* WINESKIN: which sampler map entries of the state's graphics shaders are sampled
+ * with a minimum or maximum filter the shader computes follows the shaders and the samplers bound: a stage
+ * whose entries changed selects its shader's variant again. It runs for each draw while such a sampler is
+ * alive (wined3d_minmax_sampler_count) or the last draw's program computed one. */
+static void shader_glsl_update_minmax(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    static const enum wined3d_shader_type types[] =
+    {
+        WINED3D_SHADER_TYPE_VERTEX, WINED3D_SHADER_TYPE_HULL, WINED3D_SHADER_TYPE_DOMAIN,
+        WINED3D_SHADER_TYPE_GEOMETRY, WINED3D_SHADER_TYPE_PIXEL,
+    };
+    struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_shader *shader;
+    bool minmax = false;
+    unsigned int i;
+    uint32_t mask;
+
+    for (i = 0; i < ARRAY_SIZE(types); ++i)
+    {
+        mask = (shader = state->shader[types[i]]) ? wined3d_shader_get_minmax_mask(shader, state) : 0;
+        if (mask != ctx_data->minmax_mask[types[i]])
+        {
+            ctx_data->minmax_mask[types[i]] = mask;
+            context_gl->c.shader_update_mask |= 1u << types[i];
+        }
+        if (mask)
+            minmax = true;
+    }
+    ctx_data->minmax = minmax;
+}
+
+/* WINESKIN: loads the uniforms of the selected program's minimum and maximum filters
+ * (shader_glsl_generate_minmax_functions()) from the samplers and views bound. Context activation is done by
+ * the caller. */
+static void shader_glsl_load_minmax(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    struct glsl_shader_prog_link *program = ctx_data->glsl_program;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_shader_sampler_map_entry *entry;
+    const struct wined3d_shader_resource_view *view;
+    const struct wined3d_sampler_desc *desc;
+    const struct wined3d_shader *shader;
+    unsigned int type, i;
+    uint32_t mask;
+    char name[32];
+    float p[8];
+
+    if (!program)
+        return;
+    if (!program->minmax_locations)
+    {
+        if (!(program->minmax_locations = malloc(WINED3D_SHADER_TYPE_GRAPHICS_COUNT * sizeof(*program->minmax_locations))))
+            return;
+        for (type = 0; type < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++type)
+        {
+            shader = state->shader[type];
+            for (i = 0; i < 32; ++i)
+            {
+                program->minmax_locations[type][i] = -1;
+                if (!(ctx_data->minmax_mask[type] & (1u << i)) || !shader)
+                    continue;
+                snprintf(name, sizeof(name), "%s_minmax%u_p", shader_glsl_get_prefix(type),
+                        shader->reg_maps.sampler_map.entries[i].bind_idx);
+                program->minmax_locations[type][i] = GL_EXTCALL(glGetUniformLocation(program->id, name));
+            }
+        }
+    }
+
+    for (type = 0; type < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++type)
+    {
+        if (!(mask = ctx_data->minmax_mask[type]) || !(shader = state->shader[type]))
+            continue;
+        while (mask)
+        {
+            i = wined3d_bit_scan(&mask);
+            entry = &shader->reg_maps.sampler_map.entries[i];
+            if (program->minmax_locations[type][i] == -1 || !state->sampler[type][entry->sampler_idx])
+                continue;
+            desc = &state->sampler[type][entry->sampler_idx]->desc;
+            p[0] = desc->lod_bias;
+            p[1] = desc->min_lod;
+            p[2] = desc->max_lod;
+            p[3] = desc->reduction_mode == WINED3D_FILTER_REDUCTION_MINIMUM ? -1.0f : 1.0f;
+            p[4] = desc->mag_filter != WINED3D_TEXF_POINT;
+            p[5] = desc->min_filter != WINED3D_TEXF_POINT;
+            p[6] = desc->mip_filter == WINED3D_TEXF_LINEAR;
+            p[7] = max(desc->max_anisotropy, 1u);
+            /* The view's lowest level of detail, counted from its first level. */
+            if ((view = state->shader_resource_view[type][entry->resource_idx])
+                    && view->resource->type != WINED3D_RTYPE_BUFFER)
+                p[1] = max(p[1], view->min_lod - view->desc.u.texture.level_idx);
+            GL_EXTCALL(glUniform4fv(program->minmax_locations[type][i], 2, p));
+        }
+    }
+    checkGLcall("load minimum and maximum filter uniforms");
+}
+
 static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_context *context,
         const struct wined3d_state *state)
 {
@@ -18272,12 +18753,19 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
         }
     }
 
+    /* WINESKIN: see shader_glsl_update_minmax() */
+    if (wined3d_minmax_sampler_count || ((struct glsl_context_data *)context->shader_backend_data)->minmax)
+        shader_glsl_update_minmax(context_gl, state);
+
     if (context->shader_update_mask & ~(1u << WINED3D_SHADER_TYPE_COMPUTE))
         shader_glsl_update_graphics_program(priv, context_gl, state);
 
     uniforms_loaded = !!context->constant_update_mask; /* WINESKIN */
     if (context->constant_update_mask)
         shader_glsl_load_constants(priv, context, state);
+    /* WINESKIN: see shader_glsl_load_minmax() */
+    if (((struct glsl_context_data *)context->shader_backend_data)->minmax)
+        shader_glsl_load_minmax(context_gl, state);
 
     /* WINESKIN */
     {

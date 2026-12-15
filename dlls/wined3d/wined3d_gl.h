@@ -730,6 +730,13 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
         const struct wined3d_gl_copy_image *src, const struct wined3d_gl_texel_format *src_format,
         const struct wined3d_gl_copy_image *dst, const struct wined3d_gl_texel_format *dst_format,
         unsigned int width, unsigned int height, bool reinterpret);
+GLuint wined3d_context_gl_get_exchange_texture(struct wined3d_context_gl *context_gl);
+void wined3d_context_gl_blit_texels(struct wined3d_context_gl *context_gl,
+        const struct wined3d_gl_copy_image *src, unsigned int src_x, unsigned int src_y,
+        const struct wined3d_gl_copy_image *dst, unsigned int dst_x, unsigned int dst_y,
+        unsigned int width, unsigned int height);
+void wined3d_context_gl_read_texels(struct wined3d_context_gl *context_gl, const struct wined3d_gl_copy_image *src,
+        unsigned int width, unsigned int height, GLenum format, GLenum type, void *data);
 bool wined3d_context_gl_copy_stencil(struct wined3d_context_gl *context_gl, const struct wined3d_gl_copy_image *src,
         const struct wined3d_gl_copy_image *dst, unsigned int width, unsigned int height, const uint8_t *mapping);
 void wined3d_context_gl_prepare_generated_draw(struct wined3d_context_gl *context_gl);
@@ -1709,6 +1716,18 @@ static inline bool wined3d_texture_gl_alpha_one(struct wined3d_texture *texture)
     const struct wined3d_format_gl *format_gl = wined3d_format_gl(texture->resource.format);
 
     return format_gl->cl_uav_internal && !texture->resource.format->alpha_size
+            && wined3d_gl_get_internal_format(&texture->resource, format_gl, false) == format_gl->cl_uav_internal;
+}
+
+/* WINESKIN: whether a texture is stored in its format's cl_uav_internal. The driver's conversions between
+ * that storage and the format's own layout in memory (glTexSubImage*(), glReadPixels() and glGetTexImage()
+ * with the format's type) lose bits the GPU's own conversion keeps: for R11G11B10_FLOAT in RGBA16F,
+ * denormals and NaNs (~/WineskinTests/agw3d/native/r11probe.c). */
+static inline bool wined3d_texture_gl_stored_as_cl_uav(struct wined3d_texture *texture)
+{
+    const struct wined3d_format_gl *format_gl = wined3d_format_gl(texture->resource.format);
+
+    return format_gl->cl_uav_internal
             && wined3d_gl_get_internal_format(&texture->resource, format_gl, false) == format_gl->cl_uav_internal;
 }
 

@@ -949,6 +949,9 @@ bool wined3d_glsl_dispatch_as_draw(struct wined3d_context_gl *context_gl, const 
         }
         return cs_ps_fallback(cs_ps, shader, "more samplers than a fragment shader has");
     }
+    /* The fragment shader would have to compute the filter (wined3d_sampler_emulates_minmax()). */
+    if (wined3d_minmax_sampler_count && wined3d_shader_get_minmax_mask(shader, state))
+        return cs_ps_fallback(cs_ps, shader, "a sampler with a minimum or maximum filter");
     for (i = 0; i < WINED3D_MAX_CBS; ++i)
     {
         if (reg_maps->cb_sizes[i] && i >= cb_count)

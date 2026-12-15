@@ -53,6 +53,8 @@ struct wined3d_gl_copy_state
     GLuint stencil_program;
     GLint stencil_bit, stencil_sel, stencil_cst;
     bool stencil_checked, stencil_failed;
+    /* See wined3d_context_gl_get_exchange_texture(). */
+    GLuint exchange_texture;
 };
 
 void wined3d_gl_texel_format_from_format(struct wined3d_gl_texel_format *texel, const struct wined3d_format *format)
@@ -457,6 +459,8 @@ void wined3d_device_gl_destroy_copy_state(struct wined3d_device_gl *device_gl, s
     }
     if (state->stencil_program)
         GL_EXTCALL(glDeleteProgram(state->stencil_program));
+    if (state->exchange_texture)
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &state->exchange_texture);
     GL_EXTCALL(glDeleteShader(state->vs));
     GL_EXTCALL(glDeleteSamplers(1, &state->sampler));
     checkGLcall("destroy copy state");
@@ -486,31 +490,37 @@ static struct gl_texture *copy_prepare_texture(struct wined3d_context_gl *contex
     return gl_tex;
 }
 
-static void copy_attach(const struct wined3d_gl_info *gl_info, GLenum attachment,
+static void copy_attach_to(const struct wined3d_gl_info *gl_info, GLenum fbo_target, GLenum attachment,
         const struct wined3d_gl_copy_image *image)
 {
     switch (image->target)
     {
         case GL_TEXTURE_1D:
-            gl_info->fbo_ops.glFramebufferTexture1D(GL_DRAW_FRAMEBUFFER, attachment,
+            gl_info->fbo_ops.glFramebufferTexture1D(fbo_target, attachment,
                     GL_TEXTURE_1D, image->name, image->level);
             break;
         case GL_TEXTURE_1D_ARRAY:
         case GL_TEXTURE_2D_ARRAY:
         case GL_TEXTURE_3D:
         case GL_TEXTURE_CUBE_MAP_ARRAY:
-            gl_info->fbo_ops.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, attachment,
+            gl_info->fbo_ops.glFramebufferTextureLayer(fbo_target, attachment,
                     image->name, image->level, image->layer);
             break;
         case GL_TEXTURE_CUBE_MAP:
-            gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment,
+            gl_info->fbo_ops.glFramebufferTexture2D(fbo_target, attachment,
                     GL_TEXTURE_CUBE_MAP_POSITIVE_X + image->layer, image->name, image->level);
             break;
         default:
-            gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment,
+            gl_info->fbo_ops.glFramebufferTexture2D(fbo_target, attachment,
                     image->target, image->name, image->level);
             break;
     }
+}
+
+static void copy_attach(const struct wined3d_gl_info *gl_info, GLenum attachment,
+        const struct wined3d_gl_copy_image *image)
+{
+    copy_attach_to(gl_info, GL_DRAW_FRAMEBUFFER, attachment, image);
 }
 
 /* One of the context's two framebuffer objects for copies, which are left without attachments:
@@ -616,6 +626,77 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
     checkGLcall("copy texels");
 
     return status == GL_FRAMEBUFFER_COMPLETE;
+}
+
+/* The name of the device's exchange texture: a 2D texture its user gives a size and format for one upload
+ * or download, through which texel data passes between the application's layout and a texture stored in
+ * another internal format than its format's own (wined3d_texture_gl_stored_as_cl_uav()). One name is kept:
+ * glGenTextures() waits for the multithreaded OpenGL engine. Returns 0 when there is none. */
+GLuint wined3d_context_gl_get_exchange_texture(struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_gl_copy_state *state;
+
+    if (!(state = copy_get_state(context_gl)))
+        return 0;
+    if (!state->exchange_texture)
+        context_gl->gl_info->gl_ops.gl.p_glGenTextures(1, &state->exchange_texture);
+    return state->exchange_texture;
+}
+
+/* Copies the "width" x "height" texels at ("src_x", "src_y") of image "src" to ("dst_x", "dst_y") of image
+ * "dst" with glBlitFramebuffer(): the GPU converts the values between the two internal formats as it does
+ * for a draw. Context activation is done by the caller. */
+void wined3d_context_gl_blit_texels(struct wined3d_context_gl *context_gl,
+        const struct wined3d_gl_copy_image *src, unsigned int src_x, unsigned int src_y,
+        const struct wined3d_gl_copy_image *dst, unsigned int dst_x, unsigned int dst_y,
+        unsigned int width, unsigned int height)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (src->texture_gl)
+        copy_prepare_texture(context_gl, src->texture_gl);
+    if (dst->texture_gl)
+        copy_prepare_texture(context_gl, dst->texture_gl);
+    if (src->texture_gl || dst->texture_gl)
+        wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, copy_get_fbo(context_gl, 0));
+    copy_attach_to(gl_info, GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src);
+    gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy_get_fbo(context_gl, 1));
+    copy_attach_to(gl_info, GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst);
+    gl_info->gl_ops.gl.p_glDrawBuffer(GL_COLOR_ATTACHMENT0);
+
+    gl_info->gl_ops.gl.p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    context_invalidate_state(&context_gl->c, STATE_BLEND);
+    gl_info->gl_ops.gl.p_glDisable(GL_SCISSOR_TEST);
+    context_invalidate_state(&context_gl->c, STATE_RASTERIZER);
+
+    gl_info->fbo_ops.glBlitFramebuffer(src_x, src_y, src_x + width, src_y + height,
+            dst_x, dst_y, dst_x + width, dst_y + height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, context_gl->fbo_read_binding);
+    gl_info->fbo_ops.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, context_gl->fbo_draw_binding);
+    checkGLcall("blit texels");
+}
+
+/* Reads the "width" x "height" texels at (0, 0) of image "src" with glReadPixels(), which returns at once
+ * when a pixel pack buffer is bound; the caller sets the pack state. Context activation is done by the
+ * caller. */
+void wined3d_context_gl_read_texels(struct wined3d_context_gl *context_gl, const struct wined3d_gl_copy_image *src,
+        unsigned int width, unsigned int height, GLenum format, GLenum type, void *data)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, copy_get_fbo(context_gl, 0));
+    copy_attach_to(gl_info, GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src);
+    gl_info->gl_ops.gl.p_glReadBuffer(GL_COLOR_ATTACHMENT0);
+    gl_info->gl_ops.gl.p_glReadPixels(0, 0, width, height, format, type, data);
+    gl_info->fbo_ops.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    gl_info->fbo_ops.glBindFramebuffer(GL_READ_FRAMEBUFFER, context_gl->fbo_read_binding);
+    checkGLcall("read texels");
 }
 
 static GLuint copy_get_stencil_program(struct wined3d_context_gl *context_gl, struct wined3d_gl_copy_state *state)

@@ -1980,6 +1980,137 @@ static bool wined3d_texture_gl_stage_upload(struct wined3d_context_gl *context_g
     return true;
 }
 
+/* WINESKIN: the image of a texture that an upload or download of sub-resource "sub_resource_idx" touches:
+ * "slice" is the slice of a 3D level. */
+static void wined3d_texture_gl_get_exchange_image(struct wined3d_texture_gl *texture_gl, bool srgb,
+        unsigned int sub_resource_idx, unsigned int slice, struct wined3d_gl_copy_image *image)
+{
+    image->name = wined3d_texture_gl_get_gl_texture(texture_gl, srgb)->name;
+    image->target = wined3d_texture_gl_get_sub_resource_target(texture_gl, sub_resource_idx);
+    image->level = sub_resource_idx % texture_gl->t.level_count;
+    image->layer = image->target == GL_TEXTURE_3D ? slice : sub_resource_idx / texture_gl->t.level_count;
+    image->texture_gl = texture_gl;
+}
+
+/* WINESKIN: gives the exchange texture (wined3d_context_gl_get_exchange_texture()) "width" x "height" texels
+ * of the internal format of "format_gl" itself and leaves it bound on the active unit, with no pixel unpack
+ * buffer bound. Returns false when there is no exchange texture. */
+static bool wined3d_texture_gl_prepare_exchange(struct wined3d_context_gl *context_gl,
+        const struct wined3d_format_gl *format_gl, unsigned int width, unsigned int height,
+        struct wined3d_gl_copy_image *image)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    memset(image, 0, sizeof(*image));
+    if (!(image->name = wined3d_context_gl_get_exchange_texture(context_gl)))
+        return false;
+    image->target = GL_TEXTURE_2D;
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, image->name);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, format_gl->internal, width, height, 0,
+            format_gl->format, format_gl->type, NULL);
+    checkGLcall("prepare the exchange texture");
+    return true;
+}
+
+/* WINESKIN: an upload to a texture stored in its format's cl_uav_internal (wined3d_texture_gl_stored_as_cl_uav()).
+ * Each slice of the data is uploaded to the exchange texture, whose storage is the format's own, and copied
+ * from there on the GPU. "unpack_buffer" is the pixel unpack buffer "addr" is an offset into, or 0 for
+ * memory. The texture is left bound as wined3d_texture_gl_upload_data() expects it. Returns false when
+ * nothing was uploaded. */
+static bool wined3d_texture_gl_upload_exchange(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture_gl *texture_gl, unsigned int sub_resource_idx, bool srgb,
+        const struct wined3d_format *format, unsigned int row_pitch, unsigned int slice_pitch,
+        unsigned int dst_x, unsigned int dst_y, unsigned int dst_z, unsigned int update_w, unsigned int update_h,
+        unsigned int update_d, GLuint unpack_buffer, const BYTE *addr)
+{
+    GLenum target = wined3d_texture_gl_get_sub_resource_target(texture_gl, sub_resource_idx);
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_gl_copy_image exchange, image;
+    unsigned int z;
+
+    for (z = 0; z < update_d; ++z)
+    {
+        if (!wined3d_texture_gl_prepare_exchange(context_gl, wined3d_format_gl(format), update_w, update_h, &exchange))
+        {
+            wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, srgb);
+            GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buffer));
+            return false;
+        }
+        GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buffer));
+        wined3d_texture_gl_upload_bo(format, GL_TEXTURE_2D, 0, row_pitch, slice_pitch, 0, 0, 0,
+                update_w, update_h, 1, addr + z * slice_pitch, false, &texture_gl->t, gl_info);
+        wined3d_texture_gl_get_exchange_image(texture_gl, srgb, sub_resource_idx, dst_z + z, &image);
+        /* The rows of a 1D array are its layers. */
+        wined3d_context_gl_blit_texels(context_gl, &exchange, 0, 0, &image, dst_x,
+                target == GL_TEXTURE_1D_ARRAY ? 0 : dst_y, update_w, update_h);
+    }
+    wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, srgb);
+    return true;
+}
+
+/* WINESKIN: a download of a whole level from a texture stored in its format's cl_uav_internal
+ * (wined3d_texture_gl_stored_as_cl_uav()): each image of the level is copied on the GPU to the exchange
+ * texture, whose storage is the format's own, and read from there, into the buffer object without waiting
+ * for the GPU. Returns false when nothing was downloaded. */
+static bool wined3d_texture_gl_download_exchange(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture_gl *texture_gl, unsigned int sub_resource_idx, bool srgb,
+        const struct wined3d_bo_address *dst_bo_addr, unsigned int row_pitch, unsigned int slice_pitch)
+{
+    const struct wined3d_format_gl *format_gl = wined3d_format_gl(texture_gl->t.resource.format);
+    unsigned int level = sub_resource_idx % texture_gl->t.level_count;
+    unsigned int width = wined3d_texture_get_level_width(&texture_gl->t, level);
+    unsigned int height = wined3d_texture_get_level_height(&texture_gl->t, level);
+    unsigned int depth = wined3d_texture_get_level_depth(&texture_gl->t, level);
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_bo *dst_bo = dst_bo_addr->buffer_object;
+    struct wined3d_gl_copy_image exchange, image;
+    uint8_t *offset = dst_bo_addr->addr;
+    unsigned int z;
+
+    if (row_pitch % format_gl->f.byte_count)
+        return false;
+    if (dst_bo)
+        offset += dst_bo->buffer_offset;
+
+    wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, srgb);
+    for (z = 0; z < depth; ++z)
+    {
+        if (!wined3d_texture_gl_prepare_exchange(context_gl, format_gl, width, height, &exchange))
+            return false;
+        wined3d_texture_gl_get_exchange_image(texture_gl, srgb, sub_resource_idx, z, &image);
+        /* glBlitFramebuffer() from a slice of a 3D texture reads other texels than the slice's for most
+         * sizes (NVIDIA, OS X 10.9: ~/WineskinTests/agw3d/native/slice3d.c); a draw that fetches them
+         * doesn't. */
+        if (image.target == GL_TEXTURE_3D)
+        {
+            struct wined3d_gl_texel_format src_texel, dst_texel;
+
+            wined3d_gl_texel_format_from_internal(&src_texel, format_gl->cl_uav_internal);
+            wined3d_gl_texel_format_from_format(&dst_texel, &format_gl->f);
+            if (!wined3d_context_gl_copy_texels(context_gl, &image, &src_texel, &exchange, &dst_texel,
+                    width, height, false))
+                return false;
+        }
+        else
+        {
+            wined3d_context_gl_blit_texels(context_gl, &image, 0, 0, &exchange, 0, 0, width, height);
+        }
+        GL_EXTCALL(glBindBuffer(GL_PIXEL_PACK_BUFFER, dst_bo ? wined3d_bo_gl(dst_bo)->id : 0));
+        gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, row_pitch / format_gl->f.byte_count);
+        wined3d_context_gl_read_texels(context_gl, &exchange, width, height, format_gl->format, format_gl->type,
+                offset + z * slice_pitch);
+        gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    }
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_PACK_BUFFER, 0));
+    if (dst_bo)
+        wined3d_context_gl_reference_bo(context_gl, wined3d_bo_gl(dst_bo));
+    wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+    checkGLcall("download through the exchange texture");
+    return true;
+}
+
 static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
         const struct wined3d_const_bo_address *src_bo_addr, const struct wined3d_format *src_format,
         const struct wined3d_box *src_box, unsigned int src_row_pitch, unsigned int src_slice_pitch,
@@ -2166,8 +2297,14 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
             checkGLcall("glBindBuffer");
         }
 
-        wined3d_texture_gl_upload_bo(src_format, target, level, src_row_pitch, src_slice_pitch, dst_x,
-                dst_y, dst_z, update_w, update_h, update_d, offset, srgb, dst_texture, gl_info);
+        /* WINESKIN: see wined3d_texture_gl_upload_exchange() */
+        if (!(src_format->id == dst_texture->resource.format->id && wined3d_texture_gl_stored_as_cl_uav(dst_texture)
+                && wined3d_texture_gl_upload_exchange(context_gl, wined3d_texture_gl(dst_texture),
+                dst_sub_resource_idx, srgb, src_format, src_row_pitch, src_slice_pitch, dst_x, dst_y, dst_z,
+                update_w, update_h, update_d, bo.buffer_object ? wined3d_bo_gl(bo.buffer_object)->id
+                : staged ? context_gl->upload_pbo : 0, offset)))
+            wined3d_texture_gl_upload_bo(src_format, target, level, src_row_pitch, src_slice_pitch, dst_x,
+                    dst_y, dst_z, update_w, update_h, update_d, offset, srgb, dst_texture, gl_info);
         /* WINESKIN: the texture's copy in an array takes the upload too (texture_pool_gl.c) */
         if (target == GL_TEXTURE_2D && !dst_texture->pool_refused)
         {
@@ -2407,6 +2544,11 @@ static void wined3d_texture_gl_download_data(struct wined3d_context *context,
                 dst_row_pitch, dst_slice_pitch, src_row_pitch, src_slice_pitch);
         return;
     }
+
+    /* WINESKIN: see wined3d_texture_gl_download_exchange() */
+    if (wined3d_texture_gl_stored_as_cl_uav(src_texture) && wined3d_texture_gl_download_exchange(context_gl,
+            src_texture_gl, src_sub_resource_idx, srgb, dst_bo_addr, dst_row_pitch, dst_slice_pitch))
+        return;
 
     /* WINESKIN: a level of a plain 2D texture that goes to a buffer object (a read-only staging
      * texture's) is read from a framebuffer. With macOS's multithreaded OpenGL engine glGetTexImage()
