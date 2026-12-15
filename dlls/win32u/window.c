@@ -2162,6 +2162,7 @@ done:
 
 
 static RECT get_frame_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects );
+static void clip_maximized_frame( HWND hwnd, UINT style, UINT ex_style, const struct window_rects *rects, RECT *visible_rect );
 
 /* WINESKIN: the height of a strip at the top of the client area that the user driver shows elsewhere
    (a toolkit's menu bar that is in the Mac menu bar), set by the driver as a window property; the
@@ -2183,7 +2184,41 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
         TRACE( "hwnd %p: %u pixels of the client area hidden -> visible_rect %s\n", hwnd, hidden,
                wine_dbgstr_rect( &visible_rect ) );
     }
+    clip_maximized_frame( hwnd, style, ex_style, rects, &visible_rect );
     return visible_rect;
+}
+
+/* WINESKIN: Windows gives a maximized window the rect of the monitor's work area grown by its sizing frame
+   (get_min_max_info) and shows nothing of the frame that lies beyond the monitor. The part of that frame that
+   lies beyond the work area, or beyond the monitor for a window that covers the monitor, is left out of the
+   visible rect of a top-level window; the user driver's frame is out of the rect already. The user driver tells
+   the two apart as get_frame_visible_rect() does (winemac's window_has_mac_frame()). */
+static void clip_maximized_frame( HWND hwnd, UINT style, UINT ex_style, const struct window_rects *rects, RECT *visible_rect )
+{
+    UINT adjusted_style = (style & WS_CAPTION) == WS_CAPTION ? style & ~WS_BORDER : style;
+    MONITORINFO info;
+    RECT frame = {0}, old = *visible_rect;
+    const RECT *clip;
+
+    if ((style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) != WS_MAXIMIZE || IsRectEmpty( &rects->window ) || !decorated_mode) return;
+    if (NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return;
+    if (!adjust_window_rect( &frame, adjusted_style, FALSE, ex_style, get_system_dpi() )) return;
+
+    info = monitor_info_from_rect( rects->window, get_thread_dpi() );
+    if (rects->window.left <= info.rcMonitor.left && rects->window.right >= info.rcMonitor.right &&
+        rects->window.top <= info.rcMonitor.top && rects->window.bottom >= info.rcMonitor.bottom)
+        clip = &info.rcMonitor;
+    else
+        clip = &info.rcWork;
+
+    visible_rect->left   += max( 0, min( clip->left - visible_rect->left, -frame.left ) );
+    visible_rect->top    += max( 0, min( clip->top - visible_rect->top, -frame.top ) );
+    visible_rect->right  -= max( 0, min( visible_rect->right - clip->right, frame.right ) );
+    visible_rect->bottom -= max( 0, min( visible_rect->bottom - clip->bottom, frame.bottom ) );
+
+    if (!EqualRect( &old, visible_rect ))
+        TRACE( "hwnd %p: maximized, frame %s, shown within %s -> visible_rect %s\n", hwnd, wine_dbgstr_rect( &frame ),
+               wine_dbgstr_rect( clip ), wine_dbgstr_rect( visible_rect ) );
 }
 
 static RECT get_frame_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )

@@ -41,6 +41,11 @@ const WCHAR macdrv_dwm_glass_propW[] = {'_','_','w','i','n','e','_','d','w','m',
  * off screen while Win32 sees it shown */
 static const WCHAR unseen_propW[] = {'_','_','w','i','n','e','_','m','a','c','_','u','n','s','e','e','n',0};
 
+/* WINESKIN: set by toolkit_menu.c: the height of the strip at the top of the client area that win32u leaves out
+ * of the window's visible rect */
+static const WCHAR hidden_client_top_propW[] =
+    {'_','_','w','i','n','e','_','h','i','d','d','e','n','_','c','l','i','e','n','t','_','t','o','p',0};
+
 
 static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
@@ -88,26 +93,56 @@ static struct macdrv_window_features get_window_features_for_style(DWORD style, 
 }
 
 /***********************************************************************
+ *              window_has_mac_frame
+ *
+ * WINESKIN: Whether the Mac draws the window's frame (title bar, shadow), which win32u leaves out of the
+ * visible rect. A window that draws its own frame over the whole window has the whole window as its visible
+ * rect, or, while maximized, the window less the part of its sizing frame that lies beyond the screen (win32u's
+ * clip_maximized_frame()): its client area reaches into the frame the Mac would draw. The style changes before
+ * the rects do when a window is maximized or restored, so the style's WS_MAXIMIZE says nothing here.
+ */
+static BOOL window_has_mac_frame(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
+{
+    UINT style_mask, ex_style_mask, dpi;
+    RECT window, client, frame = {0};
+
+    if (EqualRect(&data->rects.window, &data->rects.visible)) return FALSE;
+    /* a visible rect that differs for another reason: widened to the monitor, or less the strip a toolkit's
+       menu bar had (win32u's get_visible_rect()) */
+    if (macdrv_win_data_letterboxed(data) || NtUserGetProp(data->hwnd, hidden_client_top_propW)) return TRUE;
+    if (data->shaped) return FALSE;
+
+    dpi = NtUserGetDpiForWindow(data->hwnd);
+    if (!NtUserGetWindowRect(data->hwnd, &window, dpi) || !NtUserGetClientRect(data->hwnd, &client, dpi)) return TRUE;
+    NtUserMapWindowPoints(data->hwnd, 0, (POINT *)&client, 2, dpi);
+    if (EqualRect(&window, &client)) return FALSE;
+
+    macdrv_GetWindowStyleMasks(data->hwnd, style, ex_style, &style_mask, &ex_style_mask);
+    if (!NtUserAdjustWindowRect(&frame, style & style_mask, FALSE, ex_style & ex_style_mask, dpi)) return FALSE;
+    return client.left >= window.left - frame.left && client.top >= window.top - frame.top &&
+           client.right <= window.right - frame.right && client.bottom <= window.bottom - frame.bottom;
+}
+
+/***********************************************************************
  *              get_cocoa_window_features
  */
 static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
 {
     struct macdrv_window_features wf = {0};
 
+    if (window_has_mac_frame(data, style, ex_style))
+        return get_window_features_for_style(style, ex_style, data->shaped);
+
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
     /* WINESKIN: a window that draws its own frame over the whole window (no non-client area) but has the
        style of a framed window (Steam, Chromium) has the desktop's shadow on Windows; it has the Mac's. */
-    if (EqualRect(&data->rects.window, &data->rects.visible) && !(ex_style & WS_EX_LAYERED) &&
-        ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
+    if (!(ex_style & WS_EX_LAYERED) && ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)))
         wf.shadow = TRUE;
     /* WINESKIN: such a window draws its own maximize button; maximized, it goes full screen, as a Mac
        window does with its green button (see -wine_maximizeToFullScreen in cocoa_window.m) */
-    if (EqualRect(&data->rects.window, &data->rects.visible) && (style & WS_MAXIMIZEBOX) && (style & WS_THICKFRAME) &&
-        !(style & WS_CHILD))
+    if ((style & WS_MAXIMIZEBOX) && (style & WS_THICKFRAME) && !(style & WS_CHILD))
         wf.maximize_to_full_screen = TRUE;
-    if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
-
-    return get_window_features_for_style(style, ex_style, data->shaped);
+    return wf;
 }
 
 
@@ -1850,7 +1885,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     if (fullscreen || fullscreen != data->fullscreen)
     {
-        CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
+        CGRect rect = (fullscreen && macdrv_win_data_letterboxed(data)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
         macdrv_set_window_mask(data->cocoa_window, rect);
         data->fullscreen = fullscreen;
     }
