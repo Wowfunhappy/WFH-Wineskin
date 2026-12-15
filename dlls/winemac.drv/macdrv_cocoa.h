@@ -593,6 +593,7 @@ extern void macdrv_set_window_shape(WineWindow *window, const CGRect *rects, int
 extern void macdrv_set_window_alpha(WineWindow *window, CGFloat alpha);
 extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha);
 extern void macdrv_set_window_mask(WineWindow *window, CGRect rect);
+extern void macdrv_set_window_glass_margins(WineWindow *window, CGRect client, CGRect inner); /* WINESKIN */
 extern void macdrv_give_cocoa_window_focus(WineWindow *window, bool activate);
 extern void macdrv_set_window_min_max_sizes(WineWindow *window, CGSize min_size, CGSize max_size);
 extern WineContentView *macdrv_create_view(CGRect rect);

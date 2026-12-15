@@ -317,6 +317,7 @@ static BOOL wineskin_layer_views(void)
 /* WINESKIN: see wineskin_layer_views */
 @property (nonatomic) CGPathRef wineskinShape;
 @property (nonatomic) CGRect wineskinLetterbox;
+@property (nonatomic) CGRect wineskinGlassClient, wineskinGlassInner;
 @property (retain, nonatomic) NSView* wineskinLayerHostView;
 
     - (void) setShape:(CGPathRef)newShape;
@@ -330,6 +331,9 @@ static BOOL wineskin_layer_views(void)
 
     - (void) wine_noteDisplay; /* WINESKIN */
     - (void) wine_updateCoversScreen; /* WINESKIN */
+
+    - (void) wine_setContentBorderTop:(CGFloat)top bottom:(CGFloat)bottom; /* WINESKIN */
+    - (void) wine_updateGlass; /* WINESKIN */
 
 @end
 
@@ -524,14 +528,57 @@ static BOOL wineskin_layer_views(void)
             CGRect dst = CGRectMake(surfaceRect.origin.x, surfaceRect.origin.y,
                                     CGImageGetWidth(image) / scale, CGImageGetHeight(image) / scale);
 
+            CGRect glassClient = window.wineskinGlassClient, glassInner = window.wineskinGlassInner;
+            CGImageRef glassImage = NULL;
+
+            /* Where the window's frame reaches into the client area (-wine_setGlassClient:inner:) the surface
+               is composed over what AppKit drew of the frame under this view as the Desktop Window Manager
+               composes it: the frame keeps (1 - alpha) of itself and the pixel's colour is added, a
+               premultiplied "over" that takes the colour as it is also where it exceeds the alpha (GDI leaves
+               alpha 0: black shows the frame alone, other colours add to it). Everywhere else the surface is
+               opaque whatever its alpha. */
+            if (!CGRectIsEmpty(glassClient) && !shapeImage && [window isOpaque] &&
+                CGImageGetAlphaInfo(image) == kCGImageAlphaNoneSkipFirst)
+                glassImage = CGImageCreate(CGImageGetWidth(image), CGImageGetHeight(image), 8, 32, CGImageGetBytesPerRow(image),
+                                           CGImageGetColorSpace(image),
+                                           kCGImageAlphaPremultipliedFirst | (CGImageGetBitmapInfo(image) & kCGBitmapByteOrderMask),
+                                           CGImageGetDataProvider(image), NULL, CGImageGetShouldInterpolate(image),
+                                           kCGRenderingIntentDefault);
+
             /* the view is flipped and CGContextDrawImage draws bottom-up */
             CGContextSaveGState(cg);
+            if (glassImage)
+            {
+                /* everything but the part of the client area outside the inner rect */
+                CGContextBeginPath(cg);
+                CGContextAddRect(cg, bounds);
+                CGContextAddRect(cg, glassClient);
+                CGContextAddRect(cg, glassInner);
+                CGContextEOClip(cg);
+            }
             CGContextSetBlendMode(cg, kCGBlendModeCopy);
             CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
             CGContextTranslateCTM(cg, dst.origin.x, dst.origin.y + dst.size.height);
             CGContextScaleCTM(cg, 1, -1);
             CGContextDrawImage(cg, CGRectMake(0, 0, dst.size.width, dst.size.height), image);
             CGContextRestoreGState(cg);
+            if (glassImage)
+            {
+                CGContextSaveGState(cg);
+                CGContextBeginPath(cg);
+                CGContextAddRect(cg, glassClient);
+                CGContextAddRect(cg, glassInner);
+                CGContextEOClip(cg);
+                CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
+                CGContextTranslateCTM(cg, dst.origin.x, dst.origin.y + dst.size.height);
+                CGContextScaleCTM(cg, 1, -1);
+                CGContextSetBlendMode(cg, kCGBlendModeDestinationOut);
+                CGContextDrawImage(cg, CGRectMake(0, 0, dst.size.width, dst.size.height), glassImage);
+                CGContextSetBlendMode(cg, kCGBlendModePlusLighter);
+                CGContextDrawImage(cg, CGRectMake(0, 0, dst.size.width, dst.size.height), image);
+                CGContextRestoreGState(cg);
+                CGImageRelease(glassImage);
+            }
             CGImageRelease(image);
         }
 
@@ -1113,6 +1160,7 @@ static BOOL wineskin_layer_views(void)
     @synthesize ime_update, commandDone;
     @synthesize contentViewMaskLayer;
     @synthesize wineskinShape, wineskinLetterbox, wineskinLayerHostView; /* WINESKIN */
+    @synthesize wineskinGlassClient, wineskinGlassInner; /* WINESKIN */
 
     + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)wf
                                  windowFrame:(NSRect)window_frame
@@ -1355,6 +1403,8 @@ static BOOL wineskin_layer_views(void)
 
             if ([[self title] length] == 0 && [title length] > 0)
                 [self setTitle:title];
+
+            [self wine_updateGlass]; /* WINESKIN: the content borders follow the title bar */
         }
 
         resizable = wf->resizable;
@@ -2445,6 +2495,7 @@ static BOOL wineskin_layer_views(void)
             [[self contentView] setNeedsDisplay:YES];
             [self setBackgroundColor:[NSColor windowBackgroundColor]];
             [self setOpaque:YES];
+            [self wine_updateGlass]; /* WINESKIN */
         }
         else if ([self isOpaque] && self.needsTransparency)
         {
@@ -2452,6 +2503,7 @@ static BOOL wineskin_layer_views(void)
             [[self contentView] setNeedsDisplay:YES];
             [self setBackgroundColor:[NSColor clearColor]];
             [self setOpaque:NO];
+            [self wine_updateGlass]; /* WINESKIN */
         }
     }
 
@@ -3126,6 +3178,99 @@ static BOOL wineskin_layer_views(void)
         ignore_windowResize = TRUE;
         [self setFrameAndWineFrame:frame];
         ignore_windowResize = FALSE;
+    }
+
+    /* WINESKIN: Windows' DwmExtendFrameIntoClientArea() with margins makes the window's frame reach into the
+       client area from its edges, and what the program draws there is composed over the frame by its alpha
+       (black with no alpha shows the frame alone). The Mac's frame that can reach into a window's content is
+       that of a textured window: its background, and for a window with a title bar the title bar's shading
+       continued down from the top (the content border of the top edge, which only a textured window has) and a
+       bar of the same kind at the bottom. A window with margins is made textured (-wine_updateGlass), with
+       content borders as thick as the top and bottom margins, and the content view composes the surface over
+       them (-[WineContentView drawRect:]). The rects are the client area and the part of it inside the margins,
+       in Windows pixels in the content view; empty rects mean no margins. */
+    - (void) wine_setGlassClient:(CGRect)client inner:(CGRect)inner
+    {
+        CGFloat scale = retina_on ? 2.0 : 1.0;
+
+        /* the layer-backed views show the surface as their layer's contents, opaque */
+        if (wineskin_layer_views()) return;
+
+        if (!CGRectIsEmpty(client) && !CGRectEqualToRect(client, inner))
+        {
+            client = CGRectMake(client.origin.x / scale, client.origin.y / scale, client.size.width / scale, client.size.height / scale);
+            inner = CGRectMake(inner.origin.x / scale, inner.origin.y / scale, inner.size.width / scale, inner.size.height / scale);
+        }
+        else client = inner = CGRectZero;
+
+        if (CGRectEqualToRect(client, self.wineskinGlassClient) && CGRectEqualToRect(inner, self.wineskinGlassInner))
+            return;
+        self.wineskinGlassClient = client;
+        self.wineskinGlassInner = inner;
+        [self wine_updateGlass];
+        [[self contentView] setNeedsDisplay:YES];
+    }
+
+    /* WINESKIN: a window with margins (-wine_setGlassClient:inner:) is textured, with its content borders,
+       unless it needs transparency (shaped, or with per-pixel alpha): such a window has no frame under its
+       content. An opaque textured window has its style's own background (the colour nil gives it): a colour
+       of its own would cover the title bar's shading and its title. */
+    - (void) wine_updateGlass
+    {
+        CGRect client = self.wineskinGlassClient, inner = self.wineskinGlassInner;
+        NSUInteger style = [self styleMask];
+        BOOL glass = !CGRectIsEmpty(client) && !self.needsTransparency;
+        NSUInteger newStyle = glass ? (style | NSWindowStyleMaskTexturedBackground) : (style & ~NSWindowStyleMaskTexturedBackground);
+        CGFloat top = 0, bottom = 0;
+
+        if (!glass && !(style & NSWindowStyleMaskTexturedBackground)) return;
+
+        if (glass)
+        {
+            if (CGRectGetMinY(inner) > CGRectGetMinY(client))
+                top = MAX(CGRectGetMinY(inner), 0);
+            if (CGRectGetMaxY(inner) < CGRectGetMaxY(client))
+                bottom = MAX(NSHeight([[self contentView] bounds]) - CGRectGetMaxY(inner), 0);
+        }
+        else
+            [self wine_setContentBorderTop:0 bottom:0];
+
+        if (newStyle != style)
+        {
+            NSString* title = [[[self title] copy] autorelease];
+
+            [self setStyleMask:newStyle];
+            /* -setStyleMask: resets the first responder and can drop the title (see -setWindowFeatures:) */
+            if ([[self contentView] acceptsFirstResponder])
+                [self makeFirstResponder:[self contentView]];
+            [self adjustFullScreenBehavior:[self collectionBehavior]];
+            if ([[self title] length] == 0 && [title length] > 0)
+                [self setTitle:title];
+            /* a textured window moves when its background is dragged, unless told not to */
+            [self setMovableByWindowBackground:NO];
+        }
+        if ([self isOpaque])
+            [self setBackgroundColor:glass ? nil : [NSColor windowBackgroundColor]];
+        if (glass)
+            [self wine_setContentBorderTop:top bottom:bottom];
+    }
+
+    /* WINESKIN: the content borders of a textured window with a title bar; other windows have none. A
+       thickness of 0 gives the edge back to AppKit. */
+    - (void) wine_setContentBorderTop:(CGFloat)top bottom:(CGFloat)bottom
+    {
+        if (!([self styleMask] & NSWindowStyleMaskTitled) || !([self styleMask] & NSWindowStyleMaskTexturedBackground)) return;
+        @try
+        {
+            [self setAutorecalculatesContentBorderThickness:(top <= 0) forEdge:NSMaxYEdge];
+            [self setContentBorderThickness:top forEdge:NSMaxYEdge];
+            [self setAutorecalculatesContentBorderThickness:(bottom <= 0) forEdge:NSMinYEdge];
+            [self setContentBorderThickness:bottom forEdge:NSMinYEdge];
+        }
+        @catch (NSException* e)
+        {
+            WARN("content border: %s\n", debugstr_cf([e reason]));
+        }
     }
 
     - (void) setMask:(CGRect)rect
@@ -4115,6 +4260,21 @@ void macdrv_set_window_mask(WineWindow *window, CGRect rect)
 {
     OnMainThread(^{
         [window setMask:rect];
+    });
+}
+}
+
+/***********************************************************************
+ *              macdrv_set_window_glass_margins
+ *
+ * WINESKIN: see -[WineWindow wine_setGlassClient:inner:]
+ */
+void macdrv_set_window_glass_margins(WineWindow *window, CGRect client, CGRect inner)
+{
+@autoreleasepool
+{
+    OnMainThread(^{
+        [window wine_setGlassClient:client inner:inner];
     });
 }
 }

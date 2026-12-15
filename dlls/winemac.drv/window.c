@@ -46,6 +46,13 @@ static const WCHAR unseen_propW[] = {'_','_','w','i','n','e','_','m','a','c','_'
 static const WCHAR hidden_client_top_propW[] =
     {'_','_','w','i','n','e','_','h','i','d','d','e','n','_','c','l','i','e','n','t','_','t','o','p',0};
 
+/* WINESKIN: set by dwmapi's DwmExtendFrameIntoClientArea(): how far the window's frame reaches into the client
+ * area from its left and right edges (the low and high words of _x) and its top and bottom edges (_y) */
+static const WCHAR dwm_margins_x_propW[] =
+    {'_','_','w','i','n','e','_','d','w','m','_','m','a','r','g','i','n','s','_','x',0};
+static const WCHAR dwm_margins_y_propW[] =
+    {'_','_','w','i','n','e','_','d','w','m','_','m','a','r','g','i','n','s','_','y',0};
+
 
 static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
@@ -299,6 +306,46 @@ WineWindow *macdrv_get_cocoa_window(HWND hwnd, bool require_on_screen)
 
 
 /***********************************************************************
+ *              sync_window_glass_margins
+ *
+ * WINESKIN: Tells the Cocoa window where the frame reaches into the client area (DwmExtendFrameIntoClientArea()
+ * with margins): the client area and the part of it inside the margins, in the Cocoa window's content. The
+ * margins are in the program's coordinates and the rects in the display's: they are scaled by the client area's
+ * size in each.
+ */
+static void sync_window_glass_margins(struct macdrv_win_data *data)
+{
+    RECT client = data->rects.client, inner, app;
+    int left = LOWORD(data->dwm_margins_x), right = HIWORD(data->dwm_margins_x);
+    int top = LOWORD(data->dwm_margins_y), bottom = HIWORD(data->dwm_margins_y);
+
+    if (!data->cocoa_window) return;
+    if ((!data->dwm_margins_x && !data->dwm_margins_y) || IsRectEmpty(&client))
+    {
+        macdrv_set_window_glass_margins(data->cocoa_window, CGRectZero, CGRectZero);
+        return;
+    }
+
+    OffsetRect(&client, -data->rects.visible.left, -data->rects.visible.top);
+    if (NtUserGetClientRect(data->hwnd, &app, NtUserGetDpiForWindow(data->hwnd)) && app.right > 0 && app.bottom > 0)
+    {
+        int cx = client.right - client.left, cy = client.bottom - client.top;
+
+        left = (int)(((LONGLONG)left * cx + app.right / 2) / app.right);
+        right = (int)(((LONGLONG)right * cx + app.right / 2) / app.right);
+        top = (int)(((LONGLONG)top * cy + app.bottom / 2) / app.bottom);
+        bottom = (int)(((LONGLONG)bottom * cy + app.bottom / 2) / app.bottom);
+    }
+    inner = client;
+    inner.left = min(inner.left + left, client.right);
+    inner.top = min(inner.top + top, client.bottom);
+    inner.right = max(inner.right - right, inner.left);
+    inner.bottom = max(inner.bottom - bottom, inner.top);
+    macdrv_set_window_glass_margins(data->cocoa_window, cgrect_from_rect(client), cgrect_from_rect(inner));
+}
+
+
+/***********************************************************************
  *              set_cocoa_window_properties
  *
  * Set the window properties for a Cocoa window based on its Windows
@@ -345,6 +392,20 @@ static void set_cocoa_window_properties(struct macdrv_win_data *data)
         data->dwm_glass = !data->dwm_glass;
         TRACE("window %p/%p glass %d\n", data->hwnd, data->cocoa_window, data->dwm_glass);
         macdrv_window_use_per_pixel_alpha(data->cocoa_window, data->per_pixel_alpha || data->dwm_glass);
+    }
+
+    /* WINESKIN: see dwm_margins_x_propW; the Cocoa window hears of margins only from a window that has them
+       now or had them at the last sync */
+    {
+        UINT x = HandleToUlong(NtUserGetProp(data->hwnd, dwm_margins_x_propW));
+        UINT y = HandleToUlong(NtUserGetProp(data->hwnd, dwm_margins_y_propW));
+
+        if (x || y || data->dwm_margins_x || data->dwm_margins_y)
+        {
+            data->dwm_margins_x = x;
+            data->dwm_margins_y = y;
+            sync_window_glass_margins(data);
+        }
     }
 }
 
@@ -1889,6 +1950,8 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
         macdrv_set_window_mask(data->cocoa_window, rect);
         data->fullscreen = fullscreen;
     }
+
+    if (data->dwm_margins_x || data->dwm_margins_y) sync_window_glass_margins(data); /* WINESKIN */
 
 done:
     release_win_data(data);

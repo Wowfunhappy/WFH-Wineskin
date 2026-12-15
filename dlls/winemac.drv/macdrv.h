@@ -252,6 +252,7 @@ struct macdrv_win_data
     unsigned int        ulw_layered : 1;        /* has UpdateLayeredWindow() been called for window? */
     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
     unsigned int        dwm_glass : 1;          /* WINESKIN: has the __wine_dwm_glass property (dwmapi) */
+    UINT                dwm_margins_x, dwm_margins_y; /* WINESKIN: the __wine_dwm_margins_x/y properties (dwmapi) */
     unsigned int        minimized : 1;          /* is window minimized? */
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
 };

@@ -69,12 +69,17 @@ HRESULT WINAPI DwmEnableComposition(UINT uCompositionAction)
 /* WINESKIN: negative margins make the whole window a "sheet of glass": the alpha of what the program
  * draws shows the desktop behind it (Chrome's bubbles draw their rounded corners and shadows so; without
  * it they have a black frame). The window gets the __wine_dwm_glass property, which the Mac driver gives
- * per-pixel alpha, and a frame change, which makes the driver look at it. Other margins (glass along the
- * edges, for the frame of the window) are not implemented. */
+ * per-pixel alpha, and a frame change, which makes the driver look at it. Other margins extend the window's
+ * frame into the client area from its edges: there the frame shows through what the program draws, by its
+ * alpha. The driver reads them from the properties __wine_dwm_margins_x (left and right, 16 bits each) and
+ * __wine_dwm_margins_y (top and bottom). */
 HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
 {
     /* WINESKIN: see above */
     static const WCHAR glassW[] = L"__wine_dwm_glass";
+    static const WCHAR margins_xW[] = L"__wine_dwm_margins_x";
+    static const WCHAR margins_yW[] = L"__wine_dwm_margins_y";
+    DWORD x = 0, y = 0;
     BOOL glass;
 
     /* FIXME("(%p, %p) stub\n", hwnd, margins); */
@@ -85,9 +90,20 @@ HRESULT WINAPI DwmExtendFrameIntoClientArea(HWND hwnd, const MARGINS* margins)
 
     glass = margins->cxLeftWidth < 0 || margins->cxRightWidth < 0 ||
             margins->cyTopHeight < 0 || margins->cyBottomHeight < 0;
-    if (!glass == !GetPropW(hwnd, glassW)) return S_OK;
+    if (!glass)
+    {
+        x = MAKELONG(min(margins->cxLeftWidth, 0xffff), min(margins->cxRightWidth, 0xffff));
+        y = MAKELONG(min(margins->cyTopHeight, 0xffff), min(margins->cyBottomHeight, 0xffff));
+    }
+    if (!glass == !GetPropW(hwnd, glassW) && x == HandleToUlong(GetPropW(hwnd, margins_xW)) &&
+        y == HandleToUlong(GetPropW(hwnd, margins_yW)))
+        return S_OK;
     if (glass) SetPropW(hwnd, glassW, (HANDLE)1);
     else RemovePropW(hwnd, glassW);
+    if (x) SetPropW(hwnd, margins_xW, ULongToHandle(x));
+    else RemovePropW(hwnd, margins_xW);
+    if (y) SetPropW(hwnd, margins_yW, ULongToHandle(y));
+    else RemovePropW(hwnd, margins_yW);
     SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                  SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     return S_OK;

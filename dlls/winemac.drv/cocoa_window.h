@@ -88,6 +88,8 @@
     /* WINESKIN: see wineskin_layer_views in cocoa_window.m */
     CGPathRef wineskinShape;
     CGRect wineskinLetterbox;
+    /* WINESKIN: see -wine_setGlassClient:inner: */
+    CGRect wineskinGlassClient, wineskinGlassInner;
     NSView* wineskinLayerHostView;
 
     /* WINESKIN: see -wine_updateFullScreenSpace. */
