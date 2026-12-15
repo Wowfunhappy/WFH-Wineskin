@@ -1931,10 +1931,25 @@ static void cmd_add_type( struct call *c )
     struct value *types;
     unsigned int i;
 
-    if (!definition && !members && !arg( c, L"Path" )) return;
+    if (!definition && !members && !arg( c, L"Path" ) && !arg( c, L"LiteralPath" )) return;
+    if (!definition && !members)  /* C# source files; assemblies are not loaded */
+    {
+        struct value *paths = arg( c, L"Path" ) ? arg( c, L"Path" ) : arg( c, L"LiteralPath" );
+        struct text source = { NULL };
+
+        for (i = 0; i < list_count( paths ); i++)
+        {
+            WCHAR *path = full_path( to_string( list_item( paths, i ) ) ), *text;
+            if (!same( path_extension( path ), L".cs" )) break;
+            if (!(text = read_script( path ))) throw_file_error( GetLastError(), path );
+            text_add( &source, text );
+            text_char( &source, '\n' );
+        }
+        if (i && i == list_count( paths )) definition = text_get( &source );
+    }
     if (!definition && !members)
     {
-        FIXME( "source files are not compiled\n" );
+        FIXME( "assemblies are not loaded\n" );
         throw_error( L"System.InvalidOperationException", L"InvalidData", L"SOURCE_CODE_ERROR", null,
                      L"Cannot add type. Compilation errors occurred." );
     }
@@ -1991,6 +2006,23 @@ static void cmd_transcript( struct call *c )
 
 /* the web */
 
+/* a name or value of a form, as HttpUtility.UrlEncode() writes it */
+static WCHAR *form_encoded( const WCHAR *s )
+{
+    struct value *bytes = encode_text( s, wcslen( s ), CP_UTF8 );
+    struct text t = { NULL };
+    unsigned int i;
+
+    for (i = 0; i < bytes->count; i++)
+    {
+        BYTE b = bytes->bytes[i];
+        if (b < 0x80 && (iswalnum( b ) || strchr( "-_.!*()", b ))) text_char( &t, b );
+        else if (b == ' ') text_char( &t, '+' );
+        else text_add( &t, format( L"%%%02x", b ) );
+    }
+    return text_get( &t );
+}
+
 static void cmd_web_request( struct call *c )
 {
     struct value *uri = arg( c, L"Uri" ), *body = arg( c, L"Body" ), *headers = new_hash( FALSE ),
@@ -2004,6 +2036,11 @@ static void cmd_web_request( struct call *c )
     if (!uri)
         throw_error( binding_exception, L"InvalidArgument", L"MissingMandatoryParameter", null,
                      L"Cannot process command because of one or more missing mandatory parameters: Uri." );
+    if (method)  /* a name of WebRequestMethod, sent in capitals */
+    {
+        if (same( method, L"Default" )) method = NULL;
+        else for (text = method = xstrdup( method ); *text; text++) *text = upper( *text );
+    }
     for (i = 0; given && given->type == V_HASH && i < given->hash_count; i++)
         hash_set( headers, given->entries[i].key, given->entries[i].value );
     if (body)
@@ -2012,8 +2049,8 @@ static void cmd_web_request( struct call *c )
         if (body->type == V_HASH)
         {
             for (i = 0; i < body->hash_count; i++)
-                text_add( &t, format( i ? L"&%s=%s" : L"%s=%s", to_string( body->entries[i].key ),
-                                      to_string( body->entries[i].value ) ) );
+                text_add( &t, format( i ? L"&%s=%s" : L"%s=%s", form_encoded( to_string( body->entries[i].key ) ),
+                                      form_encoded( to_string( body->entries[i].value ) ) ) );
             if (!type) type = xstrdup( L"application/x-www-form-urlencoded" );
         }
         else if (body->type != V_ARRAY) text_add( &t, to_string( body ) );

@@ -462,7 +462,7 @@ void format_object( struct formatter *f, struct value *v )
         }
         return;
     }
-    if (one_of( class_name, L"System.Management.Automation.WarningRecord|System.Uri" ) ||
+    if (one_of( class_name, L"System.Management.Automation.WarningRecord|System.Uri|System.IntPtr|System.UIntPtr" ) ||
         derives_from( class_name, L"System.Exception" ))
     {
         format_text( f, derives_from( class_name, L"System.Exception" ) ? to_string( object_get( v, L"Message" ) ) :

@@ -769,10 +769,12 @@ int run_job_server(void)
 }
 
 /* Events. Register-EngineEvent and New-Event raise events of the engine (PowerShell.Exiting when the shell ends);
- * Register-ObjectEvent takes the Exited event of processes, the Elapsed event of System.Timers.Timer objects, the
+ * Register-ObjectEvent takes the Exited event of processes and the OutputDataReceived and ErrorDataReceived events of
+ * their redirected output (BeginOutputReadLine()), the Elapsed event of System.Timers.Timer objects, the
  * Created, Changed, Deleted and Renamed events of System.IO.FileSystemWatcher objects and the events of
- * System.Net.WebClient's asynchronous calls (queue_object_event()), the sources this shell has. Events go to the queue (Get-Event, Wait-Event), or to the action of their subscription,
- * which runs as an event job between statements and while the shell waits. */
+ * System.Net.WebClient's asynchronous calls (queue_object_event()), the sources this shell has. Events go to the
+ * queue (Get-Event, Wait-Event), or to the action of their subscription, which runs as an event job between statements
+ * and while the shell waits. */
 
 struct subscription
 {
@@ -782,6 +784,7 @@ struct subscription
     struct job *job;                    /* of the action, or NULL */
     LONGLONG max_triggers, triggers;
     HANDLE process;                     /* a process whose Exited event it takes */
+    BOOL watch_exit;                    /* it takes the Exited event of a process that has not been seen to run yet */
     BOOL support;
 };
 
@@ -1142,6 +1145,8 @@ void process_events(void)
 {
     unsigned int i;
 
+    poll_web_clients();
+    poll_process_output();
     if (!subscriptions || !subscriptions->count) { queued_events = NULL; return; }  /* no one takes them */
     if (in_action) return;
     raise_queued_events();
@@ -1151,6 +1156,11 @@ void process_events(void)
         struct subscription *s = item( subscriptions, i )->obj->data;
         unsigned int count = subscriptions->count;
 
+        if (s->watch_exit && s->source->obj->data)  /* the process may start after the registration */
+        {
+            s->process = open_process( s->source, SYNCHRONIZE );
+            s->watch_exit = FALSE;
+        }
         if (s->process && !WaitForSingleObject( s->process, 0 ))
         {
             CloseHandle( s->process );
@@ -1227,7 +1237,8 @@ void cmd_register_object_event( struct call *c )
         throw_error( binding_exception, L"InvalidArgument", L"MissingMandatoryParameter", null,
                      L"Cannot process command because of one or more missing mandatory parameters: %s.",
                      event ? L"InputObject" : L"InputObject EventName" );
-    if (source->type == V_OBJECT && same( source->class_name, L"System.Diagnostics.Process" ) && same( event, L"Exited" ))
+    if (source->type == V_OBJECT && same( source->class_name, L"System.Diagnostics.Process" ) &&
+        one_of( event, L"Exited|OutputDataReceived|ErrorDataReceived" ))
         known = TRUE;
     else if (source->type == V_OBJECT && same( source->class_name, L"System.Timers.Timer" ) &&
              one_of( event, L"Elapsed|Disposed" ))
@@ -1248,7 +1259,7 @@ void cmd_register_object_event( struct call *c )
                      L"Parameter name: eventName", event );
     }
     s = subscribe( c, string_arg( c, L"SourceIdentifier" ), event, source );
-    if (same( event, L"Exited" ) && source->obj->data) s->process = open_process( source, SYNCHRONIZE );
+    s->watch_exit = same( source->class_name, L"System.Diagnostics.Process" ) && same( event, L"Exited" );
 }
 
 void cmd_register_engine_event( struct call *c )

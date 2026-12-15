@@ -23,7 +23,8 @@
  * the number of arguments), static members, hidden members and one base class: another class of a script, or
  * System.Exception and the exceptions derived from it; interfaces may follow. A method's statements send nothing to
  * the pipeline: its value is what "return" gives, converted to its type. Errors in a method end it. Every method can be
- * overridden; ([Base]$this).Method() calls the base class's one. */
+ * overridden; ([Base]$this).Method() calls the base class's one. A default value written for a parameter of a method
+ * or constructor has no effect: the parameter still needs its argument, and a call without it finds no overload. */
 
 static struct script_type *script_types;        /* the defined ones, newest first */
 
@@ -161,7 +162,7 @@ static struct value *run_method( const struct script_type *t, const struct class
     for (i = 0; i < count; i++)
     {
         struct parameter *p = m->params->kids[i]->param;
-        struct value *v = i < argc ? args[i] : p->initial ? eval( p->initial ) : null;
+        struct value *v = i < argc ? args[i] : null;
         if (p->type)
         {
             struct value *converted = typed_value( p->type, v );

@@ -27,9 +27,10 @@
  * trap; variables ($global:, $script:, $env:), typed variables, multiple and compound assignment; strings with
  * expansion, here-strings; numbers with suffixes; arrays, hash tables, [ordered], [pscustomobject], casts; the
  * operators; redirection of the streams 1 to 6 to files, $null and each other; classes and enums (classes.c).
- * Background jobs run in another powershell.exe ("-s"), events come from the engine, processes and timers (jobs.c).
- * Workflows, DSC configurations and C# source for Add-Type are refused; remoting fails as without the WinRM
- * service; modules are script files.
+ * Background jobs run in another powershell.exe ("-s"); events come from the engine, processes and their redirected
+ * output, timers, file system watchers and WebClient's asynchronous calls (jobs.c). Add-Type takes the declarations
+ * of a C# text that need no code compiled (pinvoke.c). Workflows and DSC configurations are refused; remoting fails
+ * as without the WinRM service; modules are script files.
  *
  * Errors: records with category, position and id, shown as Windows PowerShell shows them; terminating and
  * non-terminating ones, $ErrorActionPreference, -ErrorAction, -ErrorVariable, $Error, $?.

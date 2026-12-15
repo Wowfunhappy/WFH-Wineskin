@@ -583,8 +583,15 @@ struct value *process_get( struct value *obj, const WCHAR *name )
     }
     if (one_of( name, L"Threads" )) return new_int( data->threads );
     if (one_of( name, L"Responding" )) return new_bool( TRUE );
-    if (one_of( name, L"MainWindowHandle" )) return new_int( 0 );
+    if (one_of( name, L"MainWindowHandle" )) return new_pointer( 0, FALSE );
     if (one_of( name, L"MainWindowTitle" )) return new_string( L"" );
+    if (one_of( name, L"Handle" ))  /* the handle stays with the object, which keeps the exit code readable */
+    {
+        if (!data->handle) data->handle = OpenProcess( PROCESS_ALL_ACCESS, FALSE, obj->obj->num );
+        if (!data->handle)
+            throw_method( L"System.ComponentModel.Win32Exception", L"%s", system_message( GetLastError() ) );
+        return new_pointer( (INT_PTR)data->handle, FALSE );
+    }
     if (one_of( name, L"SessionId|SI" ))
     {
         DWORD id = 0;

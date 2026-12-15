@@ -410,6 +410,21 @@ struct value *new_object( const WCHAR *class_name )
 
 const WCHAR custom_object[] = L"System.Management.Automation.PSCustomObject";
 
+/* a System.IntPtr or System.UIntPtr: an object that holds a number of the size of a pointer. It is no number to
+ * the operators (it is true whatever it holds, and has no order), but converts to and from the integer types. */
+struct value *new_pointer( LONGLONG i, BOOL is_unsigned )
+{
+    struct value *v = new_object( is_unsigned ? L"System.UIntPtr" : L"System.IntPtr" );
+    v->obj->num = is_unsigned ? (LONGLONG)(UINT_PTR)i : (LONGLONG)(INT_PTR)i;
+    v->obj->text = format( is_unsigned ? L"%I64u" : L"%I64d", v->obj->num );
+    return v;
+}
+
+BOOL is_pointer( struct value *v )
+{
+    return v->type == V_OBJECT && one_of( v->class_name, L"System.IntPtr|System.UIntPtr" );
+}
+
 struct property *find_property( struct value *obj, const WCHAR *name )
 {
     unsigned int i;
@@ -511,6 +526,7 @@ BOOL same_key( struct value *a, struct value *b )
     if (a->type != b->type) return FALSE;
     if (a->type == V_INT || a->type == V_BOOL || a->type == V_DATE || a->type == V_SPAN) return a->i == b->i;
     if (a->type == V_TYPE) return same( a->s, b->s );
+    if (is_pointer( a )) return same( a->class_name, b->class_name ) && a->obj->num == b->obj->num;
     return a == b || (a->type == V_OBJECT && a->obj == b->obj);
 }
 
@@ -597,8 +613,8 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.Uri", L"uri" }, { L"System.Type", L"type" }, { L"System.Math", L"math" },
     { L"System.Convert", L"convert" }, { L"System.BitConverter", L"bitconverter" },
     { L"System.Environment", L"environment" }, { L"System.Console", L"console" }, { L"System.GC", L"gc" },
-    { L"System.Random", L"random" }, { L"System.Activator", L"activator" }, { L"System.IntPtr", L"intptr" },
-    { L"System.UIntPtr", NULL },
+    { L"System.Random", L"random" }, { L"System.Activator", L"activator" },
+    { L"System.IntPtr", L"intptr", L"System.ValueType" }, { L"System.UIntPtr", L"uintptr", L"System.ValueType" },
     { L"System.Collections.Hashtable", L"hashtable" }, { L"System.Collections.ArrayList", L"collections.arraylist" },
     { L"System.Collections.IDictionary", NULL }, { L"System.Collections.IEnumerable", NULL },
     { L"System.Collections.ICollection", NULL }, { L"System.Collections.IList", NULL },
@@ -627,6 +643,7 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.IO.Compression.ZipArchive", NULL }, { L"System.IO.Compression.ZipArchiveEntry", NULL },
     { L"System.Diagnostics.Process", NULL }, { L"System.Diagnostics.ProcessStartInfo", NULL },
     { L"System.Diagnostics.Stopwatch", NULL }, { L"System.Diagnostics.FileVersionInfo", NULL },
+    { L"System.Diagnostics.DataReceivedEventArgs", NULL },
     { L"System.Timers.Timer", NULL }, { L"System.IO.FileSystemWatcher", NULL },
     { L"System.IO.FileSystemEventArgs", NULL }, { L"System.IO.RenamedEventArgs", NULL, L"System.IO.FileSystemEventArgs" },
     { L"System.IO.WaitForChangedResult", NULL }, { L"System.Management.Automation.Job", NULL },
@@ -762,6 +779,7 @@ const struct enumeration *find_enumeration( const WCHAR *name )
     const struct enumeration *e;
     unsigned int i;
     if ((e = find_script_enum( name ))) return e;
+    if ((e = find_native_enum( name ))) return e;
     for (i = 0; i < ARRAY_SIZE(enumerations); i++)
         if (same( name, enumerations[i].name ) ||
             (starts_with( enumerations[i].name, L"System." ) && same( name, enumerations[i].name + 7 )))
@@ -779,7 +797,7 @@ BOOL next_member( const WCHAR **pos, WCHAR *name, LONGLONG *value )
     if (!*p) return FALSE;
     while (*p && *p != ',' && *p != '=') { if (len < 63) name[len] = *p; len++; p++; }
     name[min( len, 63 )] = 0;
-    if (*p == '=') *value = wcstol( p + 1, (WCHAR **)&p, 10 );
+    if (*p == '=') *value = _wcstoi64( p + 1, (WCHAR **)&p, 10 );
     else (*value)++;
     *pos = *p == ',' ? p + 1 : p;
     return TRUE;
@@ -891,6 +909,7 @@ const WCHAR *base_type( const WCHAR *name )
 
     if (same( name, L"System.Object" )) return NULL;
     if ((t = find_script_type( name ))) return t->is_enum ? L"System.Enum" : t->base;
+    if (native_base_type( name )) return native_base_type( name );
     if (len > 2 && !wcscmp( name + len - 2, L"[]" )) return L"System.Array";
     for (i = 0; i < ARRAY_SIZE(types); i++)
         if (same( name, types[i].name )) return types[i].base ? types[i].base : L"System.Object";
@@ -1748,6 +1767,9 @@ struct value *as_number( struct value *v )
     case V_INT: case V_DOUBLE: return v;
     case V_STRING: return string_to_number( v->s );
     case V_ARRAY: return v->count == 1 ? as_number( item( v, 0 ) ) : NULL;
+    case V_OBJECT:
+        if (is_pointer( v )) return new_number( v->obj->num, same( v->class_name, L"System.UIntPtr" ) ? I_UINT64 : I_INT64 );
+        return NULL;
     default: return NULL;
     }
 }

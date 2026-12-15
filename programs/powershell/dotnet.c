@@ -554,7 +554,21 @@ static void value_to_variant( struct value *v, VARIANT *var )
         V_ARRAY( var ) = array;
         break;
     }
-    default: V_VT( var ) = VT_BSTR; V_BSTR( var ) = SysAllocString( to_string( v ) ); break;
+    default:
+        if (is_pointer( v ))  /* a number of the pointer's size */
+        {
+#ifdef _WIN64
+            V_VT( var ) = VT_I8;
+            V_I8( var ) = v->obj->num;
+#else
+            V_VT( var ) = VT_I4;
+            V_I4( var ) = v->obj->num;
+#endif
+            break;
+        }
+        V_VT( var ) = VT_BSTR;
+        V_BSTR( var ) = SysAllocString( to_string( v ) );
+        break;
     }
 }
 
@@ -721,90 +735,307 @@ struct value *new_com_object( const WCHAR *progid )
 
 /* downloads */
 
-struct response http_request( const WCHAR *url, const WCHAR *method, struct value *headers, const void *data, DWORD size,
-                              const WCHAR *agent )
+/* A request and its state in plain memory: a thread other than the shell's runs the asynchronous ones, and the
+ * collector's memory belongs to the shell's thread (shell: this one runs on it, and its body is the collector's). */
+
+enum transfer_error { TE_NONE, TE_URL, TE_RESOLVE, TE_CONNECT, TE_READ, TE_STATUS, TE_FILE, TE_CANCELLED };
+
+struct transfer
+{
+    const WCHAR *url, *method, *headers, *agent;
+    const WCHAR *file;                  /* where the body goes; NULL: into memory */
+    const void *data;
+    DWORD size;
+    BOOL shell;
+    CRITICAL_SECTION cs;                /* guards the handles and the counts */
+    HINTERNET session, connect, request;
+    HANDLE file_handle;
+    BOOL cancelled;
+    BOOL done;
+    BOOL abandoned;                     /* the thread that runs it frees it at its end */
+    LONGLONG received, length;          /* length: the Content-Length, or -1 */
+    enum transfer_error error;
+    DWORD code;                         /* of the error */
+    DWORD status;
+    WCHAR status_text[128];
+    WCHAR *host, *raw_headers;
+    BYTE *body;
+    size_t total, capacity;
+};
+
+/* keeps a new handle where a cancellation finds it; FALSE if there is none, or the request has been cancelled */
+static BOOL transfer_handle( struct transfer *t, HINTERNET *slot, HINTERNET handle )
+{
+    BOOL ok;
+
+    EnterCriticalSection( &t->cs );
+    *slot = handle;
+    ok = handle && !t->cancelled;
+    LeaveCriticalSection( &t->cs );
+    return ok;
+}
+
+static void close_transfer_handles( struct transfer *t )
+{
+    EnterCriticalSection( &t->cs );
+    if (t->request) InternetCloseHandle( t->request );
+    if (t->connect) InternetCloseHandle( t->connect );
+    if (t->session) InternetCloseHandle( t->session );
+    t->request = t->connect = t->session = NULL;
+    LeaveCriticalSection( &t->cs );
+}
+
+/* ends the request from another thread: nothing more is written to its file, and its handles are closed, which
+ * makes its next call fail (one that waits for the server's data goes on waiting) */
+static void cancel_transfer( struct transfer *t )
+{
+    EnterCriticalSection( &t->cs );
+    t->cancelled = TRUE;
+    if (t->file_handle != INVALID_HANDLE_VALUE) CloseHandle( t->file_handle );
+    t->file_handle = INVALID_HANDLE_VALUE;
+    LeaveCriticalSection( &t->cs );
+    close_transfer_handles( t );
+}
+
+static BOOL transfer_cancelled( struct transfer *t )
+{
+    BOOL ret;
+
+    EnterCriticalSection( &t->cs );
+    ret = t->cancelled;
+    LeaveCriticalSection( &t->cs );
+    return ret;
+}
+
+static BOOL grow_body( struct transfer *t, size_t room )
+{
+    size_t capacity = t->capacity;
+    BYTE *bigger;
+
+    if (capacity - t->total >= room) return TRUE;
+    while (capacity - t->total < room) capacity = capacity * 2 + room;
+    if (t->shell)
+    {
+        bigger = xalloc_data( capacity );
+        if (t->total) memcpy( bigger, t->body, t->total );
+    }
+    else if (!(bigger = realloc( t->body, capacity ))) return FALSE;
+    t->body = bigger;
+    t->capacity = capacity;
+    return TRUE;
+}
+
+static void run_transfer( struct transfer *t )
 {
     URL_COMPONENTSW uc = { sizeof(uc) };
-    INTERNET_PORT port;
-    HINTERNET session, connect = NULL, request = NULL;
-    struct response r = { 0 };
-    struct text head = { NULL };
-    DWORD read, len, i, capacity = 0, total = 0, flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI;
+    DWORD len, read, written, available, flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI;
     DWORD timeout = 15000;  /* wininet goes on trying this long after a refused connection */
-    WCHAR buffer[8192], *host, *path, *line, *next;
-    BYTE *body = NULL;
+    HINTERNET session, connect, request = NULL;
+    WCHAR *path = NULL, length[32];
+    BYTE *chunk = NULL;
+    BOOL ok;
 
-    r.headers = new_hash( FALSE );
-    r.body = new_bytes( NULL, 0 );
-    if (!wcsstr( url, L"://" )) url = format( L"http://%s", url );
+    if (t->file)
+    {
+        HANDLE file = CreateFileW( t->file, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL );
+
+        EnterCriticalSection( &t->cs );
+        if (t->cancelled && file != INVALID_HANDLE_VALUE) CloseHandle( file );
+        else t->file_handle = file;
+        LeaveCriticalSection( &t->cs );
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            t->error = TE_FILE;
+            t->code = GetLastError();
+            goto done;
+        }
+    }
     uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = 1;
-    if (!InternetCrackUrlW( url, 0, 0, &uc )) { r.error = system_message( GetLastError() ); return r; }
-    port = uc.nPort;
-    host = xstrndup( uc.lpszHostName, uc.dwHostNameLength );
-    path = format( L"%.*s%.*s", uc.dwUrlPathLength, uc.dwUrlPathLength ? uc.lpszUrlPath : L"", uc.dwExtraInfoLength,
-                   uc.dwExtraInfoLength ? uc.lpszExtraInfo : L"" );
+    if (!InternetCrackUrlW( t->url, 0, 0, &uc ))
+    {
+        t->error = TE_URL;
+        t->code = GetLastError();
+        goto done;
+    }
+    if (!(t->host = calloc( uc.dwHostNameLength + 1, sizeof(WCHAR) )) ||
+        !(path = calloc( uc.dwUrlPathLength + uc.dwExtraInfoLength + 2, sizeof(WCHAR) )))
+    {
+        t->error = TE_READ;
+        t->code = ERROR_OUTOFMEMORY;
+        goto done;
+    }
+    memcpy( t->host, uc.lpszHostName, uc.dwHostNameLength * sizeof(WCHAR) );
+    if (uc.dwUrlPathLength) memcpy( path, uc.lpszUrlPath, uc.dwUrlPathLength * sizeof(WCHAR) );
+    if (uc.dwExtraInfoLength)
+        memcpy( path + uc.dwUrlPathLength, uc.lpszExtraInfo, uc.dwExtraInfoLength * sizeof(WCHAR) );
     if (wcschr( path, '#' )) *wcschr( path, '#' ) = 0;
-    for (i = 0; headers && i < headers->hash_count; i++)
-        text_add( &head, format( L"%s: %s\r\n", to_string( headers->entries[i].key ),
-                                 to_string( headers->entries[i].value ) ) );
+    if (!*path) wcscpy( path, L"/" );
 
-    session = InternetOpenW( agent, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0 );
+    t->error = TE_RESOLVE;
+    session = InternetOpenW( t->agent, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0 );
+    if (!transfer_handle( t, &t->session, session )) goto done;
     InternetSetOptionW( session, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout) );
     if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= INTERNET_FLAG_SECURE;
-    if (session && uc.nScheme == INTERNET_SCHEME_FTP) request = InternetOpenUrlW( session, url, NULL, 0, flags, 0 );
-    else if (session && (connect = InternetConnectW( session, host, port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0 )) &&
-             (request = HttpOpenRequestW( connect, method, *path ? path : L"/", NULL, NULL, NULL, flags, 0 )) &&
-             !HttpSendRequestW( request, head.s, head.len, (void *)data, size ))
+    if (uc.nScheme == INTERNET_SCHEME_FTP)
     {
-        r.error = format( L"Unable to connect to the remote server: error %lu", GetLastError() );
-        InternetCloseHandle( request );
-        request = NULL;
-    }
-    if (!request)
-    {
-        if (!r.error) r.error = format( L"The remote name could not be resolved: '%s'", host );
+        request = InternetOpenUrlW( session, t->url, NULL, 0, flags, 0 );
+        if (!transfer_handle( t, &t->request, request )) goto done;
     }
     else
     {
-        len = sizeof(r.status);
-        HttpQueryInfoW( request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &r.status, &len, NULL );
-        len = sizeof(buffer);
-        if (HttpQueryInfoW( request, HTTP_QUERY_RAW_HEADERS_CRLF, buffer, &len, NULL ))
-            for (line = buffer; *line; line = next)
-            {
-                WCHAR *end = line + wcscspn( line, L"\r\n" ), *colon = wcschr( line, ':' );
-                next = end + wcsspn( end, L"\r\n" );
-                if (colon && colon < end)
-                    hash_set( r.headers, new_string_len( line, colon - line ), new_string( trimmed( colon + 1, end ) ) );
-            }
-        for (;;)
+        connect = InternetConnectW( session, t->host, uc.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0 );
+        if (!transfer_handle( t, &t->connect, connect )) goto done;
+        request = HttpOpenRequestW( connect, t->method, path, NULL, NULL, NULL, flags, 0 );
+        if (!transfer_handle( t, &t->request, request )) goto done;
+        if (!HttpSendRequestW( request, t->headers, t->headers ? wcslen( t->headers ) : 0, (void *)t->data, t->size ))
         {
-            if (capacity - total < 65536)
-            {
-                BYTE *bigger = xalloc_data( capacity = capacity * 2 + 65536 );
-                if (total) memcpy( bigger, body, total );
-                body = bigger;
-            }
-            if (!InternetReadFile( request, body + total, capacity - total, &read ))
-            {
-                r.error = format( L"The underlying connection was closed: error %lu", GetLastError() );
-                break;
-            }
-            if (!read) break;
-            total += read;
+            t->error = TE_CONNECT;
+            t->code = GetLastError();
+            goto done;
         }
-        r.body->bytes = body;
-        r.body->count = r.body->size = total;
-        if (r.status >= 400)
-        {
-            DWORD size = sizeof(buffer);
-            if (!HttpQueryInfoW( request, HTTP_QUERY_STATUS_TEXT, buffer, &size, NULL )) buffer[0] = 0;
-            r.error = format( L"The remote server returned an error: (%lu) %s.", r.status, buffer );
-        }
-        InternetCloseHandle( request );
     }
-    if (connect) InternetCloseHandle( connect );
-    if (session) InternetCloseHandle( session );
+    t->error = TE_NONE;
+    len = sizeof(t->status);
+    HttpQueryInfoW( request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &t->status, &len, NULL );
+    len = 0;
+    if (!HttpQueryInfoW( request, HTTP_QUERY_RAW_HEADERS_CRLF, NULL, &len, NULL ) &&
+        GetLastError() == ERROR_INSUFFICIENT_BUFFER && (t->raw_headers = calloc( 1, len + sizeof(WCHAR) )) &&
+        !HttpQueryInfoW( request, HTTP_QUERY_RAW_HEADERS_CRLF, t->raw_headers, &len, NULL ))
+        t->raw_headers[0] = 0;
+    len = sizeof(length);
+    if (HttpQueryInfoW( request, HTTP_QUERY_CONTENT_LENGTH, length, &len, NULL ))
+    {
+        EnterCriticalSection( &t->cs );
+        t->length = _wcstoi64( length, NULL, 10 );
+        LeaveCriticalSection( &t->cs );
+    }
+    if (t->status >= 400)
+    {
+        len = sizeof(t->status_text);
+        if (!HttpQueryInfoW( request, HTTP_QUERY_STATUS_TEXT, t->status_text, &len, NULL )) t->status_text[0] = 0;
+        t->error = TE_STATUS;
+        if (t->file) goto done;  /* the file gets nothing of an error's page */
+    }
+    if (t->file && !(chunk = malloc( 65536 )))
+    {
+        t->error = TE_READ;
+        t->code = ERROR_OUTOFMEMORY;
+        goto done;
+    }
+    for (;;)
+    {
+        if (!t->file && !grow_body( t, 65536 ))
+        {
+            t->error = TE_READ;
+            t->code = ERROR_OUTOFMEMORY;
+            break;
+        }
+        /* what has arrived, so that the counts follow the download; all that fits where that isn't known */
+        if (!InternetQueryDataAvailable( request, &available, 0, 0 ) || !available || available > 65536) available = 65536;
+        if (!InternetReadFile( request, t->file ? chunk : t->body + t->total, available, &read ))
+        {
+            t->error = TE_READ;
+            t->code = GetLastError();
+            break;
+        }
+        if (!read) break;
+        if (!t->file) t->total += read;
+        ok = TRUE;
+        EnterCriticalSection( &t->cs );
+        if (t->file && !t->cancelled) ok = WriteFile( t->file_handle, chunk, read, &written, NULL ) && written == read;
+        if (ok) t->received += read;
+        LeaveCriticalSection( &t->cs );
+        if (!ok)
+        {
+            t->error = TE_FILE;
+            t->code = GetLastError();
+            break;
+        }
+        if (transfer_cancelled( t )) break;
+    }
+done:
+    close_transfer_handles( t );
+    EnterCriticalSection( &t->cs );
+    if (t->cancelled) t->error = TE_CANCELLED;
+    if (t->file_handle != INVALID_HANDLE_VALUE) CloseHandle( t->file_handle );
+    t->file_handle = INVALID_HANDLE_VALUE;
+    LeaveCriticalSection( &t->cs );
+    free( chunk );
+    free( path );
+}
+
+/* the message of the WebException a failed request is, NULL if it didn't fail */
+static const WCHAR *transfer_error_text( const struct transfer *t )
+{
+    switch (t->error)
+    {
+    case TE_NONE: return NULL;
+    case TE_URL: return system_message( t->code );
+    case TE_RESOLVE: return format( L"The remote name could not be resolved: '%s'", t->host ? t->host : L"" );
+    case TE_CONNECT: return format( L"Unable to connect to the remote server: error %lu", t->code );
+    case TE_READ: return format( L"The underlying connection was closed: error %lu", t->code );
+    case TE_STATUS: return format( L"The remote server returned an error: (%lu) %s.", t->status, t->status_text );
+    case TE_FILE: return L"An exception occurred during a WebClient request.";
+    case TE_CANCELLED: return L"The request was aborted: The request was canceled.";  /* as the caller sees it */
+    }
+    return NULL;
+}
+
+static struct value *transfer_headers( const struct transfer *t )
+{
+    struct value *headers = new_hash( FALSE );
+    WCHAR *line, *next;
+
+    for (line = t->raw_headers; line && *line; line = next)
+    {
+        WCHAR *end = line + wcscspn( line, L"\r\n" ), *colon = wcschr( line, ':' );
+        next = end + wcsspn( end, L"\r\n" );
+        if (colon && colon < end)
+            hash_set( headers, new_string_len( line, colon - line ), new_string( trimmed( colon + 1, end ) ) );
+    }
+    return headers;
+}
+
+static WCHAR *header_text( struct value *headers )
+{
+    struct text head = { NULL };
+    unsigned int i;
+
+    for (i = 0; headers && i < headers->hash_count; i++)
+        text_add( &head, format( L"%s: %s\r\n", to_string( headers->entries[i].key ),
+                                 to_string( headers->entries[i].value ) ) );
+    return head.s;
+}
+
+struct response http_request( const WCHAR *url, const WCHAR *method, struct value *headers, const void *data, DWORD size,
+                              const WCHAR *agent )
+{
+    struct transfer t = { 0 };
+    struct response r = { 0 };
+
+    t.url = wcsstr( url, L"://" ) ? url : format( L"http://%s", url );
+    t.method = method;
+    t.headers = header_text( headers );
+    t.agent = agent;
+    t.data = data;
+    t.size = size;
+    t.shell = TRUE;
+    t.length = -1;
+    t.file_handle = INVALID_HANDLE_VALUE;
+    InitializeCriticalSection( &t.cs );
+    run_transfer( &t );
+    DeleteCriticalSection( &t.cs );
+    r.status = t.status;
+    r.headers = transfer_headers( &t );
+    r.body = new_bytes( NULL, 0 );
+    if (t.body)
+    {
+        r.body->bytes = t.body;
+        r.body->count = r.body->size = t.total;
+    }
+    r.error = transfer_error_text( &t );
+    free( t.host );
+    free( t.raw_headers );
     return r;
 }
 
@@ -817,76 +1048,221 @@ WCHAR *response_text( const struct response *r )
 
 const WCHAR user_agent[] = L"Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.1";
 
-/* the events of an asynchronous WebClient call (DownloadFileAsync and the like), which ends before it returns
- * here: they are raised between the statements that follow, as .NET raises them on another thread; an error is the
- * completed event's, not thrown */
-static void web_client_events( struct value *obj, const WCHAR *name, struct response *r, const WCHAR *error,
-                               struct value *user_state )
-{
-    const WCHAR *kind = same( name, L"DownloadFileAsync" ) ? L"File" : same( name, L"DownloadDataAsync" ) ? L"Data" : L"String";
-    struct value *progress, *completed;
+/* System.Net.WebClient's asynchronous calls (DownloadFileAsync, DownloadStringAsync, DownloadDataAsync): a thread
+ * runs the request while the script goes on. The shell's thread looks at it between statements and while it waits
+ * (poll_web_clients()): it queues DownloadProgressChanged events for what has arrived since it last looked, and at
+ * the end the call's completed event, whose Error is what failed (nothing is thrown) and whose Cancelled says that
+ * CancelAsync() ended it. IsBusy is true from the call until then, and another call meanwhile is refused. */
 
-    if (!error)
+struct async_call
+{
+    struct transfer *transfer;
+    HANDLE thread;
+    struct value *client, *user_state;
+    const WCHAR *kind;                  /* "File", "String" or "Data" */
+    LONGLONG reported;                  /* the bytes the last progress event told of */
+};
+
+static struct value *async_calls;       /* objects that hold a struct async_call each */
+
+static struct async_call *find_async_call( struct value *client )
+{
+    unsigned int i;
+
+    for (i = 0; async_calls && i < async_calls->count; i++)
     {
-        progress = new_object( L"System.Net.DownloadProgressChangedEventArgs" );
-        object_set( progress, L"BytesReceived", new_number( r->body->count, I_INT64 ) );
-        object_set( progress, L"TotalBytesToReceive", new_number( r->body->count, I_INT64 ) );
-        object_set( progress, L"ProgressPercentage", new_int( 100 ) );
-        object_set( progress, L"UserState", user_state );
-        queue_object_event( obj, L"DownloadProgressChanged", progress );
+        struct async_call *call = item( async_calls, i )->obj->data;
+        if (call->client->obj == client->obj) return call;
     }
-    completed = new_object( same( kind, L"File" ) ? L"System.ComponentModel.AsyncCompletedEventArgs" :
-                            same( kind, L"Data" ) ? L"System.Net.DownloadDataCompletedEventArgs" :
-                                                    L"System.Net.DownloadStringCompletedEventArgs" );
-    object_set( completed, L"Cancelled", new_bool( FALSE ) );
-    object_set( completed, L"Error", error ? new_exception( L"System.Net.WebException", error, NULL ) : null );
-    object_set( completed, L"UserState", user_state );
-    if (!same( kind, L"File" ))
-        object_set( completed, L"Result", error ? null : same( kind, L"Data" ) ? r->body : new_string( response_text( r ) ) );
-    queue_object_event( obj, format( L"Download%sCompleted", kind ), completed );
+    return NULL;
 }
+
+static void free_transfer( struct transfer *t )
+{
+    DeleteCriticalSection( &t->cs );
+    free( (void *)t->url );
+    free( (void *)t->headers );
+    free( (void *)t->file );
+    free( t->host );
+    free( t->raw_headers );
+    free( t->body );
+    free( t );
+}
+
+static DWORD WINAPI transfer_thread( void *arg )
+{
+    struct transfer *t = arg;
+    BOOL abandoned;
+
+    run_transfer( t );
+    EnterCriticalSection( &t->cs );
+    t->done = TRUE;
+    abandoned = t->abandoned;
+    LeaveCriticalSection( &t->cs );
+    if (abandoned) free_transfer( t );
+    return 0;
+}
+
+static void start_async_call( struct value *client, const WCHAR *kind, const WCHAR *url, const WCHAR *file,
+                              struct value *user_state )
+{
+    struct transfer *t = calloc( 1, sizeof(*t) );
+    struct async_call *call = xalloc( sizeof(*call) );
+    WCHAR *headers = header_text( object_get( client, L"Headers" ) );
+    struct value *holder = new_object( L"System.Object" );
+
+    if (!wcsstr( url, L"://" )) url = format( L"http://%s", url );
+    if (t)
+    {
+        t->url = _wcsdup( url );
+        t->method = L"GET";
+        t->headers = headers ? _wcsdup( headers ) : NULL;
+        t->file = file ? _wcsdup( file ) : NULL;
+        t->length = -1;
+        t->file_handle = INVALID_HANDLE_VALUE;
+        InitializeCriticalSection( &t->cs );
+    }
+    memset( call, 0, sizeof(*call) );
+    call->transfer = t;
+    call->client = client;
+    call->user_state = user_state;
+    call->kind = kind;
+    if (!t || !t->url || (headers && !t->headers) || (file && !t->file) ||
+        !(call->thread = CreateThread( NULL, 0, transfer_thread, t, 0, NULL )))
+    {
+        if (t) free_transfer( t );
+        throw_method( L"System.OutOfMemoryException", L"Insufficient memory to continue the execution of the program." );
+    }
+    holder->obj->data = call;
+    if (!async_calls) async_calls = new_array();
+    array_add( async_calls, holder );
+}
+
+static void queue_progress( struct async_call *call, LONGLONG received, LONGLONG length, int percentage )
+{
+    struct value *progress = new_object( L"System.Net.DownloadProgressChangedEventArgs" );
+
+    object_set( progress, L"BytesReceived", new_number( received, I_INT64 ) );
+    object_set( progress, L"TotalBytesToReceive", new_number( length, I_INT64 ) );
+    object_set( progress, L"ProgressPercentage", new_int( percentage ) );
+    object_set( progress, L"UserState", call->user_state );
+    queue_object_event( call->client, L"DownloadProgressChanged", progress );
+    call->reported = received;
+}
+
+/* looks at the asynchronous calls: queues the events of their progress and of those that have ended */
+void poll_web_clients(void)
+{
+    unsigned int i;
+
+    for (i = 0; async_calls && i < async_calls->count; i++)
+    {
+        struct async_call *call = item( async_calls, i )->obj->data;
+        struct transfer *t = call->transfer;
+        struct value *completed;
+        const WCHAR *error;
+        LONGLONG received, length;
+        BOOL done, cancelled;
+
+        /* a cancelled call is over at once; its thread may still wait for the server, and then ends on its own */
+        EnterCriticalSection( &t->cs );
+        received = t->received;
+        length = t->length;
+        done = t->done;
+        cancelled = t->cancelled;
+        if (cancelled && !done) t->abandoned = TRUE;
+        LeaveCriticalSection( &t->cs );
+        if (!done && !cancelled)
+        {
+            if (received != call->reported)
+                queue_progress( call, received, length, length > 0 ? min( received * 100 / length, 100 ) : 0 );
+            continue;
+        }
+        if (done) WaitForSingleObject( call->thread, INFINITE );
+        CloseHandle( call->thread );
+        error = cancelled ? L"The request was aborted: The request was canceled." : transfer_error_text( t );
+        /* the last one tells of everything, whether or not the server gave a length */
+        if (!error && (received != call->reported || length != received || !received))
+            queue_progress( call, received, received, 100 );
+        completed = new_object( same( call->kind, L"File" ) ? L"System.ComponentModel.AsyncCompletedEventArgs" :
+                                same( call->kind, L"Data" ) ? L"System.Net.DownloadDataCompletedEventArgs" :
+                                                              L"System.Net.DownloadStringCompletedEventArgs" );
+        object_set( completed, L"Cancelled", new_bool( cancelled ) );
+        object_set( completed, L"Error", error ? new_exception( L"System.Net.WebException", error, NULL ) : null );
+        object_set( completed, L"UserState", call->user_state );
+        if (!same( call->kind, L"File" ))
+        {
+            struct response r = { 0 };
+            if (!error)
+            {
+                r.headers = transfer_headers( t );
+                r.body = new_bytes( t->body, t->total );
+            }
+            object_set( completed, L"Result", error ? null : same( call->kind, L"Data" ) ? r.body :
+                        new_string( response_text( &r ) ) );
+        }
+        queue_object_event( call->client, format( L"Download%sCompleted", call->kind ), completed );
+        if (done) free_transfer( t );
+        memmove( async_calls->items + i, async_calls->items + i + 1,
+                 (async_calls->count - i - 1) * sizeof(*async_calls->items) );
+        async_calls->count--;
+        i--;
+    }
+}
+
+static struct value *web_client_get( struct value *obj, const WCHAR *name )
+{
+    if (!same( name, L"IsBusy" )) return NULL;
+    poll_web_clients();
+    return new_bool( find_async_call( obj ) != NULL );
+}
+
+static const struct class web_client_members = { L"IsBusy", web_client_get };
 
 static struct value *web_client_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
 {
     struct value *headers = object_get( obj, L"Headers" ), *body = NULL;
     const WCHAR *method = L"GET";
+    struct async_call *call;
     struct response r;
-    BOOL async = one_of( name, L"DownloadFileAsync|DownloadStringAsync|DownloadDataAsync" );
 
     if (one_of( name, L"Dispose" )) return &empty_value;
-    if (same( name, L"CancelAsync" )) return &empty_value;  /* every call has ended before it returns */
+    poll_web_clients();
+    call = find_async_call( obj );
+    if (same( name, L"CancelAsync" ))
+    {
+        if (call) cancel_transfer( call->transfer );
+        return &empty_value;
+    }
     if (!argc || !one_of( name, L"DownloadFile|DownloadString|DownloadData|UploadString|DownloadFileTaskAsync|"
                                 L"DownloadFileAsync|DownloadStringAsync|DownloadDataAsync" ))
         return NULL;
+    if (call)
+        throw_method( L"System.NotSupportedException", L"WebClient does not support concurrent I/O operations." );
+    if (same( name, L"DownloadFileAsync" ) && argc > 1)
+    {
+        start_async_call( obj, L"File", to_string( args[0] ), full_path( to_string( args[1] ) ), argc > 2 ? args[2] : null );
+        return &empty_value;
+    }
+    if (one_of( name, L"DownloadStringAsync|DownloadDataAsync" ))
+    {
+        start_async_call( obj, same( name, L"DownloadStringAsync" ) ? L"String" : L"Data", to_string( args[0] ), NULL,
+                          argc > 1 ? args[1] : null );
+        return &empty_value;
+    }
     if (same( name, L"UploadString" ) && argc > 1)
     {
         method = argc > 2 ? to_string( args[1] ) : L"POST";
         body = encode_text( to_string( args[argc - 1] ), wcslen( to_string( args[argc - 1] ) ), CP_UTF8 );
     }
     r = http_request( to_string( args[0] ), method, headers, body ? body->bytes : NULL, body ? body->count : 0, NULL );
-    if (r.error)
-    {
-        if (!async) throw_method( L"System.Net.WebException", L"%s", r.error );
-        web_client_events( obj, name, &r, r.error, argc > (same( name, L"DownloadFileAsync" ) ? 2u : 1u) ?
-                           args[same( name, L"DownloadFileAsync" ) ? 2 : 1] : null );
-        return &empty_value;
-    }
+    if (r.error) throw_method( L"System.Net.WebException", L"%s", r.error );
     if (same( name, L"DownloadData" )) return r.body;
     if (starts_with( name, L"DownloadFile" ) && argc > 1)
     {
         WCHAR *path = full_path( to_string( args[1] ) );
         if (!write_file( path, r.body->bytes, r.body->count, FALSE ))
-        {
-            if (!async) throw_method( L"System.Net.WebException", L"An exception occurred during a WebClient request." );
-            web_client_events( obj, name, &r, L"An exception occurred during a WebClient request.", argc > 2 ? args[2] : null );
-            return &empty_value;
-        }
-        if (async) web_client_events( obj, name, &r, NULL, argc > 2 ? args[2] : null );
-        return &empty_value;
-    }
-    if (async)
-    {
-        web_client_events( obj, name, &r, NULL, argc > 1 ? args[1] : null );
+            throw_method( L"System.Net.WebException", L"An exception occurred during a WebClient request." );
         return &empty_value;
     }
     return new_string( response_text( &r ) );
@@ -896,6 +1272,90 @@ static struct value *web_client_method( struct value *obj, const WCHAR *name, st
 
 static struct value *start_process( struct value *info );
 
+struct reader
+{
+    HANDLE handle;
+    BOOL ahead;         /* next holds a character that is not taken yet */
+    char next;
+};
+
+/* A process's redirected output read as it comes (BeginOutputReadLine(), BeginErrorReadLine()): the shell looks at
+ * the pipe between statements and while it waits, takes what is there, and queues an OutputDataReceived or
+ * ErrorDataReceived event for each line; at the pipe's end one whose Data is null. */
+
+struct line_reader
+{
+    struct value *process;
+    HANDLE pipe;
+    BOOL is_error;
+    char *pending;                      /* the start of a line whose end has not come */
+    size_t len;
+};
+
+static struct value *line_readers;      /* objects that hold a struct line_reader each */
+
+static void queue_line( struct line_reader *r, const char *line, size_t len )
+{
+    struct value *args = new_object( L"System.Diagnostics.DataReceivedEventArgs" );
+
+    if (len && line[len - 1] == '\r') len--;
+    object_set( args, L"Data", line ? new_string( bytes_to_text( line, len, GetOEMCP() ) ) : null );
+    queue_object_event( r->process, r->is_error ? L"ErrorDataReceived" : L"OutputDataReceived", args );
+}
+
+void poll_process_output(void)
+{
+    unsigned int i;
+
+    for (i = 0; line_readers && i < line_readers->count; i++)
+    {
+        struct line_reader *r = item( line_readers, i )->obj->data;
+        DWORD available = 0, read = 0;
+        BOOL open = PeekNamedPipe( r->pipe, NULL, 0, NULL, &available, NULL );
+        char *data, *start, *end;
+
+        if (open && !available) continue;
+        if (open)
+        {
+            data = xalloc_data( r->len + available + 1 );
+            if (r->len) memcpy( data, r->pending, r->len );
+            if (!ReadFile( r->pipe, data + r->len, available, &read, NULL )) read = 0;
+            r->len += read;
+            for (start = data; (end = memchr( start, '\n', data + r->len - start )); start = end + 1)
+                queue_line( r, start, end - start );
+            r->len -= start - data;
+            r->pending = xalloc_data( r->len + 1 );
+            memcpy( r->pending, start, r->len );
+            continue;
+        }
+        if (r->len) queue_line( r, r->pending, r->len );
+        queue_line( r, NULL, 0 );
+        memmove( line_readers->items + i, line_readers->items + i + 1,
+                 (line_readers->count - i - 1) * sizeof(*line_readers->items) );
+        line_readers->count--;
+        i--;
+    }
+}
+
+static struct line_reader *find_line_reader( struct value *process, BOOL is_error, BOOL remove )
+{
+    unsigned int i;
+
+    for (i = 0; line_readers && i < line_readers->count; i++)
+    {
+        struct line_reader *r = item( line_readers, i )->obj->data;
+        if (r->process->obj != process->obj || r->is_error != is_error) continue;
+        if (remove)
+        {
+            memmove( line_readers->items + i, line_readers->items + i + 1,
+                     (line_readers->count - i - 1) * sizeof(*line_readers->items) );
+            line_readers->count--;
+        }
+        return r;
+    }
+    return NULL;
+}
+
 static struct value *process_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
 {
     HANDLE process;
@@ -903,6 +1363,32 @@ static struct value *process_method( struct value *obj, const WCHAR *name, struc
     DWORD wait;
 
     if (one_of( name, L"Refresh|Dispose|Close" )) return &empty_value;
+    if (one_of( name, L"BeginOutputReadLine|BeginErrorReadLine|CancelOutputRead|CancelErrorRead" ))
+    {
+        BOOL is_error = wcsstr( name, L"Error" ) != NULL;
+        struct value *stream = object_get( obj, is_error ? L"StandardError" : L"StandardOutput" ), *holder;
+        struct line_reader *r = find_line_reader( obj, is_error, starts_with( name, L"Cancel" ) );
+
+        if (starts_with( name, L"Cancel" ))
+        {
+            if (!r) throw_method( L"System.InvalidOperationException", L"No async read operation is in progress on the stream." );
+            return &empty_value;
+        }
+        if (!stream || stream->type != V_OBJECT)
+            throw_method( L"System.InvalidOperationException", is_error ? L"StandardError has not been redirected." :
+                          L"StandardOut has not been redirected or the process hasn't started yet." );
+        if (r) throw_method( L"System.InvalidOperationException", L"An async read operation has already been started on the stream." );
+        r = xalloc( sizeof(*r) );
+        memset( r, 0, sizeof(*r) );
+        r->process = obj;
+        r->pipe = ((struct reader *)stream->obj->data)->handle;
+        r->is_error = is_error;
+        holder = new_object( L"System.Object" );
+        holder->obj->data = r;
+        if (!line_readers) line_readers = new_array();
+        array_add( line_readers, holder );
+        return &empty_value;
+    }
     if (same( name, L"Kill" ))
     {
         if (!(process = open_process( obj, PROCESS_TERMINATE )))
@@ -916,6 +1402,25 @@ static struct value *process_method( struct value *obj, const WCHAR *name, struc
         wait = argc ? to_int( args[0] ) : INFINITE;
         if (!(process = open_process( obj, SYNCHRONIZE ))) return argc ? new_bool( TRUE ) : &empty_value;
         if (same( name, L"WaitForInputIdle" )) wait = WaitForInputIdle( process, wait );
+        else if (find_line_reader( obj, FALSE, FALSE ) || find_line_reader( obj, TRUE, FALSE ))
+        {
+            /* its output is taken meanwhile; without a time limit the wait ends when the output has ended too */
+            DWORD start = GetTickCount();
+
+            host_flush_tables();
+            for (;;)
+            {
+                DWORD elapsed = GetTickCount() - start;
+
+                poll_process_output();
+                wait = WaitForSingleObject( process, 0 );
+                if (!wait && (argc || (!find_line_reader( obj, FALSE, FALSE ) && !find_line_reader( obj, TRUE, FALSE ))))
+                    break;
+                if (argc && args[0]->type != V_NULL && to_int( args[0] ) >= 0 && elapsed >= to_int( args[0] )) break;
+                Sleep( 10 );
+            }
+            poll_process_output();
+        }
         else wait = WaitForSingleObject( process, wait );
         ret = argc || !same( name, L"WaitForExit" ) ? new_bool( !wait ) : &empty_value;
         CloseHandle( process );
@@ -1057,13 +1562,6 @@ static BOOL is_admin(void)
 }
 
 /* a text stream that is read: standard input or a pipe from a process */
-struct reader
-{
-    HANDLE handle;
-    BOOL ahead;         /* next holds a character that is not taken yet */
-    char next;
-};
-
 /* the next character, or -1 at the end */
 static int read_char( struct reader *r, BOOL peek )
 {
@@ -1136,6 +1634,29 @@ static struct value *stopwatch_get( struct value *obj, const WCHAR *name )
 
 static const struct class stopwatch_class = { L"IsRunning|Elapsed|ElapsedMilliseconds|ElapsedTicks", stopwatch_get };
 
+/* the methods of System.IntPtr and System.UIntPtr */
+static struct value *pointer_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
+{
+    BOOL is_unsigned = same( obj->class_name, L"System.UIntPtr" );
+    LONGLONG i = obj->obj->num;
+
+    if (same( name, is_unsigned ? L"ToUInt32" : L"ToInt32" ))
+    {
+        if (is_unsigned ? (ULONGLONG)i > 0xffffffff : (i < INT_MIN || i > INT_MAX))
+            throw_method( L"System.OverflowException", L"Arithmetic operation resulted in an overflow." );
+        return new_number( i, is_unsigned ? I_UINT32 : I_INT32 );
+    }
+    if (same( name, is_unsigned ? L"ToUInt64" : L"ToInt64" )) return new_number( i, is_unsigned ? I_UINT64 : I_INT64 );
+    if (same( name, L"ToString" ) && argc && !is_unsigned)
+        return string_value( format_number( sizeof(void *) == 8 ? new_number( i, I_INT64 ) : new_int( i ),
+                                            to_string( args[0] ) ) );
+    if (same( name, L"Equals" ) && argc)
+        return new_bool( is_pointer( args[0] ) && same( args[0]->class_name, obj->class_name ) &&
+                         args[0]->obj->num == i );
+    if (same( name, L"GetHashCode" )) return new_int( (int)i );
+    return NULL;
+}
+
 static struct value *object_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
 {
     const WCHAR *class_name = obj->class_name;
@@ -1149,6 +1670,7 @@ static struct value *object_method( struct value *obj, const WCHAR *name, struct
         return unwrap( invoke_block( block, args, argc, NULL ) );
     }
     if (is_script_instance( obj )) return script_method( obj, NULL, name, args, argc );
+    if (is_pointer( obj )) return pointer_method( obj, name, args, argc );
     if (same( class_name, L"System.Timers.Timer" )) return timer_method( obj, name );
     if (same( class_name, L"System.IO.FileSystemWatcher" )) return watcher_method( obj, name, args, argc );
     if (starts_with( class_name, L"System.IO.Compression." )) return archive_method( obj, name, args, argc );
@@ -1165,6 +1687,10 @@ static struct value *object_method( struct value *obj, const WCHAR *name, struct
             object_set( obj, L"StartInfo", info );
             return new_bool( TRUE );
         }
+        if (!data && one_of( name, L"BeginOutputReadLine|BeginErrorReadLine" ))
+            throw_method( L"System.InvalidOperationException", same( name, L"BeginErrorReadLine" ) ?
+                          L"StandardError has not been redirected." :
+                          L"StandardOut has not been redirected or the process hasn't started yet." );
         return data ? process_method( obj, name, args, argc ) : NULL;
     }
     if (same( class_name, L"Microsoft.Win32.RegistryKey" )) return reg_key_method( obj, name, args, argc );
@@ -1586,6 +2112,8 @@ struct value *static_member( const WCHAR *type, const WCHAR *name )
     unsigned int i;
 
     if (t && !t->is_enum) return script_static_member( t, name );
+    if (find_native_type( type ) && native_constant( find_native_type( type ), name ))
+        return native_constant( find_native_type( type ), name );
     if (e)
     {
         const WCHAR *pos = e->members;
@@ -1613,14 +2141,9 @@ struct value *static_member( const WCHAR *type, const WCHAR *name )
             return new_date( make_ticks( 9999, 12, 31, 23, 59, 59 ) + TICKS_PER_SECOND - 1, D_UNSPECIFIED );
     }
     if (same( type, L"System.TimeSpan" ) && same( name, L"Zero" )) return new_span( 0 );
-    if (same( type, L"System.IntPtr" ))
+    if (same( type, L"System.IntPtr" ) || same( type, L"System.UIntPtr" ))
     {
-        if (same( name, L"Zero" )) return new_number( 0, I_INT64 );
-        if (same( name, L"Size" )) return new_int( sizeof(void *) );
-    }
-    if (same( type, L"System.UIntPtr" ))
-    {
-        if (same( name, L"Zero" )) return new_number( 0, I_UINT64 );
+        if (same( name, L"Zero" )) return new_pointer( 0, same( type, L"System.UIntPtr" ) );
         if (same( name, L"Size" )) return new_int( sizeof(void *) );
     }
     if (derives_from( type, L"System.Text.Encoding" )) return encoding_member( name );
@@ -2603,7 +3126,10 @@ struct value *static_call( const WCHAR *type, const WCHAR *name, struct value **
     {
         if (one_of( name, L"ReleaseComObject|FinalReleaseComObject" )) return new_int( 0 );
         if (same( name, L"GetLastWin32Error" )) return new_int( native_last_error() );
+        return marshal_call( name, args, argc );
     }
+    if (one_of( type, L"System.IntPtr|System.UIntPtr" ) && one_of( name, L"Add|Subtract" ) && argc == 2)
+        return arithmetic( same( name, L"Add" ) ? OP_ADD : OP_SUB, convert_to( args[0], type ), args[1] );
     if (same( type, L"System.GC" ))
         return same( name, L"GetTotalMemory" ) ? new_number( bytes_live + bytes_allocated, I_INT64 ) : &empty_value;
     if (same( type, L"System.Threading.Thread" ) && same( name, L"Sleep" ) && argc)
@@ -2711,6 +3237,7 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
     unsigned int i;
 
     if (t) return script_construct( t, args, argc, FALSE );
+    if (find_native_type( type )) return native_new( find_native_type( type ), argc );
     if (len > 2 && !wcscmp( type + len - 2, L"[]" ))  /* an array of a length */
     {
         WCHAR *element = xstrndup( type, len - 2 );
@@ -2885,7 +3412,7 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
         object_set( v, L"Credentials", null );
         object_set( v, L"UseDefaultCredentials", new_bool( FALSE ) );
         object_set( v, L"BaseAddress", new_string( L"" ) );
-        object_set( v, L"IsBusy", new_bool( FALSE ) );
+        v->obj->class = &web_client_members;
         return v;
     }
     if (same( type, L"System.Threading.Mutex" ))

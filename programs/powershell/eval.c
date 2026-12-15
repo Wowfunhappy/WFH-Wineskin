@@ -316,6 +316,20 @@ struct value *new_regex( const WCHAR *pattern, int options )
     return v;
 }
 
+/* [IntPtr] and [UIntPtr] of a value: one of the type itself, or an integer, as their constructors and conversion
+ * operators take; a number that the pointer size cannot hold overflows. NULL: there is no conversion. */
+static struct value *convert_pointer( struct value *v, const WCHAR *type )
+{
+    BOOL is_unsigned = same( type, L"System.UIntPtr" ), fits;
+
+    if (is_pointer( v )) return same( v->class_name, type ) ? v : NULL;
+    if (v->type != V_INT || v->enumeration) return NULL;
+    if (is_unsigned) fits = (v->i >= 0 || v->kind == I_UINT64) && (sizeof(void *) == 8 || (ULONGLONG)v->i <= 0xffffffff);
+    else fits = (v->i >= 0 || v->kind != I_UINT64) && (sizeof(void *) == 8 || (v->i >= INT_MIN && v->i <= INT_MAX));
+    if (!fits) throw_convert( v, type, L"Arithmetic operation resulted in an overflow." );
+    return new_pointer( v->i, is_unsigned );
+}
+
 /* the value converted to a type given by its full name; NULL: there is no conversion */
 struct value *try_convert( struct value *v, const WCHAR *type )
 {
@@ -366,9 +380,8 @@ struct value *try_convert( struct value *v, const WCHAR *type )
     }
     if (same( type, custom_object )) return v->type == V_HASH ? hash_to_object( v ) : v;
     for (i = 0; i < ARRAY_SIZE(int_types); i++) if (same( type, int_types[i] )) return convert_int( v, i );
-    /* pointer-sized integers are numbers of 64 bits here, as IntPtr.Zero is */
-    if (same( type, L"System.IntPtr" )) return convert_int( v, I_INT64 );
-    if (same( type, L"System.UIntPtr" )) return convert_int( v, I_UINT64 );
+    if (same( type, L"System.IntPtr" ) || same( type, L"System.UIntPtr" )) return convert_pointer( v, type );
+    if (native_base_type( type ) && !find_enumeration( type )) return native_convert( type, v );
     for (i = 0; i < ARRAY_SIZE(float_types); i++)
     {
         struct value *r, *n;
@@ -550,6 +563,13 @@ BOOL compare_scalars( struct value *a, struct value *b, BOOL case_sensitive, BOO
         return TRUE;
     case V_OBJECT:
         if (is_script_instance( a ) && script_compare( a, b, equality, order )) return TRUE;
+        if (equality && native_compare( a, b, order )) return TRUE;
+        if (is_pointer( a ) && equality)  /* another one of its type, or an integer as one */
+        {
+            if (is_pointer( b )) *order = !(same( a->class_name, b->class_name ) && a->obj->num == b->obj->num);
+            else *order = !(b->type == V_INT && !b->enumeration && a->obj->num == b->i);
+            return TRUE;
+        }
         if (same( a->class_name, L"System.Version" ))
         {
             if (b->type != V_OBJECT || !same( b->class_name, L"System.Version" )) b = new_version( to_string( b ) );
@@ -820,6 +840,12 @@ struct value *arithmetic( enum op op, struct value *a, struct value *b )
             return r;
         }
         if (a->type == V_NULL) return null;
+    }
+    if (is_pointer( a ) && (op == OP_ADD || op == OP_SUB))  /* IntPtr.op_Addition( IntPtr, int ) and op_Subtraction */
+    {
+        LONGLONG offset = convert_int( b, I_INT32 )->i;
+        return new_pointer( op == OP_ADD ? a->obj->num + offset : a->obj->num - offset,
+                            same( a->class_name, L"System.UIntPtr" ) );
     }
     if (a->type == V_ARRAY || a->type == V_HASH || a->type == V_OBJECT || a->type == V_BLOCK || a->type == V_TYPE ||
         a->type == V_DATE || a->type == V_SPAN || a->type == V_COM)
@@ -1293,6 +1319,7 @@ void set_member( struct value *obj, const WCHAR *name, struct value *value )
         if ((prop = find_property( obj, name )) && prop->kind == P_NOTE)
         {
             if (is_script_instance( obj )) { script_set_property( obj, prop, value ); return; }
+            if (native_set_field( obj, name, value )) return;
             prop->value = value;
             if (same( obj->class_name, L"System.Management.Automation.PSNoteProperty" ) && same( name, L"Value" ) &&
                 obj->obj->data)
@@ -1321,7 +1348,7 @@ static void assign( struct node *target, struct value *value )
 
     switch (target->type)
     {
-    case N_VARIABLE: set_variable( target->name, value ); return;
+    case N_VARIABLE: set_variable( target->name, native_copy( value ) ); return;
     case N_CAST:
     {
         const WCHAR *type = resolve_type( target->name );
@@ -1331,7 +1358,7 @@ static void assign( struct node *target, struct value *value )
             struct scope *scope = prefix_scope( &name );
             struct variable *v;
             if (!scope) scope = ctx.scope;
-            value = convert_to( value, type );
+            value = native_copy( convert_to( value, type ) );
             if ((v = find_variable( scope, intern( name ), FALSE ))) v->type = NULL;
             set_variable( target->kids[0]->name, value );
             if ((v = find_variable( scope, intern( name ), FALSE ))) v->type = type;
