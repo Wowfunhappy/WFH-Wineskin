@@ -1,5 +1,5 @@
 MODULE    = dsdmo.dll
-IMPORTS   = dmoguids strmiids uuid
+IMPORTS   = dmoguids strmiids uuid ole32
 
 EXTRADLLFLAGS = -Wb,--prefer-native
 

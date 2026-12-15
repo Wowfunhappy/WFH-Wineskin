@@ -377,9 +377,9 @@ static HRESULT DirectSoundDevice_CreateSoundBuffer(
             return DSERR_INVALIDPARAM;
         }
 
-        if (dsbd->dwFlags & DSBCAPS_CTRLFX)
+        if ((dsbd->dwFlags & DSBCAPS_CTRLFX) || dsbd->dwReserved == WINE_DSOUND_MIXIN_BUFFER)
         {
-            WARN("Invalid parameter DSBCAPS_CTRLFX\n");
+            WARN("Invalid parameter DSBCAPS_CTRLFX, or a mix-in buffer\n");
             return DSERR_INVALIDPARAM;
         }
 
@@ -518,6 +518,13 @@ static HRESULT DirectSoundDevice_DuplicateSoundBuffer(
         return DSERR_INVALIDCALL;
     }
 
+    /* a buffer with effects, or a mix-in buffer, is the only one of its memory and effects */
+    if ((((IDirectSoundBufferImpl *)psb)->dsbd.dwFlags & DSBCAPS_CTRLFX) || ((IDirectSoundBufferImpl *)psb)->mixin_ring) {
+        WARN("trying to duplicate a buffer with effects\n");
+        *ppdsb = NULL;
+        return DSERR_INVALIDCALL;
+    }
+
     /* duplicate the actual buffer implementation */
     hres = IDirectSoundBufferImpl_Duplicate(device, &dsb, (IDirectSoundBufferImpl*)psb);
     if (hres == DS_OK)
@@ -571,6 +578,20 @@ void DirectSoundDevice_RemoveBuffer(DirectSoundDevice * device, IDirectSoundBuff
     TRACE("(%p, %p)\n", device, pDSB);
 
     AcquireSRWLockExclusive(&device->buffer_list_lock);
+
+    /* the sends to a mix-in buffer that goes away send nowhere from now on */
+    if (pDSB->mixin_ring) {
+        for (i = 0; i < device->nrofbuffers; i++) {
+            IDirectSoundBufferImpl *other = device->buffers[i];
+            int j;
+
+            if (other == pDSB) continue;
+            AcquireSRWLockShared(&other->lock);
+            for (j = 0; j < other->num_filters; j++)
+                if (other->filters[j].send) ds_send_clear_dest(other->filters[j].send, pDSB);
+            ReleaseSRWLockShared(&other->lock);
+        }
+    }
 
     if (device->nrofbuffers == 1) {
         assert(device->buffers[0] == pDSB);

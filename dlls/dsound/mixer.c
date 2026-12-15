@@ -558,16 +558,32 @@ static inline void get_samples(const IDirectSoundBufferImpl *dsb, BYTE *buffer, 
     }
 }
 
-static inline void filter_samples(const IDirectSoundBufferImpl *dsb, BYTE *buffer, DWORD buflen,
-        DWORD mixpos, DWORD count, BYTE *dst)
+/* Whether the buffer's sound goes through the device's filter buffer before it is mixed: it has effects, or it is
+ * a mix-in buffer, whose sound is what the sends of other buffers gave it. */
+static inline BOOL buffer_is_filtered(const IDirectSoundBufferImpl *dsb)
+{
+    return dsb->num_filters || dsb->mixin_ring;
+}
+
+/* The buffer's next count frames, in its format, with its effect chain applied; a send effect passes what the
+ * effects before it made on to its mix-in buffer. */
+static inline void filter_samples(IDirectSoundBufferImpl *dsb, DWORD count, BYTE *dst)
 {
     UINT istride = dsb->pwfx->nBlockAlign;
     IMediaObjectInPlace *inplace;
     int i;
 
-    get_samples(dsb, buffer, buflen, mixpos, 0, count, istride, dst, get_raw);
+    if (dsb->mixin_ring)
+        ds_mixin_collect(dsb, dst, count);
+    else
+        get_samples(dsb, dsb->buffer->memory, dsb->buflen, dsb->sec_mixpos, 0, count, istride, dst, get_raw);
 
     for (i = 0; i < dsb->num_filters; i++) {
+        if (dsb->filters[i].send) {
+            ds_send_push(dsb->filters[i].send, dsb, dst, count);
+            continue;
+        }
+
         if (!(inplace = dsb->filters[i].inplace)) {
             WARN("filter %u has no inplace object - unsupported\n", i);
             continue;
@@ -881,7 +897,7 @@ static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *
     len += FIR_WIDTH - 1 + (count + FIR_WIDTH - 1) * channels;
     len *= sizeof(float);
 
-    if (dsb->num_filters) {
+    if (buffer_is_filtered(dsb)) {
         DWORD size_bytes = max_ipos * dsb->pwfx->nBlockAlign;
 
         if (dsb->device->filter_buffer_len < size_bytes) {
@@ -892,8 +908,7 @@ static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *
             dsb->device->filter_buffer = filter_buffer;
         }
 
-        filter_samples(dsb, dsb->buffer->memory, dsb->buflen, dsb->sec_mixpos, max_ipos,
-                dsb->device->filter_buffer);
+        filter_samples(dsb, max_ipos, dsb->device->filter_buffer);
     }
 
     *freqAccNum = freqAcc_end % dsb->freqAdjustDen;
@@ -920,7 +935,7 @@ static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, float *vols, float *
      */
     for (channel = 0; channel < channels; channel++) {
         float *channel_input = intermediate + channel * total_input;
-        if (dsb->num_filters)
+        if (buffer_is_filtered(dsb))
             get_samples(dsb, dsb->device->filter_buffer, dsb->device->filter_buffer_len, 0, channel,
                     max_ipos, sizeof(float), (BYTE *)(channel_input + dsb->input_delay), dsb->get);
         else
@@ -967,7 +982,7 @@ static UINT cp_fields_noresample(IDirectSoundBufferImpl *dsb, float *vols, float
     DWORD len = total_input * dsb->mix_channels;
     len *= sizeof(float);
 
-    if (dsb->num_filters) {
+    if (buffer_is_filtered(dsb)) {
         DWORD size_bytes = count * dsb->pwfx->nBlockAlign;
 
         if (dsb->device->filter_buffer_len < size_bytes) {
@@ -978,8 +993,7 @@ static UINT cp_fields_noresample(IDirectSoundBufferImpl *dsb, float *vols, float
             dsb->device->filter_buffer = filter_buffer;
         }
 
-        filter_samples(dsb, dsb->buffer->memory, dsb->buflen, dsb->sec_mixpos, count,
-                dsb->device->filter_buffer);
+        filter_samples(dsb, count, dsb->device->filter_buffer);
     }
 
     if (!secondarybuffer_is_audible(dsb)) {
@@ -1000,7 +1014,7 @@ static UINT cp_fields_noresample(IDirectSoundBufferImpl *dsb, float *vols, float
     for (channel = 0; channel < dsb->mix_channels; channel++)
     {
         float *channel_input = intermediate + channel * total_input;
-        if (dsb->num_filters)
+        if (buffer_is_filtered(dsb))
             get_samples(dsb, dsb->device->filter_buffer, dsb->device->filter_buffer_len, 0, channel,
                     count, sizeof(float), (BYTE *)(channel_input + dsb->input_delay), dsb->get);
         else
@@ -1164,12 +1178,51 @@ static DWORD DSOUND_MixOne(IDirectSoundBufferImpl *dsb, float *mix_buffer, DWORD
 	return primary_done;
 }
 
+static void mix_one_buffer(IDirectSoundBufferImpl *dsb, float *linear_buffer, DWORD frames)
+{
+    TRACE("MixToPrimary for %p, state=%ld\n", dsb, dsb->state);
+
+    if (dsb->buflen && dsb->state) {
+        TRACE("Checking %p, frames=%ld\n", dsb, frames);
+        AcquireSRWLockShared(&dsb->lock);
+        if (dsb->state != STATE_STOPPED) {
+
+            /* if the buffer was starting, it must be playing now */
+            if (dsb->state == STATE_STARTING)
+                dsb->state = STATE_PLAYING;
+
+            /* mix next buffer into the main buffer */
+            DSOUND_MixOne(dsb, linear_buffer, frames);
+        }
+        ReleaseSRWLockShared(&dsb->lock);
+    }
+}
+
+/* Whether a mix-in buffer that is not mixed yet in this period sends to this one. */
+static BOOL mixin_waits(DirectSoundDevice *device, const IDirectSoundBufferImpl *dsb)
+{
+    IDirectSoundBufferImpl *other;
+    BOOL ret = FALSE;
+    int i, j;
+
+    for (i = 0; i < device->nrofbuffers && !ret; i++) {
+        other = device->buffers[i];
+        if (other == dsb || other->mix_serial == device->mix_serial) continue;
+        AcquireSRWLockShared(&other->lock);
+        for (j = 0; j < other->num_filters && !ret; j++)
+            if (other->filters[j].send && ds_send_get_dest(other->filters[j].send) == dsb) ret = TRUE;
+        ReleaseSRWLockShared(&other->lock);
+    }
+    return ret;
+}
+
 static void DSOUND_MixToPrimary(DirectSoundDevice *device, float *mix_buffer, DWORD frames)
 {
     unsigned int channels = device->pwfx->nChannels;
     unsigned int size = frames * sizeof(float) * channels;
     IDirectSoundBufferImpl *dsb;
     float *linear_buffer;
+    BOOL progress;
     unsigned int i;
 
     if (device->linear_buffer_len < size || !device->linear_buffer)
@@ -1185,26 +1238,27 @@ static void DSOUND_MixToPrimary(DirectSoundDevice *device, float *mix_buffer, DW
     memset(linear_buffer, 0, size);
 
     TRACE("%lu frames for %u buffers\n", frames, device->nrofbuffers);
-	for (i = 0; i < device->nrofbuffers; i++) {
-		dsb = device->buffers[i];
 
-		TRACE("MixToPrimary for %p, state=%ld\n", dsb, dsb->state);
+    /* The buffers with sound of their own first, then the mix-in buffers, each after the mix-in buffers that
+     * send to it: a buffer's sends have given their sound when their mix-in buffer is mixed. */
+    device->mix_serial++;
+    for (i = 0; i < device->nrofbuffers; i++) {
+        dsb = device->buffers[i];
+        if (dsb->mixin_ring) continue;
+        mix_one_buffer(dsb, linear_buffer, frames);
+        dsb->mix_serial = device->mix_serial;
+    }
+    do {
+        progress = FALSE;
+        for (i = 0; i < device->nrofbuffers; i++) {
+            dsb = device->buffers[i];
+            if (dsb->mix_serial == device->mix_serial || mixin_waits(device, dsb)) continue;
+            mix_one_buffer(dsb, linear_buffer, frames);
+            dsb->mix_serial = device->mix_serial;
+            progress = TRUE;
+        }
+    } while (progress);
 
-		if (dsb->buflen && dsb->state) {
-			TRACE("Checking %p, frames=%ld\n", dsb, frames);
-			AcquireSRWLockShared(&dsb->lock);
-			if (dsb->state != STATE_STOPPED) {
-
-				/* if the buffer was starting, it must be playing now */
-				if (dsb->state == STATE_STARTING)
-					dsb->state = STATE_PLAYING;
-
-				/* mix next buffer into the main buffer */
-				DSOUND_MixOne(dsb, linear_buffer, frames);
-			}
-			ReleaseSRWLockShared(&dsb->lock);
-		}
-	}
     /* Interleave the mixed channels */
     for (i = 0; i < frames; i++)
         for (unsigned int c = 0; c < channels; c++)

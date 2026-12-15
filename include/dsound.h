@@ -295,6 +295,7 @@ typedef const DSCAPS *LPCDSCAPS;
 #define DSBCAPS_LOCDEFER            0x00040000
 
 #define DSBSIZE_MIN                 4
+#define DSBSIZE_FX_MIN              150  /* milliseconds */
 #define DSBSIZE_MAX                 0xFFFFFFF
 #define DSBPAN_LEFT                 -10000
 #define DSBPAN_CENTER               0
@@ -1359,6 +1360,8 @@ DECLARE_INTERFACE_(IDirectSoundFXI3DL2Reverb,IUnknown)
 #define IDirectSoundFXI3DL2Reverb_GetAllParameters(p,a) (p)->lpVtbl->GetAllParameters(p,a)
 #define IDirectSoundFXI3DL2Reverb_SetPreset(p,a)        (p)->lpVtbl->SetPreset(p,a)
 #define IDirectSoundFXI3DL2Reverb_GetPreset(p,a)        (p)->lpVtbl->GetPreset(p,a)
+#define IDirectSoundFXI3DL2Reverb_SetQuality(p,a)       (p)->lpVtbl->SetQuality(p,a)
+#define IDirectSoundFXI3DL2Reverb_GetQuality(p,a)       (p)->lpVtbl->GetQuality(p,a)
 #else
 #define IDirectSoundFXI3DL2Reverb_QueryInterface(p,a,b) (p)->QueryInterface(a,b)
 #define IDirectSoundFXI3DL2Reverb_AddRef(p)             (p)->AddRef()
@@ -1367,6 +1370,8 @@ DECLARE_INTERFACE_(IDirectSoundFXI3DL2Reverb,IUnknown)
 #define IDirectSoundFXI3DL2Reverb_GetAllParameters(p,a) (p)->GetAllParameters(a)
 #define IDirectSoundFXI3DL2Reverb_SetPreset(p,a)        (p)->SetPreset(a)
 #define IDirectSoundFXI3DL2Reverb_GetPreset(p,a)        (p)->GetPreset(a)
+#define IDirectSoundFXI3DL2Reverb_SetQuality(p,a)       (p)->SetQuality(a)
+#define IDirectSoundFXI3DL2Reverb_GetQuality(p,a)       (p)->GetQuality(a)
 #endif
 
 typedef struct _DSFXGargle

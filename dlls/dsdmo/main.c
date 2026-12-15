@@ -17,6 +17,7 @@
  */
 
 #define COBJMACROS
+#include <math.h>
 #include "dmo.h"
 #include "mmreg.h"
 #include "mmsystem.h"
@@ -31,27 +32,323 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dsdmo);
 
+#define MAX_PARAMS 12
+#define MAX_LINES 8
+#define CHUNK_FRAMES 512
+#define PI 3.14159265358979323846
+
+/* A value of an effect's parameter structure: every member of the DSFX structures is four bytes, a FLOAT
+ * (MPT_FLOAT) or a LONG or DWORD (the other types). */
+union param_value
+{
+    float f;
+    LONG l;
+};
+
+struct param_desc
+{
+    const WCHAR *label;
+    const WCHAR *unit;
+    MP_TYPE type;
+    float min, max, def;
+};
+
+struct delay_line
+{
+    float *data;
+    UINT size, pos;
+};
+
+struct effect;
+
+struct effect_class
+{
+    const GUID *clsid;
+    const GUID *iid;                /* the IDirectSoundFX interface of the effect */
+    const char *name;
+    UINT param_count;
+    const struct param_desc *params;
+    UINT state_size;
+    BOOL no_8bit;
+    BOOL (*prepare)(struct effect *effect);     /* allocates the delay lines for the format */
+    void (*update)(struct effect *effect);      /* the coefficients of the parameters and the format */
+    void (*process)(struct effect *effect, float *frames, UINT count);
+    UINT tail_lines;                /* the first tail_lines delay lines hold sound that comes out after the input */
+    UINT tail_frames;               /* frames of silence in and out after which the recursive filters are empty */
+};
+
+/* The vtable of every IDirectSoundFX interface: the first five entries have the same shape in all of them
+ * (the parameter structure is passed by pointer), the last four are IDirectSoundFXI3DL2Reverb's. */
+struct fx_iface;
+struct fx_vtbl
+{
+    HRESULT (WINAPI *QueryInterface)(struct fx_iface *iface, REFIID iid, void **out);
+    ULONG (WINAPI *AddRef)(struct fx_iface *iface);
+    ULONG (WINAPI *Release)(struct fx_iface *iface);
+    HRESULT (WINAPI *SetAllParameters)(struct fx_iface *iface, const void *params);
+    HRESULT (WINAPI *GetAllParameters)(struct fx_iface *iface, void *params);
+    HRESULT (WINAPI *SetPreset)(struct fx_iface *iface, DWORD preset);
+    HRESULT (WINAPI *GetPreset)(struct fx_iface *iface, DWORD *preset);
+    HRESULT (WINAPI *SetQuality)(struct fx_iface *iface, LONG quality);
+    HRESULT (WINAPI *GetQuality)(struct fx_iface *iface, LONG *quality);
+};
+struct fx_iface
+{
+    const struct fx_vtbl *lpVtbl;
+};
+
 struct effect
 {
     IMediaObject IMediaObject_iface;
     IMediaObjectInPlace IMediaObjectInPlace_iface;
     IMediaParams IMediaParams_iface;
     IMediaParamInfo IMediaParamInfo_iface;
+    IPersistStream IPersistStream_iface;
+    struct fx_iface fx_iface;
     IUnknown IUnknown_inner;
     IUnknown *outer_unk;
     LONG refcount;
 
+    const struct effect_class *class;
+
     CRITICAL_SECTION cs;
-    WAVEFORMATEX format;
+    WAVEFORMATEX format;            /* wFormatTag 0: no type is set */
+    BOOL is_float;
+    UINT channels, rate;
 
-    const struct effect_ops *ops;
+    union param_value params[MAX_PARAMS];
+    DWORD preset;
+    LONG quality;
+    BOOL dirty;
+
+    /* the state of the processing: the delay lines, and the class's own structure (coefficients, which update()
+     * writes, and running values, which are zero after a reset) */
+    struct delay_line lines[MAX_LINES];
+    void *state;
+    UINT tail, quiet;               /* frames the tail lasts at most, and frames of silence in and out so far */
+
+    /* the buffer of IMediaObject::ProcessInput() */
+    IMediaBuffer *input;
+    DWORD input_offset, input_flags;
+    REFERENCE_TIME input_time, input_length;
 };
 
-struct effect_ops
+static BOOL line_alloc(struct delay_line *line, UINT size)
 {
-    void *(*query_interface)(struct effect *effect, REFIID iid);
-    void (*destroy)(struct effect *effect);
+    free(line->data);
+    line->pos = 0;
+    line->size = 0;
+    if (!(line->data = calloc(size, sizeof(float)))) return FALSE;
+    line->size = size;
+    return TRUE;
+}
+
+/* the value written delay writes ago; 1 <= delay <= size */
+static inline float line_read(const struct delay_line *line, UINT delay)
+{
+    UINT i = line->pos + line->size - delay;
+    if (i >= line->size) i -= line->size;
+    return line->data[i];
+}
+
+/* between the values written delay and delay + 1 writes ago; 1 <= delay < size - 1 */
+static inline float line_read_frac(const struct delay_line *line, float delay)
+{
+    UINT whole = (UINT)delay;
+    float a = line_read(line, whole), b = line_read(line, whole + 1);
+    return a + (b - a) * (delay - whole);
+}
+
+static inline void line_write(struct delay_line *line, float value)
+{
+    line->data[line->pos] = value;
+    if (++line->pos == line->size) line->pos = 0;
+}
+
+/* A value that goes round a feedback path ends as exact zero: a decaying one would otherwise stay in the
+ * denormals, and silence in would never be silence out. */
+static inline float snap(float value)
+{
+    return fabsf(value) < 1e-18f ? 0.0f : value;
+}
+
+static inline float db_to_gain(float db)
+{
+    return powf(10.0f, db / 20.0f);
+}
+
+/* The coefficient a of the lowpass y = (1 - a) * x + a * y1 whose power gain at the angular frequency w is r. */
+static float lowpass_coef(float r, float w)
+{
+    float c = cosf(w), p;
+
+    if (r >= 1.0f) return 0.0f;
+    if (r < 1e-9f) r = 1e-9f;
+    p = 1.0f - r * c;
+    return (p - sqrtf(p * p - (1.0f - r) * (1.0f - r))) / (1.0f - r);
+}
+
+struct biquad
+{
+    float b0, b1, b2, a1, a2;
 };
+
+struct biquad_state
+{
+    float x1, x2, y1, y2;
+};
+
+static inline float biquad_run(const struct biquad *c, struct biquad_state *s, float x)
+{
+    float y = c->b0 * x + c->b1 * s->x1 + c->b2 * s->x2 - c->a1 * s->y1 - c->a2 * s->y2;
+
+    y = snap(y);
+    s->x2 = s->x1;
+    s->x1 = x;
+    s->y2 = s->y1;
+    s->y1 = y;
+    return y;
+}
+
+/* The state as of a new stream: empty delay lines and filters. */
+static void effect_reset(struct effect *effect)
+{
+    UINT i;
+
+    for (i = 0; i < MAX_LINES; i++)
+    {
+        if (effect->lines[i].data) memset(effect->lines[i].data, 0, effect->lines[i].size * sizeof(float));
+        effect->lines[i].pos = 0;
+    }
+    memset(effect->state, 0, effect->class->state_size);
+    effect->quiet = ~0u;
+    if (effect->format.wFormatTag) effect->class->update(effect);
+}
+
+/* Takes a format: the delay lines are those of its rate and channels. */
+static HRESULT effect_set_format(struct effect *effect, const WAVEFORMATEX *format, BOOL is_float)
+{
+    UINT i;
+
+    effect->format = *format;
+    effect->is_float = is_float;
+    effect->channels = format->nChannels;
+    effect->rate = format->nSamplesPerSec;
+    for (i = 0; i < MAX_LINES; i++)
+    {
+        free(effect->lines[i].data);
+        memset(&effect->lines[i], 0, sizeof(effect->lines[i]));
+    }
+    if (effect->class->prepare && !effect->class->prepare(effect))
+    {
+        memset(&effect->format, 0, sizeof(effect->format));
+        return E_OUTOFMEMORY;
+    }
+    effect->tail = effect->class->tail_frames;
+    for (i = 0; i < effect->class->tail_lines; i++) effect->tail += effect->lines[i].size;
+    effect_reset(effect);
+    return S_OK;
+}
+
+static void effect_clear_format(struct effect *effect)
+{
+    memset(&effect->format, 0, sizeof(effect->format));
+}
+
+static void effect_release_input(struct effect *effect)
+{
+    if (effect->input) IMediaBuffer_Release(effect->input);
+    effect->input = NULL;
+    effect->input_offset = 0;
+}
+
+/* Runs the effect over a block of the format's frames in place; with zero, the input is silence whatever the
+ * block holds. */
+static void effect_process(struct effect *effect, BYTE *data, UINT frames, BOOL zero)
+{
+    UINT channels = effect->channels, bits = effect->format.wBitsPerSample, count, samples, i;
+    float buffer[CHUNK_FRAMES * 2];
+    BOOL silent;
+
+    while (frames)
+    {
+        count = min(frames, CHUNK_FRAMES);
+        samples = count * channels;
+
+        if (zero)
+            memset(buffer, 0, samples * sizeof(float));
+        else if (effect->is_float)
+            memcpy(buffer, data, samples * sizeof(float));
+        else if (bits == 16)
+            for (i = 0; i < samples; i++) buffer[i] = ((const short *)data)[i] / 32768.0f;
+        else
+            for (i = 0; i < samples; i++) buffer[i] = (data[i] - 128) / 128.0f;
+
+        for (i = 0, silent = TRUE; i < samples && silent; i++) if (buffer[i] != 0.0f) silent = FALSE;
+
+        effect->class->process(effect, buffer, count);
+
+        for (i = 0; i < samples && silent; i++) if (buffer[i] != 0.0f) silent = FALSE;
+        if (!silent) effect->quiet = 0;
+        else if (effect->quiet < ~0u - count) effect->quiet += count;
+
+        if (effect->is_float)
+            memcpy(data, buffer, samples * sizeof(float));
+        else if (bits == 16)
+        {
+            for (i = 0; i < samples; i++)
+            {
+                float v = buffer[i] * 32768.0f;
+                ((short *)data)[i] = v >= 32767.0f ? 32767 : v <= -32768.0f ? -32768 : lrintf(v);
+            }
+        }
+        else
+        {
+            for (i = 0; i < samples; i++)
+            {
+                float v = buffer[i] * 128.0f + 128.0f;
+                data[i] = v >= 255.0f ? 255 : v <= 0.0f ? 0 : lrintf(v);
+            }
+        }
+
+        data += count * effect->format.nBlockAlign;
+        frames -= count;
+    }
+}
+
+/* Whether the effect still has sound to give when its input is silence from now on. */
+static BOOL effect_has_tail(const struct effect *effect)
+{
+    return effect->tail && effect->quiet < effect->tail;
+}
+
+static BOOL param_valid(const struct param_desc *desc, union param_value value)
+{
+    if (desc->type == MPT_FLOAT) return value.f >= desc->min && value.f <= desc->max;  /* false for a NaN */
+    return value.l >= (LONG)desc->min && value.l <= (LONG)desc->max;
+}
+
+static HRESULT effect_set_params(struct effect *effect, const union param_value *values)
+{
+    const struct effect_class *class = effect->class;
+    UINT i;
+
+    for (i = 0; i < class->param_count; i++)
+    {
+        if (!param_valid(&class->params[i], values[i]))
+        {
+            WARN("%s: parameter %u (%s) is out of range.\n", class->name, i, debugstr_w(class->params[i].label));
+            return E_INVALIDARG;
+        }
+    }
+
+    EnterCriticalSection(&effect->cs);
+    memcpy(effect->params, values, class->param_count * sizeof(*values));
+    effect->dirty = TRUE;
+    if (effect->format.wFormatTag) class->update(effect);
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
+}
 
 static struct effect *impl_from_IUnknown(IUnknown *iface)
 {
@@ -74,9 +371,14 @@ static HRESULT WINAPI effect_inner_QueryInterface(IUnknown *iface, REFIID iid, v
         *out = &effect->IMediaParams_iface;
     else if (IsEqualGUID(iid, &IID_IMediaParamInfo))
         *out = &effect->IMediaParamInfo_iface;
-    else if (!(*out = effect->ops->query_interface(effect, iid)))
+    else if (IsEqualGUID(iid, &IID_IPersist) || IsEqualGUID(iid, &IID_IPersistStream))
+        *out = &effect->IPersistStream_iface;
+    else if (IsEqualGUID(iid, effect->class->iid))
+        *out = &effect->fx_iface;
+    else
     {
         WARN("%s not implemented; returning E_NOINTERFACE.\n", debugstr_guid(iid));
+        *out = NULL;
         return E_NOINTERFACE;
     }
 
@@ -97,14 +399,18 @@ static ULONG WINAPI effect_inner_Release(IUnknown *iface)
 {
     struct effect *effect = impl_from_IUnknown(iface);
     ULONG refcount = InterlockedDecrement(&effect->refcount);
+    UINT i;
 
     TRACE("%p decreasing refcount to %lu.\n", effect, refcount);
 
     if (!refcount)
     {
+        effect_release_input(effect);
         effect->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&effect->cs);
-        effect->ops->destroy(effect);
+        for (i = 0; i < MAX_LINES; i++) free(effect->lines[i].data);
+        free(effect->state);
+        free(effect);
     }
     return refcount;
 }
@@ -141,48 +447,110 @@ static ULONG WINAPI effect_Release(IMediaObject *iface)
 
 static HRESULT WINAPI effect_GetStreamCount(IMediaObject *iface, DWORD *input, DWORD *output)
 {
-    FIXME("iface %p, input %p, output %p, stub!\n", iface, input, output);
-    return E_NOTIMPL;
+    TRACE("iface %p, input %p, output %p.\n", iface, input, output);
+
+    if (!input || !output) return E_POINTER;
+    *input = *output = 1;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_GetInputStreamInfo(IMediaObject *iface, DWORD index, DWORD *flags)
 {
-    FIXME("iface %p, index %lu, flags %p, stub!\n", iface, index, flags);
-    return E_NOTIMPL;
+    TRACE("iface %p, index %lu, flags %p.\n", iface, index, flags);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!flags) return E_POINTER;
+    *flags = 0;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_GetOutputStreamInfo(IMediaObject *iface, DWORD index, DWORD *flags)
 {
-    FIXME("iface %p, index %lu, flags %p, stub!\n", iface, index, flags);
-    return E_NOTIMPL;
+    TRACE("iface %p, index %lu, flags %p.\n", iface, index, flags);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!flags) return E_POINTER;
+    *flags = 0;
+    return S_OK;
+}
+
+/* The type of the stream: the one that was set, which is the type of the input and of the output. */
+static HRESULT effect_get_type(struct effect *effect, DMO_MEDIA_TYPE *type)
+{
+    HRESULT hr = S_OK;
+
+    EnterCriticalSection(&effect->cs);
+    if (!effect->format.wFormatTag)
+        hr = DMO_E_TYPE_NOT_SET;
+    else
+    {
+        memset(type, 0, sizeof(*type));
+        type->majortype = MEDIATYPE_Audio;
+        type->subtype = effect->is_float ? MEDIASUBTYPE_IEEE_FLOAT : MEDIASUBTYPE_PCM;
+        type->bFixedSizeSamples = TRUE;
+        type->lSampleSize = effect->format.nBlockAlign;
+        type->formattype = FORMAT_WaveFormatEx;
+        type->cbFormat = sizeof(WAVEFORMATEX);
+        if (!(type->pbFormat = CoTaskMemAlloc(sizeof(WAVEFORMATEX))))
+            hr = E_OUTOFMEMORY;
+        else
+            memcpy(type->pbFormat, &effect->format, sizeof(WAVEFORMATEX));
+    }
+    LeaveCriticalSection(&effect->cs);
+    return hr;
 }
 
 static HRESULT WINAPI effect_GetInputType(IMediaObject *iface, DWORD index, DWORD type_index, DMO_MEDIA_TYPE *type)
 {
-    FIXME("iface %p, index %lu, type_index %lu, type %p, stub!\n", iface, index, type_index, type);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (type_index) return DMO_E_NO_MORE_ITEMS;
+    if (!type) return effect->format.wFormatTag ? S_OK : DMO_E_NO_MORE_ITEMS;
+    hr = effect_get_type(effect, type);
+    return hr == DMO_E_TYPE_NOT_SET ? DMO_E_NO_MORE_ITEMS : hr;
 }
 
 static HRESULT WINAPI effect_GetOutputType(IMediaObject *iface, DWORD index, DWORD type_index, DMO_MEDIA_TYPE *type)
 {
-    FIXME("iface %p, index %lu, type_index %lu, type %p, stub!\n", iface, index, type_index, type);
-    return E_NOTIMPL;
+    TRACE("iface %p, index %lu, type_index %lu, type %p.\n", iface, index, type_index, type);
+
+    return effect_GetInputType(iface, index, type_index, type);
+}
+
+/* The format block of a media type as a WAVEFORMATEX; one without the cbSize member (PCMWAVEFORMAT) has none
+ * following it. */
+static const WAVEFORMATEX *media_type_format(const DMO_MEDIA_TYPE *type, WAVEFORMATEX *copy)
+{
+    if (!type->pbFormat || type->cbFormat < sizeof(PCMWAVEFORMAT)) return NULL;
+    memset(copy, 0, sizeof(*copy));
+    memcpy(copy, type->pbFormat, min(type->cbFormat, sizeof(*copy)));
+    return copy;
 }
 
 static HRESULT WINAPI effect_SetInputType(IMediaObject *iface, DWORD index, const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct effect *effect = impl_from_IMediaObject(iface);
     const WAVEFORMATEX *format;
+    WAVEFORMATEX format_copy;
+    BOOL is_float;
+    HRESULT hr = S_OK;
 
     TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
 
     if (flags & DMO_SET_TYPEF_CLEAR)
     {
         EnterCriticalSection(&effect->cs);
-        memset(&effect->format, 0, sizeof(effect->format));
+        effect_clear_format(effect);
         LeaveCriticalSection(&effect->cs);
         return S_OK;
     }
+
+    if (!type)
+        return E_POINTER;
 
     if (!IsEqualGUID(&type->majortype, &MEDIATYPE_Audio))
         return DMO_E_TYPE_NOT_ACCEPTED;
@@ -194,7 +562,9 @@ static HRESULT WINAPI effect_SetInputType(IMediaObject *iface, DWORD index, cons
     if (!IsEqualGUID(&type->formattype, &FORMAT_WaveFormatEx))
         return DMO_E_TYPE_NOT_ACCEPTED;
 
-    format = (const WAVEFORMATEX *)type->pbFormat;
+    if (!(format = media_type_format(type, &format_copy)))
+        return DMO_E_TYPE_NOT_ACCEPTED;
+
     if (format->wFormatTag == WAVE_FORMAT_PCM)
     {
         if (format->wBitsPerSample != 8 && format->wBitsPerSample != 16)
@@ -202,6 +572,12 @@ static HRESULT WINAPI effect_SetInputType(IMediaObject *iface, DWORD index, cons
             WARN("Rejecting %u-bit integer PCM.\n", format->wBitsPerSample);
             return DMO_E_TYPE_NOT_ACCEPTED;
         }
+        if (format->wBitsPerSample == 8 && effect->class->no_8bit)
+        {
+            WARN("%s takes no 8-bit PCM.\n", effect->class->name);
+            return DMO_E_TYPE_NOT_ACCEPTED;
+        }
+        is_float = FALSE;
     }
     else if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT)
     {
@@ -210,6 +586,7 @@ static HRESULT WINAPI effect_SetInputType(IMediaObject *iface, DWORD index, cons
             WARN("Rejecting %u-bit float PCM.\n", format->wBitsPerSample);
             return DMO_E_TYPE_NOT_ACCEPTED;
         }
+        is_float = TRUE;
     }
     else
     {
@@ -223,22 +600,37 @@ static HRESULT WINAPI effect_SetInputType(IMediaObject *iface, DWORD index, cons
         return DMO_E_TYPE_NOT_ACCEPTED;
     }
 
+    if (!format->nSamplesPerSec || format->nBlockAlign != format->nChannels * format->wBitsPerSample / 8)
+    {
+        WARN("Rejecting rate %lu, block size %u.\n", format->nSamplesPerSec, format->nBlockAlign);
+        return DMO_E_TYPE_NOT_ACCEPTED;
+    }
+
+    if (flags & DMO_SET_TYPEF_TEST_ONLY)
+        return S_OK;
+
     EnterCriticalSection(&effect->cs);
-    effect->format = *format;
+    effect_release_input(effect);
+    hr = effect_set_format(effect, format, is_float);
     LeaveCriticalSection(&effect->cs);
 
-    return S_OK;
+    return hr;
 }
 
 static HRESULT WINAPI effect_SetOutputType(IMediaObject *iface, DWORD index, const DMO_MEDIA_TYPE *type, DWORD flags)
 {
     struct effect *effect = impl_from_IMediaObject(iface);
+    const WAVEFORMATEX *format;
+    WAVEFORMATEX format_copy;
     HRESULT hr;
 
     TRACE("iface %p, index %lu, type %p, flags %#lx.\n", iface, index, type, flags);
 
     if (flags & DMO_SET_TYPEF_CLEAR)
         return S_OK;
+
+    if (!type)
+        return E_POINTER;
 
     if (!IsEqualGUID(&type->majortype, &MEDIATYPE_Audio))
         return DMO_E_TYPE_NOT_ACCEPTED;
@@ -250,8 +642,11 @@ static HRESULT WINAPI effect_SetOutputType(IMediaObject *iface, DWORD index, con
     if (!IsEqualGUID(&type->formattype, &FORMAT_WaveFormatEx))
         return DMO_E_TYPE_NOT_ACCEPTED;
 
+    if (!(format = media_type_format(type, &format_copy)))
+        return DMO_E_TYPE_NOT_ACCEPTED;
+
     EnterCriticalSection(&effect->cs);
-    hr = memcmp(type->pbFormat, &effect->format, sizeof(WAVEFORMATEX)) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;
+    hr = memcmp(format, &effect->format, sizeof(WAVEFORMATEX)) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;
     LeaveCriticalSection(&effect->cs);
 
     return hr;
@@ -259,90 +654,235 @@ static HRESULT WINAPI effect_SetOutputType(IMediaObject *iface, DWORD index, con
 
 static HRESULT WINAPI effect_GetInputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
-    FIXME("iface %p, index %lu, type %p, stub!\n", iface, index, type);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!type) return E_POINTER;
+    return effect_get_type(effect, type);
 }
 
 static HRESULT WINAPI effect_GetOutputCurrentType(IMediaObject *iface, DWORD index, DMO_MEDIA_TYPE *type)
 {
-    FIXME("iface %p, index %lu, type %p, stub!\n", iface, index, type);
-    return E_NOTIMPL;
+    TRACE("iface %p, index %lu, type %p.\n", iface, index, type);
+
+    return effect_GetInputCurrentType(iface, index, type);
 }
 
 static HRESULT WINAPI effect_GetInputSizeInfo(IMediaObject *iface, DWORD index,
         DWORD *size, DWORD *lookahead, DWORD *alignment)
 {
-    FIXME("iface %p, index %lu, size %p, lookahead %p, alignment %p, stub!\n", iface, index, size, lookahead, alignment);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, index %lu, size %p, lookahead %p, alignment %p.\n", iface, index, size, lookahead, alignment);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!size || !lookahead || !alignment) return E_POINTER;
+    if (!effect->format.wFormatTag) return DMO_E_TYPE_NOT_SET;
+    *size = effect->format.nBlockAlign;
+    *lookahead = 0;
+    *alignment = 1;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_GetOutputSizeInfo(IMediaObject *iface, DWORD index, DWORD *size, DWORD *alignment)
 {
-    FIXME("iface %p, index %lu, size %p, alignment %p, stub!\n", iface, index, size, alignment);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, index %lu, size %p, alignment %p.\n", iface, index, size, alignment);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!size || !alignment) return E_POINTER;
+    if (!effect->format.wFormatTag) return DMO_E_TYPE_NOT_SET;
+    *size = effect->format.nBlockAlign;
+    *alignment = 1;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_GetInputMaxLatency(IMediaObject *iface, DWORD index, REFERENCE_TIME *latency)
 {
-    FIXME("iface %p, index %lu, latency %p, stub!\n", iface, index, latency);
+    TRACE("iface %p, index %lu, latency %p.\n", iface, index, latency);
     return E_NOTIMPL;
 }
 
 static HRESULT WINAPI effect_SetInputMaxLatency(IMediaObject *iface, DWORD index, REFERENCE_TIME latency)
 {
-    FIXME("iface %p, index %lu, latency %s, stub!\n", iface, index, wine_dbgstr_longlong(latency));
+    TRACE("iface %p, index %lu, latency %s.\n", iface, index, wine_dbgstr_longlong(latency));
     return E_NOTIMPL;
 }
 
 static HRESULT WINAPI effect_Flush(IMediaObject *iface)
 {
-    FIXME("iface %p, stub!\n", iface);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p.\n", iface);
+
+    EnterCriticalSection(&effect->cs);
+    effect_release_input(effect);
+    effect_reset(effect);
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_Discontinuity(IMediaObject *iface, DWORD index)
 {
-    FIXME("iface %p, index %lu, stub!\n", iface, index);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, index %lu.\n", iface, index);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+
+    /* what follows is not the continuation of what came before: nothing of the old sound goes into it */
+    EnterCriticalSection(&effect->cs);
+    effect_reset(effect);
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_AllocateStreamingResources(IMediaObject *iface)
 {
-    FIXME("iface %p, stub!\n", iface);
-    return E_NOTIMPL;
+    TRACE("iface %p.\n", iface);
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_FreeStreamingResources(IMediaObject *iface)
 {
-    FIXME("iface %p, stub!\n", iface);
-    return E_NOTIMPL;
+    TRACE("iface %p.\n", iface);
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_GetInputStatus(IMediaObject *iface, DWORD index, DWORD *flags)
 {
-    FIXME("iface %p, index %lu, flags %p, stub!\n", iface, index, flags);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, index %lu, flags %p.\n", iface, index, flags);
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!flags) return E_POINTER;
+    EnterCriticalSection(&effect->cs);
+    *flags = effect->input ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_ProcessInput(IMediaObject *iface, DWORD index,
     IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
 {
-    FIXME("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s, stub!\n",
+    struct effect *effect = impl_from_IMediaObject(iface);
+    HRESULT hr = S_OK;
+    DWORD size;
+    BYTE *data;
+
+    TRACE("iface %p, index %lu, buffer %p, flags %#lx, timestamp %s, timelength %s.\n",
             iface, index, buffer, flags, wine_dbgstr_longlong(timestamp), wine_dbgstr_longlong(timelength));
-    return E_NOTIMPL;
+
+    if (index) return DMO_E_INVALIDSTREAMINDEX;
+    if (!buffer) return E_POINTER;
+
+    EnterCriticalSection(&effect->cs);
+    if (!effect->format.wFormatTag)
+        hr = DMO_E_TYPE_NOT_SET;
+    else if (effect->input)
+        hr = DMO_E_NOTACCEPTING;
+    else if (SUCCEEDED(hr = IMediaBuffer_GetBufferAndLength(buffer, &data, &size)))
+    {
+        if (!size || size % effect->format.nBlockAlign)
+            hr = E_INVALIDARG;
+        else
+        {
+            IMediaBuffer_AddRef(buffer);
+            effect->input = buffer;
+            effect->input_offset = 0;
+            effect->input_flags = flags;
+            effect->input_time = timestamp;
+            effect->input_length = timelength;
+        }
+    }
+    LeaveCriticalSection(&effect->cs);
+    return hr;
 }
 
 static HRESULT WINAPI effect_ProcessOutput(IMediaObject *iface, DWORD flags,
         DWORD count, DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
 {
-    FIXME("iface %p, flags %#lx, count %lu, buffers %p, status %p, stub!\n", iface, flags, count, buffers, status);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+    DWORD in_size, out_size, out_max, size, block;
+    BYTE *in_data, *out_data;
+    HRESULT hr;
+
+    TRACE("iface %p, flags %#lx, count %lu, buffers %p, status %p.\n", iface, flags, count, buffers, status);
+
+    if (count != 1 || !buffers || !status) return E_INVALIDARG;
+    *status = 0;
+    buffers[0].dwStatus = 0;
+
+    EnterCriticalSection(&effect->cs);
+    if (!effect->format.wFormatTag)
+        hr = DMO_E_TYPE_NOT_SET;
+    else if (!effect->input)
+        hr = S_FALSE;
+    else if (!buffers[0].pBuffer)
+    {
+        /* without an output buffer the input is consumed and nothing is produced; with the flag it is discarded
+         * unprocessed */
+        if (!(flags & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER))
+            buffers[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        else
+            effect_release_input(effect);
+        hr = S_OK;
+    }
+    else if (SUCCEEDED(hr = IMediaBuffer_GetBufferAndLength(effect->input, &in_data, &in_size))
+            && SUCCEEDED(hr = IMediaBuffer_GetBufferAndLength(buffers[0].pBuffer, &out_data, &out_size))
+            && SUCCEEDED(hr = IMediaBuffer_GetMaxLength(buffers[0].pBuffer, &out_max)))
+    {
+        block = effect->format.nBlockAlign;
+        size = min(in_size - effect->input_offset, out_max - min(out_size, out_max));
+        size -= size % block;
+        if (!size)
+            hr = E_INVALIDARG;
+        else
+        {
+            memcpy(out_data + out_size, in_data + effect->input_offset, size);
+            effect_process(effect, out_data + out_size, size / block, FALSE);
+            IMediaBuffer_SetLength(buffers[0].pBuffer, out_size + size);
+
+            if (!effect->input_offset)
+            {
+                if (effect->input_flags & DMO_INPUT_DATA_BUFFERF_SYNCPOINT)
+                    buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT;
+                if (effect->input_flags & DMO_INPUT_DATA_BUFFERF_TIME)
+                {
+                    buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_TIME;
+                    buffers[0].rtTimestamp = effect->input_time;
+                }
+                if ((effect->input_flags & DMO_INPUT_DATA_BUFFERF_TIMELENGTH) && size == in_size)
+                {
+                    buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH;
+                    buffers[0].rtTimelength = effect->input_length;
+                }
+            }
+
+            effect->input_offset += size;
+            if (effect->input_offset < in_size)
+                buffers[0].dwStatus |= DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+            else
+                effect_release_input(effect);
+        }
+    }
+    LeaveCriticalSection(&effect->cs);
+    return hr;
 }
 
 static HRESULT WINAPI effect_Lock(IMediaObject *iface, LONG lock)
 {
-    FIXME("iface %p, lock %ld, stub!\n", iface, lock);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObject(iface);
+
+    TRACE("iface %p, lock %ld.\n", iface, lock);
+
+    if (lock) EnterCriticalSection(&effect->cs);
+    else LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static const IMediaObjectVtbl effect_vtbl =
@@ -399,32 +939,79 @@ static ULONG WINAPI effect_inplace_Release(IMediaObjectInPlace *iface)
 static HRESULT WINAPI effect_inplace_Process(IMediaObjectInPlace *iface, ULONG size,
         BYTE *data, REFERENCE_TIME start, DWORD flags)
 {
-    static unsigned int once;
+    struct effect *effect = impl_from_IMediaObjectInPlace(iface);
+    HRESULT hr;
 
-    if (!once++)
-    {
-        FIXME("iface %p, size %lu, data %p, start %s, flags %#lx, stub!\n",
-                iface, size, data, wine_dbgstr_longlong(start), flags);
-    }
+    TRACE("iface %p, size %lu, data %p, start %s, flags %#lx.\n",
+            iface, size, data, wine_dbgstr_longlong(start), flags);
+
+    if (!data) return E_POINTER;
+
+    EnterCriticalSection(&effect->cs);
+    if (!effect->format.wFormatTag)
+        hr = DMO_E_TYPE_NOT_SET;
+    else if (size % effect->format.nBlockAlign)
+        hr = E_INVALIDARG;
     else
     {
-        WARN("iface %p, size %lu, data %p, start %s, flags %#lx, stub!\n",
-               iface, size, data, wine_dbgstr_longlong(start), flags);
+        effect_process(effect, data, size / effect->format.nBlockAlign, !!(flags & DMO_INPLACE_ZERO));
+        hr = effect_has_tail(effect) ? S_FALSE : S_OK;
     }
-
-    return E_NOTIMPL;
+    LeaveCriticalSection(&effect->cs);
+    return hr;
 }
+
+static HRESULT effect_create(const struct effect_class *class, IUnknown *outer, IUnknown **out);
 
 static HRESULT WINAPI effect_inplace_Clone(IMediaObjectInPlace *iface, IMediaObjectInPlace **out)
 {
-    FIXME("iface %p, out %p, stub!\n", iface, out);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaObjectInPlace(iface), *clone;
+    HRESULT hr = S_OK;
+    IUnknown *unk;
+    UINT i;
+
+    TRACE("iface %p, out %p.\n", iface, out);
+
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (FAILED(hr = effect_create(effect->class, NULL, &unk))) return hr;
+    clone = impl_from_IUnknown(unk);
+
+    /* the copy goes on from where this object is: the same type, parameters and state */
+    EnterCriticalSection(&effect->cs);
+    memcpy(clone->params, effect->params, sizeof(clone->params));
+    clone->preset = effect->preset;
+    clone->quality = effect->quality;
+    clone->dirty = effect->dirty;
+    if (effect->format.wFormatTag && SUCCEEDED(hr = effect_set_format(clone, &effect->format, effect->is_float)))
+    {
+        for (i = 0; i < MAX_LINES; i++)
+        {
+            if (!effect->lines[i].data) continue;
+            memcpy(clone->lines[i].data, effect->lines[i].data, effect->lines[i].size * sizeof(float));
+            clone->lines[i].pos = effect->lines[i].pos;
+        }
+        memcpy(clone->state, effect->state, effect->class->state_size);
+        clone->quiet = effect->quiet;
+    }
+    LeaveCriticalSection(&effect->cs);
+
+    if (SUCCEEDED(hr))
+    {
+        *out = &clone->IMediaObjectInPlace_iface;
+        IMediaObjectInPlace_AddRef(*out);
+    }
+    IUnknown_Release(unk);
+    return hr;
 }
 
 static HRESULT WINAPI effect_inplace_GetLatency(IMediaObjectInPlace *iface, REFERENCE_TIME *latency)
 {
-    FIXME("iface %p, latency %p, stub!\n", iface, latency);
-    return E_NOTIMPL;
+    TRACE("iface %p, latency %p.\n", iface, latency);
+
+    if (!latency) return E_POINTER;
+    *latency = 0;
+    return S_OK;
 }
 
 static const IMediaObjectInPlaceVtbl effect_inplace_vtbl =
@@ -462,14 +1049,37 @@ static ULONG WINAPI effect_media_params_Release(IMediaParams *iface)
 
 static HRESULT WINAPI effect_media_params_GetParam(IMediaParams *iface, DWORD index, MP_DATA *data)
 {
-    FIXME("iface %p, index %lu, data %p, stub!\n", iface, index, data);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParams(iface);
+
+    TRACE("iface %p, index %lu, data %p.\n", iface, index, data);
+
+    if (!data) return E_POINTER;
+    if (index >= effect->class->param_count) return E_INVALIDARG;
+
+    EnterCriticalSection(&effect->cs);
+    *data = effect->class->params[index].type == MPT_FLOAT ? effect->params[index].f : (float)effect->params[index].l;
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_media_params_SetParam(IMediaParams *iface, DWORD index, MP_DATA data)
 {
-    FIXME("iface %p, index %lu, data %f, stub!\n", iface, index, data);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParams(iface);
+    union param_value values[MAX_PARAMS];
+    HRESULT hr;
+
+    TRACE("iface %p, index %lu, data %f.\n", iface, index, data);
+
+    if (index >= effect->class->param_count) return E_INVALIDARG;
+
+    EnterCriticalSection(&effect->cs);
+    memcpy(values, effect->params, sizeof(values));
+    if (effect->class->params[index].type == MPT_FLOAT) values[index].f = data;
+    else if (data != data) values[index].l = MINLONG;
+    else values[index].l = lrintf(data);
+    hr = effect_set_params(effect, values);
+    LeaveCriticalSection(&effect->cs);
+    return hr;
 }
 
 static HRESULT WINAPI effect_media_params_AddEnvelope(IMediaParams *iface, DWORD index, DWORD count,
@@ -531,14 +1141,34 @@ static ULONG WINAPI effect_media_param_info_Release(IMediaParamInfo *iface)
 
 static HRESULT WINAPI effect_media_param_info_GetParamCount(IMediaParamInfo *iface, DWORD *count)
 {
-    FIXME("iface %p, count %p, stub!\n", iface, count);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParamInfo(iface);
+
+    TRACE("iface %p, count %p.\n", iface, count);
+
+    if (!count) return E_POINTER;
+    *count = effect->class->param_count;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_media_param_info_GetParamInfo(IMediaParamInfo *iface, DWORD index, MP_PARAMINFO *info)
 {
-    FIXME("iface %p, index %lu, info %p, stub!\n", iface, index, info);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParamInfo(iface);
+    const struct param_desc *desc;
+
+    TRACE("iface %p, index %lu, info %p.\n", iface, index, info);
+
+    if (!info) return E_POINTER;
+    if (index >= effect->class->param_count) return E_INVALIDARG;
+
+    desc = &effect->class->params[index];
+    memset(info, 0, sizeof(*info));
+    info->mpType = desc->type;
+    info->mpdMinValue = desc->min;
+    info->mpdMaxValue = desc->max;
+    info->mpdNeutralValue = desc->def;
+    lstrcpynW(info->szUnitText, desc->unit, ARRAY_SIZE(info->szUnitText));
+    lstrcpynW(info->szLabel, desc->label, ARRAY_SIZE(info->szLabel));
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_media_param_info_GetParamText(IMediaParamInfo *iface, DWORD index, WCHAR **text)
@@ -578,8 +1208,268 @@ static const IMediaParamInfoVtbl effect_media_param_info_vtbl =
     effect_media_param_info_GetCurrentTimeFormat,
 };
 
-static void effect_init(struct effect *effect, IUnknown *outer, const struct effect_ops *ops)
+static struct effect *impl_from_IPersistStream(IPersistStream *iface)
 {
+    return CONTAINING_RECORD(iface, struct effect, IPersistStream_iface);
+}
+
+static HRESULT WINAPI effect_persist_QueryInterface(IPersistStream *iface, REFIID iid, void **out)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+    return IUnknown_QueryInterface(effect->outer_unk, iid, out);
+}
+
+static ULONG WINAPI effect_persist_AddRef(IPersistStream *iface)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+    return IUnknown_AddRef(effect->outer_unk);
+}
+
+static ULONG WINAPI effect_persist_Release(IPersistStream *iface)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+    return IUnknown_Release(effect->outer_unk);
+}
+
+static HRESULT WINAPI effect_persist_GetClassID(IPersistStream *iface, CLSID *clsid)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+
+    TRACE("iface %p, clsid %p.\n", iface, clsid);
+
+    if (!clsid) return E_POINTER;
+    *clsid = *effect->class->clsid;
+    return S_OK;
+}
+
+static HRESULT WINAPI effect_persist_IsDirty(IPersistStream *iface)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+
+    TRACE("iface %p.\n", iface);
+
+    return effect->dirty ? S_OK : S_FALSE;
+}
+
+/* The stream holds the effect's parameter structure (DSFXEcho, ...) as it is in memory. */
+static HRESULT WINAPI effect_persist_Load(IPersistStream *iface, IStream *stream)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+    ULONG size = effect->class->param_count * sizeof(union param_value), read = 0;
+    union param_value values[MAX_PARAMS];
+    HRESULT hr;
+
+    TRACE("iface %p, stream %p.\n", iface, stream);
+
+    if (!stream) return E_POINTER;
+    if (FAILED(hr = IStream_Read(stream, values, size, &read))) return hr;
+    if (read != size)
+    {
+        WARN("%s: %lu bytes of %lu.\n", effect->class->name, read, size);
+        return E_FAIL;
+    }
+    if (FAILED(hr = effect_set_params(effect, values))) return hr;
+    effect->dirty = FALSE;
+    return S_OK;
+}
+
+static HRESULT WINAPI effect_persist_Save(IPersistStream *iface, IStream *stream, BOOL clear_dirty)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+    ULONG size = effect->class->param_count * sizeof(union param_value);
+    union param_value values[MAX_PARAMS];
+    HRESULT hr;
+
+    TRACE("iface %p, stream %p, clear_dirty %d.\n", iface, stream, clear_dirty);
+
+    if (!stream) return E_POINTER;
+    EnterCriticalSection(&effect->cs);
+    memcpy(values, effect->params, size);
+    LeaveCriticalSection(&effect->cs);
+    if (SUCCEEDED(hr = IStream_Write(stream, values, size, NULL)) && clear_dirty) effect->dirty = FALSE;
+    return hr;
+}
+
+static HRESULT WINAPI effect_persist_GetSizeMax(IPersistStream *iface, ULARGE_INTEGER *size)
+{
+    struct effect *effect = impl_from_IPersistStream(iface);
+
+    TRACE("iface %p, size %p.\n", iface, size);
+
+    if (!size) return E_POINTER;
+    size->QuadPart = effect->class->param_count * sizeof(union param_value);
+    return S_OK;
+}
+
+static const IPersistStreamVtbl effect_persist_vtbl =
+{
+    effect_persist_QueryInterface,
+    effect_persist_AddRef,
+    effect_persist_Release,
+    effect_persist_GetClassID,
+    effect_persist_IsDirty,
+    effect_persist_Load,
+    effect_persist_Save,
+    effect_persist_GetSizeMax,
+};
+
+static struct effect *impl_from_fx_iface(struct fx_iface *iface)
+{
+    return CONTAINING_RECORD(iface, struct effect, fx_iface);
+}
+
+static HRESULT WINAPI effect_fx_QueryInterface(struct fx_iface *iface, REFIID iid, void **out)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+    return IUnknown_QueryInterface(effect->outer_unk, iid, out);
+}
+
+static ULONG WINAPI effect_fx_AddRef(struct fx_iface *iface)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+    return IUnknown_AddRef(effect->outer_unk);
+}
+
+static ULONG WINAPI effect_fx_Release(struct fx_iface *iface)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+    return IUnknown_Release(effect->outer_unk);
+}
+
+static HRESULT WINAPI effect_fx_SetAllParameters(struct fx_iface *iface, const void *params)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+    HRESULT hr;
+
+    TRACE("effect %p (%s), params %p.\n", effect, effect->class->name, params);
+
+    if (!params) return E_POINTER;
+    if (SUCCEEDED(hr = effect_set_params(effect, params)))
+        effect->preset = DSFX_I3DL2_ENVIRONMENT_PRESET_DEFAULT;
+    return hr;
+}
+
+static HRESULT WINAPI effect_fx_GetAllParameters(struct fx_iface *iface, void *params)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+
+    TRACE("effect %p (%s), params %p.\n", effect, effect->class->name, params);
+
+    if (!params) return E_POINTER;
+    EnterCriticalSection(&effect->cs);
+    memcpy(params, effect->params, effect->class->param_count * sizeof(union param_value));
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
+}
+
+static const DSFXI3DL2Reverb reverb_presets[] =
+{
+    {I3DL2_ENVIRONMENT_PRESET_DEFAULT},
+    {I3DL2_ENVIRONMENT_PRESET_GENERIC},
+    {I3DL2_ENVIRONMENT_PRESET_PADDEDCELL},
+    {I3DL2_ENVIRONMENT_PRESET_ROOM},
+    {I3DL2_ENVIRONMENT_PRESET_BATHROOM},
+    {I3DL2_ENVIRONMENT_PRESET_LIVINGROOM},
+    {I3DL2_ENVIRONMENT_PRESET_STONEROOM},
+    {I3DL2_ENVIRONMENT_PRESET_AUDITORIUM},
+    {I3DL2_ENVIRONMENT_PRESET_CONCERTHALL},
+    {I3DL2_ENVIRONMENT_PRESET_CAVE},
+    {I3DL2_ENVIRONMENT_PRESET_ARENA},
+    {I3DL2_ENVIRONMENT_PRESET_HANGAR},
+    {I3DL2_ENVIRONMENT_PRESET_CARPETEDHALLWAY},
+    {I3DL2_ENVIRONMENT_PRESET_HALLWAY},
+    {I3DL2_ENVIRONMENT_PRESET_STONECORRIDOR},
+    {I3DL2_ENVIRONMENT_PRESET_ALLEY},
+    {I3DL2_ENVIRONMENT_PRESET_FOREST},
+    {I3DL2_ENVIRONMENT_PRESET_CITY},
+    {I3DL2_ENVIRONMENT_PRESET_MOUNTAINS},
+    {I3DL2_ENVIRONMENT_PRESET_QUARRY},
+    {I3DL2_ENVIRONMENT_PRESET_PLAIN},
+    {I3DL2_ENVIRONMENT_PRESET_PARKINGLOT},
+    {I3DL2_ENVIRONMENT_PRESET_SEWERPIPE},
+    {I3DL2_ENVIRONMENT_PRESET_UNDERWATER},
+    {I3DL2_ENVIRONMENT_PRESET_SMALLROOM},
+    {I3DL2_ENVIRONMENT_PRESET_MEDIUMROOM},
+    {I3DL2_ENVIRONMENT_PRESET_LARGEROOM},
+    {I3DL2_ENVIRONMENT_PRESET_MEDIUMHALL},
+    {I3DL2_ENVIRONMENT_PRESET_LARGEHALL},
+    {I3DL2_ENVIRONMENT_PRESET_PLATE},
+};
+
+static HRESULT WINAPI effect_fx_SetPreset(struct fx_iface *iface, DWORD preset)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+    HRESULT hr;
+
+    TRACE("effect %p, preset %lu.\n", effect, preset);
+
+    if (preset >= ARRAY_SIZE(reverb_presets)) return E_INVALIDARG;
+    if (SUCCEEDED(hr = effect_set_params(effect, (const union param_value *)&reverb_presets[preset])))
+        effect->preset = preset;
+    return hr;
+}
+
+/* The preset of the last SetPreset(); parameters set one by one since then make it the default one. */
+static HRESULT WINAPI effect_fx_GetPreset(struct fx_iface *iface, DWORD *preset)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+
+    TRACE("effect %p, preset %p.\n", effect, preset);
+
+    if (!preset) return E_POINTER;
+    *preset = effect->preset;
+    return S_OK;
+}
+
+static HRESULT WINAPI effect_fx_SetQuality(struct fx_iface *iface, LONG quality)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+
+    TRACE("effect %p, quality %ld.\n", effect, quality);
+
+    if (quality < DSFX_I3DL2REVERB_QUALITY_MIN || quality > DSFX_I3DL2REVERB_QUALITY_MAX) return E_INVALIDARG;
+    effect->quality = quality;
+    return S_OK;
+}
+
+static HRESULT WINAPI effect_fx_GetQuality(struct fx_iface *iface, LONG *quality)
+{
+    struct effect *effect = impl_from_fx_iface(iface);
+
+    TRACE("effect %p, quality %p.\n", effect, quality);
+
+    if (!quality) return E_POINTER;
+    *quality = effect->quality;
+    return S_OK;
+}
+
+static const struct fx_vtbl effect_fx_vtbl =
+{
+    effect_fx_QueryInterface,
+    effect_fx_AddRef,
+    effect_fx_Release,
+    effect_fx_SetAllParameters,
+    effect_fx_GetAllParameters,
+    effect_fx_SetPreset,
+    effect_fx_GetPreset,
+    effect_fx_SetQuality,
+    effect_fx_GetQuality,
+};
+
+static HRESULT effect_create(const struct effect_class *class, IUnknown *outer, IUnknown **out)
+{
+    struct effect *effect;
+    UINT i;
+
+    if (!(effect = calloc(1, sizeof(*effect))))
+        return E_OUTOFMEMORY;
+    if (!(effect->state = calloc(1, class->state_size)))
+    {
+        free(effect);
+        return E_OUTOFMEMORY;
+    }
+
+    effect->class = class;
     effect->outer_unk = outer ? outer : &effect->IUnknown_inner;
     effect->refcount = 1;
     effect->IUnknown_inner.lpVtbl = &effect_inner_vtbl;
@@ -587,950 +1477,734 @@ static void effect_init(struct effect *effect, IUnknown *outer, const struct eff
     effect->IMediaObjectInPlace_iface.lpVtbl = &effect_inplace_vtbl;
     effect->IMediaParams_iface.lpVtbl = &effect_media_params_vtbl;
     effect->IMediaParamInfo_iface.lpVtbl = &effect_media_param_info_vtbl;
+    effect->IPersistStream_iface.lpVtbl = &effect_persist_vtbl;
+    effect->fx_iface.lpVtbl = &effect_fx_vtbl;
 
     InitializeCriticalSectionEx(&effect->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
     effect->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": effect.cs");
 
-    effect->ops = ops;
-}
+    for (i = 0; i < class->param_count; i++)
+    {
+        if (class->params[i].type == MPT_FLOAT) effect->params[i].f = class->params[i].def;
+        else effect->params[i].l = (LONG)class->params[i].def;
+    }
+    effect->quality = DSFX_I3DL2REVERB_QUALITY_DEFAULT;
+    effect->quiet = ~0u;
 
-struct eq
-{
-    struct effect effect;
-    IDirectSoundFXParamEq IDirectSoundFXParamEq_iface;
-    DSFXParamEq params;
-};
-
-static struct eq *impl_from_IDirectSoundFXParamEq(IDirectSoundFXParamEq *iface)
-{
-    return CONTAINING_RECORD(iface, struct eq, IDirectSoundFXParamEq_iface);
-}
-
-static HRESULT WINAPI eq_params_QueryInterface(IDirectSoundFXParamEq *iface, REFIID iid, void **out)
-{
-    struct eq *effect = impl_from_IDirectSoundFXParamEq(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI eq_params_AddRef(IDirectSoundFXParamEq *iface)
-{
-    struct eq *effect = impl_from_IDirectSoundFXParamEq(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI eq_params_Release(IDirectSoundFXParamEq *iface)
-{
-    struct eq *effect = impl_from_IDirectSoundFXParamEq(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI eq_params_SetAllParameters(IDirectSoundFXParamEq *iface, const DSFXParamEq *params)
-{
-    struct eq *effect = impl_from_IDirectSoundFXParamEq(iface);
-
-    TRACE("effect %p, params %p.\n", effect, params);
-
-    EnterCriticalSection(&effect->effect.cs);
-    effect->params = *params;
-    LeaveCriticalSection(&effect->effect.cs);
+    TRACE("Created %s effect %p.\n", class->name, effect);
+    *out = &effect->IUnknown_inner;
     return S_OK;
 }
 
-static HRESULT WINAPI eq_params_GetAllParameters(IDirectSoundFXParamEq *iface, DSFXParamEq *params)
+/* Gargle: the amplitude follows a wave of the set rate, a triangle from 0 up to 1 and down again or a square
+ * of 1 and 0. */
+
+struct gargle_state
 {
-    struct eq *effect = impl_from_IDirectSoundFXParamEq(iface);
-
-    TRACE("effect %p, params %p.\n", effect, params);
-
-    EnterCriticalSection(&effect->effect.cs);
-    *params = effect->params;
-    LeaveCriticalSection(&effect->effect.cs);
-    return S_OK;
-}
-
-static const IDirectSoundFXParamEqVtbl eq_params_vtbl =
-{
-    eq_params_QueryInterface,
-    eq_params_AddRef,
-    eq_params_Release,
-    eq_params_SetAllParameters,
-    eq_params_GetAllParameters,
+    UINT period, half;
+    BOOL square;
+    UINT counter;
 };
 
-static struct eq *impl_eq_from_effect(struct effect *iface)
+static const struct param_desc gargle_params[] =
 {
-    return CONTAINING_RECORD(iface, struct eq, effect);
-}
-
-static void *eq_query_interface(struct effect *iface, REFIID iid)
-{
-    struct eq *effect = impl_eq_from_effect(iface);
-
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXParamEq))
-        return &effect->IDirectSoundFXParamEq_iface;
-    return NULL;
-}
-
-static void eq_destroy(struct effect *iface)
-{
-    struct eq *effect = impl_eq_from_effect(iface);
-
-    free(effect);
-}
-
-static const struct effect_ops eq_ops =
-{
-    .destroy = eq_destroy,
-    .query_interface = eq_query_interface,
+    {L"Rate", L"Hz", MPT_INT, DSFXGARGLE_RATEHZ_MIN, DSFXGARGLE_RATEHZ_MAX, 20},
+    {L"WaveShape", L"", MPT_ENUM, DSFXGARGLE_WAVE_TRIANGLE, DSFXGARGLE_WAVE_SQUARE, DSFXGARGLE_WAVE_TRIANGLE},
 };
 
-static HRESULT eq_create(IUnknown *outer, IUnknown **out)
+static void gargle_update(struct effect *effect)
 {
-    struct eq *object;
+    struct gargle_state *s = effect->state;
 
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &eq_ops);
-    object->IDirectSoundFXParamEq_iface.lpVtbl = &eq_params_vtbl;
-
-    object->params.fCenter = 8000.0f;
-    object->params.fBandwidth = 12.0f;
-    object->params.fGain = 0.0f;
-
-    TRACE("Created equalizer effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
+    s->period = max(effect->rate / effect->params[0].l, 2);
+    s->half = s->period / 2;
+    s->square = effect->params[1].l == DSFXGARGLE_WAVE_SQUARE;
+    if (s->counter >= s->period) s->counter = 0;
 }
 
-struct reverb
+static void gargle_process(struct effect *effect, float *frames, UINT count)
 {
-    struct effect effect;
-    IDirectSoundFXI3DL2Reverb IDirectSoundFXI3DL2Reverb_iface;
-    DSFXI3DL2Reverb params;
+    struct gargle_state *s = effect->state;
+    UINT channels = effect->channels, i, c;
+    float gain;
+
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        if (s->square) gain = s->counter < s->half ? 1.0f : 0.0f;
+        else if (s->counter < s->half) gain = (float)s->counter / s->half;
+        else gain = (float)(s->period - s->counter) / (s->period - s->half);
+        for (c = 0; c < channels; c++) frames[c] *= gain;
+        if (++s->counter >= s->period) s->counter = 0;
+    }
+}
+
+static const struct effect_class gargle_class =
+{
+    &GUID_DSFX_STANDARD_GARGLE, &IID_IDirectSoundFXGargle, "gargle",
+    ARRAY_SIZE(gargle_params), gargle_params, sizeof(struct gargle_state),
+    .update = gargle_update, .process = gargle_process,
 };
 
-static struct reverb *impl_from_IDirectSoundFXI3DL2Reverb(IDirectSoundFXI3DL2Reverb *iface)
+/* Echo: a delay line for each channel, whose output is fed back into it and mixed with the input; with the pan
+ * delay each echo comes from the other channel's line. The input goes in with the gain that keeps the power in
+ * the line the same at every feedback. */
+
+struct echo_state
 {
-    return CONTAINING_RECORD(iface, struct reverb, IDirectSoundFXI3DL2Reverb_iface);
-}
-
-static HRESULT WINAPI reverb_params_QueryInterface(IDirectSoundFXI3DL2Reverb *iface, REFIID iid, void **out)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI reverb_params_AddRef(IDirectSoundFXI3DL2Reverb *iface)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI reverb_params_Release(IDirectSoundFXI3DL2Reverb *iface)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI reverb_params_SetAllParameters(IDirectSoundFXI3DL2Reverb *iface, const DSFXI3DL2Reverb *params)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-
-    TRACE("effect %p, params %p.\n", effect, params);
-
-    EnterCriticalSection(&effect->effect.cs);
-    effect->params = *params;
-    LeaveCriticalSection(&effect->effect.cs);
-    return S_OK;
-}
-
-static HRESULT WINAPI reverb_params_GetAllParameters(IDirectSoundFXI3DL2Reverb *iface, DSFXI3DL2Reverb *params)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-
-    TRACE("effect %p, params %p.\n", effect, params);
-
-    EnterCriticalSection(&effect->effect.cs);
-    *params = effect->params;
-    LeaveCriticalSection(&effect->effect.cs);
-    return S_OK;
-}
-
-static HRESULT WINAPI reverb_params_SetPreset(IDirectSoundFXI3DL2Reverb *iface, DWORD preset)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-
-    FIXME("effect %p, preset %lu, stub!\n", effect, preset);
-
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI reverb_params_GetPreset(IDirectSoundFXI3DL2Reverb *iface, DWORD *preset)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-
-    FIXME("effect %p, preset %p, stub!\n", effect, preset);
-
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI reverb_params_SetQuality(IDirectSoundFXI3DL2Reverb *iface, LONG quality)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-
-    FIXME("effect %p, quality %lu, stub!\n", effect, quality);
-
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI reverb_params_GetQuality(IDirectSoundFXI3DL2Reverb *iface, LONG *quality)
-{
-    struct reverb *effect = impl_from_IDirectSoundFXI3DL2Reverb(iface);
-
-    FIXME("effect %p, quality %p, stub!\n", effect, quality);
-
-    return E_NOTIMPL;
-}
-
-static const IDirectSoundFXI3DL2ReverbVtbl reverb_params_vtbl =
-{
-    reverb_params_QueryInterface,
-    reverb_params_AddRef,
-    reverb_params_Release,
-    reverb_params_SetAllParameters,
-    reverb_params_GetAllParameters,
-    reverb_params_SetPreset,
-    reverb_params_GetPreset,
-    reverb_params_SetQuality,
-    reverb_params_GetQuality,
+    UINT delay[2];
+    float feedback, input_gain, wet;
+    BOOL swap;
 };
 
-static struct reverb *impl_reverb_from_effect(struct effect *iface)
+static const struct param_desc echo_params[] =
 {
-    return CONTAINING_RECORD(iface, struct reverb, effect);
-}
-
-static void *reverb_query_interface(struct effect *iface, REFIID iid)
-{
-    struct reverb *effect = impl_reverb_from_effect(iface);
-
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXI3DL2Reverb))
-        return &effect->IDirectSoundFXI3DL2Reverb_iface;
-    return NULL;
-}
-
-static void reverb_destroy(struct effect *iface)
-{
-    struct reverb *effect = impl_reverb_from_effect(iface);
-
-    free(effect);
-}
-
-static const struct effect_ops reverb_ops =
-{
-    .destroy = reverb_destroy,
-    .query_interface = reverb_query_interface,
+    {L"WetDryMix", L"%", MPT_FLOAT, DSFXECHO_WETDRYMIX_MIN, DSFXECHO_WETDRYMIX_MAX, 50.0f},
+    {L"Feedback", L"%", MPT_FLOAT, DSFXECHO_FEEDBACK_MIN, DSFXECHO_FEEDBACK_MAX, 50.0f},
+    {L"LeftDelay", L"ms", MPT_FLOAT, DSFXECHO_LEFTDELAY_MIN, DSFXECHO_LEFTDELAY_MAX, 500.0f},
+    {L"RightDelay", L"ms", MPT_FLOAT, DSFXECHO_RIGHTDELAY_MIN, DSFXECHO_RIGHTDELAY_MAX, 500.0f},
+    {L"PanDelay", L"", MPT_BOOL, DSFXECHO_PANDELAY_MIN, DSFXECHO_PANDELAY_MAX, 0},
 };
 
-static HRESULT reverb_create(IUnknown *outer, IUnknown **out)
+static BOOL echo_prepare(struct effect *effect)
 {
-    struct reverb *object;
+    UINT c;
 
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &reverb_ops);
-    object->IDirectSoundFXI3DL2Reverb_iface.lpVtbl = &reverb_params_vtbl;
-
-    object->params.lRoom                = DSFX_I3DL2REVERB_ROOM_DEFAULT;
-    object->params.lRoomHF              = DSFX_I3DL2REVERB_ROOMHF_DEFAULT;
-    object->params.flRoomRolloffFactor  = DSFX_I3DL2REVERB_ROOMROLLOFFFACTOR_DEFAULT;
-    object->params.flDecayTime          = DSFX_I3DL2REVERB_DECAYTIME_DEFAULT;
-    object->params.flDecayHFRatio       = DSFX_I3DL2REVERB_DECAYHFRATIO_DEFAULT;
-    object->params.lReflections         = DSFX_I3DL2REVERB_REFLECTIONS_DEFAULT;
-    object->params.flReflectionsDelay   = DSFX_I3DL2REVERB_REFLECTIONSDELAY_DEFAULT;
-    object->params.lReverb              = DSFX_I3DL2REVERB_REVERB_DEFAULT;
-    object->params.flReverbDelay        = DSFX_I3DL2REVERB_REVERBDELAY_DEFAULT;
-    object->params.flDiffusion          = DSFX_I3DL2REVERB_DIFFUSION_DEFAULT;
-    object->params.flDensity            = DSFX_I3DL2REVERB_DENSITY_DEFAULT;
-    object->params.flHFReference        = DSFX_I3DL2REVERB_HFREFERENCE_DEFAULT;
-
-    TRACE("Created I3DL2 reverb effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
+    for (c = 0; c < effect->channels; c++)
+        if (!line_alloc(&effect->lines[c], effect->rate * 2 + 2)) return FALSE;
+    return TRUE;
 }
 
-struct waves_reverb
+static void echo_update(struct effect *effect)
 {
-    struct effect effect;
-    IDirectSoundFXWavesReverb IDirectSoundFXWavesReverb_iface;
+    struct echo_state *s = effect->state;
+    UINT c;
+
+    s->wet = effect->params[0].f / 100.0f;
+    s->feedback = effect->params[1].f / 100.0f;
+    s->input_gain = sqrtf(1.0f - s->feedback * s->feedback);
+    for (c = 0; c < 2; c++)
+        s->delay[c] = min(max((UINT)(effect->params[2 + c].f * effect->rate / 1000.0f), 1), effect->rate * 2);
+    s->swap = effect->params[4].l && effect->channels == 2;
+}
+
+static void echo_process(struct effect *effect, float *frames, UINT count)
+{
+    struct echo_state *s = effect->state;
+    UINT channels = effect->channels, i, c, from;
+    float delayed[2];
+
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        for (c = 0; c < channels; c++)
+        {
+            from = s->swap ? 1 - c : c;
+            delayed[c] = line_read(&effect->lines[from], s->delay[from]);
+        }
+        for (c = 0; c < channels; c++)
+        {
+            line_write(&effect->lines[c], snap(frames[c] * s->input_gain + delayed[c] * s->feedback));
+            frames[c] = frames[c] * (1.0f - s->wet) + delayed[c] * s->wet;
+        }
+    }
+}
+
+static const struct effect_class echo_class =
+{
+    &GUID_DSFX_STANDARD_ECHO, &IID_IDirectSoundFXEcho, "echo",
+    ARRAY_SIZE(echo_params), echo_params, sizeof(struct echo_state),
+    .prepare = echo_prepare, .update = echo_update, .process = echo_process, .tail_lines = 2,
 };
 
-static struct waves_reverb *impl_from_IDirectSoundFXWavesReverb(IDirectSoundFXWavesReverb *iface)
+/* Chorus and flanger: the input is mixed with a copy whose delay a low-frequency oscillator moves around the
+ * set delay, by the depth's share of half of it each way; the right channel's oscillator is ahead of the left
+ * one's by the phase. The chorus delays the two channels' sum in one line, the flanger each channel in its
+ * own. */
+
+struct chorus_state
 {
-    return CONTAINING_RECORD(iface, struct waves_reverb, IDirectSoundFXWavesReverb_iface);
-}
-
-static HRESULT WINAPI waves_reverb_params_QueryInterface(IDirectSoundFXWavesReverb *iface, REFIID iid, void **out)
-{
-    struct waves_reverb *effect = impl_from_IDirectSoundFXWavesReverb(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI waves_reverb_params_AddRef(IDirectSoundFXWavesReverb *iface)
-{
-    struct waves_reverb *effect = impl_from_IDirectSoundFXWavesReverb(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI waves_reverb_params_Release(IDirectSoundFXWavesReverb *iface)
-{
-    struct waves_reverb *effect = impl_from_IDirectSoundFXWavesReverb(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI waves_reverb_params_SetAllParameters(IDirectSoundFXWavesReverb *iface, const DSFXWavesReverb *params)
-{
-    struct waves_reverb *effect = impl_from_IDirectSoundFXWavesReverb(iface);
-
-    FIXME("effect %p, params %p, stub!\n", effect, params);
-
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI waves_reverb_params_GetAllParameters(IDirectSoundFXWavesReverb *iface, DSFXWavesReverb *params)
-{
-    struct waves_reverb *effect = impl_from_IDirectSoundFXWavesReverb(iface);
-
-    FIXME("effect %p, params %p, stub!\n", effect, params);
-
-    return E_NOTIMPL;
-}
-
-static const IDirectSoundFXWavesReverbVtbl waves_reverb_params_vtbl =
-{
-    waves_reverb_params_QueryInterface,
-    waves_reverb_params_AddRef,
-    waves_reverb_params_Release,
-    waves_reverb_params_SetAllParameters,
-    waves_reverb_params_GetAllParameters,
+    float step, center, swing, feedback, wet, offset;
+    BOOL sine;
+    float phase;
 };
 
-static struct waves_reverb *impl_waves_reverb_from_effect(struct effect *iface)
+static const struct param_desc chorus_params[] =
 {
-    return CONTAINING_RECORD(iface, struct waves_reverb, effect);
-}
-
-static void *waves_reverb_query_interface(struct effect *iface, REFIID iid)
-{
-    struct waves_reverb *effect = impl_waves_reverb_from_effect(iface);
-
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXWavesReverb))
-        return &effect->IDirectSoundFXWavesReverb_iface;
-    return NULL;
-}
-
-static void waves_reverb_destroy(struct effect *iface)
-{
-    struct waves_reverb *effect = impl_waves_reverb_from_effect(iface);
-
-    free(effect);
-}
-
-static const struct effect_ops waves_reverb_ops =
-{
-    .destroy = waves_reverb_destroy,
-    .query_interface = waves_reverb_query_interface,
+    {L"WetDryMix", L"%", MPT_FLOAT, DSFXCHORUS_WETDRYMIX_MIN, DSFXCHORUS_WETDRYMIX_MAX, 50.0f},
+    {L"Depth", L"%", MPT_FLOAT, DSFXCHORUS_DEPTH_MIN, DSFXCHORUS_DEPTH_MAX, 10.0f},
+    {L"Feedback", L"%", MPT_FLOAT, DSFXCHORUS_FEEDBACK_MIN, DSFXCHORUS_FEEDBACK_MAX, 25.0f},
+    {L"Frequency", L"Hz", MPT_FLOAT, DSFXCHORUS_FREQUENCY_MIN, DSFXCHORUS_FREQUENCY_MAX, 1.1f},
+    {L"WaveShape", L"", MPT_ENUM, DSFXCHORUS_WAVE_TRIANGLE, DSFXCHORUS_WAVE_SIN, DSFXCHORUS_WAVE_SIN},
+    {L"Delay", L"ms", MPT_FLOAT, DSFXCHORUS_DELAY_MIN, DSFXCHORUS_DELAY_MAX, 16.0f},
+    {L"Phase", L"", MPT_ENUM, DSFXCHORUS_PHASE_MIN, DSFXCHORUS_PHASE_MAX, DSFXCHORUS_PHASE_90},
 };
 
-static HRESULT waves_reverb_create(IUnknown *outer, IUnknown **out)
+static const struct param_desc flanger_params[] =
 {
-    struct waves_reverb *object;
-
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &waves_reverb_ops);
-    object->IDirectSoundFXWavesReverb_iface.lpVtbl = &waves_reverb_params_vtbl;
-
-    TRACE("Created waves reverb effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
-
-struct dmo_echofx
-{
-    struct effect effect;
-    IDirectSoundFXEcho  IDirectSoundFXEcho_iface;
+    {L"WetDryMix", L"%", MPT_FLOAT, DSFXFLANGER_WETDRYMIX_MIN, DSFXFLANGER_WETDRYMIX_MAX, 50.0f},
+    {L"Depth", L"%", MPT_FLOAT, DSFXFLANGER_DEPTH_MIN, DSFXFLANGER_DEPTH_MAX, 100.0f},
+    {L"Feedback", L"%", MPT_FLOAT, DSFXFLANGER_FEEDBACK_MIN, DSFXFLANGER_FEEDBACK_MAX, -50.0f},
+    {L"Frequency", L"Hz", MPT_FLOAT, DSFXFLANGER_FREQUENCY_MIN, DSFXFLANGER_FREQUENCY_MAX, 0.25f},
+    {L"WaveShape", L"", MPT_ENUM, DSFXFLANGER_WAVE_TRIANGLE, DSFXFLANGER_WAVE_SIN, DSFXFLANGER_WAVE_SIN},
+    {L"Delay", L"ms", MPT_FLOAT, DSFXFLANGER_DELAY_MIN, DSFXFLANGER_DELAY_MAX, 2.0f},
+    {L"Phase", L"", MPT_ENUM, DSFXFLANGER_PHASE_MIN, DSFXFLANGER_PHASE_MAX, DSFXFLANGER_PHASE_ZERO},
 };
 
-static inline struct dmo_echofx *impl_from_IDirectSoundFXEcho(IDirectSoundFXEcho *iface)
+static const struct effect_class chorus_class, flanger_class;
+
+static BOOL chorus_prepare(struct effect *effect)
 {
-    return CONTAINING_RECORD(iface, struct dmo_echofx, IDirectSoundFXEcho_iface);
+    BOOL flanger = effect->class == &flanger_class;
+    /* the longest delay of the class and its whole swing */
+    UINT size = (UINT)((flanger ? DSFXFLANGER_DELAY_MAX : DSFXCHORUS_DELAY_MAX) * 1.5f * effect->rate / 1000.0f) + 4;
+    UINT c;
+
+    for (c = 0; c < (flanger ? effect->channels : 1); c++)
+        if (!line_alloc(&effect->lines[c], size)) return FALSE;
+    return TRUE;
 }
 
-static HRESULT WINAPI echofx_QueryInterface(IDirectSoundFXEcho *iface, REFIID iid, void **out)
+static void chorus_update(struct effect *effect)
 {
-    struct dmo_echofx *effect = impl_from_IDirectSoundFXEcho(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
+    struct chorus_state *s = effect->state;
+
+    s->wet = effect->params[0].f / 100.0f;
+    s->feedback = effect->params[2].f / 100.0f;
+    s->step = effect->params[3].f / effect->rate;
+    s->sine = effect->params[4].l == DSFXCHORUS_WAVE_SIN;
+    s->center = effect->params[5].f * effect->rate / 1000.0f;
+    s->swing = s->center * effect->params[1].f / 100.0f / 2.0f;
+    s->offset = (effect->params[6].l - DSFXCHORUS_PHASE_ZERO) * 0.25f;
 }
 
-static ULONG WINAPI echofx_AddRef(IDirectSoundFXEcho *iface)
+static inline float chorus_wave(const struct chorus_state *s, float phase)
 {
-    struct dmo_echofx *effect = impl_from_IDirectSoundFXEcho(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
+    phase -= floorf(phase);
+    if (s->sine) return sinf(2.0f * (float)PI * phase);
+    if (phase < 0.25f) return 4.0f * phase;
+    if (phase < 0.75f) return 2.0f - 4.0f * phase;
+    return 4.0f * phase - 4.0f;
 }
 
-static ULONG WINAPI echofx_Release(IDirectSoundFXEcho *iface)
+static void chorus_process(struct effect *effect, float *frames, UINT count)
 {
-    struct dmo_echofx *effect = impl_from_IDirectSoundFXEcho(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
+    BOOL flanger = effect->class == &flanger_class;
+    struct chorus_state *s = effect->state;
+    UINT channels = effect->channels, i, c;
+    float delay, tap[2], sum;
+
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        for (c = 0; c < channels; c++)
+        {
+            delay = s->center + s->swing * chorus_wave(s, s->phase + (c ? s->offset : 0.0f));
+            tap[c] = line_read_frac(&effect->lines[flanger ? c : 0], max(delay, 1.0f));
+        }
+        if (flanger)
+        {
+            for (c = 0; c < channels; c++)
+                line_write(&effect->lines[c], snap(frames[c] + tap[c] * s->feedback));
+        }
+        else
+        {
+            sum = channels == 2 ? (frames[0] + frames[1]) * 0.5f : frames[0];
+            line_write(&effect->lines[0], snap(sum + tap[0] * s->feedback));
+        }
+        for (c = 0; c < channels; c++)
+            frames[c] = frames[c] * (1.0f - s->wet) + tap[c] * s->wet;
+
+        s->phase += s->step;
+        if (s->phase >= 1.0f) s->phase -= 1.0f;
+    }
 }
 
-static HRESULT WINAPI echofx_SetAllParameters(IDirectSoundFXEcho *iface, const DSFXEcho *echo)
+static const struct effect_class chorus_class =
 {
-    struct dmo_echofx *effect = impl_from_IDirectSoundFXEcho(iface);
-    FIXME("(%p) %p\n", effect, echo);
-
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI echofx_GetAllParameters(IDirectSoundFXEcho *iface, DSFXEcho *echo)
-{
-    struct dmo_echofx *effect = impl_from_IDirectSoundFXEcho(iface);
-    FIXME("(%p) %p\n", effect, echo);
-
-    return E_NOTIMPL;
-}
-
-static const struct IDirectSoundFXEchoVtbl echofx_vtbl =
-{
-    echofx_QueryInterface,
-    echofx_AddRef,
-    echofx_Release,
-    echofx_SetAllParameters,
-    echofx_GetAllParameters
+    &GUID_DSFX_STANDARD_CHORUS, &IID_IDirectSoundFXChorus, "chorus",
+    ARRAY_SIZE(chorus_params), chorus_params, sizeof(struct chorus_state),
+    .prepare = chorus_prepare, .update = chorus_update, .process = chorus_process, .tail_lines = 1,
 };
 
-static struct dmo_echofx *impl_echo_from_effect(struct effect *iface)
+static const struct effect_class flanger_class =
 {
-    return CONTAINING_RECORD(iface, struct dmo_echofx, effect);
-}
-
-static void *echo_query_interface(struct effect *iface, REFIID iid)
-{
-    struct dmo_echofx *effect = impl_echo_from_effect(iface);
-
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXEcho))
-        return &effect->IDirectSoundFXEcho_iface;
-    return NULL;
-}
-
-static void echo_destroy(struct effect *iface)
-{
-    struct dmo_echofx *effect = impl_echo_from_effect(iface);
-
-    free(effect);
-}
-
-static const struct effect_ops echo_ops =
-{
-    .destroy = echo_destroy,
-    .query_interface = echo_query_interface,
+    &GUID_DSFX_STANDARD_FLANGER, &IID_IDirectSoundFXFlanger, "flanger",
+    ARRAY_SIZE(flanger_params), flanger_params, sizeof(struct chorus_state),
+    .prepare = chorus_prepare, .update = chorus_update, .process = chorus_process, .tail_lines = 2,
 };
 
-static HRESULT echo_create(IUnknown *outer, IUnknown **out)
+/* Compressor: the level of the input (the louder channel) above the threshold, in decibels, is followed with
+ * the attack and release times; the input, delayed by the predelay, is turned down by that level's share that
+ * the ratio takes away, and up by the gain. */
+
+struct compressor_state
 {
-    struct dmo_echofx *object;
-
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &echo_ops);
-    object->IDirectSoundFXEcho_iface.lpVtbl = &echofx_vtbl;
-
-    TRACE("Created echo effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
-
-struct dmo_compressorfx
-{
-    struct effect effect;
-    IDirectSoundFXCompressor IDirectSoundFXCompressor_iface;
+    float attack, release, threshold, slope, gain;
+    UINT delay;
+    float over;
 };
 
-static inline struct dmo_compressorfx *impl_from_IDirectSoundFXCompressor(IDirectSoundFXCompressor *iface)
+static const struct param_desc compressor_params[] =
 {
-    return CONTAINING_RECORD(iface, struct dmo_compressorfx, IDirectSoundFXCompressor_iface);
-}
-
-static HRESULT WINAPI compressorfx_QueryInterface(IDirectSoundFXCompressor *iface, REFIID iid, void **out)
-{
-    struct dmo_compressorfx *effect = impl_from_IDirectSoundFXCompressor(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI compressorfx_AddRef(IDirectSoundFXCompressor *iface)
-{
-    struct dmo_compressorfx *effect = impl_from_IDirectSoundFXCompressor(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI compressorfx_Release(IDirectSoundFXCompressor *iface)
-{
-    struct dmo_compressorfx *effect = impl_from_IDirectSoundFXCompressor(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI compressorfx_SetAllParameters(IDirectSoundFXCompressor *iface, const DSFXCompressor *compressor)
-{
-    struct dmo_compressorfx *This = impl_from_IDirectSoundFXCompressor(iface);
-    FIXME("(%p) %p\n", This, compressor);
-
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI compressorfx_GetAllParameters(IDirectSoundFXCompressor *iface, DSFXCompressor *compressor)
-{
-    struct dmo_compressorfx *This = impl_from_IDirectSoundFXCompressor(iface);
-    FIXME("(%p) %p\n", This, compressor);
-
-    return E_NOTIMPL;
-}
-
-static const struct IDirectSoundFXCompressorVtbl compressor_vtbl =
-{
-    compressorfx_QueryInterface,
-    compressorfx_AddRef,
-    compressorfx_Release,
-    compressorfx_SetAllParameters,
-    compressorfx_GetAllParameters
+    {L"Gain", L"dB", MPT_FLOAT, DSFXCOMPRESSOR_GAIN_MIN, DSFXCOMPRESSOR_GAIN_MAX, 0.0f},
+    {L"Attack", L"ms", MPT_FLOAT, DSFXCOMPRESSOR_ATTACK_MIN, DSFXCOMPRESSOR_ATTACK_MAX, 10.0f},
+    {L"Release", L"ms", MPT_FLOAT, DSFXCOMPRESSOR_RELEASE_MIN, DSFXCOMPRESSOR_RELEASE_MAX, 200.0f},
+    {L"Threshold", L"dB", MPT_FLOAT, DSFXCOMPRESSOR_THRESHOLD_MIN, DSFXCOMPRESSOR_THRESHOLD_MAX, -20.0f},
+    {L"Ratio", L":1", MPT_FLOAT, DSFXCOMPRESSOR_RATIO_MIN, DSFXCOMPRESSOR_RATIO_MAX, 3.0f},
+    {L"Predelay", L"ms", MPT_FLOAT, DSFXCOMPRESSOR_PREDELAY_MIN, DSFXCOMPRESSOR_PREDELAY_MAX, 4.0f},
 };
 
-static struct dmo_compressorfx *impl_compressor_from_effect(struct effect *iface)
+static BOOL compressor_prepare(struct effect *effect)
 {
-    return CONTAINING_RECORD(iface, struct dmo_compressorfx, effect);
+    UINT c;
+
+    for (c = 0; c < effect->channels; c++)
+        if (!line_alloc(&effect->lines[c], (UINT)(DSFXCOMPRESSOR_PREDELAY_MAX * effect->rate / 1000.0f) + 4))
+            return FALSE;
+    return TRUE;
 }
 
-static void *compressor_query_interface(struct effect *iface, REFIID iid)
+static void compressor_update(struct effect *effect)
 {
-    struct dmo_compressorfx *effect = impl_compressor_from_effect(iface);
+    struct compressor_state *s = effect->state;
 
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXCompressor))
-        return &effect->IDirectSoundFXCompressor_iface;
-    return NULL;
+    s->gain = effect->params[0].f;
+    /* nine tenths of the way in the set time */
+    s->attack = powf(10.0f, -1.0f / (effect->params[1].f * effect->rate / 1000.0f));
+    s->release = powf(10.0f, -1.0f / (effect->params[2].f * effect->rate / 1000.0f));
+    s->threshold = effect->params[3].f;
+    s->slope = 1.0f - 1.0f / effect->params[4].f;
+    s->delay = lrintf(effect->params[5].f * effect->rate / 1000.0f);
 }
 
-static void compressor_destroy(struct effect *iface)
+static void compressor_process(struct effect *effect, float *frames, UINT count)
 {
-    struct dmo_compressorfx *effect = impl_compressor_from_effect(iface);
+    struct compressor_state *s = effect->state;
+    UINT channels = effect->channels, i, c;
+    float level, target, gain;
 
-    free(effect);
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        level = fabsf(frames[0]);
+        if (channels == 2) level = max(level, fabsf(frames[1]));
+        target = level > 1e-6f ? 20.0f * log10f(level) - s->threshold : 0.0f;
+        if (target < 0.0f) target = 0.0f;
+        s->over = target + (s->over - target) * (target > s->over ? s->attack : s->release);
+        if (s->over < 1e-4f && !target) s->over = 0.0f;
+        gain = db_to_gain(s->gain - s->over * s->slope);
+
+        for (c = 0; c < channels; c++)
+        {
+            line_write(&effect->lines[c], frames[c]);
+            frames[c] = line_read(&effect->lines[c], s->delay + 1) * gain;
+        }
+    }
 }
 
-static const struct effect_ops compressor_ops =
+static const struct effect_class compressor_class =
 {
-    .destroy = compressor_destroy,
-    .query_interface = compressor_query_interface,
+    &GUID_DSFX_STANDARD_COMPRESSOR, &IID_IDirectSoundFXCompressor, "compressor",
+    ARRAY_SIZE(compressor_params), compressor_params, sizeof(struct compressor_state),
+    .prepare = compressor_prepare, .update = compressor_update, .process = compressor_process, .tail_lines = 2,
 };
 
-static HRESULT compressor_create(IUnknown *outer, IUnknown **out)
+/* Distortion: a lowpass at the set cutoff, a logarithmic curve that the edge makes steeper (odd, 0 to 0 and
+ * full scale to pi / 4: the level at which a square wave's fundamental is at full scale), a bandpass of the set
+ * centre and width around what the curve made, and the gain. */
+
+struct distortion_state
 {
-    struct dmo_compressorfx *object;
-
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &compressor_ops);
-    object->IDirectSoundFXCompressor_iface.lpVtbl = &compressor_vtbl;
-
-    TRACE("Created compressor effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
-
-struct dmochorusfx
-{
-    struct effect effect;
-    IDirectSoundFXChorus IDirectSoundFXChorus_iface;
+    float lowpass, drive, norm, gain;
+    struct biquad post;
+    float lowpass_state[2];
+    struct biquad_state post_state[2];
 };
 
-static inline struct dmochorusfx *impl_from_IDirectSoundFXChorus(IDirectSoundFXChorus *iface)
+static const struct param_desc distortion_params[] =
 {
-    return CONTAINING_RECORD(iface, struct dmochorusfx, IDirectSoundFXChorus_iface);
-}
-
-static HRESULT WINAPI chorusfx_QueryInterface(IDirectSoundFXChorus *iface, REFIID iid, void **out)
-{
-    struct dmochorusfx *effect = impl_from_IDirectSoundFXChorus(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI chorusfx_AddRef(IDirectSoundFXChorus *iface)
-{
-    struct dmochorusfx *effect = impl_from_IDirectSoundFXChorus(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI chorusfx_Release(IDirectSoundFXChorus *iface)
-{
-    struct dmochorusfx *effect = impl_from_IDirectSoundFXChorus(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI chorusfx_SetAllParameters(IDirectSoundFXChorus *iface, const DSFXChorus *compressor)
-{
-    struct dmochorusfx *This = impl_from_IDirectSoundFXChorus(iface);
-    FIXME("(%p) %p\n", This, compressor);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI chorusfx_GetAllParameters(IDirectSoundFXChorus *iface, DSFXChorus *compressor)
-{
-    struct dmochorusfx *This = impl_from_IDirectSoundFXChorus(iface);
-    FIXME("(%p) %p\n", This, compressor);
-    return E_NOTIMPL;
-}
-
-static const struct IDirectSoundFXChorusVtbl chorus_vtbl =
-{
-    chorusfx_QueryInterface,
-    chorusfx_AddRef,
-    chorusfx_Release,
-    chorusfx_SetAllParameters,
-    chorusfx_GetAllParameters
+    {L"Gain", L"dB", MPT_FLOAT, DSFXDISTORTION_GAIN_MIN, DSFXDISTORTION_GAIN_MAX, -18.0f},
+    {L"Edge", L"%", MPT_FLOAT, DSFXDISTORTION_EDGE_MIN, DSFXDISTORTION_EDGE_MAX, 15.0f},
+    {L"PostEQCenterFreq", L"Hz", MPT_FLOAT, DSFXDISTORTION_POSTEQCENTERFREQUENCY_MIN,
+            DSFXDISTORTION_POSTEQCENTERFREQUENCY_MAX, 2400.0f},
+    {L"PostEQBandwidth", L"Hz", MPT_FLOAT, DSFXDISTORTION_POSTEQBANDWIDTH_MIN,
+            DSFXDISTORTION_POSTEQBANDWIDTH_MAX, 2400.0f},
+    {L"PreLowpassCutoff", L"Hz", MPT_FLOAT, DSFXDISTORTION_PRELOWPASSCUTOFF_MIN,
+            DSFXDISTORTION_PRELOWPASSCUTOFF_MAX, 8000.0f},
 };
 
-static struct dmochorusfx *implchorus_from_effect(struct effect *iface)
+static void distortion_update(struct effect *effect)
 {
-    return CONTAINING_RECORD(iface, struct dmochorusfx, effect);
+    struct distortion_state *s = effect->state;
+    float limit = effect->rate * 0.45f, center, w, alpha, a0;
+
+    s->gain = db_to_gain(effect->params[0].f);
+    s->drive = powf(2.0f, 1.0f + 14.0f * effect->params[1].f / 100.0f) - 1.0f;
+    s->norm = (float)PI / 4.0f / log1pf(s->drive);
+    s->lowpass = expf(-2.0f * (float)PI * min(effect->params[4].f, limit) / effect->rate);
+
+    center = min(effect->params[2].f, limit);
+    w = 2.0f * (float)PI * center / effect->rate;
+    alpha = sinf(w) * effect->params[3].f / (2.0f * center);
+    a0 = 1.0f + alpha;
+    s->post.b0 = alpha / a0;
+    s->post.b1 = 0.0f;
+    s->post.b2 = -alpha / a0;
+    s->post.a1 = -2.0f * cosf(w) / a0;
+    s->post.a2 = (1.0f - alpha) / a0;
 }
 
-static void *chorus_query_interface(struct effect *iface, REFIID iid)
+static void distortion_process(struct effect *effect, float *frames, UINT count)
 {
-    struct dmochorusfx *effect = implchorus_from_effect(iface);
+    struct distortion_state *s = effect->state;
+    UINT channels = effect->channels, i, c;
+    float v, level;
 
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXChorus))
-        return &effect->IDirectSoundFXChorus_iface;
-    return NULL;
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        for (c = 0; c < channels; c++)
+        {
+            v = s->lowpass_state[c] = snap(frames[c] + (s->lowpass_state[c] - frames[c]) * s->lowpass);
+            level = min(fabsf(v), 1.0f);
+            level = log1pf(s->drive * level) * s->norm;
+            v = biquad_run(&s->post, &s->post_state[c], v < 0.0f ? -level : level);
+            frames[c] = v * s->gain;
+        }
+    }
 }
 
-static void chorus_destroy(struct effect *iface)
+static const struct effect_class distortion_class =
 {
-    struct dmochorusfx *effect = implchorus_from_effect(iface);
-
-    free(effect);
-}
-
-static const struct effect_ops chorus_ops =
-{
-    .destroy = chorus_destroy,
-    .query_interface = chorus_query_interface,
+    &GUID_DSFX_STANDARD_DISTORTION, &IID_IDirectSoundFXDistortion, "distortion",
+    ARRAY_SIZE(distortion_params), distortion_params, sizeof(struct distortion_state),
+    .update = distortion_update, .process = distortion_process, .tail_frames = 4,
 };
 
-static HRESULT chorus_create(IUnknown *outer, IUnknown **out)
+/* Parametric equalizer: one peaking filter with the set gain at the centre and the bandwidth in semitones
+ * between its half-gain points; the centre is at most a third of the sample rate. */
+
+struct eq_state
 {
-    struct dmochorusfx *object;
-
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &chorus_ops);
-    object->IDirectSoundFXChorus_iface.lpVtbl = &chorus_vtbl;
-
-    TRACE("Created chorus effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
-
-struct dmo_flangerfx
-{
-    struct effect effect;
-    IDirectSoundFXFlanger IDirectSoundFXFlanger_iface;
+    struct biquad filter;
+    BOOL flat;
+    struct biquad_state filter_state[2];
 };
 
-static inline struct dmo_flangerfx *impl_from_IDirectSoundFXFlanger(IDirectSoundFXFlanger *iface)
+static const struct param_desc eq_params[] =
 {
-    return CONTAINING_RECORD(iface, struct dmo_flangerfx, IDirectSoundFXFlanger_iface);
-}
-
-static HRESULT WINAPI flangerfx_QueryInterface(IDirectSoundFXFlanger *iface, REFIID iid, void **out)
-{
-    struct dmo_flangerfx *effect = impl_from_IDirectSoundFXFlanger(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI flangerfx_AddRef(IDirectSoundFXFlanger *iface)
-{
-    struct dmo_flangerfx *effect = impl_from_IDirectSoundFXFlanger(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI flangerfx_Release(IDirectSoundFXFlanger *iface)
-{
-    struct dmo_flangerfx *effect = impl_from_IDirectSoundFXFlanger(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI flangerfx_SetAllParameters(IDirectSoundFXFlanger *iface, const DSFXFlanger *flanger)
-{
-    struct dmo_flangerfx *This = impl_from_IDirectSoundFXFlanger(iface);
-    FIXME("(%p) %p\n", This, flanger);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI flangerfx_GetAllParameters(IDirectSoundFXFlanger *iface, DSFXFlanger *flanger)
-{
-    struct dmo_flangerfx *This = impl_from_IDirectSoundFXFlanger(iface);
-    FIXME("(%p) %p\n", This, flanger);
-    return E_NOTIMPL;
-}
-
-static const struct IDirectSoundFXFlangerVtbl flanger_vtbl =
-{
-    flangerfx_QueryInterface,
-    flangerfx_AddRef,
-    flangerfx_Release,
-    flangerfx_SetAllParameters,
-    flangerfx_GetAllParameters
+    {L"Center", L"Hz", MPT_FLOAT, DSFXPARAMEQ_CENTER_MIN, DSFXPARAMEQ_CENTER_MAX, 8000.0f},
+    {L"Bandwidth", L"semitones", MPT_FLOAT, DSFXPARAMEQ_BANDWIDTH_MIN, DSFXPARAMEQ_BANDWIDTH_MAX, 12.0f},
+    {L"Gain", L"dB", MPT_FLOAT, DSFXPARAMEQ_GAIN_MIN, DSFXPARAMEQ_GAIN_MAX, 0.0f},
 };
 
-static struct dmo_flangerfx *impl_flanger_from_effect(struct effect *iface)
+static void eq_update(struct effect *effect)
 {
-    return CONTAINING_RECORD(iface, struct dmo_flangerfx, effect);
+    struct eq_state *s = effect->state;
+    float w = 2.0f * (float)PI * min(effect->params[0].f, effect->rate / 3.0f) / effect->rate;
+    float a = powf(10.0f, effect->params[2].f / 40.0f), sine = sinf(w);
+    float alpha = sine * sinhf(effect->params[1].f * 0.69314718f / 24.0f * w / sine);
+    float a0 = 1.0f + alpha / a;
+
+    s->filter.b0 = (1.0f + alpha * a) / a0;
+    s->filter.b1 = s->filter.a1 = -2.0f * cosf(w) / a0;
+    s->filter.b2 = (1.0f - alpha * a) / a0;
+    s->filter.a2 = (1.0f - alpha / a) / a0;
+    s->flat = effect->params[2].f == 0.0f;
 }
 
-static void *flanger_query_interface(struct effect *iface, REFIID iid)
+static void eq_process(struct effect *effect, float *frames, UINT count)
 {
-    struct dmo_flangerfx *effect = impl_flanger_from_effect(iface);
+    struct eq_state *s = effect->state;
+    UINT channels = effect->channels, i, c;
 
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXFlanger))
-        return &effect->IDirectSoundFXFlanger_iface;
-    return NULL;
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        for (c = 0; c < channels; c++)
+        {
+            float v = biquad_run(&s->filter, &s->filter_state[c], frames[c]);
+
+            /* no gain: the samples themselves, with the filter's memory kept for a gain set later */
+            if (s->flat) s->filter_state[c].y1 = frames[c];
+            else frames[c] = v;
+        }
+    }
 }
 
-static void flanger_destroy(struct effect *iface)
+static const struct effect_class eq_class =
 {
-    struct dmo_flangerfx *effect = impl_flanger_from_effect(iface);
-
-    free(effect);
-}
-
-static const struct effect_ops flanger_ops =
-{
-    .destroy = flanger_destroy,
-    .query_interface = flanger_query_interface,
+    &GUID_DSFX_STANDARD_PARAMEQ, &IID_IDirectSoundFXParamEq, "equalizer",
+    ARRAY_SIZE(eq_params), eq_params, sizeof(struct eq_state),
+    .update = eq_update, .process = eq_process, .tail_frames = 4,
 };
 
-static HRESULT flanger_create(IUnknown *outer, IUnknown **out)
+/* I3DL2 reverb. The output is the reverberation alone, as the room's share of a sound; the two channels' sum
+ * goes in. A lowpass takes the room's high-frequency level off the input at the reference frequency. Early
+ * reflections are taps of a delay line from the reflections delay on, other ones for each channel. The late
+ * reverberation starts the reverb delay after them: two allpass filters, whose coefficient is the diffusion,
+ * and four delay lines, whose lengths the density scales, fed back into each other through a Householder
+ * matrix. Each line's gain is the decay of its length at the decay time, and its lowpass the further decay at
+ * the reference frequency that the high-frequency ratio asks for (a ratio above 1 is taken as 1). The room
+ * rolloff factor and the quality change nothing. */
+
+#define REVERB_EARLY_TAPS 6
+#define REVERB_LINES 4
+
+static const float reverb_early_ms[2][REVERB_EARLY_TAPS] =
 {
-    struct dmo_flangerfx *object;
+    {0.0f, 4.31f, 11.57f, 19.13f, 28.69f, 41.33f},
+    {0.0f, 5.87f, 13.33f, 22.73f, 31.07f, 44.87f},
+};
+static const float reverb_early_gain[REVERB_EARLY_TAPS] = {0.70f, -0.52f, 0.45f, -0.38f, 0.32f, -0.26f};
+static const float reverb_allpass_ms[2] = {4.71f, 7.33f};
+static const float reverb_line_ms[REVERB_LINES] = {50.3f, 59.9f, 68.9f, 79.3f};
 
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &flanger_ops);
-    object->IDirectSoundFXFlanger_iface.lpVtbl = &flanger_vtbl;
-
-    TRACE("Created flanger effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
-
-struct distortion
+struct reverb_state
 {
-    struct effect effect;
-    IDirectSoundFXDistortion IDirectSoundFXDistortion_iface;
+    float room_lowpass, early_level, late_level, diffusion;
+    UINT early_delay[2][REVERB_EARLY_TAPS], late_delay, allpass_delay[2], line_delay[REVERB_LINES];
+    float early_gain[REVERB_EARLY_TAPS], line_gain[REVERB_LINES], line_lowpass[REVERB_LINES];
+    float room_state, line_state[REVERB_LINES];
 };
 
-static inline struct distortion *impl_from_IDirectSoundFXDistortion(IDirectSoundFXDistortion *iface)
+static const struct param_desc reverb_params[] =
 {
-    return CONTAINING_RECORD(iface, struct distortion, IDirectSoundFXDistortion_iface);
-}
-
-static HRESULT WINAPI distortion_QueryInterface(IDirectSoundFXDistortion *iface, REFIID iid, void **out)
-{
-    struct distortion *effect = impl_from_IDirectSoundFXDistortion(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI distortion_AddRef(IDirectSoundFXDistortion *iface)
-{
-    struct distortion *effect = impl_from_IDirectSoundFXDistortion(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI distortion_Release(IDirectSoundFXDistortion *iface)
-{
-    struct distortion *effect = impl_from_IDirectSoundFXDistortion(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI distortion_SetAllParameters(IDirectSoundFXDistortion *iface, const DSFXDistortion *params)
-{
-    struct distortion *This = impl_from_IDirectSoundFXDistortion(iface);
-    FIXME("(%p) %p\n", This, params);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI distortion_GetAllParameters(IDirectSoundFXDistortion *iface, DSFXDistortion *params)
-{
-    struct distortion *This = impl_from_IDirectSoundFXDistortion(iface);
-    FIXME("(%p) %p\n", This, params);
-    return E_NOTIMPL;
-}
-
-static const struct IDirectSoundFXDistortionVtbl distortion_vtbl =
-{
-    distortion_QueryInterface,
-    distortion_AddRef,
-    distortion_Release,
-    distortion_SetAllParameters,
-    distortion_GetAllParameters
+    {L"Room", L"mB", MPT_INT, DSFX_I3DL2REVERB_ROOM_MIN, DSFX_I3DL2REVERB_ROOM_MAX, DSFX_I3DL2REVERB_ROOM_DEFAULT},
+    {L"RoomHF", L"mB", MPT_INT, DSFX_I3DL2REVERB_ROOMHF_MIN, DSFX_I3DL2REVERB_ROOMHF_MAX,
+            DSFX_I3DL2REVERB_ROOMHF_DEFAULT},
+    {L"RoomRolloffFactor", L"", MPT_FLOAT, DSFX_I3DL2REVERB_ROOMROLLOFFFACTOR_MIN,
+            DSFX_I3DL2REVERB_ROOMROLLOFFFACTOR_MAX, DSFX_I3DL2REVERB_ROOMROLLOFFFACTOR_DEFAULT},
+    {L"DecayTime", L"s", MPT_FLOAT, DSFX_I3DL2REVERB_DECAYTIME_MIN, DSFX_I3DL2REVERB_DECAYTIME_MAX,
+            DSFX_I3DL2REVERB_DECAYTIME_DEFAULT},
+    {L"DecayHFRatio", L"", MPT_FLOAT, DSFX_I3DL2REVERB_DECAYHFRATIO_MIN, DSFX_I3DL2REVERB_DECAYHFRATIO_MAX,
+            DSFX_I3DL2REVERB_DECAYHFRATIO_DEFAULT},
+    {L"Reflections", L"mB", MPT_INT, DSFX_I3DL2REVERB_REFLECTIONS_MIN, DSFX_I3DL2REVERB_REFLECTIONS_MAX,
+            DSFX_I3DL2REVERB_REFLECTIONS_DEFAULT},
+    {L"ReflectionsDelay", L"s", MPT_FLOAT, DSFX_I3DL2REVERB_REFLECTIONSDELAY_MIN,
+            DSFX_I3DL2REVERB_REFLECTIONSDELAY_MAX, DSFX_I3DL2REVERB_REFLECTIONSDELAY_DEFAULT},
+    {L"Reverb", L"mB", MPT_INT, DSFX_I3DL2REVERB_REVERB_MIN, DSFX_I3DL2REVERB_REVERB_MAX,
+            DSFX_I3DL2REVERB_REVERB_DEFAULT},
+    {L"ReverbDelay", L"s", MPT_FLOAT, DSFX_I3DL2REVERB_REVERBDELAY_MIN, DSFX_I3DL2REVERB_REVERBDELAY_MAX,
+            DSFX_I3DL2REVERB_REVERBDELAY_DEFAULT},
+    {L"Diffusion", L"%", MPT_FLOAT, DSFX_I3DL2REVERB_DIFFUSION_MIN, DSFX_I3DL2REVERB_DIFFUSION_MAX,
+            DSFX_I3DL2REVERB_DIFFUSION_DEFAULT},
+    {L"Density", L"%", MPT_FLOAT, DSFX_I3DL2REVERB_DENSITY_MIN, DSFX_I3DL2REVERB_DENSITY_MAX,
+            DSFX_I3DL2REVERB_DENSITY_DEFAULT},
+    {L"HFReference", L"Hz", MPT_FLOAT, DSFX_I3DL2REVERB_HFREFERENCE_MIN, DSFX_I3DL2REVERB_HFREFERENCE_MAX,
+            DSFX_I3DL2REVERB_HFREFERENCE_DEFAULT},
 };
 
-static struct distortion *impl_distortion_from_effect(struct effect *iface)
+/* lines: 0 the input's delay, 1 and 2 the allpass filters, 3 to 6 the late reverberation's */
+static BOOL reverb_prepare(struct effect *effect)
 {
-    return CONTAINING_RECORD(iface, struct distortion, effect);
+    float rate = effect->rate;
+    UINT i;
+
+    if (!line_alloc(&effect->lines[0], (UINT)((DSFX_I3DL2REVERB_REFLECTIONSDELAY_MAX + DSFX_I3DL2REVERB_REVERBDELAY_MAX
+            + 0.05f) * rate) + 4))
+        return FALSE;
+    for (i = 0; i < 2; i++)
+        if (!line_alloc(&effect->lines[1 + i], (UINT)(reverb_allpass_ms[i] * rate / 1000.0f) + 2)) return FALSE;
+    for (i = 0; i < REVERB_LINES; i++)
+        if (!line_alloc(&effect->lines[3 + i], (UINT)(reverb_line_ms[i] * rate / 1000.0f) + 2)) return FALSE;
+    return TRUE;
 }
 
-static void *distortion_query_interface(struct effect *iface, REFIID iid)
+static void reverb_update(struct effect *effect)
 {
-    struct distortion *effect = impl_distortion_from_effect(iface);
+    const DSFXI3DL2Reverb *p = (const DSFXI3DL2Reverb *)effect->params;
+    struct reverb_state *s = effect->state;
+    float rate = effect->rate, w, scale, energy = 0.0f, gain, gain_hf, mean = 0.0f;
+    UINT i, c;
 
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXDistortion))
-        return &effect->IDirectSoundFXDistortion_iface;
-    return NULL;
+    w = 2.0f * (float)PI * min(p->flHFReference, rate * 0.45f) / rate;
+    s->room_lowpass = lowpass_coef(powf(10.0f, p->lRoomHF / 1000.0f), w);
+    s->early_level = min(powf(10.0f, (p->lRoom + p->lReflections) / 2000.0f), 1.0f);
+    s->late_level = min(powf(10.0f, (p->lRoom + p->lReverb) / 2000.0f), 1.0f);
+    s->diffusion = 0.618034f * p->flDiffusion / 100.0f;
+
+    for (i = 0; i < REVERB_EARLY_TAPS; i++) energy += reverb_early_gain[i] * reverb_early_gain[i];
+    for (i = 0; i < REVERB_EARLY_TAPS; i++)
+    {
+        s->early_gain[i] = reverb_early_gain[i] / sqrtf(energy);
+        for (c = 0; c < 2; c++)
+            s->early_delay[c][i] = (UINT)((p->flReflectionsDelay + reverb_early_ms[c][i] / 1000.0f) * rate);
+    }
+    s->late_delay = (UINT)((p->flReflectionsDelay + p->flReverbDelay) * rate);
+    for (i = 0; i < 2; i++) s->allpass_delay[i] = max((UINT)(reverb_allpass_ms[i] * rate / 1000.0f), 1);
+
+    scale = (p->flDensity / 100.0f + 0.1f) / 1.1f;
+    for (i = 0; i < REVERB_LINES; i++)
+    {
+        s->line_delay[i] = max((UINT)(reverb_line_ms[i] * scale * rate / 1000.0f), 1);
+        gain = powf(10.0f, -3.0f * s->line_delay[i] / (rate * p->flDecayTime));
+        gain_hf = powf(10.0f, -3.0f * s->line_delay[i] / (rate * p->flDecayTime * min(p->flDecayHFRatio, 1.0f)));
+        s->line_gain[i] = gain;
+        s->line_lowpass[i] = lowpass_coef((gain_hf / gain) * (gain_hf / gain), w);
+        mean += gain * gain / REVERB_LINES;
+    }
+    /* the late reverberation of an impulse has the energy of the impulse at every decay time */
+    s->late_level *= sqrtf(1.0f - mean);
 }
 
-static void distortion_destroy(struct effect *iface)
+static void reverb_process(struct effect *effect, float *frames, UINT count)
 {
-    struct distortion *effect = impl_distortion_from_effect(iface);
+    struct reverb_state *s = effect->state;
+    struct delay_line *lines = effect->lines;
+    UINT channels = effect->channels, i, j, c;
+    float in, late, early[2], out[REVERB_LINES], back[REVERB_LINES], sum, delayed;
 
-    free(effect);
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        in = channels == 2 ? (frames[0] + frames[1]) * 0.5f : frames[0];
+        s->room_state = snap(in + (s->room_state - in) * s->room_lowpass);
+        line_write(&lines[0], s->room_state);
+
+        for (c = 0; c < channels; c++)
+            for (j = 0, early[c] = 0.0f; j < REVERB_EARLY_TAPS; j++)
+                early[c] += line_read(&lines[0], s->early_delay[c][j] + 1) * s->early_gain[j];
+
+        late = line_read(&lines[0], s->late_delay + 1);
+        for (j = 0; j < 2; j++)
+        {
+            delayed = line_read(&lines[1 + j], s->allpass_delay[j]);
+            in = snap(late + delayed * s->diffusion);
+            line_write(&lines[1 + j], in);
+            late = delayed - in * s->diffusion;
+        }
+
+        for (j = 0, sum = 0.0f; j < REVERB_LINES; j++)
+        {
+            out[j] = line_read(&lines[3 + j], s->line_delay[j]);
+            s->line_state[j] = snap(out[j] + (s->line_state[j] - out[j]) * s->line_lowpass[j]);
+            back[j] = s->line_state[j] * s->line_gain[j];
+            sum += back[j];
+        }
+        for (j = 0; j < REVERB_LINES; j++)
+            line_write(&lines[3 + j], snap(late * 0.5f + back[j] - sum * 0.5f));
+
+        frames[0] = early[0] * s->early_level + (out[0] - out[1] + out[2] - out[3]) * s->late_level;
+        if (channels == 2)
+            frames[1] = early[1] * s->early_level + (out[0] + out[1] - out[2] - out[3]) * s->late_level;
+    }
 }
 
-static const struct effect_ops distortion_ops =
+static const struct effect_class reverb_class =
 {
-    .destroy = distortion_destroy,
-    .query_interface = distortion_query_interface,
+    &GUID_DSFX_STANDARD_I3DL2REVERB, &IID_IDirectSoundFXI3DL2Reverb, "I3DL2 reverb",
+    ARRAY_SIZE(reverb_params), reverb_params, sizeof(struct reverb_state),
+    .prepare = reverb_prepare, .update = reverb_update, .process = reverb_process,
+    .tail_lines = 7, .tail_frames = 4,
 };
 
-static HRESULT distortion_create(IUnknown *outer, IUnknown **out)
+/* Waves reverb: four comb filters, two for each channel, whose feedback is the decay of their length at the
+ * reverb time and, at the highest frequency, at the reverb time times the high-frequency ratio; each channel's
+ * pair goes through an allpass filter; one channel goes into all four and gets the mean of the two pairs. The
+ * reverb mix is the reverberation's share of the output's power, the input has the rest. */
+
+#define WAVES_COMBS 4
+
+struct waves_state
 {
-    struct distortion *object;
-
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &distortion_ops);
-    object->IDirectSoundFXDistortion_iface.lpVtbl = &distortion_vtbl;
-
-    TRACE("Created distortion effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
-
-struct gargle
-{
-    struct effect effect;
-    IDirectSoundFXGargle IDirectSoundFXGargle_iface;
+    UINT comb_delay[WAVES_COMBS], allpass_delay[2];
+    float comb_gain[WAVES_COMBS], comb_damp[WAVES_COMBS], dry, wet[2];
+    float comb_state[WAVES_COMBS];
 };
 
-static inline struct gargle *impl_from_IDirectSoundFXGargle(IDirectSoundFXGargle *iface)
+static const struct param_desc waves_params[] =
 {
-    return CONTAINING_RECORD(iface, struct gargle, IDirectSoundFXGargle_iface);
-}
-
-static HRESULT WINAPI gargle_QueryInterface(IDirectSoundFXGargle *iface, REFIID iid, void **out)
-{
-    struct gargle *effect = impl_from_IDirectSoundFXGargle(iface);
-    return IUnknown_QueryInterface(effect->effect.outer_unk, iid, out);
-}
-
-static ULONG WINAPI gargle_AddRef(IDirectSoundFXGargle *iface)
-{
-    struct gargle *effect = impl_from_IDirectSoundFXGargle(iface);
-    return IUnknown_AddRef(effect->effect.outer_unk);
-}
-
-static ULONG WINAPI gargle_Release(IDirectSoundFXGargle *iface)
-{
-    struct gargle *effect = impl_from_IDirectSoundFXGargle(iface);
-    return IUnknown_Release(effect->effect.outer_unk);
-}
-
-static HRESULT WINAPI gargle_SetAllParameters(IDirectSoundFXGargle *iface, const DSFXGargle *params)
-{
-    struct gargle *This = impl_from_IDirectSoundFXGargle(iface);
-    FIXME("(%p) %p\n", This, params);
-    return E_NOTIMPL;
-}
-
-static HRESULT WINAPI gargle_GetAllParameters(IDirectSoundFXGargle *iface, DSFXGargle *params)
-{
-    struct gargle *This = impl_from_IDirectSoundFXGargle(iface);
-    FIXME("(%p) %p\n", This, params);
-    return E_NOTIMPL;
-}
-
-static const struct IDirectSoundFXGargleVtbl gargle_vtbl =
-{
-    gargle_QueryInterface,
-    gargle_AddRef,
-    gargle_Release,
-    gargle_SetAllParameters,
-    gargle_GetAllParameters
+    {L"InGain", L"dB", MPT_FLOAT, DSFX_WAVESREVERB_INGAIN_MIN, DSFX_WAVESREVERB_INGAIN_MAX,
+            DSFX_WAVESREVERB_INGAIN_DEFAULT},
+    {L"ReverbMix", L"dB", MPT_FLOAT, DSFX_WAVESREVERB_REVERBMIX_MIN, DSFX_WAVESREVERB_REVERBMIX_MAX,
+            DSFX_WAVESREVERB_REVERBMIX_DEFAULT},
+    {L"ReverbTime", L"ms", MPT_FLOAT, DSFX_WAVESREVERB_REVERBTIME_MIN, DSFX_WAVESREVERB_REVERBTIME_MAX,
+            DSFX_WAVESREVERB_REVERBTIME_DEFAULT},
+    {L"HighFreqRTRatio", L"", MPT_FLOAT, DSFX_WAVESREVERB_HIGHFREQRTRATIO_MIN,
+            DSFX_WAVESREVERB_HIGHFREQRTRATIO_MAX, DSFX_WAVESREVERB_HIGHFREQRTRATIO_DEFAULT},
 };
 
-static struct gargle *impl_gargle_from_effect(struct effect *iface)
+static void waves_delays(const struct effect *effect, UINT *comb, UINT *allpass)
 {
-    return CONTAINING_RECORD(iface, struct gargle, effect);
+    UINT i;
+
+    for (i = 0; i < WAVES_COMBS; i++) comb[i] = max(lrintf(effect->rate * 0.045f * powf(2.0f, i / 4.0f)), 1);
+    allpass[0] = max(lrintf(effect->rate * 0.0125f), 1);
+    allpass[1] = max(lrintf(effect->rate * 0.0149f), 1);
 }
 
-static void *gargle_query_interface(struct effect *iface, REFIID iid)
+/* lines: 0 to 3 the comb filters (0 and 2 the left channel's), 4 and 5 the allpass filters */
+static BOOL waves_prepare(struct effect *effect)
 {
-    struct gargle *effect = impl_gargle_from_effect(iface);
+    UINT comb[WAVES_COMBS], allpass[2], i;
 
-    if (IsEqualGUID(iid, &IID_IDirectSoundFXGargle))
-        return &effect->IDirectSoundFXGargle_iface;
-    return NULL;
+    waves_delays(effect, comb, allpass);
+    for (i = 0; i < WAVES_COMBS; i++) if (!line_alloc(&effect->lines[i], comb[i] + 1)) return FALSE;
+    for (i = 0; i < 2; i++) if (!line_alloc(&effect->lines[WAVES_COMBS + i], allpass[i] + 1)) return FALSE;
+    return TRUE;
 }
 
-static void gargle_destroy(struct effect *iface)
+static void waves_update(struct effect *effect)
 {
-    struct gargle *effect = impl_gargle_from_effect(iface);
+    struct waves_state *s = effect->state;
+    float gain = db_to_gain(effect->params[0].f), mix = powf(10.0f, effect->params[1].f / 10.0f);
+    float decay = -3.0f / (effect->rate * effect->params[2].f / 1000.0f), ratio = effect->params[3].f;
+    float energy[2] = {0.0f, 0.0f};
+    UINT i;
 
-    free(effect);
+    waves_delays(effect, s->comb_delay, s->allpass_delay);
+    for (i = 0; i < WAVES_COMBS; i++)
+    {
+        s->comb_gain[i] = powf(10.0f, s->comb_delay[i] * decay);
+        /* the mean of two values, weighted, has the gain 1 - 2 * damp at half the sample rate */
+        s->comb_damp[i] = (1.0f - powf(10.0f, s->comb_delay[i] * decay * (1.0f / ratio - 1.0f))) * 0.5f;
+        energy[i & 1] += 1.0f / (1.0f - s->comb_gain[i] * s->comb_gain[i]);
+    }
+    s->dry = sqrtf(1.0f - mix) * gain;
+    s->wet[0] = sqrtf(mix / energy[0]) * gain;
+    s->wet[1] = sqrtf(mix / energy[1]) * gain;
 }
 
-static const struct effect_ops gargle_ops =
+static void waves_process(struct effect *effect, float *frames, UINT count)
 {
-    .destroy = gargle_destroy,
-    .query_interface = gargle_query_interface,
+    struct waves_state *s = effect->state;
+    struct delay_line *lines = effect->lines;
+    UINT channels = effect->channels, i, j;
+    float out, sum[2], delayed, in;
+
+    for (i = 0; i < count; i++, frames += channels)
+    {
+        sum[0] = sum[1] = 0.0f;
+        for (j = 0; j < WAVES_COMBS; j++)
+        {
+            out = line_read(&lines[j], s->comb_delay[j]);
+            sum[j & 1] += out;
+            in = out + (s->comb_state[j] - out) * s->comb_damp[j];
+            s->comb_state[j] = out;
+            line_write(&lines[j], snap(frames[channels == 2 ? j & 1 : 0] + in * s->comb_gain[j]));
+        }
+        for (j = 0; j < 2; j++)
+        {
+            delayed = line_read(&lines[WAVES_COMBS + j], s->allpass_delay[j]);
+            in = snap(sum[j] + delayed * 0.618034f);
+            line_write(&lines[WAVES_COMBS + j], in);
+            sum[j] = delayed - in * 0.618034f;
+        }
+        if (channels == 2)
+        {
+            frames[0] = frames[0] * s->dry + sum[0] * s->wet[0];
+            frames[1] = frames[1] * s->dry + sum[1] * s->wet[1];
+        }
+        else frames[0] = frames[0] * s->dry + (sum[0] * s->wet[0] + sum[1] * s->wet[1]) * 0.5f;
+    }
+}
+
+static const struct effect_class waves_class =
+{
+    &GUID_DSFX_WAVES_REVERB, &IID_IDirectSoundFXWavesReverb, "Waves reverb",
+    ARRAY_SIZE(waves_params), waves_params, sizeof(struct waves_state), .no_8bit = TRUE,
+    .prepare = waves_prepare, .update = waves_update, .process = waves_process, .tail_lines = 6, .tail_frames = 4,
 };
-
-static HRESULT gargle_create(IUnknown *outer, IUnknown **out)
-{
-    struct gargle *object;
-
-    if (!(object = calloc(1, sizeof(*object))))
-        return E_OUTOFMEMORY;
-
-    effect_init(&object->effect, outer, &gargle_ops);
-    object->IDirectSoundFXGargle_iface.lpVtbl = &gargle_vtbl;
-
-    TRACE("Created gargle effect %p.\n", object);
-    *out = &object->effect.IUnknown_inner;
-    return S_OK;
-}
 
 struct class_factory
 {
     IClassFactory IClassFactory_iface;
-    HRESULT (*create_instance)(IUnknown *outer, IUnknown **out);
+    const struct effect_class *class;
 };
 
 static struct class_factory *impl_from_IClassFactory(IClassFactory *iface)
@@ -1578,7 +2252,7 @@ static HRESULT WINAPI class_factory_CreateInstance(IClassFactory *iface,
     if (outer && !IsEqualGUID(iid, &IID_IUnknown))
         return E_NOINTERFACE;
 
-    if (SUCCEEDED(hr = factory->create_instance(outer, &unk)))
+    if (SUCCEEDED(hr = effect_create(factory->class, outer, &unk)))
     {
         hr = IUnknown_QueryInterface(unk, iid, out);
         IUnknown_Release(unk);
@@ -1608,15 +2282,15 @@ static struct
 }
 class_factories[] =
 {
-    {&GUID_DSFX_STANDARD_I3DL2REVERB,   {{&class_factory_vtbl}, reverb_create}},
-    {&GUID_DSFX_STANDARD_PARAMEQ,       {{&class_factory_vtbl}, eq_create}},
-    {&GUID_DSFX_WAVES_REVERB,           {{&class_factory_vtbl}, waves_reverb_create}},
-    {&GUID_DSFX_STANDARD_ECHO,          {{&class_factory_vtbl}, echo_create}},
-    {&GUID_DSFX_STANDARD_COMPRESSOR,    {{&class_factory_vtbl}, compressor_create}},
-    {&GUID_DSFX_STANDARD_CHORUS,        {{&class_factory_vtbl}, chorus_create}},
-    {&GUID_DSFX_STANDARD_FLANGER,       {{&class_factory_vtbl}, flanger_create}},
-    {&GUID_DSFX_STANDARD_DISTORTION,    {{&class_factory_vtbl}, distortion_create}},
-    {&GUID_DSFX_STANDARD_GARGLE,        {{&class_factory_vtbl}, gargle_create}},
+    {&GUID_DSFX_STANDARD_I3DL2REVERB,   {{&class_factory_vtbl}, &reverb_class}},
+    {&GUID_DSFX_STANDARD_PARAMEQ,       {{&class_factory_vtbl}, &eq_class}},
+    {&GUID_DSFX_WAVES_REVERB,           {{&class_factory_vtbl}, &waves_class}},
+    {&GUID_DSFX_STANDARD_ECHO,          {{&class_factory_vtbl}, &echo_class}},
+    {&GUID_DSFX_STANDARD_COMPRESSOR,    {{&class_factory_vtbl}, &compressor_class}},
+    {&GUID_DSFX_STANDARD_CHORUS,        {{&class_factory_vtbl}, &chorus_class}},
+    {&GUID_DSFX_STANDARD_FLANGER,       {{&class_factory_vtbl}, &flanger_class}},
+    {&GUID_DSFX_STANDARD_DISTORTION,    {{&class_factory_vtbl}, &distortion_class}},
+    {&GUID_DSFX_STANDARD_GARGLE,        {{&class_factory_vtbl}, &gargle_class}},
 };
 
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **out)

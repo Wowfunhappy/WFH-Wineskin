@@ -283,26 +283,52 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFrequency(IDirectSoundBuffer8 *i
 	return DS_OK;
 }
 
+/* What the buffer plays next is not the continuation of what its effects had before. */
+static void filters_discontinuity(IDirectSoundBufferImpl *This)
+{
+	int i;
+
+	for (i = 0; i < This->num_filters; i++) {
+		if (This->filters[i].send)
+			ds_send_restart(This->filters[i].send);
+		else
+			IMediaObject_Discontinuity(This->filters[i].obj, 0);
+	}
+}
+
+static void filters_release(DSFilter *filters, DWORD count)
+{
+	DWORD i;
+
+	for (i = 0; i < count; i++) {
+		if (filters[i].obj) IMediaObject_Release(filters[i].obj);
+		if (filters[i].inplace) IMediaObjectInPlace_Release(filters[i].inplace);
+		if (filters[i].send) ds_send_release(filters[i].send);
+	}
+	free(filters);
+}
+
 static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DWORD reserved1,
         DWORD reserved2, DWORD flags)
 {
         IDirectSoundBufferImpl *This = impl_from_IDirectSoundBuffer8(iface);
 	HRESULT hres = DS_OK;
-	int i;
 
 	TRACE("(%p,%08lx,%08lx,%08lx)\n",This,reserved1,reserved2,flags);
 
 	AcquireSRWLockExclusive(&This->lock);
 
 	This->playflags = flags;
+	/* a mix-in buffer has no end: it plays what is sent to it until it is stopped */
+	if (This->mixin_ring)
+		This->playflags |= DSBPLAY_LOOPING;
 	if (This->state == STATE_STOPPED) {
+		ds_mixin_restart(This);
 		This->state = STATE_STARTING;
 		This->input_tail_valid = FALSE;
 	}
 
-	for (i = 0; i < This->num_filters; i++) {
-		IMediaObject_Discontinuity(This->filters[i].obj, 0);
-	}
+	filters_discontinuity(This);
 
 	ReleaseSRWLockExclusive(&This->lock);
 
@@ -461,6 +487,11 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Lock(IDirectSoundBuffer8 *iface, DW
         if (!audiobytes1 || !lplpaudioptr1)
             return DSERR_INVALIDPARAM;
 
+        if (This->mixin_ring) {
+            WARN("a mix-in buffer has no memory to lock\n");
+            return DSERR_INVALIDCALL;
+        }
+
         *(LPBYTE*)lplpaudioptr1 = NULL;
         *audiobytes1 = 0;
         if (lplpaudioptr2)
@@ -531,6 +562,11 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetCurrentPosition(IDirectSoundBuff
 
 	TRACE("(%p,%lu)\n",This,newpos);
 
+        if (This->mixin_ring) {
+            WARN("a mix-in buffer has no position to set\n");
+            return DSERR_INVALIDCALL;
+        }
+
         if (newpos >= This->buflen) {
             return E_INVALIDARG;
         }
@@ -541,6 +577,10 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetCurrentPosition(IDirectSoundBuff
 	newpos -= newpos%This->pwfx->nBlockAlign;
 	This->sec_mixpos = newpos;
 	This->sec_playpos = newpos;
+
+	/* a playing buffer's effects go on with other sound than what they had (Play() says so for a stopped one) */
+	if (This->state != STATE_STOPPED)
+		filters_discontinuity(This);
 
 	/* at this point, do not attempt to reset buffers, mess with primary mix position,
            or anything like that to reduce latency. The data already prebuffered cannot be changed */
@@ -681,24 +721,69 @@ static const char* dump_DSFX_guid(const DSEFFECTDESC *desc)
     FE(GUID_DSFX_STANDARD_PARAMEQ);
     FE(GUID_DSFX_STANDARD_I3DL2REVERB);
     FE(GUID_DSFX_WAVES_REVERB);
+    FE(CLSID_WineDirectSoundSend);
 #undef FE
 
     return debugstr_guid(&desc->guidDSFXClass);
+}
+
+/* Whether a send from a buffer to the mix-in buffer dest would come back to the buffer through dest's own sends.
+ * With the device's buffer list locked. */
+static BOOL send_makes_loop(const IDirectSoundBufferImpl *from, IDirectSoundBufferImpl *dest, unsigned int depth)
+{
+	IDirectSoundBufferImpl *next;
+	BOOL ret = FALSE;
+	int i;
+
+	if (dest == from || depth > 64) return TRUE;
+	AcquireSRWLockShared(&dest->lock);
+	for (i = 0; i < dest->num_filters && !ret; i++) {
+		if (!dest->filters[i].send || !(next = ds_send_get_dest(dest->filters[i].send))) continue;
+		ret = send_makes_loop(from, next, depth + 1);
+	}
+	ReleaseSRWLockShared(&dest->lock);
+	return ret;
+}
+
+/* A send effect of SetFX() (dsound_wine.h): desc->dwReserved1 is the IDirectSoundBuffer of a mix-in buffer of the same device. */
+static HRESULT create_send(IDirectSoundBufferImpl *This, const DSEFFECTDESC *desc, struct ds_send **send)
+{
+	DirectSoundDevice *device = This->device;
+	IDirectSoundBufferImpl *dest = NULL;
+	HRESULT hr;
+	int i;
+
+	AcquireSRWLockShared(&device->buffer_list_lock);
+	for (i = 0; i < device->nrofbuffers; i++) {
+		if ((DWORD_PTR)&device->buffers[i]->IDirectSoundBuffer8_iface == desc->dwReserved1)
+			dest = device->buffers[i];
+	}
+	if (!dest || !dest->mixin_ring) {
+		WARN("%#Ix is no mix-in buffer of this device\n", desc->dwReserved1);
+		hr = DSERR_BADSENDBUFFERGUID;
+	}
+	else if (send_makes_loop(This, dest, 0)) {
+		WARN("the send to %p comes back to %p\n", dest, This);
+		hr = DSERR_SENDLOOP;
+	}
+	else hr = ds_send_create(dest, send);
+	ReleaseSRWLockShared(&device->buffer_list_lock);
+	return hr;
 }
 
 static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, DWORD dwEffectsCount,
         LPDSEFFECTDESC pDSFXDesc, DWORD *pdwResultCodes)
 {
         IDirectSoundBufferImpl *This = impl_from_IDirectSoundBuffer8(iface);
-	DWORD u;
-	DSFilter *filters;
+	const WAVEFORMATEXTENSIBLE *wfxe = (const WAVEFORMATEXTENSIBLE *)This->pwfx;
+	DSFilter *filters = NULL, *old_filters;
+	DWORD u, old_count;
+	WAVEFORMATEX format;
 	HRESULT hr, hr2;
 	DMO_MEDIA_TYPE dmt;
+	BOOL ieee;
 
 	TRACE("(%p,%lu,%p,%p)\n", This, dwEffectsCount, pDSFXDesc, pdwResultCodes);
-
-	if (pdwResultCodes)
-		for (u=0; u<dwEffectsCount; u++) pdwResultCodes[u] = DSFXR_UNKNOWN;
 
 	if ((dwEffectsCount > 0 && !pDSFXDesc) ||
 		(dwEffectsCount == 0 && (pDSFXDesc || pdwResultCodes))
@@ -716,96 +801,110 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 	if (This->buffer->lockedbytes > 0)
 		return DSERR_INVALIDCALL;
 
-	if (dwEffectsCount == 0) {
-		if (This->num_filters > 0) {
-			for (u = 0; u < This->num_filters; u++) {
-				IMediaObject_Release(This->filters[u].obj);
-			}
-			free(This->filters);
+	for (u = 0; u < dwEffectsCount; u++) {
+		BOOL send = IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &CLSID_WineDirectSoundSend);
 
-			This->filters = NULL;
-			This->num_filters = 0;
+		if (pDSFXDesc[u].dwSize != sizeof(DSEFFECTDESC)
+				|| (pDSFXDesc[u].dwFlags & ~(DSFX_LOCHARDWARE | DSFX_LOCSOFTWARE))
+				|| (pDSFXDesc[u].dwFlags & (DSFX_LOCHARDWARE | DSFX_LOCSOFTWARE)) == (DSFX_LOCHARDWARE | DSFX_LOCSOFTWARE)
+				|| pDSFXDesc[u].dwReserved2 || (pDSFXDesc[u].dwReserved1 && !send)) {
+			WARN("invalid description of effect %lu\n", u);
+			return DSERR_INVALIDPARAM;
 		}
-
-		return DS_OK;
 	}
 
-	filters = malloc(dwEffectsCount * sizeof(DSFilter));
-	if (!filters) {
-		WARN("out of memory\n");
-		return DSERR_OUTOFMEMORY;
-	}
+	if (pdwResultCodes)
+		for (u=0; u<dwEffectsCount; u++) pdwResultCodes[u] = DSFXR_UNKNOWN;
 
 	hr = DS_OK;
 
-	dmt.majortype = KSDATAFORMAT_TYPE_AUDIO;
-	dmt.subtype = KSDATAFORMAT_SUBTYPE_PCM;
-	dmt.bFixedSizeSamples = TRUE;
-	dmt.bTemporalCompression = FALSE;
-	dmt.lSampleSize = This->pwfx->nBlockAlign;
-	dmt.formattype = FORMAT_WaveFormatEx;
-	dmt.pUnk = NULL;
-	dmt.cbFormat = sizeof(WAVEFORMATEX)
-			+ (This->pwfx->wFormatTag == WAVE_FORMAT_PCM ? 0 : This->pwfx->cbSize);
-	dmt.pbFormat = (BYTE*)This->pwfx;
+	if (dwEffectsCount) {
+		filters = calloc(dwEffectsCount, sizeof(DSFilter));
+		if (!filters) {
+			WARN("out of memory\n");
+			return DSERR_OUTOFMEMORY;
+		}
+
+		/* the effects get the buffer's samples: its format as a plain WAVEFORMATEX */
+		format = *This->pwfx;
+		if (format.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+			ieee = IsEqualGUID(&wfxe->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+			format.wFormatTag = ieee ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+		} else
+			ieee = format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+		format.cbSize = 0;
+
+		dmt.majortype = KSDATAFORMAT_TYPE_AUDIO;
+		dmt.subtype = ieee ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
+		dmt.bFixedSizeSamples = TRUE;
+		dmt.bTemporalCompression = FALSE;
+		dmt.lSampleSize = This->pwfx->nBlockAlign;
+		dmt.formattype = FORMAT_WaveFormatEx;
+		dmt.pUnk = NULL;
+		dmt.cbFormat = sizeof(WAVEFORMATEX);
+		dmt.pbFormat = (BYTE*)&format;
+	}
 
 	for (u = 0; u < dwEffectsCount; u++) {
 		TRACE("%ld: 0x%08lx, %s\n", u, pDSFXDesc[u].dwFlags, dump_DSFX_guid(&pDSFXDesc[u]));
 
-		hr2 = CoCreateInstance(&pDSFXDesc[u].guidDSFXClass, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObject, (LPVOID*)&filters[u].obj);
+		filters[u].guid = pDSFXDesc[u].guidDSFXClass;
 
-		if (SUCCEEDED(hr2)) {
-			hr2 = IMediaObject_SetInputType(filters[u].obj, 0, &dmt, 0);
-			if (FAILED(hr2))
-				WARN("Could not set DMO input type\n");
+		if (pDSFXDesc[u].dwFlags & DSFX_LOCHARDWARE) {
+			WARN("effect %lu: no effects in hardware\n", u);
+			hr2 = DSERR_FXUNAVAILABLE;
 		}
+		else if (IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &CLSID_WineDirectSoundSend)) {
+			hr2 = create_send(This, &pDSFXDesc[u], &filters[u].send);
+			if (hr2 == DSERR_SENDLOOP && pdwResultCodes)
+				pdwResultCodes[u] = DSFXR_SENDLOOP;
+		}
+		else {
+			hr2 = CoCreateInstance(&pDSFXDesc[u].guidDSFXClass, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObject, (LPVOID*)&filters[u].obj);
 
-		if (SUCCEEDED(hr2)) {
-			hr2 = IMediaObject_SetOutputType(filters[u].obj, 0, &dmt, 0);
-			if (FAILED(hr2))
-				WARN("Could not set DMO output type\n");
+			if (SUCCEEDED(hr2)) {
+				hr2 = IMediaObject_SetInputType(filters[u].obj, 0, &dmt, 0);
+				if (FAILED(hr2))
+					WARN("Could not set DMO input type\n");
+			}
+
+			if (SUCCEEDED(hr2)) {
+				hr2 = IMediaObject_SetOutputType(filters[u].obj, 0, &dmt, 0);
+				if (FAILED(hr2))
+					WARN("Could not set DMO output type\n");
+			}
+
+			if (SUCCEEDED(hr2) && FAILED(IMediaObject_QueryInterface(filters[u].obj, &IID_IMediaObjectInPlace, (void*)&filters[u].inplace)))
+				filters[u].inplace = NULL;
 		}
 
 		if (FAILED(hr2)) {
 			if (hr == DS_OK)
 				hr = hr2;
-
-			if (pdwResultCodes)
-				pdwResultCodes[u] = (hr2 == REGDB_E_CLASSNOTREG) ? DSFXR_UNKNOWN : DSFXR_FAILED;
-		} else {
-			if (pdwResultCodes)
-				pdwResultCodes[u] = DSFXR_LOCSOFTWARE;
-		}
+		} else if (pdwResultCodes)
+			pdwResultCodes[u] = DSFXR_LOCSOFTWARE;
 	}
 
 	if (FAILED(hr)) {
-		for (u = 0; u < dwEffectsCount; u++) {
-			if (pdwResultCodes)
-				pdwResultCodes[u] = (pdwResultCodes[u] != DSFXR_UNKNOWN) ? DSFXR_PRESENT : DSFXR_UNKNOWN;
-
-			if (filters[u].obj)
-				IMediaObject_Release(filters[u].obj);
+		/* the effects that could be made are known to be there, nothing is known of the others; the buffer
+		 * is left without effects */
+		if (pdwResultCodes) {
+			for (u = 0; u < dwEffectsCount; u++)
+				if (pdwResultCodes[u] == DSFXR_LOCSOFTWARE) pdwResultCodes[u] = DSFXR_PRESENT;
 		}
-
-		free(filters);
-	} else {
-		if (This->num_filters > 0) {
-			for (u = 0; u < This->num_filters; u++) {
-				IMediaObject_Release(This->filters[u].obj);
-				if (This->filters[u].inplace) IMediaObjectInPlace_Release(This->filters[u].inplace);
-			}
-			free(This->filters);
-		}
-
-		for (u = 0; u < dwEffectsCount; u++) {
-			memcpy(&filters[u].guid, &pDSFXDesc[u].guidDSFXClass, sizeof(GUID));
-			if (FAILED(IMediaObject_QueryInterface(filters[u].obj, &IID_IMediaObjectInPlace, (void*)&filters[u].inplace)))
-				filters[u].inplace = NULL;
-		}
-
-		This->filters = filters;
-		This->num_filters = dwEffectsCount;
+		filters_release(filters, dwEffectsCount);
+		filters = NULL;
+		dwEffectsCount = 0;
 	}
+
+	AcquireSRWLockExclusive(&This->lock);
+	old_filters = This->filters;
+	old_count = This->num_filters;
+	This->filters = filters;
+	This->num_filters = dwEffectsCount;
+	ReleaseSRWLockExclusive(&This->lock);
+
+	filters_release(old_filters, old_count);
 
 	return hr;
 }
@@ -829,6 +928,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_GetObjectInPath(IDirectSoundBuffer8
         REFGUID clsid, DWORD index, REFGUID iid, void **out)
 {
     IDirectSoundBufferImpl *This = impl_from_IDirectSoundBuffer8(iface);
+    HRESULT hr = DSERR_OBJECTNOTFOUND;
     DWORD i, count = 0;
 
     TRACE("(%p,%s,%lu,%s,%p)\n", This, debugstr_guid(clsid), index, debugstr_guid(iid), out);
@@ -836,15 +936,23 @@ static HRESULT WINAPI IDirectSoundBufferImpl_GetObjectInPath(IDirectSoundBuffer8
     if (!out)
         return E_INVALIDARG;
 
+    AcquireSRWLockShared(&This->lock);
     for (i = 0; i < This->num_filters; i++)
     {
         if (IsEqualGUID(clsid, &This->filters[i].guid) || IsEqualGUID(clsid, &GUID_All_Objects))
         {
             if (count++ == index)
-                return IMediaObject_QueryInterface(This->filters[i].obj, iid, out);
+            {
+                if (This->filters[i].send)
+                    hr = ds_send_query_interface(This->filters[i].send, iid, out);
+                else
+                    hr = IMediaObject_QueryInterface(This->filters[i].obj, iid, out);
+                break;
+            }
         }
     }
-    return DSERR_OBJECTNOTFOUND;
+    ReleaseSRWLockShared(&This->lock);
+    return hr;
 }
 
 static HRESULT WINAPI IDirectSoundBufferImpl_Initialize(IDirectSoundBuffer8 *iface,
@@ -875,7 +983,8 @@ static HRESULT WINAPI IDirectSoundBufferImpl_GetCaps(IDirectSoundBuffer8 *iface,
 	caps->dwFlags = This->dsbd.dwFlags;
 	caps->dwFlags |= DSBCAPS_LOCSOFTWARE;
 
-	caps->dwBufferBytes = This->buflen;
+	/* a mix-in buffer has the size that was asked for and no memory of that size */
+	caps->dwBufferBytes = This->mixin_ring ? This->dsbd.dwBufferBytes : This->buflen;
 
 	/* According to windows, this is zero*/
 	caps->dwUnlockTransferRate = 0;
@@ -979,12 +1088,21 @@ HRESULT secondarybuffer_create(DirectSoundDevice *device, const DSBUFFERDESC *ds
 	HRESULT err = DS_OK;
 	DWORD capf = 0;
 	size_t bufsize;
+	BOOL mixin = dsbd->dwReserved == WINE_DSOUND_MIXIN_BUFFER;
 
         TRACE("(%p,%p,%p)\n", device, dsbd, buffer);
 
-	if (dsbd->dwBufferBytes < DSBSIZE_MIN || dsbd->dwBufferBytes > DSBSIZE_MAX) {
+	/* a mix-in buffer has no memory for the application, whatever size is asked for */
+	if (!mixin && (dsbd->dwBufferBytes < DSBSIZE_MIN || dsbd->dwBufferBytes > DSBSIZE_MAX)) {
 		WARN("invalid parameter: dsbd->dwBufferBytes = %ld\n", dsbd->dwBufferBytes);
 		return DSERR_INVALIDPARAM; /* FIXME: which error? */
+	}
+
+	/* a buffer with effects holds at least DSBSIZE_FX_MIN milliseconds */
+	if ((dsbd->dwFlags & DSBCAPS_CTRLFX) && !mixin
+			&& dsbd->dwBufferBytes < MulDiv(wfex->nAvgBytesPerSec, DSBSIZE_FX_MIN, 1000)) {
+		WARN("%ld bytes are less than %u ms for effects\n", dsbd->dwBufferBytes, DSBSIZE_FX_MIN);
+		return DSERR_BUFFERTOOSMALL;
 	}
 
 	dsb = calloc(1, sizeof(*dsb));
@@ -1014,7 +1132,17 @@ HRESULT secondarybuffer_create(DirectSoundDevice *device, const DSBUFFERDESC *ds
 		return DSERR_OUTOFMEMORY;
 	}
 
-	if (dsbd->dwBufferBytes % dsbd->lpwfxFormat->nBlockAlign)
+	if (mixin) {
+		/* a second of the format: the positions the mixer keeps go round in it */
+		dsb->buflen = dsbd->lpwfxFormat->nSamplesPerSec * dsbd->lpwfxFormat->nBlockAlign;
+		dsb->mixin_ring_frames = dsbd->lpwfxFormat->nSamplesPerSec;
+		dsb->mixin_ring = calloc(dsb->mixin_ring_frames * dsbd->lpwfxFormat->nChannels, sizeof(float));
+		if (!dsb->mixin_ring) {
+			IDirectSoundBuffer8_Release(&dsb->IDirectSoundBuffer8_iface);
+			return DSERR_OUTOFMEMORY;
+		}
+	}
+	else if (dsbd->dwBufferBytes % dsbd->lpwfxFormat->nBlockAlign)
 		dsb->buflen = dsbd->dwBufferBytes +
 			(dsbd->lpwfxFormat->nBlockAlign -
 			(dsbd->dwBufferBytes % dsbd->lpwfxFormat->nBlockAlign));
@@ -1123,15 +1251,9 @@ void secondarybuffer_destroy(IDirectSoundBufferImpl *This)
     free(This->notifies);
     free(This->pwfx);
     free(This->input_tail);
+    free(This->mixin_ring);
 
-    if (This->filters) {
-        int i;
-        for (i = 0; i < This->num_filters; i++) {
-            IMediaObject_Release(This->filters[i].obj);
-            if (This->filters[i].inplace) IMediaObjectInPlace_Release(This->filters[i].inplace);
-        }
-        free(This->filters);
-    }
+    filters_release(This->filters, This->num_filters);
 
     TRACE("(%p) released\n", This);
 
@@ -1188,6 +1310,10 @@ HRESULT IDirectSoundBufferImpl_Duplicate(
         *ppdsb = NULL;
         return DSERR_OUTOFMEMORY;
     }
+
+    /* the effects are the original's alone */
+    dsb->filters = NULL;
+    dsb->num_filters = 0;
 
     dsb->buffer->ref++;
     list_add_head(&dsb->buffer->buffers, &dsb->entry);

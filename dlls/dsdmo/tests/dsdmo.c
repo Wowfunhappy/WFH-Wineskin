@@ -313,7 +313,7 @@ static void test_chorus_parameters(void)
         return;
 
     hr = IDirectSoundFXChorus_GetAllParameters(chorus, &params);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     if (hr != S_OK)
         return;
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
@@ -341,7 +341,7 @@ static void test_compressor_parameters(void)
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
     hr = IDirectSoundFXCompressor_GetAllParameters(compressor, &params);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     if (hr != S_OK)
         return;
     ok(params.fGain == 0.0f, "Got gain %.8e dB.\n", params.fGain);
@@ -368,7 +368,7 @@ static void test_distortion_parameters(void)
         return;
 
     hr = IDirectSoundFXDistortion_GetAllParameters(distortion, &params);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     if (hr != S_OK)
         return;
     ok(params.fGain == -18.0f, "Got gain %.8e dB.\n", params.fGain);
@@ -395,7 +395,7 @@ static void test_echo_parameters(void)
         return;
 
     hr = IDirectSoundFXEcho_GetAllParameters(echo, &params);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     if (hr != S_OK)
         return;
     ok(params.fWetDryMix == 50.0f, "Got %.8e%% wetness.\n", params.fWetDryMix);
@@ -422,7 +422,7 @@ static void test_flanger_parameters(void)
         return;
 
     hr = IDirectSoundFXFlanger_GetAllParameters(flanger, &params);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     if (hr != S_OK)
         return;
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
@@ -451,7 +451,7 @@ static void test_gargle_parameters(void)
         return;
 
     hr = IDirectSoundFXGargle_GetAllParameters(gargle, &params);
-    todo_wine ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     if (hr != S_OK)
         return;
     ok(params.dwRateHz == 20, "Got rate %lu Hz.\n", params.dwRateHz);
@@ -480,10 +480,10 @@ static void test_eq_parameters(void)
 
     params.fCenter = 79.0f;
     hr = IDirectSoundFXParamEq_SetAllParameters(eq, &params);
-    todo_wine ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
     params.fCenter = 16001.0f;
     hr = IDirectSoundFXParamEq_SetAllParameters(eq, &params);
-    todo_wine ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
     params.fCenter = 738.0f;
     hr = IDirectSoundFXParamEq_SetAllParameters(eq, &params);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
@@ -527,10 +527,10 @@ static void test_reverb_parameters(void)
 
     params.lRoom = -10001;
     hr = IDirectSoundFXI3DL2Reverb_SetAllParameters(reverb, &params);
-    todo_wine ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
     params.lRoom = 1;
     hr = IDirectSoundFXI3DL2Reverb_SetAllParameters(reverb, &params);
-    todo_wine ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
     params.lRoom = -900;
     hr = IDirectSoundFXI3DL2Reverb_SetAllParameters(reverb, &params);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);

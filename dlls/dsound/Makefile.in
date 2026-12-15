@@ -16,4 +16,5 @@ SOURCES = \
 	mixer.c \
 	primary.c \
 	propset.c \
+	send.c \
 	sound3d.c

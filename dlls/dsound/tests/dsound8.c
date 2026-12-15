@@ -1640,7 +1640,7 @@ static void test_effects(void)
     results[0] = 0xdeadbeef;
     hr = IDirectSoundBuffer8_SetFX(buffer8, 1, effects, results);
     ok(hr == DSERR_INVALIDCALL, "Got hr %#lx.\n", hr);
-    todo_wine ok(results[0] == 0xdeadbeef, "Got result %#lx.\n", results[0]);
+    ok(results[0] == 0xdeadbeef, "Got result %#lx.\n", results[0]);
     hr = IDirectSoundBuffer8_Unlock(buffer8, ptr1, size1, ptr2, size2);
     ok(hr == DS_OK, "Got hr %#lx.\n", hr);
 
@@ -1649,7 +1649,7 @@ static void test_effects(void)
     results[0] = 0xdeadbeef;
     hr = IDirectSoundBuffer8_SetFX(buffer8, 1, effects, results);
     ok(hr == DSERR_INVALIDCALL, "Got hr %#lx.\n", hr);
-    todo_wine ok(results[0] == 0xdeadbeef, "Got result %#lx.\n", results[0]);
+    ok(results[0] == 0xdeadbeef, "Got result %#lx.\n", results[0]);
     hr = IDirectSoundBuffer8_Stop(buffer8);
     ok(hr == DS_OK, "Got hr %#lx.\n", hr);
     ok(!WaitForSingleObject(notify_params.hEventNotify, 1000), "Wait timed out.\n");
@@ -1705,7 +1705,7 @@ static void test_effects(void)
     ok(results[1] == DSFXR_UNKNOWN, "Got result %#lx.\n", results[1]);
 
     hr = IDirectSoundBuffer8_GetObjectInPath(buffer8, &GUID_All_Objects, 0, &IID_IMediaObject, (void **)&dmo);
-    todo_wine ok(hr == DSERR_OBJECTNOTFOUND, "Got hr %#lx.\n", hr);
+    ok(hr == DSERR_OBJECTNOTFOUND, "Got hr %#lx.\n", hr);
 
     effects[0].guidDSFXClass = GUID_DSFX_STANDARD_PARAMEQ;
     effects[1].guidDSFXClass = GUID_DSFX_STANDARD_I3DL2REVERB;
@@ -1833,7 +1833,7 @@ static void test_effects(void)
     results[0] = 0xdeadbeef;
     hr = IDirectSoundBuffer8_SetFX(buffer8, 1, effects, results);
     ok(hr == DMO_E_TYPE_NOT_ACCEPTED, "Got hr %#lx.\n", hr);
-    todo_wine ok(results[0] == DSFXR_UNKNOWN, "Got result %#lx.\n", results[0]);
+    ok(results[0] == DSFXR_UNKNOWN, "Got result %#lx.\n", results[0]);
 
     IDirectSoundNotify_Release(notify);
     IDirectSoundBuffer8_Release(buffer8);

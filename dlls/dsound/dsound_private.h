@@ -51,10 +51,16 @@ typedef struct _DSVOLUMEPAN
     LONG	lPan;
 } DSVOLUMEPAN,*PDSVOLUMEPAN;
 
+#include "dsound_wine.h"
+
+struct ds_send;
+
+/* An effect of a buffer's chain: a DMO, or a send to a mix-in buffer (send.c), which has no DMO. */
 typedef struct DSFilter {
     GUID guid;
     IMediaObject* obj;
     IMediaObjectInPlace* inplace;
+    struct ds_send *send;
 } DSFilter;
 
 /*****************************************************************************
@@ -81,6 +87,7 @@ struct DirectSoundDevice
     int                         lfe_channel;
     BYTE                       *filter_buffer;
     float                      *cp_buffer, *linear_buffer;
+    DWORD                       mix_serial;
     DWORD                       filter_buffer_len, cp_buffer_len, linear_buffer_len;
     CO_MTA_USAGE_COOKIE         mta_cookie;
 
@@ -160,6 +167,14 @@ struct IDirectSoundBufferImpl
     const struct channel_map   *out_channel_map;
     int                         num_filters;
     DSFilter*                   filters;
+    /* a mix-in buffer (dsound_wine.h; mixin_ring is set for one): what the send effects of other buffers add for it, frames of its own
+     * format's rate and channels in a ring; mixin_read counts the frames the mixer took since the buffer's last
+     * start, which mixin_epoch numbers */
+    float                      *mixin_ring;
+    DWORD                       mixin_ring_frames;
+    ULONGLONG                   mixin_read;
+    DWORD                       mixin_epoch;
+    DWORD                       mix_serial;
 
     struct list entry;
 };
@@ -213,6 +228,18 @@ void DSOUND_RecalcFormat(IDirectSoundBufferImpl *dsb);
 DWORD DSOUND_secpos_to_bufpos(const IDirectSoundBufferImpl *dsb, DWORD secpos, DWORD secmixpos, float *overshot);
 
 DWORD CALLBACK DSOUND_mixthread(void *ptr);
+
+/* send.c */
+
+HRESULT ds_send_create(IDirectSoundBufferImpl *dest, struct ds_send **send);
+void ds_send_release(struct ds_send *send);
+HRESULT ds_send_query_interface(struct ds_send *send, REFIID iid, void **out);
+IDirectSoundBufferImpl *ds_send_get_dest(const struct ds_send *send);
+void ds_send_clear_dest(struct ds_send *send, const IDirectSoundBufferImpl *dest);
+void ds_send_restart(struct ds_send *send);
+void ds_send_push(struct ds_send *send, const IDirectSoundBufferImpl *source, BYTE *data, DWORD frames);
+void ds_mixin_collect(IDirectSoundBufferImpl *dsb, BYTE *dst, DWORD frames);
+void ds_mixin_restart(IDirectSoundBufferImpl *dsb);
 
 /* sound3d.c */
 
