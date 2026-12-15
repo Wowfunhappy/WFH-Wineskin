@@ -132,6 +132,98 @@ static void appbar_cliprect( HWND hwnd, RECT *rect )
     }
 }
 
+/* WINESKIN: messages that include/shellapi.h does not name */
+#ifndef ABM_GETAUTOHIDEBAREX
+#define ABM_GETAUTOHIDEBAREX 0x0000000b
+#define ABM_SETAUTOHIDEBAREX 0x0000000c
+#endif
+
+/* WINESKIN: the taskbar's rect and the edge of the primary monitor it lies along. The taskbar is the
+   Shell_TrayWnd window while it is shown along a whole edge. Otherwise the bars of the host's desktop (the
+   Mac's menu bar and Dock) stand for it: they are what the monitor's work area leaves out, as a Windows
+   taskbar is, and the taskbar is the widest of those strips, the bottom one of equal strips. With no strip
+   the answer is an empty rect on the bottom edge. */
+static UINT get_taskbar_pos( RECT *rect )
+{
+    static const POINT origin;
+    MONITORINFO info = { sizeof(info) };
+    RECT *monitor = &info.rcMonitor, *work = &info.rcWork;
+    HWND tray = FindWindowW( L"Shell_TrayWnd", NULL );
+    int strip[ABE_BOTTOM + 1];
+    UINT edge, best = ABE_BOTTOM;
+
+    if (!GetMonitorInfoW( MonitorFromPoint( origin, MONITOR_DEFAULTTOPRIMARY ), &info ))
+    {
+        SetRect( monitor, 0, 0, GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ) );
+        *work = *monitor;
+    }
+
+    if (tray && IsWindowVisible( tray ) && GetWindowRect( tray, rect ))
+    {
+        if (rect->left <= monitor->left && rect->right >= monitor->right &&
+            rect->bottom - rect->top < monitor->bottom - monitor->top)
+            return rect->top <= monitor->top ? ABE_TOP : ABE_BOTTOM;
+        if (rect->top <= monitor->top && rect->bottom >= monitor->bottom &&
+            rect->right - rect->left < monitor->right - monitor->left)
+            return rect->left <= monitor->left ? ABE_LEFT : ABE_RIGHT;
+    }
+
+    strip[ABE_LEFT] = work->left - monitor->left;
+    strip[ABE_TOP] = work->top - monitor->top;
+    strip[ABE_RIGHT] = monitor->right - work->right;
+    strip[ABE_BOTTOM] = monitor->bottom - work->bottom;
+    for (edge = ABE_LEFT; edge <= ABE_BOTTOM; edge++)
+        if (strip[edge] > strip[best]) best = edge;
+
+    *rect = *monitor;
+    switch (best)
+    {
+    case ABE_LEFT:   rect->right = rect->left + max( strip[best], 0 ); break;
+    case ABE_TOP:    rect->bottom = rect->top + max( strip[best], 0 ); break;
+    case ABE_RIGHT:  rect->left = rect->right - max( strip[best], 0 ); break;
+    case ABE_BOTTOM: rect->top = rect->bottom - max( strip[best], 0 ); break;
+    }
+    return best;
+}
+
+/* WINESKIN: the place of the auto-hide bar of a monitor's edge; the monitor is the one of the rect, or the
+   primary one. A bar whose window is gone has left its edge. */
+struct autohide_bar
+{
+    struct list entry;
+    HMONITOR monitor;
+    UINT edge;
+    HWND hwnd;
+};
+
+static struct list autohide_bars = LIST_INIT(autohide_bars);
+
+static HWND *get_autohide_bar( const RECT *rect, UINT edge, BOOL create )
+{
+    static HWND none;
+    static const POINT origin;
+    HMONITOR monitor = rect ? MonitorFromRect( rect, MONITOR_DEFAULTTOPRIMARY )
+                            : MonitorFromPoint( origin, MONITOR_DEFAULTTOPRIMARY );
+    struct autohide_bar *bar;
+
+    LIST_FOR_EACH_ENTRY( bar, &autohide_bars, struct autohide_bar, entry )
+    {
+        if (bar->monitor != monitor || bar->edge != edge) continue;
+        if (bar->hwnd && !IsWindow( bar->hwnd )) bar->hwnd = 0;
+        return &bar->hwnd;
+    }
+    if (!create)
+    {
+        none = 0;
+        return &none;
+    }
+    if (!(bar = calloc( 1, sizeof(*bar) ))) return NULL;
+    bar->monitor = monitor;
+    bar->edge = edge;
+    list_add_tail( &autohide_bars, &bar->entry );
+    return &bar->hwnd;
+}
+
 static UINT_PTR handle_appbarmessage(DWORD msg, struct appbar_data_msg *abd)
 {
     struct appbar_data* data;
@@ -198,26 +290,38 @@ static UINT_PTR handle_appbarmessage(DWORD msg, struct appbar_data_msg *abd)
         }
         return TRUE;
     case ABM_GETSTATE:
-        FIXME( "SHAppBarMessage(ABM_GETSTATE): stub\n" );
-        return ABS_ALWAYSONTOP | ABS_AUTOHIDE;
+        /* WINESKIN: the taskbar stays above other windows and never hides itself */
+        return ABS_ALWAYSONTOP;
     case ABM_GETTASKBARPOS:
-        FIXME( "SHAppBarMessage(ABM_GETTASKBARPOS, hwnd=%p): stub\n", hwnd );
-        /* Report the taskbar is at the bottom of the screen. */
-        abd->rc.left = 0;
-        abd->rc.right = GetSystemMetrics(SM_CXSCREEN);
-        abd->rc.bottom = GetSystemMetrics(SM_CYSCREEN);
-        abd->rc.top = abd->rc.bottom-1;
-        abd->uEdge = ABE_BOTTOM;
+        abd->uEdge = get_taskbar_pos( &abd->rc ); /* WINESKIN */
         return TRUE;
     case ABM_ACTIVATE:
         return TRUE;
+    /* WINESKIN: the appbars registered as auto-hide bars, one for each edge of a monitor */
     case ABM_GETAUTOHIDEBAR:
-        FIXME( "SHAppBarMessage(ABM_GETAUTOHIDEBAR, hwnd=%p, edge=%x): stub\n", hwnd, abd->uEdge );
-        return 0;
+    case ABM_GETAUTOHIDEBAREX:
+        if (abd->uEdge > ABE_BOTTOM) return 0;
+        return (UINT_PTR)*get_autohide_bar( msg == ABM_GETAUTOHIDEBAREX ? &abd->rc : NULL, abd->uEdge, FALSE );
     case ABM_SETAUTOHIDEBAR:
-        FIXME( "SHAppBarMessage(ABM_SETAUTOHIDEBAR, hwnd=%p, edge=%x, lparam=%s): stub\n", hwnd,
-               abd->uEdge, wine_dbgstr_longlong( abd->lParam ) );
+    case ABM_SETAUTOHIDEBAREX:
+    {
+        HWND *bar;
+
+        if (abd->uEdge > ABE_BOTTOM) return FALSE;
+        bar = get_autohide_bar( msg == ABM_SETAUTOHIDEBAREX ? &abd->rc : NULL, abd->uEdge, abd->lParam != 0 );
+        if (!bar) return FALSE;
+        if (abd->lParam)
+        {
+            if (*bar && *bar != hwnd) return FALSE;  /* the edge has an auto-hide bar */
+            *bar = hwnd;
+        }
+        else
+        {
+            if (*bar != hwnd) return FALSE;
+            *bar = 0;
+        }
         return TRUE;
+    }
     case ABM_WINDOWPOSCHANGED:
         return TRUE;
     default:
