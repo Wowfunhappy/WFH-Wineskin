@@ -187,16 +187,21 @@ static HRESULT WINAPI IDirectMusicAudioPathImpl_GetObjectInPath (IDirectMusicAud
 	switch (dwStage) {
         case DMUS_PATH_BUFFER:
         case DMUS_PATH_BUFFER_DMO:
+        case DMUS_PATH_MIXIN_BUFFER:
+        case DMUS_PATH_MIXIN_BUFFER_DMO:
         {
           /* WINESKIN: the buffers of the PChannel's range, or of the whole path (DMUS_PCHANNEL_ALL), by index: a
-           * buffer of the kind asked for, or an effect of the buffer's, by class and index */
+           * buffer of the kind asked for, or an effect of the buffer's, by class and index. The path's mix-in
+           * buffers, which are no PChannel's, are counted by themselves. */
           struct path_buffer *path_buffer = NULL;
           IDirectSoundBuffer8 *buffer8;
-          UINT i;
+          BOOL mixin = dwStage == DMUS_PATH_MIXIN_BUFFER || dwStage == DMUS_PATH_MIXIN_BUFFER_DMO;
+          UINT i, n;
 
-          if (dwPChannel == DMUS_PCHANNEL_ALL)
+          if (mixin || dwPChannel == DMUS_PCHANNEL_ALL)
           {
-              if (dwBuffer < This->channels.buffer_count) path_buffer = This->channels.buffers[dwBuffer];
+              for (i = 0, n = 0; i < This->channels.buffer_count && !path_buffer; i++)
+                  if (This->channels.buffers[i]->mixin == mixin && n++ == dwBuffer) path_buffer = This->channels.buffers[i];
           }
           else for (i = 0; i < This->channels.range_count; i++)
           {
@@ -209,7 +214,7 @@ static HRESULT WINAPI IDirectMusicAudioPathImpl_GetObjectInPath (IDirectMusicAud
           }
           if (!path_buffer) break;
 
-          if (dwStage == DMUS_PATH_BUFFER_DMO)
+          if (dwStage == DMUS_PATH_BUFFER_DMO || dwStage == DMUS_PATH_MIXIN_BUFFER_DMO)
           {
               if (FAILED(hr = IDirectSoundBuffer_QueryInterface(path_buffer->desc.buffer, &IID_IDirectSoundBuffer8,
                       (void **)&buffer8)))
@@ -901,27 +906,30 @@ static BOOL path_config_get_buffer_desc(struct audio_path_config *This, struct a
         const GUID *guid, BOOL with_reverb, struct path_buffer_desc *desc)
 {
     struct audio_path_buffer *buffer, *found = NULL;
+    struct audio_path_port_config *other;
+    BOOL mixin;
     UINT i;
 
     LIST_FOR_EACH_ENTRY(buffer, &port_config->buffers, struct audio_path_buffer, entry)
         if (!found && IsEqualGUID(&buffer->header.guidBufferID, guid)) found = buffer;
     LIST_FOR_EACH_ENTRY(buffer, &This->buffers, struct audio_path_buffer, entry)
         if (!found && IsEqualGUID(&buffer->header.guidBufferID, guid)) found = buffer;
+    /* a buffer that an effect sends to can be any port configuration's */
+    LIST_FOR_EACH_ENTRY(other, &This->port_config_entries, struct audio_path_port_config, entry)
+        LIST_FOR_EACH_ENTRY(buffer, &other->buffers, struct audio_path_buffer, entry)
+            if (!found && IsEqualGUID(&buffer->header.guidBufferID, guid)) found = buffer;
 
     if (!found)
     {
-        BOOL shared = IsEqualGUID(guid, &GUID_Buffer_Reverb) || (with_reverb && IsEqualGUID(guid, &GUID_Buffer_Stereo));
+        BOOL shared = IsEqualGUID(guid, &GUID_Buffer_Reverb) || IsEqualGUID(guid, &GUID_Buffer_EnvReverb)
+                || (with_reverb && IsEqualGUID(guid, &GUID_Buffer_Stereo));
 
         if (path_buffer_desc_standard(guid, shared, desc)) return TRUE;
         FIXME("Unsupported buffer guid %s\n", debugstr_dmguid(guid));
         return FALSE;
     }
 
-    if (found->header.dwFlags & DMUS_BUFFERF_MIXIN)
-    {
-        FIXME("Mix-in buffer %s is not supported\n", debugstr_dmguid(guid));
-        return FALSE;
-    }
+    mixin = !!(found->header.dwFlags & DMUS_BUFFERF_MIXIN);
     if ((found->header.dwFlags & DMUS_BUFFERF_DEFINED) || !found->has_desc)
     {
         if (path_buffer_desc_standard(guid, !!(found->header.dwFlags & DMUS_BUFFERF_SHARED), desc)) return TRUE;
@@ -944,6 +952,17 @@ static BOOL path_config_get_buffer_desc(struct audio_path_config *This, struct a
     desc->channels = found->desc.nChannels;
     desc->volume = found->desc.lVolume;
     desc->pan = found->desc.lPan;
+    desc->effect_count = found->effect_count;
+    desc->effects = (const struct path_effect_desc *)found->effects;
+
+    /* a mix-in buffer has effects and no buses: the synthesizer renders nothing to it */
+    if (mixin)
+    {
+        desc->mixin = TRUE;
+        desc->flags |= DSBCAPS_CTRLFX;
+        desc->flags &= ~(DSBCAPS_CTRL3D | DSBCAPS_MUTE3DATMAXDISTANCE);
+        return TRUE;
+    }
 
     /* a bus for each channel, or one bus for all: without bus ids a mono buffer has mono sound and a stereo one
        the left and right */
@@ -968,8 +987,6 @@ static BOOL path_config_get_buffer_desc(struct audio_path_config *This, struct a
             desc->functions[i] = DSBUSID_DYNAMIC_0;
 
     if (found->has_3d) desc->params_3d = &found->params_3d;
-    desc->effect_count = found->effect_count;
-    desc->effects = (const struct path_effect_desc *)found->effects;
     return TRUE;
 }
 
@@ -996,7 +1013,7 @@ HRESULT path_config_get_audio_path_params(IUnknown *iface, struct path_desc *des
     struct audio_path_pchannel_to_buffer *entry;
     struct path_buffer_desc buffer_desc;
     DWORD groups = 0;
-    UINT i, j;
+    UINT i, j, n;
     void *ptr;
 
     memset(desc, 0, sizeof(*desc));
@@ -1036,12 +1053,42 @@ HRESULT path_config_get_audio_path_params(IUnknown *iface, struct path_desc *des
                 {
                     if (!path_config_get_buffer_desc(This, port_config, &entry->guids[i], with_reverb, &buffer_desc))
                         continue;
+                    if (buffer_desc.mixin)
+                    {
+                        WARN("PChannels %lu-%lu name the mix-in buffer %s\n", range->base, range->base + range->count - 1,
+                                debugstr_dmguid(&entry->guids[i]));
+                        continue;
+                    }
                     if (!(ptr = realloc(desc->buffers, (desc->buffer_count + 1) * sizeof(*desc->buffers)))) goto failed;
                     desc->buffers = ptr;
                     desc->buffers[desc->buffer_count++] = buffer_desc;
                 }
                 range->buffers[range->buffer_count++] = j;
             }
+        }
+    }
+
+    /* the mix-in buffers that effects of the path's buffers send to, and those that these send to */
+    for (i = 0; i < desc->buffer_count; i++)
+    {
+        UINT count = desc->buffers[i].effect_count;
+
+        for (n = 0; n < count; n++)
+        {
+            const GUID *guid = &desc->buffers[i].effects[n].header.guidSendBuffer;
+
+            if (IsEqualGUID(guid, &GUID_NULL)) continue;
+            for (j = 0; j < desc->buffer_count; j++)
+                if (IsEqualGUID(&desc->buffers[j].guid, guid)) break;
+            if (j < desc->buffer_count) continue;
+            if (!path_config_get_buffer_desc(This, first, guid, FALSE, &buffer_desc) || !buffer_desc.mixin)
+            {
+                WARN("Send buffer %s is no mix-in buffer\n", debugstr_dmguid(guid));
+                continue;
+            }
+            if (!(ptr = realloc(desc->buffers, (desc->buffer_count + 1) * sizeof(*desc->buffers)))) goto failed;
+            desc->buffers = ptr;
+            desc->buffers[desc->buffer_count++] = buffer_desc;
         }
     }
 

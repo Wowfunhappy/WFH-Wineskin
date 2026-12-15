@@ -44,6 +44,7 @@
 
 #include "dmobject.h"
 #include "dmusic_buses.h" /* WINESKIN */
+#include "../dsound/dsound_wine.h" /* WINESKIN: mix-in buffers and send effects */
 
 /*****************************************************************************
  * Interfaces
@@ -51,7 +52,9 @@
 typedef struct IDirectMusicAudioPathImpl IDirectMusicAudioPathImpl;
 struct midi_parser;
 
-/* WINESKIN: an effect of a buffer of audio paths: the class of its object, and the data the object loads */
+/* WINESKIN: an effect of a buffer of audio paths: the class of its object, and the data the object loads. One whose
+ * header names a send buffer is a send effect (dsound_wine.h) to the mix-in buffer of that name in the path, whatever
+ * its class. */
 struct path_effect_desc
 {
     DSOUND_IO_DXDMO_HEADER header;
@@ -62,11 +65,13 @@ struct path_effect_desc
 /* WINESKIN: what a buffer of audio paths is made from, a standard buffer's (path_buffer_desc_standard()) or that of an
  * audio path configuration's buffer descriptor: the buffer's name, whether it is the performance's one of that name for
  * all paths or the path's own, its DirectSound capabilities, channels, volume and pan, what the bus of each channel
- * carries (see struct wine_dmus_bus_buffer; one bus for all channels if there is one), its 3D parameters and effects */
+ * carries (see struct wine_dmus_bus_buffer; one bus for all channels if there is one), its 3D parameters and effects.
+ * A mix-in buffer (dsound_wine.h) has no buses: its sound is what send effects of the path's other buffers give it. */
 struct path_buffer_desc
 {
     GUID guid;
     BOOL shared;
+    BOOL mixin;
     BOOL named_buses; /* its buses are the ones its functions name, not dynamic ones of its own */
     DWORD flags;
     WORD channels;
@@ -87,7 +92,8 @@ struct path_range_desc
     UINT *buffers;
 };
 
-/* WINESKIN: what an audio path is made from: its buffers and which of its PChannels render to which */
+/* WINESKIN: what an audio path is made from: its buffers and which of its PChannels render to which (to none of the
+ * mix-in buffers, which are in no range) */
 struct path_desc
 {
     struct path_buffer_desc *buffers;
@@ -97,14 +103,16 @@ struct path_desc
 };
 
 /* WINESKIN: a DirectSound buffer of audio paths, which the sink of their port feeds with the sound of the buses it takes
- * (dmusic_buses.h). A shared buffer is the performance's one of its name for all paths. */
+ * (dmusic_buses.h). A shared buffer is the performance's one of its name for all paths. A mix-in buffer is not the
+ * sink's: it plays by itself, a shared one from when it is made, a path's own while the path is active. */
 struct path_buffer
 {
     struct list entry; /* in the performance's shared buffers, or an empty list */
     LONG ref; /* the paths that have it, and the performance for a shared one */
     GUID guid; /* a standard buffer's (GUID_Buffer_Stereo, ...) or that of a configuration's buffer descriptor */
     struct wine_dmus_bus_buffer desc;
-    BOOL attached; /* to the sink */
+    BOOL mixin;
+    BOOL attached; /* to the sink; a mix-in buffer: playing */
     BOOL owned; /* its dynamic buses are taken in the performance */
 };
 

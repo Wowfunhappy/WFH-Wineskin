@@ -94,8 +94,9 @@ struct performance
 
     IReferenceClock *master_clock;
     REFERENCE_TIME init_time;
-    /* WINESKIN: the tempo map, see performance_set_tempo() */
-    struct tempo_change { MUSIC_TIME music_time; REFERENCE_TIME time; double tempo; } tempo_changes[64];
+    /* WINESKIN: the tempo map, see performance_set_tempo(): base is the tempo the music has, tempo that times the
+     * master tempo (GUID_PerfMasterTempo), which the conversions use */
+    struct tempo_change { MUSIC_TIME music_time; REFERENCE_TIME time; double base, tempo; } tempo_changes[64];
     UINT tempo_change_count;
     struct list messages;
 
@@ -599,7 +600,8 @@ static HRESULT WINAPI performance_Init(IDirectMusicPerformance8 *iface, IDirectM
     }
     This->tempo_changes[0].music_time = 0;
     This->tempo_changes[0].time = This->init_time;
-    This->tempo_changes[0].tempo = 120.0;
+    This->tempo_changes[0].base = 120.0;
+    This->tempo_changes[0].tempo = 120.0 * This->fMasterTempo;
     This->tempo_change_count = 1;
 
     if (dmusic && !*dmusic)
@@ -1181,10 +1183,61 @@ void performance_set_tempo(IDirectMusicPerformance8 *iface, MUSIC_TIME music_tim
     }
     This->tempo_changes[This->tempo_change_count].music_time = music_time;
     This->tempo_changes[This->tempo_change_count].time = time;
-    This->tempo_changes[This->tempo_change_count].tempo = tempo;
+    This->tempo_changes[This->tempo_change_count].base = tempo;
+    This->tempo_changes[This->tempo_change_count].tempo = tempo * This->fMasterTempo;
     This->tempo_change_count++;
     TRACE("tempo %f from music time %ld (%I64d), %u changes\n", tempo, music_time, time, This->tempo_change_count);
     LeaveCriticalSection(&This->safe);
+}
+
+/* WINESKIN: the master tempo scales the music's tempo from now on: the map gets a change at the current time, and
+ * the changes after it, which control or primary segments have queued, keep their music times and move in time */
+static HRESULT performance_set_master_tempo(struct performance *This, float scale)
+{
+    struct tempo_change *changes = This->tempo_changes, now;
+    MUSIC_TIME music_time;
+    REFERENCE_TIME time;
+    UINT i;
+
+    if (!(scale >= DMUS_MASTERTEMPO_MIN && scale <= DMUS_MASTERTEMPO_MAX)) return E_INVALIDARG;
+
+    EnterCriticalSection(&This->safe);
+    This->fMasterTempo = scale;
+    if (!This->master_clock || FAILED(IDirectMusicPerformance8_GetTime(&This->IDirectMusicPerformance8_iface, &time, &music_time)))
+    {
+        /* no clock yet: Init() starts the map with it */
+        for (i = 0; i < This->tempo_change_count; i++) changes[i].tempo = changes[i].base * scale;
+    }
+    else
+    {
+        for (i = This->tempo_change_count; i > 1 && changes[i - 1].music_time > music_time; i--) ;
+        now.music_time = music_time;
+        now.time = time;
+        now.base = changes[i - 1].base;
+        now.tempo = now.base * scale;
+        if (changes[i - 1].music_time == music_time) i--;
+        else if (This->tempo_change_count == ARRAY_SIZE(This->tempo_changes))
+        {
+            memmove(changes, changes + 1, (ARRAY_SIZE(This->tempo_changes) - 1) * sizeof(*changes));
+            This->tempo_change_count--;
+            i--;
+        }
+        if (changes[i].music_time != music_time || i == This->tempo_change_count)
+        {
+            memmove(changes + i + 1, changes + i, (This->tempo_change_count - i) * sizeof(*changes));
+            This->tempo_change_count++;
+        }
+        changes[i] = now;
+        for (i++; i < This->tempo_change_count; i++)
+        {
+            changes[i].time = changes[i - 1].time + (600000000.0 * (changes[i].music_time - changes[i - 1].music_time))
+                    / (changes[i - 1].tempo * DMUS_PPQ);
+            changes[i].tempo = changes[i].base * scale;
+        }
+    }
+    TRACE("master tempo %f, %u changes\n", scale, This->tempo_change_count);
+    LeaveCriticalSection(&This->safe);
+    return S_OK;
 }
 
 /* WINESKIN: whether the segment's tempo is the performance's (the control segment, or the primary) */
@@ -1541,12 +1594,21 @@ static void performance_assign_path_buses(struct performance *This, struct path_
     }
 }
 
-/* WINESKIN: has the sink of the paths' port feed a buffer, or stop */
+/* WINESKIN: has the sink of the paths' port feed a buffer, or stop; a mix-in buffer, which the sink has nothing for,
+ * plays or stops */
 static void performance_attach_path_buffer(struct performance *This, struct path_buffer *buffer, BOOL attach)
 {
     HRESULT hr;
 
     if (buffer->attached == attach || !This->path_port) return;
+    if (buffer->mixin)
+    {
+        if (attach) hr = IDirectSoundBuffer_Play(buffer->desc.buffer, 0, 0, DSBPLAY_LOOPING);
+        else hr = IDirectSoundBuffer_Stop(buffer->desc.buffer);
+        if (FAILED(hr)) WARN("Failed to %s mix-in buffer %p, hr %#lx\n", attach ? "play" : "stop", buffer->desc.buffer, hr);
+        else buffer->attached = attach;
+        return;
+    }
     if (FAILED(hr = port_set_property(This->path_port, &GUID_WINE_DMUS_PROP_BusBuffer, attach ? 0 : 1,
             &buffer->desc, sizeof(buffer->desc))))
         WARN("Failed to %s buffer %p, hr %#lx\n", attach ? "attach" : "detach", buffer->desc.buffer, hr);
@@ -1580,10 +1642,13 @@ static void performance_free_dynamic_buses(struct performance *This, struct path
     buffer->owned = FALSE;
 }
 
-/* WINESKIN: the standard buffers, by name: stereo, reverb (the synthesizer's reverb, in stereo), mono and 3D. A shared
+/* WINESKIN: the standard buffers, by name: stereo, reverb (the synthesizer's reverb, in stereo), mono, 3D and the
+ * environmental reverb, a stereo mix-in buffer with an I3DL2 reverb for the sends of other buffers. A shared
  * stereo or reverb one takes the buses its functions name, as the standard audio path of music has them. */
 BOOL path_buffer_desc_standard(const GUID *guid, BOOL shared, struct path_buffer_desc *desc)
 {
+    static struct path_effect_desc env_reverb;
+
     memset(desc, 0, sizeof(*desc));
     desc->guid = *guid;
     desc->shared = shared;
@@ -1619,15 +1684,25 @@ BOOL path_buffer_desc_standard(const GUID *guid, BOOL shared, struct path_buffer
         desc->bus_count = 1;
         desc->functions[0] = DSBUSID_DYNAMIC_0;
     }
+    else if (IsEqualGUID(guid, &GUID_Buffer_EnvReverb))
+    {
+        env_reverb.header.guidDSFXClass = GUID_DSFX_STANDARD_I3DL2REVERB;
+        desc->mixin = TRUE;
+        desc->channels = 2;
+        desc->effect_count = 1;
+        desc->effects = &env_reverb;
+    }
     else return FALSE;
 
     return TRUE;
 }
 
 /* WINESKIN: gives a buffer its effects, in their order: the objects of their classes, each of which loads its data
- * (IPersistStream) if it has any. An effect that sends to another buffer is left out. A buffer whose effects can't
+ * (IPersistStream) if it has any. An effect whose header names a send buffer is a send (dsound_wine.h) to the mix-in
+ * buffer of that name among the path's buffers; without that buffer it is left out. A buffer whose effects can't
  * be made plays without them. */
-static void path_buffer_set_effects(IDirectSoundBuffer *buffer, const struct path_buffer_desc *desc)
+static void path_buffer_set_effects(IDirectSoundBuffer *buffer, const struct path_buffer_desc *desc,
+        struct path_buffer **path_buffers, UINT path_buffer_count)
 {
     static const LARGE_INTEGER zero;
     IDirectSoundBuffer8 *buffer8;
@@ -1636,7 +1711,7 @@ static void path_buffer_set_effects(IDirectSoundBuffer *buffer, const struct pat
     DWORD *results;
     UINT *indexes;
     IStream *stream;
-    UINT i, count = 0;
+    UINT i, j, count = 0;
     HRESULT hr;
 
     if (!desc->effect_count) return;
@@ -1649,15 +1724,24 @@ static void path_buffer_set_effects(IDirectSoundBuffer *buffer, const struct pat
     {
         const DSOUND_IO_DXDMO_HEADER *header = &desc->effects[i].header;
 
+        effects[count].dwSize = sizeof(*effects);
         if (!IsEqualGUID(&header->guidSendBuffer, &GUID_NULL))
         {
-            FIXME("Effect %s that sends to buffer %s is not supported\n", debugstr_dmguid(&header->guidDSFXClass),
-                    debugstr_dmguid(&header->guidSendBuffer));
-            continue;
+            for (j = 0; j < path_buffer_count; j++)
+                if (path_buffers[j]->mixin && IsEqualGUID(&path_buffers[j]->guid, &header->guidSendBuffer)) break;
+            if (j == path_buffer_count)
+            {
+                WARN("No mix-in buffer %s for a send of buffer %p\n", debugstr_dmguid(&header->guidSendBuffer), buffer);
+                continue;
+            }
+            effects[count].guidDSFXClass = CLSID_WineDirectSoundSend;
+            effects[count].dwReserved1 = (DWORD_PTR)path_buffers[j]->desc.buffer;
         }
-        effects[count].dwSize = sizeof(*effects);
-        effects[count].dwFlags = header->dwEffectFlags;
-        effects[count].guidDSFXClass = header->guidDSFXClass;
+        else
+        {
+            effects[count].dwFlags = header->dwEffectFlags & (DSFX_LOCHARDWARE | DSFX_LOCSOFTWARE);
+            effects[count].guidDSFXClass = header->guidDSFXClass;
+        }
         indexes[count++] = i;
     }
     if (!count) goto done;
@@ -1702,9 +1786,10 @@ done:
 /* WINESKIN: gives a path a buffer (see struct path_buffer_desc): the performance's shared one of that name, made with
  * the first path that has one, or one of its own. Shared buffers are fed from when they are made, a path's own while it
  * is active. Its format is the synthesizer's with the channels asked for, 16-bit, and it holds 2 seconds as the sink's
- * own does. */
+ * own does. A buffer that is made here has no effects yet (created says so): its sends need the path's other buffers,
+ * see performance_start_path_buffer(). */
 static HRESULT performance_get_path_buffer(struct performance *This, const struct path_buffer_desc *buffer_desc,
-        struct path_buffer **ret_buffer)
+        struct path_buffer **ret_buffer, BOOL *created)
 {
     DSBUFFERDESC desc = {.dwSize = sizeof(desc)};
     IDirectSound3DBuffer *buffer_3d;
@@ -1721,6 +1806,7 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
             if (!IsEqualGUID(&buffer->guid, &buffer_desc->guid)) continue;
             InterlockedIncrement(&buffer->ref);
             *ret_buffer = buffer;
+            *created = FALSE;
             return S_OK;
         }
     }
@@ -1730,6 +1816,7 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
     list_init(&buffer->entry);
     buffer->ref = 1;
     buffer->guid = buffer_desc->guid;
+    buffer->mixin = buffer_desc->mixin;
 
     format.wFormatTag = WAVE_FORMAT_PCM;
     format.nChannels = buffer_desc->channels;
@@ -1740,6 +1827,11 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
     desc.dwFlags = buffer_desc->flags;
     desc.dwBufferBytes = 2 * format.nAvgBytesPerSec;
     desc.lpwfxFormat = &format;
+    if (buffer_desc->mixin)
+    {
+        desc.dwBufferBytes = 0;
+        desc.dwReserved = WINE_DSOUND_MIXIN_BUFFER;
+    }
     if (buffer_desc->params_3d && (desc.dwFlags & DSBCAPS_CTRL3D))
         desc.guid3DAlgorithm = buffer_desc->params_3d->guid3DAlgorithm;
 
@@ -1788,7 +1880,18 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
             IDirectSound3DBuffer_Release(buffer_3d);
         }
     }
-    path_buffer_set_effects(buffer->desc.buffer, buffer_desc);
+    TRACE("path buffer %p name %s buffer %p\n", buffer, debugstr_dmguid(&buffer->guid), buffer->desc.buffer);
+    *ret_buffer = buffer;
+    *created = TRUE;
+    return S_OK;
+}
+
+/* WINESKIN: a buffer that performance_get_path_buffer() made gets its effects, now that the path's buffers are all
+ * there; a shared one is the performance's from here on and is fed, or plays */
+static void performance_start_path_buffer(struct performance *This, struct path_buffer *buffer,
+        const struct path_buffer_desc *buffer_desc, struct path_buffer **path_buffers, UINT path_buffer_count)
+{
+    path_buffer_set_effects(buffer->desc.buffer, buffer_desc, path_buffers, path_buffer_count);
 
     if (buffer_desc->shared)
     {
@@ -1796,10 +1899,6 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
         list_add_tail(&This->shared_buffers, &buffer->entry);
         performance_attach_path_buffer(This, buffer, TRUE);
     }
-
-    TRACE("path buffer %p name %s buffer %p\n", buffer, debugstr_dmguid(&buffer->guid), buffer->desc.buffer);
-    *ret_buffer = buffer;
-    return S_OK;
 }
 
 /* WINESKIN: a path gives a buffer back: one no other path has goes, its dynamic buses free */
@@ -2275,8 +2374,13 @@ static HRESULT WINAPI performance_SetGlobalParam(IDirectMusicPerformance8 *iface
 		TRACE("=> MasterGrooveLevel set to %i\n", This->cMasterGrooveLevel);
 	}
 	if (IsEqualGUID (rguidType, &GUID_PerfMasterTempo)) {
-		memcpy(&This->fMasterTempo, pParam, dwSize);
-		TRACE("=> MasterTempo set to %f\n", This->fMasterTempo);
+		/* WINESKIN: see performance_set_master_tempo() */
+		float scale;
+
+		if (!pParam) return E_POINTER;
+		if (dwSize != sizeof(scale)) return E_INVALIDARG;
+		memcpy(&scale, pParam, sizeof(scale));
+		return performance_set_master_tempo(This, scale);
 	}
 	if (IsEqualGUID (rguidType, &GUID_PerfMasterVolume)) {
 		memcpy(&This->lMasterVolume, pParam, dwSize);
@@ -2742,6 +2846,7 @@ static HRESULT performance_create_path(struct performance *This, const struct pa
     struct path_channels *path;
     IDirectMusicAudioPath *audio_path;
     HRESULT hr = S_OK;
+    BOOL *created = NULL;
     UINT i, j, k, n;
 
     /* the primary buffer has the 3D or pan and the frequency controls of the path's buffers (3D excludes pan) */
@@ -2771,13 +2876,20 @@ static HRESULT performance_create_path(struct performance *This, const struct pa
     if (!(path->buffers = calloc(max(path_desc->buffer_count, 1), sizeof(*path->buffers)))
             || !(path->ranges = calloc(max(path_desc->range_count, 1), sizeof(*path->ranges))))
         hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr) && !(created = calloc(max(path_desc->buffer_count, 1), sizeof(*created)))) hr = E_OUTOFMEMORY;
     for (i = 0; SUCCEEDED(hr) && i < path_desc->buffer_count; i++)
     {
         struct path_buffer *buffer;
 
-        if (FAILED(hr = performance_get_path_buffer(This, &path_desc->buffers[i], &buffer))) break;
+        if (FAILED(hr = performance_get_path_buffer(This, &path_desc->buffers[i], &buffer, &created[i]))) break;
         path->buffers[path->buffer_count++] = buffer;
     }
+    /* the mix-in buffers before the buffers that send to them: a send starts with its mix-in buffer's sound */
+    for (n = 0; SUCCEEDED(hr) && n < 2; n++)
+        for (i = 0; i < path->buffer_count; i++)
+            if (created[i] && path->buffers[i]->mixin == !n)
+                performance_start_path_buffer(This, path->buffers[i], &path_desc->buffers[i], path->buffers, path->buffer_count);
+    free(created);
     for (i = 0; SUCCEEDED(hr) && i < path_desc->range_count; i++)
     {
         const struct path_range_desc *range_desc = &path_desc->ranges[i];
@@ -3582,7 +3694,8 @@ HRESULT create_dmperformance(REFIID iid, void **ret_iface)
     obj->IDirectMusicGraph_iface.lpVtbl = &performance_graph_vtbl;
     obj->IDirectMusicTool_iface.lpVtbl = &performance_tool_vtbl;
     obj->ref = 1;
-    obj->tempo_changes[0].tempo = 120.0; /* WINESKIN: see performance_set_tempo() */
+    obj->fMasterTempo = 1.0f;
+    obj->tempo_changes[0].base = obj->tempo_changes[0].tempo = 120.0; /* WINESKIN: see performance_set_tempo() */
     obj->tempo_change_count = 1;
 
     obj->pDefaultPath = NULL;
