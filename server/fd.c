@@ -167,6 +167,7 @@ struct fd
     unsigned int         comp_flags;  /* completion flags */
 };
 
+static char *real_unix_name( const char *path );
 static void fd_dump( struct object *obj, int verbose );
 static struct object *fd_get_sync( struct object *obj );
 static void fd_destroy( struct object *obj );
@@ -1053,9 +1054,10 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
     struct stat st;
     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
     {
+        dir_name_going( fd->unix_name );
         if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
         else unlink( fd->unix_name );
-        dir_flush_changes();
+        dir_flush_changes( fd->unix_name, NULL, DIR_CHANGE_WAS_THERE | (S_ISDIR(st.st_mode) ? DIR_CHANGE_DIRECTORY : 0) );
     }
 }
 
@@ -1884,7 +1886,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     struct closed_fd *closed_fd;
     struct fd *fd;
     int root_fd = -1;
-    int rw_mode;
+    int rw_mode, made = 0;
     char *path;
 
     if (((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE)) ||
@@ -1925,7 +1927,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
                 goto error;
             }
         }
-        else dir_flush_changes();
+        else dir_flush_changes( name, NULL, DIR_CHANGE_MADE );
         flags &= ~(O_CREAT | O_EXCL | O_TRUNC);
     }
 
@@ -1935,6 +1937,10 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
         else rw_mode = O_WRONLY;
     }
     else rw_mode = O_RDONLY;
+
+    /* a subtree watch is told whether the name is new */
+    if ((flags & O_CREAT) && dir_subtree_watched())
+        made = (flags & O_EXCL) || (lstat( name, &st ) == -1 && errno == ENOENT);
 
     if ((fd->unix_fd = open( name, rw_mode | (flags & ~O_TRUNC), *mode )) == -1)
     {
@@ -1960,7 +1966,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
     fd->unix_name = NULL;
     fstat( fd->unix_fd, &st );
     *mode = st.st_mode;
-    if (flags & O_CREAT) dir_flush_changes();
+    if (flags & O_CREAT) dir_flush_changes( name, NULL, made ? DIR_CHANGE_MADE : 0 );
 
     /* only bother with an inode for normal files and directories */
     if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
@@ -1978,7 +1984,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
 
         if ((path = dup_fd_name( root, name )))
         {
-            fd->unix_name = realpath( path, NULL );
+            fd->unix_name = real_unix_name( path );
             free( path );
         }
 
@@ -2440,12 +2446,14 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         memcpy( reparse_name, fd->unix_name, len );
         strcpy( reparse_name + len, "?" );
 
+        dir_name_going( fd->unix_name );
         if (rename( fd->unix_name, reparse_name ))
         {
+            dir_flush_changes( NULL, NULL, 0 );
             free( reparse_name );
             return;
         }
-        dir_flush_changes();
+        dir_flush_changes( fd->unix_name, reparse_name, 0 );
         free( fd->unix_name );
         fd->closed->unix_name = fd->unix_name = reparse_name;
     }
@@ -2537,13 +2545,15 @@ static void delete_reparse_point( struct fd *fd, struct async *async )
     memcpy( base_name, fd->unix_name, len - 1 );
     base_name[len - 1] = 0;
 
+    dir_name_going( fd->unix_name );
     if (rename( fd->unix_name, base_name ) < 0)
     {
         file_set_error();
+        dir_flush_changes( NULL, NULL, 0 );
         free( base_name );
         return;
     }
-    dir_flush_changes();
+    dir_flush_changes( fd->unix_name, base_name, 0 );
 
     free( fd->unix_name );
     fd->closed->unix_name = fd->unix_name = base_name;
@@ -2828,6 +2838,81 @@ done:
 }
 #endif
 
+#ifdef __APPLE__
+/* WINESKIN: realpath() ends a path with the name the volume has for the item, and a file with several
+ * hard links is one item, named as the link last read from its directory: the path would be another
+ * link's. Such a file is named by its directory's path and the name asked for. */
+static char *real_unix_name( const char *path )
+{
+    char *ret = realpath( path, NULL ), *dir, *name;
+    const char *base, *end = path + strlen( path );
+    struct stat st;
+    size_t len;
+
+    if (!ret || lstat( path, &st ) || !S_ISREG(st.st_mode) || st.st_nlink < 2) return ret;
+    for (base = end; base > path && base[-1] != '/'; base--) /* nothing */;
+    if (base == end) return ret;
+    if (base == path) dir = realpath( ".", NULL );
+    else
+    {
+        if (!(name = mem_alloc( base - path + 1 ))) return ret;
+        memcpy( name, path, base - path );
+        name[base - path] = 0;
+        dir = realpath( name, NULL );
+        free( name );
+    }
+    if (!dir) return ret;
+    len = strlen( dir );
+    if ((name = mem_alloc( len + (end - base) + 2 )))
+    {
+        memcpy( name, dir, len );
+        if (len && name[len - 1] != '/') name[len++] = '/';
+        memcpy( name + len, base, end - base + 1 );
+        free( ret );
+        ret = name;
+    }
+    free( dir );
+    return ret;
+}
+#else
+static char *real_unix_name( const char *path )
+{
+    return realpath( path, NULL );
+}
+#endif
+
+/* WINESKIN: whether a name is another spelling of the fd's own name: the same entry of the same directory, on a
+ * volume that takes the two spellings for one name (a file with one link and a directory have no other entry) */
+static int is_own_name( struct fd *fd, const char *name, const struct stat *st )
+{
+    const char *base = strrchr( name, '/' ), *own = strrchr( fd->unix_name, '/' );
+    char *dir, *own_dir = NULL;
+    struct stat link;
+    int ret = 0;
+
+    if (lstat( name, &link ) || S_ISLNK(link.st_mode)) return 0;
+    if (S_ISDIR(st->st_mode) || st->st_nlink < 2) return 1;
+    if (!base || !own || strcasecmp( base, own )) return 0;
+    if (!(dir = mem_alloc( base - name + 2 ))) return 0;
+    memcpy( dir, name, base - name + 1 );
+    dir[base - name + 1] = 0;
+    if ((own_dir = mem_alloc( own - fd->unix_name + 2 )))
+    {
+        struct stat st1, st2;
+
+        memcpy( own_dir, fd->unix_name, own - fd->unix_name + 1 );
+        own_dir[own - fd->unix_name + 1] = 0;
+        ret = !stat( dir, &st1 ) && !stat( own_dir, &st2 ) && st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino
+#ifdef _PC_CASE_SENSITIVE
+              && pathconf( dir, _PC_CASE_SENSITIVE ) == 0
+#endif
+              ;
+    }
+    free( dir );
+    free( own_dir );
+    return ret;
+}
+
 /* set new name for the fd */
 static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, data_size_t len,
                          struct unicode_str nt_name, int create_link, unsigned int flags )
@@ -2835,6 +2920,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     struct inode *inode;
     struct stat st, st2;
     char *name;
+    unsigned int change = 0;
     const unsigned int replace = flags & FILE_RENAME_REPLACE_IF_EXISTS;
 
     if (!fd->inode || !fd->unix_name)
@@ -2882,7 +2968,28 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
     {
         if (!fstat( fd->unix_fd, &st2 ) && st.st_ino == st2.st_ino && st.st_dev == st2.st_dev)
         {
+            const char *base = strrchr( name, '/' ), *own = strrchr( fd->unix_name, '/' );
+
             if (create_link && !replace) set_error( STATUS_OBJECT_NAME_COLLISION );
+            /* WINESKIN: its own name in another spelling: the name is then spelled so, as on Windows; a name
+               of another hard link of the file is left as it is */
+            else if (base && own && strcmp( base, own ) && is_own_name( fd, name, &st ))
+            {
+                dir_name_going( fd->unix_name );
+                if (rename( fd->unix_name, name )) file_set_error();
+                else
+                {
+                    dir_flush_changes( fd->unix_name, name, 0 );
+                    free( fd->nt_name );
+                    fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
+                    free( fd->unix_name );
+                    fd->closed->unix_name = fd->unix_name = real_unix_name( name );
+                    if (!fd->unix_name) set_error( STATUS_NO_MEMORY );
+                    free( name );
+                    return;
+                }
+                dir_flush_changes( NULL, NULL, 0 );
+            }
             free( name );
             return;
         }
@@ -2924,23 +3031,28 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
         /* rename() cannot replace files with directories */
         if (create_link || S_ISDIR( st2.st_mode ))
         {
+            dir_name_going( name );
             if (unlink( name ))
             {
                 file_set_error();
                 goto failed;
             }
+            change = DIR_CHANGE_WAS_THERE;
         }
+        else change = DIR_CHANGE_NEW_REPLACED;
     }
 
     if (create_link)
     {
         if (link( fd->unix_name, name ))
             file_set_error();
-        dir_flush_changes();
+        else change = change ? DIR_CHANGE_REPLACED : DIR_CHANGE_MADE;
+        dir_flush_changes( name, NULL, change );
         free( name );
         return;
     }
 
+    dir_name_going( fd->unix_name );
     if (rename( fd->unix_name, name ))
     {
 #ifdef __APPLE__
@@ -2965,7 +3077,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
 #ifdef __APPLE__
 renamed:
 #endif
-    dir_flush_changes();
+    dir_flush_changes( fd->unix_name, name, change ? DIR_CHANGE_NEW_REPLACED : 0 );
 
     if (is_file_executable( fd->unix_name ) != is_file_executable( name ) && !fstat( fd->unix_fd, &st ))
     {
@@ -2980,14 +3092,14 @@ renamed:
     free( fd->nt_name );
     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
     free( fd->unix_name );
-    fd->closed->unix_name = fd->unix_name = realpath( name, NULL );
+    fd->closed->unix_name = fd->unix_name = real_unix_name( name );
     free( name );
     if (!fd->unix_name)
         set_error( STATUS_NO_MEMORY );
     return;
 
 failed:
-    dir_flush_changes();  /* a name it replaced may be gone */
+    dir_flush_changes( name, NULL, change & DIR_CHANGE_WAS_THERE );  /* a name it replaced may be gone */
     free( name );
 }
 

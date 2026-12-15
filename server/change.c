@@ -40,7 +40,9 @@
 #include <string.h>
 #include <strings.h>
 #include <stdint.h>
+#include <sys/attr.h>
 #include <sys/event.h>
+#include <sys/vnode.h>
 #include "fsevents_mac.h"
 #endif
 
@@ -107,6 +109,18 @@ struct dir
     char          *fsevents_path;    /* the directory's path, as the events give it */
     unsigned int   rename_cookie;    /* cookie of a FILE_ACTION_RENAMED_OLD_NAME awaiting its new name */
     struct list   *known;            /* the items known to exist, by name (hash buckets) */
+    unsigned int   known_size;       /* number of buckets */
+    unsigned int   known_count;      /* number of items */
+    unsigned int   entry_count;      /* number of them that are the directory's own entries */
+    int            counts_entries;   /* the volume tells the directory's number of entries */
+    unsigned int   absent_count;     /* number of items known not to exist */
+    struct list    absent;           /* those items, oldest first */
+    int            deleted;          /* a vnode event says the directory was removed */
+    unsigned int   path_asked;       /* the change (flush_serial) its path was last asked of its fd for */
+    int            reports_below;    /* counted among the subtree watches */
+    int            changed;          /* a vnode event says its entries changed */
+    dev_t          dev;              /* the directory's device and inode numbers */
+    ino_t          ino;
     int            vnode_unix_fd;    /* the directory's fd its kqueue vnode event is registered on, or -1 */
 #endif
 };
@@ -114,6 +128,10 @@ struct dir
 #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)  /* WINESKIN */
 static void free_known( struct dir *dir );
 static void unwatch_vnode( struct dir *dir );
+static void fsevents_follow_path( struct dir *dir );
+static int is_watching( struct dir *dir );
+static unsigned int subtree_watches;   /* watches that report what the server changes below their own entries */
+static unsigned int flush_serial;      /* number of the change being reported */
 static void release_watch_fds(void);
 #endif
 static struct fd *dir_get_fd( struct object *obj );
@@ -447,6 +465,7 @@ static void dir_destroy( struct object *obj )
     unwatch_vnode( dir );
     if (dir->fsevents_stream) mac_fsevents_unwatch( dir->fsevents_stream );
     free( dir->fsevents_path );
+    if (dir->reports_below) subtree_watches--;
     free_known( dir );
 #endif
 
@@ -1125,7 +1144,16 @@ static void dir_add_to_existing_notify( struct dir *dir )
     free( link );
 }
 
-void dir_flush_changes(void)
+int dir_subtree_watched(void)
+{
+    return 0;
+}
+
+void dir_name_going( const char *name )
+{
+}
+
+void dir_flush_changes( const char *name, const char *new_name, unsigned int change )
 {
 }
 
@@ -1150,20 +1178,52 @@ void dir_flush_changes(void)
  * most such changes itself (creating, renaming, deleting at the last close): the entries are then
  * compared with what is known before the server replies (dir_flush_changes()), as Windows reports a
  * change by the time the call that made it returns. The comparison pairs a name gone with one come
- * of the same inode as a rename. FSEvents still reports modifications, and everything below the
- * directory's own entries for a subtree watch. */
+ * of the same inode as a rename. FSEvents still reports modifications, and what other programs
+ * change below the directory's own entries for a subtree watch.
+ *
+ * The server names the paths its change touched, and only those are looked at (entries_changed())
+ * where that accounts for the whole event: the vnode event says no more than that the directory
+ * changed, and a change by someone else can share it, so the names must show a change that brings
+ * the number of known entries to the number the volume gives for the directory (HFS+ keeps one).
+ * Anything else compares all the entries.
+ *
+ * Below the directory's own entries no vnode event tells of a change, but the server knows what its
+ * own change did there (names_changed()), so a subtree watch reports that at once as well, and in the
+ * order the changes were made. An item whose removal was reported there stays known as not existing
+ * (set_absent()), so the FSEvents event that comes later for it reports nothing twice. That event
+ * names a removed item as the call that removed it did, and an item that exists by a name it was
+ * once asked for: what is known goes by the names the directories store, and a removal by both. What
+ * other programs change there comes with its FSEvents event.
+ *
+ * The directory is found by its path for the comparison and for FSEvents (a stream watches a path, so
+ * a new one replaces it when the path is another). Its own rename comes as a vnode event. Nothing
+ * tells of a rename of a directory above it by another program (FSEvents would, at the price of an
+ * open directory for each part of the path, for each watch), so the path is asked of the fd again
+ * whenever the server renamed a directory, a vnode event came for the directory, or a path the
+ * server changed isn't below it though it may be. A directory whose vnode event says it was removed
+ * reports nothing more: its path can be another directory's. */
 
-#define FSEVENTS_HASH_SIZE 64
+#define FSEVENTS_MIN_HASH_SIZE 64
 
 struct known_item
 {
-    struct list  entry;
-    ino_t        ino;
-    unsigned int scan;   /* the rescan that last saw the entry */
-    int          is_dir;
-    size_t       len;
-    char         name[1];
+    struct list        entry;         /* in its hash bucket */
+    struct known_item *parent;        /* the item of the directory it is in, NULL for one of the directory's own entries */
+    struct list        children;      /* the items in it */
+    struct list        child_entry;   /* in the parent's children */
+    struct list        absent_entry;  /* in the directory's absent items */
+    ino_t              ino;
+    unsigned int       scan;          /* the rescan that last saw the entry */
+    int                is_dir;
+    int                holder;        /* nothing is known of it: it is there for the items below it */
+    int                absent;        /* known not to exist (only below the directory's own entries) */
+    timeout_t          when;          /* since when */
+    size_t             len;
+    char               name[1];
 };
+
+#define ABSENT_MIN_LIMIT 1024   /* so many absent items are kept whatever their age */
+#define ABSENT_KEEP_TIME (10 * TICKS_PER_SEC)
 
 static struct fd *fsevents_fd;
 static int vnode_kqueue = -1;      /* the watched directories' vnode events */
@@ -1180,16 +1240,93 @@ static int fsevents_get_poll_events( struct fd *fd )
     return POLLIN;
 }
 
-static struct list *known_bucket( struct dir *dir, const char *name, size_t len )
+static unsigned int name_hash( const char *name, size_t len )
 {
     unsigned int hash = 0;
     size_t i;
 
     for (i = 0; i < len; i++) hash = hash * 31 + (unsigned char)name[i];
-    return &dir->known[hash % FSEVENTS_HASH_SIZE];
+    return hash;
 }
 
-static struct known_item *find_known( struct dir *dir, const char *name, size_t len )
+static struct list *known_bucket( struct dir *dir, const char *name, size_t len )
+{
+    return &dir->known[name_hash( name, len ) % dir->known_size];
+}
+
+struct dir_info
+{
+    dev_t        dev;
+    ino_t        ino;
+    unsigned int count;  /* number of entries, ~0 if the volume doesn't tell */
+};
+
+/* a directory by its path or, without one, by its fd */
+static int get_dir_info( const char *path, int unix_fd, struct dir_info *info )
+{
+    struct stat st;
+    struct
+    {
+        u_int32_t size;
+        dev_t     dev;
+        u_int64_t id;
+        u_int32_t count;
+    } __attribute__((packed)) attrs;
+    struct attrlist list;
+
+    memset( &list, 0, sizeof(list) );
+    list.bitmapcount = ATTR_BIT_MAP_COUNT;
+    list.commonattr = ATTR_CMN_DEVID | ATTR_CMN_FILEID;
+    list.dirattr = ATTR_DIR_ENTRYCOUNT;
+    if (!(path ? getattrlist( path, &list, &attrs, sizeof(attrs), 0 ) : fgetattrlist( unix_fd, &list, &attrs, sizeof(attrs), 0 )) &&
+        attrs.size == sizeof(attrs))
+    {
+        info->dev = attrs.dev;
+        info->ino = attrs.id;
+        info->count = attrs.count;
+        return 1;
+    }
+    if (path ? stat( path, &st ) : fstat( unix_fd, &st )) return 0;
+    info->dev = st.st_dev;
+    info->ino = st.st_ino;
+    info->count = ~0u;
+    return S_ISDIR(st.st_mode);
+}
+
+static int is_own_entry( const struct known_item *item )
+{
+    return !memchr( item->name, '/', item->len );
+}
+
+static int alloc_known( struct dir *dir, unsigned int size )
+{
+    struct list *buckets;
+    unsigned int i;
+
+    if (!(buckets = malloc( size * sizeof(*buckets) ))) return 0;
+    for (i = 0; i < size; i++) list_init( &buckets[i] );
+    dir->known = buckets;
+    dir->known_size = size;
+    return 1;
+}
+
+/* What is known goes by names in the form the volume stores (a directory's entries come so). A path
+ * from FSEvents or one the server was given has the form its name was last asked for in. Returns the
+ * name in the stored form, in the buffer when that is another one, and sets its length. */
+static const char *stored_form( const char *name, size_t *len, char buffer[PATH_MAX] )
+{
+    size_t i, ret;
+
+    for (i = 0; i < *len; i++) if (name[i] & 0x80) break;
+    if (i == *len || !(ret = mac_fsevents_stored_form( name, *len, buffer, PATH_MAX ))) return name;
+    *len = ret;
+    return buffer;
+}
+
+/* The items are found by name through the hash table, and each one below the directory's own entries
+ * is also among the children of the item of the directory it is in, so that what is known below a
+ * directory is reached from it. Where nothing is known of that directory, a holder stands for it. */
+static struct known_item *find_item( struct dir *dir, const char *name, size_t len )
 {
     struct list *bucket = known_bucket( dir, name, len );
     struct known_item *item;
@@ -1199,16 +1336,180 @@ static struct known_item *find_known( struct dir *dir, const char *name, size_t 
     return NULL;
 }
 
+/* an item something is known of */
+static struct known_item *find_known( struct dir *dir, const char *name, size_t len )
+{
+    struct known_item *item = find_item( dir, name, len );
+
+    return item && !item->holder ? item : NULL;
+}
+
+/* the directory's fd, or -1 when an unmount closed it; this may run inside any request, whose status stays */
+static int peek_unix_fd( struct dir *dir )
+{
+    unsigned int error = get_error();
+    int unix_fd = get_unix_fd( dir->fd );
+
+    set_error( error );
+    return unix_fd;
+}
+
 static struct known_item *new_known( const char *name, size_t len, ino_t ino, int is_dir )
 {
     struct known_item *item;
 
     if (!(item = malloc( offsetof(struct known_item, name[len]) ))) return NULL;
+    item->parent = NULL;
+    list_init( &item->children );
+    list_init( &item->child_entry );
     item->ino = ino;
     item->scan = fsevents_scan;
     item->is_dir = is_dir;
+    item->holder = 0;
+    item->absent = 0;
+    item->when = 0;
     item->len = len;
     memcpy( item->name, name, len );
+    return item;
+}
+
+/* puts a new item into the table and among the children of its directory's item; 0 without memory for that */
+static int link_item( struct dir *dir, struct known_item *item )
+{
+    struct list *old = dir->known, *ptr;
+    unsigned int i, old_size = dir->known_size;
+    struct known_item *parent;
+    size_t len;
+
+    /* chains stay short however many items there are */
+    if (dir->known_count >= 4 * old_size && alloc_known( dir, old_size * 4 ))
+    {
+        for (i = 0; i < old_size; i++)
+            while ((ptr = list_head( &old[i] )))
+            {
+                struct known_item *moved = LIST_ENTRY( ptr, struct known_item, entry );
+                list_remove( ptr );
+                list_add_tail( known_bucket( dir, moved->name, moved->len ), ptr );
+            }
+        free( old );
+    }
+    for (len = item->len; len && item->name[len - 1] != '/'; len--) /* nothing */;
+    if (len && !(parent = find_item( dir, item->name, len - 1 )))
+    {
+        if (!(parent = new_known( item->name, len - 1, 0, 1 ))) return 0;
+        parent->holder = 1;
+        if (!link_item( dir, parent ))
+        {
+            free( parent );
+            return 0;
+        }
+    }
+    list_add_tail( known_bucket( dir, item->name, item->len ), &item->entry );
+    dir->known_count++;
+    if (len)
+    {
+        item->parent = parent;
+        list_add_tail( &parent->children, &item->child_entry );
+    }
+    return 1;
+}
+
+static void clear_absent( struct dir *dir, struct known_item *item )
+{
+    item->absent = 0;
+    list_remove( &item->absent_entry );
+    dir->absent_count--;
+}
+
+/* frees an item that has nothing below it */
+static void free_item( struct dir *dir, struct known_item *item )
+{
+    if (item->absent) clear_absent( dir, item );
+    if (!item->holder && is_own_entry( item )) dir->entry_count--;
+    list_remove( &item->entry );
+    list_remove( &item->child_entry );
+    dir->known_count--;
+    free( item );
+}
+
+static void make_holder( struct dir *dir, struct known_item *item )
+{
+    if (item->absent) clear_absent( dir, item );
+    if (!item->holder && is_own_entry( item )) dir->entry_count--;
+    item->holder = 1;
+}
+
+/* forgets an item: it stays as a holder while items are below it, and holders with nothing below them go */
+static void drop_item( struct dir *dir, struct known_item *item )
+{
+    struct known_item *parent;
+
+    if (!list_empty( &item->children ))
+    {
+        make_holder( dir, item );
+        return;
+    }
+    do
+    {
+        parent = item->parent;
+        free_item( dir, item );
+    } while ((item = parent) && item->holder && list_empty( &item->children ));
+}
+
+/* forgets the items below one: those known to exist, and with absent_too those known not to */
+static void forget_below( struct dir *dir, struct known_item *item, int absent_too )
+{
+    struct known_item *child, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( child, next, &item->children, struct known_item, child_entry )
+    {
+        forget_below( dir, child, absent_too );
+        if (child->absent && !absent_too) continue;
+        if (list_empty( &child->children )) free_item( dir, child );
+        else make_holder( dir, child );
+    }
+}
+
+/* An item appears where items are known below its name. A directory brings along what is in it: unless
+ * it is empty, nothing is known below it any more. */
+static void item_appeared( struct dir *dir, struct known_item *item )
+{
+    struct dir_info info;
+    char path[PATH_MAX];
+
+    if (list_empty( &item->children )) return;
+    if (item->is_dir &&
+        (size_t)snprintf( path, sizeof(path), "%s/%.*s", dir->fsevents_path, (int)item->len, item->name ) < sizeof(path) &&
+        get_dir_info( path, -1, &info ) && !info.count)
+        return;
+    forget_below( dir, item, 1 );
+}
+
+/* makes a new item one that is known to exist; the item of that name, which is another one where a holder
+ * had its place, or NULL without memory for it (the new item is freed then). appeared: what is in it isn't
+ * known (it didn't come there by a rename whose old name's items were moved, see move_below()). */
+static struct known_item *insert_known( struct dir *dir, struct known_item *item, int appeared )
+{
+    struct known_item *known = find_item( dir, item->name, item->len );
+
+    if (known)
+    {
+        if (known->absent) clear_absent( dir, known );
+        if (!known->holder && is_own_entry( known )) dir->entry_count--;
+        known->holder = 0;
+        known->ino = item->ino;
+        known->scan = item->scan;
+        known->is_dir = item->is_dir;
+        free( item );
+        item = known;
+    }
+    else if (!link_item( dir, item ))
+    {
+        free( item );
+        return NULL;
+    }
+    if (is_own_entry( item )) dir->entry_count++;
+    if (appeared) item_appeared( dir, item );
     return item;
 }
 
@@ -1217,29 +1518,118 @@ static struct known_item *add_known( struct dir *dir, const char *name, size_t l
     struct known_item *item;
 
     if (!(item = new_known( name, len, ino, is_dir ))) return NULL;
-    list_add_tail( known_bucket( dir, name, len ), &item->entry );
-    return item;
+    return insert_known( dir, item, 1 );
 }
 
-/* forget an item and, for a directory gone, everything known below it */
+/* the new name of a renamed item */
+static struct known_item *add_renamed( struct dir *dir, const char *name, size_t len, ino_t ino, int is_dir )
+{
+    struct known_item *item;
+
+    if (!(item = new_known( name, len, ino, is_dir ))) return NULL;
+    return insert_known( dir, item, 0 );
+}
+
+/* A directory is renamed: the items known to exist below its old name are known below the new one. What is
+ * known not to exist stays where it is. */
+static void move_below( struct dir *dir, struct known_item *from, const char *to, size_t to_len )
+{
+    struct known_item *child, *next, *moved;
+    char name[PATH_MAX];
+    size_t len;
+
+    LIST_FOR_EACH_ENTRY_SAFE( child, next, &from->children, struct known_item, child_entry )
+    {
+        if (child->absent || (len = to_len + child->len - from->len) >= sizeof(name)) continue;
+        memcpy( name, to, to_len );
+        memcpy( name + to_len, child->name + from->len, child->len - from->len );
+        if (!child->holder)
+        {
+            if ((moved = find_item( dir, name, len )))
+            {
+                if (moved->absent) clear_absent( dir, moved );
+                moved->holder = 0;
+                moved->ino = child->ino;
+                moved->is_dir = child->is_dir;
+            }
+            else if ((moved = new_known( name, len, child->ino, child->is_dir )) && !link_item( dir, moved )) free( moved );
+        }
+        move_below( dir, child, name, len );
+        if (list_empty( &child->children )) free_item( dir, child );
+        else make_holder( dir, child );
+    }
+}
+
+/* forget an item and, for a directory gone, the items below it; what is known not to exist there stays so */
 static void remove_known( struct dir *dir, struct known_item *gone )
 {
-    struct known_item *item, *next;
-    size_t len = gone->len;
-    char prefix[PATH_MAX];
-    unsigned int i;
+    forget_below( dir, gone, 0 );
+    drop_item( dir, gone );
+}
 
-    memcpy( prefix, gone->name, len );
-    list_remove( &gone->entry );
-    free( gone );
-    if (!dir->subtree) return;
-    for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
-        LIST_FOR_EACH_ENTRY_SAFE( item, next, &dir->known[i], struct known_item, entry )
-            if (item->len > len && item->name[len] == '/' && !memcmp( item->name, prefix, len ))
-            {
-                list_remove( &item->entry );
-                free( item );
-            }
+/* An item below the directory's own entries whose removal was reported is known not to exist: the
+ * FSEvents event of that removal, and events from before it, come later and find it gone, which then
+ * tells nothing new. Once there are many such items, those older than any event still to come are
+ * forgotten. */
+static void set_absent( struct dir *dir, const char *name, size_t len )
+{
+    struct known_item *item = find_item( dir, name, len );
+
+    if (item) forget_below( dir, item, 0 );
+    else
+    {
+        if (!(item = new_known( name, len, 0, 0 ))) return;
+        if (!link_item( dir, item ))
+        {
+            free( item );
+            return;
+        }
+    }
+    if (item->absent) list_remove( &item->absent_entry );
+    else dir->absent_count++;
+    item->absent = 1;
+    item->holder = 0;
+    item->ino = 0;
+    item->is_dir = 0;
+    item->when = monotonic_time;
+    list_add_tail( &dir->absent, &item->absent_entry );
+
+    while (dir->absent_count > ABSENT_MIN_LIMIT)
+    {
+        item = LIST_ENTRY( list_head( &dir->absent ), struct known_item, absent_entry );
+        if (monotonic_time - item->when <= ABSENT_KEEP_TIME) break;
+        drop_item( dir, item );
+    }
+}
+
+/* an item below the directory's own entries that exists */
+static void set_present( struct dir *dir, const char *name, size_t len, ino_t ino, int is_dir, int appeared )
+{
+    struct known_item *item = find_item( dir, name, len );
+
+    if (!item)
+    {
+        if (appeared) add_known( dir, name, len, ino, is_dir );
+        else add_renamed( dir, name, len, ino, is_dir );
+        return;
+    }
+    if (item->absent) clear_absent( dir, item );
+    else if (!item->holder && item->ino == ino) return;
+    item->holder = 0;
+    item->ino = ino;
+    item->is_dir = is_dir;
+    if (appeared) item_appeared( dir, item );
+}
+
+/* whether a directory above the item, below the watched directory's own entries, is known not to exist */
+static int is_below_absent( struct dir *dir, const char *name, size_t len )
+{
+    struct known_item *item;
+    const char *p = memchr( name, '/', len );
+
+    while (p && (p = memchr( p + 1, '/', name + len - p - 1 )))
+        if ((item = find_known( dir, name, p - name )) && item->absent) return 1;
+    return 0;
 }
 
 static void free_known( struct dir *dir )
@@ -1248,10 +1638,12 @@ static void free_known( struct dir *dir )
     unsigned int i;
 
     if (!dir->known) return;
-    for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
+    for (i = 0; i < dir->known_size; i++)
         LIST_FOR_EACH_ENTRY_SAFE( item, next, &dir->known[i], struct known_item, entry ) free( item );
     free( dir->known );
     dir->known = NULL;
+    dir->known_count = dir->entry_count = dir->absent_count = 0;
+    list_init( &dir->absent );
 }
 
 static void fsevents_change_notify( struct dir *dir, unsigned int action, unsigned int cookie,
@@ -1282,6 +1674,82 @@ static unsigned int new_cookie(void)
     return fsevents_next_cookie;
 }
 
+/* an item as the volume has it */
+struct item_info
+{
+    ino_t  ino;
+    int    is_dir;
+    int    one_name;    /* the name is the item's only one, as its directory stores it */
+    size_t len;
+    char   name[1024];
+};
+
+/* 1 for an item that exists, 0 for none, -1 when the volume doesn't tell */
+static int get_item_info( const char *path, struct item_info *info )
+{
+    struct
+    {
+        u_int32_t       size;
+        attrreference_t name;
+        fsobj_type_t    type;
+        u_int64_t       id;
+        u_int32_t       links;  /* not for a directory: the name's bytes then start here */
+        char            data[1024];
+    } __attribute__((packed)) attrs;
+    struct attrlist list;
+    const char *name;
+
+    memset( &list, 0, sizeof(list) );
+    list.bitmapcount = ATTR_BIT_MAP_COUNT;
+    list.commonattr = ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+    list.fileattr = ATTR_FILE_LINKCOUNT;
+    if (getattrlist( path, &list, &attrs, sizeof(attrs), FSOPT_NOFOLLOW )) return errno == ENOENT ? 0 : -1;
+    name = (const char *)&attrs.name + attrs.name.attr_dataoffset;
+    if (name < (const char *)&attrs.links || name >= (const char *)&attrs + sizeof(attrs) ||
+        !(info->len = strnlen( name, (const char *)&attrs + sizeof(attrs) - name )) || info->len >= sizeof(info->name))
+        return -1;
+    memcpy( info->name, name, info->len );
+    info->ino = attrs.id;
+    info->is_dir = attrs.type == VDIR;
+    /* a file with several links is one item with one name at a time, whichever was looked up last: the
+       name got here can be another link's */
+    info->one_name = info->is_dir || (name >= attrs.data && attrs.links <= 1);
+    return 1;
+}
+
+/* Whether a name got for a path is that of the path's last part, spelled as stored. Just after a rename
+ * by another program the volume can still give the item's name of before. */
+static int is_name_of( const struct item_info *info, const char *path )
+{
+    const char *base = strrchr( path, '/' );
+    char buffer[PATH_MAX];
+    size_t len;
+
+    base = base ? base + 1 : path;
+    len = strlen( base );
+    base = stored_form( base, &len, buffer );
+    return len == info->len && !strncasecmp( base, info->name, len );
+}
+
+/* The names the server is about to remove or rename, as their directories store them: a name that is gone
+ * can't be asked for. */
+static struct
+{
+    char            *path;
+    int              known;  /* whether the item's name is to be had */
+    struct item_info info;
+} going[2];
+static unsigned int nb_going;
+
+void dir_name_going( const char *name )
+{
+    if (!subtree_watches || nb_going == ARRAY_SIZE(going)) return;
+    if (!(going[nb_going].path = strdup( name ))) return;
+    going[nb_going].known = get_item_info( name, &going[nb_going].info ) > 0 && going[nb_going].info.one_name &&
+                            is_name_of( &going[nb_going].info, name );
+    nb_going++;
+}
+
 /* compares the directory's entries with what is known of them, and reports the difference: a name
  * gone and one come of the same inode are a rename, other names gone are removed (first, as a
  * rename over an existing name removes it first on Windows), other names come are added */
@@ -1293,11 +1761,22 @@ static void fsevents_rescan( struct dir *dir, int notify )
     struct stat st;
     char path[PATH_MAX];
     unsigned int i, pass, cookie;
-    int is_dir;
+    struct list names[1024], *seen;
+    struct dir_info info;
+    int is_dir, unix_fd, renamed;
     size_t len;
     DIR *d;
 
+    if (dir->deleted) return;
+    for (i = 0; i < ARRAY_SIZE(names); i++) list_init( &names[i] );
+    fsevents_follow_path( dir );
     if (!(d = opendir( dir->fsevents_path ))) return;
+    /* the path can be another directory's by now (the watched one removed, or on a volume that was unmounted) */
+    if (fstat( dirfd( d ), &st ) || st.st_dev != dir->dev || st.st_ino != dir->ino)
+    {
+        closedir( d );
+        return;
+    }
     fsevents_scan++;
     while ((de = readdir( d )))
     {
@@ -1315,25 +1794,32 @@ static void fsevents_rescan( struct dir *dir, int notify )
             is_dir = !lstat( path, &st ) && S_ISDIR(st.st_mode);
         }
         else is_dir = de->d_type == DT_DIR;
-        if ((item = new_known( de->d_name, len, de->d_ino, is_dir ))) list_add_tail( &appeared, &item->entry );
+        /* a directory read while it changes can give a name twice */
+        seen = &names[name_hash( de->d_name, len ) % ARRAY_SIZE(names)];
+        LIST_FOR_EACH_ENTRY( item, seen, struct known_item, child_entry )
+            if (item->len == len && !memcmp( item->name, de->d_name, len )) break;
+        if (&item->child_entry != seen || !(item = new_known( de->d_name, len, de->d_ino, is_dir ))) continue;
+        list_add_tail( &appeared, &item->entry );
+        list_add_tail( seen, &item->child_entry );
     }
     closedir( d );
 
     for (pass = 0; pass < 2; pass++)
     {
-        for (i = 0; i < FSEVENTS_HASH_SIZE; i++)
+        for (i = 0; i < dir->known_size; i++)
         {
             /* remove_known() frees what is known below the item too, in this bucket as well: start the bucket over */
         restart:
             LIST_FOR_EACH_ENTRY( item, &dir->known[i], struct known_item, entry )
             {
-                if (item->scan == fsevents_scan || memchr( item->name, '/', item->len )) continue;
+                if (item->holder || item->scan == fsevents_scan || !is_own_entry( item )) continue;
                 found = NULL;
                 LIST_FOR_EACH_ENTRY( next, &appeared, struct known_item, entry )
                     if (next->ino == item->ino && next->scan == fsevents_scan) { found = next; break; }
                 if (!pass && found) continue;
                 if (notify && found)
                 {
+                    move_below( dir, item, found->name, found->len );
                     found->scan = 0;  /* its addition is the rename's new name */
                     if (dir->filter & name_filter( found->is_dir ))
                     {
@@ -1353,29 +1839,246 @@ static void fsevents_rescan( struct dir *dir, int notify )
     LIST_FOR_EACH_ENTRY_SAFE( item, next, &appeared, struct known_item, entry )
     {
         list_remove( &item->entry );
-        if (notify && item->scan && (dir->filter & (name_filter( item->is_dir ) | FILE_NOTIFY_CHANGE_CREATION)))
+        renamed = !item->scan;
+        if (notify && !renamed && (dir->filter & (name_filter( item->is_dir ) | FILE_NOTIFY_CHANGE_CREATION)))
             fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, item->name, item->len );
         item->scan = fsevents_scan;
-        list_add_tail( known_bucket( dir, item->name, item->len ), &item->entry );
+        list_init( &item->child_entry );
+        insert_known( dir, item, !renamed );
     }
+    dir->counts_entries = (unix_fd = peek_unix_fd( dir )) != -1 && get_dir_info( NULL, unix_fd, &info ) &&
+                          info.count == dir->entry_count;
+}
+
+/* an entry of a directory, as a path the server changed names it */
+struct entry_state
+{
+    int         valid;      /* whether the rest could be found out */
+    struct dir_info dir;    /* the directory the path is an entry of */
+    int         exists;
+    ino_t       ino;
+    int         is_dir;
+    size_t      len;        /* its name: as the directory stores it if it exists, as the path has it otherwise */
+    char        name[1024];
+    size_t      was_len;    /* its name before the change: as the directory stored it if that is known
+                               (dir_name_going()), as the path has it otherwise */
+    char        was[1024];
+    int         was_sure;   /* whether that is the name the directory stored */
+    char        parent[PATH_MAX];    /* the directory, as the path has it */
+    int         has_dir_path;        /* 0 not asked for yet, 1 found, -1 not to be had */
+    char        dir_path[PATH_MAX];  /* the directory's path as its fd gives it */
+};
+
+static void get_entry_state( const char *path, struct entry_state *state )
+{
+    const char *asked, *base = strrchr( path, '/' );
+    char *parent = state->parent, buffer[PATH_MAX];
+    struct item_info info;
+    unsigned int i;
+    size_t len;
+
+    state->valid = 0;
+    state->has_dir_path = 0;
+    if (!base)
+    {
+        strcpy( parent, "." );
+        base = path;
+    }
+    else
+    {
+        if (!(len = base - path)) len = 1;
+        if (len >= sizeof(state->parent)) return;
+        memcpy( parent, path, len );
+        parent[len] = 0;
+        base++;
+    }
+    if (!*base || !get_dir_info( parent, -1, &state->dir )) return;
+    len = strlen( base );
+    asked = stored_form( base, &len, buffer );
+    if (len >= sizeof(state->name)) return;
+
+    switch (get_item_info( path, &info ))
+    {
+    case 1:
+        if (!info.one_name || !is_name_of( &info, path )) return;
+        state->exists = 1;
+        state->ino = info.ino;
+        state->is_dir = info.is_dir;
+        memcpy( state->name, info.name, info.len );
+        state->len = info.len;
+        break;
+    case 0:
+        state->exists = 0;
+        state->ino = 0;
+        state->is_dir = 0;
+        memcpy( state->name, asked, len );
+        state->len = len;
+        break;
+    default:
+        return;
+    }
+
+    memcpy( state->was, asked, len );
+    state->was_len = len;
+    state->was_sure = 0;
+    for (i = 0; i < nb_going; i++)
+    {
+        if (strcmp( going[i].path, path )) continue;
+        if (!going[i].known) return;
+        memcpy( state->was, going[i].info.name, going[i].info.len );
+        state->was_len = going[i].info.len;
+        state->was_sure = 1;
+        break;
+    }
+    /* a name can only be spelled as it is stored where the volume tells case apart */
+    if (!state->was_sure && !state->exists) state->was_sure = pathconf( parent, _PC_CASE_SENSITIVE ) == 1;
+    state->valid = 1;
+}
+
+static int is_entry_of( const struct dir *dir, const struct entry_state *state )
+{
+    return state->dir.dev == dir->dev && state->dir.ino == dir->ino;
+}
+
+/* reports what the paths of a change by the server (two for a rename: the old name, then the new one)
+ * show of the directory's entries; 0 when that isn't all that changed in the directory */
+static int entries_changed( struct dir *dir, const struct entry_state *states, unsigned int count )
+{
+    const struct entry_state *state, *old, *new, *come[2];
+    struct known_item *known, *replaced, *gone[2];
+    unsigned int i, cookie, total = 0, nb_states = 0, nb_come = 0, nb_gone = 0;
+
+    if (!dir->counts_entries) return 0;
+    for (i = 0; i < count; i++)
+    {
+        if (!states[i].valid) return 0;
+        if (!is_entry_of( dir, &states[i] )) continue;
+        total = states[i].dir.count;
+        nb_states++;
+    }
+    if (!nb_states) return 0;
+
+    if (nb_states == 2)
+    {
+        /* a rename: the old name is gone, or leads to the new one where it differs from it only in what the
+           volume takes for equal, and the new name is the old one's item */
+        old = &states[0];
+        new = &states[1];
+        known = find_known( dir, old->was, old->was_len );
+        if (known && new->exists && new->ino == known->ino &&
+            (known->len != new->len || memcmp( known->name, new->name, new->len )) &&
+            (!old->exists || (old->ino == new->ino && old->len == new->len && !memcmp( old->name, new->name, new->len ))))
+        {
+            replaced = find_known( dir, new->name, new->len );
+            if (dir->entry_count - (replaced ? 1 : 0) != total) return 0;
+            if (replaced)
+            {
+                if (dir->filter & name_filter( replaced->is_dir ))
+                    fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, replaced->name, replaced->len );
+                remove_known( dir, replaced );
+            }
+            if (dir->filter & name_filter( new->is_dir ))
+            {
+                cookie = new_cookie();
+                fsevents_change_notify( dir, FILE_ACTION_RENAMED_OLD_NAME, cookie, known->name, known->len );
+                fsevents_change_notify( dir, FILE_ACTION_RENAMED_NEW_NAME, cookie, new->name, new->len );
+            }
+            move_below( dir, known, new->name, new->len );
+            remove_known( dir, known );
+            add_renamed( dir, new->name, new->len, new->ino, new->is_dir );
+            return 1;
+        }
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        state = &states[i];
+        if (!is_entry_of( dir, state )) continue;
+        known = state->exists ? find_known( dir, state->name, state->len ) : find_known( dir, state->was, state->was_len );
+        if (state->exists)
+        {
+            if (known && known->ino != state->ino) return 0;
+            if (known || (nb_come && come[0]->len == state->len && !memcmp( come[0]->name, state->name, state->len )))
+                continue;
+            come[nb_come++] = state;
+        }
+        else if (known && !(nb_gone && gone[0] == known)) gone[nb_gone++] = known;
+    }
+    if (!nb_come && !nb_gone) return 0;
+    if (dir->entry_count - nb_gone + nb_come != total) return 0;
+
+    for (i = 0; i < nb_gone; i++)
+    {
+        if (dir->filter & name_filter( gone[i]->is_dir ))
+            fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, gone[i]->name, gone[i]->len );
+        remove_known( dir, gone[i] );
+    }
+    for (i = 0; i < nb_come; i++)
+    {
+        if (dir->filter & (name_filter( come[i]->is_dir ) | FILE_NOTIFY_CHANGE_CREATION))
+            fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, come[i]->name, come[i]->len );
+        add_known( dir, come[i]->name, come[i]->len, come[i]->ino, come[i]->is_dir );
+    }
+    return 1;
+}
+
+/* An event's path has a directory by the name it was first asked for, which a rename to another spelling
+ * leaves in the paths of events from before it: the path of the item (relpath, its name from name_pos) with its
+ * directory as that is called by now, which is how the server's own changes there are known. The length, or 0
+ * if that is no other path. Its directory becomes known. */
+static size_t get_event_dir( struct dir *dir, const char *item, const char *relpath, size_t len, size_t name_pos,
+                             char buffer[PATH_MAX] )
+{
+    char parent[PATH_MAX], path[PATH_MAX], form[PATH_MAX];
+    const char *slash = strrchr( item, '/' ), *stored;
+    size_t dir_len, ret = 0, rel_len;
+    struct stat st;
+    int unix_fd;
+
+    if (!slash || slash == item || (size_t)(slash - item) >= sizeof(parent)) return 0;
+    memcpy( parent, item, slash - item );
+    parent[slash - item] = 0;
+    if ((unix_fd = open( parent, O_EVTONLY )) == -1) return 0;
+    if (fcntl( unix_fd, F_GETPATH, path ) != -1 && !fstat( unix_fd, &st ))
+    {
+        if ((dir_len = strlen( dir->fsevents_path )) == 1) dir_len = 0;
+        if (!strncmp( path, dir->fsevents_path, dir_len ) && path[dir_len] == '/')
+        {
+            rel_len = strlen( path + dir_len + 1 );
+            stored = stored_form( path + dir_len + 1, &rel_len, form );
+            if (rel_len + 1 + len - name_pos < PATH_MAX)
+            {
+                if (rel_len != name_pos - 1 || memcmp( stored, relpath, rel_len ))
+                {
+                    memcpy( buffer, stored, rel_len );
+                    buffer[rel_len] = '/';
+                    memcpy( buffer + rel_len + 1, relpath + name_pos, len - name_pos );
+                    ret = rel_len + 1 + len - name_pos;
+                }
+                if (memchr( stored, '/', rel_len )) set_present( dir, stored, rel_len, st.st_ino, 1, 0 );
+            }
+        }
+    }
+    close( unix_fd );
+    return ret;
 }
 
 static void fsevents_dispatch( const struct mac_fsevent *event, const char *path )
 {
     unsigned int flags = event->flags, modify_filter = 0, cookie;
     struct known_item *known;
-    const char *relpath;
-    char item[PATH_MAX + 1];
+    const char *relpath, *base;
+    char item[PATH_MAX + 1], stored[PATH_MAX], named[PATH_MAX], renamed[PATH_MAX];
+    struct item_info info;
     struct stat st;
     struct dir *dir;
-    size_t dir_len, len;
-    int exists, is_dir;
+    size_t dir_len, len, full_len;
+    int exists, is_dir, is_stored;
 
     LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
         if (dir->fsevents_stream && dir->fsevents_id == event->id) break;
-    if (&dir->entry == &change_list || !dir->fsevents_path || !dir->known) return;
-
-    dir_len = strlen( dir->fsevents_path );
+    if (&dir->entry == &change_list || !dir->fsevents_path || !dir->known || !is_watching( dir )) return;
+    if ((dir_len = strlen( dir->fsevents_path )) == 1) dir_len = 0;  /* the root directory */
     if (event->len < dir_len || (memcmp( path, dir->fsevents_path, dir_len ) &&
                                  strncasecmp( path, dir->fsevents_path, dir_len )))
         return;  /* outside the directory */
@@ -1385,15 +2088,50 @@ static void fsevents_dispatch( const struct mac_fsevent *event, const char *path
         return;  /* the directory itself */
     }
     if (path[dir_len] != '/') return;
-    relpath = path + dir_len + 1;
     len = event->len - dir_len - 1;
+    relpath = stored_form( path + dir_len + 1, &len, stored );
+    for (base = relpath; base < relpath + len && !(*base & 0x80); base++) /* nothing */;
+    is_stored = relpath == stored || base == relpath + len;
     if (!dir->subtree && memchr( relpath, '/', len )) return;
 
     memcpy( item, path, event->len );
     item[event->len] = 0;
-    exists = !lstat( item, &st );
+    full_len = len;
+    switch (get_item_info( item, &info ))
+    {
+    case 1:
+        exists = 1;
+        st.st_ino = info.ino;
+        is_dir = info.is_dir;
+        for (base = relpath + len; base > relpath && base[-1] != '/'; base--) /* nothing */;
+        /* the path can have the item's directory by a spelling that isn't the one it is known by */
+        if (base > relpath && !((known = find_known( dir, relpath, base - relpath - 1 )) && !known->absent) &&
+            (len = get_event_dir( dir, item, relpath, len, base - relpath, renamed )))
+        {
+            relpath = renamed;
+            for (base = relpath + len; base > relpath && base[-1] != '/'; base--) /* nothing */;
+        }
+        else len = full_len;
+        /* the path has the item's name as it was once asked for; what is known has it as its directory stores it */
+        if (is_stored && info.one_name && is_name_of( &info, item ) && (base - relpath) + info.len < sizeof(named) &&
+            (len - (base - relpath) != info.len || memcmp( base, info.name, info.len )))
+        {
+            memcpy( named, relpath, base - relpath );
+            memcpy( named + (base - relpath), info.name, info.len );
+            len = (base - relpath) + info.len;
+            relpath = named;
+        }
+        break;
+    case 0:
+        exists = 0;
+        is_dir = !!(flags & MAC_FSEVENT_ITEM_IS_DIR);
+        break;
+    default:
+        exists = !lstat( item, &st );
+        is_dir = exists ? S_ISDIR(st.st_mode) : !!(flags & MAC_FSEVENT_ITEM_IS_DIR);
+        break;
+    }
     known = find_known( dir, relpath, len );
-    is_dir = exists ? S_ISDIR(st.st_mode) : !!(flags & MAC_FSEVENT_ITEM_IS_DIR);
 
     if (flags & MAC_FSEVENT_ITEM_MODIFIED)
         modify_filter |= FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_LAST_ACCESS;
@@ -1414,10 +2152,17 @@ static void fsevents_dispatch( const struct mac_fsevent *event, const char *path
 
     if (!exists)
     {
+        if (known && known->absent) return;
+        if (is_below_absent( dir, relpath, len ))
+        {
+            if (known) remove_known( dir, known );
+            return;
+        }
         /* an item below the directory's own entries that no event showed may still have existed */
         if (!known && !(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_REMOVED | MAC_FSEVENT_ITEM_RENAMED)))
             return;
-        if (known) remove_known( dir, known );
+        if (known) is_dir = known->is_dir;
+        set_absent( dir, relpath, len );
         if (!(dir->filter & name_filter( is_dir ))) return;
         if (flags & MAC_FSEVENT_ITEM_RENAMED)
         {
@@ -1429,15 +2174,15 @@ static void fsevents_dispatch( const struct mac_fsevent *event, const char *path
         return;
     }
 
-    if (known && known->ino == st.st_ino)
+    if (known && !known->absent && known->ino == st.st_ino)
     {
         if (modify_filter & dir->filter) fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
         return;
     }
 
-    if (known)  /* replaced by another item of the same name */
+    if (known && !known->absent)  /* replaced by another item of the same name */
     {
-        known->ino = st.st_ino;
+        set_present( dir, relpath, len, st.st_ino, is_dir, 1 );
         if (dir->filter & name_filter( is_dir ))
         {
             fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, relpath, len );
@@ -1446,8 +2191,8 @@ static void fsevents_dispatch( const struct mac_fsevent *event, const char *path
         return;
     }
 
-    add_known( dir, relpath, len, st.st_ino, is_dir );
-    if (!(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_RENAMED)))
+    set_present( dir, relpath, len, st.st_ino, is_dir, 1 );
+    if (!known && !(flags & (MAC_FSEVENT_ITEM_CREATED | MAC_FSEVENT_ITEM_RENAMED)))
     {
         /* first seen below the directory's own entries, but not new */
         if (modify_filter & dir->filter) fsevents_change_notify( dir, FILE_ACTION_MODIFIED, 0, relpath, len );
@@ -1486,6 +2231,8 @@ static void fsevents_poll_event( struct fd *fd, int event )
     ssize_t ret;
     size_t size;
 
+    /* a vnode event may tell that a directory these events are about was removed or renamed */
+    dir_flush_changes( NULL, NULL, 0 );
     for (;;)
     {
         if (mac_fsevents_overflowed()) fsevents_rescan_all();
@@ -1513,33 +2260,324 @@ static const struct fd_ops fsevents_fd_ops =
     .poll_event      = fsevents_poll_event,
 };
 
-/* compares the entries of each watched directory a vnode event came for with what is known */
-void dir_flush_changes(void)
+/* the path of the directory an entry is in, as a watched directory's path is; NULL if it can't be had */
+static const char *get_dir_path( struct entry_state *state )
+{
+    int unix_fd;
+
+    if (!state->has_dir_path)
+    {
+        state->has_dir_path = -1;
+        if ((unix_fd = open( state->parent, O_EVTONLY )) != -1)
+        {
+            if (fcntl( unix_fd, F_GETPATH, state->dir_path ) != -1) state->has_dir_path = 1;
+            close( unix_fd );
+        }
+    }
+    return state->has_dir_path > 0 ? state->dir_path : NULL;
+}
+
+/* the path of an entry, by one of its names, from the watched directory, when that reports its subtree and the
+ * entry is below its own entries; the length, or 0 */
+static size_t get_below_path( struct dir *dir, struct entry_state *state, const char *name, size_t name_len, char path[PATH_MAX] )
+{
+    const char *dir_path, *stored, *watched, *base, *part;
+    char buffer[PATH_MAX];
+    size_t ret, dir_len;
+    int len;
+
+    if (!dir->subtree || is_entry_of( dir, state ) || !is_watching( dir ) || !(dir_path = get_dir_path( state ))) return 0;
+    if ((dir_len = strlen( dir->fsevents_path )) == 1) dir_len = 0;  /* the root directory */
+    if (strncmp( dir_path, dir->fsevents_path, dir_len ) || dir_path[dir_len] != '/')
+    {
+        /* The watched directory may have another path since a moment ago (a directory above it renamed by
+           another program). It keeps its volume and its name, which must then be in the entry's path; its
+           fd is asked once for each change. */
+        watched = dir->fsevents_path;
+        if (state->dir.dev != dir->dev || dir->path_asked == flush_serial) return 0;
+        for (base = watched + strlen( watched ); base > watched && base[-1] != '/'; base--) /* nothing */;
+        if ((ret = strlen( base )))
+        {
+            for (part = dir_path; (part = strstr( part, base )); part++)
+                if (part > dir_path && part[-1] == '/' && (!part[ret] || part[ret] == '/')) break;
+            if (!part) return 0;
+        }
+        dir->path_asked = flush_serial;
+        fsevents_follow_path( dir );
+        if (dir->fsevents_path == watched) return 0;
+        if ((dir_len = strlen( dir->fsevents_path )) == 1) dir_len = 0;
+        if (strncmp( dir_path, dir->fsevents_path, dir_len ) || dir_path[dir_len] != '/') return 0;
+    }
+    len = snprintf( path, PATH_MAX, "%s/%.*s", dir_path + dir_len + 1, (int)name_len, name );
+    if (len >= PATH_MAX) return 0;
+    ret = len;
+    if ((stored = stored_form( path, &ret, buffer )) != path) memcpy( path, stored, ret );
+    return ret;
+}
+
+/* An item below the directory's own entries is gone: path names it as the change did, which is how the FSEvents
+ * event of the removal will name it, and was as its directory stored it, which is how it is known and reported.
+ * Returns whether that is news. */
+static int below_gone( struct dir *dir, const char *path, size_t len, const char *was, size_t was_len, int *is_dir )
+{
+    int same = len == was_len && !memcmp( path, was, len );
+    struct known_item *known = find_known( dir, was, was_len ), *asked = same ? known : find_known( dir, path, len );
+
+    if (asked && asked->absent && (!known || known->absent)) return 0;
+    if (known && !known->absent) *is_dir = known->is_dir;
+    if (!same) set_absent( dir, was, was_len );
+    set_absent( dir, path, len );
+    return 1;
+}
+
+static void below_removed( struct dir *dir, const char *path, size_t len, const char *was, size_t was_len, int is_dir )
+{
+    if (below_gone( dir, path, len, was, was_len, &is_dir ) && (dir->filter & name_filter( is_dir )))
+        fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, was, was_len );
+}
+
+static void below_added( struct dir *dir, const char *path, size_t len, const struct entry_state *state )
+{
+    struct known_item *known = find_known( dir, path, len );
+
+    if (known && !known->absent)
+    {
+        if (known->ino == state->ino) return;
+        below_removed( dir, path, len, path, len, known->is_dir );  /* another item was there */
+    }
+    set_present( dir, path, len, state->ino, state->is_dir, 1 );
+    if (dir->filter & (name_filter( state->is_dir ) | FILE_NOTIFY_CHANGE_CREATION))
+        fsevents_change_notify( dir, FILE_ACTION_ADDED, 0, path, len );
+}
+
+static void notify_renamed( struct dir *dir, int is_dir, const char *old, size_t old_len, const char *new, size_t new_len )
+{
+    unsigned int cookie;
+
+    if (!(dir->filter & name_filter( is_dir ))) return;
+    cookie = new_cookie();
+    fsevents_change_notify( dir, FILE_ACTION_RENAMED_OLD_NAME, cookie, old, old_len );
+    fsevents_change_notify( dir, FILE_ACTION_RENAMED_NEW_NAME, cookie, new, new_len );
+}
+
+/* Reports what a change by the server shows of the directory: of its own entries when a vnode event came
+ * for it (see entries_changed()), and, for a subtree watch, of what lies below them. The server knows
+ * what it did there (change: DIR_CHANGE_*), so those reports wait for no FSEvents event; the event finds
+ * the item as it is known by then. A rename between the directory's own entries and below them is one
+ * rename. Returns 0 when the names don't account for the vnode event: the entries are then compared. */
+static int names_changed( struct dir *dir, struct entry_state *states, unsigned int count, unsigned int change, int event )
+{
+    struct entry_state *old = &states[0], *new = &states[1];
+    struct known_item *known;
+    char below[2][PATH_MAX], was[2][PATH_MAX];
+    size_t below_len[2] = { 0, 0 }, was_len[2] = { 0, 0 };
+    int own[2] = { 0, 0 }, is_dir;
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+    {
+        struct entry_state *state = &states[i];
+
+        if (!state->valid) return 0;
+        if ((own[i] = is_entry_of( dir, state ))) continue;
+        if (!(below_len[i] = get_below_path( dir, state, state->name, state->len, below[i] ))) continue;
+        was_len[i] = get_below_path( dir, state, state->was, state->was_len, was[i] );
+    }
+    /* a rename to another spelling of the same name: the old name leads to the item as the new one does */
+    if (count == 2 && old->exists && new->exists && old->ino == new->ino && old->len == new->len &&
+        !memcmp( old->name, new->name, new->len ) && below_len[0] && was_len[0])
+    {
+        if (!old->was_sure || (was_len[0] == below_len[1] && !memcmp( was[0], below[1], was_len[0] ))) return 0;
+        if ((known = find_known( dir, was[0], was_len[0] )))
+        {
+            move_below( dir, known, below[1], below_len[1] );
+            remove_known( dir, known );
+        }
+        notify_renamed( dir, new->is_dir, was[0], was_len[0], below[1], below_len[1] );
+        set_present( dir, below[1], below_len[1], new->ino, new->is_dir, 0 );
+        return 0;
+    }
+    /* a name gone that may have been stored in another spelling is left to its FSEvents event */
+    for (i = 0; i < count; i++)
+        if (below_len[i] && !states[i].exists && (!states[i].was_sure || !was_len[i])) below_len[0] = below_len[1] = 0;
+
+    if (count == 2 && below_len[0] && below_len[1])
+    {
+        if (!old->exists && new->exists)
+        {
+            if (change & DIR_CHANGE_NEW_REPLACED) below_removed( dir, below[1], below_len[1], below[1], below_len[1], 0 );
+            is_dir = new->is_dir;
+            if ((known = find_known( dir, was[0], was_len[0] ))) move_below( dir, known, below[1], below_len[1] );
+            below_gone( dir, below[0], below_len[0], was[0], was_len[0], &is_dir );
+            notify_renamed( dir, new->is_dir, was[0], was_len[0], below[1], below_len[1] );
+            set_present( dir, below[1], below_len[1], new->ino, new->is_dir, 0 );
+        }
+        return 0;
+    }
+    if (count == 2 && below_len[0] && own[1] && !old->exists && new->exists)
+    {
+        known = find_known( dir, new->name, new->len );
+        if (!event || (known && known->ino == new->ino))
+        {
+            below_removed( dir, below[0], below_len[0], was[0], was_len[0], new->is_dir );
+            return 0;
+        }
+        if (known)
+        {
+            if (dir->filter & name_filter( known->is_dir ))
+                fsevents_change_notify( dir, FILE_ACTION_REMOVED, 0, known->name, known->len );
+            remove_known( dir, known );
+        }
+        is_dir = new->is_dir;
+        if ((known = find_known( dir, was[0], was_len[0] ))) move_below( dir, known, new->name, new->len );
+        below_gone( dir, below[0], below_len[0], was[0], was_len[0], &is_dir );
+        notify_renamed( dir, new->is_dir, was[0], was_len[0], new->name, new->len );
+        add_renamed( dir, new->name, new->len, new->ino, new->is_dir );
+        return dir->counts_entries && dir->entry_count == new->dir.count;
+    }
+    if (count == 2 && own[0] && below_len[1] && !old->exists && new->exists)
+    {
+        if (change & DIR_CHANGE_NEW_REPLACED) below_removed( dir, below[1], below_len[1], below[1], below_len[1], 0 );
+        if (!event || !(known = find_known( dir, old->was, old->was_len )))
+        {
+            below_added( dir, below[1], below_len[1], new );
+            return 0;
+        }
+        notify_renamed( dir, new->is_dir, known->name, known->len, below[1], below_len[1] );
+        move_below( dir, known, below[1], below_len[1] );
+        remove_known( dir, known );
+        set_present( dir, below[1], below_len[1], new->ino, new->is_dir, 0 );
+        return dir->counts_entries && dir->entry_count == old->dir.count;
+    }
+
+    if (count == 2)
+    {
+        /* moved out of the directory's tree, or into it */
+        if (below_len[0] && !old->exists) below_removed( dir, below[0], below_len[0], was[0], was_len[0], new->is_dir );
+        if (below_len[1] && new->exists)
+        {
+            if (change & DIR_CHANGE_NEW_REPLACED) below_removed( dir, below[1], below_len[1], below[1], below_len[1], 0 );
+            below_added( dir, below[1], below_len[1], new );
+        }
+    }
+    else if (below_len[0])
+    {
+        if ((change & DIR_CHANGE_REPLACED) && old->exists)
+        {
+            below_removed( dir, below[0], below_len[0], below[0], below_len[0], 0 );
+            below_added( dir, below[0], below_len[0], old );
+        }
+        else if ((change & DIR_CHANGE_MADE) && old->exists) below_added( dir, below[0], below_len[0], old );
+        else if ((change & DIR_CHANGE_WAS_THERE) && !old->exists)
+            below_removed( dir, below[0], below_len[0], was[0], was_len[0], !!(change & DIR_CHANGE_DIRECTORY) );
+    }
+    return event && entries_changed( dir, states, count );
+}
+
+/* whether the directory is still to be found by a path */
+static int is_watching( struct dir *dir )
+{
+    return !dir->deleted && peek_unix_fd( dir ) != -1;
+}
+
+/* a stream on the directory's path of now replaces the one on another path; the path stays the stream's */
+static void fsevents_follow_path( struct dir *dir )
+{
+    int unix_fd = peek_unix_fd( dir );
+    void *stream;
+    char *path;
+
+    if (dir->deleted || unix_fd == -1 || !(path = malloc( PATH_MAX ))) return;
+    if (fcntl( unix_fd, F_GETPATH, path ) == -1 || !strcmp( path, dir->fsevents_path ) ||
+        !(stream = mac_fsevents_watch( path, dir->fsevents_id )))
+    {
+        free( path );
+        return;
+    }
+    mac_fsevents_unwatch( dir->fsevents_stream );
+    dir->fsevents_stream = stream;
+    free( dir->fsevents_path );
+    dir->fsevents_path = path;
+}
+
+/* whether a watched directory reports what the server changes below its own entries */
+int dir_subtree_watched(void)
+{
+    return subtree_watches != 0;
+}
+
+/* reports the changes of each watched directory a vnode event came for, and those of a change the server
+ * just made: name, and new_name for the new name of a rename, are its paths (relative to the current
+ * directory, as the change was made), or NULL; change (DIR_CHANGE_*) is what the server knows of it. */
+static void flush_changes( const char *name, const char *new_name, unsigned int change )
 {
     static const struct timespec zero;
+    static struct entry_state states[2];
+    unsigned int nb_states = 0;
     struct kevent events[16];
+    const char *above;
     struct dir *dir;
-    int i, count;
+    int i, count, changed = 0;
+    size_t len;
 
-    if (!vnode_watches) return;
+    flush_serial++;
     do
     {
-        if ((count = kevent( vnode_kqueue, NULL, 0, events, ARRAY_SIZE(events), &zero )) <= 0) return;
+        if (!vnode_watches || (count = kevent( vnode_kqueue, NULL, 0, events, ARRAY_SIZE(events), &zero )) <= 0) break;
         for (i = 0; i < count; i++)
         {
             LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
             {
                 if (dir->vnode_unix_fd == -1 || dir->fsevents_id != (intptr_t)events[i].udata) continue;
-                if (dir->known) fsevents_rescan( dir, 1 );
+                if (events[i].fflags & NOTE_DELETE)
+                {
+                    dir->deleted = 1;
+                    if (dir->reports_below) subtree_watches--;
+                    dir->reports_below = 0;
+                }
+                if (dir->known) fsevents_follow_path( dir );
+                if ((events[i].fflags & NOTE_WRITE) && dir->known) changed = dir->changed = 1;
                 break;
             }
         }
     } while (count == ARRAY_SIZE(events));
+
+    /* without a vnode event, a name tells something only below a subtree watch, when the server changed it */
+    if (!changed && (!name || !subtree_watches || (!change && !new_name))) return;
+    if (name)
+    {
+        get_entry_state( name, &states[nb_states++] );
+        if (new_name) get_entry_state( new_name, &states[nb_states++] );
+        /* a directory renamed: the watched directories below it have another path, which an entry's is
+           compared with; they are among those below the directory it was in */
+        if (new_name && states[1].valid && states[1].exists && states[1].is_dir)
+        {
+            above = states[0].valid ? get_dir_path( &states[0] ) : NULL;
+            if ((len = above ? strlen( above ) : 0) == 1) len = 0;  /* the root directory */
+            LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+                if (dir->known && (!above || (!strncmp( dir->fsevents_path, above, len ) && dir->fsevents_path[len] == '/')))
+                    fsevents_follow_path( dir );
+        }
+    }
+    LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
+    {
+        int event = dir->changed;
+
+        dir->changed = 0;
+        if (!dir->known || (!event && !(nb_states && dir->subtree))) continue;
+        if ((!nb_states || !names_changed( dir, states, nb_states, change, event )) && event) fsevents_rescan( dir, 1 );
+    }
+}
+
+void dir_flush_changes( const char *name, const char *new_name, unsigned int change )
+{
+    if (vnode_watches || subtree_watches) flush_changes( name, new_name, change );
+    while (nb_going) free( going[--nb_going].path );
 }
 
 static void vnode_poll_event( struct fd *fd, int event )
 {
-    dir_flush_changes();
+    dir_flush_changes( NULL, NULL, 0 );
 }
 
 static const struct fd_ops vnode_fd_ops =
@@ -1554,7 +2592,7 @@ static void watch_vnode( struct dir *dir )
     int unix_fd;
 
     if (!vnode_fd || (unix_fd = get_unix_fd( dir->fd )) == -1) return;
-    EV_SET( &ev, unix_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, (void *)(intptr_t)dir->fsevents_id );
+    EV_SET( &ev, unix_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_RENAME | NOTE_DELETE, 0, (void *)(intptr_t)dir->fsevents_id );
     if (kevent( vnode_kqueue, &ev, 1, NULL, 0, NULL ) == -1) return;
     dir->vnode_unix_fd = unix_fd;
     vnode_watches++;
@@ -1613,24 +2651,21 @@ static int init_inotify( void )
 
 static int inotify_adjust_changes( struct dir *dir )
 {
-    unsigned int i;
+    struct stat st;
     char *path;
 
     if (!fsevents_fd) return 0;
     if (dir->fsevents_stream) return 1;
     if (!(path = malloc( PATH_MAX ))) return 0;
-    if (fcntl( get_unix_fd( dir->fd ), F_GETPATH, path ) == -1)
+    if (fcntl( get_unix_fd( dir->fd ), F_GETPATH, path ) == -1 || fstat( get_unix_fd( dir->fd ), &st ) == -1 ||
+        !alloc_known( dir, FSEVENTS_MIN_HASH_SIZE ))
     {
         free( path );
         return 0;
     }
     dir->fsevents_id = ++fsevents_next_id;
-    if (!(dir->known = malloc( FSEVENTS_HASH_SIZE * sizeof(*dir->known) )))
-    {
-        free( path );
-        return 0;
-    }
-    for (i = 0; i < FSEVENTS_HASH_SIZE; i++) list_init( &dir->known[i] );
+    dir->dev = st.st_dev;
+    dir->ino = st.st_ino;
     dir->fsevents_path = path;
     /* the stream and the vnode event first: an item made between them and the comparison is then both
        known and reported */
@@ -1642,6 +2677,11 @@ static int inotify_adjust_changes( struct dir *dir )
         return 0;
     }
     watch_vnode( dir );
+    if (dir->subtree)
+    {
+        dir->reports_below = 1;
+        subtree_watches++;
+    }
     fsevents_rescan( dir, 0 );
     return 1;
 }
@@ -1658,12 +2698,29 @@ static void dir_add_to_existing_notify( struct dir *dir )
     dir->fsevents_id = 0;
     dir->rename_cookie = 0;
     dir->known = NULL;
+    dir->known_size = dir->known_count = dir->entry_count = 0;
+    dir->counts_entries = 0;
+    dir->absent_count = 0;
+    list_init( &dir->absent );
+    dir->deleted = 0;
+    dir->path_asked = 0;
+    dir->reports_below = 0;
+    dir->changed = 0;
     dir->vnode_unix_fd = -1;
 }
 
 #else
 
-void dir_flush_changes(void)
+int dir_subtree_watched(void)
+{
+    return 0;
+}
+
+void dir_name_going( const char *name )
+{
+}
+
+void dir_flush_changes( const char *name, const char *new_name, unsigned int change )
 {
 }
 

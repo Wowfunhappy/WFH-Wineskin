@@ -47,6 +47,9 @@ extern int mac_fsevents_init( void );
 /* starts reporting the items in and below path with the id; the stream, or NULL */
 extern void *mac_fsevents_watch( const char *path, int id );
 extern void mac_fsevents_unwatch( void *stream );
+/* a path (len bytes of UTF-8) with its names in the form a volume stores them in (decomposed, as HFS+ does), which
+   FSEvents paths and paths given to system calls need not be; the length written to buffer (NUL-terminated), or 0 */
+extern size_t mac_fsevents_stored_form( const char *path, size_t len, char *buffer, size_t size );
 /* whether events were lost since the last call (the pipe was full): every watched directory is to be
    compared afresh */
 extern int mac_fsevents_overflowed( void );

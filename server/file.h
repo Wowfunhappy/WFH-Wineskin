@@ -223,7 +223,15 @@ extern struct object *create_unix_device( struct object *root, struct unicode_st
 /* change notification functions */
 
 extern void do_change_notify( int unix_fd );
-extern void dir_flush_changes(void);
+/* what the server knows of a change it made to a name */
+#define DIR_CHANGE_MADE          0x01  /* the name wasn't there before */
+#define DIR_CHANGE_WAS_THERE     0x02  /* the name was there before */
+#define DIR_CHANGE_REPLACED      0x04  /* the name was there before, and is another item now */
+#define DIR_CHANGE_DIRECTORY     0x08  /* the name was a directory's */
+#define DIR_CHANGE_NEW_REPLACED  0x10  /* the new name of a rename was another item's before */
+extern int dir_subtree_watched(void);
+extern void dir_name_going( const char *name );
+extern void dir_flush_changes( const char *name, const char *new_name, unsigned int change );
 extern void sigio_callback(void);
 extern struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode );
 extern struct dir *get_dir_obj( struct process *process, obj_handle_t handle, unsigned int access );

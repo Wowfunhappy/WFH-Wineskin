@@ -44,7 +44,9 @@ static volatile int overflowed;
 #define DO_FUNCS \
     DO_FUNC(CFArrayCreate) \
     DO_FUNC(CFRelease) \
+    DO_FUNC(CFStringCreateWithBytes) \
     DO_FUNC(CFStringCreateWithFileSystemRepresentation) \
+    DO_FUNC(CFStringGetFileSystemRepresentation) \
     DO_FUNC(FSEventStreamCreate) \
     DO_FUNC(FSEventStreamInvalidate) \
     DO_FUNC(FSEventStreamRelease) \
@@ -175,6 +177,18 @@ void mac_fsevents_unwatch( void *stream )
         pFSEventStreamInvalidate( stream );
         pFSEventStreamRelease( stream );
     } );
+}
+
+size_t mac_fsevents_stored_form( const char *path, size_t len, char *buffer, size_t size )
+{
+    CFStringRef string;
+    size_t ret = 0;
+
+    if (!queue) return 0;
+    if (!(string = pCFStringCreateWithBytes( NULL, (const UInt8 *)path, len, kCFStringEncodingUTF8, false ))) return 0;
+    if (pCFStringGetFileSystemRepresentation( string, buffer, size )) ret = strlen( buffer );
+    pCFRelease( string );
+    return ret;
 }
 
 int mac_fsevents_overflowed( void )
