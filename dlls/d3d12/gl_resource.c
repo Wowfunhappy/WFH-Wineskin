@@ -4724,7 +4724,6 @@ HRESULT d3d12_gl_create_sampler(struct d3d12_gl_device *device, const D3D12_SAMP
     HRESULT hr;
     TRACE("desc %p, destination %#Ix.\n", desc, handle.ptr);
     if (!desc) return E_INVALIDARG;
-    if ((UINT)desc->Filter >= 0x100) return E_NOTIMPL; /* Minimum/maximum reduction filters. */
     sampler_desc.Filter = (D3D11_FILTER)desc->Filter;
     sampler_desc.AddressU = (D3D11_TEXTURE_ADDRESS_MODE)desc->AddressU;
     sampler_desc.AddressV = (D3D11_TEXTURE_ADDRESS_MODE)desc->AddressV;
