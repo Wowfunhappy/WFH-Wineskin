@@ -51,8 +51,6 @@ typedef struct _DSVOLUMEPAN
     LONG	lPan;
 } DSVOLUMEPAN,*PDSVOLUMEPAN;
 
-#include "dsound_wine.h"
-
 struct ds_send;
 
 /* An effect of a buffer's chain: a DMO, or a send to a mix-in buffer (send.c), which has no DMO. */
@@ -167,7 +165,7 @@ struct IDirectSoundBufferImpl
     const struct channel_map   *out_channel_map;
     int                         num_filters;
     DSFilter*                   filters;
-    /* a mix-in buffer (dsound_wine.h; mixin_ring is set for one): what the send effects of other buffers add for it, frames of its own
+    /* a mix-in buffer (DSBCAPS_MIXIN; mixin_ring is set for one): what the send effects of other buffers add for it, frames of its own
      * format's rate and channels in a ring; mixin_read counts the frames the mixer took since the buffer's last
      * start, which mixin_epoch numbers */
     float                      *mixin_ring;

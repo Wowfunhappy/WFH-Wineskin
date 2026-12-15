@@ -16,10 +16,15 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-/* A send effect (dsound_wine.h) is an entry of a buffer's effect chain that is no DMO: what the effects before
- * it made of the buffer's sound is also added, at the send's level, to a mix-in buffer. A mix-in
- * buffer has no sound of its own: the mixer takes what the sends gave it, runs the buffer's own effect chain
- * over it and plays it with the buffer's volume and pan.
+/* A send effect is an entry of a buffer's effect chain (IDirectSoundBuffer8::SetFX()) of class GUID_DSFX_SEND,
+ * whose DSEFFECTDESC.dwReserved1 is the IDirectSoundBuffer of a mix-in buffer of the same device. It is no DMO: what
+ * the effects before it in the chain made of the buffer's sound is also added, at the send's attenuation, to the
+ * mix-in buffer. GetObjectInPath() gives its IDirectSoundFXSend and its IPersistStream, whose stream is a DSFXSend.
+ *
+ * A mix-in buffer is a secondary buffer created with DSBCAPS_MIXIN. It has no sound of its own and no memory
+ * (dwBufferBytes is not used; Lock(), SetCurrentPosition() and DuplicateSoundBuffer() say DSERR_INVALIDCALL): the
+ * mixer takes what the sends gave it, runs the buffer's own effect chain over it and plays it with the buffer's
+ * volume and pan, always as looping, until it is stopped.
  *
  * The sends write into the mix-in buffer's ring, in frames of the mix-in buffer's rate and channels, each at a
  * place of its own a few frames ahead of where the mixer reads: the two buffers take whole frames of their own
@@ -43,7 +48,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(dsound);
 
 struct ds_send
 {
-    IWineDirectSoundSend IWineDirectSoundSend_iface;
+    IDirectSoundFXSend IDirectSoundFXSend_iface;
     IPersistStream IPersistStream_iface;
     LONG ref;
 
@@ -64,9 +69,9 @@ struct ds_send
     DWORD scratch_len;
 };
 
-static inline struct ds_send *impl_from_IWineDirectSoundSend(IWineDirectSoundSend *iface)
+static inline struct ds_send *impl_from_IDirectSoundFXSend(IDirectSoundFXSend *iface)
 {
-    return CONTAINING_RECORD(iface, struct ds_send, IWineDirectSoundSend_iface);
+    return CONTAINING_RECORD(iface, struct ds_send, IDirectSoundFXSend_iface);
 }
 
 static inline struct ds_send *impl_from_IPersistStream(IPersistStream *iface)
@@ -76,8 +81,8 @@ static inline struct ds_send *impl_from_IPersistStream(IPersistStream *iface)
 
 HRESULT ds_send_query_interface(struct ds_send *send, REFIID iid, void **out)
 {
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IWineDirectSoundSend))
-        *out = &send->IWineDirectSoundSend_iface;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDirectSoundFXSend))
+        *out = &send->IDirectSoundFXSend_iface;
     else if (IsEqualGUID(iid, &IID_IPersist) || IsEqualGUID(iid, &IID_IPersistStream))
         *out = &send->IPersistStream_iface;
     else
@@ -106,9 +111,9 @@ void ds_send_release(struct ds_send *send)
     send_release(send);
 }
 
-static HRESULT WINAPI send_QueryInterface(IWineDirectSoundSend *iface, REFIID iid, void **out)
+static HRESULT WINAPI send_QueryInterface(IDirectSoundFXSend *iface, REFIID iid, void **out)
 {
-    struct ds_send *send = impl_from_IWineDirectSoundSend(iface);
+    struct ds_send *send = impl_from_IDirectSoundFXSend(iface);
 
     TRACE("(%p,%s,%p)\n", send, debugstr_guid(iid), out);
 
@@ -116,15 +121,15 @@ static HRESULT WINAPI send_QueryInterface(IWineDirectSoundSend *iface, REFIID ii
     return ds_send_query_interface(send, iid, out);
 }
 
-static ULONG WINAPI send_AddRef(IWineDirectSoundSend *iface)
+static ULONG WINAPI send_AddRef(IDirectSoundFXSend *iface)
 {
-    struct ds_send *send = impl_from_IWineDirectSoundSend(iface);
+    struct ds_send *send = impl_from_IDirectSoundFXSend(iface);
     return InterlockedIncrement(&send->ref);
 }
 
-static ULONG WINAPI send_Release(IWineDirectSoundSend *iface)
+static ULONG WINAPI send_Release(IDirectSoundFXSend *iface)
 {
-    struct ds_send *send = impl_from_IWineDirectSoundSend(iface);
+    struct ds_send *send = impl_from_IDirectSoundFXSend(iface);
     return send_release(send);
 }
 
@@ -140,29 +145,28 @@ static HRESULT send_set_attenuation(struct ds_send *send, LONG attenuation)
     return DS_OK;
 }
 
-static HRESULT WINAPI send_SetAllParameters(IWineDirectSoundSend *iface, const struct wine_dsound_send_params *params)
+static HRESULT WINAPI send_SetAllParameters(IDirectSoundFXSend *iface, const DSFXSend *params)
 {
-    struct ds_send *send = impl_from_IWineDirectSoundSend(iface);
+    struct ds_send *send = impl_from_IDirectSoundFXSend(iface);
 
     TRACE("(%p,%p)\n", send, params);
 
     if (!params) return DSERR_INVALIDPARAM;
-    return send_set_attenuation(send, params->attenuation);
+    return send_set_attenuation(send, params->lAttenuation);
 }
 
-static HRESULT WINAPI send_GetAllParameters(IWineDirectSoundSend *iface, struct wine_dsound_send_params *params)
+static HRESULT WINAPI send_GetAllParameters(IDirectSoundFXSend *iface, DSFXSend *params)
 {
-    struct ds_send *send = impl_from_IWineDirectSoundSend(iface);
+    struct ds_send *send = impl_from_IDirectSoundFXSend(iface);
 
     TRACE("(%p,%p)\n", send, params);
 
     if (!params) return DSERR_INVALIDPARAM;
-    params->attenuation = send->attenuation;
-    params->reserved = 0;
+    params->lAttenuation = send->attenuation;
     return DS_OK;
 }
 
-static const IWineDirectSoundSendVtbl send_vtbl =
+static const IDirectSoundFXSendVtbl send_vtbl =
 {
     send_QueryInterface,
     send_AddRef,
@@ -174,25 +178,25 @@ static const IWineDirectSoundSendVtbl send_vtbl =
 static HRESULT WINAPI send_persist_QueryInterface(IPersistStream *iface, REFIID iid, void **out)
 {
     struct ds_send *send = impl_from_IPersistStream(iface);
-    return send_QueryInterface(&send->IWineDirectSoundSend_iface, iid, out);
+    return send_QueryInterface(&send->IDirectSoundFXSend_iface, iid, out);
 }
 
 static ULONG WINAPI send_persist_AddRef(IPersistStream *iface)
 {
     struct ds_send *send = impl_from_IPersistStream(iface);
-    return send_AddRef(&send->IWineDirectSoundSend_iface);
+    return send_AddRef(&send->IDirectSoundFXSend_iface);
 }
 
 static ULONG WINAPI send_persist_Release(IPersistStream *iface)
 {
     struct ds_send *send = impl_from_IPersistStream(iface);
-    return send_Release(&send->IWineDirectSoundSend_iface);
+    return send_Release(&send->IDirectSoundFXSend_iface);
 }
 
 static HRESULT WINAPI send_persist_GetClassID(IPersistStream *iface, CLSID *clsid)
 {
     if (!clsid) return E_POINTER;
-    *clsid = CLSID_WineDirectSoundSend;
+    *clsid = GUID_DSFX_SEND;
     return S_OK;
 }
 
@@ -202,11 +206,12 @@ static HRESULT WINAPI send_persist_IsDirty(IPersistStream *iface)
     return send->dirty ? S_OK : S_FALSE;
 }
 
-/* The stream holds a struct wine_dsound_send_params; one that ends after the attenuation is taken too. */
+/* The stream holds a DSFXSend. A longer stream (8 bytes, say) loads too: Load reads the DSFXSend and leaves what
+ * follows it in the stream; a shorter one is E_FAIL. */
 static HRESULT WINAPI send_persist_Load(IPersistStream *iface, IStream *stream)
 {
     struct ds_send *send = impl_from_IPersistStream(iface);
-    struct wine_dsound_send_params params = {0};
+    DSFXSend params = {0};
     ULONG read = 0;
     HRESULT hr;
 
@@ -214,8 +219,8 @@ static HRESULT WINAPI send_persist_Load(IPersistStream *iface, IStream *stream)
 
     if (!stream) return E_POINTER;
     if (FAILED(hr = IStream_Read(stream, &params, sizeof(params), &read))) return hr;
-    if (read < sizeof(params.attenuation)) return E_FAIL;
-    if (FAILED(hr = send_set_attenuation(send, params.attenuation))) return hr;
+    if (read < sizeof(params)) return E_FAIL;
+    if (FAILED(hr = send_set_attenuation(send, params.lAttenuation))) return hr;
     send->dirty = FALSE;
     return S_OK;
 }
@@ -223,7 +228,7 @@ static HRESULT WINAPI send_persist_Load(IPersistStream *iface, IStream *stream)
 static HRESULT WINAPI send_persist_Save(IPersistStream *iface, IStream *stream, BOOL clear_dirty)
 {
     struct ds_send *send = impl_from_IPersistStream(iface);
-    struct wine_dsound_send_params params = {send->attenuation, 0};
+    DSFXSend params = {send->attenuation};
     HRESULT hr;
 
     TRACE("(%p,%p,%d)\n", send, stream, clear_dirty);
@@ -236,7 +241,7 @@ static HRESULT WINAPI send_persist_Save(IPersistStream *iface, IStream *stream, 
 static HRESULT WINAPI send_persist_GetSizeMax(IPersistStream *iface, ULARGE_INTEGER *size)
 {
     if (!size) return E_POINTER;
-    size->QuadPart = sizeof(struct wine_dsound_send_params);
+    size->QuadPart = sizeof(DSFXSend);
     return S_OK;
 }
 
@@ -257,7 +262,7 @@ HRESULT ds_send_create(IDirectSoundBufferImpl *dest, struct ds_send **out)
     struct ds_send *send;
 
     if (!(send = calloc(1, sizeof(*send)))) return DSERR_OUTOFMEMORY;
-    send->IWineDirectSoundSend_iface.lpVtbl = &send_vtbl;
+    send->IDirectSoundFXSend_iface.lpVtbl = &send_vtbl;
     send->IPersistStream_iface.lpVtbl = &send_persist_vtbl;
     send->ref = 1;
     send->dest = dest;

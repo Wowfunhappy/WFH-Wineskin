@@ -136,6 +136,7 @@ DEFINE_GUID(GUID_DSFX_STANDARD_COMPRESSOR,  0xEF011F79,0x4000,0x406D,0x87,0xAF,0
 DEFINE_GUID(GUID_DSFX_STANDARD_PARAMEQ,     0x120CED89,0x3BF4,0x4173,0xA1,0x32,0x3C,0xB4,0x06,0xCF,0x32,0x31);
 DEFINE_GUID(GUID_DSFX_STANDARD_I3DL2REVERB, 0xEF985E71,0xD5C7,0x42D4,0xBA,0x4D,0x2D,0x07,0x3E,0x2E,0x96,0xF4);
 DEFINE_GUID(GUID_DSFX_WAVES_REVERB,         0x87FC0268,0x9A55,0x4360,0x95,0xAA,0x00,0x4A,0x1D,0x9D,0xE2,0x6C);
+DEFINE_GUID(GUID_DSFX_SEND,                 0xEF602176,0xBCBB,0x49E0,0x8C,0xCA,0xE0,0x9A,0x5A,0x15,0x2B,0x33);
 DEFINE_GUID(GUID_DSCFX_CLASS_AEC,           0xBF963D80,0xC559,0x11D0,0x8A,0x2B,0x00,0xA0,0xC9,0x25,0x5A,0xC1);
 DEFINE_GUID(GUID_DSCFX_MS_AEC,              0xCDEBB919,0x379A,0x488A,0x87,0x65,0xF5,0x3C,0xFD,0x36,0xDE,0x40);
 DEFINE_GUID(GUID_DSCFX_SYSTEM_AEC,          0x1C22C56D,0x9879,0x4F5B,0xA3,0x89,0x27,0x99,0x6D,0xDC,0x28,0x10);
@@ -182,6 +183,12 @@ DEFINE_GUID(IID_IDirectSoundFXWavesReverb,  0x46858c3a,0x0dc6,0x45e3,0xb7,0x60,0
 #define IDirectSoundFXWavesReverb8          IDirectSoundFXWavesReverb
 typedef struct IDirectSoundFXWavesReverb8   *LPDIRECTSOUNDFXWAVESREVERB8;
 #define IID_IDirectSoundFXWavesReverb8      IID_IDirectSoundFXWavesReverb
+
+DEFINE_GUID(IID_IDirectSoundFXSend,         0xb30f3564,0x1698,0x45ba,0x9f,0x75,0xfc,0x3c,0x6c,0x3b,0x28,0x10);
+typedef struct IDirectSoundFXSend           *LPDIRECTSOUNDFXSEND;
+#define IDirectSoundFXSend8                 IDirectSoundFXSend
+typedef struct IDirectSoundFXSend8          *LPDIRECTSOUNDFXSEND8;
+#define IID_IDirectSoundFXSend8             IID_IDirectSoundFXSend
 
 #define	_FACDS		0x878
 #define	MAKE_DSHRESULT(code)		MAKE_HRESULT(1,_FACDS,code)
@@ -288,6 +295,7 @@ typedef const DSCAPS *LPCDSCAPS;
 #define DSBCAPS_CTRLPOSITIONNOTIFY  0x00000100
 #define DSBCAPS_CTRLFX              0x00000200
 #define DSBCAPS_CTRLALL             0x000001F0  /* All control capabilities */
+#define DSBCAPS_MIXIN               0x00002000
 #define DSBCAPS_STICKYFOCUS         0x00004000
 #define DSBCAPS_GLOBALFOCUS         0x00008000
 #define DSBCAPS_GETCURRENTPOSITION2 0x00010000  /* More accurate play cursor under emulation*/
@@ -1783,6 +1791,41 @@ DECLARE_INTERFACE_(IDirectSoundFXWavesReverb,IUnknown)
 #define IDirectSoundFXWavesReverb_Release(p)            (p)->Release()
 #define IDirectSoundFXWavesReverb_SetAllParameters(p,a) (p)->SetAllParameters(a)
 #define IDirectSoundFXWavesReverb_GetAllParameters(p,a) (p)->GetAllParameters(a)
+#endif
+
+typedef struct _DSFXSend
+{
+    LONG lAttenuation;
+} DSFXSend, *LPDSFXSend;
+
+typedef const DSFXSend *LPCDSFXSend;
+
+#define INTERFACE IDirectSoundFXSend
+DECLARE_INTERFACE_(IDirectSoundFXSend,IUnknown)
+{
+    /*** IUnknown methods ***/
+    STDMETHOD(QueryInterface)(THIS_ REFIID, void**) PURE;
+    STDMETHOD_(ULONG,AddRef)(THIS) PURE;
+    STDMETHOD_(ULONG,Release)(THIS) PURE;
+
+    /*** IDirectSoundFXSend methods ***/
+    STDMETHOD(SetAllParameters)(THIS_ const DSFXSend *send) PURE;
+    STDMETHOD(GetAllParameters)(THIS_ DSFXSend *send) PURE;
+};
+#undef INTERFACE
+
+#if !defined(__cplusplus) || defined(CINTERFACE)
+#define IDirectSoundFXSend_QueryInterface(p,a,b) (p)->lpVtbl->QueryInterface(p,a,b)
+#define IDirectSoundFXSend_AddRef(p)             (p)->lpVtbl->AddRef(p)
+#define IDirectSoundFXSend_Release(p)            (p)->lpVtbl->Release(p)
+#define IDirectSoundFXSend_SetAllParameters(p,a) (p)->lpVtbl->SetAllParameters(p,a)
+#define IDirectSoundFXSend_GetAllParameters(p,a) (p)->lpVtbl->GetAllParameters(p,a)
+#else
+#define IDirectSoundFXSend_QueryInterface(p,a,b) (p)->QueryInterface(a,b)
+#define IDirectSoundFXSend_AddRef(p)             (p)->AddRef()
+#define IDirectSoundFXSend_Release(p)            (p)->Release()
+#define IDirectSoundFXSend_SetAllParameters(p,a) (p)->SetAllParameters(a)
+#define IDirectSoundFXSend_GetAllParameters(p,a) (p)->GetAllParameters(a)
 #endif
 
 enum

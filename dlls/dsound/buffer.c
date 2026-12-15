@@ -721,7 +721,7 @@ static const char* dump_DSFX_guid(const DSEFFECTDESC *desc)
     FE(GUID_DSFX_STANDARD_PARAMEQ);
     FE(GUID_DSFX_STANDARD_I3DL2REVERB);
     FE(GUID_DSFX_WAVES_REVERB);
-    FE(CLSID_WineDirectSoundSend);
+    FE(GUID_DSFX_SEND);
 #undef FE
 
     return debugstr_guid(&desc->guidDSFXClass);
@@ -745,7 +745,8 @@ static BOOL send_makes_loop(const IDirectSoundBufferImpl *from, IDirectSoundBuff
 	return ret;
 }
 
-/* A send effect of SetFX() (dsound_wine.h): desc->dwReserved1 is the IDirectSoundBuffer of a mix-in buffer of the same device. */
+/* A send effect of SetFX() (class GUID_DSFX_SEND): desc->dwReserved1 is the IDirectSoundBuffer of a mix-in buffer of the
+ * same device. */
 static HRESULT create_send(IDirectSoundBufferImpl *This, const DSEFFECTDESC *desc, struct ds_send **send)
 {
 	DirectSoundDevice *device = This->device;
@@ -802,7 +803,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 		return DSERR_INVALIDCALL;
 
 	for (u = 0; u < dwEffectsCount; u++) {
-		BOOL send = IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &CLSID_WineDirectSoundSend);
+		BOOL send = IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &GUID_DSFX_SEND);
 
 		if (pDSFXDesc[u].dwSize != sizeof(DSEFFECTDESC)
 				|| (pDSFXDesc[u].dwFlags & ~(DSFX_LOCHARDWARE | DSFX_LOCSOFTWARE))
@@ -854,7 +855,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 			WARN("effect %lu: no effects in hardware\n", u);
 			hr2 = DSERR_FXUNAVAILABLE;
 		}
-		else if (IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &CLSID_WineDirectSoundSend)) {
+		else if (IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &GUID_DSFX_SEND)) {
 			hr2 = create_send(This, &pDSFXDesc[u], &filters[u].send);
 			if (hr2 == DSERR_SENDLOOP && pdwResultCodes)
 				pdwResultCodes[u] = DSFXR_SENDLOOP;
@@ -1088,7 +1089,7 @@ HRESULT secondarybuffer_create(DirectSoundDevice *device, const DSBUFFERDESC *ds
 	HRESULT err = DS_OK;
 	DWORD capf = 0;
 	size_t bufsize;
-	BOOL mixin = dsbd->dwReserved == WINE_DSOUND_MIXIN_BUFFER;
+	BOOL mixin = !!(dsbd->dwFlags & DSBCAPS_MIXIN);
 
         TRACE("(%p,%p,%p)\n", device, dsbd, buffer);
 

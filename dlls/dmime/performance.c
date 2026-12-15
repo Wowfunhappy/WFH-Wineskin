@@ -1698,7 +1698,7 @@ BOOL path_buffer_desc_standard(const GUID *guid, BOOL shared, struct path_buffer
 }
 
 /* WINESKIN: gives a buffer its effects, in their order: the objects of their classes, each of which loads its data
- * (IPersistStream) if it has any. An effect whose header names a send buffer is a send (dsound_wine.h) to the mix-in
+ * (IPersistStream) if it has any. An effect whose header names a send buffer is a send (GUID_DSFX_SEND) to the mix-in
  * buffer of that name among the path's buffers; without that buffer it is left out. A buffer whose effects can't
  * be made plays without them. */
 static void path_buffer_set_effects(IDirectSoundBuffer *buffer, const struct path_buffer_desc *desc,
@@ -1734,7 +1734,7 @@ static void path_buffer_set_effects(IDirectSoundBuffer *buffer, const struct pat
                 WARN("No mix-in buffer %s for a send of buffer %p\n", debugstr_dmguid(&header->guidSendBuffer), buffer);
                 continue;
             }
-            effects[count].guidDSFXClass = CLSID_WineDirectSoundSend;
+            effects[count].guidDSFXClass = GUID_DSFX_SEND;
             effects[count].dwReserved1 = (DWORD_PTR)path_buffers[j]->desc.buffer;
         }
         else
@@ -1829,8 +1829,8 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
     desc.lpwfxFormat = &format;
     if (buffer_desc->mixin)
     {
+        desc.dwFlags |= DSBCAPS_MIXIN;
         desc.dwBufferBytes = 0;
-        desc.dwReserved = WINE_DSOUND_MIXIN_BUFFER;
     }
     if (buffer_desc->params_3d && (desc.dwFlags & DSBCAPS_CTRL3D))
         desc.guid3DAlgorithm = buffer_desc->params_3d->guid3DAlgorithm;

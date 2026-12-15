@@ -105,6 +105,7 @@ static void _dump_DSBCAPS(DWORD xmask) {
         FE(DSBCAPS_CTRLVOLUME)
         FE(DSBCAPS_CTRLPOSITIONNOTIFY)
         FE(DSBCAPS_CTRLFX)
+        FE(DSBCAPS_MIXIN)
         FE(DSBCAPS_STICKYFOCUS)
         FE(DSBCAPS_GLOBALFOCUS)
         FE(DSBCAPS_GETCURRENTPOSITION2)
@@ -377,9 +378,9 @@ static HRESULT DirectSoundDevice_CreateSoundBuffer(
             return DSERR_INVALIDPARAM;
         }
 
-        if ((dsbd->dwFlags & DSBCAPS_CTRLFX) || dsbd->dwReserved == WINE_DSOUND_MIXIN_BUFFER)
+        if (dsbd->dwFlags & (DSBCAPS_CTRLFX | DSBCAPS_MIXIN))
         {
-            WARN("Invalid parameter DSBCAPS_CTRLFX, or a mix-in buffer\n");
+            WARN("Invalid parameter DSBCAPS_CTRLFX or DSBCAPS_MIXIN\n");
             return DSERR_INVALIDPARAM;
         }
 

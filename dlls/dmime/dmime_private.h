@@ -44,7 +44,6 @@
 
 #include "dmobject.h"
 #include "dmusic_buses.h" /* WINESKIN */
-#include "../dsound/dsound_wine.h" /* WINESKIN: mix-in buffers and send effects */
 
 /*****************************************************************************
  * Interfaces
@@ -53,8 +52,8 @@ typedef struct IDirectMusicAudioPathImpl IDirectMusicAudioPathImpl;
 struct midi_parser;
 
 /* WINESKIN: an effect of a buffer of audio paths: the class of its object, and the data the object loads. One whose
- * header names a send buffer is a send effect (dsound_wine.h) to the mix-in buffer of that name in the path, whatever
- * its class. */
+ * header names a send buffer is a send effect (GUID_DSFX_SEND) to the mix-in buffer of that name in the path, whatever
+ * class the header names. */
 struct path_effect_desc
 {
     DSOUND_IO_DXDMO_HEADER header;
@@ -66,7 +65,7 @@ struct path_effect_desc
  * audio path configuration's buffer descriptor: the buffer's name, whether it is the performance's one of that name for
  * all paths or the path's own, its DirectSound capabilities, channels, volume and pan, what the bus of each channel
  * carries (see struct wine_dmus_bus_buffer; one bus for all channels if there is one), its 3D parameters and effects.
- * A mix-in buffer (dsound_wine.h) has no buses: its sound is what send effects of the path's other buffers give it. */
+ * A mix-in buffer (DSBCAPS_MIXIN) has no buses: its sound is what send effects of the path's other buffers give it. */
 struct path_buffer_desc
 {
     GUID guid;
