@@ -392,6 +392,8 @@ static HRESULT WINAPI band_track_PlayEx(IDirectMusicTrack8 *iface, void *state_d
     FIXME("(%p, %p, 0x%s, 0x%s, 0x%s, %lx, %p, %p, %ld): stub\n", This, state_data, wine_dbgstr_longlong(rtStart),
         wine_dbgstr_longlong(rtEnd), wine_dbgstr_longlong(rtOffset), flags, performance, segment_state, virtual_id);
 
+    /* WINESKIN: the caller plays the track in music time */
+    if (flags & DMUS_TRACKF_CLOCK) return E_NOTIMPL;
     return S_OK;
 }
 

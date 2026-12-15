@@ -1493,15 +1493,28 @@ static void synth_set_bus_functions(struct synth *This, const struct wine_dmus_b
     }
 }
 
-/* WINESKIN: the effects unit (1 to MAX_EFFECTS - 1) of a send bus, given one if it has none, or -1 */
-static int synth_get_effects_unit(struct synth *This, DWORD *unit_buses, DWORD bus)
+/* WINESKIN: the effects unit (1 to MAX_EFFECTS - 1) of a send bus of a function (DSBUSID_REVERB_SEND or
+ * DSBUSID_CHORUS_SEND), given one if it has none: a free one, or that of a bus no buffer takes as a send of that
+ * function (what is left of its reverb or chorus then sounds on this bus); -1 if every unit has a bus that a buffer
+ * takes so */
+static int synth_get_effects_unit(struct synth *This, DWORD *unit_buses, DWORD bus, DWORD function)
 {
-    UINT i;
+    UINT i, j;
 
     for (i = 1; i < MAX_EFFECTS; i++) if (unit_buses[i] == bus) return i;
     for (i = 1; i < MAX_EFFECTS; i++)
     {
         if (unit_buses[i] != DSBUSID_NULL) continue;
+        unit_buses[i] = bus;
+        return i;
+    }
+    for (i = 1; i < MAX_EFFECTS; i++)
+    {
+        for (j = 0; j < MAX_BUS_FUNCTIONS; j++)
+            if (This->bus_functions[j].refs && This->bus_functions[j].bus == unit_buses[i]
+                    && This->bus_functions[j].function == function)
+                break;
+        if (j < MAX_BUS_FUNCTIONS) continue;
         unit_buses[i] = bus;
         return i;
     }
@@ -1523,8 +1536,8 @@ static void synth_set_voice_output(struct synth *This, fluid_voice_t *fluid_voic
     {
         DWORD bus = output->buses[i], function = synth_bus_function(This, bus);
 
-        if (function == DSBUSID_REVERB_SEND) reverb = synth_get_effects_unit(This, This->reverb_buses, bus);
-        else if (function == DSBUSID_CHORUS_SEND) chorus = synth_get_effects_unit(This, This->chorus_buses, bus);
+        if (function == DSBUSID_REVERB_SEND) reverb = synth_get_effects_unit(This, This->reverb_buses, bus, function);
+        else if (function == DSBUSID_CHORUS_SEND) chorus = synth_get_effects_unit(This, This->chorus_buses, bus, function);
         else if (function == DSBUSID_LEFT || function == DSBUSID_RIGHT) stereo = TRUE;
     }
 

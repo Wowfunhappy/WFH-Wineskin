@@ -40,6 +40,7 @@ struct track_entry
     IDirectMusicTrack *track;
     void *state_data;
     DWORD track_id;
+    DWORD config; /* WINESKIN: the track's configuration flags in the segment (DMUS_TRACKCONFIG_*) */
 };
 
 static void track_entry_destroy(struct track_entry *entry)
@@ -397,6 +398,7 @@ HRESULT segment_state_create(IDirectMusicSegment *segment, MUSIC_TIME start_time
         {
             entry->track = track;
             entry->track_id = track_id;
+            entry->config = segment_get_track_config(segment, track); /* WINESKIN */
             list_add_tail(&This->tracks, &entry->entry);
         }
 
@@ -468,6 +470,31 @@ static HRESULT segment_state_play_until(struct segment_state *This, IDirectMusic
 
     LIST_FOR_EACH_ENTRY(entry, &This->tracks, struct track_entry, entry)
     {
+        IDirectMusicTrack8 *track8;
+        REFERENCE_TIME offset, start, end;
+
+        /* WINESKIN: a track that plays in clock time (DMUS_TRACKCONFIG_PLAY_CLOCKTIME) gets the stretch as
+           reference times from the start of the segment, whose reference time is its offset; one that can't
+           (E_NOTIMPL) plays in music time */
+        if ((entry->config & DMUS_TRACKCONFIG_PLAY_CLOCKTIME)
+                && SUCCEEDED(IDirectMusicPerformance8_MusicToReferenceTime(performance, This->actual_start_time, &offset))
+                && SUCCEEDED(IDirectMusicPerformance8_MusicToReferenceTime(performance,
+                        This->actual_start_time + This->played, &start))
+                && SUCCEEDED(IDirectMusicPerformance8_MusicToReferenceTime(performance,
+                        This->actual_start_time + played, &end))
+                && SUCCEEDED(IDirectMusicTrack_QueryInterface(entry->track, &IID_IDirectMusicTrack8, (void **)&track8)))
+        {
+            hr = IDirectMusicTrack8_PlayEx(track8, entry->state_data, start - offset, end - offset, offset,
+                    track_flags | DMUS_TRACKF_CLOCK, (IDirectMusicPerformance *)performance, iface, entry->track_id);
+            IDirectMusicTrack8_Release(track8);
+            if (SUCCEEDED(hr)) continue;
+            if (hr != E_NOTIMPL)
+            {
+                WARN("Failed to play track %p, hr %#lx\n", entry->track, hr);
+                break;
+            }
+        }
+
         if (FAILED(hr = IDirectMusicTrack_Play(entry->track, entry->state_data,
                 This->played, played,
                 This->actual_start_time, track_flags, (IDirectMusicPerformance *)performance,

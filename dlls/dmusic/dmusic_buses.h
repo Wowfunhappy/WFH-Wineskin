@@ -32,7 +32,8 @@ DEFINE_GUID(GUID_WINE_DMUS_PROP_BusBuffer, 0x33db5818, 0xf225, 0x4b1b, 0xb0, 0xa
 /* The buses of a channel, struct wine_dmus_channel_buses, for the port's synthesizer's AssignChannelToBuses() */
 DEFINE_GUID(GUID_WINE_DMUS_PROP_ChannelBuses, 0x9b10fa78, 0x5d8b, 0x49a7, 0x89, 0xcd, 0x13, 0x6b, 0x7d, 0x33, 0x92, 0x7c);
 
-#define WINE_DMUS_MAX_CHANNEL_BUSES 4
+#define WINE_DMUS_MAX_CHANNEL_BUSES 16
+#define WINE_DMUS_MAX_BUFFER_BUSES 2
 #define WINE_DMUS_MAX_SINK_BUSES 64
 
 struct wine_dmus_bus_buffer
@@ -40,10 +41,10 @@ struct wine_dmus_bus_buffer
     IDirectSoundBuffer *buffer;
     /* one bus per channel of the buffer, or one bus that all its channels take */
     DWORD bus_count;
-    DWORD buses[2];
+    DWORD buses[WINE_DMUS_MAX_BUFFER_BUSES];
     /* what each bus carries: DSBUSID_LEFT or DSBUSID_RIGHT the left or right of stereo sound, DSBUSID_REVERB_SEND or
      * DSBUSID_CHORUS_SEND the synthesizer's reverb or chorus (stereo), any other value mono sound */
-    DWORD functions[2];
+    DWORD functions[WINE_DMUS_MAX_BUFFER_BUSES];
 };
 
 struct wine_dmus_channel_buses

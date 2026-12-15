@@ -285,6 +285,8 @@ static HRESULT WINAPI sequence_track_PlayEx(IDirectMusicTrack8 *iface, void *pSt
         struct sequence_track *This = impl_from_IDirectMusicTrack8(iface);
 	FIXME("(%p, %p, 0x%s, 0x%s, 0x%s, %ld, %p, %p, %ld): stub\n", This, pStateData, wine_dbgstr_longlong(rtStart),
 	    wine_dbgstr_longlong(rtEnd), wine_dbgstr_longlong(rtOffset), dwFlags, pPerf, pSegSt, dwVirtualID);
+	/* WINESKIN: the caller plays the track in music time */
+	if (dwFlags & DMUS_TRACKF_CLOCK) return E_NOTIMPL;
 	return S_OK;
 }
 

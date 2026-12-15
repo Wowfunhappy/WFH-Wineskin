@@ -504,13 +504,36 @@ static HRESULT WINAPI segment_SetPChannelsUsed(IDirectMusicSegment8 *iface, DWOR
     return S_OK;
 }
 
+/* WINESKIN: the configuration flags (DMUS_TRACKCONFIG_*) of the tracks of a class and group, of the one at index or of
+ * all (DMUS_SEG_ALLTRACKS), take the flags on and lose the flags off */
 static HRESULT WINAPI segment_SetTrackConfig(IDirectMusicSegment8 *iface, REFGUID rguidTrackClassID,
         DWORD dwGroupBits, DWORD dwIndex, DWORD dwFlagsOn, DWORD dwFlagsOff)
 {
     struct segment *This = impl_from_IDirectMusicSegment8(iface);
-    FIXME("(%p, %s, %#lx, %ld, %ld, %ld): stub\n", This, debugstr_dmguid(rguidTrackClassID),
+    struct track_entry *entry;
+    IDirectMusicTrack *track;
+    HRESULT hr = DMUS_E_TRACK_NOT_FOUND;
+    DWORD i;
+
+    TRACE("(%p, %s, %#lx, %ld, %#lx, %#lx)\n", This, debugstr_dmguid(rguidTrackClassID),
             dwGroupBits, dwIndex, dwFlagsOn, dwFlagsOff);
-    return S_OK;
+
+    if (!rguidTrackClassID) return E_POINTER;
+
+    for (i = dwIndex == DMUS_SEG_ALLTRACKS ? 0 : dwIndex;; i++)
+    {
+        if (FAILED(IDirectMusicSegment8_GetTrack(iface, rguidTrackClassID, dwGroupBits, i, &track))) break;
+        LIST_FOR_EACH_ENTRY(entry, &This->tracks, struct track_entry, entry)
+        {
+            if (entry->pTrack != track) continue;
+            entry->flags = (entry->flags | dwFlagsOn) & ~dwFlagsOff;
+            hr = S_OK;
+        }
+        IDirectMusicTrack_Release(track);
+        if (dwIndex != DMUS_SEG_ALLTRACKS) break;
+    }
+
+    return hr;
 }
 
 static HRESULT WINAPI segment_GetAudioPathConfig(IDirectMusicSegment8 *iface, IUnknown **ppAudioPathConfig)
@@ -822,7 +845,8 @@ static HRESULT WINAPI segment_persist_stream_Load(IPersistStream *iface, IStream
             if (FAILED(hr = wave_track_create_from_chunk(stream, &chunk, &track,
                     &This->header.rtLength)))
                 break;
-            hr = segment_append_track(This, (IDirectMusicTrack *)track, 1, 0);
+            /* WINESKIN: the times of a wave's track are clock times */
+            hr = segment_append_track(This, (IDirectMusicTrack *)track, 1, DMUS_TRACKCONFIG_PLAY_CLOCKTIME);
             IDirectMusicTrack8_Release(track);
             break;
         }
@@ -898,6 +922,19 @@ static inline struct segment *unsafe_impl_from_IDirectMusicSegment8(IDirectMusic
 {
     if (iface->lpVtbl != &segment_vtbl) return NULL;
     return CONTAINING_RECORD(iface, struct segment, IDirectMusicSegment8_iface);
+}
+
+/* WINESKIN: the configuration flags (DMUS_TRACKCONFIG_*) of a track of the segment: those of the segment's file (the
+ * track's extras header) or of SetTrackConfig() */
+DWORD segment_get_track_config(IDirectMusicSegment *iface, IDirectMusicTrack *track)
+{
+    struct segment *This = unsafe_impl_from_IDirectMusicSegment8((IDirectMusicSegment8 *)iface);
+    struct track_entry *entry;
+
+    if (!This) return 0;
+    LIST_FOR_EACH_ENTRY(entry, &This->tracks, struct track_entry, entry)
+        if (entry->pTrack == track) return entry->flags;
+    return 0;
 }
 
 HRESULT segment_get_rt_length(IDirectMusicSegment *iface, REFERENCE_TIME *length)

@@ -26,7 +26,20 @@ struct tool_entry
     struct list entry;
     IDirectMusicTool *tool;
     DWORD delivery;
+    /* WINESKIN: the message types the tool takes (IDirectMusicTool::GetMediaTypes()), all of them if it names none */
+    DWORD type_count;
+    DWORD *types;
 };
+
+/* WINESKIN: see struct tool_entry */
+static BOOL tool_entry_takes_type(const struct tool_entry *entry, DWORD type)
+{
+    DWORD i;
+
+    if (!entry->type_count) return TRUE;
+    for (i = 0; i < entry->type_count; i++) if (entry->types[i] == type) return TRUE;
+    return FALSE;
+}
 
 struct graph
 {
@@ -100,6 +113,7 @@ static ULONG WINAPI graph_Release(IDirectMusicGraph *iface)
         {
             list_remove(&entry->entry);
             IDirectMusicTool_Release(entry->tool);
+            free(entry->types);
             free(entry);
         }
 
@@ -123,6 +137,10 @@ static HRESULT WINAPI graph_StampPMsg(IDirectMusicGraph *iface, DMUS_PMSG *msg)
     LIST_FOR_EACH_ENTRY_SAFE(entry, next, &This->tools, struct tool_entry, entry)
         if (entry->tool == msg->pTool) break;
     if (&entry->entry == &This->tools) next = first;
+
+    /* WINESKIN: the next tool that takes messages of this type */
+    while (&next->entry != &This->tools && !tool_entry_takes_type(next, msg->dwType))
+        next = LIST_ENTRY(next->entry.next, struct tool_entry, entry);
 
     if (msg->pTool)
     {
@@ -173,6 +191,19 @@ static HRESULT WINAPI graph_InsertTool(IDirectMusicGraph *iface, IDirectMusicToo
         WARN("Failed to get delivery type from tool %p, hr %#lx\n", tool, hr);
         entry->delivery = DMUS_PMSGF_TOOL_IMMEDIATE;
     }
+    /* WINESKIN: see struct tool_entry */
+    if (SUCCEEDED(IDirectMusicTool_GetMediaTypeArraySize(tool, &entry->type_count)) && entry->type_count)
+    {
+        if (!(entry->types = calloc(entry->type_count, sizeof(*entry->types)))
+                || FAILED(hr = IDirectMusicTool_GetMediaTypes(tool, &entry->types, entry->type_count)))
+        {
+            WARN("Failed to get the message types of tool %p, it takes all\n", tool);
+            free(entry->types);
+            entry->types = NULL;
+            entry->type_count = 0;
+        }
+    }
+    else entry->type_count = 0;
     list_add_before(&next->entry, &entry->entry);
 
     return S_OK;
@@ -215,6 +246,7 @@ static HRESULT WINAPI graph_RemoveTool(IDirectMusicGraph *iface, IDirectMusicToo
         {
             list_remove(&entry->entry);
             IDirectMusicTool_Release(entry->tool);
+            free(entry->types);
             free(entry);
             return S_OK;
         }

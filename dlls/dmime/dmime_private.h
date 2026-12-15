@@ -51,34 +51,79 @@
 typedef struct IDirectMusicAudioPathImpl IDirectMusicAudioPathImpl;
 struct midi_parser;
 
-/* WINESKIN: a DirectSound buffer of audio paths, which the sink of their port feeds with the sound of the buses it takes
- * (dmusic_buses.h). A shared buffer is the performance's one of its kind for all paths. */
-enum path_buffer_type
+/* WINESKIN: an effect of a buffer of audio paths: the class of its object, and the data the object loads */
+struct path_effect_desc
 {
-    PATH_BUFFER_SHARED_STEREO,
-    PATH_BUFFER_SHARED_REVERB,
-    PATH_BUFFER_STEREO,
-    PATH_BUFFER_MONO,
-    PATH_BUFFER_3D,
+    DSOUND_IO_DXDMO_HEADER header;
+    DWORD data_size;
+    const BYTE *data;
 };
 
+/* WINESKIN: what a buffer of audio paths is made from, a standard buffer's (path_buffer_desc_standard()) or that of an
+ * audio path configuration's buffer descriptor: the buffer's name, whether it is the performance's one of that name for
+ * all paths or the path's own, its DirectSound capabilities, channels, volume and pan, what the bus of each channel
+ * carries (see struct wine_dmus_bus_buffer; one bus for all channels if there is one), its 3D parameters and effects */
+struct path_buffer_desc
+{
+    GUID guid;
+    BOOL shared;
+    BOOL named_buses; /* its buses are the ones its functions name, not dynamic ones of its own */
+    DWORD flags;
+    WORD channels;
+    LONG volume, pan;
+    DWORD bus_count;
+    DWORD functions[WINE_DMUS_MAX_BUFFER_BUSES];
+    const DSOUND_IO_3D *params_3d;
+    UINT effect_count;
+    const struct path_effect_desc *effects;
+};
+
+/* WINESKIN: PChannels of an audio path (count of them from base on) and the buffers they render to, by their index
+ * in the path's buffers */
+struct path_range_desc
+{
+    DWORD base, count;
+    UINT buffer_count;
+    UINT *buffers;
+};
+
+/* WINESKIN: what an audio path is made from: its buffers and which of its PChannels render to which */
+struct path_desc
+{
+    struct path_buffer_desc *buffers;
+    UINT buffer_count;
+    struct path_range_desc *ranges;
+    UINT range_count;
+};
+
+/* WINESKIN: a DirectSound buffer of audio paths, which the sink of their port feeds with the sound of the buses it takes
+ * (dmusic_buses.h). A shared buffer is the performance's one of its name for all paths. */
 struct path_buffer
 {
     struct list entry; /* in the performance's shared buffers, or an empty list */
     LONG ref; /* the paths that have it, and the performance for a shared one */
-    enum path_buffer_type type;
-    GUID guid; /* GUID_Buffer_Stereo, GUID_Buffer_Reverb, GUID_Buffer_Mono or GUID_Buffer_3D_Dry */
+    GUID guid; /* a standard buffer's (GUID_Buffer_Stereo, ...) or that of a configuration's buffer descriptor */
     struct wine_dmus_bus_buffer desc;
     BOOL attached; /* to the sink */
     BOOL owned; /* its dynamic buses are taken in the performance */
+};
+
+/* WINESKIN: PChannels of an audio path, the buffers they render to (indexes in the path's) and the buses of those */
+struct path_range
+{
+    DWORD base, count;
+    UINT buffer_count;
+    UINT *buffers;
+    DWORD bus_count, buses[WINE_DMUS_MAX_CHANNEL_BUSES];
 };
 
 /* WINESKIN: an audio path's PChannels, volume, buffers and buses, which the performance keeps (performance.c). The path's
  * PChannels, 0 to count - 1, are PChannels of the performance's from base on. Messages name a path's PChannels by either:
  * base is 0 or at least count, so that a PChannel that is already the performance's converts to itself. The volume is a
  * factor of the volume controller (CC 7, gain is its square), going from start_factor at start_time to factor at
- * end_time. The PChannels of an active path render to the buses of its buffers, those of an inactive one to
- * DSBUSID_NULL, which no buffer takes. */
+ * end_time. The PChannels of an active path render to the buses of the buffers of their range (the first that has
+ * them; those in no range to no bus, which is the synthesizer's own buffer), those of an inactive one to DSBUSID_NULL,
+ * which no buffer takes. */
 struct path_channels
 {
     struct list entry; /* in the performance's audio paths, or an empty list */
@@ -87,9 +132,10 @@ struct path_channels
     REFERENCE_TIME start_time, end_time;
     REFERENCE_TIME settle_time; /* when every event that was sent with an earlier volume is played */
     DWORD serial; /* of the last volume change */
-    struct path_buffer *buffers[2];
+    struct path_buffer **buffers;
     UINT buffer_count;
-    DWORD bus_count, buses[WINE_DMUS_MAX_CHANNEL_BUSES];
+    struct path_range *ranges;
+    UINT range_count;
     BOOL active;
 };
 
@@ -121,6 +167,7 @@ extern void set_audiopath_perf_pointer(IDirectMusicAudioPath*,IDirectMusicPerfor
 extern void set_audiopath_primary_dsound_buffer(IDirectMusicAudioPath*,IDirectSoundBuffer*);
 
 extern HRESULT segment_get_rt_length(IDirectMusicSegment *iface, REFERENCE_TIME *length);
+extern DWORD segment_get_track_config(IDirectMusicSegment *iface, IDirectMusicTrack *track); /* WINESKIN */
 
 extern HRESULT segment_state_create(IDirectMusicSegment *segment, MUSIC_TIME start_time,
         IDirectMusicPerformance8 *performance, IDirectMusicAudioPath *audio_path, IDirectMusicSegmentState **ret_iface);
@@ -169,8 +216,10 @@ extern HRESULT performance_send_segment_tick(IDirectMusicPerformance8 *iface, MU
 extern HRESULT performance_send_segment_end(IDirectMusicPerformance8 *iface, MUSIC_TIME music_time,
         IDirectMusicSegmentState *state, BOOL abort);
 
-HRESULT path_config_get_audio_path_params(IUnknown *iface, enum path_buffer_type *types, UINT *type_count,
-        DMUS_PORTPARAMS *params);
+extern BOOL path_buffer_desc_standard(const GUID *guid, BOOL shared, struct path_buffer_desc *desc); /* WINESKIN */
+extern void path_desc_free(struct path_desc *desc); /* WINESKIN */
+extern void path_channels_free(struct path_channels *path); /* WINESKIN */
+HRESULT path_config_get_audio_path_params(IUnknown *iface, struct path_desc *desc, DMUS_PORTPARAMS *params);
 
 /*****************************************************************************
  * Auxiliary definitions

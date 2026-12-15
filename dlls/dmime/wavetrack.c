@@ -67,7 +67,6 @@ struct wave_track
     CRITICAL_SECTION cs;
     struct list downloads;
     UINT serial;
-    BOOL clock_time; /* the times of the items are reference times (a wave's segment) */
 };
 
 /* WINESKIN: what a wave message plays, its punkUser: a wave downloaded to a port, see struct wave_voice_info */
@@ -380,12 +379,23 @@ static HRESULT WINAPI wave_track_EndPlay(IDirectMusicTrack8 *iface, void *pState
     return S_OK;
 }
 
-static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_data,
-        MUSIC_TIME start_time, MUSIC_TIME end_time, MUSIC_TIME time_offset, DWORD track_flags,
+/* WINESKIN: a random offset in a range that has the value in its middle (the item's volume and pitch ranges) */
+static LONG wave_item_random(WORD range)
+{
+    return range ? ((rand() << 15) | rand()) % (range + 1) - range / 2 : 0;
+}
+
+/* WINESKIN: sends the wave messages of the items of a stretch of the segment. The times (of the stretch, the offset
+ * and the items' times and durations) are music times, or with DMUS_TRACKF_CLOCK reference times: the messages of a
+ * track that plays in clock time are locked to their reference times. */
+static HRESULT wave_track_play(IDirectMusicTrack8 *iface, void *state_data,
+        REFERENCE_TIME start_time, REFERENCE_TIME end_time, REFERENCE_TIME time_offset, DWORD track_flags,
         IDirectMusicPerformance *performance, IDirectMusicSegmentState *segment_state, DWORD track_id)
 {
-    static const DWORD handled_track_flags = DMUS_TRACKF_START | DMUS_TRACKF_SEEK | DMUS_TRACKF_DIRTY | DMUS_TRACKF_LOOP;
+    static const DWORD handled_track_flags = DMUS_TRACKF_START | DMUS_TRACKF_SEEK | DMUS_TRACKF_DIRTY | DMUS_TRACKF_LOOP
+            | DMUS_TRACKF_CLOCK;
     struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
+    BOOL clock_time = !!(track_flags & DMUS_TRACKF_CLOCK);
     const struct wave_track_state *state = state_data; /* WINESKIN: see wave_track_InitPlay() */
     unsigned int part_index = 0; /* WINESKIN */
     IDirectMusicAudioPath *audio_path; /* WINESKIN */
@@ -395,7 +405,7 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
     struct wave_item *item;
     HRESULT hr;
 
-    TRACE("(%p, %p, %ld, %ld, %ld, %#lx, %p, %p, %ld)\n", This, state_data, start_time, end_time,
+    TRACE("(%p, %p, %I64d, %I64d, %I64d, %#lx, %p, %p, %ld)\n", This, state_data, start_time, end_time,
             time_offset, track_flags, performance, segment_state, track_id);
 
     if (track_flags & ~handled_track_flags)
@@ -438,7 +448,7 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
             {
                 if (!(track_flags & DMUS_TRACKF_START)) continue;
                 if (item->header.rtDuration > 0 && start_time - item->header.rtTime >= item->header.rtDuration) continue;
-                if (This->clock_time)
+                if (clock_time)
                     elapsed = start_time - item->header.rtTime;
                 else
                 {
@@ -491,9 +501,17 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
                 break;
             }
 
-            msg->mtTime = (elapsed ? start_time : item->header.rtTime) + time_offset; /* WINESKIN */
-            msg->dwFlags = DMUS_PMSGF_MUSICTIME;
-            if (This->clock_time) msg->dwFlags |= DMUS_PMSGF_LOCKTOREFTIME; /* WINESKIN: its duration is a reference time */
+            /* WINESKIN: a message in clock time is locked to its reference time, as its duration is one */
+            if (clock_time)
+            {
+                msg->rtTime = (elapsed ? start_time : item->header.rtTime) + time_offset;
+                msg->dwFlags = DMUS_PMSGF_REFTIME | DMUS_PMSGF_LOCKTOREFTIME;
+            }
+            else
+            {
+                msg->mtTime = (elapsed ? start_time : item->header.rtTime) + time_offset;
+                msg->dwFlags = DMUS_PMSGF_MUSICTIME;
+            }
             msg->dwPChannel = part->header.dwPChannel;
             msg->dwVirtualTrackID = track_id;
             msg->dwType = DMUS_PMSGT_WAVE;
@@ -505,10 +523,11 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
             {
                 msg->rtStartOffset += elapsed * pow(2, item->header.lPitch / 1200.);
                 if (msg->rtDuration > 0)
-                    msg->rtDuration -= This->clock_time ? elapsed : start_time - item->header.rtTime;
+                    msg->rtDuration -= start_time - item->header.rtTime;
             }
-            msg->lVolume = volume + item->header.lVolume;
-            msg->lPitch = item->header.lPitch;
+            /* WINESKIN: each play of an item takes a volume and a pitch from its ranges */
+            msg->lVolume = volume + item->header.lVolume + wave_item_random(item->header.wVolumeRange);
+            msg->lPitch = item->header.lPitch + wave_item_random(item->header.wPitchRange);
 
             if (FAILED(hr = IDirectMusicGraph_StampPMsg(graph, (DMUS_PMSG *)msg))
                     || FAILED(hr = IDirectMusicPerformance_SendPMsg(performance, (DMUS_PMSG *)msg)))
@@ -524,6 +543,14 @@ static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_dat
 
     IDirectMusicGraph_Release(graph);
     return hr;
+}
+
+static HRESULT WINAPI wave_track_Play(IDirectMusicTrack8 *iface, void *state_data,
+        MUSIC_TIME start_time, MUSIC_TIME end_time, MUSIC_TIME time_offset, DWORD track_flags,
+        IDirectMusicPerformance *performance, IDirectMusicSegmentState *segment_state, DWORD track_id)
+{
+    return wave_track_play(iface, state_data, start_time, end_time, time_offset, track_flags & ~DMUS_TRACKF_CLOCK,
+            performance, segment_state, track_id);
 }
 
 static HRESULT WINAPI wave_track_GetParam(IDirectMusicTrack8 *iface, REFGUID type, MUSIC_TIME time,
@@ -703,15 +730,13 @@ static HRESULT WINAPI wave_track_Clone(IDirectMusicTrack8 *iface, MUSIC_TIME mtS
     return S_OK;
 }
 
+/* WINESKIN: see wave_track_play() */
 static HRESULT WINAPI wave_track_PlayEx(IDirectMusicTrack8 *iface, void *pStateData,
         REFERENCE_TIME rtStart, REFERENCE_TIME rtEnd, REFERENCE_TIME rtOffset, DWORD dwFlags,
         IDirectMusicPerformance *pPerf, IDirectMusicSegmentState *pSegSt, DWORD dwVirtualID)
 {
-    struct wave_track *This = impl_from_IDirectMusicTrack8(iface);
-    FIXME("(%p, %p, 0x%s, 0x%s, 0x%s, %ld, %p, %p, %ld): stub\n", This, pStateData,
-            wine_dbgstr_longlong(rtStart), wine_dbgstr_longlong(rtEnd),
-            wine_dbgstr_longlong(rtOffset), dwFlags, pPerf, pSegSt, dwVirtualID);
-    return S_OK;
+    if (!pPerf || !pSegSt) return E_POINTER;
+    return wave_track_play(iface, pStateData, rtStart, rtEnd, rtOffset, dwFlags, pPerf, pSegSt, dwVirtualID);
 }
 
 static HRESULT WINAPI wave_track_GetParamEx(IDirectMusicTrack8 *iface, REFGUID rguidType,
@@ -966,7 +991,6 @@ HRESULT wave_track_create_from_chunk(IStream *stream, struct chunk_entry *parent
 
     if (FAILED(hr = create_dmwavetrack(&IID_IDirectMusicTrack8, (void **)&iface))) return hr;
     This = impl_from_IDirectMusicTrack8(iface);
-    This->clock_time = TRUE; /* WINESKIN: a wave's segment */
 
     if (!(part = calloc(1, sizeof(*part))))
     {
