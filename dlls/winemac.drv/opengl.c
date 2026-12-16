@@ -1221,6 +1221,26 @@ static void macdrv_context_select_drawable(struct macdrv_context *context, struc
 }
 
 
+/***********************************************************************
+ *              macdrv_opengl_surface_moved
+ *
+ * WINESKIN: see client_surface_check_moved() in window.c. Called with win32u's client surface lock held.
+ */
+void macdrv_opengl_surface_moved(struct client_surface *client)
+{
+    struct macdrv_context *context = macdrv_context_from_opengl_context(NtCurrentTeb()->glReserved2);
+    struct opengl_drawable *draw, *read;
+
+    if (!context) return;
+    draw = context->base.draw;
+    read = context->base.read;
+    if (!(draw && draw->client == client) && !(read && read->client == client)) return;
+
+    TRACE("context %p follows %s\n", context, debugstr_client_surface(client));
+    macdrv_context_select_drawable(context, draw);
+}
+
+
 /**********************************************************************
  *              set_swap_interval
  */
@@ -1228,7 +1248,9 @@ static BOOL set_swap_interval(struct macdrv_context *context, long interval)
 {
     CGLError err;
 
-    if (!allow_vsync || !context->base.draw->client) interval = 0;
+    /* if (!allow_vsync || !context->base.draw->client) interval = 0; */
+    /* WINESKIN: win32u's internal context (a framebuffer surface flushing the drawable it presents through) has none */
+    if (!allow_vsync || !context->base.draw || !context->base.draw->client) interval = 0;
 
     if (interval < 0) interval = -interval;
     if (context->swap_interval == interval) return TRUE;

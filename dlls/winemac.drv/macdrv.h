@@ -265,12 +265,14 @@ struct macdrv_client_surface
     WineMetalSwapChain_id   metal_swapchain;
     WineRemoteGLSurface    *remote;            /* WINESKIN: see remote_gl.c */
     HWND                    remote_toplevel;   /* WINESKIN */
+    HWND                    drawn_toplevel;    /* WINESKIN: the top-level window it last drew into, see macdrv_client_surface_update() */
 };
 
 extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
 extern bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface);
 extern void macdrv_remote_gl_update(struct macdrv_client_surface *surface); /* WINESKIN */
 extern void macdrv_remote_gl_detach(struct macdrv_client_surface *surface); /* WINESKIN */
+extern void macdrv_opengl_surface_moved(struct client_surface *client); /* WINESKIN */
 
 extern struct macdrv_win_data *get_win_data(HWND hwnd);
 extern struct macdrv_win_data *try_get_win_data(HWND hwnd); /* WINESKIN */

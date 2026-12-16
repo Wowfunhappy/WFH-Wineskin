@@ -2252,6 +2252,24 @@ static BOOL is_other_process_window_tree( HWND hwnd )
 
     return root && !is_current_process_window( root );
 }
+
+/* WINESKIN: whether a window's drawable can draw where the window is now. In another process's window tree a window
+   draws into a framebuffer surface over its own drawable (get_window_unused_drawable()); SetParent() can move a
+   window there after it has a drawable of its own (its client surface knows its top-level window). A framebuffer
+   surface also draws in a window of this process, presenting through the window's drawable, and stays. */
+static BOOL window_drawable_fits( struct opengl_drawable *drawable )
+{
+    HWND toplevel;
+
+    if (!drawable || !drawable->client || !(toplevel = drawable->client->toplevel)) return TRUE;
+    return drawable->funcs == &framebuffer_surface_funcs || is_current_process_window( toplevel );
+}
+
+/* WINESKIN: a framebuffer surface over a window's drawable, as get_window_unused_drawable() makes one. */
+static struct opengl_drawable *window_drawable_refit( struct opengl_drawable *drawable )
+{
+    return framebuffer_surface_create( drawable->format, drawable->client, NULL, drawable );
+}
 #endif
 
 static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format, BOOL raw )
@@ -2271,6 +2289,16 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
         opengl_drawable_release( drawable );
         drawable = NULL;
     }
+#ifdef __APPLE__
+    /* WINESKIN: see window_drawable_fits() */
+    if (drawable && !window_drawable_fits( drawable ))
+    {
+        struct opengl_drawable *fit = window_drawable_refit( drawable );
+
+        opengl_drawable_release( drawable );
+        drawable = fit;
+    }
+#endif
 
     /* No compatible window drawable found, try creating a new one. This is not what native
      * is doing, it allows multiple contexts to be current on separate threads on the same
@@ -2710,13 +2738,34 @@ static struct opengl_drawable *get_updated_drawable( HDC hdc, int format, struct
     /* if the drawable we were using is for the same window, keep using it */
     if (drawable && get_client_surface_window( drawable->client ) == hwnd)
     {
+#ifdef __APPLE__
+        /* WINESKIN: in the kind the window needs now, see window_drawable_fits() */
+        struct opengl_drawable *fit;
+
+        if (!window_drawable_fits( drawable ) && (fit = window_drawable_refit( drawable ))) return fit;
+#endif
         opengl_drawable_add_ref( drawable );
         return drawable;
     }
 
     /* retrieve D3D internal drawables from the DCs if they have any */
     if (!hdc && drawable) hdc = drawable->owner_hdc;
-    if (hdc && (drawable = get_dc_opengl_drawable( hdc ))) return drawable;
+    /* if (hdc && (drawable = get_dc_opengl_drawable( hdc ))) return drawable; */
+    if (hdc && (drawable = get_dc_opengl_drawable( hdc )))
+    {
+#ifdef __APPLE__
+        /* WINESKIN: a D3D internal drawable that no longer fits its window is replaced on the DC */
+        struct opengl_drawable *fit;
+
+        if (!window_drawable_fits( drawable ) && (fit = window_drawable_refit( drawable )))
+        {
+            set_dc_opengl_drawable( hdc, fit );
+            opengl_drawable_release( drawable );
+            return fit;
+        }
+#endif
+        return drawable;
+    }
 
     /* get an updated drawable with the desired format */
     return get_window_unused_drawable( hwnd, format, FALSE );
@@ -2775,6 +2824,49 @@ done:
     /* update the current window drawable to the last used draw surface */
     if (ret) set_window_opengl_drawable( context->draw->hwnd, context->draw, TRUE );
     return ret;
+}
+
+/***********************************************************************
+ *      sync_current_opengl_context
+ *
+ * WINESKIN: called after this thread moved a window. A window moved into another process's window tree needs another
+ * kind of drawable (window_drawable_fits()): the thread's current context takes it at once, as the window keeps
+ * drawing on Windows. Other threads' contexts take it at their next flush or swap.
+ */
+void sync_current_opengl_context(void)
+{
+#ifdef __APPLE__
+    const struct opengl_funcs *funcs = &display_funcs;
+    struct opengl_context *context = NtCurrentTeb()->glContext;
+    GLenum buffers[ARRAY_SIZE(context->draw_buffers)];
+    UINT i;
+
+    if (!context || !context->draw) return;
+    if (window_drawable_fits( context->draw ) && window_drawable_fits( context->read )) return;
+    TRACE( "context %p, draw %s, read %s\n", context, debugstr_opengl_drawable( context->draw ),
+           debugstr_opengl_drawable( context->read ) );
+    if (!context_sync_drawables( context, 0, 0 )) return;
+
+    /* The program's bindings of the window's framebuffer now name the new drawable's, as opengl32 binds them
+       after a make current (pop_default_fbo_buffers()); its own framebuffers stay bound. */
+    if (!context->draw_fbo)
+    {
+        funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, context->draw->draw_fbo );
+        if (!context->draw_buffer_count)
+            funcs->p_glDrawBuffer( drawable_buffer_from_buffer( context->draw, context->draw_buffers[0] ) );
+        else
+        {
+            for (i = 0; i < context->draw_buffer_count; i++)
+                buffers[i] = drawable_buffer_from_buffer( context->draw, context->draw_buffers[i] );
+            funcs->p_glDrawBuffers( context->draw_buffer_count, buffers );
+        }
+    }
+    if (!context->read_fbo)
+    {
+        funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, context->read->read_fbo );
+        funcs->p_glReadBuffer( drawable_buffer_from_buffer( context->read, context->read_buffer ) );
+    }
+#endif
 }
 
 static BOOL win32u_make_current( HDC draw_hdc, HDC read_hdc, struct opengl_context *context )

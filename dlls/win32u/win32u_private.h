@@ -312,6 +312,7 @@ extern MINMAXINFO get_min_max_info( HWND hwnd );
 extern HWND get_window_relative( HWND hwnd, UINT rel );
 extern DWORD get_window_thread( HWND hwnd, DWORD *process );
 extern HWND is_current_process_window( HWND hwnd );
+extern void sync_current_opengl_context(void); /* WINESKIN: opengl.c */
 extern HWND is_current_thread_window( HWND hwnd );
 extern BOOL is_desktop_window( HWND hwnd );
 extern BOOL is_iconic( HWND hwnd );

@@ -1291,6 +1291,17 @@ static void macdrv_client_surface_detach(struct client_surface *client)
     }
 }
 
+/* WINESKIN: a surface that went into another top-level window (SetParent(), a child moved under another process's window
+ * or back) draws there from now on: the calling thread's current context, if it uses the surface, follows it at once
+ * (OpenGL keeps drawing into a reparented window on Windows). Other threads' contexts follow at their next flush or
+ * swap (win32u's GL_FLUSH_UPDATED). */
+static void client_surface_check_moved(struct macdrv_client_surface *surface)
+{
+    if (surface->drawn_toplevel == surface->client.toplevel) return;
+    if (surface->drawn_toplevel) macdrv_opengl_surface_moved(&surface->client);
+    surface->drawn_toplevel = surface->client.toplevel;
+}
+
 static void macdrv_client_surface_update(struct client_surface *client)
 {
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
@@ -1304,6 +1315,7 @@ static void macdrv_client_surface_update(struct client_surface *client)
     if (!(data = get_win_data(toplevel)))
     {
         macdrv_remote_gl_update(surface);
+        if (surface->remote) client_surface_check_moved(surface);
         return;
     }
     macdrv_remote_gl_detach(surface);
@@ -1318,6 +1330,7 @@ static void macdrv_client_surface_update(struct client_surface *client)
     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
     release_win_data(data);
+    client_surface_check_moved(surface);
 }
 
 static void macdrv_client_surface_present(struct client_surface *client, HDC hdc)
