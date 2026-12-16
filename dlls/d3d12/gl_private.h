@@ -305,6 +305,8 @@ struct d3d12_gl_general_segment
  * "window" slots from "slot" on hold elements then, one for an ordinary slot. With more, the shader uses the one whose
  * key, from word "key" of the stage's offset buffer on, is the value of the index. */
 #define D3D12_GL_INDEX_WINDOW 8
+/* The largest window of a pipeline's "wide" form: a pixel shader's texture units. */
+#define D3D12_GL_INDEX_WINDOW_WIDE 16
 struct d3d12_gl_general_binding
 {
     D3D12_DESCRIPTOR_RANGE_TYPE type;
@@ -316,9 +318,10 @@ struct d3d12_gl_general_binding
     UINT segment_count, node, base, count, resource_type;
     UINT window, key;
     /* The elements to bind, ~0u for none. The device lock guards them. */
-    UINT elements[D3D12_GL_INDEX_WINDOW];
+    UINT elements[D3D12_GL_INDEX_WINDOW_WIDE];
 };
-#define D3D12_GL_OFFSET_WORDS 132
+/* Four words of system value offsets and the keys of 15 windows. */
+#define D3D12_GL_OFFSET_WORDS (4 + 15 * D3D12_GL_INDEX_WINDOW_WIDE)
 struct d3d12_gl_general_stage
 {
     struct wined3d_shader *shader;
@@ -361,6 +364,12 @@ struct d3d12_gl_general_pipeline
     /* The same pipeline with one register for each slot where this one has windows, or NULL. Draws whose indices have one value
      * use it: it binds fewer textures and has no keys. */
     struct d3d12_gl_general_pipeline *narrow;
+    /* The same pipeline with windows of up to D3D12_GL_INDEX_WINDOW_WIDE registers, made when a draw needs more values at
+     * once than this one's windows hold (d3d12_gl_general_wide()) from "source"; NULL when there is none, which is so
+     * when no window can be larger. Such draws use it: they are fewer pieces. */
+    struct d3d12_gl_general_pipeline *wide;
+    /* A wide form may exist: a window has D3D12_GL_INDEX_WINDOW registers, and no attempt to make one has failed. */
+    BOOL widens;
     /* The order of a draw's primitives changes nothing it writes: it only writes depth, which is the nearest (or farthest)
      * of them whatever their order. "unblended": the pipeline has no blending or logic operation. */
     BOOL order_free, unblended;
@@ -425,6 +434,7 @@ HRESULT d3d12_gl_general_find_source(const struct d3d12_gl_general_root *, enum 
         D3D12_DESCRIPTOR_RANGE_TYPE, UINT space, UINT reg, struct d3d12_gl_general_binding *);
 /* NULL when there is none that works. */
 struct d3d12_gl_general_pipeline *d3d12_gl_general_elements(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *);
+struct d3d12_gl_general_pipeline *d3d12_gl_general_wide(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *);
 void d3d12_gl_general_writes_finish(struct d3d12_gl_device *, struct d3d12_gl_general_writes *);
 struct d3d12_gl_general_pipeline *d3d12_gl_pipeline_general(ID3D12PipelineState *);
 struct d3d12_gl_general_root *d3d12_gl_root_general(ID3D12RootSignature *);
@@ -449,6 +459,11 @@ UINT d3d12_gl_index_operand_count(UINT op);
 BOOL d3d12_gl_index_varies(const struct d3d12_gl_index_plan *);
 BOOL d3d12_gl_index_reads_constants(const struct d3d12_gl_index_plan *);
 BOOL d3d12_gl_index_has_windows(const struct d3d12_gl_index_plan *);
+/* A window of the plan has D3D12_GL_INDEX_WINDOW registers. */
+BOOL d3d12_gl_index_window_full(const struct d3d12_gl_index_plan *);
+/* Whether "wide", the plan of the same pipeline made with larger windows, has a larger window and is otherwise the plan's
+ * equal; it is marked as the wide form's plan then. */
+BOOL d3d12_gl_index_plan_widen(struct d3d12_gl_index_plan *wide, const struct d3d12_gl_index_plan *plan);
 struct gl_index_runs;
 struct d3d12_gl_index_draw
 {
@@ -465,6 +480,9 @@ struct d3d12_gl_index_draw
     BOOL vertex_runs_cached;
     /* Every group of the pipeline's plan has one value: d3d12_gl_index_draw_narrow() draws it. */
     BOOL narrow;
+    /* The draw is more than one piece with the pipeline's windows: d3d12_gl_index_draw_wide() draws it if the pipeline
+     * has a "wide" form. */
+    BOOL split;
 };
 /* Evaluates what a draw's (or with "draw" NULL a dispatch's) indices depend on. S_FALSE: something is in memory that only
  * the GPU knows, and "wait" is not set. */
@@ -477,6 +495,10 @@ HRESULT d3d12_gl_index_draw(struct d3d12_gl_device *, struct d3d12_gl_general_pi
         struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv);
 /* As d3d12_gl_index_draw(), for a draw that is "narrow", with the pipeline's "narrow" form set. */
 HRESULT d3d12_gl_index_draw_narrow(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
+        const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *, struct d3d12_gl_index_draw *,
+        struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv);
+/* As d3d12_gl_index_draw(), for a draw that is "split", with the pipeline's "wide" form, which is set. */
+HRESULT d3d12_gl_index_draw_wide(struct d3d12_gl_device *, struct d3d12_gl_general_pipeline *,
         const struct d3d12_gl_general_root *, const struct d3d12_gl_general_arguments *, struct d3d12_gl_index_draw *,
         struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv);
 void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *);

@@ -12,7 +12,8 @@
  * Those that depend on vertex or instance data have them when the array's elements don't fit: with slots a draw is split
  * where the index changes, with elements the shader tests the index. Such a slot is a window of up to 8 registers where
  * the stage has room (choose_windows()): the shader tests the index against the keys of the registers, and a draw is split
- * where it needs more elements than that.
+ * where it needs more elements than that. A draw that is split uses the pipeline's wide form, with windows of up to 16
+ * registers, if the stage has room for more than 8 (d3d12_gl_general_wide()).
  */
 #include <stdlib.h>
 #include <string.h>
@@ -1138,6 +1139,7 @@ void d3d12_gl_general_pipeline_destroy(struct d3d12_gl_general_pipeline *pipelin
     if (!pipeline) return;
     d3d12_gl_general_pipeline_destroy(pipeline->elements);
     d3d12_gl_general_pipeline_destroy(pipeline->narrow);
+    d3d12_gl_general_pipeline_destroy(pipeline->wide);
     general_source_destroy(pipeline->source);
     d3d12_gl_index_plan_destroy(pipeline->index);
     for (i = 0; i < D3D12_GL_STAGE_COUNT; ++i) stage_cleanup(&pipeline->stages[i]);
@@ -1457,8 +1459,14 @@ HRESULT d3d12_gl_general_graphics_create(struct d3d12_gl_device *device, const D
         WARN("No form of the pipeline without windows.\n");
         (*out)->narrow = NULL;
     }
-    if (SUCCEEDED(hr) && d3d12_gl_index_reads_constants((*out)->index))
-        (*out)->source = general_source_create(root, desc, NULL);
+    if (SUCCEEDED(hr))
+    {
+        /* A window that is as large as this form's can be may be larger in the wide form. */
+        (*out)->widens = window_limit() == D3D12_GL_INDEX_WINDOW && d3d12_gl_index_window_full((*out)->index);
+        if ((*out)->widens || d3d12_gl_index_reads_constants((*out)->index))
+            (*out)->source = general_source_create(root, desc, NULL);
+        if (!(*out)->source) (*out)->widens = FALSE;
+    }
     return hr;
 }
 
@@ -1469,13 +1477,32 @@ struct d3d12_gl_general_pipeline *d3d12_gl_general_elements(struct d3d12_gl_devi
 
     if (pipeline->elements_tried) return pipeline->elements;
     pipeline->elements_tried = TRUE;
-    if (!pipeline->source) return NULL;
+    if (!pipeline->source || !d3d12_gl_index_reads_constants(pipeline->index)) return NULL;
     hr = pipeline->source->is_compute
             ? compute_create(device, &pipeline->source->compute, pipeline->source->root, INDEX_ELEMENTS, &pipeline->elements)
             : graphics_create(device, &pipeline->source->graphics, pipeline->source->root, TRUE, 1, &pipeline->elements);
     TRACE("Pipeline %p with a register for each array element: %p, hr %#lx.\n", pipeline, pipeline->elements, hr);
     if (FAILED(hr)) pipeline->elements = NULL;
     return pipeline->elements;
+}
+
+/* The pipeline's wide form, made at the first draw that is more than one piece. NULL when it has none. */
+struct d3d12_gl_general_pipeline *d3d12_gl_general_wide(struct d3d12_gl_device *device,
+        struct d3d12_gl_general_pipeline *pipeline)
+{
+    struct d3d12_gl_general_pipeline *wide = NULL;
+    HRESULT hr;
+
+    if (pipeline->wide || !pipeline->widens) return pipeline->wide;
+    hr = graphics_create(device, &pipeline->source->graphics, pipeline->source->root, FALSE, D3D12_GL_INDEX_WINDOW_WIDE, &wide);
+    if (SUCCEEDED(hr) && !d3d12_gl_index_plan_widen(wide->index, pipeline->index))
+    {
+        d3d12_gl_general_pipeline_destroy(wide);
+        wide = NULL;
+    }
+    TRACE("Pipeline %p with wider windows: %p, hr %#lx.\n", pipeline, wide, hr);
+    if (!(pipeline->wide = wide)) pipeline->widens = FALSE;
+    return wide;
 }
 
 /* Binding. */

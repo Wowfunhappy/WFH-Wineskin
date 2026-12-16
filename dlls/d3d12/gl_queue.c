@@ -1004,7 +1004,15 @@ static HRESULT general_select(struct general_exec *e, BOOL compute, struct d3d12
         }
         else hr = d3d12_gl_index_prepare(e->device, pipeline, root, &e->arguments[compute], draw, TRUE);
     }
-    if (hr == S_OK) general_set_pipeline(e, draw && draw->narrow && pipeline->narrow ? pipeline->narrow : pipeline);
+    if (hr == S_OK)
+    {
+        struct d3d12_gl_general_pipeline *form = pipeline;
+
+        if (draw && draw->narrow && pipeline->narrow) form = pipeline->narrow;
+        else if (draw && draw->split && d3d12_gl_general_wide(e->device, pipeline)) form = pipeline->wide;
+        else if (draw) draw->split = FALSE;
+        general_set_pipeline(e, form);
+    }
     *selected = pipeline;
     return hr;
 }
@@ -1067,7 +1075,8 @@ static HRESULT general_draw(struct general_exec *e, BOOL indexed, UINT count, UI
     }
     if (d3d12_gl_index_varies(pipeline->index) && !indirect)
     {
-        hr = (draw.narrow && pipeline->narrow ? d3d12_gl_index_draw_narrow : d3d12_gl_index_draw)(e->device, pipeline,
+        hr = (draw.narrow && pipeline->narrow ? d3d12_gl_index_draw_narrow : draw.split ? d3d12_gl_index_draw_wide
+                : d3d12_gl_index_draw)(e->device, pipeline,
                 d3d12_gl_root_general(e->roots[0]), &e->arguments[0], &draw, rtvs, rtv_count, e->dsv);
         d3d12_gl_index_draw_cleanup(&draw);
         if (FAILED(hr)) WARN("Drawing by descriptor array indices failed, hr %#lx.\n", hr);

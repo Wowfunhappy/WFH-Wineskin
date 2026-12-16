@@ -17751,8 +17751,8 @@ enum vkd3d_result vsir_program_transform(struct vsir_program *program, uint64_t 
 /* WINESKIN: the register space of the ranges that vsir_program_resolve_descriptor_indices() declares;
  * Direct3D 12 reserves spaces from 0xfffffff0 on, so that no shader has it. */
 #define SM5_INDEX_SLOT_SPACE (~0u)
-/* The registers of an index slot's window: the keys of two vectors. */
-#define SM5_INDEX_WINDOW_MAX 8
+/* The registers of an index slot's window: the keys of four vectors. */
+#define SM5_INDEX_WINDOW_MAX 16
 
 /* WINESKIN: a shader model 5.1 (or 4.x/5.0) program written back as 4.x/5.0 bytecode for a Direct3D 11
  * device: each descriptor range of the program moves to the flat register its binding in the interface
@@ -17887,7 +17887,7 @@ static const struct sm5_descriptor_remap *sm5_find_remap(const struct vsir_opera
 #define SM5_INDEXING_DEPTH 8
 struct sm5_indexing_temps
 {
-    unsigned int index[SM5_INDEXING_DEPTH], condition[SM5_INDEXING_DEPTH][2];
+    unsigned int index[SM5_INDEXING_DEPTH], condition[SM5_INDEXING_DEPTH][SM5_INDEX_WINDOW_MAX / 4];
 };
 
 static unsigned int sm5_get_indexing_temp(struct vsir_program *program, unsigned int *temp)
@@ -17951,7 +17951,7 @@ static enum vkd3d_result sm5_lower_index_window(struct vsir_program *program, st
         unsigned int key_id, unsigned int key_register, struct sm5_indexing_temps *temps)
 {
     struct vkd3d_shader_instruction *ins = vsir_program_iterator_current(it), original = *ins, access;
-    unsigned int index_temp, condition[2], value_temp = 0, i, j, n, vectors, results, total;
+    unsigned int index_temp, condition[SM5_INDEX_WINDOW_MAX / 4], value_temp = 0, i, j, n, vectors, results, total;
     const struct sm5_descriptor_remap *remap, *r;
     struct vsir_src_operand index;
     bool cb;

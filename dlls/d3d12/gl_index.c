@@ -192,6 +192,9 @@ struct d3d12_gl_index_plan
     BOOL instanced;
     /* A binding is an unordered access view: each piece binds all resources. */
     BOOL bind_all;
+    /* The plan of a pipeline's "wide" form: it draws with the runs of the pipeline's own plan and keeps a partition of its
+     * own with them. */
+    BOOL wide;
 };
 
 UINT d3d12_gl_index_operand_count(UINT op)
@@ -513,9 +516,9 @@ HRESULT d3d12_gl_index_plan_create(const struct d3d12_gl_general_root *root, con
     plan->fixed = calloc(binding_count, sizeof(*plan->fixed));
     plan->varying = calloc(binding_count, sizeof(*plan->varying));
     plan->groups = calloc(binding_count, sizeof(*plan->groups));
-    plan->registers = calloc(binding_count, D3D12_GL_INDEX_WINDOW * sizeof(*plan->registers));
-    plan->used = calloc(binding_count, D3D12_GL_INDEX_WINDOW * sizeof(*plan->used));
-    plan->set_values = calloc(binding_count, 2 * D3D12_GL_INDEX_WINDOW * sizeof(*plan->set_values));
+    plan->registers = calloc(binding_count, D3D12_GL_INDEX_WINDOW_WIDE * sizeof(*plan->registers));
+    plan->used = calloc(binding_count, D3D12_GL_INDEX_WINDOW_WIDE * sizeof(*plan->used));
+    plan->set_values = calloc(binding_count, 2 * D3D12_GL_INDEX_WINDOW_WIDE * sizeof(*plan->set_values));
     plan->set_counts = calloc(binding_count, 2);
     if (!plan->nodes || !plan->values || !plan->constants || !plan->sources || !plan->fixed || !plan->varying || !plan->groups
             || !plan->registers || !plan->used || !plan->set_values || !plan->set_counts) goto done;
@@ -625,6 +628,37 @@ BOOL d3d12_gl_index_has_windows(const struct d3d12_gl_index_plan *plan)
 BOOL d3d12_gl_index_reads_constants(const struct d3d12_gl_index_plan *plan)
 {
     return plan && plan->constant_count;
+}
+
+BOOL d3d12_gl_index_window_full(const struct d3d12_gl_index_plan *plan)
+{
+    UINT i;
+
+    for (i = 0; plan && i < plan->group_count; ++i) if (plan->groups[i].window == D3D12_GL_INDEX_WINDOW) return TRUE;
+    return FALSE;
+}
+
+BOOL d3d12_gl_index_plan_widen(struct d3d12_gl_index_plan *wide, const struct d3d12_gl_index_plan *plan)
+{
+    BOOL larger = FALSE;
+    UINT i;
+
+    if (!wide || wide->node_count != plan->node_count || wide->constant_count != plan->constant_count
+            || wide->group_count != plan->group_count || wide->vertex.selector_count != plan->vertex.selector_count
+            || wide->instance.selector_count != plan->instance.selector_count
+            || memcmp(wide->vertex.targets, plan->vertex.targets, plan->vertex.selector_count * sizeof(*plan->vertex.targets))
+            || memcmp(wide->instance.targets, plan->instance.targets,
+            plan->instance.selector_count * sizeof(*plan->instance.targets))) return FALSE;
+    for (i = 0; i < plan->constant_count; ++i) if (wide->constants[i].node != plan->constants[i].node) return FALSE;
+    for (i = 0; i < plan->group_count; ++i)
+    {
+        if (wide->groups[i].stage != plan->groups[i].stage || wide->groups[i].node != plan->groups[i].node
+                || wide->groups[i].whole != plan->groups[i].whole || wide->groups[i].window < plan->groups[i].window)
+            return FALSE;
+        larger |= wide->groups[i].window > plan->groups[i].window;
+    }
+    if (larger) wide->wide = TRUE;
+    return larger;
 }
 
 /* Reading. */
@@ -754,7 +788,8 @@ struct gl_index_runs
     UINT primitive_count, primitive_vertices, list_vertices;
     /* "indices" has the primitives in another order. */
     BOOL reordered;
-    struct index_partition partition;
+    /* The pieces for the plan the runs were made for, and for the plan of its pipeline's "wide" form. */
+    struct index_partition partition, wide_partition;
     /* Strips as lists, or lists in the order of their runs; NULL for the draw's own order. */
     struct wined3d_buffer *indices;
     /* What the cache counts: these arrays, the partition's and "indices". */
@@ -781,6 +816,11 @@ static void partition_cleanup(struct index_partition *partition)
     memset(partition, 0, sizeof(*partition));
 }
 
+static struct index_partition *runs_partition(struct gl_index_runs *runs, const struct d3d12_gl_index_plan *plan)
+{
+    return plan->wide ? &runs->wide_partition : &runs->partition;
+}
+
 static void runs_destroy(struct gl_index_runs *runs)
 {
     if (!runs) return;
@@ -790,6 +830,7 @@ static void runs_destroy(struct gl_index_runs *runs)
     free(runs->tuples);
     free(runs->hash);
     partition_cleanup(&runs->partition);
+    partition_cleanup(&runs->wide_partition);
     free(runs);
 }
 
@@ -1473,12 +1514,13 @@ HRESULT d3d12_gl_index_prepare(struct d3d12_gl_device *device, struct d3d12_gl_g
     if (plan->vertex.selector_count
             && (hr = vertex_runs_get(device, pipeline, draw, order_free(pipeline, draw), wait)) != S_OK) return hr;
     if (plan->instance.selector_count && (hr = instance_runs_get(device, pipeline, draw, wait)) != S_OK) return hr;
-    if (pipeline->narrow && plan->vertex.selector_count && draw->vertex_runs->run_count
+    if ((pipeline->narrow || pipeline->widens) && plan->vertex.selector_count && draw->vertex_runs->run_count
             && (!draw->instance_runs || draw->instance_runs->run_count == 1))
     {
         if (FAILED(hr = partition_get(device, pipeline, draw, draw->vertex_runs, draw->instance_runs ? draw->instance_runs->tuples : NULL)))
             return hr;
-        draw->narrow = draw->vertex_runs->partition.narrow;
+        draw->narrow = pipeline->narrow && draw->vertex_runs->partition.narrow;
+        draw->split = draw->vertex_runs->partition.piece_count > 1;
     }
     return S_OK;
 }
@@ -1488,7 +1530,7 @@ void d3d12_gl_index_draw_cleanup(struct d3d12_gl_index_draw *draw)
     if (!draw->vertex_runs_cached) runs_destroy(draw->vertex_runs);
     runs_destroy(draw->instance_runs);
     draw->vertex_runs = draw->instance_runs = NULL;
-    draw->vertex_runs_cached = draw->narrow = FALSE;
+    draw->vertex_runs_cached = draw->narrow = draw->split = FALSE;
 }
 
 /* Drawing. */
@@ -1684,7 +1726,7 @@ static HRESULT partition_get(struct d3d12_gl_device *device, const struct d3d12_
         const struct d3d12_gl_index_draw *draw, struct gl_index_runs *runs, const UINT *instance_tuple)
 {
     struct d3d12_gl_index_plan *plan = pipeline->index;
-    struct index_partition *partition = &runs->partition;
+    struct index_partition *partition = runs_partition(runs, plan);
     UINT count = plan->constant_count + plan->instance.selector_count, i;
     SIZE_T bytes = partition_bytes(plan, partition);
     BOOL valid = !!partition->key;
@@ -1936,7 +1978,7 @@ HRESULT d3d12_gl_index_draw(struct d3d12_gl_device *device, struct d3d12_gl_gene
 
         n = instance_runs ? instance_runs->runs[i].count : draw->instances;
         if (FAILED(hr = partition_get(device, pipeline, draw, runs, tuple))) break;
-        partition = &runs->partition;
+        partition = runs_partition(runs, plan);
         if (partition->mixed && !warned)
         {
             warned = TRUE;
@@ -1981,7 +2023,11 @@ HRESULT d3d12_gl_index_draw(struct d3d12_gl_device *device, struct d3d12_gl_gene
     if (pending_count && SUCCEEDED(hr))
         hr = emit_piece(&e, 0, runs->primitive_count, pending_first, pending_count, pending, pending_counts);
     emission_end(&e);
-    if (runs == &single) partition_cleanup(&single.partition);
+    if (runs == &single)
+    {
+        partition_cleanup(&single.partition);
+        partition_cleanup(&single.wide_partition);
+    }
 
     if (runs->reordered) ++d3d12_gl_perf.index_regrouped;
     d3d12_gl_perf.index_pieces += e.pieces;
@@ -1992,4 +2038,24 @@ HRESULT d3d12_gl_index_draw(struct d3d12_gl_device *device, struct d3d12_gl_gene
         d3d12_gl_perf.index_worst_primitives = runs->primitive_count;
     }
     return hr;
+}
+
+HRESULT d3d12_gl_index_draw_wide(struct d3d12_gl_device *device, struct d3d12_gl_general_pipeline *pipeline,
+        const struct d3d12_gl_general_root *root, const struct d3d12_gl_general_arguments *arguments,
+        struct d3d12_gl_index_draw *draw, struct gl_view *const *rtvs, UINT rtv_count, struct gl_view *dsv)
+{
+    struct d3d12_gl_general_pipeline *wide = pipeline->wide;
+    const struct d3d12_gl_index_plan *plan = pipeline->index;
+    struct d3d12_gl_general_binding *binding;
+    UINT i;
+
+    /* The plans of both forms are made from the same scans (d3d12_gl_index_plan_widen() checks what is used here): the
+     * values the pipeline's plan has for the draw are the wide one's, and so are the runs. */
+    memcpy(wide->index->values, plan->values, plan->node_count * sizeof(*plan->values));
+    for (i = 0; i < wide->index->fixed_count; ++i)
+    {
+        binding = &wide->stages[wide->index->fixed[i].stage].bindings[wide->index->fixed[i].binding];
+        binding->elements[0] = d3d12_gl_general_element(binding, plan->values[binding->node]);
+    }
+    return d3d12_gl_index_draw(device, wide, root, arguments, draw, rtvs, rtv_count, dsv);
 }
