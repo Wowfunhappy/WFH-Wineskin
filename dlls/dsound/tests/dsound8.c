@@ -1899,7 +1899,7 @@ static void test_AcquireResources(void)
         status = 0xFFFF;
         hr = IDirectSoundBuffer8_GetStatus(buffer8, &status);
         ok(hr == S_OK, "got: %08lx\n", hr);
-        todo_wine ok(status == 0, "got: %08lx\n", status);
+        ok(status == 0, "got: %08lx\n", status);
 
         hr = IDirectSoundBuffer8_AcquireResources(buffer8, 0, 0, NULL);
         ok(hr == S_OK, "got: %08lx\n", hr);

@@ -165,6 +165,9 @@ struct IDirectSoundBufferImpl
     const struct channel_map   *out_channel_map;
     int                         num_filters;
     DSFilter*                   filters;
+    /* a buffer created with DSBCAPS_LOCDEFER has its resources (in software) from AcquireResources or Play until
+     * playback stops */
+    BOOL                        resources;
     /* a mix-in buffer (DSBCAPS_MIXIN; mixin_ring is set for one): what the send effects of other buffers add for it, frames of its own
      * format's rate and channels in a ring; mixin_read counts the frames the mixer took since the buffer's last
      * start, which mixin_epoch numbers */

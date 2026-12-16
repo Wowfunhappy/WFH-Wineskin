@@ -319,6 +319,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DW
 	AcquireSRWLockExclusive(&This->lock);
 
 	This->playflags = flags;
+	This->resources = TRUE;
 	/* a mix-in buffer has no end: it plays what is sent to it until it is stopped */
 	if (This->mixin_ring)
 		This->playflags |= DSBPLAY_LOOPING;
@@ -350,6 +351,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Stop(IDirectSoundBuffer8 *iface)
 		This->state = STATE_STOPPED;
 		DSOUND_CheckEvent(This, 0, 0);
 	}
+	This->resources = FALSE;
 
 	ReleaseSRWLockExclusive(&This->lock);
 
@@ -431,7 +433,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_GetStatus(IDirectSoundBuffer8 *ifac
 		if (This->playflags & DSBPLAY_LOOPING)
 			*status |= DSBSTATUS_LOOPING;
 	}
-	if (This->dsbd.dwFlags & DSBCAPS_LOCDEFER)
+	if ((This->dsbd.dwFlags & DSBCAPS_LOCDEFER) && This->resources)
 		*status |= DSBSTATUS_LOCSOFTWARE;
 	ReleaseSRWLockShared(&This->lock);
 
@@ -782,7 +784,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 	WAVEFORMATEX format;
 	HRESULT hr, hr2;
 	DMO_MEDIA_TYPE dmt;
-	BOOL ieee;
+	BOOL ieee, deferred;
 
 	TRACE("(%p,%lu,%p,%p)\n", This, dwEffectsCount, pDSFXDesc, pdwResultCodes);
 
@@ -801,6 +803,9 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 
 	if (This->buffer->lockedbytes > 0)
 		return DSERR_INVALIDCALL;
+
+	/* the effects of a deferred buffer are placed when it gets its resources */
+	deferred = (This->dsbd.dwFlags & DSBCAPS_LOCDEFER) && !This->resources;
 
 	for (u = 0; u < dwEffectsCount; u++) {
 		BOOL send = IsEqualGUID(&pDSFXDesc[u].guidDSFXClass, &GUID_DSFX_SEND);
@@ -883,7 +888,7 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 			if (hr == DS_OK)
 				hr = hr2;
 		} else if (pdwResultCodes)
-			pdwResultCodes[u] = DSFXR_LOCSOFTWARE;
+			pdwResultCodes[u] = deferred ? DSFXR_UNALLOCATED : DSFXR_LOCSOFTWARE;
 	}
 
 	if (FAILED(hr)) {
@@ -891,7 +896,8 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 		 * is left without effects */
 		if (pdwResultCodes) {
 			for (u = 0; u < dwEffectsCount; u++)
-				if (pdwResultCodes[u] == DSFXR_LOCSOFTWARE) pdwResultCodes[u] = DSFXR_PRESENT;
+				if (pdwResultCodes[u] == DSFXR_LOCSOFTWARE || pdwResultCodes[u] == DSFXR_UNALLOCATED)
+					pdwResultCodes[u] = DSFXR_PRESENT;
 		}
 		filters_release(filters, dwEffectsCount);
 		filters = NULL;
@@ -910,19 +916,33 @@ static HRESULT WINAPI IDirectSoundBufferImpl_SetFX(IDirectSoundBuffer8 *iface, D
 	return hr;
 }
 
+/* A buffer created with DSBCAPS_LOCDEFER gets its resources before it plays: in software, as every buffer has them
+ * (the placement flags of Play() ask for nothing else), and its effects with them. A buffer that has them already
+ * keeps them; they go when playback stops. The result codes need as many places as the buffer has effects. */
 static HRESULT WINAPI IDirectSoundBufferImpl_AcquireResources(IDirectSoundBuffer8 *iface,
         DWORD dwFlags, DWORD dwEffectsCount, DWORD *pdwResultCodes)
 {
         IDirectSoundBufferImpl *This = impl_from_IDirectSoundBuffer8(iface);
+	HRESULT hr = DS_OK;
 	DWORD u;
 
-	FIXME("(%p,%08lu,%lu,%p): stub, faking success\n",This,dwFlags,dwEffectsCount,pdwResultCodes);
+	TRACE("(%p,%08lx,%lu,%p)\n",This,dwFlags,dwEffectsCount,pdwResultCodes);
 
-	if (pdwResultCodes)
-		for (u=0; u<dwEffectsCount; u++) pdwResultCodes[u] = DSFXR_UNKNOWN;
+	AcquireSRWLockExclusive(&This->lock);
+	if (!(This->dsbd.dwFlags & DSBCAPS_LOCDEFER)) {
+		WARN("buffer not created with DSBCAPS_LOCDEFER\n");
+		hr = DSERR_INVALIDCALL;
+	} else if (pdwResultCodes && dwEffectsCount != This->num_filters) {
+		WARN("%lu result codes for %u effects\n", dwEffectsCount, This->num_filters);
+		hr = DSERR_INVALIDPARAM;
+	} else {
+		This->resources = TRUE;
+		if (pdwResultCodes)
+			for (u = 0; u < dwEffectsCount; u++) pdwResultCodes[u] = DSFXR_LOCSOFTWARE;
+	}
+	ReleaseSRWLockExclusive(&This->lock);
 
-	WARN("control unavailable\n");
-	return DS_OK;
+	return hr;
 }
 
 static HRESULT WINAPI IDirectSoundBufferImpl_GetObjectInPath(IDirectSoundBuffer8 *iface,
@@ -1324,6 +1344,7 @@ HRESULT IDirectSoundBufferImpl_Duplicate(
     dsb->refiks = 0;
     dsb->numIfaces = 0;
     dsb->state = STATE_STOPPED;
+    dsb->resources = FALSE;
     dsb->sec_mixpos = 0;
     dsb->sec_playpos = 0;
     dsb->notifies = NULL;

@@ -1055,6 +1055,7 @@ static void cp_fields(IDirectSoundBufferImpl *dsb, float *vols, float *mix_buffe
     if (dsb->state == STATE_STOPPING) {
         dsb->sec_playpos = dsb->sec_mixpos;
         dsb->state = STATE_STOPPED;
+        dsb->resources = FALSE;
         return;
     }
 
