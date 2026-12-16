@@ -44,6 +44,9 @@
 
 #include "dmobject.h"
 #include "dmusic_buses.h" /* WINESKIN */
+#include "mmreg.h" /* WINESKIN */
+#include "dmksctrl.h" /* WINESKIN */
+#include "ksmedia.h" /* WINESKIN */
 
 /*****************************************************************************
  * Interfaces
@@ -64,7 +67,7 @@ struct path_effect_desc
 /* WINESKIN: what a buffer of audio paths is made from, a standard buffer's (path_buffer_desc_standard()) or that of an
  * audio path configuration's buffer descriptor: the buffer's name, whether it is the performance's one of that name for
  * all paths or the path's own, its DirectSound capabilities, channels, volume and pan, what the bus of each channel
- * carries (see struct wine_dmus_bus_buffer; one bus for all channels if there is one), its 3D parameters and effects.
+ * carries (see struct wine_dmus_bus_buffer), its 3D parameters and effects.
  * A mix-in buffer (DSBCAPS_MIXIN) has no buses: its sound is what send effects of the path's other buffers give it. */
 struct path_buffer_desc
 {

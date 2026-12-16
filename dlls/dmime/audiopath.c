@@ -936,7 +936,7 @@ static BOOL path_config_get_buffer_desc(struct audio_path_config *This, struct a
         FIXME("Unsupported standard buffer %s\n", debugstr_dmguid(guid));
         return FALSE;
     }
-    /* the synthesizer's sound for a bus is mono or the left or right of stereo */
+    /* a channel for each speaker location at most */
     if (!found->desc.nChannels || found->desc.nChannels > WINE_DMUS_MAX_BUFFER_BUSES)
     {
         FIXME("Buffer %s of %u channels is not supported\n", debugstr_dmguid(guid), found->desc.nChannels);
@@ -964,11 +964,12 @@ static BOOL path_config_get_buffer_desc(struct audio_path_config *This, struct a
         return TRUE;
     }
 
-    /* a bus for each channel, or one bus for all: without bus ids a mono buffer has mono sound and a stereo one
-       the left and right */
+    /* the bus of each channel from the first on (a stereo buffer with one bus takes its left and right): without bus
+       ids a mono buffer has mono sound, a stereo one the left and right, and one of more channels the speaker
+       locations from the front left on */
     if (found->bus_count)
     {
-        desc->bus_count = found->bus_count >= desc->channels ? desc->channels : 1;
+        desc->bus_count = min(found->bus_count, desc->channels);
         memcpy(desc->functions, found->buses, desc->bus_count * sizeof(DWORD));
     }
     else if (desc->channels == 1)

@@ -33,13 +33,15 @@ DEFINE_GUID(GUID_WINE_DMUS_PROP_BusBuffer, 0x33db5818, 0xf225, 0x4b1b, 0xb0, 0xa
 DEFINE_GUID(GUID_WINE_DMUS_PROP_ChannelBuses, 0x9b10fa78, 0x5d8b, 0x49a7, 0x89, 0xcd, 0x13, 0x6b, 0x7d, 0x33, 0x92, 0x7c);
 
 #define WINE_DMUS_MAX_CHANNEL_BUSES 16
-#define WINE_DMUS_MAX_BUFFER_BUSES 2
+/* the channels of a buffer: as many as there are speaker locations (DSBUSID_FIRST_SPKR_LOC to DSBUSID_LAST_SPKR_LOC) */
+#define WINE_DMUS_MAX_BUFFER_BUSES 18
 #define WINE_DMUS_MAX_SINK_BUSES 64
 
 struct wine_dmus_bus_buffer
 {
     IDirectSoundBuffer *buffer;
-    /* one bus per channel of the buffer, or one bus that all its channels take */
+    /* the bus of each channel of the buffer from the first on (a channel after the last bus takes none), or for a
+     * stereo buffer one bus whose left and right sound its channels take */
     DWORD bus_count;
     DWORD buses[WINE_DMUS_MAX_BUFFER_BUSES];
     /* what each bus carries: DSBUSID_LEFT or DSBUSID_RIGHT the left or right of stereo sound, DSBUSID_REVERB_SEND or

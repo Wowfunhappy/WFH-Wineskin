@@ -1783,19 +1783,37 @@ done:
     free(indexes);
 }
 
+/* WINESKIN: the speakers of the channels of a buffer of more than two channels (WAVEFORMATEXTENSIBLE.dwChannelMask):
+ * those its buses carry, when each channel has a bus of a speaker location of its own, in the order of the locations;
+ * otherwise none are named */
+static DWORD path_buffer_channel_mask(const struct path_buffer_desc *desc)
+{
+    DWORD mask = 0;
+    UINT i;
+
+    if (desc->bus_count != desc->channels) return 0;
+    for (i = 0; i < desc->bus_count; i++)
+    {
+        if (!DSBUSID_IS_SPKR_LOC(desc->functions[i]) || (i && desc->functions[i] <= desc->functions[i - 1])) return 0;
+        mask |= 1u << desc->functions[i];
+    }
+    return mask;
+}
+
 /* WINESKIN: gives a path a buffer (see struct path_buffer_desc): the performance's shared one of that name, made with
  * the first path that has one, or one of its own. Shared buffers are fed from when they are made, a path's own while it
- * is active. Its format is the synthesizer's with the channels asked for, 16-bit, and it holds 2 seconds as the sink's
- * own does. A buffer that is made here has no effects yet (created says so): its sends need the path's other buffers,
- * see performance_start_path_buffer(). */
+ * is active. Its format is the synthesizer's with the channels asked for, 16-bit (WAVEFORMATEXTENSIBLE for more than
+ * two channels), and it holds 2 seconds as the sink's own does. A buffer that is made here has no effects yet (created
+ * says so): its sends need the path's other buffers, see performance_start_path_buffer(). */
 static HRESULT performance_get_path_buffer(struct performance *This, const struct path_buffer_desc *buffer_desc,
         struct path_buffer **ret_buffer, BOOL *created)
 {
     DSBUFFERDESC desc = {.dwSize = sizeof(desc)};
     IDirectSound3DBuffer *buffer_3d;
     struct path_buffer *buffer;
-    WAVEFORMATEX format;
-    DWORD size = sizeof(format);
+    WAVEFORMATEXTENSIBLE extensible = {{0}};
+    WAVEFORMATEX *format = &extensible.Format;
+    DWORD size = sizeof(*format);
     HRESULT hr;
     UINT i;
 
@@ -1811,22 +1829,30 @@ static HRESULT performance_get_path_buffer(struct performance *This, const struc
         }
     }
 
-    if (FAILED(hr = IDirectMusicPort_GetFormat(This->path_port, &format, &size, NULL))) return hr;
+    if (FAILED(hr = IDirectMusicPort_GetFormat(This->path_port, format, &size, NULL))) return hr;
     if (!(buffer = calloc(1, sizeof(*buffer)))) return E_OUTOFMEMORY;
     list_init(&buffer->entry);
     buffer->ref = 1;
     buffer->guid = buffer_desc->guid;
     buffer->mixin = buffer_desc->mixin;
 
-    format.wFormatTag = WAVE_FORMAT_PCM;
-    format.nChannels = buffer_desc->channels;
-    format.wBitsPerSample = 16;
-    format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
-    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
-    format.cbSize = 0;
+    format->wFormatTag = WAVE_FORMAT_PCM;
+    format->nChannels = buffer_desc->channels;
+    format->wBitsPerSample = 16;
+    format->nBlockAlign = format->nChannels * format->wBitsPerSample / 8;
+    format->nAvgBytesPerSec = format->nSamplesPerSec * format->nBlockAlign;
+    format->cbSize = 0;
+    if (format->nChannels > 2)
+    {
+        format->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        format->cbSize = sizeof(extensible) - sizeof(*format);
+        extensible.Samples.wValidBitsPerSample = format->wBitsPerSample;
+        extensible.dwChannelMask = path_buffer_channel_mask(buffer_desc);
+        extensible.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    }
     desc.dwFlags = buffer_desc->flags;
-    desc.dwBufferBytes = 2 * format.nAvgBytesPerSec;
-    desc.lpwfxFormat = &format;
+    desc.dwBufferBytes = 2 * format->nAvgBytesPerSec;
+    desc.lpwfxFormat = format;
     if (buffer_desc->mixin)
     {
         desc.dwFlags |= DSBCAPS_MIXIN;

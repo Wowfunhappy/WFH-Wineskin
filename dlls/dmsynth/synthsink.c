@@ -22,6 +22,8 @@
 #include "dmsynth_private.h"
 #include "initguid.h"
 #include "uuids.h"
+#include "mmreg.h" /* WINESKIN */
+#include "ksmedia.h" /* WINESKIN */
 
 #include <math.h> /* WINESKIN */
 
@@ -199,15 +201,16 @@ static void synth_sink_start_bus_buffer(struct synth_sink *sink, IDirectSoundBuf
 }
 
 /* WINESKIN: writes the sound of the buses of the last render, length samples from the sink's write position, to a
- * buffer that plays, as far from the last data written to it as the sink's write position has moved since: a buffer
- * with one bus for two channels takes its left and right, a bus that carries the left or right of stereo sound gives
- * that, any other bus its mono sound. */
+ * buffer that plays, as far from the last data written to it as the sink's write position has moved since: a stereo
+ * buffer with one bus takes its left and right, otherwise each channel takes its own bus, if it has one: a bus that
+ * carries the left or right of stereo sound gives that, any other bus its mono sound. */
 static void synth_sink_write_bus_buffer(struct synth_sink *sink, struct bus_buffer *buffer, WAVEFORMATEX *format,
         DWORD length)
 {
-    enum { TAKE_NONE, TAKE_LEFT, TAKE_RIGHT, TAKE_MONO } take[2] = {TAKE_NONE, TAKE_NONE};
+    enum { TAKE_NONE, TAKE_LEFT, TAKE_RIGHT, TAKE_MONO } take[WINE_DMUS_MAX_BUFFER_BUSES] = {TAKE_NONE};
     UINT channels = buffer->format.nChannels, align = buffer->format.nBlockAlign, c, i, k;
-    const float *left[2] = {0}, *right[2] = {0};
+    const float *left[WINE_DMUS_MAX_BUFFER_BUSES] = {0}, *right[WINE_DMUS_MAX_BUFFER_BUSES] = {0};
+    BOOL stereo_bus = buffer->desc.bus_count == 1 && channels == 2;
     DWORD offset, size1, size2, bytes;
     BYTE *data1, *data2, *dst;
     HRESULT hr;
@@ -219,15 +222,17 @@ static void synth_sink_write_bus_buffer(struct synth_sink *sink, struct bus_buff
 
     for (c = 0; c < channels; c++)
     {
-        UINT bus = min(c, buffer->desc.bus_count - 1);
-        DWORD function = buffer->desc.functions[bus];
+        UINT bus = stereo_bus ? 0 : c;
+        DWORD function;
 
+        if (bus >= buffer->desc.bus_count) continue;
+        function = buffer->desc.functions[bus];
         for (k = 0; k < sink->bus_count; k++) if (sink->buses[k] == buffer->desc.buses[bus]) break;
         if (k == sink->bus_count) continue;
         left[c] = sink->bus_data + 2 * k * sink->bus_length;
         right[c] = left[c] + sink->bus_length;
 
-        if (buffer->desc.bus_count == 1 && channels == 2) take[c] = c ? TAKE_RIGHT : TAKE_LEFT;
+        if (stereo_bus) take[c] = c ? TAKE_RIGHT : TAKE_LEFT;
         else if (function == DSBUSID_LEFT) take[c] = TAKE_LEFT;
         else if (function == DSBUSID_RIGHT) take[c] = TAKE_RIGHT;
         else take[c] = TAKE_MONO;
@@ -985,6 +990,7 @@ static inline struct synth_sink *impl_from_IKsControl(IKsControl *iface)
 static HRESULT synth_sink_attach_buffer(struct synth_sink *This, const struct wine_dmus_bus_buffer *desc)
 {
     DSBCAPS caps = {.dwSize = sizeof(caps)};
+    WAVEFORMATEXTENSIBLE format = {{0}};
     struct bus_buffer *buffer;
     HRESULT hr;
 
@@ -994,19 +1000,24 @@ static HRESULT synth_sink_attach_buffer(struct synth_sink *This, const struct wi
     if (!(buffer = calloc(1, sizeof(*buffer)))) return E_OUTOFMEMORY;
 
     if (FAILED(hr = IDirectSoundBuffer_GetCaps(desc->buffer, &caps))
-            || FAILED(hr = IDirectSoundBuffer_GetFormat(desc->buffer, &buffer->format, sizeof(buffer->format), NULL)))
+            || FAILED(hr = IDirectSoundBuffer_GetFormat(desc->buffer, &format.Format, sizeof(format), NULL)))
     {
         free(buffer);
         return hr;
     }
-    if (buffer->format.wFormatTag != WAVE_FORMAT_PCM || !buffer->format.nChannels || buffer->format.nChannels > 2
-            || (buffer->format.wBitsPerSample != 8 && buffer->format.wBitsPerSample != 16))
+    /* integer PCM, plain or extensible (a buffer of more than two channels) */
+    if ((format.Format.wFormatTag != WAVE_FORMAT_PCM && (format.Format.wFormatTag != WAVE_FORMAT_EXTENSIBLE
+            || format.Format.cbSize < sizeof(format) - sizeof(format.Format)
+            || !IsEqualGUID(&format.SubFormat, &KSDATAFORMAT_SUBTYPE_PCM)))
+            || !format.Format.nChannels || format.Format.nChannels > ARRAY_SIZE(desc->buses)
+            || (format.Format.wBitsPerSample != 8 && format.Format.wBitsPerSample != 16))
     {
         WARN("Unsupported buffer format\n");
         free(buffer);
         return E_INVALIDARG;
     }
 
+    buffer->format = format.Format;
     buffer->desc = *desc;
     buffer->size = caps.dwBufferBytes;
     IDirectSoundBuffer_AddRef(buffer->desc.buffer);
