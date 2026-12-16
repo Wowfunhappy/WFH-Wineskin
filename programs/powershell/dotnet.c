@@ -228,10 +228,90 @@ void remove_at( struct value *list, LONGLONG at )
     list->count--;
 }
 
+/* the collections that are an IList, whose Item( index ) is a parameterized property: arrays, and lists other than
+ * queues, stacks and hash sets */
+static BOOL is_ilist( struct value *v )
+{
+    const WCHAR *type = v->list ? v->class_name : NULL;
+    return v->type == V_ARRAY && (!type || !(one_of( type, L"System.Collections.Queue|System.Collections.Stack" ) ||
+                                             starts_with( type, L"System.Collections.Generic.HashSet" )));
+}
+
+static void DECLSPEC_NORETURN throw_bad_index( struct value *list, BOOL set )
+{
+    if (list->list)
+        throw_property( set, L"Item", L"System.ArgumentOutOfRangeException", L"Index was out of range. Must be "
+                        L"non-negative and less than the size of the collection.\r\nParameter name: index" );
+    throw_property( set, L"Item", L"System.IndexOutOfRangeException", L"Index was outside the bounds of the array." );
+}
+
+/* what Array.SetValue() stores of a value in an array whose elements are of the type: a value of the type, or a
+ * number of a primitive type that widens to it; NULL if the value can't be stored there */
+static struct value *array_element( const WCHAR *type, struct value *v )
+{
+    static const struct { const WCHAR *from, *to; } widening[] =
+    {
+        { L"Char", L"UInt16|UInt32|Int32|UInt64|Int64|Single|Double" },
+        { L"SByte", L"Int16|Int32|Int64|Single|Double" },
+        { L"Byte", L"Char|UInt16|Int16|UInt32|Int32|UInt64|Int64|Single|Double" },
+        { L"Int16", L"Int32|Int64|Single|Double" },
+        { L"UInt16", L"Char|UInt32|Int32|UInt64|Int64|Single|Double" },
+        { L"Int32", L"Int64|Single|Double" },
+        { L"UInt32", L"UInt64|Int64|Single|Double" },
+        { L"Int64", L"Single|Double" },
+        { L"UInt64", L"Single|Double" },
+        { L"Single", L"Double" },
+    };
+    const WCHAR *from = type_name( v );
+    unsigned int i;
+
+    if (v->type == V_NULL) return convert_to( v, type );
+    if (is_type( v, type )) return v;
+    if ((v->type != V_INT && v->type != V_CHAR && v->type != V_DOUBLE) || v->enumeration ||
+        !starts_with( from, L"System." ) || !starts_with( type, L"System." ))
+        return NULL;
+    for (i = 0; i < ARRAY_SIZE(widening); i++)
+        if (same( from + 7, widening[i].from ) && one_of( type + 7, widening[i].to )) return convert_to( v, type );
+    return NULL;
+}
+
+/* IList's Item( index ): the element at the index, counted from the start only */
+static struct value *ilist_get( struct value *obj, struct value *index )
+{
+    LONGLONG at = convert_int( index, I_INT32 )->i;
+
+    if (at < 0 || at >= obj->count) throw_bad_index( obj, FALSE );
+    return obj->class_name && !obj->list ? native_copy( item( obj, at ) ) : item( obj, at );
+}
+
+static void ilist_set( struct value *obj, struct value *index, struct value *value )
+{
+    LONGLONG at = convert_int( index, I_INT32 )->i;
+    struct value *v = value;
+
+    if (obj->list && obj->class_name && starts_with( obj->class_name, L"System.Collections.ObjectModel.ReadOnly" ))
+        throw_property( TRUE, L"Item", L"System.NotSupportedException", L"Collection is read-only." );
+    if (at < 0 || at >= obj->count) throw_bad_index( obj, TRUE );
+    if (!obj->list && (obj->bytes || obj->class_name) &&
+        !(v = array_element( obj->bytes ? L"System.Byte" : obj->class_name, value )))
+        throw_property( TRUE, L"Item", L"System.InvalidCastException", L"Object cannot be stored in an array of this "
+                        L"type." );
+    if (obj->bytes) obj->bytes[at] = v->i;
+    else obj->items[at] = obj->class_name && !obj->list ? native_copy( v ) : v;
+}
+
 static struct value *array_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc )
 {
     unsigned int i;
     LONGLONG at;
+
+    if (is_ilist( obj ) && argc == 1 && (same( name, L"Item" ) || (obj->list && same( name, L"get_Item" ))))
+        return ilist_get( obj, args[0] );
+    if (obj->list && is_ilist( obj ) && argc == 2 && same( name, L"set_Item" ))
+    {
+        ilist_set( obj, args[0], args[1] );
+        return &empty_value;
+    }
 
     if (one_of( name, L"Contains" ) && argc)
     {
@@ -292,7 +372,8 @@ static struct value *array_method( struct value *obj, const WCHAR *name, struct 
             return new_bool( TRUE );
         }
         array_add( obj, args[0] );
-        return same( type_name( obj ), L"System.Collections.ArrayList" ) && same( name, L"Add" ) ?
+        return same( name, L"Add" ) &&
+            one_of( type_name( obj ), L"System.Collections.ArrayList|System.Collections.Specialized.StringCollection" ) ?
             new_int( obj->count - 1 ) : &empty_value;
     }
     if (one_of( name, L"AddRange" ) && argc) { output_add( obj, args[0] ); return &empty_value; }
@@ -1362,7 +1443,8 @@ static struct value *process_method( struct value *obj, const WCHAR *name, struc
     struct value *ret = NULL;
     DWORD wait;
 
-    if (one_of( name, L"Refresh|Dispose|Close" )) return &empty_value;
+    if (same( name, L"Refresh" )) { process_refresh( obj ); return &empty_value; }
+    if (one_of( name, L"Dispose|Close" )) return &empty_value;
     if (one_of( name, L"BeginOutputReadLine|BeginErrorReadLine|CancelOutputRead|CancelErrorRead" ))
     {
         BOOL is_error = wcsstr( name, L"Error" ) != NULL;
@@ -1984,6 +2066,46 @@ struct value *call_method( struct value *obj, const WCHAR *name, struct value **
     }
     throw_error( runtime_exception, L"InvalidOperation", L"MethodNotFound", new_string( name ),
                  L"Method invocation failed because [%s] does not contain a method named '%s'.", type_name( obj ), name );
+}
+
+/* $obj.Name( args ) = value: the setter of a parameterized property: Item of an IList or a dictionary, a COM
+ * object's property with arguments. A method that is no such property is called with the arguments, and the value
+ * goes nowhere, as PowerShell's binder does. */
+void set_parameterized( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc,
+                        struct value *value )
+{
+    if (obj->type == V_COM)
+    {
+        struct value **all = xalloc( (argc + 1) * sizeof(*all) );
+        memcpy( all, args, argc * sizeof(*all) );
+        all[argc] = value;
+        if (com_invoke( obj, name, DISPATCH_PROPERTYPUT, all, argc + 1 )) return;
+        throw_error( runtime_exception, L"InvalidOperation", L"MethodNotFound", new_string( name ),
+                     L"Method invocation failed because [%s] does not contain a method named '%s'.", type_name( obj ),
+                     name );
+    }
+    if (same( name, L"Item" ) && argc == 1)
+    {
+        if (is_ilist( obj )) { ilist_set( obj, args[0], value ); return; }
+        if (obj->type == V_HASH)
+        {
+            struct value *key = args[0];
+            if (obj->ordered && key->type == V_INT && !key->enumeration && key->kind == I_INT32)  /* Item( int ) */
+            {
+                if (key->i < 0 || key->i >= obj->hash_count)
+                    throw_property( TRUE, L"Item", L"System.ArgumentOutOfRangeException", L"Specified argument was "
+                                    L"out of the range of valid values.\r\nParameter name: index" );
+                obj->entries[key->i].value = value;
+                return;
+            }
+            if (key->type == V_NULL)
+                throw_property( TRUE, L"Item", L"System.ArgumentNullException", L"Key cannot be null.\r\nParameter "
+                                L"name: key" );
+            hash_set( obj, key, value );
+            return;
+        }
+    }
+    call_method( obj, name, args, argc );
 }
 
 /* static members and constructors of .NET types */
@@ -3129,7 +3251,13 @@ struct value *static_call( const WCHAR *type, const WCHAR *name, struct value **
         return marshal_call( name, args, argc );
     }
     if (one_of( type, L"System.IntPtr|System.UIntPtr" ) && one_of( name, L"Add|Subtract" ) && argc == 2)
-        return arithmetic( same( name, L"Add" ) ? OP_ADD : OP_SUB, convert_to( args[0], type ), args[1] );
+    {
+        /* the pointer moved by an Int32 offset, wrapping at the pointer's size */
+        BOOL is_unsigned = same( type, L"System.UIntPtr" );
+        LONGLONG at = convert_to( args[0], type )->obj->num, offset = convert_int( args[1], I_INT32 )->i;
+        at = same( name, L"Add" ) ? at + offset : at - offset;
+        return new_pointer( is_unsigned ? (LONGLONG)(UINT_PTR)at : (LONGLONG)(INT_PTR)at, is_unsigned );
+    }
     if (same( type, L"System.GC" ))
         return same( name, L"GetTotalMemory" ) ? new_number( bytes_live + bytes_allocated, I_INT64 ) : &empty_value;
     if (same( type, L"System.Threading.Thread" ) && same( name, L"Sleep" ) && argc)
@@ -3391,6 +3519,23 @@ struct value *new_net_object( const WCHAR *type, struct value **args, unsigned i
         if (same( type, L"System.Diagnostics.ProcessStartInfo" )) return info;
         v = new_object( type );
         object_set( v, L"StartInfo", info );
+        return v;
+    }
+    if (same( type, L"System.CodeDom.Compiler.CompilerParameters" ) && argc <= 4)
+    {
+        /* ( [assemblyNames [, outputName [, includeDebugInformation]]] ); Add-Type reads its CompilerOptions */
+        struct value *assemblies = new_list( L"System.Collections.Specialized.StringCollection" );
+        v = new_object( type );
+        if (argc) output_add( assemblies, args[0] );
+        object_set( v, L"CompilerOptions", null );
+        object_set( v, L"GenerateExecutable", new_bool( FALSE ) );
+        object_set( v, L"GenerateInMemory", new_bool( FALSE ) );
+        object_set( v, L"IncludeDebugInformation", new_bool( argc > 2 && to_bool( args[2] ) ) );
+        object_set( v, L"MainClass", null );
+        object_set( v, L"OutputAssembly", argc > 1 ? new_string( to_string( args[1] ) ) : null );
+        object_set( v, L"ReferencedAssemblies", assemblies );
+        object_set( v, L"TreatWarningsAsErrors", new_bool( FALSE ) );
+        object_set( v, L"WarningLevel", new_int( -1 ) );
         return v;
     }
     if (same( type, L"System.Timers.Timer" )) return new_timer( args, argc );

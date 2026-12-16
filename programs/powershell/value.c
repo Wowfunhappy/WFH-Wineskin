@@ -643,6 +643,8 @@ static const struct { const WCHAR *name, *alias, *base; } types[] =
     { L"System.IO.Compression.ZipArchive", NULL }, { L"System.IO.Compression.ZipArchiveEntry", NULL },
     { L"System.Diagnostics.Process", NULL }, { L"System.Diagnostics.ProcessStartInfo", NULL },
     { L"System.Diagnostics.Stopwatch", NULL }, { L"System.Diagnostics.FileVersionInfo", NULL },
+    { L"System.CodeDom.Compiler.CompilerParameters", NULL },
+    { L"System.Collections.Specialized.StringCollection", NULL },
     { L"System.Diagnostics.DataReceivedEventArgs", NULL },
     { L"System.Timers.Timer", NULL }, { L"System.IO.FileSystemWatcher", NULL },
     { L"System.IO.FileSystemEventArgs", NULL }, { L"System.IO.RenamedEventArgs", NULL, L"System.IO.FileSystemEventArgs" },

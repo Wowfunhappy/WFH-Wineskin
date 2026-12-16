@@ -324,7 +324,8 @@ static BOOL is_assignable( struct node *n )
         return TRUE;
     }
     if (n->type == N_CAST) return is_assignable( n->kids[0] );
-    return n->type == N_VARIABLE || n->type == N_MEMBER || n->type == N_INDEX;
+    /* N_CALL: $x.Item( 'key' ) = value sets a parameterized property */
+    return n->type == N_VARIABLE || n->type == N_MEMBER || n->type == N_INDEX || n->type == N_CALL;
 }
 
 static struct node *parse_postfix( struct parser *ps, struct node *n )

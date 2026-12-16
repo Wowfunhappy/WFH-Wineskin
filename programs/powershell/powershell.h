@@ -471,6 +471,9 @@ struct process_data
     WCHAR *name;
     HANDLE handle;              /* of one this shell started, NULL otherwise */
     DWORD threads;
+    BOOL info;                  /* its information has been read (as .NET reads it), and Refresh() hasn't been called */
+    HWND main_window;           /* MainWindowHandle once it is found, until Refresh() */
+    WCHAR *main_title;          /* MainWindowTitle once it is read, until Refresh() */
 };
 
 struct encoding { UINT cp; BOOL bom; };
@@ -648,6 +651,7 @@ void DECLSPEC_NORETURN throw_error( const WCHAR *exception, const WCHAR *categor
 void write_error( const WCHAR *exception, const WCHAR *category, const WCHAR *id, struct value *target,
                   const WCHAR *fmt, ... );
 void DECLSPEC_NORETURN throw_method( const WCHAR *exception, const WCHAR *fmt, ... );
+void DECLSPEC_NORETURN throw_property( BOOL set, const WCHAR *property, const WCHAR *exception, const WCHAR *fmt, ... );
 WCHAR *system_message( DWORD code );
 const WCHAR *file_exception( DWORD code, const WCHAR *path, WCHAR **message );
 void DECLSPEC_NORETURN throw_file_error( DWORD code, const WCHAR *path );
@@ -712,6 +716,8 @@ struct value *ps_object( struct value *v );
 struct value *date_member( struct value *v, const WCHAR *name );
 struct value *get_member( struct value *obj, const WCHAR *name );
 struct value *member_of( struct value *obj, const WCHAR *name );
+struct value *get_member_quietly( struct value *obj, const WCHAR *name );
+struct value *member_quietly( struct value *obj, const WCHAR *name );
 struct value *get_index( struct value *obj, struct value *index );
 void set_member( struct value *obj, const WCHAR *name, struct value *value );
 struct value *eval( struct node *n );
@@ -791,6 +797,7 @@ DWORD reg_type( const WCHAR *kind );
 LSTATUS set_reg_value( HKEY key, const WCHAR *name, struct value *v, DWORD type );
 HANDLE open_process( struct value *obj, DWORD access );
 struct value *process_get( struct value *obj, const WCHAR *name );
+void process_refresh( struct value *obj );
 struct value *new_process( DWORD pid, const WCHAR *exe, HANDLE handle, DWORD threads );
 struct value *list_processes( BOOL cim );
 struct value *list_services(void);
@@ -859,6 +866,8 @@ struct value *input_reader(void);
 LONGLONG performance_ticks(void);
 BOOL set_class_member( struct value *obj, const WCHAR *name, struct value *value );
 struct value *call_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc );
+void set_parameterized( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc,
+                        struct value *value );
 struct value *new_encoding( UINT cp, BOOL bom );
 WCHAR *special_folder( LONGLONG id );
 struct value *static_member( const WCHAR *type, const WCHAR *name );
@@ -939,7 +948,7 @@ void queue_object_event( struct value *source, const WCHAR *event, struct value 
 
 struct native_type;
 struct value *add_native_types( const WCHAR *members, const WCHAR *name, const WCHAR *namespace,
-                                const WCHAR *definition );
+                                const WCHAR *definition, BOOL allow_unsafe );
 struct native_type *find_native_type( const WCHAR *name );
 const WCHAR *native_type_name( const WCHAR *name );
 struct value *native_static_call( struct native_type *t, const WCHAR *name, struct value **args, unsigned int argc );
@@ -949,6 +958,7 @@ struct value *native_constant( struct native_type *t, const WCHAR *name );
 BOOL native_set_field( struct value *obj, const WCHAR *name, struct value *value );
 struct value *native_convert( const WCHAR *type, struct value *v );
 struct value *native_copy( struct value *v );
+struct value *native_copy_field( struct value *obj, struct value *v );
 BOOL native_compare( struct value *a, struct value *b, int *order );
 struct value *native_new( struct native_type *t, unsigned int argc );
 const WCHAR *native_base_type( const WCHAR *name );

@@ -319,7 +319,7 @@ static void set_parameter( struct invocation *inv, unsigned int i, struct value 
         throw_error( binding_exception, L"InvalidData", L"ParameterArgumentValidationError", null,
                      L"Cannot validate argument on parameter '%s'. The argument is null or empty. Provide an argument "
                      L"that is not null or empty, and then try the command again.", p->name );
-    set_scope_variable( inv->scope, p->name, v );
+    set_scope_variable( inv->scope, p->name, native_copy( v ) );  /* a struct argument is a copy */
 }
 
 /* makes the invocation's scope and binds its arguments */

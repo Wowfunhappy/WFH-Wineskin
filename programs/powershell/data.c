@@ -124,7 +124,7 @@ static void csv_object( struct call *c, struct value *v, BOOL header )
     for (i = 0; i < names->count; i++)
     {
         WCHAR *name = to_string( item( names, i ) );
-        struct value *value = v->type == V_HASH ? csv_member( v, name ) : get_member( v, name );
+        struct value *value = v->type == V_HASH ? csv_member( v, name ) : get_member_quietly( v, name );
         if (i) text_char( &t, delimiter );
         if (value) csv_field( &t, csv_text( value ) );
     }
@@ -766,7 +766,8 @@ static void xml_properties( struct xml_writer *w, const WCHAR *tag, struct value
     if (!names->count) return;
     xml_line( w, format( L"<%s>", tag ) );
     w->level++;
-    for (i = 0; i < names->count; i++) xml_value( w, member_of( v, item( names, i )->s ), item( names, i )->s, depth );
+    for (i = 0; i < names->count; i++)
+        xml_value( w, member_quietly( v, item( names, i )->s ), item( names, i )->s, depth );
     w->level--;
     xml_line( w, format( L"</%s>", tag ) );
 }

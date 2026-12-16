@@ -555,6 +555,58 @@ static WCHAR *process_path( struct value *obj )
     return ok ? xstrdup( path ) : NULL;
 }
 
+struct window_search
+{
+    DWORD pid;
+    HWND found;
+};
+
+static BOOL CALLBACK find_main_window( HWND hwnd, LPARAM param )
+{
+    struct window_search *search = (struct window_search *)param;
+    DWORD pid = 0;
+
+    GetWindowThreadProcessId( hwnd, &pid );
+    if (pid != search->pid || GetWindow( hwnd, GW_OWNER ) || !IsWindowVisible( hwnd )) return TRUE;
+    search->found = hwnd;
+    return FALSE;
+}
+
+/* Process.MainWindowHandle (property: the one being read, for its error): .NET's rule, the first visible top-level
+ * window without an owner that EnumWindows() gives for the process. A window that is found is kept until Refresh().
+ * While there is none, the process's information is read if it hasn't been, which fails for a process that has
+ * ended. */
+static HWND main_window( struct value *obj, const WCHAR *property )
+{
+    struct process_data *data = obj->obj->data;
+    struct window_search search = { obj->obj->num, NULL };
+    HANDLE process;
+    BOOL running;
+
+    if (data->main_window) return data->main_window;
+    EnumWindows( find_main_window, (LPARAM)&search );
+    if ((data->main_window = search.found) || data->info) return search.found;
+    process = open_process( obj, SYNCHRONIZE );
+    running = process && WaitForSingleObject( process, 0 ) == WAIT_TIMEOUT;
+    if (process) CloseHandle( process );
+    if (!running)
+        throw_property( FALSE, property, L"System.InvalidOperationException",
+                        L"Process has exited, so the requested information is not available." );
+    data->info = TRUE;
+    return NULL;
+}
+
+/* Process.Refresh(): what is kept of the process is read again */
+void process_refresh( struct value *obj )
+{
+    struct process_data *data = obj->obj->data;
+
+    if (!data) return;
+    data->info = FALSE;
+    data->main_window = NULL;
+    data->main_title = NULL;
+}
+
 struct value *process_get( struct value *obj, const WCHAR *name )
 {
     struct process_data *data = obj->obj->data;
@@ -583,8 +635,20 @@ struct value *process_get( struct value *obj, const WCHAR *name )
     }
     if (one_of( name, L"Threads" )) return new_int( data->threads );
     if (one_of( name, L"Responding" )) return new_bool( TRUE );
-    if (one_of( name, L"MainWindowHandle" )) return new_pointer( 0, FALSE );
-    if (one_of( name, L"MainWindowTitle" )) return new_string( L"" );
+    if (one_of( name, L"MainWindowHandle" )) return new_pointer( (INT_PTR)main_window( obj, name ), FALSE );
+    if (one_of( name, L"MainWindowTitle" ))  /* kept once it is read, "" too, until Refresh() */
+    {
+        HWND hwnd;
+        if (!data->main_title && !(hwnd = main_window( obj, name ))) data->main_title = xstrdup( L"" );
+        else if (!data->main_title)
+        {
+            int len = GetWindowTextLengthW( hwnd );
+            WCHAR *title = xalloc( (len + 1) * sizeof(WCHAR) );
+            title[GetWindowTextW( hwnd, title, len + 1 )] = 0;
+            data->main_title = title;
+        }
+        return new_string( data->main_title );
+    }
     if (one_of( name, L"Handle" ))  /* the handle stays with the object, which keeps the exit code readable */
     {
         if (!data->handle) data->handle = OpenProcess( PROCESS_ALL_ACCESS, FALSE, obj->obj->num );
@@ -663,6 +727,9 @@ struct value *new_process( DWORD pid, const WCHAR *exe, HANDLE handle, DWORD thr
     if ((dot = wcsrchr( data->name, '.' )) && same( dot, L".exe" )) *dot = 0;
     data->handle = handle;
     data->threads = threads;
+    data->info = !handle;  /* those of the system's list; one this shell started has only its id and handle */
+    data->main_window = NULL;
+    data->main_title = NULL;
     v->obj->data = data;
     v->obj->num = pid;
     v->obj->class = &process_class;

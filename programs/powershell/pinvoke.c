@@ -20,12 +20,14 @@
 
 /* This shell compiles no C# code. What it takes of a C# text is its declarations without code, which need only be
  * laid out: the [DllImport] static extern methods of classes (or of -MemberDefinition), which call the DLL's function
- * through GetProcAddress(), marshalling as the .NET runtime does; constants and static readonly fields whose values
- * are constant expressions; enums; and structs of fields that are kept in the struct (numbers, bool, char, pointers,
- * enums, other structs, and with MarshalAs strings (ByValTStr) and arrays (ByValArray)), with StructLayout's
- * Sequential and Explicit layouts, Pack, Size and CharSet. Types may be nested and in namespaces. Anything else
- * (a method body, a property, a constructor, an instance field of a class, a base type, a string field that is a
- * pointer) makes the compilation fail, as an error in the source would. */
+ * through GetProcAddress(), marshalling as the .NET runtime does (parameters with default values and [Optional] ones
+ * may be left out; structs come back as values); constants and static readonly fields whose values are constant
+ * expressions; enums; and structs of fields (numbers, bool, char, pointers, enums, other structs, strings kept in the
+ * struct (ByValTStr) or pointed to (LPStr, LPWStr, LPTStr, BStr), arrays (ByValArray), and fixed-size buffers), with
+ * StructLayout's Sequential and Explicit layouts, Pack, Size and CharSet. Types may be nested and in namespaces. Unsafe
+ * code (the unsafe modifier, fixed buffers) compiles only with /unsafe, as the C# compiler has it. Anything else (a
+ * method body, a property, a constructor, an instance field of a class, a base type) makes the compilation fail, as
+ * an error in the source would. */
 
 #include "powershell.h"
 #include "wine/asm.h"
@@ -48,10 +50,14 @@ struct native_param
 {
     enum native_kind kind;
     BOOL wide;                          /* NK_CHAR, NK_STRING, NK_BUILDER, NK_TSTR: UTF-16 rather than the ANSI code page */
+    BOOL bstr;                          /* NK_STRING: a BSTR (a struct's field) */
     BOOL by_ref;                        /* ref or out */
     BOOL array;                         /* an array of a number type or of structs */
     struct native_type *type;           /* NK_STRUCT */
     const struct enumeration *enumeration;      /* an enum, marshalled as its number type */
+    enum { DEFAULT_NONE, DEFAULT_VALUE, DEFAULT_MISSING } optional;     /* a method's parameter that may be left out:
+                                                                           with a default value, or [Optional] only */
+    struct value *initial;              /* DEFAULT_VALUE: the value */
 };
 
 #define MAX_NATIVE_PARAMS 32
@@ -73,6 +79,7 @@ struct native_field
 {
     WCHAR *name;
     struct native_param type;
+    BOOL hidden;                        /* the elements of a fixed buffer after the first */
     BOOL is_array;                      /* ByValArray */
     unsigned int count;                 /* the elements of the array, or the characters of a NK_TSTR */
     unsigned int offset;
@@ -89,7 +96,7 @@ struct attributes
 {
     WCHAR *dll, *entry;
     const WCHAR *charset, *convention, *marshal, *return_marshal, *layout;
-    BOOL dll_import, exact, set_last_error, flags, has_offset;
+    BOOL dll_import, exact, set_last_error, flags, has_offset, optional;
     unsigned int pack, size, offset, size_const;
 };
 
@@ -111,6 +118,7 @@ struct native_type
     const WCHAR *body, *decl_start, *decl_end;
     struct text enum_text;
     BOOL whole;                         /* its body is the whole text (-MemberDefinition) */
+    BOOL unsafe_context;                /* it, or a type it is nested in, is declared unsafe */
     BOOL laid_out, in_layout;
     struct native_type *next;
 };
@@ -199,6 +207,7 @@ struct csharp
     const WCHAR *p;
     const WCHAR *source;
     BOOL failed;
+    BOOL allow_unsafe;                  /* compiled with /unsafe (CompilerParameters.CompilerOptions) */
     struct native_type *pending;        /* the types of the text, until all of it has compiled */
 };
 
@@ -261,6 +270,14 @@ static BOOL cs_keyword( struct csharp *cs, const WCHAR *word )
     cs_skip( cs );
     if (wcsncmp( cs->p, word, len ) || is_ident_char( cs->p[len], FALSE )) return FALSE;
     cs->p += len;
+    return TRUE;
+}
+
+/* the unsafe modifier, which compiles only with /unsafe */
+static BOOL cs_unsafe( struct csharp *cs )
+{
+    if (!cs_keyword( cs, L"unsafe" )) return FALSE;
+    if (!cs->allow_unsafe) cs->failed = TRUE;
     return TRUE;
 }
 
@@ -412,6 +429,7 @@ static void cs_attributes( struct csharp *cs, struct attributes *a )
             }
             if (one_of( attr, L"DllImport|DllImportAttribute" )) a->dll_import = TRUE;
             if (one_of( attr, L"Flags|FlagsAttribute" )) a->flags = TRUE;
+            if (one_of( attr, L"Optional|OptionalAttribute" )) a->optional = TRUE;
         } while (cs_punct( cs, ',' ));
         cs_expect( cs, ']' );
         if (cs->failed) return;
@@ -502,57 +520,9 @@ static BOOL make_param( struct csharp *cs, const WCHAR *scope, struct native_par
         if (p->kind == NK_BOOL && one_of( marshal, L"U1|I1" )) p->kind = NK_BOOL1;
         else if (one_of( marshal, L"LPWStr|LPTStr" )) p->wide = TRUE;
         else if (same( marshal, L"LPStr" )) p->wide = FALSE;
+        else if (same( marshal, L"BStr" ) && p->kind == NK_STRING && !array) p->wide = p->bstr = TRUE;
     }
     return TRUE;
-}
-
-/* [attributes] modifiers type name(parameters); -- an extern method, or NULL */
-static struct native_method *cs_method( struct csharp *cs, const WCHAR *scope, const struct attributes *a )
-{
-    struct native_method *m = xalloc( sizeof(*m) );
-    BOOL array;
-    WCHAR *type;
-
-    memset( m, 0, sizeof(*m) );
-    if (cs->failed || !a->dll_import || !a->dll) return NULL;
-    m->dll = a->dll;
-    m->entry = a->entry;
-    m->exact = a->exact;
-    m->set_last_error = a->set_last_error;
-    m->unicode = a->charset && one_of( a->charset, L"Unicode|Auto" );
-    m->cdecl_call = a->convention && same( a->convention, L"Cdecl" );
-    if (a->convention && !one_of( a->convention, L"Cdecl|StdCall|Winapi" )) return NULL;
-    if (!(type = cs_name( cs, TRUE ))) return NULL;
-    array = cs_punct( cs, '[' ) && cs_punct( cs, ']' );
-    if (!make_param( cs, scope, &m->ret, type, array, a->return_marshal, m->unicode ) || array ||
-        m->ret.kind == NK_BUILDER || m->ret.kind == NK_STRUCT)
-        return NULL;
-    if (!(m->name = cs_name( cs, FALSE )) || !cs_punct( cs, '(' )) return NULL;
-    if (!cs_punct( cs, ')' ))
-    {
-        do
-        {
-            struct attributes pa = { 0 };
-            struct native_param *p;
-            BOOL by_ref = FALSE;
-
-            if (m->count == MAX_NATIVE_PARAMS) return NULL;
-            p = &m->params[m->count++];
-            cs_attributes( cs, &pa );
-            if (cs_keyword( cs, L"ref" ) || cs_keyword( cs, L"out" )) by_ref = TRUE;
-            if (!(type = cs_name( cs, TRUE ))) return NULL;
-            array = FALSE;
-            if (cs_punct( cs, '[' )) { if (!cs_punct( cs, ']' )) return NULL; array = TRUE; }
-            if (!make_param( cs, scope, p, type, array, pa.marshal, m->unicode ) || p->kind == NK_VOID) return NULL;
-            if (by_ref && (array || p->kind == NK_STRING || p->kind == NK_BUILDER)) return NULL;
-            p->by_ref = by_ref;
-            if (!cs_name( cs, FALSE )) return NULL;
-            if (cs_punct( cs, '=' )) return NULL;  /* optional parameters */
-        } while (cs_punct( cs, ',' ));
-        if (!cs_punct( cs, ')' )) return NULL;
-    }
-    if (!cs_punct( cs, ';' ) || cs->failed) return NULL;
-    return m;
 }
 
 /* constant expressions: the values of enum members and of constants */
@@ -851,6 +821,91 @@ static struct value *constant_value( const struct native_param *type, const stru
     }
 }
 
+/* "= value" of an optional parameter: a constant of its type, null, default(T) or new T() (initial stays NULL for
+ * these two: the type's zero value); FALSE if the value doesn't go with the parameter's type */
+static BOOL cs_default( struct csharp *cs, struct native_type *in, struct native_param *p )
+{
+    BOOL reference = p->array || p->kind == NK_STRING || p->kind == NK_BUILDER;
+    struct constant c;
+
+    p->optional = DEFAULT_VALUE;
+    if (cs_keyword( cs, L"null" ))
+    {
+        p->initial = null;
+        return reference;
+    }
+    if (cs_keyword( cs, L"default" ))
+    {
+        if (!cs_punct( cs, '(' ) || !cs_name( cs, TRUE )) return FALSE;
+        if (cs_punct( cs, '[' ) && !cs_punct( cs, ']' )) return FALSE;
+        return cs_punct( cs, ')' );
+    }
+    if (cs_keyword( cs, L"new" ))
+    {
+        if (reference || !cs_name( cs, TRUE ) || !cs_punct( cs, '(' ) || !cs_punct( cs, ')' )) return FALSE;
+        return p->kind == NK_STRUCT || p->kind == NK_PTR || p->kind == NK_UPTR;
+    }
+    c = cs_expression( cs, in, 0 );
+    if (p->array || p->kind == NK_BUILDER) return FALSE;
+    return (p->initial = constant_value( p, &c )) != NULL;
+}
+
+/* [attributes] modifiers type name(parameters); -- an extern method of the type, or NULL */
+static struct native_method *cs_method( struct csharp *cs, struct native_type *t, const struct attributes *a )
+{
+    struct native_method *m = xalloc( sizeof(*m) );
+    const WCHAR *scope = t->name;
+    BOOL array, defaults = FALSE;
+    WCHAR *type;
+
+    memset( m, 0, sizeof(*m) );
+    if (cs->failed || !a->dll_import || !a->dll) return NULL;
+    m->dll = a->dll;
+    m->entry = a->entry;
+    m->exact = a->exact;
+    m->set_last_error = a->set_last_error;
+    m->unicode = a->charset && one_of( a->charset, L"Unicode|Auto" );
+    m->cdecl_call = a->convention && same( a->convention, L"Cdecl" );
+    if (a->convention && !one_of( a->convention, L"Cdecl|StdCall|Winapi" )) return NULL;
+    if (!(type = cs_name( cs, TRUE ))) return NULL;
+    array = cs_punct( cs, '[' ) && cs_punct( cs, ']' );
+    if (!make_param( cs, scope, &m->ret, type, array, a->return_marshal, m->unicode ) || array ||
+        m->ret.kind == NK_BUILDER || m->ret.bstr)
+        return NULL;
+    if (!(m->name = cs_name( cs, FALSE )) || !cs_punct( cs, '(' )) return NULL;
+    if (!cs_punct( cs, ')' ))
+    {
+        do
+        {
+            struct attributes pa = { 0 };
+            struct native_param *p;
+            BOOL by_ref = FALSE;
+
+            if (m->count == MAX_NATIVE_PARAMS) return NULL;
+            p = &m->params[m->count++];
+            cs_attributes( cs, &pa );
+            if (cs_keyword( cs, L"ref" ) || cs_keyword( cs, L"out" )) by_ref = TRUE;
+            if (!(type = cs_name( cs, TRUE ))) return NULL;
+            array = FALSE;
+            if (cs_punct( cs, '[' )) { if (!cs_punct( cs, ']' )) return NULL; array = TRUE; }
+            if (!make_param( cs, scope, p, type, array, pa.marshal, m->unicode ) || p->kind == NK_VOID) return NULL;
+            if (by_ref && (array || p->kind == NK_STRING || p->kind == NK_BUILDER)) return NULL;
+            p->by_ref = by_ref;
+            if (!cs_name( cs, FALSE )) return NULL;
+            if (cs_punct( cs, '=' ))
+            {
+                if (by_ref || !cs_default( cs, t, p )) return NULL;
+                defaults = TRUE;
+            }
+            else if (pa.optional) p->optional = DEFAULT_MISSING;
+            else if (defaults) return NULL;  /* parameters with default values come last */
+        } while (cs_punct( cs, ',' ));
+        if (!cs_punct( cs, ')' )) return NULL;
+    }
+    if (!cs_punct( cs, ';' ) || cs->failed) return NULL;
+    return m;
+}
+
 /* layouts */
 
 static unsigned int scalar_size( const struct native_param *p )
@@ -860,7 +915,7 @@ static unsigned int scalar_size( const struct native_param *p )
     case NK_BOOL1: case NK_I1: case NK_U1: return 1;
     case NK_I2: case NK_U2: return 2;
     case NK_BOOL: case NK_I4: case NK_U4: case NK_F4: return 4;
-    case NK_PTR: case NK_UPTR: return sizeof(void *);
+    case NK_PTR: case NK_UPTR: case NK_STRING: return sizeof(void *);
     case NK_CHAR: case NK_TSTR: return p->wide ? sizeof(WCHAR) : 1;
     case NK_STRUCT: return p->type->size;
     default: return 8;
@@ -870,6 +925,75 @@ static unsigned int scalar_size( const struct native_param *p )
 static unsigned int scalar_align( const struct native_param *p )
 {
     return p->kind == NK_STRUCT ? p->type->align : scalar_size( p );
+}
+
+static void add_field( struct native_type *t, const struct native_field *field )
+{
+    struct native_field *fields = xalloc( (t->field_count + 1) * sizeof(*fields) );
+
+    if (t->field_count) memcpy( fields, t->fields, t->field_count * sizeof(*fields) );
+    fields[t->field_count++] = *field;
+    t->fields = fields;
+}
+
+/* type name[count] [, name[count]]...; after "fixed": fixed-size buffers. Each is a field whose type is a struct the
+ * compiler makes, Outer+<name>e__FixedBuffer, with one field FixedElementField, the first element, and the size of all
+ * of them; the others are kept in it as a hidden array. */
+static BOOL fixed_buffers( struct csharp *cs, struct native_type *t, unsigned int *offset, unsigned int *end,
+                           unsigned int pack )
+{
+    struct native_param element = { 0 };
+    WCHAR *type, *name;
+
+    if (!(type = cs_name( cs, TRUE )) || !native_kind_of( type, &element ) ||
+        element.kind < NK_BOOL || element.kind > NK_CHAR || element.kind == NK_PTR || element.kind == NK_UPTR)
+        return FALSE;
+    if (element.kind == NK_BOOL) element.kind = NK_BOOL1;  /* a bool of a fixed buffer is one byte */
+    element.wide = element.kind == NK_CHAR;
+    do
+    {
+        struct native_type *buffer = xalloc( sizeof(*buffer) );
+        struct native_field field = { 0 };
+        struct constant count;
+        unsigned int size = scalar_size( &element ), align;
+
+        if (!(name = cs_name( cs, FALSE )) || !cs_punct( cs, '[' )) return FALSE;
+        count = cs_expression( cs, t, 0 );
+        if (count.failed || count.type != CT_INT || count.i <= 0 || count.i > 0x10000000 / size || !cs_punct( cs, ']' ))
+            return FALSE;
+        memset( buffer, 0, sizeof(*buffer) );
+        buffer->name = format( L"%s+<%s>e__FixedBuffer", t->name, name );
+        buffer->source = t->source;
+        buffer->kind = TYPE_STRUCT;
+        buffer->size = size * count.i;
+        buffer->align = size;
+        buffer->laid_out = TRUE;
+        field.name = xstrdup( L"FixedElementField" );
+        field.type = element;
+        add_field( buffer, &field );
+        if (count.i > 1)
+        {
+            field.name = xstrdup( L"<FixedElements>" );
+            field.hidden = field.is_array = TRUE;
+            field.count = count.i - 1;
+            field.offset = size;
+            add_field( buffer, &field );
+        }
+        buffer->next = cs->pending;
+        cs->pending = buffer;
+
+        memset( &field, 0, sizeof(field) );
+        field.name = name;
+        field.type.kind = NK_STRUCT;
+        field.type.type = buffer;
+        align = min( size, pack );
+        field.offset = *offset = (*offset + align - 1) & ~(align - 1);
+        *offset += buffer->size;
+        *end = max( *end, *offset );
+        t->align = max( t->align, align );
+        add_field( t, &field );
+    } while (cs_punct( cs, ',' ));
+    return cs_punct( cs, ';' );
 }
 
 /* modifiers type name [, name]...; -- the instance fields of a struct, with the layout its attributes ask for */
@@ -891,7 +1015,7 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
         struct attributes a = { 0 };
         struct native_field field = { 0 }, *fields;
         struct native_type *nested;
-        BOOL is_static = FALSE, is_const = FALSE, array;
+        BOOL is_static = FALSE, is_const = FALSE, is_fixed = FALSE, is_unsafe = t->unsafe_context, array;
         unsigned int size, align;
         WCHAR *type;
 
@@ -905,11 +1029,18 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
         {
             if (cs_keyword( cs, L"static" )) is_static = TRUE;
             else if (cs_keyword( cs, L"const" )) is_const = TRUE;
+            else if (cs_keyword( cs, L"fixed" )) is_fixed = TRUE;
+            else if (cs_unsafe( cs )) is_unsafe = TRUE;
             else if (!cs_keyword( cs, L"public" ) && !cs_keyword( cs, L"private" ) && !cs_keyword( cs, L"internal" ) &&
                      !cs_keyword( cs, L"readonly" ) && !cs_keyword( cs, L"new" ))
                 break;
         }
         if (cs->failed) break;
+        if (is_fixed)  /* fixed type name[count], ...; in an unsafe context */
+        {
+            if (!is_unsafe || is_static || is_const || explicit || !fixed_buffers( cs, t, &offset, &end, pack )) break;
+            continue;
+        }
         if (is_static || is_const)  /* cs_struct_constants() takes them */
         {
             while (*cs->p && *cs->p != ';' && *cs->p != '{' && *cs->p != '}')
@@ -931,11 +1062,17 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
             field.count = a.size_const;
             field.is_array = TRUE;
         }
-        else if (field.type.kind == NK_STRING)
+        else if (field.type.kind == NK_STRING && a.marshal && same( a.marshal, L"ByValTStr" ))
         {
-            if (!a.marshal || !same( a.marshal, L"ByValTStr" ) || !a.size_const) break;
+            if (!a.size_const) break;
             field.type.kind = NK_TSTR;
             field.count = a.size_const;
+        }
+        else if (field.type.kind == NK_STRING)  /* a pointer to the string, in the struct's character set */
+        {
+            if (a.marshal && !one_of( a.marshal, L"LPStr|LPWStr|LPTStr|BStr" )) break;
+            if (a.marshal) field.type.wide = !same( a.marshal, L"LPStr" );
+            field.type.bstr = a.marshal && same( a.marshal, L"BStr" );
         }
         else if (field.type.kind == NK_BOOL && a.marshal)
         {
@@ -1041,7 +1178,7 @@ static void cs_members( struct csharp *cs, struct native_type *t )
             else if (cs_keyword( cs, L"const" )) is_const = TRUE;
             else if (cs_keyword( cs, L"readonly" )) is_readonly = TRUE;
             else if (!cs_keyword( cs, L"public" ) && !cs_keyword( cs, L"private" ) && !cs_keyword( cs, L"internal" ) &&
-                     !cs_keyword( cs, L"protected" ) && !cs_keyword( cs, L"unsafe" ) && !cs_keyword( cs, L"new" ))
+                     !cs_keyword( cs, L"protected" ) && !cs_unsafe( cs ) && !cs_keyword( cs, L"new" ))
                 break;
         }
         if (cs->failed) return;
@@ -1054,7 +1191,7 @@ static void cs_members( struct csharp *cs, struct native_type *t )
             while (*cs->p && *cs->p != ';' && *cs->p != '{' && *cs->p != '}' && *cs->p != '(') cs->p++;
             cs_expect( cs, ';' );
         }
-        else if (is_extern && is_static && (m = cs_method( cs, t->name, &a )))
+        else if (is_extern && is_static && (m = cs_method( cs, t, &a )))
         {
             *last = m;
             last = &m->next;
@@ -1125,13 +1262,14 @@ static void cs_skip_block( struct csharp *cs, WCHAR open, WCHAR close )
 
 /* The declarations of a text: namespace X { ... }, class, struct and enum with what they hold, into cs->pending.
  * scope: the namespace's name, or that of the class or struct they are nested in. */
-static void cs_declarations( struct csharp *cs, const WCHAR *scope, BOOL in_type )
+static void cs_declarations( struct csharp *cs, const WCHAR *scope, BOOL in_type, BOOL unsafe_context )
 {
     for (;;)
     {
         struct attributes a = { 0 };
         struct native_type *t;
         const WCHAR *start;
+        BOOL is_unsafe;
         WCHAR *name;
 
         cs_skip( cs );
@@ -1148,17 +1286,23 @@ static void cs_declarations( struct csharp *cs, const WCHAR *scope, BOOL in_type
         if (!in_type && cs_keyword( cs, L"namespace" ))
         {
             if (!(name = cs_name( cs, TRUE )) || !cs_punct( cs, '{' )) { cs->failed = TRUE; return; }
-            cs_declarations( cs, scope ? format( L"%s.%s", scope, name ) : name, FALSE );
+            cs_declarations( cs, scope ? format( L"%s.%s", scope, name ) : name, FALSE, FALSE );
             cs_expect( cs, '}' );
             if (cs->failed) return;
             continue;
         }
         cs_attributes( cs, &a );
-        while (cs_keyword( cs, L"public" ) || cs_keyword( cs, L"internal" ) || cs_keyword( cs, L"private" ) ||
-               cs_keyword( cs, L"protected" ) || cs_keyword( cs, L"static" ) || cs_keyword( cs, L"sealed" ) ||
-               cs_keyword( cs, L"partial" ) || cs_keyword( cs, L"unsafe" ) || cs_keyword( cs, L"new" ) ||
-               (in_type && (cs_keyword( cs, L"extern" ) || cs_keyword( cs, L"const" ) || cs_keyword( cs, L"readonly" ))))
-            ;
+        is_unsafe = unsafe_context;
+        for (;;)
+        {
+            if (cs_unsafe( cs )) is_unsafe = TRUE;
+            else if (!cs_keyword( cs, L"public" ) && !cs_keyword( cs, L"internal" ) && !cs_keyword( cs, L"private" ) &&
+                     !cs_keyword( cs, L"protected" ) && !cs_keyword( cs, L"static" ) && !cs_keyword( cs, L"sealed" ) &&
+                     !cs_keyword( cs, L"partial" ) && !cs_keyword( cs, L"new" ) &&
+                     !(in_type && (cs_keyword( cs, L"extern" ) || cs_keyword( cs, L"const" ) ||
+                                   cs_keyword( cs, L"readonly" ) || cs_keyword( cs, L"fixed" ))))
+                break;
+        }
         if (cs->failed) return;
         t = xalloc( sizeof(*t) );
         memset( t, 0, sizeof(*t) );
@@ -1187,6 +1331,7 @@ static void cs_declarations( struct csharp *cs, const WCHAR *scope, BOOL in_type
         t->source = (WCHAR *)cs->source;
         t->attrs = a;
         t->enum_kind = NK_I4;
+        t->unsafe_context = is_unsafe;
         if (cs_punct( cs, ':' ))
         {
             /* an enum's number type; classes and structs that derive from something are beyond this shell */
@@ -1205,7 +1350,7 @@ static void cs_declarations( struct csharp *cs, const WCHAR *scope, BOOL in_type
         if (t->kind == TYPE_ENUM) cs_skip_block( cs, '{', '}' );
         else
         {
-            cs_declarations( cs, t->name, TRUE );
+            cs_declarations( cs, t->name, TRUE, is_unsafe );
             cs_expect( cs, '}' );
         }
         if (cs->failed) return;
@@ -1258,13 +1403,14 @@ static void DECLSPEC_NORETURN compile_failure(void)
 /* Add-Type -MemberDefinition / -TypeDefinition: the types it adds (for -PassThru). The same definition again adds
  * nothing; another one of a type that exists fails. */
 struct value *add_native_types( const WCHAR *members, const WCHAR *name, const WCHAR *namespace,
-                                const WCHAR *definition )
+                                const WCHAR *definition, BOOL allow_unsafe )
 {
     struct value *types = new_array();
     struct native_type *t, *next, *list = NULL;
     struct csharp cs = { 0 };
     unsigned int known = 0, count = 0;
 
+    cs.allow_unsafe = allow_unsafe;
     cs.source = members ? members : definition;
     cs.p = cs.source;
     if (members)
@@ -1280,7 +1426,7 @@ struct value *add_native_types( const WCHAR *members, const WCHAR *name, const W
         t->source = (WCHAR *)cs.source;
         t->body = cs.p;
         t->whole = TRUE;
-        cs_declarations( &cs, t->name, TRUE );
+        cs_declarations( &cs, t->name, TRUE, FALSE );
         cs_skip( &cs );
         if (*cs.p) cs.failed = TRUE;
         t->next = cs.pending;
@@ -1288,7 +1434,7 @@ struct value *add_native_types( const WCHAR *members, const WCHAR *name, const W
     }
     else
     {
-        cs_declarations( &cs, NULL, FALSE );
+        cs_declarations( &cs, NULL, FALSE, FALSE );
         cs_skip( &cs );
         if (*cs.p) cs.failed = TRUE;
     }
@@ -1321,7 +1467,7 @@ struct value *add_native_types( const WCHAR *members, const WCHAR *name, const W
         if (t->kind == TYPE_STRUCT && !layout_struct( &cs, t )) cs.failed = TRUE;
     for (t = cs.pending; t && !cs.failed; t = t->next)
     {
-        if (t->kind == TYPE_ENUM) continue;
+        if (t->kind == TYPE_ENUM || !t->body) continue;  /* no body: a fixed buffer's type */
         cs.p = t->body;
         cs_members( &cs, t );
         cs_skip( &cs );
@@ -1471,8 +1617,9 @@ static struct value *new_struct( struct native_type *t )
     for (i = 0; i < t->field_count; i++)
     {
         const struct native_field *f = &t->fields[i];
-        object_set( obj, f->name, f->is_array || f->type.kind == NK_TSTR ? null :
+        object_set( obj, f->name, f->is_array || f->type.kind == NK_TSTR || f->type.kind == NK_STRING ? null :
                     f->type.kind == NK_STRUCT ? new_struct( f->type.type ) : number_value( 0, 0, &f->type ) );
+        if (f->hidden) find_property( obj, f->name )->hidden = TRUE;
     }
     return obj;
 }
@@ -1510,7 +1657,7 @@ static const WCHAR *element_type_name( const struct native_param *p )
     switch (p->kind)
     {
     case NK_STRUCT: return p->type->name;
-    case NK_TSTR: return L"System.String";
+    case NK_TSTR: case NK_STRING: return L"System.String";
     case NK_BOOL: case NK_BOOL1: return L"System.Boolean";
     case NK_CHAR: return L"System.Char";
     case NK_PTR: return L"System.IntPtr";
@@ -1531,7 +1678,7 @@ static struct value *element_value( const struct native_param *p, struct value *
     struct value *r, *field;
     unsigned int i;
 
-    if (p->kind == NK_TSTR) return v->type == V_NULL ? null : new_string( to_string( v ) );
+    if (p->kind == NK_TSTR || p->kind == NK_STRING) return v->type == V_NULL ? null : new_string( to_string( v ) );
     if (p->kind != NK_STRUCT || p->enumeration) return convert_quietly( v, element_type_name( p ) );
     if (!(v = struct_value( p->type, v ))) return NULL;
     r = new_struct( p->type );
@@ -1630,6 +1777,12 @@ struct value *native_copy( struct value *v )
     return (copy = element_value( &param, v )) ? copy : v;
 }
 
+/* what reading a property of the object gives: a copy of a struct that is a field of a struct */
+struct value *native_copy_field( struct value *obj, struct value *v )
+{
+    return is_struct_value( obj, NULL ) ? native_copy( v ) : v;
+}
+
 /* [Type]$value for a struct: NULL if the type is none or the value doesn't convert */
 struct value *native_convert( const WCHAR *type, struct value *v )
 {
@@ -1653,19 +1806,117 @@ const WCHAR *native_base_type( const WCHAR *name )
     return t->kind == TYPE_ENUM ? L"System.Enum" : t->kind == TYPE_STRUCT ? L"System.ValueType" : L"System.Object";
 }
 
-static void struct_to_native( const struct native_type *t, struct value *obj, BYTE *buffer );
+/* the strings that marshalling a call's structs allocates, freed after the call */
+struct native_allocs
+{
+    struct { void *p; BOOL bstr; } *list;
+    unsigned int count, size;
+};
+
+/* a string as the pointer a struct's field holds: CoTaskMemAlloc() memory, or SysAllocString() for a BSTR; it goes
+ * into allocs when they are given (a call's), and stays otherwise (Marshal.StructureToPtr) */
+static void *native_string( const struct native_param *p, struct value *v, struct native_allocs *allocs )
+{
+    const WCHAR *s;
+    size_t len;
+    void *ret;
+
+    if (!v || v->type == V_NULL) return NULL;
+    s = to_string( v );
+    len = v->type == V_STRING ? v->len : wcslen( s );  /* all of it, with the nulls in it */
+    if (p->bstr) ret = SysAllocStringLen( s, len );
+    else if (p->wide)
+    {
+        if ((ret = CoTaskMemAlloc( (len + 1) * sizeof(WCHAR) )))
+        {
+            memcpy( ret, s, len * sizeof(WCHAR) );
+            ((WCHAR *)ret)[len] = 0;
+        }
+    }
+    else
+    {
+        int size = WideCharToMultiByte( CP_ACP, 0, s, len, NULL, 0, NULL, NULL );
+        if ((ret = CoTaskMemAlloc( size + 1 )))
+        {
+            WideCharToMultiByte( CP_ACP, 0, s, len, ret, size, NULL, NULL );
+            ((char *)ret)[size] = 0;
+        }
+    }
+    if (!ret)
+        throw_method( L"System.OutOfMemoryException",
+                      L"Insufficient memory to continue the execution of the program." );
+    if (allocs)
+    {
+        if (allocs->count == allocs->size)
+        {
+            void *list = xalloc_data( (allocs->size = allocs->size * 2 + 4) * sizeof(*allocs->list) );
+            if (allocs->count) memcpy( list, allocs->list, allocs->count * sizeof(*allocs->list) );
+            allocs->list = list;
+        }
+        allocs->list[allocs->count].p = ret;
+        allocs->list[allocs->count++].bstr = p->bstr;
+    }
+    return ret;
+}
+
+static void free_native_string( void *p, BOOL bstr )
+{
+    if (bstr) SysFreeString( p );
+    else CoTaskMemFree( p );
+}
+
+static void free_allocs( struct native_allocs *allocs )
+{
+    unsigned int i;
+    for (i = 0; i < allocs->count; i++) free_native_string( allocs->list[i].p, allocs->list[i].bstr );
+    allocs->count = 0;
+}
+
+/* Marshal.DestroyStructure(): frees the strings the struct's fields (and those of the structs in it) point to */
+static void destroy_native( const struct native_type *t, BYTE *buffer )
+{
+    unsigned int i, j;
+
+    for (i = 0; i < t->field_count; i++)
+    {
+        const struct native_field *f = &t->fields[i];
+        unsigned int size = scalar_size( &f->type );
+
+        for (j = 0; j < (f->is_array ? f->count : 1); j++)
+        {
+            BYTE *at = buffer + f->offset + j * size;
+            void *p;
+
+            if (f->type.kind == NK_STRUCT) destroy_native( f->type.type, at );
+            else if (f->type.kind == NK_STRING)
+            {
+                memcpy( &p, at, sizeof(p) );
+                if (p) free_native_string( p, f->type.bstr );
+            }
+        }
+    }
+}
+
+static void struct_to_native( const struct native_type *t, struct value *obj, BYTE *buffer,
+                              struct native_allocs *allocs );
 static struct value *struct_from_native( struct native_type *t, const BYTE *buffer );
 
 /* count: the characters a NK_TSTR has room for */
-static void element_to_native( const struct native_param *p, struct value *v, BYTE *dst, unsigned int count )
+static void element_to_native( const struct native_param *p, struct value *v, BYTE *dst, unsigned int count,
+                               struct native_allocs *allocs )
 {
     UINT64 bits;
+    void *ptr;
 
     if (!v || v->type == V_NULL) return;
     switch (p->kind)
     {
     case NK_STRUCT:
-        if (is_struct_value( v, p->type )) struct_to_native( p->type, v, dst );
+        if (is_struct_value( v, p->type )) struct_to_native( p->type, v, dst, allocs );
+        return;
+    case NK_STRING:
+        ptr = native_string( p, v, allocs );
+        memcpy( dst, &ptr, sizeof(ptr) );
         return;
     case NK_TSTR:
     {
@@ -1699,12 +1950,27 @@ static void element_to_native( const struct native_param *p, struct value *v, BY
     memcpy( dst, &bits, scalar_size( p ) );
 }
 
+static void check_memory( LONGLONG address, LONGLONG size, BOOL write );
+
 static struct value *element_from_native( const struct native_param *p, const BYTE *src, unsigned int count )
 {
     UINT64 bits = 0;
     double d;
 
     if (p->kind == NK_STRUCT) return struct_from_native( p->type, src );
+    if (p->kind == NK_STRING)  /* a pointer to the string */
+    {
+        const void *ptr;
+        memcpy( &ptr, src, sizeof(ptr) );
+        if (!ptr) return null;
+        /* a pointer to no string (an atom, say) is the AccessViolationException .NET's marshaller meets */
+        if (p->bstr ? IsBadReadPtr( (const BYTE *)ptr - sizeof(DWORD), sizeof(DWORD) ) :
+            p->wide ? IsBadStringPtrW( ptr, INT_MAX ) : IsBadStringPtrA( ptr, INT_MAX ))
+            check_memory( 0, 1, FALSE );
+        if (p->bstr) return new_string_len( ptr, SysStringLen( (BSTR)ptr ) );
+        if (p->wide) return new_string( ptr );
+        return new_string( bytes_to_text( ptr, strlen( ptr ), CP_ACP ) );
+    }
     if (p->kind == NK_TSTR)
     {
         unsigned int len = 0;
@@ -1722,7 +1988,8 @@ static struct value *element_from_native( const struct native_param *p, const BY
     return number_value( bits, d, p );
 }
 
-static void struct_to_native( const struct native_type *t, struct value *obj, BYTE *buffer )
+static void struct_to_native( const struct native_type *t, struct value *obj, BYTE *buffer,
+                              struct native_allocs *allocs )
 {
     unsigned int i, j;
 
@@ -1733,10 +2000,10 @@ static void struct_to_native( const struct native_type *t, struct value *obj, BY
         unsigned int size = scalar_size( &f->type );
 
         if (!v) continue;
-        if (!f->is_array) element_to_native( &f->type, v, buffer + f->offset, f->count );
+        if (!f->is_array) element_to_native( &f->type, v, buffer + f->offset, f->count, allocs );
         else
             for (j = 0; j < f->count && j < list_count( v ); j++)
-                element_to_native( &f->type, list_item( v, j ), buffer + f->offset + j * size, 0 );
+                element_to_native( &f->type, list_item( v, j ), buffer + f->offset + j * size, 0, allocs );
     }
 }
 
@@ -1784,7 +2051,8 @@ static void *string_argument( struct value *v, BOOL wide )
     return ansi;
 }
 
-static void marshal_in( const struct native_param *p, struct value *arg, struct marshalled *out )
+static void marshal_in( const struct native_param *p, struct value *arg, struct marshalled *out,
+                        struct native_allocs *allocs )
 {
     memset( out, 0, sizeof(*out) );
     if (p->enumeration && !p->array && arg->type != V_NULL &&
@@ -1799,7 +2067,8 @@ static void marshal_in( const struct native_param *p, struct value *arg, struct 
         {
             out->buffer = xalloc_data( p->type->size );
             memset( out->buffer, 0, p->type->size );
-            if (value && (value = struct_value( p->type, value ))) struct_to_native( p->type, value, out->buffer );
+            if (value && (value = struct_value( p->type, value )))
+                struct_to_native( p->type, value, out->buffer, allocs );
             return;
         }
         if (p->enumeration && value && value->type != V_NULL) value = convert_to( value, p->enumeration->name );
@@ -1815,7 +2084,7 @@ static void marshal_in( const struct native_param *p, struct value *arg, struct 
         if (arg->type == V_NULL) return;
         buffer = out->buffer = xalloc_data( count * size + 1 );
         memset( buffer, 0, count * size + 1 );
-        for (i = 0; i < count; i++) element_to_native( p, item( arg, i ), buffer + i * size, 0 );
+        for (i = 0; i < count; i++) element_to_native( p, item( arg, i ), buffer + i * size, 0, allocs );
         return;
     }
     if (p->kind == NK_STRUCT)
@@ -1825,13 +2094,13 @@ static void marshal_in( const struct native_param *p, struct value *arg, struct 
         if (!value) throw_convert( arg, p->type->name, NULL );
         out->buffer = xalloc_data( p->type->size + sizeof(UINT64) );
         memset( out->buffer, 0, p->type->size + sizeof(UINT64) );
-        struct_to_native( p->type, value, out->buffer );
+        struct_to_native( p->type, value, out->buffer, allocs );
         return;
     }
     switch (p->kind)
     {
     case NK_STRING:
-        out->buffer = string_argument( arg, p->wide );
+        out->buffer = p->bstr ? native_string( p, arg, allocs ) : string_argument( arg, p->wide );
         break;
     case NK_BUILDER:
     {
@@ -1908,9 +2177,11 @@ static void marshal_out( const struct native_param *p, struct value *arg, struct
 static struct value *native_call( struct native_method *m, struct value **args )
 {
     struct marshalled marshalled[MAX_NATIVE_PARAMS];
+    struct native_allocs allocs = { NULL };
     slot_t *slots;
-    unsigned int i, count = 4;
+    unsigned int i, count = 5;
     FARPROC proc = find_entry( m );
+    BYTE *result = NULL;
     double fret = 0;
     UINT64 ret;
 
@@ -1921,12 +2192,21 @@ static struct value *native_call( struct native_method *m, struct value **args )
     slots = xalloc_data( count * sizeof(*slots) );
     memset( slots, 0, count * sizeof(*slots) );
     count = 0;
+    if (m->ret.kind == NK_STRUCT)
+    {
+        /* a struct of 1, 2, 4 or 8 bytes comes back in the registers, any other in memory the caller passes a pointer
+         * to as the first argument */
+        size_t size = m->ret.type->size;
+        result = xalloc_data( size + sizeof(UINT64) );
+        memset( result, 0, size + sizeof(UINT64) );
+        if (size != 1 && size != 2 && size != 4 && size != 8) slots[count++] = (slot_t)(UINT_PTR)result;
+    }
     for (i = 0; i < m->count; i++)
     {
         const struct native_param *p = &m->params[i];
         UINT64 bits;
 
-        marshal_in( p, args[i], &marshalled[i] );
+        marshal_in( p, args[i], &marshalled[i], &allocs );
         if (p->by_ref && p->kind != NK_STRUCT) bits = (UINT_PTR)&marshalled[i].bits;
         else if (p->by_ref || p->array || p->kind == NK_STRING || p->kind == NK_BUILDER)
             bits = (UINT_PTR)marshalled[i].buffer;
@@ -1961,7 +2241,14 @@ static struct value *native_call( struct native_method *m, struct value **args )
     if (m->set_last_error) last_win32_error = GetLastError();
 
     for (i = 0; i < m->count; i++) marshal_out( &m->params[i], args[i], &marshalled[i] );
+    free_allocs( &allocs );
 
+    if (m->ret.kind == NK_STRUCT)
+    {
+        size_t size = m->ret.type->size;
+        if (size == 1 || size == 2 || size == 4 || size == 8) memcpy( result, &ret, size );
+        return struct_from_native( m->ret.type, result );
+    }
     if (m->ret.kind == NK_STRING)
     {
         if (!ret) return null;
@@ -1976,17 +2263,77 @@ static struct value *native_call( struct native_method *m, struct value **args )
     return number_value( ret, fret, &m->ret );
 }
 
-/* [Type]::Method( args ): NULL if the type has no method of that name */
+/* the .NET name of a parameter's type; as MethodInfo.ToString() writes it (method): primitive types without their
+ * namespace, " ByRef" for ref and out */
+static const WCHAR *clr_type_name( const struct native_param *p, BOOL method )
+{
+    const WCHAR *name;
+
+    switch (p->kind)
+    {
+    case NK_VOID: name = L"System.Void"; break;
+    case NK_STRING: name = L"System.String"; break;
+    case NK_BUILDER: name = L"System.Text.StringBuilder"; break;
+    default: name = element_type_name( p ); break;
+    }
+    if (method && !p->enumeration && p->kind != NK_STRUCT && p->kind != NK_STRING && p->kind != NK_BUILDER)
+        name = short_type( name );
+    return format( L"%s%s%s", name, p->array ? L"[]" : L"", !p->by_ref ? L"" : method ? L" ByRef" : L"&" );
+}
+
+/* the arguments of a call that leaves out optional parameters: their default values, the type's zero value for
+ * default(T) and new T(); a parameter that is only [Optional] has no value to take, and the call fails as the
+ * expression PowerShell's binder makes of it does */
+static struct value **fill_optional( struct native_method *m, struct value **args, unsigned int argc )
+{
+    struct value **all = xalloc( m->count * sizeof(*all) );
+    unsigned int i;
+
+    memcpy( all, args, argc * sizeof(*all) );
+    for (i = argc; i < m->count; i++)
+    {
+        const struct native_param *p = &m->params[i];
+
+        if (p->optional == DEFAULT_MISSING)
+        {
+            struct text t = { NULL };
+            unsigned int j;
+
+            text_add( &t, format( L"%s %s(", clr_type_name( &m->ret, TRUE ), m->name ) );
+            for (j = 0; j < m->count; j++)
+                text_add( &t, format( j ? L", %s" : L"%s", clr_type_name( &m->params[j], TRUE ) ) );
+            text_char( &t, ')' );
+            throw_error( L"System.ArgumentException", L"NotSpecified", L"System.ArgumentException", null,
+                         L"Expression of type 'System.Reflection.Missing' cannot be used for parameter of type '%s' of "
+                         L"method '%s'", clr_type_name( p, FALSE ), text_get( &t ) );
+        }
+        if (p->initial) all[i] = p->initial;
+        else if (p->kind == NK_STRUCT) all[i] = new_struct( p->type );
+        else if (p->array || p->kind == NK_STRING || p->kind == NK_BUILDER) all[i] = null;
+        else all[i] = number_value( 0, 0, p );
+    }
+    return all;
+}
+
+/* [Type]::Method( args ): NULL if the type has no method of that name. A method with as many parameters as there
+ * are arguments is called, or else one whose parameters after the arguments are optional. */
 struct value *native_static_call( struct native_type *t, const WCHAR *name, struct value **args, unsigned int argc )
 {
     struct native_method *m;
     BOOL named = FALSE;
+    unsigned int i;
 
     for (m = t->methods; m; m = m->next)
     {
         if (!same( m->name, name )) continue;
         named = TRUE;
         if (m->count == argc) return native_call( m, args );
+    }
+    for (m = t->methods; m; m = m->next)
+    {
+        if (!same( m->name, name ) || m->count < argc) continue;
+        for (i = argc; i < m->count; i++) if (m->params[i].optional == DEFAULT_NONE) break;
+        if (i == m->count) return native_call( m, fill_optional( m, args, argc ) );
     }
     if (named)
         throw_error( L"System.Management.Automation.MethodException", L"NotSpecified", L"MethodCountCouldNotFindBest",
@@ -2178,8 +2525,21 @@ struct value *marshal_call( const WCHAR *name, struct value **args, unsigned int
             throw_method( L"System.ArgumentException", L"The specified structure must be blittable or have layout "
                           L"information.\r\nParameter name: structure" );
         check_memory( to_int( args[1] ), t->size, TRUE );
+        /* fDeleteOld: the strings of the struct that is there are freed first; the new ones stay with the memory */
+        if (to_bool( args[2] )) destroy_native( t, (BYTE *)(INT_PTR)to_int( args[1] ) );
         memset( (void *)(INT_PTR)to_int( args[1] ), 0, t->size );
-        struct_to_native( t, args[0], (BYTE *)(INT_PTR)to_int( args[1] ) );
+        struct_to_native( t, args[0], (BYTE *)(INT_PTR)to_int( args[1] ), NULL );
+        return &empty_value;
+    }
+    if (same( name, L"DestroyStructure" ) && argc == 2 && args[1]->type == V_TYPE)
+    {
+        struct native_type *t = find_native_type( args[1]->s );
+
+        if (!t || t->kind != TYPE_STRUCT)
+            throw_method( L"System.ArgumentException", L"The specified structure must be blittable or have layout "
+                          L"information.\r\nParameter name: structuretype" );
+        check_memory( to_int( args[0] ), t->size, TRUE );
+        destroy_native( t, (BYTE *)(INT_PTR)to_int( args[0] ) );
         return &empty_value;
     }
     if (same( name, L"OffsetOf" ) && argc == 2 && args[0]->type == V_TYPE)

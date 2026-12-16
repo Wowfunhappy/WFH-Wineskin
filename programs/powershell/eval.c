@@ -511,6 +511,8 @@ const WCHAR *resolve_type( const WCHAR *name )
 /* comparisons */
 
 /* the order of two scalars after converting the right one to the type of the left one; FALSE if that is impossible */
+static struct value *pointer_number( struct value *p, struct value *other, BOOL quiet );
+
 BOOL compare_scalars( struct value *a, struct value *b, BOOL case_sensitive, BOOL equality, int *order )
 {
     if (a->type == V_NULL || b->type == V_NULL)
@@ -537,8 +539,10 @@ BOOL compare_scalars( struct value *a, struct value *b, BOOL case_sensitive, BOO
         /* fall through */
     case V_DOUBLE:
     {
-        struct value *n = as_number( b );
-        if (!n) { if (equality) return FALSE; to_number( b ); }
+        /* a pointer without a conversion to the number's type compares with nothing here; the operators raise that
+         * error (compare_with()) */
+        struct value *n = is_pointer( b ) ? pointer_number( b, a, TRUE ) : as_number( b );
+        if (!n) { if (equality || is_pointer( b )) return FALSE; to_number( b ); }
         if (a->type == V_INT && n->type == V_INT) *order = a->i < n->i ? -1 : a->i > n->i;
         else
         {
@@ -579,8 +583,19 @@ BOOL compare_scalars( struct value *a, struct value *b, BOOL case_sensitive, BOO
         }
         if (one_of( a->class_name, L"System.Guid|System.Uri" ) || b->type == V_STRING) break;
         if (!equality)
+        {
+            /* an object that is not IComparable is ordered only when it Equals() the other one */
+            if (a == b || (b->type == V_OBJECT && a->obj == b->obj) ||
+                (is_pointer( a ) && is_pointer( b ) && same( a->class_name, b->class_name ) &&
+                 a->obj->num == b->obj->num) ||
+                (native_compare( a, b, order ) && !*order))
+            {
+                *order = 0;
+                return TRUE;
+            }
             throw_error( runtime_exception, L"InvalidOperation", L"NotIcomparable", a,
                          L"Cannot compare \"%s\" because it is not IComparable.", to_string( a ) );
+        }
         /* fall through */
     case V_BLOCK: case V_HASH: case V_COM: case V_ARRAY:
         *order = !(a == b || (a->type == V_OBJECT && b->type == V_OBJECT && a->obj == b->obj));
@@ -617,6 +632,10 @@ static void set_matches( const struct regex *re, const WCHAR *text, const int *r
 static BOOL compare_with( enum op op, struct value *a, struct value *b, BOOL cs, BOOL set )
 {
     int order;
+
+    /* a number compared with a pointer: the pointer is cast to the number's type, or the binder's error is raised */
+    if (op >= OP_EQ && op <= OP_LE && is_pointer( b ) && (a->type == V_INT || a->type == V_DOUBLE))
+        pointer_number( b, a, FALSE );
 
     switch (op)
     {
@@ -771,10 +790,64 @@ static void DECLSPEC_NORETURN throw_operator( struct value *a, const WCHAR *name
                  L"Method invocation failed because [%s] does not contain a method named '%s'.", type_name( a ), name );
 }
 
+/* An operator that has no numeric meaning for a pointer on its left (ParserOps.ImplicitOp): the operator method of
+ * the right operand's type, which none has here, or an operation that is not defined when that is a primitive too */
+static void DECLSPEC_NORETURN throw_pointer_operator( struct value *a, struct value *b, const WCHAR *method,
+                                                      const WCHAR *op )
+{
+    if (b->type != V_NULL && b->type != V_BOOL && b->type != V_CHAR && b->type != V_INT && b->type != V_DOUBLE &&
+        !is_pointer( b ))
+        throw_operator( b, method );
+    if (b->type == V_DOUBLE && b->kind == F_DECIMAL) throw_operator( b, method );
+    throw_error( runtime_exception, L"InvalidOperation", L"NotADefinedOperationForType", null,
+                 L"The operation '[%s] %s [%s]' is not defined.", type_name( a ), op,
+                 b->type == V_NULL ? L"$null" : type_name( b ) );
+}
+
+/* An IntPtr or UIntPtr as an operand of a numeric operation. PowerShell's binder takes it as a primitive type whose
+ * type code (Object) is below every number's, so the operation is done in the type of the other operand (Int32 when
+ * that is smaller or another pointer), and the pointer is cast to that type through .NET's conversion operators:
+ * IntPtr has them to Int32 and Int64, UIntPtr to UInt32 and UInt64; a 64-bit value that doesn't fit in 32 bits is
+ * an OverflowException. */
+static struct value *pointer_number( struct value *p, struct value *other, BOOL quiet )
+{
+    BOOL is_unsigned = same( p->class_name, L"System.UIntPtr" );
+    struct value *n = is_pointer( other ) ? NULL : as_number( other );
+    enum int_kind kind = I_INT32;
+    LONGLONG i = p->obj->num;
+
+    if (quiet)  /* NULL where the cast fails */
+    {
+        if (n && n->type == V_INT && !n->enumeration &&
+            (n->kind == I_UINT32 || n->kind == I_INT64 || n->kind == I_UINT64))
+            kind = n->kind;
+        if ((n && n->type == V_DOUBLE) ||
+            (is_unsigned ? kind != I_UINT32 && kind != I_UINT64 : kind != I_INT32 && kind != I_INT64) ||
+            (kind == I_INT32 && i != (int)i) || (kind == I_UINT32 && (ULONGLONG)i > 0xffffffff))
+            return NULL;
+        return new_number( i, kind );
+    }
+    if (n && n->type == V_DOUBLE)
+        throw_error( L"System.InvalidOperationException", L"NotSpecified", L"System.InvalidOperationException", null,
+                     L"No coercion operator is defined between types '%s' and '%s'.", p->class_name,
+                     float_types[n->kind] );
+    if (n && n->type == V_INT && !n->enumeration && (n->kind == I_UINT32 || n->kind == I_INT64 || n->kind == I_UINT64))
+        kind = n->kind;
+    if (is_unsigned ? kind != I_UINT32 && kind != I_UINT64 : kind != I_INT32 && kind != I_INT64)
+        throw_error( L"System.InvalidOperationException", L"NotSpecified", L"System.InvalidOperationException", null,
+                     L"No coercion operator is defined between types '%s' and '%s'.", p->class_name, int_types[kind] );
+    if ((kind == I_INT32 && i != (int)i) || (kind == I_UINT32 && (ULONGLONG)i > 0xffffffff))
+        raise_statement_error( new_error( new_exception( L"System.OverflowException",
+                                                         L"Arithmetic operation resulted in an overflow.", NULL ),
+                                          L"NotSpecified", L"System.OverflowException", null ) );
+    return new_number( i, kind );
+}
+
 struct value *arithmetic( enum op op, struct value *a, struct value *b )
 {
     static const WCHAR *const names[] = { L"op_Addition", L"op_Subtraction", L"op_Multiply", L"op_Division",
                                           L"op_Modulus" };
+    static const WCHAR *const symbols[] = { L"+", L"-", L"*", L"/", L"%" };
     struct value *x, *y, *r;
     unsigned int i;
 
@@ -841,18 +914,23 @@ struct value *arithmetic( enum op op, struct value *a, struct value *b )
         }
         if (a->type == V_NULL) return null;
     }
-    if (is_pointer( a ) && (op == OP_ADD || op == OP_SUB))  /* IntPtr.op_Addition( IntPtr, int ) and op_Subtraction */
+    if (is_pointer( a ))  /* a number, see pointer_number(); * is no numeric operation for it */
     {
-        LONGLONG offset = convert_int( b, I_INT32 )->i;
-        return new_pointer( op == OP_ADD ? a->obj->num + offset : a->obj->num - offset,
-                            same( a->class_name, L"System.UIntPtr" ) );
+        if (op == OP_MUL ||
+            (b->type != V_NULL && b->type != V_BOOL && b->type != V_CHAR && b->type != V_INT && b->type != V_DOUBLE &&
+             b->type != V_STRING && !is_pointer( b )))
+            throw_pointer_operator( a, b, names[op - OP_ADD], symbols[op - OP_ADD] );
+        x = pointer_number( a, b, FALSE );
+        y = is_pointer( b ) ? pointer_number( b, a, FALSE ) : to_number( b );
     }
-    if (a->type == V_ARRAY || a->type == V_HASH || a->type == V_OBJECT || a->type == V_BLOCK || a->type == V_TYPE ||
-        a->type == V_DATE || a->type == V_SPAN || a->type == V_COM)
-        throw_operator( a, names[op - OP_ADD] );
-
-    x = to_number( a );
-    y = to_number( b );
+    else
+    {
+        if (a->type == V_ARRAY || a->type == V_HASH || a->type == V_OBJECT || a->type == V_BLOCK || a->type == V_TYPE ||
+            a->type == V_DATE || a->type == V_SPAN || a->type == V_COM)
+            throw_operator( a, names[op - OP_ADD] );
+        x = to_number( a );
+        y = is_pointer( b ) ? pointer_number( b, a, FALSE ) : to_number( b );
+    }
     if (x->type == V_INT && y->type == V_INT)
     {
         LONGLONG result;
@@ -929,15 +1007,23 @@ struct value *eval_binary( struct node *n )
     case OP_XOR: return new_bool( to_bool( a ) != to_bool( b ) );
     case OP_BAND: case OP_BOR: case OP_BXOR:
     {
-        struct value *x = to_number( a ), *y = to_number( b );
+        struct value *x = is_pointer( a ) ? pointer_number( a, b, FALSE ) : to_number( a ),
+                     *y = is_pointer( b ) ? pointer_number( b, a, FALSE ) : to_number( b );
         LONGLONG p = to_int( x ), q = to_int( y ), result = n->op == OP_BAND ? p & q : n->op == OP_BOR ? p | q : p ^ q;
         if (x->type == V_INT && x->enumeration) return new_enum( x->enumeration, result );
         return number_result( result, x->kind, y->kind );
     }
     case OP_SHL: case OP_SHR:
     {
-        struct value *x = to_number( a );
-        LONGLONG p = to_int( x ), shift = to_int( b );
+        struct value *x;
+        LONGLONG p, shift;
+        if (is_pointer( a ))
+            throw_pointer_operator( a, b->type == V_STRING ? to_number( b ) : b,
+                                    n->op == OP_SHL ? L"op_LeftShift" : L"op_RightShift",
+                                    n->op == OP_SHL ? L"-shl" : L"-shr" );
+        x = to_number( a );
+        p = to_int( x );
+        shift = is_pointer( b ) ? pointer_number( b, new_int( 0 ), FALSE )->i : to_int( b );
         if (x->kind == I_INT64) return new_number( n->op == OP_SHL ? p << (shift & 63) : p >> (shift & 63), I_INT64 );
         return new_int( n->op == OP_SHL ? (int)((unsigned int)p << (shift & 31)) : (int)p >> (shift & 31) );
     }
@@ -1051,7 +1137,7 @@ struct value *ps_object( struct value *v )
     for (i = 0; i < names->count; i++)
     {
         struct value *prop = new_object( L"System.Management.Automation.PSNoteProperty" );
-        struct value *value = member_of( v, item( names, i )->s );
+        struct value *value = member_quietly( v, item( names, i )->s );
         object_set( prop, L"MemberType", new_string( v->type == V_OBJECT && !v->obj->class ? L"NoteProperty" :
                                                      L"Property" ) );
         object_set( prop, L"IsSettable", new_bool( TRUE ) );
@@ -1157,7 +1243,8 @@ struct value *get_member( struct value *obj, const WCHAR *name )
     case V_OBJECT:
         if ((prop = find_property( obj, name )))
         {
-            if (prop->kind == P_NOTE) return prop->value;
+            /* a struct's field that is a struct gives a copy, as a .NET field of a value type does */
+            if (prop->kind == P_NOTE) return native_copy_field( obj, prop->value );
             if (prop->kind == P_GETTER)
             {
                 struct value *block = new_block( prop->value->block );
@@ -1191,6 +1278,38 @@ struct value *get_member( struct value *obj, const WCHAR *name )
 struct value *member_of( struct value *obj, const WCHAR *name )
 {
     struct value *v = get_member( obj, name );
+    return v ? v : null;
+}
+
+struct member_read { struct value *obj, *result; const WCHAR *name; };
+
+static void read_member( void *arg )
+{
+    struct member_read *read = arg;
+    read->result = get_member( read->obj, read->name );
+}
+
+/* a member as what lists all of an object's properties reads it (formatting, Select-Object, CSV, CLIXML, JSON,
+ * .PSObject): a property whose getter fails is $null there, without an error; NULL if there is no such member */
+struct value *get_member_quietly( struct value *obj, const WCHAR *name )
+{
+    struct member_read read = { obj, NULL, name };
+    unsigned int errors = error_history->count;
+    enum flow flow;
+
+    if ((flow = protect( read_member, &read )) == FLOW_NONE) return read.result;
+    if (flow != FLOW_ERROR) raise_flow( flow );
+    if (error_history->count > errors)
+    {
+        error_history->count--;
+        memmove( error_history->items, error_history->items + 1, error_history->count * sizeof(*error_history->items) );
+    }
+    return null;
+}
+
+struct value *member_quietly( struct value *obj, const WCHAR *name )
+{
+    struct value *v = get_member_quietly( obj, name );
     return v ? v : null;
 }
 
@@ -1246,7 +1365,8 @@ struct value *get_index( struct value *obj, struct value *index )
         }
         at = to_int( index );
         if (at < 0) at += obj->count;
-        if (at >= 0 && at < obj->count) return item( obj, at );
+        if (at >= 0 && at < obj->count)  /* an element of an array of structs is a copy */
+            return obj->class_name && !obj->list ? native_copy( item( obj, at ) ) : item( obj, at );
         if (obj->list && (at < 0 || at >= obj->count)) return null;
         return &empty_value;
     }
@@ -1342,6 +1462,19 @@ void set_member( struct value *obj, const WCHAR *name, struct value *value )
                  name );
 }
 
+/* a method call's object, name and arguments, evaluated once */
+struct call_site
+{
+    struct node *node;
+    struct value *obj, **args;
+    WCHAR *name;
+    unsigned int argc;
+};
+
+static void eval_call_site( struct node *n, struct call_site *s );
+static struct value *invoke_call_site( struct call_site *s );
+static void assign_call_site( struct call_site *s, struct value *value );
+
 static void assign( struct node *target, struct value *value )
 {
     unsigned int i;
@@ -1378,6 +1511,13 @@ static void assign( struct node *target, struct value *value )
         }
         set_member( eval( target->kids[0] ), member_name( target ), value );
         return;
+    case N_CALL:
+    {
+        struct call_site s;
+        eval_call_site( target, &s );
+        assign_call_site( &s, value );
+        return;
+    }
     case N_INDEX:
     {
         struct value *obj = eval( target->kids[0] ), *index = eval( target->kids[1] );
@@ -1391,7 +1531,8 @@ static void assign( struct node *target, struct value *value )
                              null,
                              L"Index was outside the bounds of the array." );
             if (obj->bytes) { obj->bytes[at] = convert_int( value, I_BYTE )->i; return; }
-            obj->items[at] = obj->class_name && !obj->list ? convert_to( value, obj->class_name ) : value;
+            obj->items[at] = obj->class_name && !obj->list ? native_copy( convert_to( value, obj->class_name ) ) :
+                value;
             return;
         }
         if (obj->type == V_NULL)
@@ -1428,6 +1569,21 @@ static struct value *eval_assign( struct node *n )
     struct value *value = eval_statement( n->kids[1] );
 
     ctx.node = n;
+    if (n->kids[0]->type == N_CALL)  /* the object and the arguments are evaluated once, for += too */
+    {
+        struct call_site s;
+        eval_call_site( n->kids[0], &s );
+        if (n->name[0] != '=')
+        {
+            static const WCHAR letters[] = L"+-*/%";
+            struct value *old = invoke_call_site( &s );
+            if (old == &empty_value) old = null;
+            value = arithmetic( OP_ADD + (wcschr( letters, n->name[0] ) - letters), old, value );
+        }
+        else if (value == &empty_value) value = null;
+        assign_call_site( &s, value );
+        return value;
+    }
     if (n->name[0] != '=')
     {
         static const WCHAR letters[] = L"+-*/%";
@@ -1464,20 +1620,31 @@ static const struct script_type *base_call( struct node *target, struct value *o
     return NULL;
 }
 
-static struct value *eval_call( struct node *n )
+static void eval_call_site( struct node *n, struct call_site *s )
 {
-    struct value *obj = NULL, **args = xalloc( (n->count + 1) * sizeof(*args) ), *r;
-    unsigned int i, argc = n->count - 2;
-    const struct script_type *base = NULL;
-    WCHAR *name;
+    unsigned int i;
 
-    if (!(n->flag && n->kids[0]->type == N_TYPE)) obj = eval( n->kids[0] );
-    name = member_name( n );
-    for (i = 0; i < argc; i++)
+    s->node = n;
+    s->obj = NULL;
+    s->argc = n->count - 2;
+    s->args = xalloc( (n->count + 1) * sizeof(*s->args) );
+    if (!(n->flag && n->kids[0]->type == N_TYPE)) s->obj = eval( n->kids[0] );
+    s->name = member_name( n );
+    for (i = 0; i < s->argc; i++)
     {
-        args[i] = eval( n->kids[i + 2] );
-        if (args[i] == &empty_value) args[i] = null;
+        s->args[i] = eval( n->kids[i + 2] );
+        if (s->args[i] == &empty_value) s->args[i] = null;
     }
+}
+
+static struct value *invoke_call_site( struct call_site *s )
+{
+    struct node *n = s->node;
+    struct value *obj = s->obj, **args = s->args, *r;
+    unsigned int argc = s->argc;
+    const struct script_type *base = NULL;
+    WCHAR *name = s->name;
+
     method_name = name;
     method_argc = argc;
     if (n->flag)
@@ -1493,6 +1660,28 @@ static struct value *eval_call( struct node *n )
     }
     if (obj && (base = base_call( n->kids[0], obj )) && (r = script_method( obj, base, name, args, argc ))) return r;
     return call_method( obj, name, args, argc );
+}
+
+static struct value *eval_call( struct node *n )
+{
+    struct call_site s;
+    eval_call_site( n, &s );
+    return invoke_call_site( &s );
+}
+
+/* $obj.Name( args ) = value. A parameterized property (Item of a collection, a COM property with arguments) is set;
+ * as in PowerShell's binder, a method that is no such property is called with the arguments, and the value goes
+ * nowhere. */
+static void assign_call_site( struct call_site *s, struct value *value )
+{
+    if (s->node->flag || base_call( s->node->kids[0], s->obj ))
+    {
+        invoke_call_site( s );
+        return;
+    }
+    method_name = s->name;
+    method_argc = s->argc;
+    set_parameterized( s->obj, s->name, s->args, s->argc, value );
 }
 
 struct value *eval( struct node *n )
@@ -1536,18 +1725,29 @@ struct value *eval( struct node *n )
             }
             return r;
         }
+        /* + and - of a pointer add it to 0 and subtract it from 0, as for other values that aren't numbers */
+        if (is_pointer( v )) return arithmetic( n->name[0] == '+' ? OP_ADD : OP_SUB, new_int( 0 ), v );
         v = to_number( v );
         if (n->name[0] == '+') return v;
         if (v->type == V_DOUBLE) { struct value *r = new_double( -v->d ); r->kind = v->kind; return r; }
         return number_result( -v->i, v->kind, v->kind );
     case N_INCREMENT:
     {
-        struct value *old = eval( n->kids[0] );
+        struct call_site s;
+        struct value *old;
+        if (n->kids[0]->type == N_CALL)
+        {
+            eval_call_site( n->kids[0], &s );
+            old = invoke_call_site( &s );
+            if (old == &empty_value) old = null;
+        }
+        else old = eval( n->kids[0] );
         if (old->type != V_NULL && old->type != V_INT && old->type != V_DOUBLE)
             throw_error( runtime_exception, L"InvalidOperation", L"OperatorRequiresNumber", null,
                          L"The '%s' operator works only on numbers. The operand is a '%s'.", n->name, type_name( old ) );
         v = arithmetic( n->name[0] == '+' ? OP_ADD : OP_SUB, old->type == V_NULL ? new_int( 0 ) : old, new_int( 1 ) );
-        assign( n->kids[0], v );
+        if (n->kids[0]->type == N_CALL) assign_call_site( &s, v );
+        else assign( n->kids[0], v );
         return n->flag ? (old->type == V_NULL ? new_int( 0 ) : old) : v;
     }
     case N_BINARY: return eval_binary( n );
@@ -1827,7 +2027,7 @@ static enum flow exec_statement( struct node *n, struct sink *out )
         count = list_count( v );
         for (i = 0; i < count && i < list_count( v ); i++)
         {
-            set_variable( n->kids[0]->name, list_item( v, i ) );
+            set_variable( n->kids[0]->name, native_copy( list_item( v, i ) ) );  /* assigned, so a struct is a copy */
             if (!loop_body( n, n->kids[2], out, &flow )) break;
         }
         return flow;

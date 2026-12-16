@@ -42,8 +42,11 @@ void emit_all( struct sink *out, struct value *v )
     unsigned int i;
 
     v = enumerable( v );
-    if (v->type == V_ARRAY) for (i = 0; i < v->count; i++) out->write( out, item( v, i ) );
-    else if (v != &empty_value) out->write( out, v );
+    /* a struct goes down the pipeline as a copy, and so do the elements of an array of structs */
+    if (v->type == V_ARRAY)
+        for (i = 0; i < v->count; i++)
+            out->write( out, v->class_name && !v->list ? native_copy( item( v, i ) ) : item( v, i ) );
+    else if (v != &empty_value) out->write( out, native_copy( v ) );
 }
 
 /* the console streams */
@@ -345,6 +348,22 @@ void DECLSPEC_NORETURN throw_method( const WCHAR *exception, const WCHAR *fmt, .
     raise_statement_error( new_error( new_exception( L"System.Management.Automation.MethodInvocationException",
         format( L"Exception calling \"%s\" with \"%u\" argument(s): \"%s\"", method_name, method_argc, message ),
         new_exception( exception, message, NULL ) ), L"NotSpecified", short_type( exception ), null ) );
+}
+
+/* an exception of a property's getter or setter (set), as PowerShell wraps it */
+void DECLSPEC_NORETURN throw_property( BOOL set, const WCHAR *property, const WCHAR *exception, const WCHAR *fmt, ... )
+{
+    va_list args;
+    WCHAR *message;
+    va_start( args, fmt );
+    message = vformat( fmt, args );
+    va_end( args );
+    raise_statement_error( new_error( new_exception(
+        set ? L"System.Management.Automation.SetValueInvocationException" :
+              L"System.Management.Automation.GetValueInvocationException",
+        format( set ? L"Exception setting \"%s\": \"%s\"" : L"Exception getting \"%s\": \"%s\"", property, message ),
+        new_exception( exception, message, NULL ) ), L"NotSpecified",
+        set ? L"ExceptionWhenSetting" : L"ExceptionWhenGetting", null ) );
 }
 
 WCHAR *system_message( DWORD code )

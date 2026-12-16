@@ -83,9 +83,15 @@ WCHAR *format_cell( struct value *v )
     }
 }
 
+/* a cell's value; as in PowerShell's formatting, a property whose getter fails shows nothing */
+static struct value *cell_value( struct value *property, struct value *v )
+{
+    return property->type == V_STRING ? member_quietly( v, property->s ) : calculated_value( property, v );
+}
+
 static WCHAR *column_text( struct column *c, struct value *v )
 {
-    struct value *one = v->type == V_STRING ? null : calculated_value( c->property, v );
+    struct value *one = v->type == V_STRING ? null : cell_value( c->property, v );
     if (c->format)
     {
         if (wcschr( c->format, '{' ))
@@ -142,7 +148,7 @@ void add_columns( struct formatter *f, struct value *properties, struct value *f
                 if ((v = hash_get( c.property, L"FormatString" )) || (v = hash_get( c.property, L"Format" )))
                     c.format = to_string( v );
             }
-            sample = calculated_value( c.property, first );
+            sample = cell_value( c.property, first );
             if (!c.left && ((sample->type == V_INT && !sample->enumeration) || sample->type == V_DOUBLE)) c.right = TRUE;
             add_column( f, &c );
         }

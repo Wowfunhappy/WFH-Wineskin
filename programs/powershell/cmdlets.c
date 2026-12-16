@@ -155,13 +155,14 @@ static struct value *select_properties( struct call *c, struct value *v )
             {
                 WCHAR *name = item( names, j )->s;
                 if (wildcard_match( to_string( p ), name, FALSE ) && !(exclude && matches_any( exclude, name )))
-                    object_set( r, name, member_of( v, name ) );
+                    object_set( r, name, member_quietly( v, name ) );
             }
         }
         else
         {
             const WCHAR *name = calculated_name( p );
-            struct value *value = calculated_value( p, v ), *names = property_names( v );
+            struct value *value = p->type == V_HASH || p->type == V_BLOCK ? calculated_value( p, v ) :
+                                  member_quietly( v, to_string( p ) ), *names = property_names( v );
             for (j = 0; p->type != V_HASH && j < names->count; j++)
                 if (same( item( names, j )->s, name )) name = item( names, j )->s;
             if (!(exclude && matches_any( exclude, name ))) object_set( r, name, value == &empty_value ? null : value );
@@ -637,7 +638,7 @@ static void json_value( struct text *t, struct value *v, int column, int depth, 
             WCHAR *name = names ? item( names, i )->s : to_string( v->entries[i].key );
             json_string( t, name );
             text_add( t, compress ? L":" : L":  " );
-            one = names ? member_of( v, name ) : v->entries[i].value;
+            one = names ? member_quietly( v, name ) : v->entries[i].value;
             at += t->len - before;
         }
         json_value( t, one, at, depth - 1, compress );
@@ -1925,6 +1926,31 @@ static void cmd_import_module( struct call *c )
     }
 }
 
+/* the C# compiler's /unsafe in -CompilerParameters' CompilerOptions (a CompilerParameters object, or a hash table of
+ * its properties): unsafe code compiles only with it */
+static BOOL unsafe_option( struct value *parameters )
+{
+    struct value *options = !parameters ? NULL :
+                            parameters->type == V_HASH ? hash_get( parameters, L"CompilerOptions" ) :
+                            parameters->type == V_OBJECT ? object_get( parameters, L"CompilerOptions" ) : NULL;
+    const WCHAR *p, *start;
+    BOOL ret = FALSE;
+    WCHAR *token;
+
+    if (!options || options->type == V_NULL) return FALSE;
+    for (p = to_string( options ); *p;)
+    {
+        while (iswspace( *p )) p++;
+        start = p;
+        while (*p && !iswspace( *p )) p++;
+        if (p == start) break;
+        token = xstrndup( start, p - start );
+        if (one_of( token, L"/unsafe|-unsafe|/unsafe+|-unsafe+" )) ret = TRUE;
+        else if (one_of( token, L"/unsafe-|-unsafe-" )) ret = FALSE;
+    }
+    return ret;
+}
+
 static void cmd_add_type( struct call *c )
 {
     WCHAR *members = string_arg( c, L"MemberDefinition" ), *definition = string_arg( c, L"TypeDefinition" );
@@ -1953,7 +1979,8 @@ static void cmd_add_type( struct call *c )
         throw_error( L"System.InvalidOperationException", L"InvalidData", L"SOURCE_CODE_ERROR", null,
                      L"Cannot add type. Compilation errors occurred." );
     }
-    types = add_native_types( members, string_arg( c, L"Name" ), string_arg( c, L"Namespace" ), definition );
+    types = add_native_types( members, string_arg( c, L"Name" ), string_arg( c, L"Namespace" ), definition,
+                              unsafe_option( arg( c, L"CompilerParameters" ) ) );
     if (flag_arg( c, L"PassThru" )) for (i = 0; i < types->count; i++) emit( c, item( types, i ) );
 }
 
