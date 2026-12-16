@@ -2347,7 +2347,7 @@ static void test_reuseaddr(void)
         rc = listen(s1, 1);
         ok(!rc, "got error %d.\n", WSAGetLastError());
         rc = listen(s2, 1);
-        todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
+        ok(!rc, "got error %d.\n", WSAGetLastError());
         rc = connect(s3, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
@@ -2375,10 +2375,10 @@ static void test_reuseaddr(void)
         ok(s2 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         rc = bind(s2, tests[i].addr_loopback, tests[i].addrlen);
-        todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
+        ok(!rc, "got error %d.\n", WSAGetLastError());
 
         rc = listen(s2, 1);
-        todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
+        ok(!rc, "got error %d.\n", WSAGetLastError());
 
         s3 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s3 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
@@ -2388,7 +2388,7 @@ static void test_reuseaddr(void)
 
         size = tests[i].addrlen;
         s4 = accept(s2, (struct sockaddr *)&saddr, &size);
-        todo_wine ok(s4 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
+        ok(s4 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s1);
         closesocket(s2);
@@ -2410,10 +2410,10 @@ static void test_reuseaddr(void)
         ok(s2 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         rc = bind(s2, tests[i].addr_any, tests[i].addrlen);
-        todo_wine ok(!rc, "got rc %d, error %d.\n", rc, WSAGetLastError());
+        ok(!rc, "got rc %d, error %d.\n", rc, WSAGetLastError());
 
         rc = listen(s2, 1);
-        todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
+        ok(!rc, "got error %d.\n", WSAGetLastError());
 
         s3 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s3 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
@@ -2480,7 +2480,7 @@ static void test_reuseaddr(void)
         rc = listen(s1, 1);
         ok(!rc, "got error %d.\n", WSAGetLastError());
         rc = listen(s2, 1);
-        todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
+        ok(!rc, "got error %d.\n", WSAGetLastError());
         rc = connect(s5, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
@@ -2499,12 +2499,12 @@ static void test_reuseaddr(void)
         s5 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s5 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
         rc = connect(s5, tests[i].addr_loopback, tests[i].addrlen);
-        todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
+        ok(!rc, "got error %d.\n", WSAGetLastError());
 
         /* The connection is delivered to the second socket. */
         size = tests[i].addrlen;
         s6 = accept(s2, (struct sockaddr *)&saddr, &size);
-        todo_wine ok(s6 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
+        ok(s6 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s2);
         closesocket(s5);

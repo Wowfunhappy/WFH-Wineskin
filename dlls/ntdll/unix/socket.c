@@ -43,6 +43,9 @@
 #ifdef HAVE_NETINET_TCP_H
 # include <netinet/tcp.h>
 #endif
+#ifdef __APPLE__
+# include <libproc.h> /* WINESKIN: proc_pidfdinfo (see at_oob_mark) */
+#endif
 
 #ifdef HAVE_NETIPX_IPX_H
 # include <netipx/ipx.h>
@@ -811,6 +814,98 @@ static ssize_t fixup_icmp_over_dgram( struct msghdr *hdr, union unix_sockaddr *u
     return recv_len;
 }
 
+#ifdef __APPLE__
+/* WINESKIN: an out-of-band byte that arrives while SO_OOBINLINE is off is kept out of the stream on macOS, and
+ * stays out when the option is turned on; Windows reads it inline, as the byte at its mark. Where the program
+ * turns the option on while such a byte waits, wineserver keeps the option off on the unix socket and the program
+ * reads it as on (sock_set_oobinline); the kernel gives the byte to recv(MSG_OOB) until the read pointer passes
+ * its mark, and a recv stops at the mark (ws2gaps/t1215/native/oobstrand.c, oobinl2.c). */
+
+/* is SO_OOBINLINE on for the program, where the unix socket has it off? wineserver marks such a unix socket with
+ * SO_DEBUG (see sock_set_oob_emulated) */
+static BOOL is_oobinline_emulated( int fd )
+{
+    socklen_t len;
+    int value = 0;
+
+    len = sizeof(value);
+    if (getsockopt( fd, SOL_SOCKET, SO_DEBUG, &value, &len ) || !value) return FALSE;
+    len = sizeof(value);
+    return !getsockopt( fd, SOL_SOCKET, SO_OOBINLINE, &value, &len ) && !value;
+}
+
+/* does an out-of-band byte wait out of the stream of the unix socket? */
+static BOOL oob_byte_waits( int fd )
+{
+    char byte;
+
+    return recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1;
+}
+
+/* is the read pointer at the mark of the out-of-band byte? SIOCATMARK can stay set from an earlier mark while
+ * the byte's mark is further on; the socket's so_oobmark tells (ws2gaps/t1215/native/oobmark.c) */
+static BOOL at_oob_mark( int fd )
+{
+    struct socket_fdinfo info;
+
+    return proc_pidfdinfo( getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info) ) == sizeof(info)
+           && !info.psi.soi_oobmark;
+}
+
+/* a recv at the mark of a socket whose SO_OOBINLINE is emulated reads the out-of-band byte first; what follows
+ * the mark goes into the buffers after it. Returns the bytes read, or -1 if no such byte waits there. */
+static ssize_t recv_at_stranded_oob( HANDLE handle, int fd, struct msghdr *hdr, int flags )
+{
+    struct iovec iov_after[64], *iov, first;
+    struct msghdr rest;
+    unsigned int i = 0, count;
+    ssize_t ret;
+    int atmark = 0;
+
+    if (flags & MSG_OOB) return -1;
+    while (i < hdr->msg_iovlen && !hdr->msg_iov[i].iov_len) i++;
+    if (i == hdr->msg_iovlen) return -1;
+    if (ioctl( fd, SIOCATMARK, &atmark ) || !atmark || !oob_byte_waits( fd ) || !at_oob_mark( fd )
+        || !is_oobinline_emulated( fd ))
+        return -1;
+
+    memset( &rest, 0, sizeof(rest) );
+    first.iov_base = hdr->msg_iov[i].iov_base;
+    first.iov_len = 1;
+    rest.msg_iov = &first;
+    rest.msg_iovlen = 1;
+    while ((ret = virtual_locked_recvmsg( fd, &rest, MSG_OOB | MSG_DONTWAIT | (flags & MSG_PEEK) )) < 0
+           && errno == EINTR);
+    if (ret != 1) return -1;
+    /* with the byte read, wineserver gives the unix socket the option (asked for the value, see
+     * sock_oob_emulation_check) */
+    if (!(flags & MSG_PEEK))
+    {
+        IO_STATUS_BLOCK io;
+        int value;
+
+        NtDeviceIoControlFile( handle, NULL, NULL, NULL, &io, IOCTL_AFD_WINE_GET_SO_OOBINLINE,
+                               NULL, 0, &value, sizeof(value) );
+    }
+
+    count = hdr->msg_iovlen - i;
+    if (count <= ARRAY_SIZE(iov_after)) iov = iov_after;
+    else if (!(iov = malloc( count * sizeof(*iov) ))) return 1;
+    memcpy( iov, hdr->msg_iov + i, count * sizeof(*iov) );
+    iov[0].iov_base = (char *)iov[0].iov_base + 1;
+    iov[0].iov_len--;
+    memset( &rest, 0, sizeof(rest) );
+    rest.msg_iov = iov;
+    rest.msg_iovlen = count;
+    while ((ret = virtual_locked_recvmsg( fd, &rest, flags | MSG_DONTWAIT )) < 0 && errno == EINTR);
+    if (iov != iov_after) free( iov );
+    hdr->msg_namelen = 0;
+    hdr->msg_controllen = 0;
+    hdr->msg_flags = 0;
+    return ret > 0 ? ret + 1 : 1;
+}
+#endif
+
 static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *size )
 {
     char control_buffer[512];
@@ -830,6 +925,9 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
     hdr.msg_control = control_buffer;
     hdr.msg_controllen = sizeof(control_buffer);
 
+#ifdef __APPLE__
+    if ((ret = recv_at_stranded_oob( async->handle, fd, &hdr, async->unix_flags )) < 0) /* WINESKIN */
+#endif
     while ((ret = virtual_locked_recvmsg( fd, &hdr, async->unix_flags )) < 0 && errno == EINTR);
 
     if (ret < 0)
@@ -1003,6 +1101,9 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         socklen_t len = sizeof(oobinline);
         if (!getsockopt( fd, SOL_SOCKET, SO_OOBINLINE, (char *)&oobinline, &len ) && oobinline)
             return STATUS_INVALID_PARAMETER;
+#ifdef __APPLE__
+        if (is_oobinline_emulated( fd )) return STATUS_INVALID_PARAMETER; /* WINESKIN */
+#endif
     }
 
     async_size = offsetof( struct async_recv_ioctl, iov[count] );
@@ -2001,6 +2102,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 status = sock_errno_to_status( errno );
                 break;
             }
+#ifdef __APPLE__
+            /* WINESKIN: an out-of-band byte kept out of the stream of a socket whose SO_OOBINLINE is emulated is
+             * data (see is_oobinline_emulated) */
+            if (is_oobinline_emulated( fd ) && oob_byte_waits( fd )) value++;
+#endif
             *(int *)out_buffer = value;
             if (needs_close) close( fd );
             file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
@@ -2041,6 +2147,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 }
                 /* windows is reversed with respect to unix */
                 *(int *)out_buffer = !value;
+#ifdef __APPLE__
+                if (value && is_oobinline_emulated( fd )) *(int *)out_buffer = TRUE; /* WINESKIN */
+#endif
             }
             if (needs_close) close( fd );
             file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
@@ -2234,11 +2343,18 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_setsockopt( handle, io, SOL_SOCKET, SO_LINGER, &unix_linger, sizeof(unix_linger) );
         }
 
+#ifdef __APPLE__
+        /* WINESKIN: wineserver keeps the value where it differs from the unix socket's (sock_set_oobinline) */
+        case IOCTL_AFD_WINE_GET_SO_OOBINLINE:
+        case IOCTL_AFD_WINE_SET_SO_OOBINLINE:
+            return STATUS_BAD_DEVICE_TYPE;
+#else
         case IOCTL_AFD_WINE_GET_SO_OOBINLINE:
             return do_getsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_SO_OOBINLINE:
             return do_setsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, in_buffer, in_size );
+#endif
 
         case IOCTL_AFD_WINE_SET_IP_ADD_MEMBERSHIP:
             return do_setsockopt( handle, io, IPPROTO_IP, IP_ADD_MEMBERSHIP, in_buffer, in_size );
@@ -2380,8 +2496,32 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_TTL, in_buffer, in_size );
         }
 
+#ifdef __APPLE__
+        case IOCTL_AFD_WINE_GET_IP_OPTIONS:
+        {
+            /* WINESKIN: macOS gives the options after the 4-byte first-hop address of a source route; Windows and
+             * Linux give the options alone (ws2gaps/t1215/native/ipopts.c) */
+            unsigned char options[sizeof(struct in_addr) + 40];
+            socklen_t len = sizeof(options);
+
+            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+                return status;
+            if (getsockopt( fd, IPPROTO_IP, IP_OPTIONS, options, &len ))
+            {
+                status = sock_errno_to_status( errno );
+                break;
+            }
+            len = len > sizeof(struct in_addr) ? len - sizeof(struct in_addr) : 0;
+            len = min( len, out_size );
+            memcpy( out_buffer, options + sizeof(struct in_addr), len );
+            io->Status = status = STATUS_SUCCESS;
+            io->Information = len;
+            break;
+        }
+#else
         case IOCTL_AFD_WINE_GET_IP_OPTIONS:
             return do_getsockopt( handle, io, IPPROTO_IP, IP_OPTIONS, out_buffer, out_size );
+#endif
 
         case IOCTL_AFD_WINE_SET_IP_OPTIONS:
             return do_setsockopt( handle, io, IPPROTO_IP, IP_OPTIONS, in_buffer, in_size );
@@ -2716,6 +2856,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         case IOCTL_AFD_WINE_GET_IPV6_V6ONLY:
             return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, out_buffer, out_size );
 
+#ifdef __APPLE__
+        /* WINESKIN: wineserver knows whether the program bound the socket (its unix socket may be bound later) */
+        case IOCTL_AFD_WINE_SET_IPV6_V6ONLY:
+            return STATUS_BAD_DEVICE_TYPE;
+#else
         case IOCTL_AFD_WINE_SET_IPV6_V6ONLY:
         {
             union unix_sockaddr addr;
@@ -2737,6 +2882,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             status = ret ? sock_errno_to_status( errno ) : STATUS_SUCCESS;
             break;
         }
+#endif
 
 #ifdef HAS_IPX
 #ifdef SOL_IPX

@@ -229,6 +229,7 @@ struct bound_addr
     union unix_sockaddr addr;
     int match_any_addr;
     int reuse_count;
+    int mapped; /* WINESKIN: the IPv4 wildcard of an IPv6 socket's exclusive wildcard bind */
 };
 
 #define MAX_ICMP_HISTORY_LENGTH 8
@@ -312,6 +313,19 @@ struct sock
     unsigned int        urgent_watch : 1; /* at an out-of-band mark: read side watched through SIGIO */
     struct timeout_user *urgent_check;    /* pending check of a socket under urgent_watch */
     struct list         sock_entry;       /* entry in all_sockets */
+    /* WINESKIN: stream sockets that share an address (see shared_addr_buckets) */
+    struct list         shared_entry;     /* entry in shared_addr_buckets */
+    union unix_sockaddr host_addr;        /* address the unix socket is bound to, or will be */
+    socklen_t           host_addr_len;    /* its length */
+    unsigned int        listen_order;     /* when the socket began to listen (listen_count) */
+    int                 backlog;          /* backlog given to listen */
+    unsigned int        addr_shared : 1;  /* is the socket in shared_addr_buckets? */
+    unsigned int        host_bound : 1;   /* is the unix socket bound? */
+    unsigned int        host_listening : 1; /* does the unix socket listen? */
+    unsigned int        reuseport_lent : 1; /* has SO_REUSEPORT for another socket's bind (bind_beside_own_sockets) */
+    unsigned int        oob_emulated : 1; /* SO_OOBINLINE is on for the program, off on the unix socket (sock_set_oobinline) */
+    unsigned int        host_v6only : 1;  /* IPV6_V6ONLY of a socket in shared_addr_buckets */
+    unsigned int        fd_cached : 1;    /* may processes cache the fd (sock_allow_fd_caching)? */
 #endif
 };
 
@@ -405,7 +419,10 @@ static int check_addr_usage( struct sock *sock, const union unix_sockaddr *addr,
         bound_addr = WINE_RB_ENTRY_VALUE(entry, struct bound_addr, entry);
         if (bound_addr->reuse_count == -1 || !sock->reuseaddr)
         {
-            set_error( sock->reuseaddr || bound_addr->match_any_addr
+            /* WINESKIN: the wildcard that an exclusive bind of the wildcard holds is in use (WSAEADDRINUSE)
+             * for a socket without SO_REUSEADDR, as any address bound twice; the addresses it keeps others
+             * from are WSAEACCES (Microsoft's table of SO_EXCLUSIVEADDRUSE binds) */
+            set_error( sock->reuseaddr || (bound_addr->match_any_addr && (bound_addr->mapped || !is_any_addr( addr )))
                        ? STATUS_ACCESS_DENIED : STATUS_SHARING_VIOLATION );
             return 1;
         }
@@ -437,6 +454,7 @@ static struct bound_addr *register_bound_address( struct sock *sock, const union
 
     bound_addr->addr = *addr;
     bound_addr->match_any_addr = sock->exclusiveaddruse && is_any_addr( addr );
+    bound_addr->mapped = 0; /* WINESKIN */
 
     if (rb_put( &bound_addresses_tree, bound_addr, &bound_addr->entry ))
     {
@@ -473,6 +491,7 @@ static void update_addr_usage( struct sock *sock, const union unix_sockaddr *add
     if (!ipv4addr_from_v6( &v4addr, &addr->in6, sock->exclusiveaddruse )) return;
 
     sock->bound_addr[1] = register_bound_address( sock, &v4addr );
+    if (sock->bound_addr[1] && sock->bound_addr[1]->match_any_addr) sock->bound_addr[1]->mapped = 1; /* WINESKIN */
 }
 
 static void sock_dump( struct object *obj, int verbose );
@@ -487,6 +506,7 @@ static void sock_poll_event( struct fd *fd, int event );
 #ifdef __APPLE__
 static void sock_host_poll_event( struct fd *fd, int event ); /* WINESKIN */
 static int sock_urgent_events( struct sock *sock, int events );
+static void sock_oob_emulation_check( struct sock *sock );
 #endif
 static enum server_fd_type sock_get_fd_type( struct fd *fd );
 static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async );
@@ -495,6 +515,9 @@ static void sock_reselect_async( struct fd *fd, struct async_queue *queue );
 
 static int accept_into_socket( struct sock *sock, struct sock *acceptsock );
 static struct sock *accept_socket( struct sock *sock );
+#ifdef __APPLE__
+static void shared_addr_leave( struct sock *sock );
+#endif
 static int sock_get_ntstatus( int err );
 static unsigned int sock_get_error( int err );
 static void poll_socket( struct sock *poll_sock, struct async *async, int exclusive, timeout_t timeout,
@@ -826,6 +849,15 @@ void sock_init(void)
     }
 }
 
+/* processes may cache the socket's fd from here on (WINESKIN: see renew_stream_socket) */
+static void sock_allow_fd_caching( struct sock *sock )
+{
+#ifdef __APPLE__
+    sock->fd_cached = 1;
+#endif
+    allow_fd_caching( sock->fd );
+}
+
 static void sock_reselect( struct sock *sock )
 {
     int ev = sock_get_poll_events( sock->fd );
@@ -1130,8 +1162,22 @@ static int is_oobinline( struct sock *sock )
 {
     int oobinline;
     socklen_t len = sizeof(oobinline);
+#ifdef __APPLE__
+    if (sock->oob_emulated) return 1; /* WINESKIN */
+#endif
     return !getsockopt( get_unix_fd( sock->fd ), SOL_SOCKET, SO_OOBINLINE, (char *)&oobinline, &len ) && oobinline;
 }
+
+#ifdef __APPLE__
+/* WINESKIN: does an SO_OOBINLINE socket have an out-of-band byte kept out of the stream (sock_set_oobinline)? */
+static int stranded_oob_pending( struct sock *sock )
+{
+    int fd = get_unix_fd( sock->fd );
+    char byte;
+
+    return sock->oob_emulated && fd != -1 && recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1;
+}
+#endif
 
 static int get_poll_flags( struct sock *sock, int event )
 {
@@ -1448,7 +1494,7 @@ static void sock_poll_event( struct fd *fd, int event )
             sock->connect_time = current_time;
             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
 #ifdef __APPLE__
-            allow_fd_caching( sock->fd ); /* WINESKIN: see renew_stream_socket */
+            sock_allow_fd_caching( sock ); /* WINESKIN: see renew_stream_socket */
 #endif
         }
         break;
@@ -1474,6 +1520,12 @@ static void sock_poll_event( struct fd *fd, int event )
                 hangup_seen = 1;
                 event &= ~POLLIN;
             }
+#ifdef __APPLE__
+            else if (nr < 0 && errno == EAGAIN && stranded_oob_pending( sock ))
+            {
+                /* WINESKIN: the out-of-band byte kept out of the stream is the data (see stranded_oob_pending) */
+            }
+#endif
             else if ( nr < 0 )
             {
                 event &= ~POLLIN;
@@ -1558,6 +1610,8 @@ static int stream_poll_state( struct sock *sock, int events )
     if ((events & POLLIN) && !(ret & POLLIN) && !ioctl( fd, FIONREAD, &avail ) && avail > 0)
         ret |= POLLIN;
 
+    if ((events & POLLIN) && !(ret & POLLIN) && stranded_oob_pending( sock )) ret |= POLLIN;
+
     if ((events & POLLPRI) && !is_oobinline( sock ) && recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1)
         ret |= POLLPRI;
 
@@ -1626,6 +1680,7 @@ static void sock_urgent_check( struct sock *sock )
     if (!sock->urgent_watch) return;
     if (sock->state != SOCK_CONNECTED || !sock_urgent_pending( sock, 1 ))
     {
+        sock_oob_emulation_check( sock );
         sock_set_urgent_watch( sock, 0 );
         return;
     }
@@ -1633,6 +1688,66 @@ static void sock_urgent_check( struct sock *sock )
     if (!(events & (POLLIN | POLLPRI))) return;
     if ((revents = stream_poll_state( sock, events & (POLLIN | POLLPRI) )))
         sock_poll_event( sock->fd, revents );
+}
+
+/* SO_OOBINLINE. An out-of-band byte that arrives while the option is off is kept out of the stream on macOS, and
+ * stays out when the option is turned on: the kernel gives it to recv(MSG_OOB) only while the option is off,
+ * until the read pointer passes its mark (ws2gaps/t1215/native/oobstrand.c, oobinl2.c). Windows then reads it
+ * inline, as the byte at its mark. So where the program turns the option on while such a byte waits, the unix
+ * socket keeps the option off (oob_emulated): ntdll reads the byte at its mark through recv(MSG_OOB) and counts
+ * it in FIONREAD, the socket is readable for it, and the program reads the option as on. Once the byte is read
+ * (ntdll asks for the option then) or no out-of-band byte, mark or data is left (sock_urgent_check), the unix
+ * socket gets the option, and takes the next out-of-band bytes inline itself.
+ *
+ * ntdll tells such a socket from one without the option by the unix socket's SO_DEBUG, which is on while
+ * oob_emulated is: a flag of the socket that every process sees and that nothing else sets (ws2_32 ignores
+ * SO_DEBUG) and that has no effect on 10.9's TCP (its traces are built only with TCPDEBUG;
+ * ws2gaps/t1215/native/sodebug.c). */
+static void sock_set_oob_emulated( struct sock *sock, int emulated )
+{
+    int fd = get_unix_fd( sock->fd );
+
+    sock->oob_emulated = emulated;
+    if (fd != -1) setsockopt( fd, SOL_SOCKET, SO_DEBUG, &emulated, sizeof(emulated) );
+}
+
+static void sock_oob_emulation_check( struct sock *sock )
+{
+    static const int on = 1;
+    int fd = get_unix_fd( sock->fd );
+    char byte;
+
+    if (!sock->oob_emulated || fd == -1) return;
+    if (recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1) return;
+    if (setsockopt( fd, SOL_SOCKET, SO_OOBINLINE, &on, sizeof(on) )) return;
+    sock_set_oob_emulated( sock, 0 );
+}
+
+static void sock_set_oobinline( struct sock *sock, int value )
+{
+    int fd = get_unix_fd( sock->fd );
+    char byte;
+
+    if (fd == -1) return;
+    if (value && sock->oob_emulated)
+    {
+        sock_oob_emulation_check( sock );
+        return;
+    }
+    if (value && sock->type == WS_SOCK_STREAM && sock->state == SOCK_CONNECTED && !is_oobinline( sock )
+        && recv( fd, &byte, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT ) == 1)
+    {
+        sock_set_oob_emulated( sock, 1 );
+        if (!sock->urgent_watch) sock_set_urgent_watch( sock, 1 );
+        sock_urgent_check( sock );
+        return;
+    }
+    if (setsockopt( fd, SOL_SOCKET, SO_OOBINLINE, &value, sizeof(value) ) < 0)
+    {
+        set_error( sock_get_ntstatus( errno ) );
+        return;
+    }
+    if (sock->oob_emulated) sock_set_oob_emulated( sock, 0 );
 }
 
 static void sock_urgent_timeout( void *private )
@@ -1887,6 +2002,10 @@ static int sock_close_handle( struct object *obj, struct process *process, obj_h
         struct accept_req *accept_req, *accept_next;
         struct poll_req *poll_req, *poll_next;
 
+#ifdef __APPLE__
+        shared_addr_leave( sock ); /* WINESKIN */
+#endif
+
         if (sock->accept_recv_req)
             async_terminate( sock->accept_recv_req->async, STATUS_CANCELLED );
 
@@ -1932,6 +2051,7 @@ static void sock_destroy( struct object *obj )
 #ifdef __APPLE__
     list_remove( &sock->sock_entry ); /* WINESKIN */
     if (sock->urgent_check) remove_timeout_user( sock->urgent_check );
+    shared_addr_leave( sock );
 #endif
 
     for (i = 0; i < 2; ++i)
@@ -2003,6 +2123,17 @@ static struct sock *create_socket(void)
     sock->urgent_watch = 0; /* WINESKIN */
     sock->urgent_check = NULL;
     list_add_tail( &all_sockets, &sock->sock_entry );
+    memset( &sock->host_addr, 0, sizeof(sock->host_addr) );
+    sock->host_addr_len = 0;
+    sock->listen_order = 0;
+    sock->backlog = 0;
+    sock->addr_shared = 0;
+    sock->host_bound = 0;
+    sock->host_listening = 0;
+    sock->reuseport_lent = 0;
+    sock->oob_emulated = 0;
+    sock->host_v6only = 0;
+    sock->fd_cached = 0;
 #endif
     sock->rcvbuf = 0;
     sock->sndbuf = 0;
@@ -2265,56 +2396,395 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
 
     /* We can't immediately allow caching for a connection-mode socket, since it
      * might be accepted into (changing the underlying fd object.) */
-    if (sock->type != WS_SOCK_STREAM) allow_fd_caching( sock->fd );
+    if (sock->type != WS_SOCK_STREAM) sock_allow_fd_caching( sock );
 
     return 0;
 }
 
 #ifdef __APPLE__
-/* WINESKIN: Windows lets a stream socket connect again after a failed connect; on BSD the socket is spent
- * (connect gives EINVAL), so a retrying program never connects. Such a socket gets a new unix socket, with
- * the options it had and the address the program bound it to. Its fd is only cached once connected, so no
- * process keeps the old one. Returns non-zero (error set) on failure. */
+/* WINESKIN: a stream socket that isn't connected gets a new unix socket in place of its own, with the options the
+ * program set, under the same fd: its handles, completion port, fd options and pending requests stay as they are.
+ * macOS's unix socket can't go on where a connect failed (BSD refuses a second connect with EINVAL; Windows lets
+ * the program connect again), and it can't give up the address it is bound to (see shared_addr_buckets). A socket
+ * the program bound that isn't in shared_addr_buckets is bound again to its address; those in it are bound when
+ * they listen or connect. A socket whose fd processes may cache (sock_allow_fd_caching: connected, or listening
+ * for its address) is refused, since they would keep the old unix socket. Returns non-zero (error set) on
+ * failure: the socket keeps its unix socket, or, where only the new one's bind failed, has the new one unbound. */
 static int renew_stream_socket( struct sock *sock )
 {
     static const struct { int level, name; } options[] =
     {
-        {SOL_SOCKET, SO_KEEPALIVE}, {SOL_SOCKET, SO_OOBINLINE}, {SOL_SOCKET, SO_REUSEPORT},
-        {SOL_SOCKET, SO_RCVBUF}, {SOL_SOCKET, SO_SNDBUF}, {IPPROTO_TCP, TCP_NODELAY},
-        {IPPROTO_IP, IP_TOS}, {IPPROTO_IP, IP_TTL}, {IPPROTO_IPV6, IPV6_UNICAST_HOPS},
+        {SOL_SOCKET, SO_KEEPALIVE}, {SOL_SOCKET, SO_OOBINLINE}, {SOL_SOCKET, SO_REUSEADDR}, {SOL_SOCKET, SO_REUSEPORT},
+        {SOL_SOCKET, SO_RCVBUF}, {SOL_SOCKET, SO_SNDBUF}, {SOL_SOCKET, SO_BROADCAST}, {SOL_SOCKET, SO_DONTROUTE},
+        {IPPROTO_TCP, TCP_NODELAY},
+#ifdef TCP_KEEPALIVE
+        {IPPROTO_TCP, TCP_KEEPALIVE},
+#endif
+#ifdef TCP_KEEPINTVL
+        {IPPROTO_TCP, TCP_KEEPINTVL},
+#endif
+#ifdef TCP_KEEPCNT
+        {IPPROTO_TCP, TCP_KEEPCNT},
+#endif
+        {IPPROTO_IP, IP_TOS}, {IPPROTO_IP, IP_TTL}, {IPPROTO_IPV6, IPV6_UNICAST_HOPS}, {IPPROTO_IPV6, IPV6_V6ONLY},
+#ifdef IP_BOUND_IF
+        {IPPROTO_IP, IP_BOUND_IF},
+#endif
+#ifdef IPV6_BOUND_IF
+        {IPPROTO_IPV6, IPV6_BOUND_IF},
+#endif
+#ifdef IP_DONTFRAG
+        {IPPROTO_IP, IP_DONTFRAG},
+#endif
+#ifdef IPV6_DONTFRAG
+        {IPPROTO_IPV6, IPV6_DONTFRAG},
+#endif
     };
-    int values[ARRAY_SIZE(options)], have[ARRAY_SIZE(options)];
-    unsigned int rcvbuf = sock->rcvbuf, sndbuf = sock->sndbuf;
+    char ip_options[sizeof(struct in_addr) + 40];
     union unix_sockaddr bound;
     socklen_t len, bound_len = sizeof(bound);
     struct linger linger;
-    int old_fd = get_unix_fd( sock->fd ), have_linger, have_bound = 0, fd;
+    int old_fd = get_unix_fd( sock->fd ), have_bound = 0, fd, unix_family, value;
     unsigned int i;
 
     if (old_fd == -1) return -1;
-    for (i = 0; i < ARRAY_SIZE(options); i++)
+    if (sock->fd_cached)
     {
-        len = sizeof(values[i]);
-        have[i] = !getsockopt( old_fd, options[i].level, options[i].name, &values[i], &len );
+        set_error( sock_get_ntstatus( EINVAL ) );
+        return -1;
     }
-    len = sizeof(linger);
-    have_linger = !getsockopt( old_fd, SOL_SOCKET, SO_LINGER, &linger, &len );
-    if (sock->user_bound) have_bound = !getsockname( old_fd, &bound.addr, &bound_len );
-
-    if (init_socket( sock, sock->family, sock->type, sock->proto )) return -1;
-    fd = get_unix_fd( sock->fd );
-    sock->rcvbuf = rcvbuf;
-    sock->sndbuf = sndbuf;
-    for (i = 0; i < ARRAY_SIZE(options); i++)
-        if (have[i]) setsockopt( fd, options[i].level, options[i].name, &values[i], sizeof(values[i]) );
-    if (have_linger) setsockopt( fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) );
-    if (have_bound && bind( fd, &bound.addr, bound_len ) < 0)
+    unix_family = get_unix_family( sock->family );
+    if ((fd = socket( unix_family, SOCK_STREAM, get_unix_protocol( sock->family, sock->proto ) )) == -1)
     {
         set_error( sock_get_ntstatus( errno ) );
         return -1;
     }
+    fcntl( fd, F_SETFL, O_NONBLOCK );
+    fcntl( fd, F_SETOWN, getpid() ); /* see sock_urgent_signal */
+    set_dont_fragment( fd, unix_family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP, TRUE );
+    for (i = 0; i < ARRAY_SIZE(options); i++)
+    {
+        len = sizeof(value);
+        if (!getsockopt( old_fd, options[i].level, options[i].name, &value, &len ))
+            setsockopt( fd, options[i].level, options[i].name, &value, sizeof(value) );
+    }
+    len = sizeof(linger);
+    if (!getsockopt( old_fd, SOL_SOCKET, SO_LINGER, &linger, &len ))
+        setsockopt( fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) );
+    /* macOS gives the options after the 4-byte first-hop address (ws2gaps/t1215/native/ipopts.c) */
+    len = sizeof(ip_options);
+    if (!getsockopt( old_fd, IPPROTO_IP, IP_OPTIONS, ip_options, &len ) && len > sizeof(struct in_addr))
+        setsockopt( fd, IPPROTO_IP, IP_OPTIONS, ip_options + sizeof(struct in_addr), len - sizeof(struct in_addr) );
+    if (sock->user_bound && !sock->addr_shared) have_bound = !getsockname( old_fd, &bound.addr, &bound_len );
+
+    /* the poll entry drops the old unix socket's kqueue filters before the new one takes its place */
+    set_fd_events( sock->fd, -1 );
+    if (dup2( fd, old_fd ) == -1)
+    {
+        set_error( sock_get_ntstatus( errno ) );
+        close( fd );
+        sock_reselect( sock );
+        return -1;
+    }
+    close( fd );
+    sock->host_bound = 0;
+    sock->host_listening = 0;
+    sock->urgent_watch = 0;
+    sock->oob_emulated = 0;
     sock->bound = sock->user_bound;
+    if (have_bound && bind( old_fd, &bound.addr, bound_len ) < 0)
+    {
+        set_error( sock_get_ntstatus( errno ) );
+        sock_reselect( sock );
+        return -1;
+    }
+    sock_reselect( sock );
     return 0;
+}
+
+/* WINESKIN: stream sockets bound to one address. Windows lets sockets with SO_REUSEADDR bind one address and
+ * port, all of them may listen, and connections go to the one that began to listen first; when it is closed
+ * the next one has them. macOS (SO_REUSEPORT) gives every connection to one bound socket, listening or not: the
+ * one bound last for a specific address, the one bound first for a wildcard; one that doesn't listen makes the
+ * connection time out. An IPv6 socket on an IPv4-mapped address counts as one on the IPv4 address
+ * (ws2gaps/t1215/native/routing.c, routing6.c, wildroute.c).
+ *
+ * So of the stream sockets that the programs of this server bound to one address and port, the unix socket is
+ * bound only where it must be: while one listens for the address, its own and those of the sockets that connect
+ * (bound in the request that connects them); while none listens, the first one's too, which holds the port (the
+ * first bind also finds out whether the address can be had). A socket that begins to listen while another
+ * listens for the address is a listener to the program and waits with its unix socket unbound (and its fd not
+ * cached by any process); when the listener is closed, the next one's unix socket is bound and listens before
+ * the listener's is closed, so that no connection is refused in between. Each socket keeps its own unix socket,
+ * and the connections it accepts get its options.
+ *
+ * shared_addr_buckets holds the stream sockets a program bound to a port, in lists by port, each in the order of
+ * the binds; a socket's list is shared_addr_list( &sock->host_addr ). */
+#define SHARED_ADDR_BUCKETS 512
+static struct list shared_addr_buckets[SHARED_ADDR_BUCKETS];
+static unsigned int listen_count;
+
+static in_port_t host_addr_port( const union unix_sockaddr *addr )
+{
+    return addr->addr.sa_family == AF_INET ? addr->in.sin_port : addr->in6.sin6_port;
+}
+
+/* the list of the sockets bound to the port of an address */
+static struct list *shared_addr_list( const union unix_sockaddr *addr )
+{
+    static int initialized;
+    unsigned int i;
+
+    if (!initialized)
+    {
+        for (i = 0; i < SHARED_ADDR_BUCKETS; i++) list_init( &shared_addr_buckets[i] );
+        initialized = 1;
+    }
+    return &shared_addr_buckets[ntohs( host_addr_port( addr ) ) % SHARED_ADDR_BUCKETS];
+}
+
+/* an IPv4-mapped IPv6 address as the IPv4 address it maps */
+static const union unix_sockaddr *unmapped_host_addr( const union unix_sockaddr *addr, union unix_sockaddr *v4 )
+{
+    if (addr->addr.sa_family != AF_INET6 || !IN6_IS_ADDR_V4MAPPED( &addr->in6.sin6_addr )) return addr;
+    ipv4addr_from_v6( v4, &addr->in6, 0 );
+    return v4;
+}
+
+/* do two unix addresses name the same address and port to macOS's lookup of the socket for a connection? */
+static int same_host_addr( const union unix_sockaddr *a, const union unix_sockaddr *b )
+{
+    union unix_sockaddr v4a, v4b;
+
+    a = unmapped_host_addr( a, &v4a );
+    b = unmapped_host_addr( b, &v4b );
+    if (a->addr.sa_family != b->addr.sa_family) return 0;
+    if (a->addr.sa_family == AF_INET)
+        return a->in.sin_port == b->in.sin_port && a->in.sin_addr.s_addr == b->in.sin_addr.s_addr;
+    return a->in6.sin6_port == b->in6.sin6_port && a->in6.sin6_scope_id == b->in6.sin6_scope_id
+           && !memcmp( &a->in6.sin6_addr, &b->in6.sin6_addr, sizeof(a->in6.sin6_addr) );
+}
+
+/* are two sockets of shared_addr_buckets sockets of one address to the programs: the same address and port, and
+ * for the IPv6 wildcard the same IPV6_V6ONLY (one that takes IPv4 and one that doesn't take other connections) */
+static int same_host_group( const union unix_sockaddr *a, int a_v6only, const union unix_sockaddr *b, int b_v6only )
+{
+    if (!same_host_addr( a, b )) return 0;
+    if (a->addr.sa_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED( &a->in6.sin6_addr )) return !a_v6only == !b_v6only;
+    return 1;
+}
+
+/* can sockets bound to two unix addresses of one port keep each other from binding on macOS: the same address,
+ * or a wildcard and an address it takes (an IPv6 wildcard takes IPv4 addresses too unless its socket is
+ * IPv6-only, which this doesn't tell apart)? */
+static int host_addrs_overlap( const union unix_sockaddr *a, const union unix_sockaddr *b )
+{
+    union unix_sockaddr v4a, v4b;
+
+    if (host_addr_port( a ) != host_addr_port( b )) return 0;
+    a = unmapped_host_addr( a, &v4a );
+    b = unmapped_host_addr( b, &v4b );
+    if (a->addr.sa_family != b->addr.sa_family)
+        return (a->addr.sa_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED( &a->in6.sin6_addr ))
+            || (b->addr.sa_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED( &b->in6.sin6_addr ));
+    if (a->addr.sa_family == AF_INET)
+        return a->in.sin_addr.s_addr == b->in.sin_addr.s_addr || a->in.sin_addr.s_addr == htonl( INADDR_ANY )
+               || b->in.sin_addr.s_addr == htonl( INADDR_ANY );
+    return IN6_IS_ADDR_UNSPECIFIED( &a->in6.sin6_addr ) || IN6_IS_ADDR_UNSPECIFIED( &b->in6.sin6_addr )
+           || !memcmp( &a->in6.sin6_addr, &b->in6.sin6_addr, sizeof(a->in6.sin6_addr) );
+}
+
+/* is another socket of shared_addr_buckets bound to the address (with that IPV6_V6ONLY)? */
+static int is_shared_addr( const struct sock *sock, const union unix_sockaddr *addr, int v6only )
+{
+    struct sock *other;
+
+    LIST_FOR_EACH_ENTRY( other, shared_addr_list( addr ), struct sock, shared_entry )
+        if (other != sock && same_host_group( &other->host_addr, other->host_v6only, addr, v6only )) return 1;
+    return 0;
+}
+
+/* are two sockets of shared_addr_buckets sockets of one address? */
+static int same_sock_group( const struct sock *a, const struct sock *b )
+{
+    return same_host_group( &a->host_addr, a->host_v6only, &b->host_addr, b->host_v6only );
+}
+
+/* the socket whose unix socket listens for the address of a socket in shared_addr_buckets */
+static struct sock *get_host_listener( const struct sock *sock )
+{
+    struct sock *other;
+
+    LIST_FOR_EACH_ENTRY( other, shared_addr_list( &sock->host_addr ), struct sock, shared_entry )
+        if (other->host_listening && same_sock_group( other, sock )) return other;
+    return NULL;
+}
+
+/* The rules of Windows (check_addr_usage) can give a socket an address that macOS refuses because one of our own
+ * sockets without SO_REUSEPORT is bound to an address of the port that overlaps it: the IPv4 wildcard after an
+ * IPv6 wildcard that takes IPv4 (ws2gaps/t1215/native/wild46.c). Called after a plain bind failed with
+ * EADDRINUSE: where a socket of ours is bound to an overlapping address and the option on it or on the new
+ * socket is missing, they have it for the time of a second bind. A socket of another process without
+ * SO_REUSEPORT on an overlapping address refuses that bind as it refused the first; one with SO_REUSEPORT
+ * doesn't, where the new socket has the option only for that bind (the program didn't set SO_REUSEADDR on it).
+ * Returns -1 with errno set on failure. */
+static int bind_beside_own_sockets( struct sock *sock, const union unix_sockaddr *addr, socklen_t len )
+{
+    static const int on = 1, off = 0;
+    struct list *list = shared_addr_list( addr );
+    int fd = get_unix_fd( sock->fd ), value, own = 1, found = 0, lent = 0, ret, err;
+    struct sock *other;
+    socklen_t size;
+
+    size = sizeof(value);
+    if (!getsockopt( fd, SOL_SOCKET, SO_REUSEPORT, &value, &size )) own = value;
+    LIST_FOR_EACH_ENTRY( other, list, struct sock, shared_entry )
+    {
+        int other_fd = get_unix_fd( other->fd );
+
+        if (other == sock || !other->host_bound || !host_addrs_overlap( &other->host_addr, addr )) continue;
+        found = 1;
+        size = sizeof(value);
+        if (!getsockopt( other_fd, SOL_SOCKET, SO_REUSEPORT, &value, &size ) && !value
+            && !setsockopt( other_fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on) ))
+            other->reuseport_lent = lent = 1;
+    }
+    /* none of ours is in the way, or ours have the option and the new socket has it: another socket refused */
+    if (!found || (own && !lent))
+    {
+        errno = EADDRINUSE;
+        return -1;
+    }
+    if (!own) setsockopt( fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on) );
+    ret = bind( fd, &addr->addr, len );
+    err = errno;
+    if (!own) setsockopt( fd, SOL_SOCKET, SO_REUSEPORT, &off, sizeof(off) );
+    LIST_FOR_EACH_ENTRY( other, list, struct sock, shared_entry )
+    {
+        if (!other->reuseport_lent) continue;
+        setsockopt( get_unix_fd( other->fd ), SOL_SOCKET, SO_REUSEPORT, &off, sizeof(off) );
+        other->reuseport_lent = 0;
+    }
+    errno = err;
+    return ret;
+}
+
+/* bind the unix socket of a socket in shared_addr_buckets; returns -1 with errno set on failure */
+static int bind_host_socket( struct sock *sock )
+{
+    if (sock->host_bound) return 0;
+    if (bind( get_unix_fd( sock->fd ), &sock->host_addr.addr, sock->host_addr_len ) < 0
+        && (errno != EADDRINUSE || bind_beside_own_sockets( sock, &sock->host_addr, sock->host_addr_len ) < 0))
+        return -1;
+    sock->host_bound = 1;
+    return 0;
+}
+
+/* make the unix socket of a listening socket listen; returns -1 with errno set on failure */
+static int listen_host_socket( struct sock *sock )
+{
+    if (sock->addr_shared && bind_host_socket( sock ) < 0) return -1;
+    if (listen( get_unix_fd( sock->fd ), sock->backlog ) < 0) return -1;
+    sock->host_listening = 1;
+    return 0;
+}
+
+/* a socket's unix socket listens for its address: the other sockets of the address whose unix sockets are bound
+ * and neither listen nor connect get new, unbound ones (renew_stream_socket), so that the listener is the one
+ * that has the connections (macOS gives them to the newest bound socket of a specific address and to the oldest
+ * of a wildcard, whether it listens or not: ws2gaps/t1215/native/routing.c, wildroute.c) */
+static void shared_addr_unbind_idle( struct sock *listener )
+{
+    unsigned int error = get_error();
+    struct sock *other;
+
+    LIST_FOR_EACH_ENTRY( other, shared_addr_list( &listener->host_addr ), struct sock, shared_entry )
+    {
+        if (other == listener || !other->host_bound || other->host_listening
+            || (other->state != SOCK_UNCONNECTED && other->state != SOCK_LISTENING)
+            || !same_sock_group( other, listener ))
+            continue;
+        if (renew_stream_socket( other ) && debug_level)
+            fprintf( stderr, "shared_addr_unbind_idle: socket %p keeps its bound unix socket\n", other );
+    }
+    set_error( error );
+}
+
+/* one bound unix socket keeps the port while an address has sockets: where none of the sockets of the address of
+ * "sock" has one (then none listens), the unix socket of the first one that neither waits to listen nor leaves
+ * is bound */
+static void shared_addr_keep_port( struct sock *sock, struct sock *leaving )
+{
+    struct sock *other, *first = NULL;
+
+    LIST_FOR_EACH_ENTRY( other, shared_addr_list( &sock->host_addr ), struct sock, shared_entry )
+    {
+        if (other == leaving || !same_sock_group( other, sock )) continue;
+        if (other->host_bound) return;
+        if (!first && other->state == SOCK_UNCONNECTED) first = other;
+    }
+    if (first && bind_host_socket( first ) < 0 && debug_level)
+        fprintf( stderr, "shared_addr_keep_port: socket %p can't hold the port: %s\n", first, strerror( errno ));
+}
+
+/* a socket bound by a program enters shared_addr_buckets */
+static void shared_addr_enter( struct sock *sock, const union unix_sockaddr *addr, socklen_t len, int host_bound,
+                               int v6only )
+{
+    sock->host_addr = *addr;
+    sock->host_addr_len = len;
+    sock->host_bound = host_bound;
+    sock->host_v6only = addr->addr.sa_family == AF_INET6 && v6only;
+    sock->addr_shared = 1;
+    list_add_tail( shared_addr_list( addr ), &sock->shared_entry );
+}
+
+/* a socket's last handle is closed, or it is accepted into: the sockets of its address go on without it. Its
+ * unix socket may still be open, and stays in the list for the binds made here. */
+static void shared_addr_leave( struct sock *sock )
+{
+    unsigned int error = get_error(), last = 0;
+    struct list *list;
+    struct sock *other, *next;
+    int tried = 0;
+
+    if (!sock->addr_shared) return;
+    list = shared_addr_list( &sock->host_addr );
+
+    /* the sockets that wait to listen for the address take over in the order they began to listen: the first
+     * one whose unix socket can be bound and listen has the connections from here on */
+    while (sock->host_listening)
+    {
+        next = NULL;
+        LIST_FOR_EACH_ENTRY( other, list, struct sock, shared_entry )
+        {
+            if (other == sock || other->state != SOCK_LISTENING || other->host_listening
+                || !same_sock_group( other, sock ))
+                continue;
+            if (tried && (int)(other->listen_order - last) <= 0) continue;
+            if (!next || (int)(other->listen_order - next->listen_order) < 0) next = other;
+        }
+        if (!next) break;
+        /* a unix socket that was bound and can't listen gets a new one, which is tried once more */
+        if (!listen_host_socket( next )
+            || (next->host_bound && !renew_stream_socket( next ) && !listen_host_socket( next )))
+        {
+            sock_allow_fd_caching( next );
+            shared_addr_unbind_idle( next );
+            sock_reselect( next );
+            break;
+        }
+        if (debug_level)
+            fprintf( stderr, "shared_addr_leave: listener %p of the address can't listen: %s\n", next, strerror( errno ));
+        /* it waits on with its unix socket unbound */
+        if (next->host_bound) renew_stream_socket( next );
+        last = next->listen_order;
+        tried = 1;
+    }
+    shared_addr_keep_port( sock, sock );
+    list_remove( &sock->shared_entry );
+    sock->addr_shared = 0;
+    set_error( error );
 }
 #endif
 
@@ -2328,7 +2798,18 @@ static int accept_new_fd( struct sock *sock )
      */
     struct sockaddr saddr;
     socklen_t slen = sizeof(saddr);
-    int acceptfd = accept( get_unix_fd(sock->fd), &saddr, &slen );
+    int acceptfd;
+
+#ifdef __APPLE__
+    /* WINESKIN: a listener that waits for the listener of its address (see shared_addr_buckets) has no
+     * connections */
+    if (sock->state == SOCK_LISTENING && !sock->host_listening)
+    {
+        set_error( STATUS_DEVICE_NOT_READY );
+        return -1;
+    }
+#endif
+    acceptfd = accept( get_unix_fd(sock->fd), &saddr, &slen );
     if (acceptfd != -1)
     {
         fcntl( acceptfd, F_SETFL, O_NONBLOCK );
@@ -2393,7 +2874,7 @@ static struct sock *accept_socket( struct sock *sock )
             release_object( acceptsock );
             return NULL;
         }
-        allow_fd_caching( acceptsock->fd );
+        sock_allow_fd_caching( acceptsock );
         unix_len = sizeof(unix_addr);
         if (!getsockname( acceptfd, &unix_addr.addr, &unix_len ))
         {
@@ -2457,6 +2938,12 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
     fd_copy_completion( acceptsock->fd, newfd );
     release_object( acceptsock->fd );
     acceptsock->fd = newfd;
+#ifdef __APPLE__
+    acceptsock->fd_cached = 1; /* WINESKIN: see allow_fd_caching( newfd ) above */
+    /* WINESKIN: the address it was bound to went with its unix socket */
+    acceptsock->host_bound = 0;
+    shared_addr_leave( acceptsock );
+#endif
 
     unix_len = sizeof(unix_addr);
     if (!getsockname( get_unix_fd( newfd ), &unix_addr.addr, &unix_len ))
@@ -2902,6 +3389,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
     case IOCTL_AFD_LISTEN:
     {
         const struct afd_listen_params *params = get_req_data();
+#ifdef __APPLE__
+        int waiting = 0; /* WINESKIN: does the socket wait for the listener of its address? */
+#endif
 
         if (get_req_data_size() < sizeof(*params))
         {
@@ -2921,16 +3411,46 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             return;
         }
 
+#ifdef __APPLE__
+        /* WINESKIN: see shared_addr_buckets */
+        if (sock->state == SOCK_CONNECTED)
+        {
+            set_error( STATUS_CONNECTION_ACTIVE );
+            return;
+        }
+        sock->backlog = params->backlog;
+        if (sock->addr_shared && (sock->state == SOCK_UNCONNECTED || sock->state == SOCK_LISTENING)
+            && !sock->host_listening && get_host_listener( sock ))
+        {
+            /* the address has its listener; this one is next when the ones before it are closed, with its unix
+             * socket unbound (one bound for a connect that failed gets a new one) */
+            if (sock->host_bound && renew_stream_socket( sock )) return;
+            waiting = 1;
+        }
+        else if (!listen_host_socket( sock ))
+        {
+            if (sock->addr_shared) shared_addr_unbind_idle( sock );
+        }
+        else
+#else
         if (listen( unix_fd, params->backlog ) < 0)
+#endif
         {
             set_error( sock_get_ntstatus( errno ) );
             return;
         }
 
+#ifdef __APPLE__
+        if (sock->state != SOCK_LISTENING) sock->listen_order = ++listen_count; /* WINESKIN */
+#endif
         sock->state = SOCK_LISTENING;
 
         /* a listening socket can no longer be accepted into */
-        allow_fd_caching( sock->fd );
+#ifdef __APPLE__
+        /* WINESKIN: a waiting listener's unix socket is still to be bound, and may be renewed */
+        if (!waiting)
+#endif
+        sock_allow_fd_caching( sock );
 
         /* we may already be selecting for AFD_POLL_ACCEPT */
         sock_reselect( sock );
@@ -2945,6 +3465,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         struct connect_req *req;
         socklen_t unix_len;
         int send_len, ret;
+#ifdef __APPLE__
+        int bound_now = 0; /* WINESKIN: was the unix socket bound for this connect? */
+#endif
 
         if (get_req_data_size() < sizeof(*params) ||
             get_req_data_size() - sizeof(*params) < params->addr_len)
@@ -3028,6 +3551,18 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             else unix_addr.in6.sin6_port = htons( 9 );
         }
 #endif
+#ifdef __APPLE__
+        /* WINESKIN: see shared_addr_buckets */
+        if (sock->addr_shared && !sock->host_bound)
+        {
+            if (bind_host_socket( sock ) < 0)
+            {
+                set_error( sock_get_ntstatus( errno ) );
+                return;
+            }
+            bound_now = 1;
+        }
+#endif
         ret = connect( unix_fd, &unix_addr.addr, unix_len );
 #ifdef __APPLE__
         /* WINESKIN: an AF_UNSPEC address dissolves a datagram socket's association (connected or not, as on
@@ -3069,16 +3604,28 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 
         if (ret < 0 && errno != EINPROGRESS)
         {
+#ifdef __APPLE__
+            /* WINESKIN: a unix socket bound for this connect and left unconnected is the newest of its address
+             * and would take the listener's connections (see shared_addr_buckets): the socket gets a new one */
+            if (bound_now)
+            {
+                int err = errno;
+
+                if (!renew_stream_socket( sock )) shared_addr_keep_port( sock, NULL );
+                errno = err;
+            }
+#endif
             set_error( sock_get_ntstatus( errno ) );
             return;
         }
 
         /* a connected or connecting socket can no longer be accepted into */
 #ifdef __APPLE__
-        /* WINESKIN: a stream socket's fd is cached once connected (renew_stream_socket) */
-        if (sock->type != WS_SOCK_STREAM || !ret)
+        /* WINESKIN: a stream socket's fd is cached once connected (renew_stream_socket); one that connected
+         * at once but has data to send is connecting until the data is sent */
+        if (sock->type != WS_SOCK_STREAM || (!ret && !send_len))
 #endif
-        allow_fd_caching( sock->fd );
+        sock_allow_fd_caching( sock );
 
         unix_len = sizeof(unix_addr);
         getsockname( unix_fd, &unix_addr.addr, &unix_len );
@@ -3326,6 +3873,11 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         data_size_t in_size;
         socklen_t unix_len;
         int v6only = 1;
+        int host_bind = 1; /* WINESKIN: is the unix socket bound in this request? */
+#ifdef __APPLE__
+        union unix_sockaddr host_addr;
+        socklen_t host_len;
+#endif
 
         /* the ioctl is METHOD_NEITHER, so ntdll gives us the output buffer as
          * input */
@@ -3387,6 +3939,15 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         if (check_addr_usage( sock, &bind_addr, v6only ))
             return;
 
+#ifdef __APPLE__
+        /* WINESKIN: an address that a socket of shared_addr_buckets holds is this socket's without a bind of
+         * its unix socket (an IPv4-mapped address only where the socket takes IPv4) */
+        host_addr = bind_addr;
+        if (should_track_conflicts_for_addr( sock, &bind_addr ) && is_shared_addr( sock, &bind_addr, v6only )
+            && !(v6only && bind_addr.addr.sa_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED( &bind_addr.in6.sin6_addr )))
+            host_bind = 0;
+#endif
+
 #ifdef HAS_BLUETOOTH
         if (unix_addr.rfcomm.rc_family == AF_BLUETOOTH
             && !(unix_addr.rfcomm.rc_channel >= 1 && unix_addr.rfcomm.rc_channel <= 30))
@@ -3421,7 +3982,13 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
         else
 #endif
-        if (bind( unix_fd, &bind_addr.addr, unix_len ) < 0)
+        if (host_bind && bind( unix_fd, &bind_addr.addr, unix_len ) < 0
+#ifdef __APPLE__
+            /* WINESKIN */
+            && (errno != EADDRINUSE || !should_track_conflicts_for_addr( sock, &bind_addr )
+                || bind_beside_own_sockets( sock, &bind_addr, unix_len ) < 0)
+#endif
+           )
         {
             if (errno == EADDRINUSE && sock->reuseaddr)
                 errno = EACCES;
@@ -3443,16 +4010,36 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 
         sock->bound = 1;
         sock->user_bound = 1; /* WINESKIN */
+#ifdef __APPLE__
+        host_len = unix_len;
+#endif
 
         unix_len = sizeof(bind_addr);
-        if (!getsockname( unix_fd, &bind_addr.addr, &unix_len ))
+        if (!host_bind || !getsockname( unix_fd, &bind_addr.addr, &unix_len ))
         {
+#ifdef __APPLE__
+            /* WINESKIN: the port macOS chose for port 0 */
+            if (host_addr.addr.sa_family == AF_INET && bind_addr.addr.sa_family == AF_INET)
+                host_addr.in.sin_port = bind_addr.in.sin_port;
+            else if (host_addr.addr.sa_family == AF_INET6 && bind_addr.addr.sa_family == AF_INET6)
+                host_addr.in6.sin6_port = bind_addr.in6.sin6_port;
+#endif
             /* store the interface or magic loopback address instead of the
              * actual unix address */
             if (bind_addr.addr.sa_family == AF_INET)
                 bind_addr.in.sin_addr = unix_addr.in.sin_addr;
+#ifdef __APPLE__
+            /* WINESKIN: macOS names a socket bound to the IPv4-mapped wildcard [::]; it has only the IPv4
+             * wildcard, as the program asked */
+            if (bind_addr.addr.sa_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED( &host_addr.in6.sin6_addr ))
+                bind_addr.in6.sin6_addr = host_addr.in6.sin6_addr;
+#endif
             sock->addr_len = sockaddr_from_unix( &bind_addr, &sock->addr.addr, sizeof(sock->addr) );
         }
+#ifdef __APPLE__
+        if (should_track_conflicts_for_addr( sock, &host_addr ))
+            shared_addr_enter( sock, &host_addr, host_len, host_bind, v6only );
+#endif
 
         update_addr_usage( sock, &bind_addr, v6only );
 
@@ -3590,6 +4177,48 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         return;
     }
 
+#ifdef __APPLE__
+    /* WINESKIN: IPV6_V6ONLY can't change once the program bound the socket (WSAEINVAL, as macOS refuses it for a
+     * bound unix socket), also where the unix socket is bound later (see shared_addr_buckets). Changing it on an
+     * unbound IPv4 socket succeeds. */
+    case IOCTL_AFD_WINE_SET_IPV6_V6ONLY:
+        if (sock->family != WS_AF_INET6 && !sock->bound) return;
+        if (sock->family == WS_AF_INET6 && sock->bound)
+        {
+            set_error( sock_get_ntstatus( EINVAL ) );
+            return;
+        }
+        if (setsockopt( unix_fd, IPPROTO_IPV6, IPV6_V6ONLY, get_req_data(), get_req_data_size() ) < 0)
+            set_error( sock_get_ntstatus( errno ) );
+        return;
+
+    /* WINESKIN: see sock_set_oobinline */
+    case IOCTL_AFD_WINE_GET_SO_OOBINLINE:
+    {
+        int value;
+
+        sock_oob_emulation_check( sock );
+        value = is_oobinline( sock );
+
+        set_reply_data( &value, min( get_reply_max_size(), sizeof(value) ));
+        return;
+    }
+
+    case IOCTL_AFD_WINE_SET_SO_OOBINLINE:
+    {
+        int value;
+
+        if (get_req_data_size() < sizeof(value))
+        {
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+        memcpy( &value, get_req_data(), sizeof(value) );
+        sock_set_oobinline( sock, value );
+        return;
+    }
+#endif
+
     case IOCTL_AFD_WINE_GET_SO_RCVBUF:
     {
         int rcvbuf = sock->rcvbuf;
@@ -3676,7 +4305,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         else
             ret = setsockopt( unix_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse) );
 #ifdef __APPLE__
-        if (!ret) ret = setsockopt( unix_fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse) );
+        /* WINESKIN: a socket of shared_addr_buckets keeps the option it was bound with: the unix sockets of
+         * its address that are bound after it need it */
+        if (!ret && !sock->addr_shared) ret = setsockopt( unix_fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse) );
 #endif
         if (ret)
             set_error( sock_get_ntstatus( errno ) );
