@@ -2110,6 +2110,24 @@ static void nvfp_shadow_order(struct wined3d_unordered_access_view_gl *view_gl, 
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_WRITE_BUFFER, 0);
 }
 
+/* WINESKIN: a shadow's storage is given once, for one size (a shadow of another size is a new buffer: the driver
+ * faults when storage it moved to video memory is re-specified while in use), in video memory: the GPU stores to it
+ * and copies it to and from the texture, all ~10 times faster there than in system memory (a 7.9 MB write-back
+ * 0.81 against 0.08 ms, ~/WineskinTests/nexprof/xfer). The driver puts there storage of static copy usage given
+ * through the array or texture buffer target; given through a pixel pack or copy target, or of another usage, it
+ * stays in system memory. WINESKIN_NVFP_SHADOW_SYSMEM=1 keeps shadows in system memory. */
+static GLenum nvfp_shadow_usage(void)
+{
+    static int sysmem = -1;
+
+    if (sysmem < 0)
+    {
+        const char *env = getenv("WINESKIN_NVFP_SHADOW_SYSMEM");
+        sysmem = env && *env == '1';
+    }
+    return sysmem ? GL_DYNAMIC_DRAW : GL_STATIC_COPY;
+}
+
 /* WINESKIN: makes a 2D texture view's linear shadow current for a draw whose
  * translated pixel shader reaches view slot "slot" through it (nvfp_shader.c,
  * nvfp_texel()): the fast path has no validated GPU address of a texture's own
@@ -2141,9 +2159,9 @@ static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl 
         view_gl->nvfp_shadow_texture = 0;
         view_gl->nvfp_shadow_loaded = false;
         GL_EXTCALL(glGenBuffers(1, &view_gl->nvfp_shadow_bo));
-        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, view_gl->nvfp_shadow_bo);
-        GL_EXTCALL(glBufferData(GL_PIXEL_PACK_BUFFER, layout.size + 16, NULL, GL_DYNAMIC_DRAW));
-        wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+        wined3d_context_gl_bind_bo(context_gl, GL_TEXTURE_BUFFER, view_gl->nvfp_shadow_bo);
+        GL_EXTCALL(glBufferData(GL_TEXTURE_BUFFER, layout.size + 16, NULL, nvfp_shadow_usage()));
+        wined3d_context_gl_bind_bo(context_gl, GL_TEXTURE_BUFFER, 0);
         view_gl->nvfp_shadow_size = layout.size;
         /* The driver makes the buffer's GPU resource for its first use, which
          * the address lookup below looks for. */
