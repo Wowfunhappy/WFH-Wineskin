@@ -3781,6 +3781,16 @@ static void test_framebuffer(void)
     ok_ret( GL_NO_ERROR, glGetError() );
     ok_x4( status, ==, GL_FRAMEBUFFER_COMPLETE );
 
+    /* the rest needs OpenGL 4.5 (ARB_framebuffer_no_attachments, ARB_direct_state_access) and EXT_direct_state_access */
+    if (!ext.glGetFramebufferParameteriv || !ext.glGetNamedFramebufferParameteriv || !ext.glGetFramebufferParameterivEXT ||
+        !ext.glGetNamedFramebufferParameterivEXT || !ext.glCreateFramebuffers || !ext.glCreateRenderbuffers)
+    {
+        skip( "framebuffer parameter queries or direct state access not supported\n" );
+        ok_ret( TRUE, wglDeleteContext( ctx ) );
+        DestroyWindow( hwnd );
+        return;
+    }
+
     /* only glGetFramebufferParameterivEXT allows querying draw/read buffers */
     ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DRAW_BUFFER, &value );
     ok_ret( GL_INVALID_ENUM, glGetError() );
@@ -5292,15 +5302,20 @@ static void test_memory_map( HDC hdc)
     ext.glBindBuffer( GL_ARRAY_BUFFER, dst );
     ext.glBufferData( GL_ARRAY_BUFFER, sizeof(data), NULL, GL_STATIC_DRAW );
 
-    ext.glBindBuffer( GL_COPY_READ_BUFFER, src );
-    ext.glBindBuffer( GL_COPY_WRITE_BUFFER, dst );
-    ext.glCopyBufferSubData( GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(data) );
+    /* OpenGL 3.1 or ARB_copy_buffer */
+    if (ext.glCopyBufferSubData)
+    {
+        ext.glBindBuffer( GL_COPY_READ_BUFFER, src );
+        ext.glBindBuffer( GL_COPY_WRITE_BUFFER, dst );
+        ext.glCopyBufferSubData( GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(data) );
 
-    dst_ptr = ext.glMapBuffer( GL_COPY_WRITE_BUFFER, GL_READ_ONLY );
-    check_gl_error( GL_NO_ERROR );
-    ok( !((UINT_PTR)dst_ptr & 0xf), "pointer not aligned\n" );
-    ok( !memcmp( dst_ptr, "abcdef", 6 ), "unexpected src data %s\n", debugstr_an(src_ptr, 6) );
-    ext.glUnmapBuffer( GL_COPY_WRITE_BUFFER );
+        dst_ptr = ext.glMapBuffer( GL_COPY_WRITE_BUFFER, GL_READ_ONLY );
+        check_gl_error( GL_NO_ERROR );
+        ok( !((UINT_PTR)dst_ptr & 0xf), "pointer not aligned\n" );
+        ok( !memcmp( dst_ptr, "abcdef", 6 ), "unexpected src data %s\n", debugstr_an(src_ptr, 6) );
+        ext.glUnmapBuffer( GL_COPY_WRITE_BUFFER );
+    }
+    else skip( "glCopyBufferSubData not available\n" );
 
     if (ext.glMapBufferRange)
     {
@@ -5321,15 +5336,18 @@ static void test_memory_map( HDC hdc)
 
         ext.glUnmapBuffer( GL_ARRAY_BUFFER );
 
-        ext.glCopyBufferSubData( GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(data) );
+        if (ext.glCopyBufferSubData)
+        {
+            ext.glCopyBufferSubData( GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(data) );
 
-        ext.glBindBuffer( GL_ARRAY_BUFFER, dst );
-        dst_ptr = ext.glMapBufferRange( GL_ARRAY_BUFFER, 2, 10, GL_MAP_READ_BIT );
-        ok( ((UINT_PTR)dst_ptr & 0xf) == 2, "pointer not aligned\n" );
+            ext.glBindBuffer( GL_ARRAY_BUFFER, dst );
+            dst_ptr = ext.glMapBufferRange( GL_ARRAY_BUFFER, 2, 10, GL_MAP_READ_BIT );
+            ok( ((UINT_PTR)dst_ptr & 0xf) == 2, "pointer not aligned\n" );
 
-        ok( !memcmp( dst_ptr, "cDEFGhijkl", 10 ), "unexpected src data %s\n", debugstr_an(dst_ptr, 10) );
+            ok( !memcmp( dst_ptr, "cDEFGhijkl", 10 ), "unexpected src data %s\n", debugstr_an(dst_ptr, 10) );
 
-        ext.glUnmapBuffer( GL_ARRAY_BUFFER );
+            ext.glUnmapBuffer( GL_ARRAY_BUFFER );
+        }
         check_gl_error( GL_NO_ERROR );
     }
     else skip( "glMapBufferRange not available\n" );
@@ -5570,9 +5588,12 @@ static void test_other_process_window( HDC hdc )
     ok_ptr( ctx, !=, NULL );
     ok_ret( TRUE, wglMakeCurrent( hdc, ctx ) );
 
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
 
     glClearColor( 1.0, 0.0, 0.0, 1.0 );
     ok_ret( 0, glGetError() );
@@ -5653,9 +5674,12 @@ static void test_other_process_window( HDC hdc )
     ok_ptr( child_ctx, !=, NULL );
     ok_ret( TRUE, wglMakeCurrent( child_hdc, child_ctx ) );
 
-    ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
-    ok_ret( GL_NO_ERROR, glGetError() );
-    ok_x4( value, ==, GL_TRUE );
+    if (ext.glGetFramebufferParameteriv)
+    {
+        ext.glGetFramebufferParameteriv( GL_FRAMEBUFFER, GL_DOUBLEBUFFER, &value );
+        ok_ret( GL_NO_ERROR, glGetError() );
+        ok_x4( value, ==, GL_TRUE );
+    }
 
     glClearColor( 1.0, 0.0, 0.0, 1.0 );
     ok_ret( 0, glGetError() );
