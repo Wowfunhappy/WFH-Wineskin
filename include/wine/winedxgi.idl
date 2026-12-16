@@ -37,6 +37,23 @@ interface IWineDXGISwapChainFactory : IUnknown
     );
 }
 
+/* A swap chain made by IDXGIFactory2::CreateSwapChainForComposition(), as dcomp.dll sees it: Commit() shows it in
+ * "window" with its top-left corner at "origin" (client coordinates), cut to "clip" (client coordinates, or none); a
+ * NULL window takes it out of every window. Presents of a swap chain in no window show nothing. */
+[
+    object,
+    local,
+    uuid(7c38acb7-92fe-4c47-9373-ca7b2867a4d5)
+]
+interface IWineDXGICompositionSwapChain : IUnknown
+{
+    HRESULT set_composition_target(
+        [in] HWND window,
+        [in] const POINT *origin,
+        [in] const RECT *clip
+    );
+}
+
 [
     object,
     local,

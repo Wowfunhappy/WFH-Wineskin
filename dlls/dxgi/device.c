@@ -487,6 +487,61 @@ static HRESULT STDMETHODCALLTYPE dxgi_swapchain_factory_create_swapchain(IWineDX
     return S_OK;
 }
 
+/* WINESKIN: a swap chain for composition lives on the hidden device window of the device's factory until
+ * dcomp.dll's Commit() places it in a window. */
+HRESULT dxgi_device_create_composition_swapchain(struct dxgi_device *device, IDXGIFactory *factory,
+        const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **swapchain)
+{
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc = {.Windowed = TRUE};
+    struct wined3d_swapchain_desc wined3d_desc;
+    IWineDXGIFactory *device_factory;
+    struct d3d11_swapchain *object;
+    IDXGIOutput *output;
+    HWND window;
+    HRESULT hr;
+
+    TRACE("device %p, factory %p, desc %p, swapchain %p.\n", device, factory, desc, swapchain);
+
+    if (!unsafe_impl_from_IDXGIFactory(factory))
+    {
+        WARN("Factory %p is not a valid dxgi factory.\n", factory);
+        return E_FAIL;
+    }
+
+    if (FAILED(hr = IWineDXGIAdapter_GetParent(device->adapter, &IID_IWineDXGIFactory, (void **)&device_factory)))
+        return hr;
+    if ((window = dxgi_factory_get_device_window(unsafe_impl_from_IDXGIFactory((IDXGIFactory *)device_factory))))
+        hr = dxgi_get_output_from_window(device_factory, window, &output);
+    else
+        hr = E_FAIL;
+    IWineDXGIFactory_Release(device_factory);
+    if (FAILED(hr))
+    {
+        WARN("Failed to get the output of the device window, hr %#lx.\n", hr);
+        return hr;
+    }
+
+    hr = wined3d_swapchain_desc_from_dxgi(&wined3d_desc, output, window, desc, &fullscreen_desc);
+    IDXGIOutput_Release(output);
+    if (FAILED(hr))
+        return hr;
+
+    if (!(object = calloc(1, sizeof(*object))))
+        return E_OUTOFMEMORY;
+    object->composition = TRUE;
+
+    if (FAILED(hr = d3d11_swapchain_init(object, device, &wined3d_desc, desc, &fullscreen_desc)))
+    {
+        WARN("Failed to initialise swapchain, hr %#lx.\n", hr);
+        return hr;
+    }
+
+    TRACE("Created swapchain %p for composition.\n", object);
+
+    *swapchain = (IDXGISwapChain1 *)&object->IDXGISwapChain4_iface;
+    return S_OK;
+}
+
 static const struct IWineDXGISwapChainFactoryVtbl dxgi_swapchain_factory_vtbl =
 {
     dxgi_swapchain_factory_QueryInterface,

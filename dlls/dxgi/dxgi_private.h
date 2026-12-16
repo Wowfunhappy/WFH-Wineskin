@@ -165,11 +165,24 @@ struct d3d11_swapchain
     IDXGIOutput *target;
     LONG present_count;
     LONG in_set_fullscreen_state;
+
+    /* WINESKIN: a swap chain for composition (CreateSwapChainForComposition()) has no window of its own: dcomp.dll's
+     * Commit() places it in one (IWineDXGICompositionSwapChain), and until then its presents show nothing. The last
+     * of those is shown when it gets a window ("composition_pending"). Guarded by the wined3d mutex. */
+    IWineDXGICompositionSwapChain IWineDXGICompositionSwapChain_iface;
+    BOOL composition;
+    HWND composition_window;
+    POINT composition_origin;
+    BOOL composition_clipped;
+    RECT composition_clip;
+    BOOL composition_pending;
 };
 
 HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
         struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc,
         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc);
+HRESULT dxgi_device_create_composition_swapchain(struct dxgi_device *device, IDXGIFactory *factory,
+        const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **swapchain);
 
 HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *queue, HWND window,
         const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreen_desc,

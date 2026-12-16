@@ -194,12 +194,80 @@ static HRESULT dxgi_swapchain_resize_target(struct wined3d_swapchain_state *stat
 static HWND d3d11_swapchain_get_hwnd(struct d3d11_swapchain *swapchain)
 {
     struct wined3d_swapchain_desc wined3d_desc;
+    HWND window;
 
     wined3d_mutex_lock();
     wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
+    /* WINESKIN: a swap chain for composition is where Commit() placed it, or on the factory's hidden device window */
+    window = swapchain->composition_window ? swapchain->composition_window : wined3d_desc.device_window;
     wined3d_mutex_unlock();
 
-    return wined3d_desc.device_window;
+    return window;
+}
+
+/* WINESKIN: the part of a composition swap chain's buffer that its window shows ("src") and where ("dst"), FALSE if
+ * none. Called with the wined3d mutex held. */
+static BOOL d3d11_swapchain_composition_rects(struct d3d11_swapchain *swapchain, RECT *src, RECT *dst)
+{
+    struct wined3d_swapchain_desc wined3d_desc;
+    const POINT *origin = &swapchain->composition_origin;
+
+    if (!swapchain->composition_window)
+        return FALSE;
+
+    wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
+    SetRect(dst, origin->x, origin->y, origin->x + wined3d_desc.backbuffer_width,
+            origin->y + wined3d_desc.backbuffer_height);
+    if (swapchain->composition_clipped && !IntersectRect(dst, dst, &swapchain->composition_clip))
+        return FALSE;
+    if (IsRectEmpty(dst))
+        return FALSE;
+    *src = *dst;
+    OffsetRect(src, -origin->x, -origin->y);
+    return TRUE;
+}
+
+/* WINESKIN: a present of a swap chain for composition shows its buffer where Commit() placed it, at its own size; one
+ * in no window shows nothing, and the window shows its last present when it is placed. */
+static HRESULT d3d11_swapchain_present_composition(struct d3d11_swapchain *swapchain,
+        unsigned int sync_interval, unsigned int flags)
+{
+    BOOL shown;
+    RECT src, dst;
+    HWND window;
+    HRESULT hr;
+
+    wined3d_mutex_lock();
+    window = swapchain->composition_window;
+    shown = d3d11_swapchain_composition_rects(swapchain, &src, &dst);
+    if (!(flags & DXGI_PRESENT_TEST))
+        swapchain->composition_pending = !shown;
+    wined3d_mutex_unlock();
+
+    if (shown && IsIconic(GetAncestor(window, GA_ROOT)))
+    {
+        if (!(flags & DXGI_PRESENT_TEST))
+            wined3d_swapchain_release_frame_latency(swapchain->wined3d_swapchain);
+        return DXGI_STATUS_OCCLUDED;
+    }
+
+    if (flags & ~(DXGI_PRESENT_TEST | DXGI_PRESENT_ALLOW_TEARING))
+        FIXME("Unimplemented flags %#x.\n", flags);
+    if (flags & DXGI_PRESENT_TEST)
+        return S_OK;
+
+    if (!shown)
+    {
+        TRACE("Swapchain %p is in no window.\n", swapchain);
+        wined3d_swapchain_release_frame_latency(swapchain->wined3d_swapchain);
+        InterlockedIncrement(&swapchain->present_count);
+        return S_OK;
+    }
+
+    /* The window is the present's override: each present puts the wined3d swapchain in its override's window. */
+    if (SUCCEEDED(hr = wined3d_swapchain_present(swapchain->wined3d_swapchain, &src, &dst, window, sync_interval, 0)))
+        InterlockedIncrement(&swapchain->present_count);
+    return hr;
 }
 
 static inline struct d3d11_swapchain *d3d11_swapchain_from_IDXGISwapChain4(IDXGISwapChain4 *iface)
@@ -211,6 +279,8 @@ static inline struct d3d11_swapchain *d3d11_swapchain_from_IDXGISwapChain4(IDXGI
 
 static HRESULT STDMETHODCALLTYPE d3d11_swapchain_QueryInterface(IDXGISwapChain4 *iface, REFIID riid, void **object)
 {
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+
     TRACE("iface %p, riid %s, object %p\n", iface, debugstr_guid(riid), object);
 
     if (IsEqualGUID(riid, &IID_IUnknown)
@@ -224,6 +294,13 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_QueryInterface(IDXGISwapChain4 
     {
         IUnknown_AddRef(iface);
         *object = iface;
+        return S_OK;
+    }
+
+    if (IsEqualGUID(riid, &IID_IWineDXGICompositionSwapChain) && swapchain->composition)
+    {
+        IUnknown_AddRef(iface);
+        *object = &swapchain->IWineDXGICompositionSwapChain_iface;
         return S_OK;
     }
 
@@ -334,6 +411,9 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
         return DXGI_ERROR_INVALID_CALL;
     }
 
+    if (swapchain->composition)
+        return d3d11_swapchain_present_composition(swapchain, sync_interval, flags);
+
     if (IsIconic(d3d11_swapchain_get_hwnd(swapchain)))
     {
         /* WINESKIN: an application waits for the frame latency object before each frame, and for its
@@ -407,6 +487,12 @@ static HRESULT STDMETHODCALLTYPE DECLSPEC_HOTPATCH d3d11_swapchain_SetFullscreen
     if (!fullscreen && target)
     {
         WARN("Invalid call.\n");
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (fullscreen && swapchain->composition)
+    {
+        WARN("Swapchain %p is for composition.\n", swapchain);
         return DXGI_ERROR_INVALID_CALL;
     }
 
@@ -540,7 +626,7 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDesc(IDXGISwapChain4 *iface,
             wined3d_desc.multisample_type, wined3d_desc.multisample_quality);
     desc->BufferUsage = dxgi_usage_from_wined3d_bind_flags(wined3d_desc.backbuffer_bind_flags);
     desc->BufferCount = wined3d_desc.backbuffer_count;
-    desc->OutputWindow = wined3d_desc.device_window;
+    desc->OutputWindow = swapchain->composition ? NULL : wined3d_desc.device_window;
     desc->Windowed = wined3d_desc.windowed;
     desc->SwapEffect = dxgi_swap_effect_from_wined3d(wined3d_desc.swap_effect);
     desc->Flags = dxgi_swapchain_flags_from_wined3d(wined3d_desc.flags);
@@ -569,6 +655,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_ResizeBuffers(IDXGISwapChain4 *
 
     if (flags & ~supported_flags)
         FIXME("Ignoring flags %#x.\n", flags & ~supported_flags);
+
+    if (swapchain->composition && (!width || !height))
+    {
+        WARN("Swapchain %p is for composition: it has no window to take a size from.\n", swapchain);
+        return DXGI_ERROR_INVALID_CALL;
+    }
 
     wined3d_mutex_lock();
     wined3d_swapchain_get_desc(swapchain->wined3d_swapchain, &wined3d_desc);
@@ -726,6 +818,12 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetHwnd(IDXGISwapChain4 *iface,
     if (!hwnd)
     {
         WARN("Invalid pointer.\n");
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (swapchain->composition)
+    {
+        WARN("Swapchain %p is for composition.\n", swapchain);
         return DXGI_ERROR_INVALID_CALL;
     }
 
@@ -1046,6 +1144,74 @@ static HRESULT d3d11_swapchain_create_d3d11_textures(struct d3d11_swapchain *swa
     return hr;
 }
 
+static inline struct d3d11_swapchain *d3d11_swapchain_from_IWineDXGICompositionSwapChain(
+        IWineDXGICompositionSwapChain *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d11_swapchain, IWineDXGICompositionSwapChain_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_composition_swapchain_QueryInterface(IWineDXGICompositionSwapChain *iface,
+        REFIID riid, void **object)
+{
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IWineDXGICompositionSwapChain(iface);
+
+    return d3d11_swapchain_QueryInterface(&swapchain->IDXGISwapChain4_iface, riid, object);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_composition_swapchain_AddRef(IWineDXGICompositionSwapChain *iface)
+{
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IWineDXGICompositionSwapChain(iface);
+
+    return d3d11_swapchain_AddRef(&swapchain->IDXGISwapChain4_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d3d11_composition_swapchain_Release(IWineDXGICompositionSwapChain *iface)
+{
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IWineDXGICompositionSwapChain(iface);
+
+    return d3d11_swapchain_Release(&swapchain->IDXGISwapChain4_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d11_composition_swapchain_set_composition_target(
+        IWineDXGICompositionSwapChain *iface, HWND window, const POINT *origin, const RECT *clip)
+{
+    struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IWineDXGICompositionSwapChain(iface);
+    BOOL present = FALSE;
+    RECT src, dst;
+
+    TRACE("iface %p, window %p, origin %s, clip %s.\n", iface, window,
+            origin ? wine_dbg_sprintf("(%ld,%ld)", origin->x, origin->y) : "(null)", wine_dbgstr_rect(clip));
+
+    if (window && !IsWindow(window))
+        return E_INVALIDARG;
+
+    wined3d_mutex_lock();
+    swapchain->composition_window = window;
+    swapchain->composition_origin.x = origin ? origin->x : 0;
+    swapchain->composition_origin.y = origin ? origin->y : 0;
+    if ((swapchain->composition_clipped = !!clip))
+        swapchain->composition_clip = *clip;
+    if (swapchain->composition_pending && d3d11_swapchain_composition_rects(swapchain, &src, &dst))
+    {
+        swapchain->composition_pending = FALSE;
+        present = TRUE;
+    }
+    wined3d_mutex_unlock();
+
+    if (present && !IsIconic(GetAncestor(window, GA_ROOT)))
+        wined3d_swapchain_present(swapchain->wined3d_swapchain, &src, &dst, window, 0, 0);
+
+    return S_OK;
+}
+
+static const struct IWineDXGICompositionSwapChainVtbl d3d11_composition_swapchain_vtbl =
+{
+    d3d11_composition_swapchain_QueryInterface,
+    d3d11_composition_swapchain_AddRef,
+    d3d11_composition_swapchain_Release,
+    d3d11_composition_swapchain_set_composition_target,
+};
+
 /* Frees "swapchain" when it fails: once the wined3d swapchain exists, the swapchain is its parent and goes with it. */
 HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_device *device,
         struct wined3d_swapchain_desc *desc, const DXGI_SWAP_CHAIN_DESC1 *swapchain_desc,
@@ -1073,6 +1239,7 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
     IWineDXGIDevice_AddRef(swapchain->device = &device->IWineDXGIDevice_iface);
 
     swapchain->IDXGISwapChain4_iface.lpVtbl = &d3d11_swapchain_vtbl;
+    swapchain->IWineDXGICompositionSwapChain_iface.lpVtbl = &d3d11_composition_swapchain_vtbl;
     swapchain->state_parent.ops = &d3d11_swapchain_state_parent_ops;
     swapchain->fullscreen_desc = *fullscreen_desc;
     swapchain->stereo = swapchain_desc->Stereo;

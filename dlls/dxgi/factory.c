@@ -387,13 +387,83 @@ static void STDMETHODCALLTYPE dxgi_factory_UnregisterOcclusionStatus(IWineDXGIFa
     FIXME("iface %p, cookie %#lx stub!\n", iface, cookie);
 }
 
+/* WINESKIN: WINESKIN_NO_DCOMP=1 turns DirectComposition off, in dcomp.dll and here. */
+static BOOL dxgi_composition_disabled(void)
+{
+    char value[2];
+
+    return GetEnvironmentVariableA("WINESKIN_NO_DCOMP", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
         IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *output, IDXGISwapChain1 **swapchain)
 {
-    FIXME("iface %p, device %p, desc %p, output %p, swapchain %p stub!\n",
+    ID3D12CommandQueue *command_queue;
+    IWineDXGIDevice *wine_device;
+    struct dxgi_device *dxgi_device;
+    HRESULT hr;
+
+    TRACE("iface %p, device %p, desc %p, output %p, swapchain %p.\n",
             iface, device, desc, output, swapchain);
 
-    return E_NOTIMPL;
+    if (dxgi_composition_disabled())
+    {
+        FIXME("DirectComposition is off (WINESKIN_NO_DCOMP).\n");
+        return E_NOTIMPL;
+    }
+
+    if (!device || !desc || !swapchain)
+    {
+        WARN("Invalid pointer.\n");
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (desc->Stereo)
+    {
+        FIXME("Stereo swapchains are not supported.\n");
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    if (!dxgi_validate_swapchain_desc(desc))
+        return DXGI_ERROR_INVALID_CALL;
+
+    if (desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && desc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD)
+    {
+        WARN("Swap effect %#x is not a flip model.\n", desc->SwapEffect);
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (desc->Scaling != DXGI_SCALING_STRETCH || !desc->Width || !desc->Height)
+    {
+        WARN("Invalid scaling %#x or size %ux%u.\n", desc->Scaling, desc->Width, desc->Height);
+        return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (desc->AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED || desc->AlphaMode == DXGI_ALPHA_MODE_STRAIGHT)
+        FIXME("Alpha mode %#x: the swapchain is shown opaque.\n", desc->AlphaMode);
+
+    if (output)
+        FIXME("Ignoring output %p.\n", output);
+
+    if (SUCCEEDED(IUnknown_QueryInterface(device, &IID_IWineDXGIDevice, (void **)&wine_device)))
+    {
+        if ((dxgi_device = unsafe_impl_from_IWineDXGIDevice(wine_device)))
+            hr = dxgi_device_create_composition_swapchain(dxgi_device, (IDXGIFactory *)iface, desc, swapchain);
+        else
+            hr = DXGI_ERROR_UNSUPPORTED;
+        IWineDXGIDevice_Release(wine_device);
+        return hr;
+    }
+
+    if (SUCCEEDED(IUnknown_QueryInterface(device, &IID_ID3D12CommandQueue, (void **)&command_queue)))
+    {
+        FIXME("Swapchains for composition of Direct3D 12 command queues are not implemented.\n");
+        ID3D12CommandQueue_Release(command_queue);
+        return E_NOTIMPL;
+    }
+
+    ERR("This is not the device we're looking for.\n");
+    return DXGI_ERROR_UNSUPPORTED;
 }
 
 static UINT STDMETHODCALLTYPE dxgi_factory_GetCreationFlags(IWineDXGIFactory *iface)
