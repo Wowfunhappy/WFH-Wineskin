@@ -74,7 +74,6 @@ struct macdrv_context
     BOOL                    legacy_host; /* WINESKIN: the host context is a legacy (2.1) one */
     struct legacy_vao      *vaos; /* WINESKIN: the context's vertex array objects, by name, on a legacy host context */
     unsigned int            vao_count, vao_size; /* WINESKIN */
-    GLuint                  vao_binding; /* WINESKIN: the bound one's name */
 };
 
 static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_context *base)
@@ -2110,16 +2109,29 @@ static void macdrv_glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat dept
     else if (buffer == GL_DEPTH_STENCIL && !drawbuffer) legacy_clear_depth_stencil(&depth, &stencil);
 }
 
+/* the program's name of the vertex array object bound on a legacy host context (macdrv_glBindVertexArray()); the host
+ * has the binding, which glPopClientAttrib() restores too */
+static GLuint legacy_vertex_array_binding(struct macdrv_context *context)
+{
+    GLint host = 0;
+    unsigned int i;
+
+    pglGetIntegerv(GL_VERTEX_ARRAY_BINDING_APPLE, &host);
+    for (i = 0; host && i < context->vao_count; ++i)
+        if (context->vaos[i].host == host) return context->vaos[i].name;
+    return 0;
+}
+
 /* The four values of a glGet*() that 3.0 adds and 2.1 has under no name. opengl32 answers them from the context's own
  * attributes after asking the driver, and a 2.1 context would take the name for an error (GL_INVALID_ENUM). The bound
- * vertex array object of a legacy host context is the program's name of it (macdrv_glBindVertexArray()). */
+ * vertex array object of a legacy host context is the program's name of it. */
 static BOOL legacy_gl30_value(GLenum pname, GLint *value)
 {
     struct macdrv_context *context;
 
     if (pname == GL_VERTEX_ARRAY_BINDING && (context = current_legacy_host_context()))
     {
-        *value = context->vao_binding;
+        *value = legacy_vertex_array_binding(context);
         return TRUE;
     }
     if (!current_legacy_context()) return FALSE;
@@ -2288,7 +2300,6 @@ static void legacy_bind_vertex_array(struct macdrv_context *context, GLuint arra
     }
     if (vao && !vao->host) p_glGenVertexArraysAPPLE(1, &vao->host);
     p_glBindVertexArrayAPPLE(vao ? vao->host : 0);
-    context->vao_binding = array;
 }
 
 static void legacy_delete_vertex_arrays(struct macdrv_context *context, GLsizei n, const GLuint *arrays)
@@ -2307,7 +2318,6 @@ static void legacy_delete_vertex_arrays(struct macdrv_context *context, GLsizei 
         if (!arrays[i] || !(vao = find_legacy_vao(context, arrays[i], &pos))) continue;
         /* the host binds array 0 when the bound array goes */
         if (vao->host) p_glDeleteVertexArraysAPPLE(1, &vao->host);
-        if (context->vao_binding == arrays[i]) context->vao_binding = 0;
         memmove(context->vaos + pos, context->vaos + pos + 1, (context->vao_count - pos - 1) * sizeof(*context->vaos));
         context->vao_count--;
     }
@@ -2589,7 +2599,7 @@ static GLint kept_glsl_source(GLuint shader, GLsizei size, GLchar *text)
     struct glsl_source *source;
     GLint ret = -1;
 
-    /* a deleted shader's name names no shader any more */
+    /* glIsShader() is FALSE for the name of a deleted shader */
     if (!context || !p_glIsShader(shader)) return -1;
     pthread_mutex_lock(&glsl_sources_lock);
     if ((source = *find_glsl_source(context, shader)))
