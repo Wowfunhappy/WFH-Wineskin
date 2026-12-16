@@ -127,6 +127,7 @@ struct native_type
     struct native_type *base;           /* TYPE_CLASS: the class it derives from, or NULL */
     BOOL is_static;                     /* TYPE_CLASS: a static class, of which there are no instances */
     BOOL formatted;                     /* TYPE_STRUCT, and TYPE_CLASS with StructLayout: it has a native layout */
+    BOOL zero_sized;                    /* without fields, of size 1 alone: a class derived from it starts at 0 */
     struct enumeration *enumeration;    /* TYPE_ENUM */
     enum native_kind enum_kind;         /* its number type */
     /* while its text is compiled */
@@ -1151,11 +1152,9 @@ static BOOL cs_field_initial( struct csharp *cs, struct native_type *in, struct 
     struct constant c;
 
     if (cs_keyword( cs, L"null" )) { f->initial = null; return reference; }
-    if (cs_keyword( cs, L"new" ))
+    if (f->type.kind == NK_STRUCT && cs_keyword( cs, L"new" ))
     {
-        if (f->type.kind != NK_STRUCT || f->is_array || !cs_name( cs, TRUE ) || !cs_punct( cs, '(' ) ||
-            !cs_punct( cs, ')' ))
-            return FALSE;
+        if (f->is_array || !cs_name( cs, TRUE ) || !cs_punct( cs, '(' ) || !cs_punct( cs, ')' )) return FALSE;
         f->initial = NULL;
         return TRUE;
     }
@@ -1185,7 +1184,7 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
     BOOL unicode = t->attrs.charset && one_of( t->attrs.charset, L"Unicode|Auto" );
     BOOL explicit = t->attrs.layout && same( t->attrs.layout, L"Explicit" ), ok = FALSE;
     BOOL is_class = t->kind == TYPE_CLASS;
-    unsigned int pack = t->attrs.pack ? t->attrs.pack : 8, offset = 0, end = 0;
+    unsigned int pack = t->attrs.pack ? t->attrs.pack : 8, offset = 0, end = 0, base_size = 0;
 
     if (t->laid_out) return TRUE;
     if (t->in_layout) return FALSE;  /* it holds itself, or derives from itself */
@@ -1212,7 +1211,9 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
             memcpy( t->fields, base->fields, base->field_count * sizeof(*t->fields) );
             t->field_count = base->field_count;
         }
-        offset = end = base->size;
+        /* the base class is the first member; Explicit offsets are counted after it (CLR: the parent's native
+         * size, 0 for one of no fields, "cbAdjustedParentLayoutNativeSize") */
+        offset = end = base_size = base->zero_sized ? 0 : base->size;
         t->align = base->align;
     }
     for (cs->p = t->body;;)
@@ -1325,7 +1326,7 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
             if (explicit)
             {
                 if (!a.has_offset) { field.name = NULL; break; }
-                field.offset = a.offset;
+                field.offset = a.offset + base_size;
             }
             else field.offset = offset = (offset + align - 1) & ~(align - 1);
             offset += size;
@@ -1345,7 +1346,7 @@ static BOOL layout_struct( struct csharp *cs, struct native_type *t )
     /* StructLayout's Size is the size, unless the fields need more; without it the end of the fields is aligned */
     if (t->attrs.size) t->size = max( t->attrs.size, end );
     else t->size = (end + t->align - 1) & ~(t->align - 1);
-    if (!t->size) t->size = 1;
+    if (!t->size) t->zero_sized = t->size = 1;
     if (explicit)
     {
         unsigned int i, j;
