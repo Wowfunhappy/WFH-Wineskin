@@ -113,6 +113,11 @@ struct performance
 struct message
 {
     struct list entry;
+    /* WINESKIN: a note whose note-on went to the port: the music time it is at, and the reference time it was sent
+     * for, which a tempo change doesn't move */
+    BOOL note_on_sent;
+    MUSIC_TIME note_on_music_time;
+    REFERENCE_TIME note_on_time;
     DMUS_PMSG msg;
 };
 
@@ -3468,9 +3473,17 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
 
         if (note->bFlags & DMUS_NOTEF_NOTEON)
         {
+            struct message *message = message_from_DMUS_PMSG(msg); /* WINESKIN */
+
             if (FAILED(hr = performance_send_midi_pmsg(This, msg, DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE,
                     MIDI_NOTE_ON, note->bMidiValue, note->bVelocity)))
                 WARN("Failed to translate message to MIDI, hr %#lx\n", hr);
+            else if (SUCCEEDED(IDirectMusicPerformance_MusicToReferenceTime(performance, msg->mtTime,
+                    &message->note_on_time))) /* WINESKIN: the time it went to the port with */
+            {
+                message->note_on_sent = TRUE;
+                message->note_on_music_time = msg->mtTime;
+            }
 
             if (note->mtDuration)
             {
@@ -3483,9 +3496,26 @@ static HRESULT WINAPI performance_tool_ProcessPMsg(IDirectMusicTool *iface,
             }
         }
 
-        if (FAILED(hr = performance_send_midi_pmsg(This, msg, DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE,
-                MIDI_NOTE_OFF, note->bMidiValue, 0)))
-            WARN("Failed to translate message to MIDI, hr %#lx\n", hr);
+        /* WINESKIN: a tempo change after the note-on went to the port moves the note's end but not its start: a
+           note that the new tempo starts earlier than it was sent for keeps its length from when it starts, so that
+           it never ends before it begins */
+        {
+            struct message *message = message_from_DMUS_PMSG(msg);
+            REFERENCE_TIME on_time;
+            UINT flags = DMUS_PMSGF_MUSICTIME | DMUS_PMSGF_TOOL_IMMEDIATE;
+
+            if (message->note_on_sent
+                    && SUCCEEDED(IDirectMusicPerformance_MusicToReferenceTime(performance, msg->mtTime, &msg->rtTime))
+                    && SUCCEEDED(IDirectMusicPerformance_MusicToReferenceTime(performance, message->note_on_music_time,
+                    &on_time)))
+            {
+                if (message->note_on_time > on_time) msg->rtTime += message->note_on_time - on_time;
+                flags |= DMUS_PMSGF_REFTIME;
+            }
+
+            if (FAILED(hr = performance_send_midi_pmsg(This, msg, flags, MIDI_NOTE_OFF, note->bMidiValue, 0)))
+                WARN("Failed to translate message to MIDI, hr %#lx\n", hr);
+        }
 
         break;
     }
