@@ -516,9 +516,8 @@ static BOOL is_unmanaged( const struct native_type *t )
 }
 
 /* the marshalling a type and its attributes ask for; FALSE if this shell can't do it. stars: the levels of a pointer
- * type, whose value is the address, of the pointer's size. A pointer to a struct keeps the struct in type, which must
- * prove unmanaged once all the text's structs are laid out (check_pointers()); one of a struct that is being laid out
- * (a pointer to itself) can't be checked before. */
+ * type, whose value is the address, of the pointer's size. A pointer to a struct needs no layout of it: it keeps the
+ * struct in type, which check_pointers() finds unmanaged or not once all the text's structs are laid out. */
 static BOOL make_param( struct csharp *cs, const WCHAR *scope, struct native_param *p, const WCHAR *type, BOOL array,
                         const WCHAR *marshal, BOOL unicode, unsigned int stars )
 {
@@ -540,11 +539,7 @@ static BOOL make_param( struct csharp *cs, const WCHAR *scope, struct native_par
         else
         {
             if (!(t = lookup_type( cs, scope, type )) || t->kind == TYPE_CLASS) return FALSE;
-            if (t->kind == TYPE_STRUCT)
-            {
-                if (!t->in_layout && !layout_struct( cs, t )) return FALSE;
-                p->type = t;
-            }
+            if (t->kind == TYPE_STRUCT) p->type = t;
             text_add( &name, t->name );
         }
         for (i = 0; i < stars; i++) text_char( &name, '*' );

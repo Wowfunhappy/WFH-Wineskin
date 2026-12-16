@@ -385,7 +385,8 @@ struct value *script_static_call( struct script_type *t, const WCHAR *name, stru
  * type gives a copy), what it holds otherwise */
 static struct value *property_value( const struct class_member *m, struct value *v )
 {
-    return m && m->type && is_struct_type( resolve_type( m->type ) ) ? native_copy( v ) : v;
+    const WCHAR *type = m && m->type ? find_type( m->type ) : NULL;
+    return type && is_struct_type( type ) ? native_copy( v ) : v;
 }
 
 struct value *script_static_member( struct script_type *t, const WCHAR *name )
