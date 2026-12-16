@@ -2749,6 +2749,14 @@ void wined3d_context_gl_wait_command_fence(struct wined3d_context_gl *context_gl
 
 void wined3d_context_gl_submit_command_fence(struct wined3d_context_gl *context_gl)
 {
+    wined3d_context_gl_issue_command_fence(context_gl); /* WINESKIN */
+    wined3d_context_gl_cleanup_resources(context_gl);
+}
+
+/* WINESKIN: the fence of wined3d_context_gl_submit_command_fence() without its test of the fences issued before:
+ * a test waits until macOS's multithreaded OpenGL engine has run every call queued before it. */
+void wined3d_context_gl_issue_command_fence(struct wined3d_context_gl *context_gl)
+{
     struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
     struct wined3d_command_fence_gl *f;
     HRESULT hr;
@@ -2771,7 +2779,6 @@ void wined3d_context_gl_submit_command_fence(struct wined3d_context_gl *context_
         device_gl->current_fence_id = 1;
     }
     device_gl->retired_bo_size = 0;
-    wined3d_context_gl_cleanup_resources(context_gl);
 }
 
 static void wined3d_context_gl_destroy_allocator_block(struct wined3d_context_gl *context_gl,

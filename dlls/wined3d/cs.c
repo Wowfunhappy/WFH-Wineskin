@@ -4622,7 +4622,10 @@ static void wined3d_cs_exec_execute_command_list(struct wined3d_cs *cs, const vo
         enum wined3d_cs_op opcode;
 
         while (!wined3d_cs_queue_is_empty(cs, queue))
+        {
+            cs->map_defer = FALSE; /* WINESKIN: maps aren't put off here, see wined3d_cs_map_defers() */
             wined3d_cs_execute_next(cs, queue);
+        }
 
         packet = wined3d_next_cs_packet(cs_data, &start, WINED3D_CS_QUEUE_MASK);
         opcode = *(const enum wined3d_cs_op *)packet->data;
@@ -4661,6 +4664,64 @@ static void wined3d_cs_flush_for_queries(struct wined3d_cs *cs, LONGLONG *idle_f
         cs_stat(WINED3D_CS_OP_FLUSH);
 }
 
+/* WINESKIN: a map that waits for the GPU (a game reading compute results back from a buffer a copy has just written)
+ * waits for everything the command stream has issued, and the operations queued before it in the default queue wait
+ * with it: the GPU runs out of work, and gets none until the map returns (Nex Machina: such maps every frame, the GPU
+ * idle ~15 % of the time). Such a map waits for a fence issued at once instead (wined3d_buffer_gl_map_waits_for_gpu()),
+ * and the command stream first issues the default queue's operations queued before the map, so that the GPU has work
+ * while the map waits and after: it starts no more of them once WINED3D_CS_MAP_DEFER_US have passed (one that began
+ * before runs to its end; ends of OpenCL batches among them take ~2 ms in Nex Machina, and feed the GPU too), none
+ * after the last one queued before the map, and no present (it waits for the display). None of them uses the mapped
+ * resource (wined3d_resource_wait_idle() in wined3d_device_context_emit_map()). Returns whether the map queue's next
+ * operation waits; the map queue must not be empty. WINESKIN_NO_MAP_DEFER=1: maps don't wait for other operations. */
+#define WINED3D_CS_MAP_DEFER_US 1000
+
+static LONGLONG cs_map_defer_ticks; /* 0: off */
+
+static bool wined3d_cs_map_defers(struct wined3d_cs *cs)
+{
+    const struct wined3d_cs_queue *map_queue = &cs->queue[WINED3D_CS_QUEUE_MAP];
+    const struct wined3d_cs_queue *queue = &cs->queue[WINED3D_CS_QUEUE_DEFAULT];
+    const struct wined3d_cs_packet *packet;
+    const struct wined3d_cs_map *op;
+    SIZE_T tail = map_queue->tail;
+    enum wined3d_cs_op opcode;
+    bool waits;
+
+    if (!cs->map_defer)
+    {
+        if (!cs_map_defer_ticks || wined3d_cs_queue_is_empty(cs, queue))
+            return false;
+        packet = wined3d_next_cs_packet(map_queue->data, &tail, WINED3D_CS_QUEUE_MASK);
+        if (!packet->size)
+            return false;
+        op = (const struct wined3d_cs_map *)packet->data;
+        if (op->opcode != WINED3D_CS_OP_MAP || op->resource->type != WINED3D_RTYPE_BUFFER
+                || wined3d_cl_batch_uses_resource(cs->c.device, op->resource))
+            return false;
+        wined3d_cs_command_lock(cs);
+        waits = wined3d_buffer_gl_map_waits_for_gpu(buffer_from_resource(op->resource), op->flags);
+        wined3d_cs_command_unlock(cs);
+        if (!waits)
+            return false;
+        cs->map_defer = TRUE;
+        cs->map_defer_head = ReadAcquire((LONG *)&queue->head);
+        cs->map_defer_end = wineskin_qpc() + cs_map_defer_ticks;
+    }
+
+    /* a present waits for the display */
+    tail = queue->tail;
+    if (tail != cs->map_defer_head && wineskin_qpc() < cs->map_defer_end)
+    {
+        packet = wined3d_next_cs_packet(queue->data, &tail, WINED3D_CS_QUEUE_MASK);
+        opcode = packet->size ? *(const enum wined3d_cs_op *)packet->data : WINED3D_CS_OP_NOP;
+        if (opcode != WINED3D_CS_OP_PRESENT)
+            return true;
+    }
+    cs->map_defer = FALSE;
+    return false;
+}
+
 static DWORD WINAPI wined3d_cs_run(void *ctx)
 {
     struct wined3d_cs_queue *queue;
@@ -4688,12 +4749,15 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
     cs->thread_id = GetCurrentThreadId();
     {
         LARGE_INTEGER freq; /* WINESKIN: see wined3d_cs_flush_deferred() */
+        const char *env;
 
         QueryPerformanceFrequency(&freq);
         flush_delay = freq.QuadPart * WINED3D_CS_FLUSH_DELAY_MS / 1000;
         long_flush_delay = flush_delay; /* WINESKIN */
         short_flush_delay = freq.QuadPart * WINED3D_CS_SHORT_FLUSH_DELAY_US / 1000000;
         short_flush_limit = freq.QuadPart * WINED3D_CS_SHORT_FLUSH_LIMIT_US / 1000000;
+        if (!(env = getenv("WINESKIN_NO_MAP_DEFER")) || !*env || *env == '0')
+            cs_map_defer_ticks = freq.QuadPart * WINED3D_CS_MAP_DEFER_US / 1000000;
     }
     if (cs_stats < 0) /* WINESKIN */
     {
@@ -4743,7 +4807,7 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
             poll = 0; /* WINESKIN */
 
         queue = &cs->queue[WINED3D_CS_QUEUE_MAP];
-        if (wined3d_cs_queue_is_empty(cs, queue))
+        if (wined3d_cs_queue_is_empty(cs, queue) || wined3d_cs_map_defers(cs)) /* WINESKIN */
         {
             queue = &cs->queue[WINED3D_CS_QUEUE_DEFAULT];
             if (wined3d_cs_queue_is_empty(cs, queue))

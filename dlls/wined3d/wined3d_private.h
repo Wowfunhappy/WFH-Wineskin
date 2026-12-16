@@ -4180,6 +4180,11 @@ struct wined3d_cs
     LONG query_retrievals; /* WINESKIN: see wined3d_query_wait() */
     BOOL flush_deferred; /* WINESKIN: see wined3d_cs_exec_flush() */
     LONGLONG flush_deferred_time; /* WINESKIN: when it was set */
+    /* WINESKIN: while a map waits for operations of the default queue (map_defer), the queue's head when it began
+     * and the time it ends at the latest; see wined3d_cs_map_defers(). */
+    BOOL map_defer;
+    ULONG map_defer_head;
+    LONGLONG map_defer_end;
     /* WINESKIN: the state of the immediate or shared context whose operations the command stream follows: what it has
      * bound and set is that state's (wined3d_device_context_lock()). */
     struct wined3d_state *mirrored_state;

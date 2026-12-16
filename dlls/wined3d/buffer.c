@@ -1145,6 +1145,32 @@ static void wined3d_buffer_gl_unload_location(struct wined3d_buffer *buffer,
     }
 }
 
+/* WINESKIN: whether a map of "buffer" with "flags" (buffer_resource_sub_resource_map()) waits for the GPU to finish the
+ * commands that last used its OpenGL buffer object, as far as the device knows which have finished. When it does, a
+ * fence follows those commands once this returns, and the wait ends with them, not with the commands the command
+ * stream issues after them (see wined3d_cs_map_defers()). On the command stream thread, under its command lock. */
+bool wined3d_buffer_gl_map_waits_for_gpu(struct wined3d_buffer *buffer, uint32_t flags)
+{
+    struct wined3d_device_gl *device_gl = wined3d_device_gl(buffer->resource.device);
+    struct wined3d_context *context;
+    struct wined3d_bo_gl *bo;
+
+    /* a map that finds its contents in system memory doesn't read the buffer object */
+    if ((flags & (WINED3D_MAP_NOOVERWRITE | WINED3D_MAP_DISCARD)) || !buffer->buffer_object
+            || (buffer->locations & WINED3D_LOCATION_SYSMEM) || !buffer->resource.device->adapter->d3d_info.fences)
+        return false;
+    bo = wined3d_bo_gl(buffer->buffer_object);
+    if (bo->command_fence_id <= device_gl->completed_fence_id)
+        return false;
+    if (bo->command_fence_id == device_gl->current_fence_id)
+    {
+        context = context_acquire(&device_gl->d, NULL, 0);
+        wined3d_context_gl_issue_command_fence(wined3d_context_gl(context));
+        context_release(context);
+    }
+    return true;
+}
+
 static const struct wined3d_buffer_ops wined3d_buffer_gl_ops =
 {
     wined3d_buffer_gl_prepare_location,

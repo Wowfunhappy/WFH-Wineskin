@@ -1137,6 +1137,7 @@ struct wined3d_context_gl *wined3d_context_gl_reacquire(struct wined3d_context_g
 void wined3d_context_gl_release(struct wined3d_context_gl *context_gl);
 BOOL wined3d_context_gl_set_current(struct wined3d_context_gl *context_gl);
 void wined3d_context_gl_submit_command_fence(struct wined3d_context_gl *context_gl);
+void wined3d_context_gl_issue_command_fence(struct wined3d_context_gl *context_gl); /* WINESKIN */
 void wined3d_context_gl_texture_update(struct wined3d_context_gl *context_gl,
         const struct wined3d_texture_gl *texture_gl);
 void wined3d_context_gl_unmap_bo_address(struct wined3d_context_gl *context_gl, const struct wined3d_bo_address *data,
@@ -1581,6 +1582,7 @@ static inline const struct wined3d_buffer_gl *wined3d_buffer_gl_const(const stru
 HRESULT wined3d_buffer_gl_init(struct wined3d_buffer_gl *buffer_gl, struct wined3d_device *device,
         const struct wined3d_buffer_desc *desc, const struct wined3d_sub_resource_data *data,
         void *parent, const struct wined3d_parent_ops *parent_ops);
+bool wined3d_buffer_gl_map_waits_for_gpu(struct wined3d_buffer *buffer, uint32_t flags); /* WINESKIN */
 
 struct wined3d_rendertarget_view_gl
 {
