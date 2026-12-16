@@ -35,6 +35,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(dsdmo);
 #define MAX_PARAMS 12
 #define MAX_LINES 8
 #define CHUNK_FRAMES 512
+/* while a parameter follows an envelope, its value is updated every ENVELOPE_FRAMES frames */
+#define ENVELOPE_FRAMES 32
 #define PI 3.14159265358979323846
 
 /* A value of an effect's parameter structure: every member of the DSFX structures is four bytes, a FLOAT
@@ -51,6 +53,25 @@ struct param_desc
     const WCHAR *unit;
     MP_TYPE type;
     float min, max, def;
+    const WCHAR *names;             /* of an MPT_ENUM parameter's values from min on, each ended by a null */
+};
+
+/* An envelope segment of a parameter (IMediaParams::AddEnvelope()), and the value the curve starts from once the
+ * segment has begun. */
+struct segment
+{
+    MP_ENVELOPE_SEGMENT desc;
+    float start;
+    BOOL begun;
+};
+
+/* The segments of a parameter's envelope, in the order they were added (a later one takes precedence over an earlier
+ * one where they overlap); followed: the parameter follows an envelope, and gets its neutral value at a flush. */
+struct envelope
+{
+    struct segment *segments;
+    UINT count, size;
+    BOOL followed;
 };
 
 struct delay_line
@@ -120,6 +141,15 @@ struct effect
     DWORD preset;
     LONG quality;
     BOOL dirty;
+
+    /* IMediaParams: the parameters' envelopes, the time they were last followed to (if followed is set), and the time
+     * format, which is always reference time (GUID_TIME_REFERENCE): the times of the envelopes and of the processed
+     * data are in 100 ns units */
+    struct envelope envelopes[MAX_PARAMS];
+    REFERENCE_TIME followed_time;
+    BOOL followed;
+    MP_TIMEDATA time_data;
+    REFERENCE_TIME next_time;       /* of the frame after the last one IMediaObject::ProcessOutput() processed */
 
     /* the state of the processing: the delay lines, and the class's own structure (coefficients, which update()
      * writes, and running values, which are zero after a reset) */
@@ -262,17 +292,137 @@ static void effect_release_input(struct effect *effect)
     effect->input_offset = 0;
 }
 
-/* Runs the effect over a block of the format's frames in place; with zero, the input is silence whatever the
- * block holds. */
-static void effect_process(struct effect *effect, BYTE *data, UINT frames, BOOL zero)
+static float param_get(const struct effect *effect, UINT index)
+{
+    return effect->class->params[index].type == MPT_FLOAT ? effect->params[index].f : (float)effect->params[index].l;
+}
+
+/* Sets a parameter to a value in its range; whether it changed. */
+static BOOL param_put(struct effect *effect, UINT index, float value)
+{
+    union param_value old = effect->params[index];
+
+    if (effect->class->params[index].type == MPT_FLOAT) effect->params[index].f = value;
+    else effect->params[index].l = lrintf(value);
+    return effect->params[index].l != old.l;
+}
+
+/* A value in the parameter's range (its minimum for a NaN). */
+static float param_clamp(const struct param_desc *desc, float value)
+{
+    return value >= desc->min ? (value <= desc->max ? value : desc->max) : desc->min;
+}
+
+/* The time that a number of frames of the format last. */
+static inline REFERENCE_TIME frames_to_time(const struct effect *effect, ULONGLONG frames)
+{
+    return frames * 10000000 / effect->rate;
+}
+
+static BOOL effect_has_envelopes(const struct effect *effect)
+{
+    UINT i;
+
+    for (i = 0; i < effect->class->param_count; i++) if (effect->envelopes[i].count) return TRUE;
+    return FALSE;
+}
+
+/* The value of a segment's curve at a time it holds: start + f(x) * (end - start), x the part of the segment that
+ * has passed, f the curve's function. A Boolean or enumerated parameter jumps, as MP_CURVE_JUMP does: the end value
+ * from the segment's start on. */
+static float segment_value(const struct param_desc *desc, const struct segment *segment, REFERENCE_TIME time)
+{
+    const MP_ENVELOPE_SEGMENT *s = &segment->desc;
+    double x;
+
+    if (desc->type == MPT_BOOL || desc->type == MPT_ENUM || s->rtEnd <= s->rtStart) return s->valEnd;
+    x = (double)(time - s->rtStart) / (double)(s->rtEnd - s->rtStart);
+    x = min(max(x, 0.0), 1.0);
+    switch (s->iCurve)
+    {
+    case MP_CURVE_LINEAR: break;
+    case MP_CURVE_SQUARE: x = x * x; break;
+    case MP_CURVE_INVSQUARE: x = sqrt(x); break;
+    case MP_CURVE_SINE: x = (sin(PI * x - PI / 2.0) + 1.0) / 2.0; break;
+    default: return s->valEnd;
+    }
+    return param_clamp(desc, segment->start + x * (s->valEnd - segment->start));
+}
+
+/* The parameters that follow envelopes take their values at a time. Segments that ended since the time the
+ * envelopes were last followed to give the end value of the one that ended last; then a segment that holds the time
+ * (of those that do, the one added last) gives its curve's value there, from the value it starts from: its start
+ * value, the parameter's neutral value, or the value the parameter has when the segment begins. Otherwise a
+ * parameter keeps its value: before its first segment, in the gaps (the last end value, or one SetParam() gave) and
+ * after its last segment. Segments that have ended go. Whether a value changed. */
+static BOOL effect_follow_envelopes(struct effect *effect, REFERENCE_TIME time)
+{
+    const struct effect_class *class = effect->class;
+    BOOL changed = FALSE;
+    UINT i, j, n;
+
+    for (i = 0; i < class->param_count; i++)
+    {
+        const struct param_desc *desc = &class->params[i];
+        struct envelope *envelope = &effect->envelopes[i];
+        struct segment *current = NULL, *ended = NULL;
+
+        if (!envelope->count) continue;
+
+        for (j = 0; j < envelope->count; j++)
+        {
+            struct segment *segment = &envelope->segments[j];
+
+            if (segment->desc.rtEnd <= time)
+            {
+                if ((!effect->followed || segment->desc.rtEnd > effect->followed_time)
+                        && (!ended || segment->desc.rtEnd >= ended->desc.rtEnd))
+                    ended = segment;
+            }
+            else if (segment->desc.rtStart <= time) current = segment;
+        }
+
+        if (ended) changed |= param_put(effect, i, ended->desc.valEnd);
+        if (current)
+        {
+            if (!current->begun)
+            {
+                if (current->desc.flags & MPF_ENVLP_BEGIN_CURRENTVAL) current->start = param_get(effect, i);
+                else if (current->desc.flags & MPF_ENVLP_BEGIN_NEUTRALVAL) current->start = desc->def;
+                else current->start = current->desc.valStart;
+                current->begun = TRUE;
+            }
+            changed |= param_put(effect, i, segment_value(desc, current, time));
+        }
+
+        for (j = n = 0; j < envelope->count; j++)
+            if (envelope->segments[j].desc.rtEnd > time) envelope->segments[n++] = envelope->segments[j];
+        envelope->count = n;
+    }
+
+    effect->followed_time = time;
+    effect->followed = TRUE;
+    return changed;
+}
+
+/* Runs the effect over a block of the format's frames in place, the first of which has the time given; with zero,
+ * the input is silence whatever the block holds. */
+static void effect_process(struct effect *effect, BYTE *data, UINT frames, REFERENCE_TIME time, BOOL zero)
 {
     UINT channels = effect->channels, bits = effect->format.wBitsPerSample, count, samples, i;
     float buffer[CHUNK_FRAMES * 2];
+    ULONGLONG done = 0;
     BOOL silent;
 
     while (frames)
     {
         count = min(frames, CHUNK_FRAMES);
+        if (effect_has_envelopes(effect))
+        {
+            count = min(count, ENVELOPE_FRAMES);
+            if (effect_follow_envelopes(effect, time + frames_to_time(effect, done)))
+                effect->class->update(effect);
+        }
         samples = count * channels;
 
         if (zero)
@@ -313,6 +463,7 @@ static void effect_process(struct effect *effect, BYTE *data, UINT frames, BOOL 
 
         data += count * effect->format.nBlockAlign;
         frames -= count;
+        done += count;
     }
 }
 
@@ -409,6 +560,7 @@ static ULONG WINAPI effect_inner_Release(IUnknown *iface)
         effect->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&effect->cs);
         for (i = 0; i < MAX_LINES; i++) free(effect->lines[i].data);
+        for (i = 0; i < MAX_PARAMS; i++) free(effect->envelopes[i].segments);
         free(effect->state);
         free(effect);
     }
@@ -715,11 +867,22 @@ static HRESULT WINAPI effect_SetInputMaxLatency(IMediaObject *iface, DWORD index
 static HRESULT WINAPI effect_Flush(IMediaObject *iface)
 {
     struct effect *effect = impl_from_IMediaObject(iface);
+    UINT i, j;
 
     TRACE("iface %p.\n", iface);
 
+    /* a stream starts again: the parameters that follow envelopes are at their neutral values until their segments
+     * give them others, and the segments begin again */
     EnterCriticalSection(&effect->cs);
     effect_release_input(effect);
+    for (i = 0; i < effect->class->param_count; i++)
+    {
+        struct envelope *envelope = &effect->envelopes[i];
+
+        if (envelope->followed) param_put(effect, i, effect->class->params[i].def);
+        for (j = 0; j < envelope->count; j++) envelope->segments[j].begun = FALSE;
+    }
+    effect->followed = FALSE;
     effect_reset(effect);
     LeaveCriticalSection(&effect->cs);
     return S_OK;
@@ -843,8 +1006,15 @@ static HRESULT WINAPI effect_ProcessOutput(IMediaObject *iface, DWORD flags,
             hr = E_INVALIDARG;
         else
         {
+            /* the time of the input's first frame is its time stamp; without one, the data follows what came
+             * before */
+            REFERENCE_TIME time = effect->next_time;
+
+            if (effect->input_flags & DMO_INPUT_DATA_BUFFERF_TIME)
+                time = effect->input_time + frames_to_time(effect, effect->input_offset / block);
             memcpy(out_data + out_size, in_data + effect->input_offset, size);
-            effect_process(effect, out_data + out_size, size / block, FALSE);
+            effect_process(effect, out_data + out_size, size / block, time, FALSE);
+            effect->next_time = time + frames_to_time(effect, size / block);
             IMediaBuffer_SetLength(buffers[0].pBuffer, out_size + size);
 
             if (!effect->input_offset)
@@ -954,7 +1124,8 @@ static HRESULT WINAPI effect_inplace_Process(IMediaObjectInPlace *iface, ULONG s
         hr = E_INVALIDARG;
     else
     {
-        effect_process(effect, data, size / effect->format.nBlockAlign, !!(flags & DMO_INPLACE_ZERO));
+        effect_process(effect, data, size / effect->format.nBlockAlign, start, !!(flags & DMO_INPLACE_ZERO));
+        effect->next_time = start + frames_to_time(effect, size / effect->format.nBlockAlign);
         hr = effect_has_tail(effect) ? S_FALSE : S_OK;
     }
     LeaveCriticalSection(&effect->cs);
@@ -977,13 +1148,32 @@ static HRESULT WINAPI effect_inplace_Clone(IMediaObjectInPlace *iface, IMediaObj
     if (FAILED(hr = effect_create(effect->class, NULL, &unk))) return hr;
     clone = impl_from_IUnknown(unk);
 
-    /* the copy goes on from where this object is: the same type, parameters and state */
+    /* the copy goes on from where this object is: the same type, parameters, envelopes and state */
     EnterCriticalSection(&effect->cs);
     memcpy(clone->params, effect->params, sizeof(clone->params));
     clone->preset = effect->preset;
     clone->quality = effect->quality;
     clone->dirty = effect->dirty;
-    if (effect->format.wFormatTag && SUCCEEDED(hr = effect_set_format(clone, &effect->format, effect->is_float)))
+    for (i = 0; i < effect->class->param_count && SUCCEEDED(hr); i++)
+    {
+        const struct envelope *envelope = &effect->envelopes[i];
+
+        clone->envelopes[i].followed = envelope->followed;
+        if (!envelope->count) continue;
+        if (!(clone->envelopes[i].segments = malloc(envelope->count * sizeof(*envelope->segments))))
+            hr = E_OUTOFMEMORY;
+        else
+        {
+            memcpy(clone->envelopes[i].segments, envelope->segments, envelope->count * sizeof(*envelope->segments));
+            clone->envelopes[i].count = clone->envelopes[i].size = envelope->count;
+        }
+    }
+    clone->followed_time = effect->followed_time;
+    clone->followed = effect->followed;
+    clone->time_data = effect->time_data;
+    clone->next_time = effect->next_time;
+    if (SUCCEEDED(hr) && effect->format.wFormatTag
+            && SUCCEEDED(hr = effect_set_format(clone, &effect->format, effect->is_float)))
     {
         for (i = 0; i < MAX_LINES; i++)
         {
@@ -1057,51 +1247,155 @@ static HRESULT WINAPI effect_media_params_GetParam(IMediaParams *iface, DWORD in
     if (index >= effect->class->param_count) return E_INVALIDARG;
 
     EnterCriticalSection(&effect->cs);
-    *data = effect->class->params[index].type == MPT_FLOAT ? effect->params[index].f : (float)effect->params[index].l;
+    *data = param_get(effect, index);
     LeaveCriticalSection(&effect->cs);
     return S_OK;
+}
+
+/* A value of SetParam() for a member of the parameter structure: an integer type's is rounded, a NaN is out of
+ * range. */
+static union param_value param_from_data(const struct param_desc *desc, MP_DATA data)
+{
+    union param_value value;
+
+    if (desc->type == MPT_FLOAT) value.f = data;
+    else if (data != data) value.l = MINLONG;
+    else value.l = lrintf(data);
+    return value;
 }
 
 static HRESULT WINAPI effect_media_params_SetParam(IMediaParams *iface, DWORD index, MP_DATA data)
 {
     struct effect *effect = impl_from_IMediaParams(iface);
+    const struct effect_class *class = effect->class;
     union param_value values[MAX_PARAMS];
     HRESULT hr;
+    UINT i;
 
     TRACE("iface %p, index %lu, data %f.\n", iface, index, data);
 
-    if (index >= effect->class->param_count) return E_INVALIDARG;
+    if (index != DWORD_ALLPARAMS && index >= class->param_count) return E_INVALIDARG;
 
     EnterCriticalSection(&effect->cs);
     memcpy(values, effect->params, sizeof(values));
-    if (effect->class->params[index].type == MPT_FLOAT) values[index].f = data;
-    else if (data != data) values[index].l = MINLONG;
-    else values[index].l = lrintf(data);
+    for (i = 0; i < class->param_count; i++)
+        if (index == DWORD_ALLPARAMS || index == i) values[i] = param_from_data(&class->params[i], data);
     hr = effect_set_params(effect, values);
     LeaveCriticalSection(&effect->cs);
     return hr;
 }
 
+/* Adds segments to the envelope of a parameter, their values in its range. */
+static HRESULT envelope_add(struct envelope *envelope, const struct param_desc *desc,
+        const MP_ENVELOPE_SEGMENT *segments, DWORD count)
+{
+    struct segment *ptr;
+    UINT size, i;
+
+    if (count > UINT_MAX / sizeof(*ptr) / 2 - envelope->count) return E_OUTOFMEMORY;
+    if (envelope->count + count > envelope->size)
+    {
+        size = max(envelope->count + count, envelope->size * 2);
+        if (!(ptr = realloc(envelope->segments, size * sizeof(*ptr)))) return E_OUTOFMEMORY;
+        envelope->segments = ptr;
+        envelope->size = size;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        struct segment *segment = &envelope->segments[envelope->count++];
+
+        segment->desc = segments[i];
+        segment->desc.valStart = param_clamp(desc, segments[i].valStart);
+        segment->desc.valEnd = param_clamp(desc, segments[i].valEnd);
+        segment->start = segment->desc.valStart;
+        segment->begun = FALSE;
+    }
+    envelope->followed = TRUE;
+    return S_OK;
+}
+
 static HRESULT WINAPI effect_media_params_AddEnvelope(IMediaParams *iface, DWORD index, DWORD count,
                                                       MP_ENVELOPE_SEGMENT *segments)
 {
-    FIXME("iface %p, index %lu, count %lu, segments %p, stub!\n", iface, index, count, segments);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParams(iface);
+    const struct effect_class *class = effect->class;
+    HRESULT hr = S_OK;
+    UINT i;
+
+    TRACE("iface %p, index %lu, count %lu, segments %p.\n", iface, index, count, segments);
+
+    if (index != DWORD_ALLPARAMS && index >= class->param_count) return E_INVALIDARG;
+    if (!count) return S_OK;
+    if (!segments) return E_POINTER;
+
+    if (TRACE_ON(dsdmo))
+    {
+        for (i = 0; i < count; i++)
+            TRACE("segment %u: %s to %s, %f to %f, curve %#x, flags %#lx.\n", i,
+                    wine_dbgstr_longlong(segments[i].rtStart), wine_dbgstr_longlong(segments[i].rtEnd),
+                    segments[i].valStart, segments[i].valEnd, segments[i].iCurve, segments[i].flags);
+    }
+
+    EnterCriticalSection(&effect->cs);
+    for (i = 0; i < class->param_count && SUCCEEDED(hr); i++)
+        if (index == DWORD_ALLPARAMS || index == i)
+            hr = envelope_add(&effect->envelopes[i], &class->params[i], segments, count);
+    LeaveCriticalSection(&effect->cs);
+    return hr;
 }
 
+/* Every segment that overlaps the time span goes; one that only touches it, ending at its start or starting at its
+ * end, stays. A parameter left without segments no longer follows an envelope and keeps its value. */
 static HRESULT WINAPI effect_media_params_FlushEnvelope(IMediaParams *iface, DWORD index,
                                                         REFERENCE_TIME start, REFERENCE_TIME end)
 {
-    FIXME("iface %p, index %lu, start %s, end %s, stub!\n", iface, index,
+    struct effect *effect = impl_from_IMediaParams(iface);
+    const struct effect_class *class = effect->class;
+    UINT i, j, n;
+
+    TRACE("iface %p, index %lu, start %s, end %s.\n", iface, index,
           wine_dbgstr_longlong(start), wine_dbgstr_longlong(end));
-    return E_NOTIMPL;
+
+    if (index != DWORD_ALLPARAMS && index >= class->param_count) return E_INVALIDARG;
+    if (start > end) return E_INVALIDARG;
+
+    EnterCriticalSection(&effect->cs);
+    for (i = 0; i < class->param_count; i++)
+    {
+        struct envelope *envelope = &effect->envelopes[i];
+
+        if (index != DWORD_ALLPARAMS && index != i) continue;
+        for (j = n = 0; j < envelope->count; j++)
+        {
+            const MP_ENVELOPE_SEGMENT *s = &envelope->segments[j].desc;
+            if (!(s->rtStart < end && s->rtEnd > start)) envelope->segments[n++] = envelope->segments[j];
+        }
+        envelope->count = n;
+        if (!n) envelope->followed = FALSE;
+    }
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
+/* Reference time is the one time format (it is the one every object has); its time data means nothing. */
 static HRESULT WINAPI effect_media_params_SetTimeFormat(IMediaParams *iface, GUID guid,
                                                         MP_TIMEDATA time_data)
 {
-    FIXME("iface %p, guid %s, time_data %lx, stub!\n", iface, wine_dbgstr_guid(&guid), time_data);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParams(iface);
+
+    TRACE("iface %p, guid %s, time_data %#lx.\n", iface, wine_dbgstr_guid(&guid), time_data);
+
+    if (!IsEqualGUID(&guid, &GUID_TIME_REFERENCE))
+    {
+        WARN("Time format %s is not supported.\n", wine_dbgstr_guid(&guid));
+        return E_INVALIDARG;
+    }
+
+    EnterCriticalSection(&effect->cs);
+    effect->time_data = time_data;
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static const IMediaParamsVtbl effect_media_params_vtbl =
@@ -1163,6 +1457,12 @@ static HRESULT WINAPI effect_media_param_info_GetParamInfo(IMediaParamInfo *ifac
     desc = &effect->class->params[index];
     memset(info, 0, sizeof(*info));
     info->mpType = desc->type;
+    /* a Boolean or enumerated parameter can only jump */
+    if (desc->type == MPT_BOOL || desc->type == MPT_ENUM)
+        info->mopCaps = MP_CAPS_CURVE_JUMP;
+    else
+        info->mopCaps = MP_CAPS_CURVE_JUMP | MP_CAPS_CURVE_LINEAR | MP_CAPS_CURVE_SQUARE
+                | MP_CAPS_CURVE_INVSQUARE | MP_CAPS_CURVE_SINE;
     info->mpdMinValue = desc->min;
     info->mpdMaxValue = desc->max;
     info->mpdNeutralValue = desc->def;
@@ -1171,28 +1471,68 @@ static HRESULT WINAPI effect_media_param_info_GetParamInfo(IMediaParamInfo *ifac
     return S_OK;
 }
 
+/* The name, the unit and an enumerated parameter's names of its values, each ended by a null, and a null after
+ * them, in memory of CoTaskMemAlloc(). */
 static HRESULT WINAPI effect_media_param_info_GetParamText(IMediaParamInfo *iface, DWORD index, WCHAR **text)
 {
-    FIXME("iface %p, index %lu, text %p, stub!\n", iface, index, text);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParamInfo(iface);
+    const struct param_desc *desc;
+    SIZE_T label, unit, names = 0;
+    const WCHAR *name;
+    WCHAR *ptr;
+
+    TRACE("iface %p, index %lu, text %p.\n", iface, index, text);
+
+    if (!text) return E_POINTER;
+    if (index >= effect->class->param_count) return E_INVALIDARG;
+
+    desc = &effect->class->params[index];
+    label = wcslen(desc->label) + 1;
+    unit = wcslen(desc->unit) + 1;
+    if (desc->names) for (name = desc->names; *name; name += wcslen(name) + 1) names += wcslen(name) + 1;
+
+    if (!(ptr = CoTaskMemAlloc((label + unit + names + 1) * sizeof(WCHAR)))) return E_OUTOFMEMORY;
+    *text = ptr;
+    memcpy(ptr, desc->label, label * sizeof(WCHAR));
+    ptr += label;
+    memcpy(ptr, desc->unit, unit * sizeof(WCHAR));
+    ptr += unit;
+    if (names) memcpy(ptr, desc->names, names * sizeof(WCHAR));
+    ptr[names] = 0;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_media_param_info_GetNumTimeFormats(IMediaParamInfo *iface, DWORD *count)
 {
-    FIXME("iface %p, count %p, stub!\n", iface, count);
-    return E_NOTIMPL;
+    TRACE("iface %p, count %p.\n", iface, count);
+
+    if (!count) return E_POINTER;
+    *count = 1;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_media_param_info_GetSupportedTimeFormat(IMediaParamInfo *iface, DWORD index, GUID *guid)
 {
-    FIXME("iface %p, index %lu, guid %p, stub!\n", iface, index, guid);
-    return E_NOTIMPL;
+    TRACE("iface %p, index %lu, guid %p.\n", iface, index, guid);
+
+    if (!guid) return E_POINTER;
+    if (index) return E_INVALIDARG;
+    *guid = GUID_TIME_REFERENCE;
+    return S_OK;
 }
 
 static HRESULT WINAPI effect_media_param_info_GetCurrentTimeFormat(IMediaParamInfo *iface, GUID *guid, MP_TIMEDATA *time_data)
 {
-    FIXME("iface %p, guid %p, time_data %p, stub!\n", iface, guid, time_data);
-    return E_NOTIMPL;
+    struct effect *effect = impl_from_IMediaParamInfo(iface);
+
+    TRACE("iface %p, guid %p, time_data %p.\n", iface, guid, time_data);
+
+    if (!guid || !time_data) return E_POINTER;
+    EnterCriticalSection(&effect->cs);
+    *guid = GUID_TIME_REFERENCE;
+    *time_data = effect->time_data;
+    LeaveCriticalSection(&effect->cs);
+    return S_OK;
 }
 
 static const IMediaParamInfoVtbl effect_media_param_info_vtbl =
@@ -1509,7 +1849,8 @@ struct gargle_state
 static const struct param_desc gargle_params[] =
 {
     {L"Rate", L"Hz", MPT_INT, DSFXGARGLE_RATEHZ_MIN, DSFXGARGLE_RATEHZ_MAX, 20},
-    {L"WaveShape", L"", MPT_ENUM, DSFXGARGLE_WAVE_TRIANGLE, DSFXGARGLE_WAVE_SQUARE, DSFXGARGLE_WAVE_TRIANGLE},
+    {L"WaveShape", L"", MPT_ENUM, DSFXGARGLE_WAVE_TRIANGLE, DSFXGARGLE_WAVE_SQUARE, DSFXGARGLE_WAVE_TRIANGLE,
+            L"Triangle\0Square\0"},
 };
 
 static void gargle_update(struct effect *effect)
@@ -1627,15 +1968,19 @@ struct chorus_state
     float phase;
 };
 
+/* the phase differences of the two channels' waves, in degrees */
+#define PHASE_NAMES L"-180\0-90\0" L"0\0" L"90\0" L"180\0"
+
 static const struct param_desc chorus_params[] =
 {
     {L"WetDryMix", L"%", MPT_FLOAT, DSFXCHORUS_WETDRYMIX_MIN, DSFXCHORUS_WETDRYMIX_MAX, 50.0f},
     {L"Depth", L"%", MPT_FLOAT, DSFXCHORUS_DEPTH_MIN, DSFXCHORUS_DEPTH_MAX, 10.0f},
     {L"Feedback", L"%", MPT_FLOAT, DSFXCHORUS_FEEDBACK_MIN, DSFXCHORUS_FEEDBACK_MAX, 25.0f},
     {L"Frequency", L"Hz", MPT_FLOAT, DSFXCHORUS_FREQUENCY_MIN, DSFXCHORUS_FREQUENCY_MAX, 1.1f},
-    {L"WaveShape", L"", MPT_ENUM, DSFXCHORUS_WAVE_TRIANGLE, DSFXCHORUS_WAVE_SIN, DSFXCHORUS_WAVE_SIN},
+    {L"WaveShape", L"", MPT_ENUM, DSFXCHORUS_WAVE_TRIANGLE, DSFXCHORUS_WAVE_SIN, DSFXCHORUS_WAVE_SIN,
+            L"Triangle\0Sine\0"},
     {L"Delay", L"ms", MPT_FLOAT, DSFXCHORUS_DELAY_MIN, DSFXCHORUS_DELAY_MAX, 16.0f},
-    {L"Phase", L"", MPT_ENUM, DSFXCHORUS_PHASE_MIN, DSFXCHORUS_PHASE_MAX, DSFXCHORUS_PHASE_90},
+    {L"Phase", L"", MPT_ENUM, DSFXCHORUS_PHASE_MIN, DSFXCHORUS_PHASE_MAX, DSFXCHORUS_PHASE_90, PHASE_NAMES},
 };
 
 static const struct param_desc flanger_params[] =
@@ -1644,9 +1989,10 @@ static const struct param_desc flanger_params[] =
     {L"Depth", L"%", MPT_FLOAT, DSFXFLANGER_DEPTH_MIN, DSFXFLANGER_DEPTH_MAX, 100.0f},
     {L"Feedback", L"%", MPT_FLOAT, DSFXFLANGER_FEEDBACK_MIN, DSFXFLANGER_FEEDBACK_MAX, -50.0f},
     {L"Frequency", L"Hz", MPT_FLOAT, DSFXFLANGER_FREQUENCY_MIN, DSFXFLANGER_FREQUENCY_MAX, 0.25f},
-    {L"WaveShape", L"", MPT_ENUM, DSFXFLANGER_WAVE_TRIANGLE, DSFXFLANGER_WAVE_SIN, DSFXFLANGER_WAVE_SIN},
+    {L"WaveShape", L"", MPT_ENUM, DSFXFLANGER_WAVE_TRIANGLE, DSFXFLANGER_WAVE_SIN, DSFXFLANGER_WAVE_SIN,
+            L"Triangle\0Sine\0"},
     {L"Delay", L"ms", MPT_FLOAT, DSFXFLANGER_DELAY_MIN, DSFXFLANGER_DELAY_MAX, 2.0f},
-    {L"Phase", L"", MPT_ENUM, DSFXFLANGER_PHASE_MIN, DSFXFLANGER_PHASE_MAX, DSFXFLANGER_PHASE_ZERO},
+    {L"Phase", L"", MPT_ENUM, DSFXFLANGER_PHASE_MIN, DSFXFLANGER_PHASE_MAX, DSFXFLANGER_PHASE_ZERO, PHASE_NAMES},
 };
 
 static const struct effect_class chorus_class, flanger_class;
