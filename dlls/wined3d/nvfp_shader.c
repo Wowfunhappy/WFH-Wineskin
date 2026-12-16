@@ -75,6 +75,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(d3d_nvfp);
 #define NVFP_SCRATCH_MAX 9
 #define NVFP_REL_MAX 4
 #define NVFP_IDXTEMP_MAX 1024
+#define NVFP_ICB_MAX 1024
 
 /* The part of a hull shader being translated. */
 enum nvfp_hs_phase
@@ -108,6 +109,7 @@ struct nvfp_ctx
     uint32_t idxtemp_mask;                   /* indexable temporaries x<n>, NVIX<n>[], in use */
     unsigned int if_depth;                   /* if blocks the current instruction is in */
     unsigned int loop_depth;                 /* loops the current instruction is in */
+    bool uses_icb_float, uses_icb_uint;      /* the immediate constant buffer is read as NVICBF[], NVICBU[] */
     const struct wined3d_nvfp_samplers *samplers; /* how the variant reads its samplers, or NULL */
 };
 
@@ -429,6 +431,31 @@ static void nvfp_register(struct nvfp_ctx *ctx, char *out, size_t size,
             snprintf(out, size, reg->type == WINED3DSPR_PRIMID ? "primitive.id" : "primitive.invocation");
             break;
 
+        /* The immediate constant buffer: constant arrays of the program
+         * (wined3d_nvfp_generate_body()), NVICBF[] of its values as floats
+         * for a float opcode's operands and NVICBU[] of their bits for the
+         * others, as the assembler types each array; a computed index is
+         * clamped to it (nvfp_array_index()). */
+        case WINED3DSPR_IMMCONSTBUFFER:
+        {
+            const struct wined3d_shader_immediate_constant_buffer *icb = ctx->reg_maps->icb;
+            char index[16];
+
+            if (!icb || !icb->vec4_count || icb->vec4_count > NVFP_ICB_MAX || reg->idx[1].rel_addr)
+            {
+                nvfp_fail(ctx, "immediate constant buffer");
+                snprintf(out, size, "R0");
+                break;
+            }
+            nvfp_array_index(ctx, index, sizeof(index), &reg->idx[0], icb->vec4_count);
+            if (ctx->float_imm)
+                ctx->uses_icb_float = true;
+            else
+                ctx->uses_icb_uint = true;
+            snprintf(out, size, "%s[%s]", ctx->float_imm ? "NVICBF" : "NVICBU", index);
+            break;
+        }
+
         /* The input coverage, @NVFPCOVERAGE@: the caller gives the
          * program's sample mask, or at a forced sample count the coverage
          * of its pattern (glsl_shader.c, shader_glsl_nvfp_translate()). */
@@ -746,6 +773,137 @@ static void nvfp_scalar(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
     }
 }
 
+/* sqrt, per destination component: the reciprocal of the reciprocal square root, as the driver's compiler
+ * forms GLSL's sqrt() (0 and infinity come back as themselves), and NaN for a negative operand, which RSQ
+ * takes the absolute value of (0 when saturated). The results are gathered in a scratch register, as
+ * nvfp_scalar() does. */
+static void nvfp_sqrt(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_dst_param *d = &ins->dst[0];
+    char opcode[32], dst[128], s[128];
+    unsigned int c, t = nvfp_scratch(ctx, 0);
+
+    if (ins->dst_count < 1 || ins->src_count < 1)
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (d->reg.type == WINED3DSPR_NULL)
+        return;
+    nvfp_opcode(ctx, opcode, sizeof(opcode), "RCP", "F", d);
+    ctx->uses_cc = true;
+    for (c = 0; c < 4; ++c)
+    {
+        if (!(d->write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+            continue;
+        ctx->float_imm = true;
+        nvfp_src_scalar(ctx, s, sizeof(s), &ins->src[0], c);
+        ctx->float_imm = false;
+        nvfp_line(ctx, "RSQ.F NVT%u.%c, %s;\n", t, nvfp_comp[c], s);
+        nvfp_line(ctx, "%s NVT%u.%c, NVT%u.%c;\n", opcode, t, nvfp_comp[c], t, nvfp_comp[c]);
+        nvfp_line(ctx, "MOV.F.CC RC.x, %s;\nMOV.U NVT%u.%c(LT.x), {%s, 0, 0, 0}.x;\n", s, t, nvfp_comp[c],
+                d->modifiers & WINED3DSPDM_SATURATE ? "0" : "0x7fc00000");
+    }
+    nvfp_dst(ctx, dst, sizeof(dst), d);
+    nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
+}
+
+/* bfi, ubfe and ibfe, per destination component, with shifts and masks, as the driver's compiler forms GLSL's
+ * bitfieldInsert() and bitfieldExtract(): each component has its own width and offset, of which the low five
+ * bits count, and a field that would pass bit 31 ends there, as in Direct3D. A component's result goes to
+ * NVT0, its working values are NVT1; NVT0 goes to the destination after every operand is read. */
+static void nvfp_bitfield(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    const struct wined3d_shader_dst_param *d = &ins->dst[0];
+    unsigned int c, t = nvfp_scratch(ctx, 0), u = nvfp_scratch(ctx, 1);
+    bool insert = ins->handler_idx == WINED3DSIH_BFI;
+    char dst[128], w[128], o[128], v[128], b[128];
+
+    if (ins->dst_count < 1 || ins->src_count < (insert ? 4u : 3u))
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (d->reg.type == WINED3DSPR_NULL)
+        return;
+    if (d->modifiers)
+    {
+        nvfp_fail(ctx, "bitfield destination modifier");
+        return;
+    }
+    for (c = 0; c < 4; ++c)
+    {
+        char comp = nvfp_comp[c];
+
+        if (!(d->write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+            continue;
+        nvfp_src_scalar(ctx, w, sizeof(w), &ins->src[0], c);
+        nvfp_src_scalar(ctx, o, sizeof(o), &ins->src[1], c);
+        nvfp_src_scalar(ctx, v, sizeof(v), &ins->src[2], c);
+        /* NVT1.x: the width that fits, NVT1.y: the offset, NVT1.z: 32 - the offset. */
+        nvfp_line(ctx, "AND.U NVT%u.x, %s, {31, 0, 0, 0}.x;\nAND.U NVT%u.y, %s, {31, 0, 0, 0}.x;\n"
+                "ADD.S NVT%u.z, {32, 0, 0, 0}.x, -NVT%u.y;\nMIN.U NVT%u.x, NVT%u.x, NVT%u.z;\n",
+                u, w, u, o, u, u, u, u, u);
+        switch (ins->handler_idx)
+        {
+            case WINED3DSIH_BFI:
+                nvfp_src_scalar(ctx, b, sizeof(b), &ins->src[3], c);
+                nvfp_line(ctx, "SHL.U NVT%u.z, {1, 0, 0, 0}.x, NVT%u.x;\nADD.U NVT%u.z, NVT%u.z, {4294967295, 0, 0, 0}.x;\n"
+                        "SHL.U NVT%u.z, NVT%u.z, NVT%u.y;\nSHL.U NVT%u.w, %s, NVT%u.y;\nAND.U NVT%u.w, NVT%u.w, NVT%u.z;\n"
+                        "NOT.U NVT%u.z, NVT%u.z;\nAND.U NVT%u.z, %s, NVT%u.z;\nOR.U NVT%u.%c, NVT%u.w, NVT%u.z;\n",
+                        u, u, u, u, u, u, u, u, v, u, u, u, u, u, u, u, b, u, t, comp, u, u);
+                break;
+
+            case WINED3DSIH_UBFE:
+                nvfp_line(ctx, "SHL.U NVT%u.z, {1, 0, 0, 0}.x, NVT%u.x;\nADD.U NVT%u.z, NVT%u.z, {4294967295, 0, 0, 0}.x;\n"
+                        "SHR.U NVT%u.w, %s, NVT%u.y;\nAND.U NVT%u.%c, NVT%u.w, NVT%u.z;\n",
+                        u, u, u, u, u, v, u, t, comp, u, u);
+                break;
+
+            default: /* IBFE: the field shifted to the top, then down with its sign; nothing for a width of 0. */
+                nvfp_line(ctx, "ADD.S NVT%u.z, NVT%u.z, -NVT%u.x;\nSHL.U NVT%u.w, %s, NVT%u.z;\n"
+                        "ADD.S NVT%u.z, {32, 0, 0, 0}.x, -NVT%u.x;\nMIN.U NVT%u.z, NVT%u.z, {31, 0, 0, 0}.x;\n"
+                        "SHR.S NVT%u.w, NVT%u.w, NVT%u.z;\nSNE.U NVT%u.z, NVT%u.x, {0, 0, 0, 0}.x;\n"
+                        "AND.U NVT%u.%c, NVT%u.w, NVT%u.z;\n",
+                        u, u, u, u, v, u, u, u, u, u, u, u, u, u, u, t, comp, u, u);
+                break;
+        }
+    }
+    nvfp_dst(ctx, dst, sizeof(dst), d);
+    nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
+}
+
+/* firstbit_hi and firstbit_shi: the bit index from the top, as wined3d's GLSL forms it from findMSB(), the
+ * driver's BTFM: 31 - the index from the bottom, or ~0u where there is none (BTFM's -1 gives 32, which the
+ * second term turns into ~0u). */
+static void nvfp_firstbit_hi(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins, const char *type)
+{
+    const struct wined3d_shader_dst_param *d = &ins->dst[0];
+    unsigned int t = nvfp_scratch(ctx, 0), u = nvfp_scratch(ctx, 1);
+    char dst[128], s[128];
+
+    if (ins->dst_count < 1 || ins->src_count < 1)
+    {
+        nvfp_fail(ctx, "operand count");
+        return;
+    }
+    if (d->reg.type == WINED3DSPR_NULL)
+        return;
+    if (d->modifiers)
+    {
+        nvfp_fail(ctx, "firstbit destination modifier");
+        return;
+    }
+    nvfp_src(ctx, s, sizeof(s), &ins->src[0]);
+    nvfp_line(ctx, "BTFM.%s NVT%u, %s;\nADD.S NVT%u, {31, 31, 31, 31}, -NVT%u;\n", type, t, s, t, t);
+    nvfp_line(ctx, "SHR.U NVT%u.x, NVT%u.x, {5, 0, 0, 0}.x;\nSHR.U NVT%u.y, NVT%u.y, {5, 0, 0, 0}.x;\n"
+            "SHR.U NVT%u.z, NVT%u.z, {5, 0, 0, 0}.x;\nSHR.U NVT%u.w, NVT%u.w, {5, 0, 0, 0}.x;\n",
+            u, t, u, t, u, t, u, t);
+    nvfp_line(ctx, "MOV.S NVT%u, -NVT%u;\nOR.U NVT%u, NVT%u, NVT%u;\n", u, u, t, t, u);
+    nvfp_dst(ctx, dst, sizeof(dst), d);
+    nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
+}
+
 /* DIV and MOD divide a vector by a scalar operand, so the shader bytecode's
  * componentwise division is done one destination component at a time:
  * ops[i] for destination i (udiv: the quotient in dst[0], the remainder in
@@ -879,6 +1037,68 @@ static void nvfp_movc(struct nvfp_ctx *ctx, const struct wined3d_shader_instruct
     nvfp_line(ctx, "MOV.U NVT%u, %s;\n", t, a);
     nvfp_line(ctx, "MOV.U NVT%u(EQ), %s;\n", t, b);
     nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
+}
+
+/* f32tof16 and f16tof32, per destination component: a half in the low 16 bits of a word, packed and unpacked
+ * by PK2H and UP2H, as the packed formats are (nvfp_packed_formats[]). */
+static void nvfp_half(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins, bool pack)
+{
+    const struct wined3d_shader_dst_param *d = &ins->dst[0];
+    unsigned int c, t = nvfp_scratch(ctx, 0), u = nvfp_scratch(ctx, 1);
+    char dst[128], s[128];
+
+    if (ins->dst_count < 1 || ins->src_count < 1 || d->modifiers)
+    {
+        nvfp_fail(ctx, "half conversion operands");
+        return;
+    }
+    if (d->reg.type == WINED3DSPR_NULL)
+        return;
+    for (c = 0; c < 4; ++c)
+    {
+        if (!(d->write_mask & (WINED3DSP_WRITEMASK_0 << c)))
+            continue;
+        ctx->float_imm = pack;
+        nvfp_src_scalar(ctx, s, sizeof(s), &ins->src[0], c);
+        ctx->float_imm = false;
+        if (pack)
+            nvfp_line(ctx, "PK2H NVT%u.x, %s;\nAND.U NVT%u.%c, NVT%u.x, {65535, 0, 0, 0}.x;\n", u, s, t, nvfp_comp[c], u);
+        else
+            nvfp_line(ctx, "UP2H.F NVT%u, %s;\nMOV.F NVT%u.%c, NVT%u.x;\n", u, s, t, nvfp_comp[c], u);
+    }
+    nvfp_dst(ctx, dst, sizeof(dst), d);
+    nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
+}
+
+/* swapc: per component, dst0 gets src2 where src0 is non-zero, else src1, and dst1 the other one; both are
+ * formed in scratch registers before either destination is written, as for movc. */
+static void nvfp_swapc(struct nvfp_ctx *ctx, const struct wined3d_shader_instruction *ins)
+{
+    unsigned int t = nvfp_scratch(ctx, 0), u = nvfp_scratch(ctx, 1);
+    char dst[128], c[128], a[128], b[128];
+
+    if (ins->dst_count < 2 || ins->src_count < 3 || ins->dst[0].modifiers || ins->dst[1].modifiers)
+    {
+        nvfp_fail(ctx, "swapc operands");
+        return;
+    }
+    nvfp_src(ctx, c, sizeof(c), &ins->src[0]);
+    nvfp_src(ctx, a, sizeof(a), &ins->src[1]);
+    nvfp_src(ctx, b, sizeof(b), &ins->src[2]);
+    ctx->uses_cc = true;
+    nvfp_line(ctx, "MOV.U.CC RC, %s;\n", c);
+    nvfp_line(ctx, "MOV.U NVT%u, %s;\nMOV.U NVT%u(NE), %s;\n", t, a, t, b);
+    nvfp_line(ctx, "MOV.U NVT%u, %s;\nMOV.U NVT%u(NE), %s;\n", u, b, u, a);
+    if (ins->dst[0].reg.type != WINED3DSPR_NULL)
+    {
+        nvfp_dst(ctx, dst, sizeof(dst), &ins->dst[0]);
+        nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, t);
+    }
+    if (ins->dst[1].reg.type != WINED3DSPR_NULL)
+    {
+        nvfp_dst(ctx, dst, sizeof(dst), &ins->dst[1]);
+        nvfp_line(ctx, "MOV.U %s, NVT%u;\n", dst, u);
+    }
 }
 
 /* Moves src0's first component to the condition-code register and returns the
@@ -1305,12 +1525,24 @@ nvfp_packed_formats[] =
     {14, 1, "PK4UB NVT5.x, NVT4;\n"},                                       /* R8_UNORM */
     {15, 1, "PK4B NVT5.x, NVT4;\nXOR.U NVT5.x, NVT5.x, {128, 0, 0, 0}.x;\n"}, /* R8_SNORM */
     {16, 1, "MOV.U NVT5.x, NVT4.x;\n"},                                     /* R8_[US]INT */
+    /* Eight-byte elements, in NVT5.x and NVT5.y. */
+    {17, 8, "PK2H NVT5.x, NVT4;\nPK2H NVT5.y, NVT4.zwzw;\n"},                 /* R16G16B16A16_FLOAT */
+    {18, 8, "PK2US NVT5.x, NVT4;\nPK2US NVT5.y, NVT4.zwzw;\n"},              /* R16G16B16A16_UNORM */
+    {19, 8, "MAX.F NVT8, NVT4, {-1, -1, -1, -1};\nMIN.F NVT8, NVT8, {1, 1, 1, 1};\n"
+            "MUL.F NVT8, NVT8, {32767, 32767, 32767, 32767};\nROUND.F NVT8, NVT8;\nTRUNC.S NVT8, NVT8;\n"
+            "AND.U NVT8, NVT8, {65535, 65535, 65535, 65535};\nSHL.U NVT8.y, NVT8.y, {16, 0, 0, 0}.x;\n"
+            "SHL.U NVT8.w, NVT8.w, {16, 0, 0, 0}.x;\nOR.U NVT5.x, NVT8.x, NVT8.y;\nOR.U NVT5.y, NVT8.z, NVT8.w;\n"},
+                                                                            /* R16G16B16A16_SNORM */
+    {20, 8, "AND.U NVT8, NVT4, {65535, 65535, 65535, 65535};\nSHL.U NVT8.y, NVT8.y, {16, 0, 0, 0}.x;\n"
+            "SHL.U NVT8.w, NVT8.w, {16, 0, 0, 0}.x;\nOR.U NVT5.x, NVT8.x, NVT8.y;\nOR.U NVT5.y, NVT8.z, NVT8.w;\n"},
+                                                                            /* R16G16B16A16_[US]INT */
 };
 
 /* store_uav_typed to a buffer view of a packed format: the element is packed
  * into one word, which is stored whole when the element is four bytes and
  * merged into its word otherwise (an atomic AND clearing the element's bits,
- * then an atomic OR setting them, so elements sharing the word are kept). */
+ * then an atomic OR setting them, so elements sharing the word are kept), or
+ * into two words, both stored whole, for an element of eight bytes. */
 static void nvfp_store_packed(struct nvfp_ctx *ctx, const char *base, const struct wined3d_shader_instruction *ins)
 {
     char data[160], index[128];
@@ -1333,12 +1565,15 @@ static void nvfp_store_packed(struct nvfp_ctx *ctx, const char *base, const stru
             "MAX.U NVT8.y, NVT6.w, {1, 0, 0, 0}.x;\nDIV.U NVT8.z, %s.z, NVT8.y;\nSLT.U NVT8.z, %s, NVT8.z;\n"
             "SNE.U NVT8.y, NVT6.w, {0, 0, 0, 0}.x;\nAND.U NVT8.z, NVT8.z, NVT8.y;\n", index, base, index);
     nvfp_address_cond(ctx, base, 0, "NVT8.z");
-    nvfp_line(ctx, "IF NE.x;\nSEQ.U NVT8.y, NVT6.w, {4, 0, 0, 0}.x;\nMOV.U.CC RC.y, NVT8.y;\n"
+    nvfp_line(ctx, "IF NE.x;\nSGE.U NVT8.y, NVT6.w, {4, 0, 0, 0}.x;\nMOV.U.CC RC.y, NVT8.y;\n"
             "IF NE.y;\nSTORE.U32 NVT5.x, NVA.x;\nELSE;\n"
             "SHL.U NVT8.y, NVT6.w, {3, 0, 0, 0}.x;\nSHL.U NVT8.w, {1, 0, 0, 0}.x, NVT8.y;\n"
             "ADD.U NVT8.w, NVT8.w, {4294967295, 0, 0, 0}.x;\nAND.U NVT5.x, NVT5.x, NVT8.w;\n"
             "SHL.U NVT5.x, NVT5.x, NVT6.x;\nSHL.U NVT8.w, NVT8.w, NVT6.x;\nNOT.U NVT8.y, NVT8.w;\n"
             "ATOM.AND.U32 NVT8.x, NVT8.y, NVA.x;\nATOM.OR.U32 NVT8.x, NVT5.x, NVA.x;\nENDIF;\nENDIF;\n");
+    nvfp_line(ctx, "SEQ.U NVT8.w, NVT6.w, {8, 0, 0, 0}.x;\nAND.U NVT8.w, NVT8.w, NVT8.z;\n");
+    nvfp_address_cond(ctx, base, 1, "NVT8.w");
+    nvfp_line(ctx, "IF NE.x;\nSTORE.U32 NVT5.y, NVA.x;\nENDIF;\n");
 }
 
 /* store_uav_typed writes each 32-bit channel to a texture shadow or buffer
@@ -2346,6 +2581,7 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_HS_DECLS:
         case WINED3DSIH_HS_FORK_PHASE:
         case WINED3DSIH_HS_JOIN_PHASE:
+        case WINED3DSIH_DCL_IMMEDIATE_CONSTANT_BUFFER:
         case WINED3DSIH_NOP:
             break;
 
@@ -2356,6 +2592,9 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
                     && !(ins->dst[0].modifiers & WINED3DSPDM_SATURATE) ? "U" : "F", 0, 1);
             break;
         case WINED3DSIH_MOVC: nvfp_movc(ctx, ins); break;
+        case WINED3DSIH_SWAPC: nvfp_swapc(ctx, ins); break;
+        case WINED3DSIH_F32TOF16: nvfp_half(ctx, ins, true); break;
+        case WINED3DSIH_F16TOF32: nvfp_half(ctx, ins, false); break;
 
         case WINED3DSIH_IADD: nvfp_vector(ctx, ins, "ADD", "U", 0, 2); break;
         case WINED3DSIH_INEG: nvfp_negate(ctx, ins); break;
@@ -2371,6 +2610,11 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
         case WINED3DSIH_COUNTBITS: nvfp_vector(ctx, ins, "BTC", "U", 0, 1); break;
         case WINED3DSIH_FIRSTBIT_LO: nvfp_vector(ctx, ins, "BTFL", "U", 0, 1); break;
         case WINED3DSIH_BFREV: nvfp_vector(ctx, ins, "BFR", "U", 0, 1); break;
+        case WINED3DSIH_BFI:
+        case WINED3DSIH_UBFE:
+        case WINED3DSIH_IBFE: nvfp_bitfield(ctx, ins); break;
+        case WINED3DSIH_FIRSTBIT_HI: nvfp_firstbit_hi(ctx, ins, "U"); break;
+        case WINED3DSIH_FIRSTBIT_SHI: nvfp_firstbit_hi(ctx, ins, "S"); break;
 
         /* The integer multiplies and divides have two destinations: the high
          * word / quotient in dst[0] and the low word / remainder in dst[1]. */
@@ -2441,6 +2685,7 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
             break;
 
         case WINED3DSIH_RCP: nvfp_scalar(ctx, ins, "RCP", 0); break;
+        case WINED3DSIH_SQRT: nvfp_sqrt(ctx, ins); break;
         case WINED3DSIH_RSQ: nvfp_scalar(ctx, ins, "RSQ", 0); break;
         case WINED3DSIH_EXP: nvfp_scalar(ctx, ins, "EX2", 0); break;
         case WINED3DSIH_LOG: nvfp_scalar(ctx, ins, "LG2", 0); break;
@@ -2495,9 +2740,16 @@ static void nvfp_handle(struct nvfp_ctx *ctx, const struct wined3d_shader_instru
             nvfp_line(ctx, "MOV.U.CC RC.x, {1, 0, 0, 0};\nCONT (NE.x);\n");
             break;
         case WINED3DSIH_BREAKC:
+        case WINED3DSIH_BREAKP:
         {
             const char *cond = nvfp_condition(ctx, ins);
             nvfp_line(ctx, "BRK (%s);\n", cond);
+            break;
+        }
+        case WINED3DSIH_CONTINUEP:
+        {
+            const char *cond = nvfp_condition(ctx, ins);
+            nvfp_line(ctx, "CONT (%s);\n", cond);
             break;
         }
         /* A conditional discard (the shader bytecode's discard_z / discard_nz;
@@ -2939,6 +3191,44 @@ bool wined3d_nvfp_generate_body(const struct wined3d_shader *shader, const struc
         }
         for (i = 0; i < ctx.rel_max; ++i)
             shader_addline(buffer, "TEMP NVX%u;\n", i);
+        if (ctx.uses_icb_uint)
+        {
+            const struct wined3d_shader_immediate_constant_buffer *icb = reg_maps->icb;
+
+            shader_addline(buffer, "UINT PARAM NVICBU[%u] = {", icb->vec4_count);
+            for (i = 0; i < icb->vec4_count; ++i)
+                shader_addline(buffer, "%s{%u, %u, %u, %u}", i ? ", " : " ", icb->data[4 * i], icb->data[4 * i + 1],
+                        icb->data[4 * i + 2], icb->data[4 * i + 3]);
+            shader_addline(buffer, " };\n");
+        }
+        /* The floats as nine significant digits, which give the same floats back; one with no decimal form
+         * (NaN, infinity) is not translated. */
+        if (ctx.uses_icb_float)
+        {
+            const struct wined3d_shader_immediate_constant_buffer *icb = reg_maps->icb;
+            float f[4];
+
+            for (i = 0; i < 4 * icb->vec4_count; ++i)
+            {
+                memcpy(f, &icb->data[i], sizeof(f[0]));
+                if (!isfinite(f[0]))
+                    break;
+            }
+            if (i < 4 * icb->vec4_count)
+            {
+                nvfp_fail(&ctx, "non-finite float in the immediate constant buffer");
+            }
+            else
+            {
+                shader_addline(buffer, "PARAM NVICBF[%u] = {", icb->vec4_count);
+                for (i = 0; i < icb->vec4_count; ++i)
+                {
+                    memcpy(f, &icb->data[4 * i], sizeof(f));
+                    shader_addline(buffer, "%s{%.9g, %.9g, %.9g, %.9g}", i ? ", " : " ", f[0], f[1], f[2], f[3]);
+                }
+                shader_addline(buffer, " };\n");
+            }
+        }
         for (mask = ctx.idxtemp_mask; mask;)
         {
             i = wined3d_bit_scan(&mask);

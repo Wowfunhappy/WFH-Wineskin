@@ -1726,11 +1726,15 @@ static void shader_glsl_declare_image_emulation(struct wined3d_string_buffer *bu
         sprintf(size, "textureSize(s%s)", types[i].lod);
     }
 
-    /* The functions of a type are declared with the first view of that type. */
+    /* The functions of a sampler type are declared with the first view of that type: float, unorm and snorm views
+     * share one. */
     for (j = 0; j < idx; ++j)
     {
+        enum wined3d_data_type data_type = reg_maps->uav_resource_info[j].data_type;
+
         if (reg_maps->uav_resource_info[j].type == info->type
-                && reg_maps->uav_resource_info[j].data_type == info->data_type
+                && (data_type == info->data_type || (data_type != WINED3D_DATA_INT && data_type != WINED3D_DATA_UINT
+                && info->data_type != WINED3D_DATA_INT && info->data_type != WINED3D_DATA_UINT))
                 && (wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, j) == ~0u) == null_image)
             break;
     }
@@ -7944,7 +7948,9 @@ static void shader_glsl_find_nvfp_typed_formats(const struct wined3d_state *stat
                 || view->resource->type != WINED3D_RTYPE_BUFFER)
             continue;
         format = wined3d_nvfp_typed_format(view->format);
-        args->nvfp_typed[i] = format ? format : 0xff;
+        /* The splice's typed stores pack elements of at most four bytes (classes 1 to 16); the translator stores
+         * the others (nvfp_shader.c, nvfp_packed_formats[]). */
+        args->nvfp_typed[i] = format && (format >> 3) <= 16 ? format : 0xff;
     }
 }
 

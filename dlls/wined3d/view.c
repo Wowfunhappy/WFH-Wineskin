@@ -1977,6 +1977,11 @@ static unsigned int nvfp_packed_format_class(enum wined3d_format_id id)
         case WINED3DFMT_R8_SNORM:           return 15;
         case WINED3DFMT_R8_UINT:
         case WINED3DFMT_R8_SINT:            return 16;
+        case WINED3DFMT_R16G16B16A16_FLOAT: return 17;
+        case WINED3DFMT_R16G16B16A16_UNORM: return 18;
+        case WINED3DFMT_R16G16B16A16_SNORM: return 19;
+        case WINED3DFMT_R16G16B16A16_UINT:
+        case WINED3DFMT_R16G16B16A16_SINT:  return 20;
         default:                            return 0;
     }
 }
