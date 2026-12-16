@@ -313,15 +313,28 @@ extern NTSTATUS macdrv_system_icon(void *arg); /* WINESKIN */
 extern NTSTATUS macdrv_web_view(void *arg); /* WINESKIN */
 extern NTSTATUS macdrv_web_view_state(void *arg); /* WINESKIN */
 
-/* glsl130.c (WINESKIN): what glsl130_translate() leaves as it is */
+/* glsl130.c (WINESKIN): what glsl130_translate() leaves as it is, and the fragment shader's output arrays, whose
+ * elements are outputs of their own: element i of array "name" is GLSL130_OUTPUT_ELEMENT (name length, name, i) */
 #define GLSL130_GAP_CLIP_DISTANCE 0x1
 #define GLSL130_GAP_OUTPUT_ARRAY  0x2
 #define GLSL130_GAP_SWITCH        0x4
 #define GLSL130_GAP_SAMPLER       0x8
 #define GLSL130_GAP_SHADOW_SIZE   0x10
+#define GLSL130_MAX_OUTPUT_ARRAYS 8
+#define GLSL130_OUTPUT_ELEMENT    "wine_%.*s_%u"
+struct glsl130_info
+{
+    unsigned int gaps;
+    unsigned int output_array_count;
+    struct
+    {
+        char name[64];
+        unsigned int size;
+    } output_arrays[GLSL130_MAX_OUTPUT_ARRAYS];
+};
 extern int glsl130_is_shader(const char *const *strings, const int *lengths, int count);
 extern char *glsl130_translate(const char *const *strings, const int *lengths, int count, int fragment,
-                               const char *extensions, unsigned int *gaps);
+                               const char *extensions, struct glsl130_info *info);
 
 /* menu.c (WINESKIN) */
 extern void macdrv_sync_window_menu(struct macdrv_win_data *data);

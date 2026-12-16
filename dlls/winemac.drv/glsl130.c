@@ -13,19 +13,26 @@
  *  - "in" and "out" at global scope become "attribute" and "varying" in a vertex shader, "varying" and
  *    "varying out" in a fragment shader; "smooth", the precision qualifiers and precision statements go; "uint" is
  *    "unsigned int";
+ *  - a fragment output array ("varying out" takes no arrays) is a variable of the shader, and an output of its own for
+ *    each element (GLSL130_OUTPUT_ELEMENT), which main() writes from the variable where it returns and where it ends;
+ *    winemac's glBindFragDataLocation(), glGetFragDataLocation() and glLinkProgram() place the elements as GL places
+ *    an array's (opengl.c, legacy_bind_frag_data_location());
  *  - the texture functions of 1.30 (texture(), textureProj(), textureLod(), textureOffset(), texelFetch(),
- *    textureGrad(), textureSize(), ...) call the function of the sampler's kind, found from the declaration of the
- *    sampler (a uniform, a parameter, a structure member); a shadow lookup gives its comparison as a float (x);
+ *    textureGrad(), textureSize(), ...) call the function of the sampler's kind, found from the type of the argument
+ *    (a uniform, a parameter, an element, a member of a structure of either kind); a shadow lookup gives its comparison
+ *    as a float (x); a call for an argument of another type is to a function of the shader's own and stays;
  *  - trunc() is truncate(); roundEven(), the hyperbolic functions, isnan(), isinf(), modf() and mix() with a boolean
- *    selector are functions of the translated shader (wine_*);
+ *    selector are functions of the translated shader (wine_*); a constant whose value calls one of them, or uses such
+ *    a constant, is a variable (GLSL 1.20 takes no call of a function of the shader in a constant expression, and takes
+ *    any value for a variable, a global one too);
  *  - a switch statement is a chain of ifs: each case has the statements that run from its label to a break that
  *    leaves the switch, and a break inside an if or a block takes the statements after it into the branches that run
  *    on.
  * Lines and source strings keep their numbers in the compiler's messages (#line). Left as they are, so that the
- * shader fails to compile: gl_ClipDistance (the 2.1 compiler has only gl_ClipVertex), fragment outputs that are
- * arrays ("varying out" takes no arrays), textureSize() of a shadow sampler (the 2.1 compiler has none), a switch whose
- * labels hold a "?:" or that has statements before its first label, and a texture function whose sampler's declaration
- * is not found (glsl130_translate() says which in *gaps).
+ * shader fails to compile: gl_ClipDistance (the 2.1 compiler has only gl_ClipVertex), textureSize() of a shadow
+ * sampler (the 2.1 compiler has none), an output array whose size is no number, a switch whose labels hold a "?:" or
+ * that has statements before its first label, and a texture function whose argument is no variable (glsl130_translate()
+ * says which in info->gaps).
  *
  * Copyright 2026 WFH Wineskin
  *
@@ -114,7 +121,10 @@ struct type_entry
     const char *name;
     unsigned int len;
     const char *type;
+    const char *owner;              /* the structure type of a member, NULL for a variable */
     int depth;                      /* the scope: 0 global (structure members too), 1 a function's, ... */
+    int nonconst;                   /* a constant the translation declares without "const" (its value is no
+                                       constant expression of GLSL 1.20) */
 };
 
 #define HASH_SIZE 256
@@ -123,12 +133,15 @@ struct state
 {
     int fragment;
     int error;
-    unsigned int gaps;
+    struct glsl130_info *info;
     struct chunk *chunks;
     struct macro *macros[HASH_SIZE];
     struct type_entry *types[HASH_SIZE];   /* the type of each declared name, the latest declaration in scope */
     struct type_entry *declared;           /* the declarations in scope, the latest first */
     struct type_entry *struct_names;
+    const char *member_owner;              /* the structure whose members are being declared */
+    int nonconst;                          /* the declarations being made are nonconst ones */
+    unsigned int struct_count;
     unsigned int prelude;                  /* PRELUDE_* */
     int switch_count;
     int line_delta, line_string, string_override;  /* #line */
@@ -996,7 +1009,8 @@ static const char *type_of_token(struct state *st, const struct token *t)
     return NULL;
 }
 
-static void declare(struct state *st, const struct token *name, const char *type, int depth)
+/* a variable, or a member of the structure type owner (members are in no scope: they stay for the whole shader) */
+static void declare(struct state *st, const struct token *name, const char *type, int depth, const char *owner)
 {
     struct type_entry *e = arena_alloc(st, sizeof(*e));
     unsigned int h = hash_name(name->text, name->len);
@@ -1005,31 +1019,89 @@ static void declare(struct state *st, const struct token *name, const char *type
     e->name = name->text;
     e->len = name->len;
     e->type = type;
-    e->depth = depth;
+    e->owner = owner;
+    e->depth = owner ? 0 : depth;
+    e->nonconst = !owner && st->nonconst;
     e->next = st->types[h];
     st->types[h] = e;
+    e->scope_next = NULL;
+    if (owner) return;
     e->scope_next = st->declared;
     st->declared = e;
 }
 
-/* the end of a scope: its declarations go (each is the latest of its name) */
+/* the end of a scope: its declarations go */
 static void leave_scope(struct state *st, int depth)
 {
     while (st->declared && st->declared->depth > depth)
     {
-        struct type_entry *e = st->declared;
-        st->types[hash_name(e->name, e->len)] = e->next;
+        struct type_entry *e = st->declared, **entry;
+
+        for (entry = &st->types[hash_name(e->name, e->len)]; *entry; entry = &(*entry)->next)
+        {
+            if (*entry != e) continue;
+            *entry = e->next;
+            break;
+        }
         st->declared = e->scope_next;
     }
 }
 
-static const char *declared_type(struct state *st, const struct token *name)
+/* the variable a name is in the current scope */
+static struct type_entry *find_variable(struct state *st, const struct token *name)
 {
     struct type_entry *e;
 
     for (e = st->types[hash_name(name->text, name->len)]; e; e = e->next)
-        if (e->len == name->len && !memcmp(e->name, name->text, name->len)) return e->type;
+        if (!e->owner && e->len == name->len && !memcmp(e->name, name->text, name->len)) return e;
     return NULL;
+}
+
+static const char *declared_type(struct state *st, const struct token *name)
+{
+    struct type_entry *e = find_variable(st, name);
+
+    return e ? e->type : NULL;
+}
+
+/* the type a swizzle of a vector gives ("xy" of a vec4: vec2), or NULL */
+static const char *swizzle_type(const char *type, const struct token *member)
+{
+    static const char *const vectors[][5] =
+    {
+        {"", "float", "vec2", "vec3", "vec4"},
+        {"", "int", "ivec2", "ivec3", "ivec4"},
+        {"", "uint", "uvec2", "uvec3", "uvec4"},
+        {"", "bool", "bvec2", "bvec3", "bvec4"},
+    };
+    static const char *const sets[] = {"xyzw", "rgba", "stpq"};
+    unsigned int i, j, k, size;
+
+    if (!type || !member->len || member->len > 4) return NULL;
+    for (i = 0; i < 4; ++i)
+        for (size = 2; size <= 4; ++size)
+            if (!strcmp(type, vectors[i][size])) goto found;
+    return NULL;
+found:
+    for (k = 0; k < 3; ++k)
+    {
+        for (j = 0; j < member->len; ++j)
+            if (!memchr(sets[k], member->text[j], size)) break;
+        if (j == member->len) return vectors[i][member->len];
+    }
+    return NULL;
+}
+
+/* the type of a member of a structure, or of a swizzle of a vector */
+static const char *member_type(struct state *st, const char *type, const struct token *member)
+{
+    struct type_entry *e;
+
+    if (!type) return NULL;
+    for (e = st->types[hash_name(member->text, member->len)]; e; e = e->next)
+        if (e->owner && !strcmp(e->owner, type) && e->len == member->len && !memcmp(e->name, member->text, member->len))
+            return e->type;
+    return swizzle_type(type, member);
 }
 
 /***********************************************************************
@@ -1073,27 +1145,36 @@ static int call_args(const struct token *t, size_t n, size_t open, size_t *start
     return count + 1;
 }
 
-/* the declared type of what an argument names: the last name outside brackets, its members included */
-static const char *arg_type(struct state *st, const struct token *t, size_t start, size_t end, int *swizzled)
+/* the type of what an argument names: a variable, an element of it, a member or a swizzle of it, ...; NULL for any
+ * other expression */
+static const char *arg_type(struct state *st, const struct token *t, size_t start, size_t end)
 {
-    const struct token *name = NULL;
-    int depth = 0, members = 0;
+    const char *type = NULL;
+    int depth = 0, named = 0;
     size_t i;
 
+    while (end - start >= 2 && tok_is(&t[start], "(") && matching(t, end, start) == end - 1)
+    {
+        ++start;
+        --end;
+    }
     for (i = start; i < end; ++i)
     {
         if (tok_is(&t[i], "[") || tok_is(&t[i], "(")) ++depth;
         else if (tok_is(&t[i], "]") || tok_is(&t[i], ")")) --depth;
-        else if (!depth && t[i].type == TOK_IDENT)
+        else if (depth) continue;
+        else if (t[i].type == TOK_IDENT)
         {
             if (i + 1 < end && tok_is(&t[i + 1], "(")) return NULL;
-            if (name && i && tok_is(&t[i - 1], ".") && !declared_type(st, &t[i])) ++members;
-            else name = &t[i];
+            if (!named) type = declared_type(st, &t[i]);
+            else if (tok_is(&t[i - 1], ".")) type = member_type(st, type, &t[i]);
+            else return NULL;
+            if (!type) return NULL;
+            named = 1;
         }
-        else if (!depth && !tok_is(&t[i], ".")) return NULL;
+        else if (!tok_is(&t[i], ".")) return NULL;
     }
-    if (swizzled) *swizzled = members;
-    return name ? declared_type(st, name) : NULL;
+    return type;
 }
 
 static int is_bool_type(const char *type)
@@ -1128,7 +1209,7 @@ static int arg_is_bool(struct state *st, const struct token *t, size_t start, si
                     if (tok_is(&t[i], bool_funcs[k])) return 1;
         }
     }
-    return is_bool_type(arg_type(st, t, start, end, NULL));
+    return is_bool_type(arg_type(st, t, start, end));
 }
 
 static const char *const texture_funcs[] =
@@ -1186,14 +1267,180 @@ static struct token synth(struct state *st, const struct token *at, unsigned cha
     return make_token(type, arena_strdup(st, text, strlen(text)), at->line, at->string, space);
 }
 
+/* the function of the prelude (PRELUDE_*) a call at t[i] stands for, or 0 */
+static unsigned int helper_call(struct state *st, const struct token *t, size_t n, size_t i)
+{
+    size_t starts[3], ends[3];
+    unsigned int k;
+
+    if (t[i].type != TOK_IDENT || i + 1 >= n || !tok_is(&t[i + 1], "(") || (i && tok_is(&t[i - 1], "."))) return 0;
+    for (k = 0; k < sizeof(prelude_funcs) / sizeof(prelude_funcs[0]); ++k)
+        if (tok_is(&t[i], prelude_funcs[k].name)) return prelude_funcs[k].prelude;
+    if (tok_is(&t[i], "mix") && call_args(t, n, i + 1, starts, ends, 3) == 3 && arg_is_bool(st, t, starts[2], ends[2]))
+        return PRELUDE_MIX;
+    return 0;
+}
+
+/* whether the declaration of constants at t[i] ("const") has a value that calls a function of the prelude or uses a
+ * constant that is declared without "const": no constant expression of GLSL 1.20 */
+static int nonconst_initializer(struct state *st, const struct token *t, size_t n, size_t i)
+{
+    struct type_entry *e;
+    int depth = 0, value = 0;
+
+    for (++i; i < n; ++i)
+    {
+        if (tok_is(&t[i], "(") || tok_is(&t[i], "[") || tok_is(&t[i], "{")) ++depth;
+        else if (tok_is(&t[i], ")") || tok_is(&t[i], "]") || tok_is(&t[i], "}")) --depth;
+        else if (!depth && tok_is(&t[i], ";")) break;
+        else if (!depth && tok_is(&t[i], "=")) value = 1;
+        else if (!depth && tok_is(&t[i], ",")) value = 0;
+        else if (value && t[i].type == TOK_IDENT && !(i && tok_is(&t[i - 1], "."))
+                 && (helper_call(st, t, n, i) || ((e = find_variable(st, &t[i])) && e->nonconst)))
+            return 1;
+    }
+    return 0;
+}
+
+static void push_type(struct state *st, struct tokens *out, const struct token *type)
+{
+    struct token u = *type;
+
+    if (tok_is(type, "uint")) u.text = "unsigned int";
+    u.len = strlen(u.text);
+    u.space = 1;
+    push_token(st, out, &u);
+}
+
+/* the number of elements the brackets at t[open] give an array, or 0 (no number: a size of a constant's value, or none) */
+static unsigned int array_size(const struct token *t, size_t n, size_t open)
+{
+    size_t close = matching(t, n, open), i;
+    struct expr e;
+    long long size;
+
+    if (close == n || close == open + 1) return 0;
+    for (i = open + 1; i < close; ++i)
+        if (t[i].type != TOK_NUMBER && t[i].type != TOK_PUNCT) return 0;
+    e.t = t + open + 1;
+    e.n = close - open - 1;
+    e.i = 0;
+    e.error = 0;
+    size = expr_ternary(&e);
+    if (e.error || e.i != e.n || size <= 0 || size > 64) return 0;
+    return size;
+}
+
+/* "out" at t[i], the outputs of a fragment shader: "varying out" each. An output array is a variable of the shader,
+ * whose elements main() writes to outputs of their own (GLSL130_OUTPUT_ELEMENT) when it ends (add_output_writes()):
+ * the 2.1 compiler takes no array of outputs. Returns the index of the declaration's end, or 0 when it is left to the
+ * caller (no array in it, or an array of no known size). */
+static size_t fragment_outputs(struct state *st, const struct token *t, size_t n, size_t i, struct tokens *out)
+{
+    struct glsl130_info *info = st->info;
+    size_t type_at, names, k, end;
+    unsigned int type_size = 0, size, element, count = info->output_array_count;
+    int type_array = 0, arrays = 0, pass;
+    const char *type;
+    char buffer[96];
+
+    for (k = i + 1; k < n && (tok_is(&t[k], "invariant") || tok_is(&t[k], "highp") || tok_is(&t[k], "mediump")
+                              || tok_is(&t[k], "lowp")); ++k) {}
+    if (k >= n || !(type = type_of_token(st, &t[k]))) return 0;
+    type_at = k++;
+    if (k < n && tok_is(&t[k], "["))
+    {
+        type_array = 1;
+        type_size = array_size(t, n, k);
+        k = matching(t, n, k) + 1;
+    }
+    names = k;
+    for (end = k; end < n && !tok_is(&t[end], ";"); ++end)
+        if (tok_is(&t[end], "[")) arrays = 1;
+    if (end == n || (!arrays && !type_array)) return 0;
+
+    /* the declarators: checked, then declared */
+    for (pass = 0; pass < 2; ++pass)
+    {
+        for (k = names; k < end;)
+        {
+            const struct token *name = &t[k];
+            int array = type_array;
+            struct token x;
+
+            if (name->type != TOK_IDENT) return 0;
+            size = type_size;
+            if (++k < end && tok_is(&t[k], "["))
+            {
+                array = 1;
+                size = array_size(t, end, k);
+                k = matching(t, end, k) + 1;
+            }
+            if (k < end && !tok_is(&t[k], ",")) return 0;
+            ++k;
+            if (!pass)
+            {
+                if (array && (!size || count++ == GLSL130_MAX_OUTPUT_ARRAYS
+                              || name->len >= sizeof(info->output_arrays[0].name)))
+                {
+                    info->gaps |= GLSL130_GAP_OUTPUT_ARRAY;
+                    return 0;
+                }
+                continue;
+            }
+
+            declare(st, name, type, 0, NULL);
+            if (!array)
+            {
+                x = synth(st, &t[i], TOK_IDENT, "varying out", t[i].space);
+                push_token(st, out, &x);
+                push_type(st, out, &t[type_at]);
+                push_token(st, out, name);
+                x = synth(st, name, TOK_PUNCT, ";", 0);
+                push_token(st, out, &x);
+                continue;
+            }
+            memcpy(info->output_arrays[info->output_array_count].name, name->text, name->len);
+            info->output_arrays[info->output_array_count].name[name->len] = 0;
+            info->output_arrays[info->output_array_count++].size = size;
+            for (element = 0; element < size; ++element)
+            {
+                x = synth(st, &t[i], TOK_IDENT, "varying out", 1);
+                push_token(st, out, &x);
+                push_type(st, out, &t[type_at]);
+                snprintf(buffer, sizeof(buffer), GLSL130_OUTPUT_ELEMENT, (int)name->len, name->text, element);
+                x = synth(st, name, TOK_IDENT, buffer, 1);
+                push_token(st, out, &x);
+                x = synth(st, name, TOK_PUNCT, ";", 0);
+                push_token(st, out, &x);
+            }
+            push_type(st, out, &t[type_at]);
+            push_token(st, out, name);
+            x = synth(st, name, TOK_PUNCT, "[", 0);
+            push_token(st, out, &x);
+            snprintf(buffer, sizeof(buffer), "%u", size);
+            x = synth(st, name, TOK_NUMBER, buffer, 0);
+            push_token(st, out, &x);
+            x = synth(st, name, TOK_PUNCT, "]", 0);
+            push_token(st, out, &x);
+            x = synth(st, name, TOK_PUNCT, ";", 0);
+            push_token(st, out, &x);
+        }
+    }
+    return end;
+}
+
 static void translate_tokens(struct state *st, struct tokens *in, struct tokens *out)
 {
     const struct token *t = in->t;
-    size_t n = in->count, i, k;
+    size_t n = in->count, i, k, struct_closed_at = (size_t)-1;
     const char *list_type = NULL;    /* the type of a list of declarations */
+    const char *struct_type = NULL;  /* the structure being declared */
     int list_depth = 0, brace = 0, paren = 0, struct_brace = -1, struct_next = 0;
     unsigned char reduce_at[256];    /* a shadow lookup's closing parenthesis, by depth: add ".x)" */
     unsigned char lod_at[256];       /* textureSize() of a rectangle's closing parenthesis, by depth: add ", 0" */
+    unsigned int prelude;
+    char buffer[32];
 
     memset(reduce_at, 0, sizeof(reduce_at));
     memset(lod_at, 0, sizeof(lod_at));
@@ -1213,14 +1460,23 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
         {
             if (tok_is(&cur, "{"))
             {
-                if (struct_next && struct_brace < 0) struct_brace = brace;
+                if (struct_next && struct_brace < 0)
+                {
+                    struct_brace = brace;
+                    st->member_owner = struct_type;
+                }
                 struct_next = 0;
                 ++brace;
             }
             else if (tok_is(&cur, "}"))
             {
                 --brace;
-                if (brace == struct_brace) struct_brace = -1;
+                if (brace == struct_brace)
+                {
+                    struct_brace = -1;
+                    st->member_owner = NULL;
+                    struct_closed_at = i;
+                }
                 else leave_scope(st, brace);
             }
             else if (tok_is(&cur, "(")) ++paren;
@@ -1252,14 +1508,24 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
             else if (tok_is(&cur, ";"))
             {
                 list_type = NULL;
+                st->nonconst = 0;
                 /* the parameters of a function's declaration */
                 if (!brace && !paren) leave_scope(st, 0);
             }
             else if (tok_is(&cur, ",") && list_type && paren == list_depth && i + 1 < n && t[i + 1].type == TOK_IDENT
                      && !type_of_token(st, &t[i + 1]) && i + 2 < n
                      && (tok_is(&t[i + 2], "=") || tok_is(&t[i + 2], ",") || tok_is(&t[i + 2], ";") || tok_is(&t[i + 2], "[")))
-                declare(st, &t[i + 1], list_type, struct_brace >= 0 ? 0 : brace + (paren > 0));
-            if (tok_is(&cur, "}")) list_type = NULL;
+                declare(st, &t[i + 1], list_type, brace + (paren > 0), struct_brace >= 0 ? st->member_owner : NULL);
+            if (tok_is(&cur, "}"))
+            {
+                list_type = NULL;
+                /* the variables a structure's declaration declares after it */
+                if (struct_closed_at == i)
+                {
+                    list_type = struct_type;
+                    list_depth = paren;
+                }
+            }
             push_token(st, out, &cur);
             continue;
         }
@@ -1276,42 +1542,63 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
         }
         if (tok_is(&cur, "highp") || tok_is(&cur, "mediump") || tok_is(&cur, "lowp") || tok_is(&cur, "smooth"))
             continue;
+        if (tok_is(&cur, "const") && !paren && nonconst_initializer(st, t, n, i))
+        {
+            st->nonconst = 1;
+            continue;
+        }
         if ((tok_is(&cur, "in") || tok_is(&cur, "out")) && !brace && !paren)
         {
             struct token q = cur;
+
+            if (st->fragment && tok_is(&cur, "out") && (k = fragment_outputs(st, t, n, i, out)))
+            {
+                i = k;
+                continue;
+            }
             if (tok_is(&cur, "in")) q.text = st->fragment ? "varying" : "attribute";
             else q.text = st->fragment ? "varying out" : "varying";
             q.len = strlen(q.text);
             push_token(st, out, &q);
-            if (st->fragment && tok_is(&cur, "out"))
-                for (k = i + 1; k < n && !tok_is(&t[k], ";"); ++k)
-                    if (tok_is(&t[k], "[")) st->gaps |= GLSL130_GAP_OUTPUT_ARRAY;
             continue;
         }
-        if (tok_is(&cur, "gl_ClipDistance")) st->gaps |= GLSL130_GAP_CLIP_DISTANCE;
-        if (tok_is(&cur, "struct")) struct_next = 1;
-        if (tok_is(&cur, "struct") && i + 1 < n && t[i + 1].type == TOK_IDENT)
+        if (tok_is(&cur, "gl_ClipDistance")) st->info->gaps |= GLSL130_GAP_CLIP_DISTANCE;
+        if (tok_is(&cur, "struct"))
         {
-            struct type_entry *e = arena_alloc(st, sizeof(*e));
-            if (e)
+            struct_next = 1;
+            if (i + 1 < n && t[i + 1].type == TOK_IDENT)
             {
-                e->name = t[i + 1].text;
-                e->len = t[i + 1].len;
-                e->type = arena_strdup(st, t[i + 1].text, t[i + 1].len);
-                e->next = st->struct_names;
-                st->struct_names = e;
+                struct type_entry *e = arena_alloc(st, sizeof(*e));
+                struct_type = arena_strdup(st, t[i + 1].text, t[i + 1].len);
+                if (e)
+                {
+                    memset(e, 0, sizeof(*e));
+                    e->name = t[i + 1].text;
+                    e->len = t[i + 1].len;
+                    e->type = struct_type;
+                    e->next = st->struct_names;
+                    st->struct_names = e;
+                }
+            }
+            else
+            {
+                /* a structure without a name: one for its members and variables */
+                snprintf(buffer, sizeof(buffer), " struct%u", st->struct_count++);
+                struct_type = arena_strdup(st, buffer, strlen(buffer));
             }
         }
 
-        /* declarations: a type, then a name (arrays: the brackets may come between) */
+        /* declarations: a type, then a name (arrays: the brackets may come between), or the name after a structure */
+        if (!after_dot && !is_call && i && struct_closed_at == i - 1 && !type_of_token(st, &cur))
+            declare(st, &cur, struct_type, brace + (paren > 0), NULL);
         if (!after_dot && (type = type_of_token(st, &cur)) && !is_call)
         {
             k = i + 1;
             while (k < n && tok_is(&t[k], "[")) k = matching(t, n, k) + 1;
             if (k < n && t[k].type == TOK_IDENT && !(k + 1 < n && tok_is(&t[k + 1], "(")))
             {
-                /* parameters belong to the function's scope, structure members to the global one */
-                declare(st, &t[k], type, struct_brace >= 0 ? 0 : brace + (paren > 0));
+                /* parameters belong to the function's scope */
+                declare(st, &t[k], type, brace + (paren > 0), struct_brace >= 0 ? st->member_owner : NULL);
                 list_type = type;
                 list_depth = paren;
             }
@@ -1326,14 +1613,15 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
             continue;
         }
 
-        if (is_call && !after_dot && is_texture_func(&cur))
+        /* a call, not a function of the shader's own of that name being declared */
+        if (is_call && !after_dot && is_texture_func(&cur) && !(i && type_of_token(st, &t[i - 1])))
         {
             size_t starts[8], ends[8];
-            const struct sampler_kind *kind;
+            const struct sampler_kind *kind = NULL;
             int count = call_args(t, n, i + 1, starts, ends, 8), reduce;
 
-            if (count >= 1 && (kind = find_sampler_kind(arg_type(st, t, starts[0], ends[0], NULL)))
-                && !(tok_is(&cur, "textureSize") && kind->shadow))
+            type = count >= 1 ? arg_type(st, t, starts[0], ends[0]) : NULL;
+            if ((kind = find_sampler_kind(type)) && !(tok_is(&cur, "textureSize") && kind->shadow))
             {
                 struct token f = cur;
                 /* the 2.1 compiler's textureSize2DRect() takes a level, as for the other kinds */
@@ -1351,10 +1639,9 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
                 push_token(st, out, &f);
                 continue;
             }
-            if (count >= 1 && tok_is(&cur, "textureSize")
-                && (kind = find_sampler_kind(arg_type(st, t, starts[0], ends[0], NULL))) && kind->shadow)
-                st->gaps |= GLSL130_GAP_SHADOW_SIZE;
-            else st->gaps |= GLSL130_GAP_SAMPLER;
+            /* a function of the shader's own for a type of its own is left to it */
+            if (kind) st->info->gaps |= GLSL130_GAP_SHADOW_SIZE;
+            else if (!type) st->info->gaps |= GLSL130_GAP_SAMPLER;
         }
 
         if (is_call && !after_dot)
@@ -1367,25 +1654,10 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
                 push_token(st, out, &f);
                 continue;
             }
-            for (k = 0; k < sizeof(prelude_funcs) / sizeof(prelude_funcs[0]); ++k)
+            if ((prelude = helper_call(st, t, n, i)))
             {
-                if (!tok_is(&cur, prelude_funcs[k].name)) continue;
-                st->prelude |= prelude_funcs[k].prelude;
-                break;
-            }
-            if (k == sizeof(prelude_funcs) / sizeof(prelude_funcs[0]) && tok_is(&cur, "mix"))
-            {
-                size_t starts[3], ends[3];
-                if (call_args(t, n, i + 1, starts, ends, 3) == 3 && arg_is_bool(st, t, starts[2], ends[2]))
-                {
-                    st->prelude |= PRELUDE_MIX;
-                    k = 0;
-                }
-            }
-            if (k < sizeof(prelude_funcs) / sizeof(prelude_funcs[0]))
-            {
-                char buffer[32];
                 struct token f = cur;
+                st->prelude |= prelude;
                 snprintf(buffer, sizeof(buffer), "wine_%.*s", (int)cur.len, cur.text);
                 f.text = arena_strdup(st, buffer, strlen(buffer));
                 f.len = strlen(buffer);
@@ -1395,6 +1667,97 @@ static void translate_tokens(struct state *st, struct tokens *in, struct tokens 
         }
         push_token(st, out, &cur);
     }
+}
+
+/* the body of main() in v: the indexes of its braces; 0 when the shader has none */
+static int find_main(const struct tokens *v, size_t *open, size_t *close)
+{
+    const struct token *t = v->t;
+    size_t n = v->count, i, j;
+    int depth = 0;
+
+    for (i = 0; i < n; ++i)
+    {
+        if (tok_is(&t[i], "{")) ++depth;
+        else if (tok_is(&t[i], "}")) --depth;
+        else if (!depth && tok_is(&t[i], "main") && i + 1 < n && tok_is(&t[i + 1], "("))
+        {
+            j = matching(t, n, i + 1) + 1;
+            if (j >= n || !tok_is(&t[j], "{")) continue;
+            *open = j;
+            *close = matching(t, n, j);
+            return *close < n;
+        }
+    }
+    return 0;
+}
+
+static void push_output_writes(struct state *st, struct tokens *out, const struct token *at)
+{
+    const struct glsl130_info *info = st->info;
+    unsigned int a, element;
+    char buffer[96];
+
+    for (a = 0; a < info->output_array_count; ++a)
+    {
+        const char *name = info->output_arrays[a].name;
+
+        for (element = 0; element < info->output_arrays[a].size; ++element)
+        {
+            struct token x;
+
+            snprintf(buffer, sizeof(buffer), GLSL130_OUTPUT_ELEMENT, (int)strlen(name), name, element);
+            x = synth(st, at, TOK_IDENT, buffer, 1);
+            push_token(st, out, &x);
+            x = synth(st, at, TOK_PUNCT, "=", 1);
+            push_token(st, out, &x);
+            x = synth(st, at, TOK_IDENT, name, 1);
+            push_token(st, out, &x);
+            x = synth(st, at, TOK_PUNCT, "[", 0);
+            push_token(st, out, &x);
+            snprintf(buffer, sizeof(buffer), "%u", element);
+            x = synth(st, at, TOK_NUMBER, buffer, 0);
+            push_token(st, out, &x);
+            x = synth(st, at, TOK_PUNCT, "]", 0);
+            push_token(st, out, &x);
+            x = synth(st, at, TOK_PUNCT, ";", 0);
+            push_token(st, out, &x);
+        }
+    }
+}
+
+/* main() writes the elements of the output arrays to their outputs where it returns and where it ends */
+static void add_output_writes(struct state *st, struct tokens *v)
+{
+    struct tokens result = {0};
+    size_t open, close, i;
+
+    if (!st->info->output_array_count || !find_main(v, &open, &close)) return;
+    for (i = 0; i < v->count; ++i)
+    {
+        const struct token *t = &v->t[i];
+
+        if (i == close) push_output_writes(st, &result, t);
+        if (i > open && i < close && tok_is(t, "return"))
+        {
+            struct token x = synth(st, t, TOK_PUNCT, "{", t->space);
+            push_token(st, &result, &x);
+            push_output_writes(st, &result, t);
+            for (; i < close && !tok_is(&v->t[i], ";"); ++i) push_token(st, &result, &v->t[i]);
+            if (i < close) push_token(st, &result, &v->t[i]);
+            x = synth(st, t, TOK_PUNCT, "}", 1);
+            push_token(st, &result, &x);
+            continue;
+        }
+        push_token(st, &result, t);
+    }
+    if (st->error)
+    {
+        free_tokens(&result);
+        return;
+    }
+    free_tokens(v);
+    *v = result;
 }
 
 /***********************************************************************
@@ -1736,7 +2099,7 @@ static void rewrite_switches(struct state *st, struct tokens *v)
     while (i-- && !st->error)
     {
         if (!tok_is(&v->t[i], "switch")) continue;
-        if (!rewrite_switch(st, v, i)) st->gaps |= GLSL130_GAP_SWITCH;
+        if (!rewrite_switch(st, v, i)) st->info->gaps |= GLSL130_GAP_SWITCH;
     }
 }
 
@@ -1970,10 +2333,10 @@ int glsl130_is_shader(const char *const *strings, const int *lengths, int count)
  * The shader of the given source strings in GLSL 1.20 with EXT_gpu_shader4 if it is a shader of "#version 130",
  * NULL otherwise (or when its preprocessing fails: the compiler reports the shader as it is). fragment: a fragment
  * shader rather than a vertex shader. extensions: the context's extensions, each a macro of the preprocessor.
- * gaps: GLSL130_GAP_* of what is left as it is. The result is freed with free().
+ * info: what is left as it is (GLSL130_GAP_*) and the output arrays. The result is freed with free().
  */
 char *glsl130_translate(const char *const *strings, const int *lengths, int count, int fragment,
-                        const char *extensions, unsigned int *gaps)
+                        const char *extensions, struct glsl130_info *info)
 {
     struct state st;
     struct tokens lexed = {0}, preprocessed = {0}, translated = {0};
@@ -1982,7 +2345,7 @@ char *glsl130_translate(const char *const *strings, const int *lengths, int coun
     char *source;
     int s;
 
-    *gaps = 0;
+    memset(info, 0, sizeof(*info));
     if (count <= 0) return NULL;
     if (!(ends = malloc(count * sizeof(*ends)))) return NULL;
     for (s = 0; s < count; ++s)
@@ -2005,6 +2368,7 @@ char *glsl130_translate(const char *const *strings, const int *lengths, int coun
 
     memset(&st, 0, sizeof(st));
     st.fragment = fragment;
+    st.info = info;
     st.line_string = -1;
     st.string_override = -1;
     lex(&st, source, total, ends, count, &lexed);
@@ -2030,6 +2394,8 @@ char *glsl130_translate(const char *const *strings, const int *lengths, int coun
     if (st.error) goto done;
     translate_tokens(&st, &preprocessed, &translated);
     if (st.error) goto done;
+    add_output_writes(&st, &translated);
+    if (st.error) goto done;
     rewrite_switches(&st, &translated);
     if (st.error) goto done;
     write_output(&st, &translated, &b);
@@ -2038,7 +2404,6 @@ char *glsl130_translate(const char *const *strings, const int *lengths, int coun
         free(b.data);
         b.data = NULL;
     }
-    *gaps = st.gaps;
 
 done:
     free_tokens(&lexed);

@@ -55,6 +55,13 @@ struct legacy_map
     GLintptr                offset;
 };
 
+/* WINESKIN: a vertex array object of a legacy context, by the program's name (macdrv_glBindVertexArray()) */
+struct legacy_vao
+{
+    GLuint                  name;
+    GLuint                  host;  /* the APPLE array; 0 until the name is first bound */
+};
+
 struct macdrv_context
 {
     struct opengl_context   base;
@@ -64,6 +71,10 @@ struct macdrv_context
     unsigned int            buffer_name_count; /* WINESKIN */
     struct legacy_map       legacy_maps[8]; /* WINESKIN */
     unsigned int            legacy_map_count; /* WINESKIN */
+    BOOL                    legacy_host; /* WINESKIN: the host context is a legacy (2.1) one */
+    struct legacy_vao      *vaos; /* WINESKIN: the context's vertex array objects, by name, on a legacy host context */
+    unsigned int            vao_count, vao_size; /* WINESKIN */
+    GLuint                  vao_binding; /* WINESKIN: the bound one's name */
 };
 
 static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_context *base)
@@ -1792,14 +1803,25 @@ static void macdrv_glGenBuffers(GLsizei n, GLuint *buffers)
  * contexts as 3.0 (win32u_context_create(), opengl_context_init()). macOS's 2.1 context has no entry for a 3.0 name (a
  * call faults in GLEngine), so on such a context the 3.0 functions that 2.1 has under other names call those names,
  * glMapBufferRange(), glFlushMappedBufferRange() and glClearBuffer*() are made of 2.1 calls, glGet*() answers the
- * four values only 3.0 has, and shaders of GLSL 1.30 are compiled as GLSL 1.20 (macdrv_glShaderSource()). On any other
- * context the same names call the host's functions (~/WineskinTests/sketchup/gl30probe.c). current_legacy_context() is
- * the current context if it is presented as 3.0. */
+ * four values only 3.0 has, vertex array objects are the context's own (macdrv_glBindVertexArray()), and shaders of
+ * GLSL 1.30 are compiled as GLSL 1.20 (macdrv_glShaderSource()). On any other context the same names call the host's
+ * functions (~/WineskinTests/sketchup/gl30probe.c). current_legacy_context() is the current context if it is
+ * presented as 3.0, current_legacy_host_context() if its host context is a legacy one, whatever version it shows. */
 static inline struct macdrv_context *current_legacy_context(void)
 {
     struct opengl_context *base = NtCurrentTeb()->glReserved2;
 
     return base && base->legacy_gl30 ? macdrv_context_from_opengl_context(base) : NULL;
+}
+
+static inline struct macdrv_context *current_legacy_host_context(void)
+{
+    struct opengl_context *base = NtCurrentTeb()->glReserved2;
+    struct macdrv_context *context;
+
+    if (!base) return NULL;
+    context = macdrv_context_from_opengl_context(base);
+    return context->legacy_host ? context : NULL;
 }
 
 /* name, legacy name, parameters, arguments */
@@ -1846,8 +1868,6 @@ static inline struct macdrv_context *current_legacy_context(void)
     X(glVertexAttribI4ubv, glVertexAttribI4ubvEXT, (GLuint index, const GLubyte *v), (index, v)) \
     X(glVertexAttribI4usv, glVertexAttribI4usvEXT, (GLuint index, const GLushort *v), (index, v)) \
     X(glGetUniformuiv, glGetUniformuivEXT, (GLuint program, GLint location, GLuint *params), (program, location, params)) \
-    X(glBindFragDataLocation, glBindFragDataLocationEXT, (GLuint program, GLuint colour, const GLchar *name), \
-            (program, colour, name)) \
     X(glUniform1ui, glUniform1uiEXT, (GLint location, GLuint v0), (location, v0)) \
     X(glUniform2ui, glUniform2uiEXT, (GLint location, GLuint v0, GLuint v1), (location, v0, v1)) \
     X(glUniform3ui, glUniform3uiEXT, (GLint location, GLuint v0, GLuint v1, GLuint v2), (location, v0, v1, v2)) \
@@ -1859,16 +1879,11 @@ static inline struct macdrv_context *current_legacy_context(void)
     X(glTexParameterIiv, glTexParameterIivEXT, (GLenum target, GLenum pname, const GLint *params), (target, pname, params)) \
     X(glTexParameterIuiv, glTexParameterIuivEXT, (GLenum target, GLenum pname, const GLuint *params), (target, pname, params)) \
     X(glGetTexParameterIiv, glGetTexParameterIivEXT, (GLenum target, GLenum pname, GLint *params), (target, pname, params)) \
-    X(glGetTexParameterIuiv, glGetTexParameterIuivEXT, (GLenum target, GLenum pname, GLuint *params), (target, pname, params)) \
-    X(glBindVertexArray, glBindVertexArrayAPPLE, (GLuint array), (array)) \
-    X(glDeleteVertexArrays, glDeleteVertexArraysAPPLE, (GLsizei n, const GLuint *arrays), (n, arrays)) \
-    X(glGenVertexArrays, glGenVertexArraysAPPLE, (GLsizei n, GLuint *arrays), (n, arrays))
+    X(glGetTexParameterIuiv, glGetTexParameterIuivEXT, (GLenum target, GLenum pname, GLuint *params), (target, pname, params))
 
 /* name, legacy name, return type, parameters, arguments */
 #define LEGACY_GL30_RET_FUNCS \
-    R(glIsEnabledi, glIsEnabledIndexedEXT, GLboolean, (GLenum target, GLuint index), (target, index)) \
-    R(glGetFragDataLocation, glGetFragDataLocationEXT, GLint, (GLuint program, const GLchar *name), (program, name)) \
-    R(glIsVertexArray, glIsVertexArrayAPPLE, GLboolean, (GLuint array), (array))
+    R(glIsEnabledi, glIsEnabledIndexedEXT, GLboolean, (GLenum target, GLuint index), (target, index))
 
 #define X(name, legacy, params, args) \
     static PFN_##name p_##name; \
@@ -1916,10 +1931,26 @@ LEGACY_GL30_RET_FUNCS
     L(glGetDoublev) \
     L(glDrawBuffer) \
     L(glDrawBuffers) \
-    L(glGetStringi)
+    L(glGetStringi) \
+    L(glGetInteger64v) \
+    L(glGetQueryObjectiv) \
+    L(glGetAttachedShaders) \
+    L(glIsShader)
+
+/* macdrv_glBindVertexArray() */
+#define LEGACY_VAO_FUNCS \
+    L(glGenVertexArrays) \
+    L(glBindVertexArray) \
+    L(glDeleteVertexArrays) \
+    L(glIsVertexArray) \
+    L(glGenVertexArraysAPPLE) \
+    L(glBindVertexArrayAPPLE) \
+    L(glDeleteVertexArraysAPPLE) \
+    L(glIsVertexArrayAPPLE)
 
 #define L(fn) static PFN_##fn p_##fn;
 LEGACY_GL30_OTHER_FUNCS
+LEGACY_VAO_FUNCS
 #undef L
 
 /* the range mapped through glMapBufferRange() on a legacy context, by target */
@@ -2080,9 +2111,17 @@ static void macdrv_glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat dept
 }
 
 /* The four values of a glGet*() that 3.0 adds and 2.1 has under no name. opengl32 answers them from the context's own
- * attributes after asking the driver, and a 2.1 context would take the name for an error (GL_INVALID_ENUM). */
+ * attributes after asking the driver, and a 2.1 context would take the name for an error (GL_INVALID_ENUM). The bound
+ * vertex array object of a legacy host context is the program's name of it (macdrv_glBindVertexArray()). */
 static BOOL legacy_gl30_value(GLenum pname, GLint *value)
 {
+    struct macdrv_context *context;
+
+    if (pname == GL_VERTEX_ARRAY_BINDING && (context = current_legacy_host_context()))
+    {
+        *value = context->vao_binding;
+        return TRUE;
+    }
     if (!current_legacy_context()) return FALSE;
     switch (pname)
     {
@@ -2126,6 +2165,14 @@ static void macdrv_glGetDoublev(GLenum pname, GLdouble *data)
     else p_glGetDoublev(pname, data);
 }
 
+static void macdrv_glGetInteger64v(GLenum pname, GLint64 *data)
+{
+    GLint value;
+
+    if (legacy_gl30_value(pname, &value)) *data = value;
+    else p_glGetInteger64v(pname, data);
+}
+
 /* opengl32 answers GL_EXTENSIONS itself, the one name 3.0 has */
 static const GLubyte *macdrv_glGetStringi(GLenum name, GLuint index)
 {
@@ -2133,19 +2180,261 @@ static const GLubyte *macdrv_glGetStringi(GLenum name, GLuint index)
     return p_glGetStringi(name, index);
 }
 
+/* WINESKIN: vertex array objects on a legacy host context. Its arrays are APPLE_vertex_array_object ones, which belong
+ * to the share group, and win32u creates every context in its root context's share group: a context would see the
+ * arrays of every other context, and a new context's first array would not be 1. Arrays are not shared on Windows. Each
+ * legacy host context has names of its own here, given out from 1 up, each for an APPLE array made when the name is
+ * first bound (a name glGenVertexArrays() gave names no array until then); the arrays go with the context. The APPLE
+ * functions use the same names: binding an APPLE name nobody generated makes it, as that extension says, while
+ * glBindVertexArray() of such a name is GL_INVALID_OPERATION. */
+static struct legacy_vao *find_legacy_vao(struct macdrv_context *context, GLuint name, unsigned int *pos)
+{
+    unsigned int lo = 0, hi = context->vao_count;
+
+    while (lo < hi)
+    {
+        unsigned int mid = (lo + hi) / 2;
+        if (context->vaos[mid].name == name)
+        {
+            if (pos) *pos = mid;
+            return &context->vaos[mid];
+        }
+        if (context->vaos[mid].name < name) lo = mid + 1;
+        else hi = mid;
+    }
+    if (pos) *pos = lo;
+    return NULL;
+}
+
+static struct legacy_vao *add_legacy_vao(struct macdrv_context *context, GLuint name)
+{
+    struct legacy_vao *vao;
+    unsigned int pos;
+
+    if ((vao = find_legacy_vao(context, name, &pos))) return vao;
+    if (context->vao_count == context->vao_size)
+    {
+        unsigned int size = context->vao_size ? context->vao_size * 2 : 16;
+        struct legacy_vao *vaos = realloc(context->vaos, size * sizeof(*vaos));
+        if (!vaos) return NULL;
+        context->vaos = vaos;
+        context->vao_size = size;
+    }
+    memmove(context->vaos + pos + 1, context->vaos + pos, (context->vao_count - pos) * sizeof(*context->vaos));
+    context->vao_count++;
+    context->vaos[pos].name = name;
+    context->vaos[pos].host = 0;
+    return &context->vaos[pos];
+}
+
+/* a name above every name in use, or the first free one */
+static GLuint new_legacy_vao_name(struct macdrv_context *context)
+{
+    GLuint name = context->vao_count ? context->vaos[context->vao_count - 1].name + 1 : 1;
+    unsigned int i;
+
+    if (name) return name;
+    for (i = 0, name = 1; i < context->vao_count && context->vaos[i].name == name; ++i, ++name) {}
+    return name;
+}
+
+/* the error a call gives that GL has no 2.1 call for: GL_INVALID_OPERATION, from a query of an object that is never a
+ * query (name 0), which changes nothing */
+static void legacy_invalid_operation(void)
+{
+    GLint value;
+
+    p_glGetQueryObjectiv(0, GL_QUERY_RESULT_AVAILABLE, &value);
+}
+
+static void legacy_gen_vertex_arrays(struct macdrv_context *context, GLsizei n, GLuint *arrays)
+{
+    struct legacy_vao *vao;
+    GLsizei i;
+
+    if (n < 0)
+    {
+        p_glGenVertexArraysAPPLE(n, arrays);  /* GL_INVALID_VALUE */
+        return;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        GLuint name = new_legacy_vao_name(context);
+        if (!(vao = add_legacy_vao(context, name)))
+        {
+            ERR("out of memory\n");
+            return;
+        }
+        arrays[i] = name;
+    }
+}
+
+static void legacy_bind_vertex_array(struct macdrv_context *context, GLuint array, BOOL apple)
+{
+    struct legacy_vao *vao = NULL;
+
+    if (array && !(vao = find_legacy_vao(context, array, NULL)))
+    {
+        if (!apple)
+        {
+            legacy_invalid_operation();
+            return;
+        }
+        if (!(vao = add_legacy_vao(context, array)))
+        {
+            ERR("out of memory\n");
+            return;
+        }
+    }
+    if (vao && !vao->host) p_glGenVertexArraysAPPLE(1, &vao->host);
+    p_glBindVertexArrayAPPLE(vao ? vao->host : 0);
+    context->vao_binding = array;
+}
+
+static void legacy_delete_vertex_arrays(struct macdrv_context *context, GLsizei n, const GLuint *arrays)
+{
+    struct legacy_vao *vao;
+    unsigned int pos;
+    GLsizei i;
+
+    if (n < 0)
+    {
+        p_glDeleteVertexArraysAPPLE(n, arrays);  /* GL_INVALID_VALUE */
+        return;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        if (!arrays[i] || !(vao = find_legacy_vao(context, arrays[i], &pos))) continue;
+        /* the host binds array 0 when the bound array goes */
+        if (vao->host) p_glDeleteVertexArraysAPPLE(1, &vao->host);
+        if (context->vao_binding == arrays[i]) context->vao_binding = 0;
+        memmove(context->vaos + pos, context->vaos + pos + 1, (context->vao_count - pos - 1) * sizeof(*context->vaos));
+        context->vao_count--;
+    }
+}
+
+static GLboolean legacy_is_vertex_array(struct macdrv_context *context, GLuint array)
+{
+    struct legacy_vao *vao;
+
+    return array && (vao = find_legacy_vao(context, array, NULL)) && vao->host;
+}
+
+/* the arrays of a legacy host context that is going, with the context current for the time (no other thread has it) */
+static void destroy_legacy_vaos(struct macdrv_context *context)
+{
+    CGLContextObj previous = CGLGetCurrentContext();
+    unsigned int i, count = 0;
+    GLuint *hosts;
+
+    if (!context->vao_count || !(hosts = malloc(context->vao_count * sizeof(*hosts)))) goto done;
+    for (i = 0; i < context->vao_count; ++i)
+        if (context->vaos[i].host) hosts[count++] = context->vaos[i].host;
+    if (count)
+    {
+        CGLSetCurrentContext(context->base.host_context);
+        p_glDeleteVertexArraysAPPLE(count, hosts);
+        CGLSetCurrentContext(previous);
+    }
+    free(hosts);
+done:
+    free(context->vaos);
+    context->vaos = NULL;
+    context->vao_count = context->vao_size = 0;
+}
+
+static void macdrv_glGenVertexArrays(GLsizei n, GLuint *arrays)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_gen_vertex_arrays(context, n, arrays);
+    else p_glGenVertexArrays(n, arrays);
+}
+
+static void macdrv_glGenVertexArraysAPPLE(GLsizei n, GLuint *arrays)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_gen_vertex_arrays(context, n, arrays);
+    else p_glGenVertexArraysAPPLE(n, arrays);
+}
+
+static void macdrv_glBindVertexArray(GLuint array)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_bind_vertex_array(context, array, FALSE);
+    else p_glBindVertexArray(array);
+}
+
+static void macdrv_glBindVertexArrayAPPLE(GLuint array)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_bind_vertex_array(context, array, TRUE);
+    else p_glBindVertexArrayAPPLE(array);
+}
+
+static void macdrv_glDeleteVertexArrays(GLsizei n, const GLuint *arrays)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_delete_vertex_arrays(context, n, arrays);
+    else p_glDeleteVertexArrays(n, arrays);
+}
+
+static void macdrv_glDeleteVertexArraysAPPLE(GLsizei n, const GLuint *arrays)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_delete_vertex_arrays(context, n, arrays);
+    else p_glDeleteVertexArraysAPPLE(n, arrays);
+}
+
+static GLboolean macdrv_glIsVertexArray(GLuint array)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) return legacy_is_vertex_array(context, array);
+    return p_glIsVertexArray(array);
+}
+
+static GLboolean macdrv_glIsVertexArrayAPPLE(GLuint array)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) return legacy_is_vertex_array(context, array);
+    return p_glIsVertexArrayAPPLE(array);
+}
+
 /* WINESKIN: GLSL 1.30, the shading language of OpenGL 3.0, on a legacy context: a shader of "#version 130" is compiled as
  * glsl130_translate() makes it, GLSL 1.20 with EXT_gpu_shader4. glGetShaderSource() returns the program's own
- * source, kept here by share group and shader while the shader has it. */
+ * source, kept here by share group and shader until the shader's name names another shader. A fragment shader's
+ * output array is outputs of its own for its elements, which glBindFragDataLocation() binds with the array and
+ * glGetFragDataLocation() finds by the array's name; glLinkProgram() binds those of an array the program bound to no
+ * location to the first locations free for them, as GL places an array's elements one after another. */
 struct glsl_source
 {
     struct glsl_source *next;
     CGLShareGroupObj    group;
     GLuint              shader;
+    struct glsl130_info info;
     GLint               length;  /* without the terminating zero */
     char                text[1];
 };
 
+/* a location glBindFragDataLocation() gave an output */
+struct frag_binding
+{
+    struct frag_binding *next;
+    CGLShareGroupObj    group;
+    GLuint              program;
+    GLuint              location;
+    char                name[1];
+};
+
 static struct glsl_source *glsl_sources;
+static struct frag_binding *frag_bindings;
 static pthread_mutex_t glsl_sources_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define LEGACY_GLSL_FUNCS \
@@ -2155,8 +2444,18 @@ static pthread_mutex_t glsl_sources_lock = PTHREAD_MUTEX_INITIALIZER;
     L(glGetShaderSourceARB) \
     L(glGetShaderiv) \
     L(glGetObjectParameterivARB) \
-    L(glDeleteShader) \
-    L(glDeleteObjectARB)
+    L(glCreateShader) \
+    L(glCreateShaderObjectARB) \
+    L(glCreateProgram) \
+    L(glCreateProgramObjectARB) \
+    L(glDeleteProgram) \
+    L(glDeleteObjectARB) \
+    L(glBindFragDataLocation) \
+    L(glBindFragDataLocationEXT) \
+    L(glGetFragDataLocation) \
+    L(glGetFragDataLocationEXT) \
+    L(glLinkProgram) \
+    L(glLinkProgramARB)
 
 #define L(fn) static PFN_##fn p_##fn;
 LEGACY_GLSL_FUNCS
@@ -2186,12 +2485,31 @@ static void forget_glsl_source(struct macdrv_context *context, GLuint shader)
     pthread_mutex_unlock(&glsl_sources_lock);
 }
 
+/* the locations a program of the current context's share group bound, all or the one of a name */
+static void forget_frag_bindings(struct macdrv_context *context, GLuint program, const char *name)
+{
+    CGLShareGroupObj group = CGLGetShareGroup(context->base.host_context);
+    struct frag_binding **entry, *old;
+
+    pthread_mutex_lock(&glsl_sources_lock);
+    for (entry = &frag_bindings; (old = *entry);)
+    {
+        if (old->group == group && old->program == program && (!name || !strcmp(old->name, name)))
+        {
+            *entry = old->next;
+            free(old);
+        }
+        else entry = &old->next;
+    }
+    pthread_mutex_unlock(&glsl_sources_lock);
+}
+
 /* compiles a shader of GLSL 1.30 as GLSL 1.20 with EXT_gpu_shader4; FALSE: the source goes to the host as it is */
 static BOOL legacy_shader_source(struct macdrv_context *context, GLuint shader, GLsizei count,
                                  const GLchar *const *strings, const GLint *lengths, BOOL arb)
 {
     struct glsl_source *source, **entry;
-    unsigned int gaps;
+    struct glsl130_info info;
     GLint type = 0, i, length;
     char *text;
 
@@ -2200,7 +2518,7 @@ static BOOL legacy_shader_source(struct macdrv_context *context, GLuint shader, 
     p_glGetShaderiv(shader, GL_SHADER_TYPE, &type);
     if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER) return FALSE;
     if (!(text = glsl130_translate(strings, lengths, count, type == GL_FRAGMENT_SHADER,
-                                   (const char *)pglGetString(GL_EXTENSIONS), &gaps)))
+                                   (const char *)pglGetString(GL_EXTENSIONS), &info)))
         return FALSE;
 
     if (TRACE_ON(wgl))
@@ -2215,11 +2533,11 @@ static BOOL legacy_shader_source(struct macdrv_context *context, GLuint shader, 
             line = *end ? end + 1 : end;
         }
     }
-    if (gaps & GLSL130_GAP_CLIP_DISTANCE) WARN("shader %u: gl_ClipDistance has no GLSL 1.20 form\n", shader);
-    if (gaps & GLSL130_GAP_OUTPUT_ARRAY) WARN("shader %u: a fragment output array has no GLSL 1.20 form\n", shader);
-    if (gaps & GLSL130_GAP_SWITCH) WARN("shader %u: a switch statement left as it is\n", shader);
-    if (gaps & GLSL130_GAP_SAMPLER) WARN("shader %u: a texture function of an unknown sampler left as it is\n", shader);
-    if (gaps & GLSL130_GAP_SHADOW_SIZE) WARN("shader %u: textureSize() of a shadow sampler has no GLSL 1.20 form\n", shader);
+    if (info.gaps & GLSL130_GAP_CLIP_DISTANCE) WARN("shader %u: gl_ClipDistance has no GLSL 1.20 form\n", shader);
+    if (info.gaps & GLSL130_GAP_OUTPUT_ARRAY) WARN("shader %u: a fragment output array of no known size left as it is\n", shader);
+    if (info.gaps & GLSL130_GAP_SWITCH) WARN("shader %u: a switch statement left as it is\n", shader);
+    if (info.gaps & GLSL130_GAP_SAMPLER) WARN("shader %u: a texture function of an unknown sampler left as it is\n", shader);
+    if (info.gaps & GLSL130_GAP_SHADOW_SIZE) WARN("shader %u: textureSize() of a shadow sampler has no GLSL 1.20 form\n", shader);
     if (arb) p_glShaderSourceARB(shader, 1, (const GLcharARB **)&text, NULL);
     else p_glShaderSource(shader, 1, (const GLchar *const *)&text, NULL);
     free(text);
@@ -2229,6 +2547,7 @@ static BOOL legacy_shader_source(struct macdrv_context *context, GLuint shader, 
     if (!(source = malloc(offsetof(struct glsl_source, text[length + 1])))) return TRUE;
     source->group = CGLGetShareGroup(context->base.host_context);
     source->shader = shader;
+    source->info = info;
     source->length = length;
     for (i = 0, length = 0; i < count; ++i)
     {
@@ -2270,7 +2589,8 @@ static GLint kept_glsl_source(GLuint shader, GLsizei size, GLchar *text)
     struct glsl_source *source;
     GLint ret = -1;
 
-    if (!context) return -1;
+    /* a deleted shader's name names no shader any more */
+    if (!context || !p_glIsShader(shader)) return -1;
     pthread_mutex_lock(&glsl_sources_lock);
     if ((source = *find_glsl_source(context, shader)))
     {
@@ -2319,20 +2639,225 @@ static void macdrv_glGetObjectParameterivARB(GLhandleARB object, GLenum pname, G
     else p_glGetObjectParameterivARB(object, pname, params);
 }
 
-static void macdrv_glDeleteShader(GLuint shader)
+/* A shader a program still has outlives its deletion: what is kept for a name goes when the name is a new object's. */
+static GLuint macdrv_glCreateShader(GLenum type)
 {
-    struct macdrv_context *context = current_legacy_context();
+    struct macdrv_context *context = current_legacy_host_context();
+    GLuint shader = p_glCreateShader(type);
 
     if (context && shader) forget_glsl_source(context, shader);
-    p_glDeleteShader(shader);
+    return shader;
+}
+
+static GLhandleARB macdrv_glCreateShaderObjectARB(GLenum type)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+    GLhandleARB shader = p_glCreateShaderObjectARB(type);
+
+    if (context && shader) forget_glsl_source(context, shader);
+    return shader;
+}
+
+static GLuint macdrv_glCreateProgram(void)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+    GLuint program = p_glCreateProgram();
+
+    if (context && program)
+    {
+        forget_glsl_source(context, program);
+        forget_frag_bindings(context, program, NULL);
+    }
+    return program;
+}
+
+static GLhandleARB macdrv_glCreateProgramObjectARB(void)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+    GLhandleARB program = p_glCreateProgramObjectARB();
+
+    if (context && program)
+    {
+        forget_glsl_source(context, program);
+        forget_frag_bindings(context, program, NULL);
+    }
+    return program;
+}
+
+static void macdrv_glDeleteProgram(GLuint program)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context && program) forget_frag_bindings(context, program, NULL);
+    p_glDeleteProgram(program);
 }
 
 static void macdrv_glDeleteObjectARB(GLhandleARB object)
 {
-    struct macdrv_context *context = current_legacy_context();
+    struct macdrv_context *context = current_legacy_host_context();
 
-    if (context && object) forget_glsl_source(context, object);
+    if (context && object) forget_frag_bindings(context, object, NULL);
     p_glDeleteObjectARB(object);
+}
+
+/* the name of an element of an output array, "name" (element 0) or "name[index]", for glGetFragDataLocation() */
+static BOOL output_element_name(const char *name, char *buffer, size_t size)
+{
+    const char *bracket = strchr(name, '[');
+    unsigned int index = 0;
+    char *end;
+    int len;
+
+    if (bracket)
+    {
+        index = strtoul(bracket + 1, &end, 10);
+        if (end == bracket + 1 || strcmp(end, "]")) return FALSE;
+        len = bracket - name;
+    }
+    else len = strlen(name);
+    return len && snprintf(buffer, size, GLSL130_OUTPUT_ELEMENT, len, name, index) < size;
+}
+
+static void legacy_bind_frag_data_location(struct macdrv_context *context, GLuint program, GLuint colour,
+                                           const GLchar *name)
+{
+    struct frag_binding *binding;
+    GLint max = 0, i;
+    char element[96];
+
+    p_glBindFragDataLocationEXT(program, colour, name);
+    if (!name || strchr(name, '[') || !strncmp(name, "gl_", 3)) return;
+    pglGetIntegerv(GL_MAX_DRAW_BUFFERS, &max);
+    if (colour >= max) return;
+    for (i = 0; colour + i < max; ++i)
+        if (snprintf(element, sizeof(element), GLSL130_OUTPUT_ELEMENT, (int)strlen(name), name, i) < sizeof(element))
+            p_glBindFragDataLocationEXT(program, colour + i, element);
+
+    forget_frag_bindings(context, program, name);
+    if (!(binding = malloc(offsetof(struct frag_binding, name[strlen(name) + 1])))) return;
+    binding->group = CGLGetShareGroup(context->base.host_context);
+    binding->program = program;
+    binding->location = colour;
+    strcpy(binding->name, name);
+    pthread_mutex_lock(&glsl_sources_lock);
+    binding->next = frag_bindings;
+    frag_bindings = binding;
+    pthread_mutex_unlock(&glsl_sources_lock);
+}
+
+static void macdrv_glBindFragDataLocation(GLuint program, GLuint colour, const GLchar *name)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_bind_frag_data_location(context, program, colour, name);
+    else p_glBindFragDataLocation(program, colour, name);
+}
+
+static void macdrv_glBindFragDataLocationEXT(GLuint program, GLuint colour, const GLchar *name)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) legacy_bind_frag_data_location(context, program, colour, name);
+    else p_glBindFragDataLocationEXT(program, colour, name);
+}
+
+static GLint legacy_get_frag_data_location(GLuint program, const GLchar *name)
+{
+    GLint ret = p_glGetFragDataLocationEXT(program, name);
+    char element[96];
+
+    if (ret == -1 && name && output_element_name(name, element, sizeof(element)))
+        ret = p_glGetFragDataLocationEXT(program, element);
+    return ret;
+}
+
+static GLint macdrv_glGetFragDataLocation(GLuint program, const GLchar *name)
+{
+    if (current_legacy_host_context()) return legacy_get_frag_data_location(program, name);
+    return p_glGetFragDataLocation(program, name);
+}
+
+static GLint macdrv_glGetFragDataLocationEXT(GLuint program, const GLchar *name)
+{
+    if (current_legacy_host_context()) return legacy_get_frag_data_location(program, name);
+    return p_glGetFragDataLocationEXT(program, name);
+}
+
+/* the elements of each output array of the program's fragment shaders that the program bound to no location: the first
+ * locations free for all of them, after the program's bindings and the arrays placed before */
+static void place_output_arrays(struct macdrv_context *context, GLuint program)
+{
+    CGLShareGroupObj group = CGLGetShareGroup(context->base.host_context);
+    struct { const char *name; unsigned int size; BOOL bound; } arrays[4 * GLSL130_MAX_OUTPUT_ARRAYS];
+    unsigned int count = 0, a, k, used = 0, start;
+    struct frag_binding *binding;
+    struct glsl_source *source;
+    GLuint shaders[16];
+    GLsizei shader_count = 0, s;
+    GLint max = 0;
+    char element[96];
+
+    p_glGetAttachedShaders(program, ARRAY_SIZE(shaders), &shader_count, shaders);
+    if (shader_count <= 0) return;
+    pglGetIntegerv(GL_MAX_DRAW_BUFFERS, &max);
+    if (max > 32) max = 32;
+
+    pthread_mutex_lock(&glsl_sources_lock);
+    for (s = 0; s < shader_count; ++s)
+    {
+        if (!(source = *find_glsl_source(context, shaders[s]))) continue;
+        for (a = 0; a < source->info.output_array_count && count < ARRAY_SIZE(arrays); ++a)
+        {
+            arrays[count].name = source->info.output_arrays[a].name;
+            arrays[count].size = source->info.output_arrays[a].size;
+            arrays[count++].bound = FALSE;
+        }
+    }
+    for (binding = frag_bindings; count && binding; binding = binding->next)
+    {
+        unsigned int size = 1;
+
+        if (binding->group != group || binding->program != program) continue;
+        for (a = 0; a < count; ++a)
+        {
+            if (strcmp(arrays[a].name, binding->name)) continue;
+            arrays[a].bound = TRUE;
+            size = arrays[a].size;
+        }
+        for (k = 0; k < size && binding->location + k < max; ++k) used |= 1u << (binding->location + k);
+    }
+    for (a = 0; a < count; ++a)
+    {
+        unsigned int mask;
+
+        if (arrays[a].bound || arrays[a].size > max) continue;
+        mask = arrays[a].size == 32 ? ~0u : (1u << arrays[a].size) - 1;
+        for (start = 0; start + arrays[a].size <= max && (used & (mask << start)); ++start) {}
+        if (start + arrays[a].size > max) continue;
+        used |= mask << start;
+        for (k = 0; k < arrays[a].size; ++k)
+        {
+            snprintf(element, sizeof(element), GLSL130_OUTPUT_ELEMENT, (int)strlen(arrays[a].name), arrays[a].name, k);
+            p_glBindFragDataLocationEXT(program, start + k, element);
+        }
+    }
+    pthread_mutex_unlock(&glsl_sources_lock);
+}
+
+static void macdrv_glLinkProgram(GLuint program)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) place_output_arrays(context, program);
+    p_glLinkProgram(program);
+}
+
+static void macdrv_glLinkProgramARB(GLhandleARB program)
+{
+    struct macdrv_context *context = current_legacy_host_context();
+
+    if (context) place_output_arrays(context, program);
+    p_glLinkProgramARB(program);
 }
 
 
@@ -2479,6 +3004,7 @@ static struct opengl_context *macdrv_context_create(const struct opengl_context_
         return NULL;
     }
     context->swap_interval = INT_MIN;
+    context->legacy_host = !(attrs->profile & WGL_CONTEXT_CORE_PROFILE_BIT_ARB);
 
     TRACE("created context %p/%p/%p\n", context, context->context, context->base.host_context);
     return &context->base;
@@ -2767,6 +3293,7 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
 #define L(fn) p_##fn = dlsym(opengl_handle, #fn);
     LEGACY_GL30_OTHER_FUNCS
     LEGACY_GLSL_FUNCS
+    LEGACY_VAO_FUNCS
 #undef L
 
     /* WINESKIN: see has_accelerated_renderer. */
@@ -2886,6 +3413,7 @@ static BOOL macdrv_context_destroy(struct opengl_context *base)
     struct macdrv_context *context = macdrv_context_from_opengl_context(base);
 
     TRACE("deleting context %p/%p/%p\n", context, context->context, context->base.host_context);
+    destroy_legacy_vaos(context);
     macdrv_dispose_opengl_context(context->context);
     CGLReleaseContext(context->base.host_context);
     free(context);
@@ -2923,8 +3451,10 @@ static void *macdrv_get_proc_address(const char *name)
     if (!strcmp(name, "glGetBooleanv")) return macdrv_glGetBooleanv;
     if (!strcmp(name, "glGetFloatv")) return macdrv_glGetFloatv;
     if (!strcmp(name, "glGetDoublev")) return macdrv_glGetDoublev;
+    if (!strcmp(name, "glGetInteger64v")) return p_glGetInteger64v ? (void *)macdrv_glGetInteger64v : NULL;
 #define L(fn) if (!strcmp(name, #fn)) return p_##fn ? (void *)macdrv_##fn : NULL;
     LEGACY_GLSL_FUNCS
+    LEGACY_VAO_FUNCS
 #undef L
     return dlsym(opengl_handle, name);
 }
