@@ -2399,6 +2399,13 @@ static struct ratio monitor_get_dpi( struct monitor *monitor, MONITOR_DPI_TYPE t
     UINT dpi;
 
     if (!source || !(dpi = source->dpi)) dpi = system_dpi;
+    /* WINESKIN: the driver's DPI is that of the display's own mode (winemac: 192 in Retina mode). An emulated mode of
+     * another size is a display of that many pixels at 100%, the scale Windows gives a display in a low resolution: a
+     * DPI-unaware program sees the mode it set, and draws it letterboxed on the display at the size the mode fills. */
+    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+        (source->current.dmPelsWidth != source->physical.dmPelsWidth ||
+         source->current.dmPelsHeight != source->physical.dmPelsHeight))
+        dpi = USER_DEFAULT_SCREEN_DPI;
     if (source && type != MDT_EFFECTIVE_DPI && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
     {
         scale_x.num = source->physical.dmPelsWidth;
