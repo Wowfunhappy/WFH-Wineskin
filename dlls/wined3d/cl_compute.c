@@ -714,6 +714,10 @@ struct cl_shadow
     GLuint source, name, pbo;
     GLenum source_target, image_target, target;
     unsigned int level, width, height, depth;
+    /* The samples of a multisample texture: its shadow is a 2D array with a
+     * layer for each sample of each of its layers, which kernels read
+     * (OpenCL here compiles for a target without multisample images). */
+    unsigned int samples;
     GLenum internal, format, type, upload_format;
     unsigned int texel_size;
     struct wined3d_gl_texel_format texel, source_texel;
@@ -831,6 +835,8 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
         depth = wined3d_texture_get_level_depth(&texture_gl->t, level);
     else if (texture_gl->target == GL_TEXTURE_CUBE_MAP)
         depth = 1;
+    else if (texture_gl->target == GL_TEXTURE_2D_MULTISAMPLE || texture_gl->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+        depth = texture_gl->t.layer_count * max(texture_gl->t.resource.multisample_type, 1);
     else
         depth = texture_gl->t.layer_count;
 
@@ -866,6 +872,13 @@ static struct cl_shadow *cl_get_shadow(struct wined3d_context_gl *context_gl, st
     shadow->depth = depth;
     shadow->target = target;
     shadow->srgb = srgb;
+    shadow->samples = 1;
+    if (texture_gl->target == GL_TEXTURE_2D_MULTISAMPLE || texture_gl->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+    {
+        shadow->samples = max(texture_gl->t.resource.multisample_type, 1);
+        /* Its texels can't be read into a pixel buffer. */
+        shadow->no_draw[1] = false;
+    }
 
     if (!srgb && cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture_gl->t.resource, format_gl, false)))
     {
@@ -988,6 +1001,12 @@ static bool cl_shadow_draw_layer(struct wined3d_context_gl *context_gl, struct c
     source.layer = shadow->source_target == GL_TEXTURE_CUBE_MAP
             ? shadow->image_target - GL_TEXTURE_CUBE_MAP_POSITIVE_X : layer;
     source.texture_gl = texture_gl;
+    if (shadow->samples > 1)
+    {
+        /* Layer "layer" of the shadow is sample layer % samples of layer layer / samples. */
+        source.level = layer % shadow->samples;
+        source.layer = layer / shadow->samples;
+    }
     copy.name = shadow->name;
     copy.target = shadow->target;
     copy.level = 0;
@@ -1138,7 +1157,8 @@ static void cl_shadow_copy_gl(struct wined3d_context_gl *context_gl, struct cl_s
         dst_image_target = shadow->image_target;
         dst_level = shadow->level;
         dst_format = shadow->format;
-        if (dst_format == GL_DEPTH_COMPONENT)
+        /* Kernels only read multisample textures. */
+        if (dst_format == GL_DEPTH_COMPONENT || shadow->samples > 1)
             return;
     }
 
@@ -1154,6 +1174,12 @@ static void cl_shadow_copy_gl(struct wined3d_context_gl *context_gl, struct cl_s
         {
             if (to_shadow && TRACE_ON(d3d_cl))
                 cl_shadow_trace_fill(context_gl, shadow, true);
+            return;
+        }
+        if (shadow->samples > 1)
+        {
+            WARN("The samples of texture %u (%s) can't be drawn to its shadow.\n", shadow->source,
+                    debug_d3dformat(texture_gl->t.resource.format->id));
             return;
         }
         shadow->no_draw[to_shadow] = true;
@@ -1383,7 +1409,7 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     struct wined3d_texture *texture = &texture_gl->t;
     unsigned int level = desc->u.texture.level_idx, layers;
     enum wined3d_cl_image_dim dim;
-    bool volume, layered, shareable, srgb;
+    bool volume, layered, multisample, shareable, srgb;
 
     memset(view, 0, sizeof(*view));
     view->texture_gl = texture_gl;
@@ -1423,27 +1449,28 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     if (layered)
         dim = WINED3D_CL_IMAGE_2D_ARRAY;
 
+    /* Apple's OpenCL compiles kernels for a target without multisample images: a multisample texture is read
+     * through a shadow with a layer for each sample (struct cl_shadow), a 2D array. */
+    multisample = dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA;
+    if (multisample)
+        dim = WINED3D_CL_IMAGE_2D_ARRAY;
     view->kind = WINED3D_CL_IMAGE_KIND(dim, cl_texture_channel(texture));
     shareable = cl_gl_format_shareable(wined3d_gl_get_internal_format(&texture->resource,
             wined3d_format_gl(texture->resource.format), false));
     srgb = !uav && wined3d_format_id_is_srgb(desc->format_id);
-    if (srgb && (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA))
+    if (srgb && multisample)
     {
-        /* These have no shadows. */
-        FIXME("A kernel reads the stored values of a multisample sRGB texture.\n");
+        /* A multisample texture's texel fetches decode sRGB as its storage does: its decode setting
+         * can't be changed, and the shadow gets what they read. */
+        FIXME("A kernel reads an sRGB view of a multisample texture as its storage decodes.\n");
         srgb = false;
     }
     if (srgb)
         shareable = false;
-    if (layered || !shareable)
+    if (layered || multisample || !shareable)
     {
-        if (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
-        {
-            FIXME("Unhandled multisample format %s.\n", debug_d3dformat(texture->resource.format->id));
-            return false;
-        }
         if (!(view->shadow = cl_get_shadow(context_gl, texture_gl, view->name, view->target, level,
-                layered ? GL_TEXTURE_2D_ARRAY : 0, srgb)))
+                layered || multisample ? GL_TEXTURE_2D_ARRAY : 0, srgb)))
             return false;
         view->name = view->shadow->name;
         view->target = view->shadow->target;
@@ -1476,8 +1503,9 @@ static bool cl_get_texture_view(struct wined3d_context_gl *context_gl, struct wi
     else
     {
         view->info[2] = layers;
-        if (dim == WINED3D_CL_IMAGE_1D_ARRAY || dim == WINED3D_CL_IMAGE_2D_ARRAY
-                || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
+        /* A view of a multisample texture that isn't an array has layer 0. */
+        if (dim == WINED3D_CL_IMAGE_1D_ARRAY || (dim == WINED3D_CL_IMAGE_2D_ARRAY
+                && (!multisample || texture_gl->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)))
             view->info[4] = desc->u.texture.layer_idx;
     }
     view->info[3] = uav ? 1 : desc->u.texture.level_count;

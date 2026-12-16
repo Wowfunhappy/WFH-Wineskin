@@ -144,6 +144,15 @@ static void copy_shader_add_fetch(struct wined3d_string_buffer *buffer, GLenum t
             sampler = "samplerCube";
             fetch = "textureLod(src, cube_dir(c, loc.y, textureSize(src, loc.x).x), float(loc.x))";
             break;
+        /* The "level" of a multisample image is the sample (struct wined3d_gl_copy_image). */
+        case GL_TEXTURE_2D_MULTISAMPLE:
+            sampler = "sampler2DMS";
+            fetch = "texelFetch(src, c, loc.x)";
+            break;
+        case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            sampler = "sampler2DMSArray";
+            fetch = "texelFetch(src, ivec3(c, loc.y), loc.x)";
+            break;
         case GL_TEXTURE_CUBE_MAP_ARRAY:
             sampler = "samplerCubeArray";
             fetch = "textureLod(src, vec4(cube_dir(c, loc.y % 6, textureSize(src, loc.x).x), float(loc.y / 6)),"
@@ -572,7 +581,8 @@ bool wined3d_context_gl_copy_texels(struct wined3d_context_gl *context_gl,
         /* The sampler's sRGB decode setting governs sampling; texel
          * fetches take the texture's. */
         texture_decodes = copy_prepare_texture(context_gl, src->texture_gl)->sampler_desc.srgb_decode
-                && gl_info->supported[EXT_TEXTURE_SRGB_DECODE];
+                && gl_info->supported[EXT_TEXTURE_SRGB_DECODE] && src->target != GL_TEXTURE_2D_MULTISAMPLE
+                && src->target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
         if (texture_decodes)
             gl_info->gl_ops.gl.p_glTexParameteri(src->target, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
     }

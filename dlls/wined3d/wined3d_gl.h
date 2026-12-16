@@ -720,6 +720,8 @@ struct wined3d_gl_texel_format
 
 /* One image of a texture: a level of a layer, cube face or 3D slice.
  * "texture_gl" is set for a wined3d texture's own OpenGL texture. */
+/* WINESKIN: an image of a texture for wined3d_context_gl_copy_texels() and the like; "level" of a
+ * multisample source is the sample the copy reads. */
 struct wined3d_gl_copy_image
 {
     GLuint name;

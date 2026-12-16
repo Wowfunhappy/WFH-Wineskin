@@ -1582,11 +1582,25 @@ static void shader_cl_ld(const struct wined3d_shader_instruction *ins)
             shader_addline(buffer, "(%s) == 0 && ", lod.param_str);
         }
         shader_cl_append_image_bounds(buffer, resource_type, "wc", info);
+        if (is_multisampled(resource_type))
+            shader_glsl_add_src_param_ext(ins->ctx, &ins->src[2], WINED3DSP_WRITEMASK_0, &sample, WINED3D_DATA_INT);
+        /* A sample the texture lacks reads 0. */
+        if (is_multisampled(resource_type) && dim != WINED3D_CL_IMAGE_2D_MSAA && dim != WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
+            shader_addline(buffer, " && (uint)(%s) < %s.s5", sample.param_str, info);
         shader_addline(buffer, ") ? ");
         if (dim == WINED3D_CL_IMAGE_2D_MSAA || dim == WINED3D_CL_IMAGE_2D_ARRAY_MSAA)
         {
-            shader_glsl_add_src_param_ext(ins->ctx, &ins->src[2], WINED3DSP_WRITEMASK_0, &sample, WINED3D_DATA_INT);
             shader_cl_append_image_read(buffer, name, kind, NULL, c->buffer, sample.param_str);
+        }
+        else if (is_multisampled(resource_type))
+        {
+            /* The shadow of a multisample texture, a 2D array with a layer for each sample of each of the
+             * texture's layers (cl_compute.c, struct cl_shadow), at the texel's centre as below. */
+            string_buffer_clear(c);
+            shader_addline(c, "(float4)(wn.xy, (float)((%s + %s.s4) * %s.s5 + (uint)(%s)), 0.0f)",
+                    resource_type == WINED3D_SHADER_RESOURCE_TEXTURE_2DMSARRAY ? "(uint)wc.z" : "0u",
+                    info, info, sample.param_str);
+            shader_cl_append_image_read(buffer, name, kind, "wsmp_ldn", c->buffer, NULL);
         }
         else
         {
