@@ -227,31 +227,40 @@ static NSImage* WineMenuRadioImage(void)
         return menu;
     }
 
-    - (WineMenuItem*) itemFromSnapshot:(const struct macdrv_menu_item*)snapshotItem
-                                inMenu:(const struct macdrv_menu*)snapshot
+    /* WINESKIN: Whether an item can be given what a snapshot item shows in place: the kind of item, a radio
+       item's mark, the bold title of a default item and having a submenu are kept as they are. */
+    - (BOOL) item:(NSMenuItem*)item canShowSnapshotItem:(const struct macdrv_menu_item*)snapshotItem
+    {
+        if (![item isKindOfClass:[WineMenuItem class]]) return NO;
+        if (([item onStateImage] == WineMenuRadioImage()) != !!(snapshotItem->flags & MACDRV_MENU_ITEM_RADIO))
+            return NO;
+        if (([item attributedTitle] != nil) != !!(snapshotItem->flags & MACDRV_MENU_ITEM_DEFAULT)) return NO;
+        return ([[item submenu] isKindOfClass:[WineMenu class]]) == (snapshotItem->submenu != NULL);
+    }
+
+    /* WINESKIN: Gives an item what a snapshot item shows. An item that has a submenu keeps it, filled in
+       place, so a menu that is open stays open. */
+    - (void) setItem:(WineMenuItem*)item fromSnapshot:(const struct macdrv_menu_item*)snapshotItem
+              inMenu:(const struct macdrv_menu*)snapshot
     {
         NSString* title = (NSString*)snapshotItem->title;
         NSString* key = @"";
-        WineMenuItem* item;
+        NSUInteger mask = NSEventModifierFlagCommand;
 
         if (snapshotItem->key_equivalent && !snapshotItem->submenu)
-            key = [NSString stringWithCharacters:&snapshotItem->key_equivalent length:1];
-
-        item = [[[WineMenuItem alloc] initWithTitle:title
-                                             action:@selector(wineMenuItemSelected:)
-                                      keyEquivalent:key] autorelease];
-        [item setTarget:self];
-        if ([key length])
         {
-            NSUInteger mask = 0;
+            key = [NSString stringWithCharacters:&snapshotItem->key_equivalent length:1];
+            mask = 0;
             if (snapshotItem->key_modifiers & MACDRV_KEY_EQUIVALENT_COMMAND)
                 mask |= NSEventModifierFlagCommand;
             if (snapshotItem->key_modifiers & MACDRV_KEY_EQUIVALENT_SHIFT)
                 mask |= NSEventModifierFlagShift;
             if (snapshotItem->key_modifiers & MACDRV_KEY_EQUIVALENT_OPTION)
                 mask |= NSEventModifierFlagOption;
-            [item setKeyEquivalentModifierMask:mask];
         }
+        if (![[item title] isEqualToString:title]) [item setTitle:title];
+        if (![[item keyEquivalent] isEqualToString:key]) [item setKeyEquivalent:key];
+        if ([item keyEquivalentModifierMask] != mask) [item setKeyEquivalentModifierMask:mask];
 
         item.wineMenu = snapshot->handle;
         item.wineMenuParent = snapshot->parent;
@@ -260,31 +269,49 @@ static NSImage* WineMenuRadioImage(void)
         item.wineCommandID = snapshotItem->command_id;
 
         [item setEnabled:!(snapshotItem->flags & MACDRV_MENU_ITEM_DISABLED)];
-        if (snapshotItem->flags & MACDRV_MENU_ITEM_CHECKED)
-        {
-            [item setState:NSOnState];
-            if (snapshotItem->flags & MACDRV_MENU_ITEM_RADIO)
-                [item setOnStateImage:WineMenuRadioImage()];
-        }
+        [item setState:(snapshotItem->flags & MACDRV_MENU_ITEM_CHECKED) ? NSOnState : NSOffState];
+        if ((snapshotItem->flags & MACDRV_MENU_ITEM_RADIO) && [item onStateImage] != WineMenuRadioImage())
+            [item setOnStateImage:WineMenuRadioImage()];
         if (snapshotItem->flags & MACDRV_MENU_ITEM_DEFAULT)
         {
             NSFont* font = [[NSFontManager sharedFontManager] convertFont:[NSFont menuFontOfSize:0]
                                                               toHaveTrait:NSBoldFontMask];
             NSAttributedString* string = [[NSAttributedString alloc] initWithString:title
                                                                          attributes:@{ NSFontAttributeName: font }];
-            [item setAttributedTitle:string];
+            if (![[item attributedTitle] isEqualToAttributedString:string]) [item setAttributedTitle:string];
             [string release];
         }
 
         if (snapshotItem->submenu)
-            [item setSubmenu:[self menuWithTitle:title snapshot:snapshotItem->submenu]];
+        {
+            if ([[item submenu] isKindOfClass:[WineMenu class]])
+            {
+                [self populateMenu:(WineMenu*)[item submenu] fromSnapshot:snapshotItem->submenu];
+                if (![[[item submenu] title] isEqualToString:title]) [[item submenu] setTitle:title];
+            }
+            else
+                [item setSubmenu:[self menuWithTitle:title snapshot:snapshotItem->submenu]];
+        }
+    }
 
+    - (WineMenuItem*) itemFromSnapshot:(const struct macdrv_menu_item*)snapshotItem
+                                inMenu:(const struct macdrv_menu*)snapshot
+    {
+        WineMenuItem* item = [[[WineMenuItem alloc] initWithTitle:(NSString*)snapshotItem->title
+                                                           action:@selector(wineMenuItemSelected:)
+                                                    keyEquivalent:@""] autorelease];
+        [item setTarget:self];
+        [self setItem:item fromSnapshot:snapshotItem inMenu:snapshot];
         return item;
     }
 
+    /* Fills a menu from a snapshot. WINESKIN: The items it has are updated in place where they can show what
+       the snapshot has at their place, so that a menu changed while it is open stays open and an item the
+       user is choosing stays the same object. */
     - (void) populateMenu:(WineMenu*)menu fromSnapshot:(const struct macdrv_menu*)snapshot
     {
         BOOL separatorPending = NO;
+        NSInteger index = 0;
         unsigned int i;
 
         menu.wineHandle = snapshot->handle;
@@ -293,10 +320,10 @@ static NSImage* WineMenuRadioImage(void)
         objc_setAssociatedObject(menu, &WineMenuContentKey, [NSNumber numberWithUnsignedInt:menu_content_hash(snapshot)],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC); /* WINESKIN */
 
-        [menu removeAllItems];
         for (i = 0; i < snapshot->count; i++)
         {
             const struct macdrv_menu_item* snapshotItem = &snapshot->items[i];
+            NSMenuItem* existing;
 
             if (snapshotItem->flags & MACDRV_MENU_ITEM_SEPARATOR)
             {
@@ -306,12 +333,31 @@ static NSImage* WineMenuRadioImage(void)
             if (!snapshotItem->title)
                 continue;
 
-            if (separatorPending && [menu numberOfItems])
-                [menu addItem:[NSMenuItem separatorItem]];
+            if (separatorPending && index)
+            {
+                if (index >= [menu numberOfItems] || ![[menu itemAtIndex:index] isSeparatorItem])
+                    [menu insertItem:[NSMenuItem separatorItem] atIndex:index];
+                index++;
+            }
             separatorPending = NO;
 
-            [menu addItem:[self itemFromSnapshot:snapshotItem inMenu:snapshot]];
+            existing = index < [menu numberOfItems] ? [menu itemAtIndex:index] : nil;
+            while (existing && [existing isSeparatorItem])
+            {
+                [menu removeItemAtIndex:index];
+                existing = index < [menu numberOfItems] ? [menu itemAtIndex:index] : nil;
+            }
+            if (existing && [self item:existing canShowSnapshotItem:snapshotItem])
+                [self setItem:(WineMenuItem*)existing fromSnapshot:snapshotItem inMenu:snapshot];
+            else
+            {
+                if (existing) [menu removeItemAtIndex:index];
+                [menu insertItem:[self itemFromSnapshot:snapshotItem inMenu:snapshot] atIndex:index];
+            }
+            index++;
         }
+        while ([menu numberOfItems] > index)
+            [menu removeItemAtIndex:[menu numberOfItems] - 1];
 
         if (objc_getAssociatedObject(menu, &WineWindowMenuKey)) [self appendMacWindowItemsTo:menu]; /* WINESKIN */
     }
@@ -326,6 +372,7 @@ static NSImage* WineMenuRadioImage(void)
         NSMenu* macMenu = [NSApp windowsMenu];
         NSArray* ownItems = [[[menu itemArray] copy] autorelease];
         BOOL separatorPending = [ownItems count] > 0;
+        BOOL added = NO;  /* the last Mac item was added, so an alternate of it can follow */
 
         if (!macMenu || macMenu == menu) return;
         for (NSMenuItem* macItem in [macMenu itemArray])
@@ -335,8 +382,12 @@ static NSImage* WineMenuRadioImage(void)
             if ([macItem isSeparatorItem])
             {
                 separatorPending = [menu numberOfItems] > 0;
+                added = NO;
                 continue;
             }
+            /* an alternate (shown in its item's place while Option is held) goes only with its item */
+            if ([macItem isAlternate] && !added) continue;
+            added = NO;
             if ([macItem isHidden]) continue;
             for (NSMenuItem* own in ownItems)
             {
@@ -350,6 +401,7 @@ static NSImage* WineMenuRadioImage(void)
             if (separatorPending) [menu addItem:[NSMenuItem separatorItem]];
             separatorPending = NO;
             [menu addItem:[[macItem copy] autorelease]];
+            added = YES;
         }
     }
 
@@ -505,6 +557,61 @@ static NSImage* WineMenuRadioImage(void)
         return items;
     }
 
+    /* WINESKIN: Gives a window's menu bar items what a new snapshot of its menu bar shows, in place, when the
+       new items (made from the snapshot) are the same menus with the same titles: the main menu then keeps its
+       items, so a menu the user is opening, or has open, stays open. Returns whether it did. */
+    - (BOOL) updateItems:(NSArray*)oldItems toItems:(NSArray*)newItems fromSnapshot:(const struct macdrv_menu*)snapshot
+    {
+        const struct macdrv_menu_item** snapshotItems;
+        NSUInteger count = [oldItems count], index = 0;
+        BOOL same = (count && count == [newItems count]);
+        unsigned int i;
+
+        if (!same || !(snapshotItems = calloc(count, sizeof(*snapshotItems)))) return NO;
+        for (i = 0; i < snapshot->count && index < count; i++)
+        {
+            if (snapshot->items[i].title && !(snapshot->items[i].flags & MACDRV_MENU_ITEM_SEPARATOR))
+                snapshotItems[index++] = &snapshot->items[i];
+        }
+        same = (index == count);
+        for (index = 0; same && index < count; index++)
+        {
+            NSMenuItem* old = [oldItems objectAtIndex:index];
+            NSMenuItem* new = [newItems objectAtIndex:index];
+
+            same = [old class] == [new class] && [[old title] isEqualToString:[new title]] &&
+                   !objc_getAssociatedObject(old, &WineHelpMenuKey) == !objc_getAssociatedObject(new, &WineHelpMenuKey) &&
+                   [[old submenu] isKindOfClass:[WineMenu class]] &&
+                   (snapshotItems[index]->submenu || [[old submenu] numberOfItems] == 1) &&
+                   (!snapshotItems[index]->submenu || [self item:old canShowSnapshotItem:snapshotItems[index]]);
+        }
+        for (index = 0; same && index < count; index++)
+        {
+            const struct macdrv_menu_item* snapshotItem = snapshotItems[index];
+            NSMenuItem* old = [oldItems objectAtIndex:index];
+            WineMenu* menu = (WineMenu*)[old submenu];
+            NSMenuItem* command;
+
+            if (snapshotItem->submenu)
+            {
+                [self setItem:(WineMenuItem*)old fromSnapshot:snapshotItem inMenu:snapshot];
+                continue;
+            }
+            /* a command directly in the Win32 menu bar, see -menuBarItemsFromSnapshot: */
+            command = [menu itemAtIndex:0];
+            if ([self item:command canShowSnapshotItem:snapshotItem])
+                [self setItem:(WineMenuItem*)command fromSnapshot:snapshotItem inMenu:snapshot];
+            else
+            {
+                [menu removeAllItems];
+                [menu addItem:[self itemFromSnapshot:snapshotItem inMenu:snapshot]];
+            }
+            [old setEnabled:!(snapshotItem->flags & MACDRV_MENU_ITEM_DISABLED)];
+        }
+        free(snapshotItems);
+        return same;
+    }
+
 
     /*
      * ---------- The main menu ----------
@@ -643,6 +750,24 @@ static NSImage* WineMenuRadioImage(void)
               snapshot ? snapshot->hash : 0);
 
         items = snapshot ? [self menuBarItemsFromSnapshot:snapshot] : nil;
+
+        /* WINESKIN: the same menus are updated where they are, see -updateItems:toItems:fromSnapshot: */
+        if (snapshot && [self updateItems:objc_getAssociatedObject(window, &WineMenuItemsKey) toItems:items
+                             fromSnapshot:snapshot])
+        {
+            TRACE("updated window %p's menus in place\n", window);
+            objc_setAssociatedObject(window, &WineMenuHashKey, hash, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (window == pendingWindow)
+            {
+                [pendingWindow release];
+                pendingWindow = nil;
+                [pendingItems release];
+                pendingItems = nil;
+                [pendingHash release];
+                pendingHash = nil;
+            }
+            return;
+        }
 
         /* Changing the menu bar while the user is in it would close it; wait. */
         if (tracking && window == menuWindow)

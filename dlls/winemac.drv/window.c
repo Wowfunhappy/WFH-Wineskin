@@ -41,6 +41,12 @@ const WCHAR macdrv_dwm_glass_propW[] = {'_','_','w','i','n','e','_','d','w','m',
  * off screen while Win32 sees it shown */
 static const WCHAR unseen_propW[] = {'_','_','w','i','n','e','_','m','a','c','_','u','n','s','e','e','n',0};
 
+/* WINESKIN: whether the window is one of those (unseen_propW) */
+BOOL macdrv_window_is_unseen(HWND hwnd)
+{
+    return NtUserGetProp(hwnd, unseen_propW) != NULL;
+}
+
 /* WINESKIN: set by toolkit_menu.c: the height of the strip at the top of the client area that win32u leaves out
  * of the window's visible rect */
 static const WCHAR hidden_client_top_propW[] =

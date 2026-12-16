@@ -899,13 +899,13 @@ static const struct toolkit qt_toolkit =
  * costs a browser time on every page, and a browser has no such menu bar. It is read through its accessibility tree, as a screen reader
  * reads it (MSAA): a menu bar holding a menu button for each menu. A menu's items exist only while
  * the menu is open, in a popup window of its own, and Chromium opens it in its message loop after
- * the call that asks for it has returned; it does not open one while the window is in a menu loop
- * (the user is in the Mac menu bar). So the menus are read ahead: when the window is activated each
- * menu is opened with its popup kept off screen (see show_window in window.c) and its items are
- * read, and a menu the user has looked at is read again when the menu loop ends. The Mac menu bar
- * shows what was read last. Keys and mouse buttons that come while a menu is open off screen are
- * held back and sent again once it has closed, so they never reach it. An item is chosen the same
- * way: its menus are opened off screen and the item's default action is done.
+ * the call that asks for it has returned. So a menu is read by opening it with its popup kept off
+ * screen (see show_window in window.c) and reading its items: each menu when the window is
+ * activated, so that the Mac menu bar has their items and key equivalents, and a menu again as the
+ * Mac menu bar opens it, which then shows what was read last until the new reading is in. Keys and
+ * mouse buttons that come while a menu is open off screen are held back and sent again once it has
+ * closed, so they never reach it. An item is chosen the same way: its menus are opened off screen
+ * and the item's default action is done.
  *
  * Chromium's menu bar is a strip at the top of the window's client area, and the accessibility
  * interface has no way to hide it. The window is told to leave the strip out of what it shows
@@ -935,6 +935,11 @@ static const struct toolkit qt_toolkit =
 #define CR_NO_WINDOW_TIMEOUT 300
 /* the wait after menus closed before a menu button is pressed again, which Chromium ignores sooner */
 #define CR_SETTLE_DELAY  150
+/* Chromium presses a button at the middle of its bounds, and a button the menu bar has not laid out yet
+   (no size, as just after the window was made) takes no press: the press waits for the layout, looking
+   again at these intervals for up to CR_LAYOUT_TIMEOUT. */
+#define CR_LAYOUT_INTERVAL 50
+#define CR_LAYOUT_TIMEOUT  10000
 
 static const GUID cr_IID_IAccessible = {0x618736e0, 0x3c3d, 0x11cf, {0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const WCHAR cr_unseen_propW[] = {'_','_','w','i','n','e','_','m','a','c','_','u','n','s','e','e','n',0};
@@ -975,6 +980,7 @@ struct cr_op
     enum cr_op_kind kind;
     struct cr_node *node;   /* the menu to read, or the item to choose */
     UINT tries;             /* presses of the menu button that opened nothing */
+    DWORD layout_deadline;  /* when it stops waiting for the menu button's layout, or 0 */
 };
 
 /* The operation that runs. It opens path[0] (a menu button) and each next menu of the path, then
@@ -1388,6 +1394,15 @@ static void cr_unhook(void)
 static void CALLBACK cr_step(HWND hwnd, UINT msg, UINT_PTR id, DWORD time);
 static void cr_start_next(void);
 
+/* whether the menu bar has laid out the button, which takes a press only then (see CR_LAYOUT_INTERVAL) */
+static BOOL cr_laid_out(IAccessible *button)
+{
+    LONG x, y, cx = 0, cy = 0;
+
+    if (cr_state(button) & CR_STATE_INVISIBLE) return FALSE;
+    return SUCCEEDED(IAccessible_accLocation(button, &x, &y, &cx, &cy, cr_self())) && cx > 0 && cy > 0;
+}
+
 static void CALLBACK cr_kick_proc(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)
 {
     KillTimer(NULL, id);
@@ -1407,14 +1422,17 @@ static void cr_schedule(UINT delay)
     SetTimer(NULL, 0, delay, cr_step);
 }
 
+/* Starts the first operation in the queue; in a menu loop of the Mac menu bar, the first reading (a choice
+   waits for the loop's end). */
 static void cr_start_next(void)
 {
-    struct cr_op *op = cr_queue;
+    struct cr_op *op, **p = &cr_queue;
     struct cr_node *node;
     UINT i;
 
-    if (cr_run.op || !op || cr_in_menu_loop) return;
-    cr_queue = op->next;
+    if (cr_in_menu_loop) while (*p && (*p)->kind != CR_READ) p = &(*p)->next;
+    if (cr_run.op || !(op = *p)) return;
+    *p = op->next;
     memset(&cr_run, 0, sizeof(cr_run));
     cr_run.op = op;
     cr_run.thread = GetCurrentThreadId();
@@ -1437,7 +1455,28 @@ static void cr_start_next(void)
         IAccessible *bar = cr_menu_bar_object(cr_root(op->node)->hwnd), *button = NULL;
         VARIANT self = cr_self();
 
-        if (bar && (button = cr_find_child(bar, cr_run.path[0]->name)))
+        if (bar && (button = cr_find_child(bar, cr_run.path[0]->name)) && !cr_laid_out(button))
+        {
+            if (!op->layout_deadline) op->layout_deadline = GetTickCount() + CR_LAYOUT_TIMEOUT;
+            IAccessible_Release(button);
+            IAccessible_Release(bar);
+            cr_run.op = NULL;
+            if ((int)(GetTickCount() - op->layout_deadline) < 0)
+            {
+                TRACE("menu button %s is not laid out yet\n", debugstr_w(cr_run.path[0]->name));
+                op->next = cr_queue;
+                cr_queue = op;
+                cr_kick(CR_LAYOUT_INTERVAL);
+            }
+            else
+            {
+                TRACE("menu button %s was never laid out\n", debugstr_w(cr_run.path[0]->name));
+                HeapFree(GetProcessHeap(), 0, op);
+                cr_kick(0);
+            }
+            return;
+        }
+        if (button)
         {
             cr_run.hook = SetWindowsHookExW(WH_CBT, cr_cbt_hook, NULL, cr_run.thread);
             cr_run.key_hook = SetWindowsHookExW(WH_KEYBOARD, cr_key_hook, NULL, cr_run.thread);
@@ -1458,18 +1497,43 @@ static void cr_start_next(void)
     cr_schedule(CR_STEP_INTERVAL);
 }
 
-static void cr_queue_op(enum cr_op_kind kind, struct cr_node *node)
+/* Queues an operation: a choice ahead of the reads, a read that is wanted now (first) ahead of the other
+   reads, any other at the end. */
+static struct cr_op *cr_add_op(enum cr_op_kind kind, struct cr_node *node, BOOL first)
 {
-    struct cr_op *op, **p;
+    struct cr_op *op = NULL, **p;
 
     for (p = &cr_queue; *p; p = &(*p)->next)
-        if ((*p)->kind == kind && (*p)->node == node) return;
-    if (kind == CR_READ && cr_run.op && cr_run.op->kind == kind && cr_run.op->node == node && !cr_run.closing) return;
-    if (!(op = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*op)))) return;
-    op->kind = kind;
-    op->node = node;
+    {
+        if ((*p)->kind != kind || (*p)->node != node) continue;
+        if (kind == CR_READ && !first) return *p;
+        op = *p;
+        *p = op->next;
+        break;
+    }
+    if (!op)
+    {
+        if (kind == CR_READ && cr_run.op && cr_run.op->kind == kind && cr_run.op->node == node && !cr_run.closing)
+            return NULL;
+        if (!(op = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*op)))) return NULL;
+        op->kind = kind;
+        op->node = node;
+    }
+    for (p = &cr_queue; *p; p = &(*p)->next)
+    {
+        if (kind == CR_INVOKE && (*p)->kind == CR_READ) break;
+        if (kind == CR_READ && first && (*p)->kind == CR_READ) break;
+    }
+    op->next = *p;
     *p = op;
-    if (!cr_kick_timer) cr_start_next();
+    return op;
+}
+
+/* Queues an operation, which starts from a timer once the message that asked for it has been handled: Chromium
+   cancels a menu opened inside WM_ACTIVATE as the activation goes on (WM_SETFOCUS). */
+static void cr_queue_op(enum cr_op_kind kind, struct cr_node *node)
+{
+    if (cr_add_op(kind, node, FALSE) && !cr_run.op && !cr_kick_timer) cr_kick(0);
 }
 
 /* reads the menu bar's menus ahead */
@@ -1714,9 +1778,17 @@ static void cr_hide_menu_bar(void *bar)
     if (bar_object) IAccessible_Release(bar_object);
 }
 
+/* The Mac menu bar opens the menu (not a key equivalent, which also initializes its menu, outside a menu
+   loop): it shows what was read last, and the menu is read again ahead of the other reads; what the reading
+   finds is shown in the open menu (toolkit_menu_changed). The reading starts once the window's thread is back
+   in its message loop, after the Mac menu bar has its reply, or once a wait before the next press ends. */
 static void cr_popup_opened(HWND hwnd, void *menu)
 {
-    ((struct cr_node *)menu)->seen = TRUE;
+    struct cr_node *node = menu;
+
+    if (!cr_in_menu_loop) return;
+    node->seen = TRUE;
+    if (cr_add_op(CR_READ, node, TRUE) && !cr_run.op && !cr_kick_timer) cr_kick(0);
 }
 
 static void cr_mark_seen_read(struct cr_node *node)
@@ -1725,18 +1797,20 @@ static void cr_mark_seen_read(struct cr_node *node)
     if (node->seen)
     {
         node->seen = FALSE;
-        cr_queue_op(CR_READ, node);
+        cr_add_op(CR_READ, node, FALSE);
     }
     for (i = 0; i < node->count; i++) cr_mark_seen_read(node->kids[i]);
 }
 
+/* The menus the user looked at are read again once the menu loop has ended, as the command chosen may change
+   them. They start from a timer: a command chosen in the menu, already posted, is queued ahead of them. */
 static void cr_menu_loop(HWND hwnd, void *bar, BOOL entering)
 {
     cr_in_menu_loop = entering;
     if (!entering)
     {
         cr_mark_seen_read(bar);
-        cr_start_next();
+        if (!cr_run.op && !cr_kick_timer) cr_kick(0);
     }
 }
 
@@ -1810,7 +1884,7 @@ static UINT command_id_for_item(struct bridged_window *win, void *item)
 static void remember_popup(struct bridged_window *win, HMENU hmenu, void *menu)
 {
     struct popup *popups;
-    UINT i;
+    UINT i, j;
 
     for (i = 0; i < win->popup_count; i++)
     {
@@ -1820,6 +1894,10 @@ static void remember_popup(struct bridged_window *win, HMENU hmenu, void *menu)
             return;
         }
     }
+    /* menus destroyed with the items that held them */
+    for (i = j = 0; i < win->popup_count; i++)
+        if (IsMenu(win->popups[i].hmenu)) win->popups[j++] = win->popups[i];
+    win->popup_count = j;
     if (!(popups = grow(win->popups, &win->popup_capacity, win->popup_count, sizeof(*popups)))) return;
     win->popups = popups;
     win->popups[win->popup_count].hmenu = hmenu;
@@ -1833,70 +1911,75 @@ static void *menu_for_popup(struct bridged_window *win, HMENU hmenu)
     return NULL;
 }
 
+/* Fills a Win32 menu from the toolkit's menu, with no separator first, last or doubled. The items it has are
+   updated in place where they are of the same kind (a command, or an item with a submenu, which keeps its
+   handle), so that a menu shown in the Mac menu bar keeps its handles while only its contents change. */
 static void fill_menu(struct bridged_window *win, HMENU hmenu, void *menu, int depth)
 {
     const struct toolkit *tk = win->toolkit;
+    BOOL separator = FALSE;
     void **items;
-    UINT count, i, n;
+    UINT count = 0, i, n, pos = 0;
 
-    while ((n = GetMenuItemCount(hmenu)) && n != (UINT)-1) DeleteMenu(hmenu, 0, MF_BYPOSITION);
-    if (!(items = tk->get_items(menu, &count))) return;
-
+    items = tk->get_items(menu, &count);
     for (i = 0; i < count; i++)
     {
-        MENUITEMINFOW info = { sizeof(info) };
+        MENUITEMINFOW info = { sizeof(info) }, old = { sizeof(old) };
         void *item = items[i], *submenu;
+        BOOL have_old;
         WCHAR *text;
         UINT check;
 
         if (!tk->item_visible(item)) continue;
         if (!(text = tk->item_text(item)))
         {
-            /* no separator first, last or doubled */
-            n = GetMenuItemCount(hmenu);
-            if (n && n != (UINT)-1)
-            {
-                info.fMask = MIIM_FTYPE;
-                if (GetMenuItemInfoW(hmenu, n - 1, TRUE, &info) && !(info.fType & MFT_SEPARATOR))
-                    AppendMenuW(hmenu, MF_SEPARATOR, 0, NULL);
-            }
+            if (pos) separator = TRUE;
             continue;
         }
+        if (separator)
+        {
+            old.fMask = MIIM_FTYPE;
+            if (!GetMenuItemInfoW(hmenu, pos, TRUE, &old) || !(old.fType & MFT_SEPARATOR))
+                InsertMenuW(hmenu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, NULL);
+            pos++;
+            separator = FALSE;
+        }
 
-        info.fMask = MIIM_STRING | MIIM_STATE | MIIM_FTYPE;
+        info.fMask = MIIM_STRING | MIIM_STATE | MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU;
         info.fType = MFT_STRING;
         info.dwTypeData = text;
         info.fState = tk->item_enabled(item) ? MFS_ENABLED : MFS_GRAYED;
         check = tk->item_check(item);
         if (check & MF_CHECKED) info.fState |= MFS_CHECKED;
         if (check & MFT_RADIOCHECK) info.fType |= MFT_RADIOCHECK;
+        submenu = depth < MAX_DEPTH ? tk->item_submenu(item) : NULL;
 
-        if ((submenu = tk->item_submenu(item)) && depth < MAX_DEPTH)
+        /* a separator no longer wanted here goes; an item of the other kind is made again */
+        for (;;)
         {
-            HMENU popup = CreatePopupMenu();
+            old.fMask = MIIM_FTYPE | MIIM_SUBMENU;
+            if (!(have_old = GetMenuItemInfoW(hmenu, pos, TRUE, &old))) break;
+            if (!(old.fType & MFT_SEPARATOR) && !old.hSubMenu == !submenu) break;
+            DeleteMenu(hmenu, pos, MF_BYPOSITION);
+        }
+
+        if (submenu)
+        {
+            HMENU popup = have_old ? old.hSubMenu : CreatePopupMenu();
             fill_menu(win, popup, submenu, depth + 1);
             remember_popup(win, popup, submenu);
-            info.fMask |= MIIM_SUBMENU;
             info.hSubMenu = popup;
         }
-        else
-        {
-            info.fMask |= MIIM_ID;
-            info.wID = command_id_for_item(win, item);
-        }
-        InsertMenuItemW(hmenu, GetMenuItemCount(hmenu), TRUE, &info);
+        else info.wID = command_id_for_item(win, item);
+
+        if (have_old) SetMenuItemInfoW(hmenu, pos, TRUE, &info);
+        else InsertMenuItemW(hmenu, pos, TRUE, &info);
+        pos++;
         HeapFree(GetProcessHeap(), 0, text);
     }
 
-    /* no trailing separator */
-    n = GetMenuItemCount(hmenu);
-    if (n && n != (UINT)-1)
-    {
-        MENUITEMINFOW info = { sizeof(info), MIIM_FTYPE };
-        if (GetMenuItemInfoW(hmenu, n - 1, TRUE, &info) && (info.fType & MFT_SEPARATOR))
-            DeleteMenu(hmenu, n - 1, MF_BYPOSITION);
-    }
-    tk->free_items(items, count);
+    while ((n = GetMenuItemCount(hmenu)) != (UINT)-1 && n > pos) DeleteMenu(hmenu, n - 1, MF_BYPOSITION);
+    if (items) tk->free_items(items, count);
 }
 
 static LRESULT WINAPI bridged_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -1980,13 +2063,15 @@ static void toolkit_menu_changed(HWND hwnd, void *menu)
     }
     else if (win)
     {
+        BOOL found = FALSE;
+
         for (i = 0; i < win->popup_count; i++)
         {
-            if (win->popups[i].menu != menu) continue;
+            if (win->popups[i].menu != menu || !IsMenu(win->popups[i].hmenu)) continue;
             fill_menu(win, win->popups[i].hmenu, menu, 0);
-            DrawMenuBar(hwnd);
-            break;
+            found = TRUE;
         }
+        if (found) DrawMenuBar(hwnd);
     }
     LeaveCriticalSection(&bridge_cs);
 }

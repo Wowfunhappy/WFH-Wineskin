@@ -966,6 +966,13 @@ void macdrv_release_capture(HWND hwnd, const macdrv_event *event)
 
     if (event->window == thread_data->capture_window && hwnd == capture_top)
     {
+        /* WINESKIN: a window kept off screen (a toolkit's menu that toolkit_menu.c opens only to read it) keeps
+           the capture: it is under no pointer, and what opened it closes it */
+        if (macdrv_window_is_unseen(capture_top))
+        {
+            TRACE("win %p stays off screen and keeps the capture\n", capture_top);
+            return;
+        }
         NtUserReleaseCapture();
         if (!NtUserPostMessage(capture, WM_CANCELMODE, 0, 0))
             WARN("failed to post WM_CANCELMODE; error 0x%08x\n", RtlGetLastWin32Error());
