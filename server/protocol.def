@@ -1847,6 +1847,9 @@ enum server_fd_type
     int          subtree;       /* watch the subtree? */
     int          want_data;     /* flag indicating whether change data should be collected */
     struct async_data async;    /* async I/O parameters */
+@REPLY
+    obj_handle_t wait;          /* handle to wait on for a blocking request */
+    unsigned int options;       /* the handle's file options */
 @END
 
 

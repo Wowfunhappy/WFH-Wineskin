@@ -8504,6 +8504,8 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
     struct async_fileio_read_changes *fileio;
     unsigned int status;
     ULONG size = max( 4096, buffer_size );
+    HANDLE wait_handle = 0; /* WINESKIN */
+    ULONG options = 0; /* WINESKIN */
 
     TRACE( "%p %p %p %p %p %p %u %u %d\n",
            handle, event, apc, apc_context, iosb, buffer, buffer_size, filter, subtree );
@@ -8527,10 +8529,14 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
         req->subtree   = subtree;
         req->async     = server_async( handle, &fileio->io, event, apc, apc_context, iosb_client_ptr(iosb) );
         status = wine_server_call( req );
+        wait_handle = wine_server_ptr_handle( reply->wait ); /* WINESKIN */
+        options     = reply->options; /* WINESKIN */
     }
     SERVER_END_REQ;
 
     if (status != STATUS_PENDING) free( fileio );
+    /* WINESKIN: a handle without overlapped I/O waits for the result, as Windows does (see read_directory_changes) */
+    if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
     return status;
 }
 

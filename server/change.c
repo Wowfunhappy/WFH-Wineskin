@@ -3258,7 +3258,8 @@ DECL_HANDLER(read_directory_changes)
         return;
 
     /* requests don't timeout */
-    if (!(async = create_async( dir->fd, current, &req->async, NULL ))) goto end;
+    /* WINESKIN: a request async, for async_handoff() below */
+    if (!(async = create_request_async( dir->fd, &req->async, 0 ))) goto end;
     fd_queue_async( dir->fd, async, ASYNC_TYPE_WAIT );
 
     /* assign it once */
@@ -3271,6 +3272,14 @@ DECL_HANDLER(read_directory_changes)
         dir->want_data = req->want_data;
     }
 
+    /* WINESKIN: a request on a handle without overlapped I/O gets a handle to wait on, as reads do, and the client waits
+     * for the result there: a waiter of its own (ReadDirectoryChangesW() without an OVERLAPPED) would not see an error
+     * such as a cancellation, which the client doesn't write into its I/O status block for such a handle
+     * (async_terminate()). */
+    set_error( STATUS_PENDING );
+    reply->wait = async_handoff( async, NULL, 0 );
+    reply->options = get_fd_options( dir->fd );
+
     /* if there's already a change in the queue, send it */
     if (!list_empty( &dir->change_records ))
         fd_async_wake_up( dir->fd, ASYNC_TYPE_WAIT, STATUS_ALERTED );
@@ -3279,7 +3288,7 @@ DECL_HANDLER(read_directory_changes)
     if (!inotify_adjust_changes( dir ))
         dnotify_adjust_changes( dir );
 
-    set_error(STATUS_PENDING);
+    set_error( STATUS_PENDING );
 
     release_object( async );
 end:

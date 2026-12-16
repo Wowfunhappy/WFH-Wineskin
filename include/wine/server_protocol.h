@@ -2210,6 +2210,8 @@ struct read_directory_changes_request
 struct read_directory_changes_reply
 {
     struct reply_header __header;
+    obj_handle_t wait;
+    unsigned int options;
 };
 
 
@@ -7273,6 +7275,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 974
+#define SERVER_PROTOCOL_VERSION 975
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -844,6 +844,12 @@ static void dump_read_directory_changes_request( const struct read_directory_cha
     dump_async_data( ", async=", &req->async );
 }
 
+static void dump_read_directory_changes_reply( const struct read_directory_changes_reply *req )
+{
+    fprintf( stderr, " wait=%04x", req->wait );
+    fprintf( stderr, ", options=%08x", req->options );
+}
+
 static void dump_read_change_request( const struct read_change_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -3953,7 +3959,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_socket_get_icmp_id_reply,
     (dump_func)dump_get_next_console_request_reply,
-    NULL,
+    (dump_func)dump_read_directory_changes_reply,
     (dump_func)dump_read_change_reply,
     NULL,
     (dump_func)dump_create_mapping_reply,

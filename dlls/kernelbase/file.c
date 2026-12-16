@@ -1191,9 +1191,9 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstChangeNotificationW( LPCWSTR path, BOOL
     }
 
     InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    /* WINESKIN: without synchronous I/O, as Windows opens it: the notification stays pending on the handle */
     status = NtOpenFile( &handle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &dummy_iosb,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT );
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
     RtlFreeUnicodeString( &nt_name );
 
     if (!set_ntstatus( status )) return INVALID_HANDLE_VALUE;
@@ -3610,9 +3610,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH ReadDirectoryChangesW( HANDLE handle, LPVOID buffe
     {
         if (overlapped) return TRUE;
         WaitForSingleObjectEx( ov.hEvent, INFINITE, TRUE );
-        if (returned) *returned = ios->Information;
         status = ios->Status;
     }
+    /* WINESKIN: a handle without overlapped I/O has its result when NtNotifyChangeDirectoryFile() returns */
+    if (!overlapped && returned && !NT_ERROR( status )) *returned = ios->Information;
     if (!overlapped) CloseHandle( ov.hEvent );
     return set_ntstatus( status );
 }
