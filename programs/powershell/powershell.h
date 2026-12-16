@@ -962,6 +962,7 @@ struct value *native_copy( struct value *v );
 struct value *native_copy_field( struct value *obj, struct value *v );
 BOOL native_compare( struct value *a, struct value *b, int *order );
 struct value *native_new( struct native_type *t, unsigned int argc );
+BOOL native_set_static( struct native_type *t, const WCHAR *name, struct value *value );
 const WCHAR *native_base_type( const WCHAR *name );
 struct value *marshal_call( const WCHAR *name, struct value **args, unsigned int argc );
 struct value *watcher_method( struct value *obj, const WCHAR *name, struct value **args, unsigned int argc );

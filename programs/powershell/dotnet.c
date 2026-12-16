@@ -2373,6 +2373,7 @@ BOOL set_static( const WCHAR *type, const WCHAR *name, struct value *value )
 {
     struct script_type *t = find_script_type( type );
     if (t && !t->is_enum) return script_set_static( t, name, value );
+    if (find_native_type( type ) && native_set_static( find_native_type( type ), name, value )) return TRUE;
     if (same( type, L"System.Console" ))
     {
         if (same( name, L"OutputEncoding" ) && value->type == V_OBJECT)
