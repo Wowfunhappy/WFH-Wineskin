@@ -71,6 +71,8 @@ static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_c
     return CONTAINING_RECORD(base, struct macdrv_context, base);
 }
 
+static inline struct macdrv_context *current_legacy_context(void); /* WINESKIN */
+
 static void *opengl_handle;
 static const struct opengl_funcs *funcs;
 static const struct opengl_driver_funcs macdrv_driver_funcs;
@@ -1734,6 +1736,9 @@ static const GLubyte *macdrv_glGetString(GLenum name)
 {
     if (name == GL_EXTENSIONS && gl_info.glExtensions)
         return (const GLubyte *)gl_info.glExtensions;
+    /* WINESKIN: GLSL 1.30 on a legacy context presented as 3.0 (macdrv_glShaderSource()) */
+    else if (name == GL_SHADING_LANGUAGE_VERSION && current_legacy_context())
+        return (const GLubyte *)"1.30";
     else
         return pglGetString(name);
 }
@@ -1786,9 +1791,10 @@ static void macdrv_glGenBuffers(GLsizei n, GLuint *buffers)
  * almost all that 3.0 adds as extensions (~/WineskinTests/sketchup/legacy-ext.txt). win32u presents some legacy
  * contexts as 3.0 (win32u_context_create(), opengl_context_init()). macOS's 2.1 context has no entry for a 3.0 name (a
  * call faults in GLEngine), so on such a context the 3.0 functions that 2.1 has under other names call those names,
- * glMapBufferRange(), glFlushMappedBufferRange() and glClearBuffer*() are made of 2.1 calls, and glGet*() answers the
- * four values only 3.0 has. On any other context the same names call the host's functions
- * (~/WineskinTests/sketchup/gl30probe.c). current_legacy_context() is the current context if it is presented as 3.0. */
+ * glMapBufferRange(), glFlushMappedBufferRange() and glClearBuffer*() are made of 2.1 calls, glGet*() answers the
+ * four values only 3.0 has, and shaders of GLSL 1.30 are compiled as GLSL 1.20 (macdrv_glShaderSource()). On any other
+ * context the same names call the host's functions (~/WineskinTests/sketchup/gl30probe.c). current_legacy_context() is
+ * the current context if it is presented as 3.0. */
 static inline struct macdrv_context *current_legacy_context(void)
 {
     struct opengl_context *base = NtCurrentTeb()->glReserved2;
@@ -2125,6 +2131,208 @@ static const GLubyte *macdrv_glGetStringi(GLenum name, GLuint index)
 {
     if (current_legacy_context()) return NULL;
     return p_glGetStringi(name, index);
+}
+
+/* WINESKIN: GLSL 1.30, the shading language of OpenGL 3.0, on a legacy context: a shader of "#version 130" is compiled as
+ * glsl130_translate() makes it, GLSL 1.20 with EXT_gpu_shader4. glGetShaderSource() returns the program's own
+ * source, kept here by share group and shader while the shader has it. */
+struct glsl_source
+{
+    struct glsl_source *next;
+    CGLShareGroupObj    group;
+    GLuint              shader;
+    GLint               length;  /* without the terminating zero */
+    char                text[1];
+};
+
+static struct glsl_source *glsl_sources;
+static pthread_mutex_t glsl_sources_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define LEGACY_GLSL_FUNCS \
+    L(glShaderSource) \
+    L(glShaderSourceARB) \
+    L(glGetShaderSource) \
+    L(glGetShaderSourceARB) \
+    L(glGetShaderiv) \
+    L(glGetObjectParameterivARB) \
+    L(glDeleteShader) \
+    L(glDeleteObjectARB)
+
+#define L(fn) static PFN_##fn p_##fn;
+LEGACY_GLSL_FUNCS
+#undef L
+
+/* the source kept for a shader of the current context's share group; glsl_sources_lock held */
+static struct glsl_source **find_glsl_source(struct macdrv_context *context, GLuint shader)
+{
+    CGLShareGroupObj group = CGLGetShareGroup(context->base.host_context);
+    struct glsl_source **entry;
+
+    for (entry = &glsl_sources; *entry; entry = &(*entry)->next)
+        if ((*entry)->group == group && (*entry)->shader == shader) break;
+    return entry;
+}
+
+static void forget_glsl_source(struct macdrv_context *context, GLuint shader)
+{
+    struct glsl_source **entry, *old;
+
+    pthread_mutex_lock(&glsl_sources_lock);
+    if ((old = *(entry = find_glsl_source(context, shader))))
+    {
+        *entry = old->next;
+        free(old);
+    }
+    pthread_mutex_unlock(&glsl_sources_lock);
+}
+
+/* compiles a shader of GLSL 1.30 as GLSL 1.20 with EXT_gpu_shader4; FALSE: the source goes to the host as it is */
+static BOOL legacy_shader_source(struct macdrv_context *context, GLuint shader, GLsizei count,
+                                 const GLchar *const *strings, const GLint *lengths, BOOL arb)
+{
+    struct glsl_source *source, **entry;
+    unsigned int gaps;
+    GLint type = 0, i, length;
+    char *text;
+
+    forget_glsl_source(context, shader);
+    if (count <= 0 || !strings || !glsl130_is_shader(strings, lengths, count)) return FALSE;
+    p_glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER) return FALSE;
+    if (!(text = glsl130_translate(strings, lengths, count, type == GL_FRAGMENT_SHADER,
+                                   (const char *)pglGetString(GL_EXTENSIONS), &gaps)))
+        return FALSE;
+
+    if (TRACE_ON(wgl))
+    {
+        const char *line = text, *end;
+
+        TRACE("shader %u as GLSL 1.20:\n", shader);
+        while (*line)
+        {
+            if (!(end = strchr(line, '\n'))) end = line + strlen(line);
+            TRACE("    %.*s\n", (int)(end - line), line);
+            line = *end ? end + 1 : end;
+        }
+    }
+    if (gaps & GLSL130_GAP_CLIP_DISTANCE) WARN("shader %u: gl_ClipDistance has no GLSL 1.20 form\n", shader);
+    if (gaps & GLSL130_GAP_OUTPUT_ARRAY) WARN("shader %u: a fragment output array has no GLSL 1.20 form\n", shader);
+    if (gaps & GLSL130_GAP_SWITCH) WARN("shader %u: a switch statement left as it is\n", shader);
+    if (gaps & GLSL130_GAP_SAMPLER) WARN("shader %u: a texture function of an unknown sampler left as it is\n", shader);
+    if (gaps & GLSL130_GAP_SHADOW_SIZE) WARN("shader %u: textureSize() of a shadow sampler has no GLSL 1.20 form\n", shader);
+    if (arb) p_glShaderSourceARB(shader, 1, (const GLcharARB **)&text, NULL);
+    else p_glShaderSource(shader, 1, (const GLchar *const *)&text, NULL);
+    free(text);
+
+    for (i = 0, length = 0; i < count; ++i)
+        if (strings[i]) length += lengths && lengths[i] >= 0 ? lengths[i] : strlen(strings[i]);
+    if (!(source = malloc(offsetof(struct glsl_source, text[length + 1])))) return TRUE;
+    source->group = CGLGetShareGroup(context->base.host_context);
+    source->shader = shader;
+    source->length = length;
+    for (i = 0, length = 0; i < count; ++i)
+    {
+        GLint len;
+        if (!strings[i]) continue;
+        len = lengths && lengths[i] >= 0 ? lengths[i] : strlen(strings[i]);
+        memcpy(source->text + length, strings[i], len);
+        length += len;
+    }
+    source->text[length] = 0;
+    pthread_mutex_lock(&glsl_sources_lock);
+    entry = find_glsl_source(context, shader);
+    source->next = *entry;
+    *entry = source;
+    pthread_mutex_unlock(&glsl_sources_lock);
+    return TRUE;
+}
+
+static void macdrv_glShaderSource(GLuint shader, GLsizei count, const GLchar *const *strings, const GLint *lengths)
+{
+    struct macdrv_context *context = current_legacy_context();
+
+    if (!context || !legacy_shader_source(context, shader, count, strings, lengths, FALSE))
+        p_glShaderSource(shader, count, strings, lengths);
+}
+
+static void macdrv_glShaderSourceARB(GLhandleARB shader, GLsizei count, const GLcharARB **strings, const GLint *lengths)
+{
+    struct macdrv_context *context = current_legacy_context();
+
+    if (!context || !legacy_shader_source(context, shader, count, (const GLchar *const *)strings, lengths, TRUE))
+        p_glShaderSourceARB(shader, count, strings, lengths);
+}
+
+/* the program's own source of a translated shader, or -1 */
+static GLint kept_glsl_source(GLuint shader, GLsizei size, GLchar *text)
+{
+    struct macdrv_context *context = current_legacy_context();
+    struct glsl_source *source;
+    GLint ret = -1;
+
+    if (!context) return -1;
+    pthread_mutex_lock(&glsl_sources_lock);
+    if ((source = *find_glsl_source(context, shader)))
+    {
+        ret = source->length;
+        if (text && size > 0)
+        {
+            if (ret > size - 1) ret = size - 1;
+            memcpy(text, source->text, ret);
+            text[ret] = 0;
+        }
+    }
+    pthread_mutex_unlock(&glsl_sources_lock);
+    return ret;
+}
+
+static void macdrv_glGetShaderSource(GLuint shader, GLsizei size, GLsizei *length, GLchar *text)
+{
+    GLint ret = kept_glsl_source(shader, size, text);
+
+    if (ret < 0) p_glGetShaderSource(shader, size, length, text);
+    else if (length) *length = ret;
+}
+
+static void macdrv_glGetShaderSourceARB(GLhandleARB shader, GLsizei size, GLsizei *length, GLcharARB *text)
+{
+    GLint ret = kept_glsl_source(shader, size, text);
+
+    if (ret < 0) p_glGetShaderSourceARB(shader, size, length, text);
+    else if (length) *length = ret;
+}
+
+static void macdrv_glGetShaderiv(GLuint shader, GLenum pname, GLint *params)
+{
+    GLint length;
+
+    if (pname == GL_SHADER_SOURCE_LENGTH && (length = kept_glsl_source(shader, 0, NULL)) >= 0) *params = length + 1;
+    else p_glGetShaderiv(shader, pname, params);
+}
+
+static void macdrv_glGetObjectParameterivARB(GLhandleARB object, GLenum pname, GLint *params)
+{
+    GLint length;
+
+    if (pname == GL_OBJECT_SHADER_SOURCE_LENGTH_ARB && (length = kept_glsl_source(object, 0, NULL)) >= 0)
+        *params = length + 1;
+    else p_glGetObjectParameterivARB(object, pname, params);
+}
+
+static void macdrv_glDeleteShader(GLuint shader)
+{
+    struct macdrv_context *context = current_legacy_context();
+
+    if (context && shader) forget_glsl_source(context, shader);
+    p_glDeleteShader(shader);
+}
+
+static void macdrv_glDeleteObjectARB(GLhandleARB object)
+{
+    struct macdrv_context *context = current_legacy_context();
+
+    if (context && object) forget_glsl_source(context, object);
+    p_glDeleteObjectARB(object);
 }
 
 
@@ -2558,6 +2766,7 @@ UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, co
 #undef R
 #define L(fn) p_##fn = dlsym(opengl_handle, #fn);
     LEGACY_GL30_OTHER_FUNCS
+    LEGACY_GLSL_FUNCS
 #undef L
 
     /* WINESKIN: see has_accelerated_renderer. */
@@ -2714,6 +2923,9 @@ static void *macdrv_get_proc_address(const char *name)
     if (!strcmp(name, "glGetBooleanv")) return macdrv_glGetBooleanv;
     if (!strcmp(name, "glGetFloatv")) return macdrv_glGetFloatv;
     if (!strcmp(name, "glGetDoublev")) return macdrv_glGetDoublev;
+#define L(fn) if (!strcmp(name, #fn)) return p_##fn ? (void *)macdrv_##fn : NULL;
+    LEGACY_GLSL_FUNCS
+#undef L
     return dlsym(opengl_handle, name);
 }
 

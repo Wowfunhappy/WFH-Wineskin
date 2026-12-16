@@ -3187,12 +3187,12 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
         attrs.flags &= WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB;
     }
 
-    /* WINESKIN: a context asked for as version 3.0 without the forward-compatible flag, or with neither a version
-     * nor a profile (an application that leaves the version to the driver, which on Windows gives its newest
-     * compatibility version), is a legacy context presented as 3.0 (opengl_context_init()). Other legacy contexts
-     * stay 2.1, the version programs written for wglCreateContext() (which opengl32 asks for as the compatibility
-     * profile without a version) run with here: the GLSL version stays 1.20. */
-    legacy_gl30 = (attrs.major == 3 && attrs.minor <= 0 && !attrs.flags) || (attrs.major < 0 && !attrs.profile);
+    /* WINESKIN: a compatibility context, as Windows gives its newest version (wglCreateContext(), which opengl32 asks
+     * for as the compatibility profile without a version, a version below 3.0, version 3.0 without the
+     * forward-compatible flag, or neither a version nor a profile), is a legacy context presented as 3.0
+     * (opengl_context_init()), with GLSL 1.30 (winemac.drv: glsl130.c). */
+    legacy_gl30 = (attrs.major >= 0 && attrs.major < 3) || (attrs.major == 3 && attrs.minor <= 0 && !attrs.flags)
+                  || (attrs.major < 0 && !(attrs.profile & WGL_CONTEXT_CORE_PROFILE_BIT_ARB));
 
     /* WINESKIN: no version and no profile is version 1.0, a legacy context (SketchUp 2017: macOS can't share
      * it with the core root context, so it failed, and SketchUp saw "OpenGL 0.0") */
