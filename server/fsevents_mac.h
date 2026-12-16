@@ -50,6 +50,11 @@ extern void mac_fsevents_unwatch( void *stream );
 /* a path (len bytes of UTF-8) with its names in the form a volume stores them in (decomposed, as HFS+ does), which
    FSEvents paths and paths given to system calls need not be; the length written to buffer (NUL-terminated), or 0 */
 extern size_t mac_fsevents_stored_form( const char *path, size_t len, char *buffer, size_t size );
+/* whether two names (UTF-8, in the form the volume stores) are the same but for case */
+extern int mac_fsevents_same_name( const char *a, size_t a_len, const char *b, size_t b_len );
+/* a hash of a name (UTF-8) folded to one case, the same for names mac_fsevents_same_name() takes for one: the
+   hash of its UTF-16 units, each times 31 plus the next, as an ASCII name lowered gives it */
+extern unsigned int mac_fsevents_fold_hash( const char *name, size_t len );
 /* whether events were lost since the last call (the pipe was full): every watched directory is to be
    compared afresh */
 extern int mac_fsevents_overflowed( void );

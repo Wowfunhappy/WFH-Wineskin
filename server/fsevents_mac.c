@@ -44,9 +44,14 @@ static volatile int overflowed;
 #define DO_FUNCS \
     DO_FUNC(CFArrayCreate) \
     DO_FUNC(CFRelease) \
+    DO_FUNC(CFStringCompare) \
+    DO_FUNC(CFStringCreateMutableCopy) \
     DO_FUNC(CFStringCreateWithBytes) \
     DO_FUNC(CFStringCreateWithFileSystemRepresentation) \
+    DO_FUNC(CFStringFold) \
+    DO_FUNC(CFStringGetCharacters) \
     DO_FUNC(CFStringGetFileSystemRepresentation) \
+    DO_FUNC(CFStringGetLength) \
     DO_FUNC(FSEventStreamCreate) \
     DO_FUNC(FSEventStreamInvalidate) \
     DO_FUNC(FSEventStreamRelease) \
@@ -189,6 +194,47 @@ size_t mac_fsevents_stored_form( const char *path, size_t len, char *buffer, siz
     if (pCFStringGetFileSystemRepresentation( string, buffer, size )) ret = strlen( buffer );
     pCFRelease( string );
     return ret;
+}
+
+int mac_fsevents_same_name( const char *a, size_t a_len, const char *b, size_t b_len )
+{
+    CFStringRef string_a, string_b;
+    int ret = 0;
+
+    if (!queue) return 0;
+    string_a = pCFStringCreateWithBytes( NULL, (const UInt8 *)a, a_len, kCFStringEncodingUTF8, false );
+    string_b = pCFStringCreateWithBytes( NULL, (const UInt8 *)b, b_len, kCFStringEncodingUTF8, false );
+    if (string_a && string_b)
+        ret = pCFStringCompare( string_a, string_b, kCFCompareCaseInsensitive ) == kCFCompareEqualTo;
+    if (string_a) pCFRelease( string_a );
+    if (string_b) pCFRelease( string_b );
+    return ret;
+}
+
+unsigned int mac_fsevents_fold_hash( const char *name, size_t len )
+{
+    CFStringRef string;
+    CFMutableStringRef folded;
+    UniChar chars[256];
+    CFIndex i, count, pos, size = sizeof(chars) / sizeof(chars[0]);
+    unsigned int hash = 0;
+
+    if (!queue) return 0;
+    if (!(string = pCFStringCreateWithBytes( NULL, (const UInt8 *)name, len, kCFStringEncodingUTF8, false ))) return 0;
+    folded = pCFStringCreateMutableCopy( NULL, 0, string );
+    pCFRelease( string );
+    if (!folded) return 0;
+    pCFStringFold( folded, kCFCompareCaseInsensitive, NULL );
+    count = pCFStringGetLength( folded );
+    for (pos = 0; pos < count; pos += size)
+    {
+        CFIndex part = count - pos < size ? count - pos : size;
+
+        pCFStringGetCharacters( folded, CFRangeMake( pos, part ), chars );
+        for (i = 0; i < part; i++) hash = hash * 31 + chars[i];
+    }
+    pCFRelease( folded );
+    return hash;
 }
 
 int mac_fsevents_overflowed( void )
