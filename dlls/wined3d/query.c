@@ -605,6 +605,7 @@ static BOOL wined3d_occlusion_query_ops_poll(struct wined3d_query *query, uint32
     const struct wined3d_gl_info *gl_info;
     struct wined3d_context_gl *context_gl;
     GLuint available;
+    unsigned int i;
 
     TRACE("query %p, flags %#x.\n", query, flags);
 
@@ -626,10 +627,15 @@ static BOOL wined3d_occlusion_query_ops_poll(struct wined3d_query *query, uint32
 
     GL_EXTCALL(glGetQueryObjectuiv(oq->id, GL_QUERY_RESULT_AVAILABLE, &available));
     TRACE("Available %#x.\n", available);
+    /* WINESKIN: the query's earlier parts (wined3d_context_gl_suspend_occlusion_query()). */
+    for (i = 0; available && i < oq->part_count; ++i)
+        GL_EXTCALL(glGetQueryObjectuiv(oq->parts[i], GL_QUERY_RESULT_AVAILABLE, &available));
 
     if (available)
     {
         oq->samples = get_query_result64(oq->id, gl_info);
+        for (i = 0; i < oq->part_count; ++i) /* WINESKIN */
+            oq->samples += get_query_result64(oq->parts[i], gl_info);
         /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(). */
         if (oq->nvfp_counted)
             oq->samples += wined3d_context_gl_read_nvfp_query(context_gl, oq);
@@ -760,6 +766,7 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
                     checkGLcall("glEndQuery()");
                     context_gl->active_occlusion_query = NULL;
                 }
+                wined3d_context_gl_release_occlusion_query_parts(context_gl, oq); /* WINESKIN */
             }
             else
             {
@@ -790,6 +797,7 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
             checkGLcall("glBeginQuery()");
             context_gl->active_occlusion_query = oq;
         }
+        oq->drawn = oq->suspended = false; /* WINESKIN: see wined3d_context_gl_suspend_occlusion_query() */
         /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(). */
         if (oq->nvfp_counted)
             wined3d_context_gl_clear_nvfp_query(context_gl, oq);
@@ -813,7 +821,8 @@ static BOOL wined3d_occlusion_query_ops_issue(struct wined3d_query *query, uint3
                     GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
                     checkGLcall("glEndQuery()");
                     context_gl->active_occlusion_query = NULL;
-                    wined3d_query_buffer_queue_result(context_gl, query, oq->id);
+                    if (!oq->part_count) /* WINESKIN: see wined3d_context_gl_suspend_occlusion_query() */
+                        wined3d_query_buffer_queue_result(context_gl, query, oq->id);
                 }
 
                 context_release(&context_gl->c);
@@ -1277,6 +1286,7 @@ static void wined3d_occlusion_query_ops_destroy(struct wined3d_query *query)
     }
     if (oq->context_gl)
         wined3d_context_gl_free_occlusion_query(oq);
+    free(oq->parts); /* WINESKIN */
     free(oq);
 }
 

@@ -956,6 +956,89 @@ void wined3d_context_gl_alloc_occlusion_query(struct wined3d_context_gl *context
     list_add_head(&context_gl->occlusion_queries, &query->entry);
 }
 
+/* WINESKIN: the OpenGL queries of a query's earlier parts go to the context's
+ * free queries (wined3d_context_gl_suspend_occlusion_query()). */
+void wined3d_context_gl_release_occlusion_query_parts(struct wined3d_context_gl *context_gl,
+        struct wined3d_occlusion_query *query)
+{
+    if (!query->part_count)
+        return;
+    if (wined3d_array_reserve((void **)&context_gl->free_occlusion_queries,
+            &context_gl->free_occlusion_query_size, context_gl->free_occlusion_query_count + query->part_count,
+            sizeof(*context_gl->free_occlusion_queries)))
+    {
+        memcpy(&context_gl->free_occlusion_queries[context_gl->free_occlusion_query_count], query->parts,
+                query->part_count * sizeof(*query->parts));
+        context_gl->free_occlusion_query_count += query->part_count;
+    }
+    else
+    {
+        ERR("Failed to grow free list, leaking %u queries in context %p.\n", query->part_count, context_gl);
+    }
+    query->part_count = 0;
+}
+
+/* WINESKIN: NVIDIA's driver draws an upload to a texture from a pixel unpack
+ * buffer, which is how wined3d uploads texels of uncompressed formats
+ * (wined3d_texture_gl_stage_upload(), the write-back of a texture view's linear
+ * shadow in view.c), and an occlusion query active meanwhile counts its texels
+ * once a draw has gone to the query, where Direct3D's counts only the
+ * application's draws (~/WineskinTests/nexprof/wbprobe/qprobe.c: a 512x512
+ * upload after a draw of 256x256 pixels counted 327680). Before such a transfer
+ * the active query's OpenGL query ends; after it,
+ * wined3d_context_gl_resume_occlusion_query() begins it again. When an
+ * application's draw went to it, the query keeps it as a part whose count adds
+ * to the later parts' (wined3d_occlusion_query.parts) and begins a new one;
+ * otherwise it begins the same one, whose count so far is none. Returns the
+ * query to resume, NULL if none counts. Context activation is done by the
+ * caller. */
+struct wined3d_occlusion_query *wined3d_context_gl_suspend_occlusion_query(struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_occlusion_query *query = context_gl->active_occlusion_query;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLuint id;
+
+    if (!query || query->overlapped || query->suspended || !query->id)
+        return NULL;
+    if (query->drawn)
+    {
+        if (!wined3d_array_reserve((void **)&query->parts, &query->parts_size,
+                query->part_count + 1, sizeof(*query->parts)))
+            return NULL;
+        if (context_gl->free_occlusion_query_count)
+            id = context_gl->free_occlusion_queries[--context_gl->free_occlusion_query_count];
+        else
+            GL_EXTCALL(glGenQueries(1, &id));
+        if (!id)
+            return NULL;
+        GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
+        query->parts[query->part_count++] = query->id;
+        query->id = id;
+        query->drawn = false;
+    }
+    else
+    {
+        GL_EXTCALL(glEndQuery(GL_SAMPLES_PASSED));
+    }
+    query->suspended = true;
+    checkGLcall("suspend occlusion query");
+    return query;
+}
+
+/* WINESKIN: see wined3d_context_gl_suspend_occlusion_query(). Context
+ * activation is done by the caller. */
+void wined3d_context_gl_resume_occlusion_query(struct wined3d_context_gl *context_gl,
+        struct wined3d_occlusion_query *query)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (!query)
+        return;
+    GL_EXTCALL(glBeginQuery(GL_SAMPLES_PASSED, query->id));
+    query->suspended = false;
+    checkGLcall("resume occlusion query");
+}
+
 void wined3d_context_gl_free_occlusion_query(struct wined3d_occlusion_query *query)
 {
     struct wined3d_context_gl *context_gl = query->context_gl;
@@ -972,6 +1055,7 @@ void wined3d_context_gl_free_occlusion_query(struct wined3d_occlusion_query *que
     query->nvfp_has_counter = false;
     query->nvfp_counted = false;
 
+    wined3d_context_gl_release_occlusion_query_parts(context_gl, query); /* WINESKIN */
     if (!wined3d_array_reserve((void **)&context_gl->free_occlusion_queries,
             &context_gl->free_occlusion_query_size, context_gl->free_occlusion_query_count + 1,
             sizeof(*context_gl->free_occlusion_queries)))
@@ -1567,6 +1651,9 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
     {
         if (context_gl->valid)
             GL_EXTCALL(glDeleteQueries(1, &occlusion_query->id));
+        if (context_gl->valid && occlusion_query->part_count) /* WINESKIN */
+            GL_EXTCALL(glDeleteQueries(occlusion_query->part_count, occlusion_query->parts));
+        occlusion_query->part_count = 0;
         occlusion_query->context_gl = NULL;
         /* WINESKIN: see wined3d_context_gl_prepare_nvfp_query(). */
         if (occlusion_query->nvfp_has_counter && context_gl->valid)
@@ -6471,15 +6558,18 @@ void draw_primitive(struct wined3d_device *device, const struct wined3d_state *s
                 parameters->u.direct.index_count, parameters->u.direct.start_instance,
                 parameters->u.direct.instance_count);
     }
-    /* WINESKIN: the texture views' shadows the draw wrote go back to their
-     * textures (nv_fastpath.c, view.c). */
-    if (context_gl->nvfp_shadow_draw_mask)
-        wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state,
-                state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
+    if (context_gl->active_occlusion_query) /* WINESKIN: see wined3d_context_gl_suspend_occlusion_query() */
+        context_gl->active_occlusion_query->drawn = true;
     if (emu_part) /* WINESKIN */
         wined3d_pipeline_emu_draw_end(context_gl, emu_part);
     if (so_emu.active) /* WINESKIN */
         wined3d_context_gl_so_emu_end(context_gl, state, &so_emu);
+    /* WINESKIN: the texture views' shadows the draw wrote go back to their
+     * textures (nv_fastpath.c, view.c), after the queries of the draw alone
+     * end: the driver draws the uploads. */
+    if (context_gl->nvfp_shadow_draw_mask)
+        wined3d_context_gl_sync_nvfp_texture_uavs(context_gl, state,
+                state->unordered_access_view[WINED3D_PIPELINE_GRAPHICS]);
 
     if (wined3d_gl_frame_dump_active) /* WINESKIN: frame_dump_gl.c */
         wined3d_gl_frame_dump_draw_done(context_gl, state);

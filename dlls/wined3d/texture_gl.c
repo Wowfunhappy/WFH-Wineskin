@@ -2111,7 +2111,7 @@ static bool wined3d_texture_gl_download_exchange(struct wined3d_context_gl *cont
     return true;
 }
 
-static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
+static void wined3d_texture_gl_upload_texels(struct wined3d_context *context,
         const struct wined3d_const_bo_address *src_bo_addr, const struct wined3d_format *src_format,
         const struct wined3d_box *src_box, unsigned int src_row_pitch, unsigned int src_slice_pitch,
         struct wined3d_texture *dst_texture, unsigned int dst_sub_resource_idx, uint32_t dst_location,
@@ -2336,6 +2336,22 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
         for (unsigned int i = 0; i < device->context_count; ++i)
             wined3d_context_gl_texture_update(wined3d_context_gl(device->contexts[i]), wined3d_texture_gl(dst_texture));
     }
+}
+
+/* WINESKIN: an active occlusion query does not count an upload
+ * (wined3d_context_gl_suspend_occlusion_query()). */
+static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
+        const struct wined3d_const_bo_address *src_bo_addr, const struct wined3d_format *src_format,
+        const struct wined3d_box *src_box, unsigned int src_row_pitch, unsigned int src_slice_pitch,
+        struct wined3d_texture *dst_texture, unsigned int dst_sub_resource_idx, uint32_t dst_location,
+        unsigned int dst_x, unsigned int dst_y, unsigned int dst_z)
+{
+    struct wined3d_context_gl *context_gl = wined3d_context_gl(context);
+    struct wined3d_occlusion_query *query = wined3d_context_gl_suspend_occlusion_query(context_gl);
+
+    wined3d_texture_gl_upload_texels(context, src_bo_addr, src_format, src_box, src_row_pitch, src_slice_pitch,
+            dst_texture, dst_sub_resource_idx, dst_location, dst_x, dst_y, dst_z);
+    wined3d_context_gl_resume_occlusion_query(context_gl, query);
 }
 
 static void wined3d_texture_gl_download_data_slow_path(struct wined3d_texture_gl *texture_gl,

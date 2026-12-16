@@ -2715,13 +2715,17 @@ void wined3d_context_gl_bind_graphics_uav_textures(struct wined3d_context_gl *co
  * wined3d_context_gl_prepare_nvfp_texture_uavs()) back to their views' level
  * and layer of the texture, which then holds the draw's stores; the shadow
  * stays in step with it. Nothing is written for a draw whose program the
- * assembler hook did not translate: its shaders stored nothing. Context
- * activation is done by the caller. */
+ * assembler hook did not translate: its shaders stored nothing. The driver
+ * draws an upload from a pixel buffer, and an active occlusion query does not
+ * count it (wined3d_context_gl_suspend_occlusion_query()). Context activation
+ * is done by the caller. */
 void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state, struct wined3d_unordered_access_view * const *views)
 {
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     uint64_t mask = context_gl->nvfp_shadow_draw_mask;
+    struct wined3d_occlusion_query *query = NULL;
+    bool suspended = false;
     unsigned int i, unit;
 
     context_gl->nvfp_shadow_draw_mask = 0;
@@ -2743,6 +2747,11 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
             continue;
         /* The upload reads the shadow after the draw's stores. */
         nvfp_shadow_order(view_gl, context_gl);
+        if (!suspended)
+        {
+            query = wined3d_context_gl_suspend_occlusion_query(context_gl);
+            suspended = true;
+        }
         gl_texture = wined3d_texture_gl_get_gl_texture(layout.texture_gl, false);
         wined3d_context_gl_active_texture(context_gl, gl_info, unit);
         wined3d_context_gl_bind_texture(context_gl, layout.texture_gl->target, gl_texture->name);
@@ -2760,6 +2769,7 @@ void wined3d_context_gl_sync_nvfp_texture_uavs(struct wined3d_context_gl *contex
         wined3d_texture_invalidate_location(&layout.texture_gl->t, sub_resource_idx, ~WINED3D_LOCATION_TEXTURE_RGB);
         view_gl->nvfp_shadow_serial = layout.texture_gl->t.content_serial;
     }
+    wined3d_context_gl_resume_occlusion_query(context_gl, query);
     checkGLcall("sync NVIDIA texture UAV shadows");
 }
 

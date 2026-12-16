@@ -560,6 +560,14 @@ struct wined3d_occlusion_query
      * and whether a draw since the query began added to it. */
     struct wined3d_nvfp_query_counter nvfp_counter;
     bool nvfp_has_counter, nvfp_counted;
+    /* WINESKIN: OpenGL queries of the query's earlier parts, whose counts add
+     * to id's, whether an application's draw went to id since it began, and
+     * whether id is ended for a transfer
+     * (wined3d_context_gl_suspend_occlusion_query()). */
+    GLuint *parts;
+    SIZE_T parts_size;
+    unsigned int part_count;
+    bool drawn, suspended;
 };
 
 struct wined3d_timestamp_query
@@ -1123,6 +1131,12 @@ void wined3d_context_gl_flush_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_const_bo_address *data, size_t size);
 void wined3d_context_gl_free_fence(struct wined3d_fence *fence);
 void wined3d_context_gl_free_occlusion_query(struct wined3d_occlusion_query *query);
+void wined3d_context_gl_release_occlusion_query_parts(struct wined3d_context_gl *context_gl,
+        struct wined3d_occlusion_query *query); /* WINESKIN */
+struct wined3d_occlusion_query *wined3d_context_gl_suspend_occlusion_query(
+        struct wined3d_context_gl *context_gl); /* WINESKIN */
+void wined3d_context_gl_resume_occlusion_query(struct wined3d_context_gl *context_gl,
+        struct wined3d_occlusion_query *query); /* WINESKIN */
 void wined3d_context_gl_free_pipeline_statistics_query(struct wined3d_pipeline_statistics_query *query);
 void wined3d_context_gl_free_so_statistics_query(struct wined3d_so_statistics_query *query);
 void wined3d_context_gl_free_timestamp_query(struct wined3d_timestamp_query *query);
