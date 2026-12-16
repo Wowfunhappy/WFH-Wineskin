@@ -243,6 +243,77 @@ static void cmd_select( struct call *c )
 
 struct sort_entry { struct value *v; struct value **keys; };
 
+struct sort_comparison { struct value *a, *b; BOOL cs, compared; int order; };
+
+static void compare_sort_keys( void *arg )
+{
+    struct sort_comparison *sc = arg;
+    sc->compared = compare_scalars( sc->a, sc->b, sc->cs, FALSE, &sc->order );
+}
+
+/* an error of a comparison that Sort-Object's comparer catches (ObjectCommandComparer: InvalidCastException and
+ * ArgumentException): LanguagePrimitives.Compare() raises them for values it can't convert to the first one's type
+ * (here conversion errors, PSInvalidCastException inside a RuntimeException) and for one that isn't IComparable */
+static BOOL is_comparison_failure( struct value *record )
+{
+    struct value *e = object_get( record, L"Exception" ), *inner, *id = object_get( record, L"FullyQualifiedErrorId" );
+    const WCHAR *name = id ? to_string( id ) : L"";
+    static const WCHAR *const ids[] = { L"NotIcomparable", L"ComparisonFailure", L"ConvertToFinalInvalidCastException" };
+    unsigned int i;
+
+    if (e && e->type == V_OBJECT)
+    {
+        if (derives_from( e->class_name, L"System.ArgumentException" ) ||
+            derives_from( e->class_name, L"System.InvalidCastException" ))
+            return TRUE;
+        inner = object_get( e, L"InnerException" );
+        if (same( e->class_name, runtime_exception ) && inner && inner->type == V_OBJECT &&
+            derives_from( inner->class_name, L"System.InvalidCastException" ))
+            return TRUE;
+    }
+    for (i = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        size_t len = wcslen( ids[i] );
+        if (!wcsncmp( name, ids[i], len ) && (!name[len] || name[len] == ',')) return TRUE;
+    }
+    return FALSE;
+}
+
+/* the order of two values as ObjectCommandComparer has it: LanguagePrimitives.Compare() of their BaseObjects, whose
+ * numbers compare as Double.CompareTo() does (NaN first); values it can't compare are ordered by their text. The
+ * BaseObject of every PSCustomObject is one object, equal to itself. */
+static int compare_sort_values( struct value *a, struct value *b, BOOL cs )
+{
+    struct sort_comparison sc = { a, b, cs, FALSE, 0 };
+    unsigned int errors = error_history->count;
+    enum flow flow;
+
+    if (a->type == V_OBJECT && b->type == V_OBJECT && same( a->class_name, custom_object ) &&
+        same( b->class_name, custom_object ))
+        return 0;
+    flow = protect( compare_sort_keys, &sc );
+    /* hash tables, arrays, script blocks, types, COM objects: not IComparable, ordered only when they are one */
+    if (flow == FLOW_NONE && sc.compared && sc.order &&
+        (a->type == V_HASH || a->type == V_ARRAY || a->type == V_BLOCK || a->type == V_TYPE || a->type == V_COM))
+        sc.compared = FALSE;
+    if (flow == FLOW_ERROR && is_comparison_failure( unwinding.error ))
+    {
+        if (error_history->count > errors)
+        {
+            error_history->count--;
+            memmove( error_history->items, error_history->items + 1, error_history->count * sizeof(*error_history->items) );
+        }
+    }
+    else if (flow != FLOW_NONE) raise_flow( flow );
+    else if (sc.compared) return sc.order;
+    else if (as_number( a ) && as_number( b ) && a->type != V_STRING && b->type != V_STRING)
+    {
+        double x = to_double( a ), y = to_double( b );
+        if (x != x || y != y) return (x == x) - (y == y);
+    }
+    return collate_text( to_string( a ), to_string( b ), !cs );
+}
+
 static int compare_entries( struct call *c, struct value *props, const struct sort_entry *a, const struct sort_entry *b )
 {
     unsigned int i, count = max( list_count( props ), 1 );
@@ -251,16 +322,13 @@ static int compare_entries( struct call *c, struct value *props, const struct so
     {
         struct value *p = list_count( props ) ? list_item( props, i ) : null;
         BOOL descending = flag_arg( c, L"Descending" );
-        int order = 0;
+        int order;
         if (p->type == V_HASH)
         {
             if (hash_get( p, L"Descending" )) descending = to_bool( hash_get( p, L"Descending" ) );
             if (hash_get( p, L"Ascending" )) descending = !to_bool( hash_get( p, L"Ascending" ) );
         }
-        if ((a->keys[i]->type == V_STRING) != (b->keys[i]->type == V_STRING) && a->keys[i]->type != V_NULL &&
-            b->keys[i]->type != V_NULL)
-            order = collate_text( to_string( a->keys[i] ), to_string( b->keys[i] ), !cs );
-        else compare_scalars( a->keys[i], b->keys[i], cs, FALSE, &order );
+        order = compare_sort_values( a->keys[i], b->keys[i], cs );
         if (order) return descending ? -order : order;
     }
     return 0;

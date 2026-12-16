@@ -1243,7 +1243,9 @@ struct value *get_member( struct value *obj, const WCHAR *name )
     case V_OBJECT:
         if ((prop = find_property( obj, name )))
         {
-            /* a struct's field that is a struct gives a copy, as a .NET field of a value type does */
+            /* a struct's field that is a struct gives a copy, as a .NET field of a value type does, and so does a
+             * script class's property of a struct type */
+            if (prop->kind == P_NOTE && is_script_instance( obj )) return script_get_property( obj, prop );
             if (prop->kind == P_NOTE) return native_copy_field( obj, prop->value );
             if (prop->kind == P_GETTER)
             {

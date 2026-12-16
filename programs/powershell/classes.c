@@ -70,6 +70,13 @@ static void DECLSPEC_NORETURN definition_error( struct node *node, const WCHAR *
     raise_error( record, TRUE );
 }
 
+/* a struct of a C# text (Add-Type): a value type, which a member of its type holds a copy of */
+static BOOL is_struct_type( const WCHAR *type )
+{
+    const WCHAR *base = native_base_type( type );
+    return base && same( base, L"System.ValueType" );
+}
+
 /* the value a property without a default value has: that of its type */
 static struct value *default_value( const WCHAR *type_text )
 {
@@ -78,6 +85,7 @@ static struct value *default_value( const WCHAR *type_text )
 
     if (!type_text || !(type = find_type( type_text ))) return null;
     if ((e = find_enumeration( type ))) return new_enum( e, 0 );
+    if (is_struct_type( type )) return native_new( find_native_type( type ), 0 );
     if (same( type, L"System.DateTime" )) return new_date( 0, D_UNSPECIFIED );
     if (same( type, L"System.TimeSpan" )) return new_span( 0 );
     if (same( type, L"System.Guid" )) return new_net_object( type, NULL, 0 );
@@ -88,12 +96,17 @@ static struct value *default_value( const WCHAR *type_text )
     return null;
 }
 
-/* converts what is assigned to a member of a type; NULL if it cannot be converted */
+/* converts what is assigned to a member of a type (a property, a parameter, a method's value); NULL if it cannot be
+ * converted. A member of a struct type gets a copy. */
 static struct value *typed_value( const WCHAR *type_text, struct value *v )
 {
+    const WCHAR *type;
+
     if (v == &empty_value) v = null;
     if (!type_text) return v;
-    return convert_quietly( v, resolve_type( type_text ) );
+    type = resolve_type( type_text );
+    if (!(v = convert_quietly( v, type ))) return NULL;
+    return is_struct_type( type ) ? native_copy( v ) : v;
 }
 
 static void define_enum( struct script_type *t )
@@ -368,10 +381,22 @@ struct value *script_static_call( struct script_type *t, const WCHAR *name, stru
     return run_method( t, m, NULL, args, argc );
 }
 
+/* what reading a property gives: a copy of a struct held by a property of a struct type (a .NET property of a value
+ * type gives a copy), what it holds otherwise */
+static struct value *property_value( const struct class_member *m, struct value *v )
+{
+    return m && m->type && is_struct_type( resolve_type( m->type ) ) ? native_copy( v ) : v;
+}
+
 struct value *script_static_member( struct script_type *t, const WCHAR *name )
 {
     const struct class_member *m = find_member( t, name, FALSE, TRUE, -1 );
-    return m ? m->value : NULL;
+    return m ? property_value( m, m->value ) : NULL;
+}
+
+struct value *script_get_property( struct value *obj, struct property *prop )
+{
+    return property_value( find_member( obj->obj->data, prop->name, FALSE, FALSE, -1 ), prop->value );
 }
 
 BOOL script_set_static( struct script_type *t, const WCHAR *name, struct value *value )

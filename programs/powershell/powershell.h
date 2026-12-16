@@ -915,6 +915,7 @@ struct value *script_static_call( struct script_type *t, const WCHAR *name, stru
 struct value *script_static_member( struct script_type *t, const WCHAR *name );
 BOOL script_set_static( struct script_type *t, const WCHAR *name, struct value *value );
 BOOL script_set_property( struct value *obj, struct property *prop, struct value *value );
+struct value *script_get_property( struct value *obj, struct property *prop );
 struct value *script_convert( struct value *v, struct script_type *t );
 WCHAR *script_to_string( struct value *v );
 BOOL script_compare( struct value *a, struct value *b, BOOL equality, int *order );
