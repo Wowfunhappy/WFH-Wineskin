@@ -195,6 +195,43 @@ static HRESULT performance_queue_message(struct performance *This, struct messag
     return S_OK;
 }
 
+/* WINESKIN: the tempo map changed from a music time on. A message's reference time that isn't locked to it
+ * (DMUS_PMSGF_LOCKTOREFTIME) is overridden by a tempo change: the waiting messages from that music time on take the
+ * reference time of their music time, and the queue stays in time order. */
+static void performance_retime_messages(struct performance *This, MUSIC_TIME music_time)
+{
+    IDirectMusicPerformance8 *iface = &This->IDirectMusicPerformance8_iface;
+    struct list moved = LIST_INIT(moved);
+    struct message *message, *next, *prev;
+    REFERENCE_TIME time;
+
+    LIST_FOR_EACH_ENTRY_SAFE(message, next, &This->messages, struct message, entry)
+    {
+        if ((message->msg.dwFlags & DMUS_PMSGF_LOCKTOREFTIME) || !(message->msg.dwFlags & DMUS_PMSGF_MUSICTIME)
+                || message->msg.mtTime < music_time)
+            continue;
+        if (FAILED(IDirectMusicPerformance8_MusicToReferenceTime(iface, message->msg.mtTime, &time))
+                || time == message->msg.rtTime)
+            continue;
+        TRACE("message %p type %#lx music time %ld: %I64d -> %I64d\n", &message->msg, message->msg.dwType,
+                message->msg.mtTime, message->msg.rtTime, time);
+        message->msg.rtTime = time;
+        list_remove(&message->entry);
+        list_add_tail(&moved, &message->entry);
+    }
+
+    while (!list_empty(&moved))
+    {
+        message = LIST_ENTRY(list_head(&moved), struct message, entry);
+        list_remove(&message->entry);
+        LIST_FOR_EACH_ENTRY_REV(prev, &This->messages, struct message, entry)
+            if (prev->msg.rtTime <= message->msg.rtTime) break;
+        list_add_after(&prev->entry, &message->entry);
+    }
+
+    WakeConditionVariable(&This->cond);
+}
+
 static DWORD WINAPI message_thread_proc(void *args)
 {
     struct performance *This = args;
@@ -1162,7 +1199,8 @@ static HRESULT WINAPI performance_ReferenceToMusicTime(IDirectMusicPerformance8 
 }
 
 /* WINESKIN: a control or primary segment plays its tempo from a music time: later changes in the map are
- * replaced (a segment stopped, or one replaced, before its queued changes); the map keeps its latest 64 */
+ * replaced (a segment stopped, or one replaced, before its queued changes), and the waiting messages from that music
+ * time on follow the new map (performance_retime_messages()); the map keeps its latest 64 */
 void performance_set_tempo(IDirectMusicPerformance8 *iface, MUSIC_TIME music_time, double tempo)
 {
     struct performance *This = impl_from_IDirectMusicPerformance8(iface);
@@ -1187,11 +1225,13 @@ void performance_set_tempo(IDirectMusicPerformance8 *iface, MUSIC_TIME music_tim
     This->tempo_changes[This->tempo_change_count].tempo = tempo * This->fMasterTempo;
     This->tempo_change_count++;
     TRACE("tempo %f from music time %ld (%I64d), %u changes\n", tempo, music_time, time, This->tempo_change_count);
+    performance_retime_messages(This, music_time);
     LeaveCriticalSection(&This->safe);
 }
 
 /* WINESKIN: the master tempo scales the music's tempo from now on: the map gets a change at the current time, and
- * the changes after it, which control or primary segments have queued, keep their music times and move in time */
+ * the changes after it, which control or primary segments have queued, keep their music times and move in time, as
+ * the waiting messages do (performance_retime_messages()) */
 static HRESULT performance_set_master_tempo(struct performance *This, float scale)
 {
     struct tempo_change *changes = This->tempo_changes, now;
@@ -1234,6 +1274,7 @@ static HRESULT performance_set_master_tempo(struct performance *This, float scal
                     / (changes[i - 1].tempo * DMUS_PPQ);
             changes[i].tempo = changes[i].base * scale;
         }
+        performance_retime_messages(This, music_time);
     }
     TRACE("master tempo %f, %u changes\n", scale, This->tempo_change_count);
     LeaveCriticalSection(&This->safe);
@@ -2180,7 +2221,7 @@ void performance_set_path_volume(IDirectMusicPerformance8 *iface, IDirectMusicAu
         if (SUCCEEDED(IDirectMusicPerformance8_AllocPMsg(iface, sizeof(*msg), &msg)))
         {
             msg->rtTime = duration ? time : path->settle_time;
-            msg->dwFlags = DMUS_PMSGF_REFTIME | DMUS_PMSGF_TOOL_ATTIME;
+            msg->dwFlags = DMUS_PMSGF_REFTIME | DMUS_PMSGF_LOCKTOREFTIME | DMUS_PMSGF_TOOL_ATTIME;
             msg->dwType = DMUS_PMSGT_INTERNAL_PATH_VOLUME;
             msg->dwVoiceID = path->serial;
             msg->punkUser = (IUnknown *)audio_path;
