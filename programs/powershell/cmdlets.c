@@ -291,7 +291,14 @@ static int compare_sort_values( struct value *a, struct value *b, BOOL cs )
     if (a->type == V_OBJECT && b->type == V_OBJECT && same( a->class_name, custom_object ) &&
         same( b->class_name, custom_object ))
         return 0;
-    flow = protect( compare_sort_keys, &sc );
+    /* two strings, or two numbers: a comparison that raises nothing */
+    if ((a->type == V_STRING && b->type == V_STRING) ||
+        ((a->type == V_INT || a->type == V_DOUBLE) && (b->type == V_INT || b->type == V_DOUBLE)))
+    {
+        compare_sort_keys( &sc );
+        flow = FLOW_NONE;
+    }
+    else flow = protect( compare_sort_keys, &sc );
     /* hash tables, arrays, script blocks, types, COM objects: not IComparable, ordered only when they are one */
     if (flow == FLOW_NONE && sc.compared && sc.order &&
         (a->type == V_HASH || a->type == V_ARRAY || a->type == V_BLOCK || a->type == V_TYPE || a->type == V_COM))
