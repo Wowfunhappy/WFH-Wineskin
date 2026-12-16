@@ -1058,6 +1058,7 @@ HRESULT path_config_get_audio_path_params(IUnknown *iface, struct path_desc *des
                     {
                         WARN("PChannels %lu-%lu name the mix-in buffer %s\n", range->base, range->base + range->count - 1,
                                 debugstr_dmguid(&entry->guids[i]));
+                        range->mixin = TRUE;
                         continue;
                     }
                     if (!(ptr = realloc(desc->buffers, (desc->buffer_count + 1) * sizeof(*desc->buffers)))) goto failed;

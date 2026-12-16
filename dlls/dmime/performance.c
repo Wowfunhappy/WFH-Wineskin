@@ -2944,6 +2944,13 @@ static HRESULT performance_create_path(struct performance *This, const struct pa
                         range->base + range->count - 1, buffer->desc.buses[j]);
             }
         }
+        /* a mix-in buffer takes nothing from the synthesizer: PChannels that name one and no other buffer with buses
+           are heard nowhere */
+        if (!range->bus_count && range_desc->mixin)
+        {
+            range->bus_count = 1;
+            range->buses[0] = DSBUSID_NULL;
+        }
     }
     if (SUCCEEDED(hr)) performance_activate_path(iface, path, FALSE);
     LeaveCriticalSection(&This->safe);

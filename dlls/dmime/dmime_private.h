@@ -86,12 +86,13 @@ struct path_buffer_desc
 };
 
 /* WINESKIN: PChannels of an audio path (count of them from base on) and the buffers they render to, by their index
- * in the path's buffers */
+ * in the path's buffers; mixin: they name a mix-in buffer, which takes nothing from the synthesizer */
 struct path_range_desc
 {
     DWORD base, count;
     UINT buffer_count;
     UINT *buffers;
+    BOOL mixin;
 };
 
 /* WINESKIN: what an audio path is made from: its buffers and which of its PChannels render to which (to none of the
@@ -132,8 +133,8 @@ struct path_range
  * base is 0 or at least count, so that a PChannel that is already the performance's converts to itself. The volume is a
  * factor of the volume controller (CC 7, gain is its square), going from start_factor at start_time to factor at
  * end_time. The PChannels of an active path render to the buses of the buffers of their range (the first that has
- * them; those in no range to no bus, which is the synthesizer's own buffer), those of an inactive one to DSBUSID_NULL,
- * which no buffer takes. */
+ * them; those in no range to no bus, which is the synthesizer's own buffer; those of a range that names mix-in buffers
+ * and no buffer with buses to DSBUSID_NULL), those of an inactive one to DSBUSID_NULL, which no buffer takes. */
 struct path_channels
 {
     struct list entry; /* in the performance's audio paths, or an empty list */
