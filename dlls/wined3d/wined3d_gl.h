@@ -958,6 +958,10 @@ struct wined3d_context_gl
     bool nvfp_barrier;
     /* WINESKIN: the draw's geometry shader clamps the depth bias (wined3d_state_depth_bias_gs()). */
     bool depth_bias_gs;
+    /* WINESKIN: the draw's ps_compile_args.early_z (wined3d_context_gl_find_early_z()), and the sampler object
+     * its depth texture is read with. */
+    uint16_t ps_early_z;
+    GLuint early_z_sampler;
     /* WINESKIN: the program selected for the draw didn't link (glsl_shader.c); the draw is skipped. */
     bool glsl_program_failed;
     /* the internal formats wined3d_texture_gl_blit_depth() has found its framebuffers complete with */
@@ -1984,6 +1988,8 @@ unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limi
         const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx);
 /* WINESKIN: the slot of wined3d_gl_limits_get_uav_texture_unit() of an occlusion query's counter. */
 #define WINED3D_NVFP_QUERY_SLOT (2 * MAX_UNORDERED_ACCESS_VIEWS)
+/* WINESKIN: its slot of the depth buffer a pixel shader reads (ps_compile_args.early_z). */
+#define WINED3D_EARLY_Z_SLOT (2 * MAX_UNORDERED_ACCESS_VIEWS + 1)
 bool wined3d_context_gl_prepare_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq);
 void wined3d_context_gl_clear_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq);
 uint32_t wined3d_context_gl_read_nvfp_query(struct wined3d_context_gl *context_gl, struct wined3d_occlusion_query *oq);
@@ -1996,6 +2002,7 @@ void wined3d_glsl_set_nvfp_base(struct wined3d_context_gl *context_gl,
         unsigned int idx, UINT64 va, UINT64 size, unsigned int w);
 void wined3d_glsl_copy_nvfp_base(struct wined3d_context_gl *context_gl, unsigned int dst, unsigned int src);
 void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, const struct wined3d_state *state); /* WINESKIN */
+void wined3d_glsl_upload_early_z(struct wined3d_context_gl *context_gl, const float *value); /* WINESKIN */
 void wined3d_context_gl_order_nvfp_draw(struct wined3d_context_gl *context_gl) /* WINESKIN */;
 bool wined3d_context_gl_merged_layout(const struct wined3d_context_gl *context_gl, const struct wined3d_shader *shader,
         const struct wined3d_state *state, unsigned int *words, unsigned int *sizes, unsigned int *total) /* WINESKIN */;

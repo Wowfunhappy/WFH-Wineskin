@@ -1693,7 +1693,12 @@ struct ps_compile_args
     uint8_t merged_kind[WINED3D_MAX_SAMPLER_ALIASES];
     /* WINESKIN: the sampler map entries that read a texture's copy in an array (texture_pool_gl.c). */
     uint16_t pool_mask;
-    uint16_t pool_padding;
+    /* WINESKIN: the shader, which writes a conservative depth, starts by reading the draw's depth buffer as a
+     * texture and discards the fragments that fail the depth test already at their rasterized depth
+     * (wined3d_context_gl_find_early_z()): a WINED3D_EARLY_Z_* texture kind, WINED3D_EARLY_Z_EQUAL when the
+     * depth test fails an equal depth, and from WINED3D_EARLY_Z_SAMPLES_SHIFT the texture's sample count;
+     * 0 when the shader has no such test. */
+    uint16_t early_z;
     /* WINESKIN: the sampler map entries sampled with a minimum or maximum filter that the shader computes
      * (wined3d_shader_get_minmax_mask()). */
     uint32_t minmax_mask;
@@ -1710,6 +1715,14 @@ struct ps_compile_args
      * from, 0 for a block (cb_uniforms_gl.c, wined3d_shader_cb_dynamic_lengths()). */
     uint16_t cb_dynamic[WINED3D_MAX_CBS + 1];
 };
+
+#define WINED3D_EARLY_Z_2D              1u
+#define WINED3D_EARLY_Z_2D_ARRAY        2u
+#define WINED3D_EARLY_Z_2D_MS           3u
+#define WINED3D_EARLY_Z_2D_MS_ARRAY     4u
+#define WINED3D_EARLY_Z_KIND_MASK       0x7u
+#define WINED3D_EARLY_Z_EQUAL           0x8u
+#define WINED3D_EARLY_Z_SAMPLES_SHIFT   4
 
 enum fog_src_type
 {

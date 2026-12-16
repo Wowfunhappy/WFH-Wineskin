@@ -1909,8 +1909,9 @@ static uint64_t wined3d_shader_uav_aux_mask(const struct wined3d_shader_reg_maps
  * the stage's last unit down, each view the shader declares in the order of
  * the views' indices, then the counter or shadow of each view that has one
  * (wined3d_shader_uav_aux_mask()), in the same order, then for a pixel shader
- * an occlusion query's counter (WINED3D_NVFP_QUERY_SLOT). Returns ~0u for a
- * view the shader doesn't declare, or when the units left are the samplers'. */
+ * an occlusion query's counter (WINED3D_NVFP_QUERY_SLOT) and the depth buffer
+ * it reads (WINED3D_EARLY_Z_SLOT). Returns ~0u for a view the shader doesn't
+ * declare, or when the units left are the samplers'. */
 unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limits *gl_limits,
         const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
 {
@@ -1933,9 +1934,11 @@ unsigned int wined3d_gl_limits_get_uav_texture_unit(const struct wined3d_gl_limi
             return ~0u;
         rank = wined3d_popcount64(reg_maps->uav_mask) + wined3d_popcount64(aux & (bit - 1));
     }
-    else if (idx == WINED3D_NVFP_QUERY_SLOT && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
+    else if ((idx == WINED3D_NVFP_QUERY_SLOT || idx == WINED3D_EARLY_Z_SLOT)
+            && reg_maps->shader_version.type == WINED3D_SHADER_TYPE_PIXEL)
     {
-        rank = wined3d_popcount64(reg_maps->uav_mask) + wined3d_popcount64(wined3d_shader_uav_aux_mask(reg_maps));
+        rank = wined3d_popcount64(reg_maps->uav_mask) + wined3d_popcount64(wined3d_shader_uav_aux_mask(reg_maps))
+                + (idx - WINED3D_NVFP_QUERY_SLOT);
     }
     else
     {

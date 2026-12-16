@@ -252,6 +252,9 @@ struct glsl_ps_program
     /* WINESKIN: the uniforms of the entries read from the merged buffer texture (shader_glsl_merged_view()). */
     GLint merged_location[WINED3D_MAX_SAMPLER_ALIASES];
     uint32_t merged_mask;
+    /* WINESKIN: the uniform of the shader's own depth test and the value it holds (wined3d_glsl_upload_early_z()). */
+    GLint early_z_location;
+    float early_z_value[4];
     GLint uniform_f_locations[WINED3D_MAX_PS_CONSTS_F];
     GLint uniform_i_locations[WINED3D_MAX_CONSTS_I];
     GLint uniform_b_locations[WINED3D_MAX_CONSTS_B];
@@ -1999,6 +2002,10 @@ static void shader_glsl_load_images(const struct wined3d_gl_info *gl_info, struc
         unsigned int unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, WINED3D_NVFP_QUERY_SLOT);
 
         if ((location = GL_EXTCALL(glGetUniformLocation(program_id, "nvfp_query_counter"))) != -1 && unit != ~0u)
+            GL_EXTCALL(glUniform1i(location, unit));
+        /* WINESKIN: the depth buffer the shader reads (shader_glsl_generate_early_z()). */
+        unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits, reg_maps, WINED3D_EARLY_Z_SLOT);
+        if ((location = GL_EXTCALL(glGetUniformLocation(program_id, "wined3d_early_z_depth"))) != -1 && unit != ~0u)
             GL_EXTCALL(glUniform1i(location, unit));
     }
     checkGLcall("Load image bindings");
@@ -13521,6 +13528,58 @@ static void shader_glsl_free_object_pools(struct shader_glsl_priv *priv, const s
     }
 }
 
+/* WINESKIN: the pixel shader's own depth test (ps_compile_args.early_z, wined3d_context_gl_find_early_z()):
+ * the fragment is discarded when its rasterized depth already fails the depth test against the depth buffer, read
+ * from wined3d_early_z_depth at the level and layer in wined3d_early_z.xy, beyond the format's margin in
+ * wined3d_early_z.z. "greater" is the direction the shader's depth output moves the depth in, "position" whether
+ * the shader has the position input vpos: the depth compared is then the one of the two, vpos.z and
+ * gl_FragCoord.z, that fails later (wined3d_shader_frag_z() makes them differ), clamped as a written depth is.
+ * In a multisample depth buffer every sample of the pixel must fail. */
+static void shader_glsl_generate_early_z_declarations(struct wined3d_string_buffer *buffer, unsigned int early_z)
+{
+    static const char * const samplers[] = {NULL, "sampler2D", "sampler2DArray", "sampler2DMS", "sampler2DMSArray"};
+
+    shader_addline(buffer, "uniform %s wined3d_early_z_depth;\n", samplers[early_z & WINED3D_EARLY_Z_KIND_MASK]);
+    shader_addline(buffer, "uniform vec4 wined3d_early_z;\n");
+}
+
+static void shader_glsl_generate_early_z(struct wined3d_string_buffer *buffer, unsigned int early_z,
+        bool greater, bool position)
+{
+    unsigned int kind = early_z & WINED3D_EARLY_Z_KIND_MASK, samples = early_z >> WINED3D_EARLY_Z_SAMPLES_SHIFT;
+    bool array = kind == WINED3D_EARLY_Z_2D_ARRAY || kind == WINED3D_EARLY_Z_2D_MS_ARRAY;
+    bool ms = kind == WINED3D_EARLY_Z_2D_MS || kind == WINED3D_EARLY_Z_2D_MS_ARRAY;
+    const char *coords = array ? "ivec3(gl_FragCoord.xy, int(wined3d_early_z.y))" : "ivec2(gl_FragCoord.xy)";
+    const char *op;
+
+    if (greater)
+        op = (early_z & WINED3D_EARLY_Z_EQUAL) ? ">=" : ">";
+    else
+        op = (early_z & WINED3D_EARLY_Z_EQUAL) ? "<=" : "<";
+
+    shader_addline(buffer, "{\n");
+    if (position)
+        shader_addline(buffer, "float early_z = clamp(%s(gl_FragCoord.z, vpos.z), 0.0, 1.0);\n", greater ? "min" : "max");
+    else
+        shader_addline(buffer, "float early_z = clamp(gl_FragCoord.z, 0.0, 1.0);\n");
+    if (ms)
+    {
+        shader_addline(buffer, "bool early_z_fail = true;\n");
+        shader_addline(buffer, "for (int i = 0; i < %u; ++i)\n", samples);
+        shader_addline(buffer, "    if (!(early_z %s texelFetch(wined3d_early_z_depth, %s, i).x %c wined3d_early_z.z))\n",
+                op, coords, greater ? '+' : '-');
+        shader_addline(buffer, "        early_z_fail = false;\n");
+        shader_addline(buffer, "if (early_z_fail)\n    discard;\n");
+    }
+    else
+    {
+        shader_addline(buffer, "if (early_z %s texelFetch(wined3d_early_z_depth, %s, int(wined3d_early_z.x)).x %c wined3d_early_z.z)\n",
+                op, coords, greater ? '+' : '-');
+        shader_addline(buffer, "    discard;\n");
+    }
+    shader_addline(buffer, "}\n");
+}
+
 /* WINESKIN: the fragment's depth with the geometry shader's depth bias
  * (shader_glsl_generate_depth_bias_function()), clamped to the viewport's depth
  * range. */
@@ -13634,6 +13693,8 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
     if (args->vp_mode == WINED3D_VP_MODE_SHADER /* WINESKIN */
             && wined3d_shader_frag_z(shader, context_gl->c.d3d_info))
         shader_addline(buffer, "in float wined3d_frag_z;\n");
+    if (args->early_z) /* WINESKIN */
+        shader_glsl_generate_early_z_declarations(buffer, args->early_z);
 
     map = reg_maps->bumpmat;
     while (map)
@@ -13815,8 +13876,10 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
                     && !(reg_maps->nvfp_texture_uav_mask & args->nvfp_shadow_mask);
             TRACE_(d3d_nvfp)("pixel shader %p: %d buffer write(s) for %u output(s), fast path %s.\n",
                     shader, ops, priv_ctx.nvfp_loc_count, priv_ctx.nvfp ? "on" : "off");
+            /* A shader with its own depth test (ps_compile_args.early_z) has no unordered access views, and
+             * stays GLSL. */
             if ((has_fastpath_uav || shader_glsl_nvfp_translate_all()) && !priv_ctx.nvfp && priv_ctx.nvfp_loc_count
-                    && wined3d_glsl_nvfp_translate_enabled()
+                    && wined3d_glsl_nvfp_translate_enabled() && !args->early_z
                     && !priv->nvfp_suppress && (nvfp_keep = string_buffer_get(string_buffers)))
             {
                 shader_glsl_nvfp_free(priv->nvfp_pending);
@@ -13908,6 +13971,9 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
         if (reg_maps->vpos)
             shader_addline(buffer, "vpos.z += wined3d_depth_bias_ps.x;\n");
     }
+    if (args->early_z) /* WINESKIN */
+        shader_glsl_generate_early_z(buffer, args->early_z, shader->u.ps.depth_output == WINED3DSPR_DEPTHOUTGE,
+                reg_maps->vpos);
 
     if (reg_maps->shader_version.major < 3 || args->vp_mode != WINED3D_VP_MODE_SHADER)
     {
@@ -15792,6 +15858,8 @@ static BOOL vs_args_equal(const struct vs_compile_args *stored, const struct vs_
     if (stored->next_shader_type != new->next_shader_type)
         return FALSE;
     if (stored->next_shader_input_count != new->next_shader_input_count)
+        return FALSE;
+    if (stored->frag_z != new->frag_z) /* WINESKIN */
         return FALSE;
     if (stored->fog_src != new->fog_src)
         return FALSE;
@@ -17712,6 +17780,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
                 sizeof(ps_compile_args.cb_dynamic)); /* WINESKIN: cb_uniforms_gl.c */
         ps_compile_args.nvfp_shadow_mask = context_gl->ps_nvfp_shadow_mask; /* WINESKIN: nv_fastpath.c */
         ps_compile_args.nvfp_query = context_gl->nvfp_query; /* WINESKIN */
+        ps_compile_args.early_z = context_gl->ps_early_z; /* WINESKIN: see wined3d_context_gl_find_early_z() */
         if (gl_info->nv_fastpath) /* WINESKIN */
             shader_glsl_find_nvfp_typed_formats(state, pshader, &ps_compile_args);
         ps_id = find_glsl_fragment_shader(context_gl, priv, pshader, &ps_compile_args);
@@ -18011,6 +18080,10 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     }
     entry->nvfp_query_location = gl_info->nv_fastpath /* WINESKIN */
             ? GL_EXTCALL(glGetUniformLocation(program_id, "nvfp_query")) : -1;
+    /* WINESKIN: see wined3d_glsl_upload_early_z(). */
+    entry->ps.early_z_location = pshader && pshader->u.ps.depth_output
+            ? GL_EXTCALL(glGetUniformLocation(program_id, "wined3d_early_z")) : -1;
+    memset(entry->ps.early_z_value, 0, sizeof(entry->ps.early_z_value));
     checkGLcall("find glsl program uniform locations");
 
     pre_rasterization_shader = gshader ? gshader : dshader ? dshader : vshader;
@@ -18422,6 +18495,23 @@ void wined3d_glsl_upload_ps_constants(struct wined3d_context_gl *context_gl, con
         GL_EXTCALL(glProgramUniform4uiv(program->id, program->ps.const_location[i], 2, data));
     }
     checkGLcall("upload ps constants");
+}
+
+/* WINESKIN: the level and layer of the depth view and the margin of its format, for the own depth test of the
+ * pixel shader of the program selected for the draw (shader_glsl_generate_early_z()). */
+void wined3d_glsl_upload_early_z(struct wined3d_context_gl *context_gl, const float *value)
+{
+    const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct glsl_shader_prog_link *program;
+
+    if (context_gl->c.device->shader_backend != &glsl_shader_backend || !ctx_data
+            || !(program = ctx_data->glsl_program) || program->ps.early_z_location == -1
+            || !memcmp(program->ps.early_z_value, value, sizeof(program->ps.early_z_value)))
+        return;
+    GL_EXTCALL(glUniform4fv(program->ps.early_z_location, 1, value));
+    checkGLcall("upload early depth test");
+    memcpy(program->ps.early_z_value, value, sizeof(program->ps.early_z_value));
 }
 
 void wined3d_glsl_upload_nvfp_bases(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)

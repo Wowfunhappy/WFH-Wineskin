@@ -1451,6 +1451,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
             gl_info->gl_ops.gl.p_glDeleteTextures(1, &context_gl->nvfp_query_free[i].tex);
         }
         GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_zero_bo));
+        if (context_gl->early_z_sampler) /* WINESKIN: see wined3d_context_gl_bind_early_z() */
+            GL_EXTCALL(glDeleteSamplers(1, &context_gl->early_z_sampler));
         GL_EXTCALL(glDeleteBuffers(1, &context_gl->nvfp_query_read_bo));
         if (context_gl->merged.bo) /* WINESKIN: see wined3d_context_gl_bind_merged_buffer() */
         {
@@ -4893,6 +4895,222 @@ static void context_gl_load_stream_output_buffers(struct wined3d_context_gl *con
     }
 }
 
+/* WINESKIN: whether pixel shaders that write a conservative depth test the depth themselves
+ * (wined3d_context_gl_find_early_z()). WINESKIN_NO_EARLY_Z=1 turns it off. */
+static bool wined3d_early_z_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *env = getenv("WINESKIN_NO_EARLY_Z");
+
+        enabled = !(env && *env && *env != '0');
+    }
+    return enabled;
+}
+
+/* WINESKIN: the margin of a pixel shader's own depth test (wined3d_context_gl_find_early_z()) for depth view
+ * format "format": the test discards a fragment only when its rasterized depth fails by more than the margin.
+ * Without clip control the depth of gl_FragCoord is off by up to ~6e-8 (wined3d_shader_frag_z()), and a
+ * fixed-point format rounds the depth it stores to its unit: the margin is two units of a fixed-point format, and
+ * 2^-23 for a floating-point one, or none where the test compares the position input's depth from the clip-space
+ * depth (frag_z), which is Direct3D's. Returns false for a format without a known margin. */
+static bool wined3d_early_z_margin(const struct wined3d_format *format, bool frag_z, float *margin)
+{
+    if (format->attrs & WINED3D_FORMAT_ATTR_FLOAT)
+        *margin = frag_z ? 0.0f : 1.0f / 8388608.0f;
+    else if (format->depth_size == 24)
+        *margin = 1.0f / 8388608.0f;
+    else if (format->depth_size == 16)
+        *margin = 1.0f / 32768.0f;
+    else
+        return false;
+    return true;
+}
+
+/* WINESKIN: OpenGL 4.1 has no conservative depth, so a pixel shader that writes its depth runs for every
+ * fragment, hidden or not. A shader that writes SV_DepthGreaterEqual writes a depth no nearer than the
+ * rasterized one: where the depth test is LESS or LESS_EQUAL, a fragment whose rasterized depth fails against the
+ * stored depth fails with its written depth too, and the shader can discard it before its other work (mirrored
+ * for SV_DepthLessEqual with GREATER or GREATER_EQUAL). The shader reads the stored depth from the draw's depth
+ * buffer, bound as a texture to a unit of its own (WINED3D_EARLY_Z_SLOT). A read can return a depth older than
+ * the draw's own writes, which is farther in the direction of the test, so it rejects less and never more; the
+ * depth test itself still runs.
+ *
+ * Returns the draw's ps_compile_args.early_z, 0 where the shader runs as it is. That is every draw where a
+ * discarded fragment could differ from one that fails the depth test, or where the rasterized depth the shader
+ * can see is not surely the one the test would compare:
+ * - a stencil test that writes when the stencil or the depth test fails, a shader with unordered access views
+ *   (it stores also when its depth fails) or with forced early depth-stencil, a depth bounds test;
+ * - a depth bias (the polygon offset is in gl_FragCoord.z and not in a written depth), a forced sample count;
+ * - with the depth clip off, a viewport whose depth range is not 0 to 1 (the depth is clamped to the range);
+ * - a depth buffer that is not a 2D texture or one layer of an array (a cube map has no texel fetch, and a
+ *   fragment shader can't read the layer of a layered draw), one drawn through a renderbuffer, one with a format
+ *   without a known margin (wined3d_early_z_margin()), one whose first component a texture swizzle moves, or one
+ *   that a stage of the draw reads some levels of, or with a component mapping
+ *   (wined3d_shader_resource_view_gl_apply_view() sets both on the texture itself);
+ * - a shader whose samplers leave no unit.
+ * In a multisample depth buffer the shader discards a fragment only when the depth fails against every sample
+ * of the pixel: a written depth is the same for all of them. */
+static uint16_t wined3d_context_gl_find_early_z(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state)
+{
+    const struct wined3d_shader *shader = state->shader[WINED3D_SHADER_TYPE_PIXEL];
+    const struct wined3d_depth_stencil_state *d = state->depth_stencil_state;
+    const struct wined3d_rasterizer_state *r = state->rasterizer_state;
+    const struct wined3d_rendertarget_view *dsv = state->fb.depth_stencil;
+    const struct wined3d_shader_resource_view *view;
+    const struct wined3d_texture_gl *texture_gl;
+    enum wined3d_cmp_func func;
+    unsigned int i, j, samples;
+    const struct gl_texture *gl_tex;
+    uint16_t early_z;
+    float margin;
+
+    if (!shader || (shader->u.ps.depth_output != WINED3DSPR_DEPTHOUTGE
+            && shader->u.ps.depth_output != WINED3DSPR_DEPTHOUTLE))
+        return 0;
+    if (!dsv || !wined3d_early_z_enabled() || shader->reg_maps.uav_mask || shader->u.ps.force_early_depth_stencil
+            || state->depth_bounds_enable)
+        return 0;
+
+    func = d ? d->desc.depth_func : WINED3D_CMP_LESS;
+    if (d && !d->desc.depth)
+        return 0;
+    if (shader->u.ps.depth_output == WINED3DSPR_DEPTHOUTGE)
+    {
+        if (func != WINED3D_CMP_LESS && func != WINED3D_CMP_LESSEQUAL)
+            return 0;
+        early_z = func == WINED3D_CMP_LESS ? WINED3D_EARLY_Z_EQUAL : 0;
+    }
+    else
+    {
+        if (func != WINED3D_CMP_GREATER && func != WINED3D_CMP_GREATEREQUAL)
+            return 0;
+        early_z = func == WINED3D_CMP_GREATER ? WINED3D_EARLY_Z_EQUAL : 0;
+    }
+    if (d && d->desc.stencil && d->desc.stencil_write_mask && dsv->format->stencil_size
+            && (d->desc.front.depth_fail_op != WINED3D_STENCIL_OP_KEEP
+            || d->desc.back.depth_fail_op != WINED3D_STENCIL_OP_KEEP
+            || (d->desc.front.fail_op != WINED3D_STENCIL_OP_KEEP && d->desc.front.func != WINED3D_CMP_ALWAYS)
+            || (d->desc.back.fail_op != WINED3D_STENCIL_OP_KEEP && d->desc.back.func != WINED3D_CMP_ALWAYS)))
+        return 0;
+
+    if (r)
+    {
+        if (r->desc.depth_bias != 0.0f || r->desc.scale_bias != 0.0f || r->desc.forced_sample_count)
+            return 0;
+        if (!r->desc.depth_clip)
+        {
+            for (i = 0; i < state->viewport_count; ++i)
+            {
+                if (state->viewports[i].min_z != 0.0f || state->viewports[i].max_z != 1.0f)
+                    return 0;
+            }
+        }
+    }
+
+    if (dsv->resource->type != WINED3D_RTYPE_TEXTURE_2D || dsv->layer_count != 1
+            || dsv->resource->draw_binding != WINED3D_LOCATION_TEXTURE_RGB
+            || !wined3d_early_z_margin(dsv->format, false, &margin))
+        return 0;
+    texture_gl = wined3d_texture_gl(texture_from_resource(dsv->resource));
+    gl_tex = &texture_gl->texture_rgb;
+    if (texture_gl->current_renderbuffer || !is_identity_fixup(texture_gl->t.resource.format->color_fixup)
+            || (gl_tex->view_swizzle && gl_tex->view_mapping[0]))
+        return 0;
+    switch (texture_gl->target)
+    {
+        case GL_TEXTURE_2D:
+            early_z |= WINED3D_EARLY_Z_2D;
+            break;
+        case GL_TEXTURE_2D_ARRAY:
+            early_z |= WINED3D_EARLY_Z_2D_ARRAY;
+            break;
+        case GL_TEXTURE_2D_MULTISAMPLE:
+        case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            early_z |= texture_gl->target == GL_TEXTURE_2D_MULTISAMPLE
+                    ? WINED3D_EARLY_Z_2D_MS : WINED3D_EARLY_Z_2D_MS_ARRAY;
+            samples = wined3d_resource_get_sample_count(dsv->resource);
+            if (!samples || samples > 32)
+                return 0;
+            early_z |= samples << WINED3D_EARLY_Z_SAMPLES_SHIFT;
+            break;
+        default:
+            return 0;
+    }
+    if (wined3d_gl_limits_get_uav_texture_unit(&context_gl->gl_info->limits, &shader->reg_maps,
+            WINED3D_EARLY_Z_SLOT) == ~0u)
+        return 0;
+
+    for (i = 0; i < WINED3D_SHADER_TYPE_GRAPHICS_COUNT; ++i)
+    {
+        const struct wined3d_shader *stage = state->shader[i];
+
+        if (!stage)
+            continue;
+        for (j = 0; j < stage->reg_maps.sampler_map.count; ++j)
+        {
+            if ((view = state->shader_resource_view[i][stage->reg_maps.sampler_map.entries[j].resource_idx])
+                    && view->resource == dsv->resource && (view->desc.u.texture.level_idx
+                    || view->desc.u.texture.level_count < texture_gl->t.level_count
+                    || (view->component_mapping_set && view->component_mapping[0])))
+                return 0;
+        }
+    }
+    return early_z;
+}
+
+/* WINESKIN: binds the draw's depth buffer to the unit the pixel shader reads it from, and gives the program the
+ * level and layer of the depth view and the margin of its format (wined3d_context_gl_find_early_z()). The
+ * sampler object makes the read plain: no comparison, no filter. The texture is the framebuffer's depth
+ * attachment too, which takes a texture barrier before the draw: the shader then reads what the draws before it
+ * wrote. Context activation is done by the caller. */
+static void wined3d_context_gl_bind_early_z(struct wined3d_context_gl *context_gl, const struct wined3d_state *state)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_rendertarget_view *dsv = state->fb.depth_stencil;
+    struct wined3d_texture_gl *texture_gl = wined3d_texture_gl(texture_from_resource(dsv->resource));
+    struct gl_texture *gl_tex;
+    float value[4] = {0.0f};
+    unsigned int unit;
+
+    if ((unit = wined3d_gl_limits_get_uav_texture_unit(&gl_info->limits,
+            &state->shader[WINED3D_SHADER_TYPE_PIXEL]->reg_maps, WINED3D_EARLY_Z_SLOT)) == ~0u)
+        return;
+    if (!context_gl->early_z_sampler)
+    {
+        GL_EXTCALL(glGenSamplers(1, &context_gl->early_z_sampler));
+        GL_EXTCALL(glSamplerParameteri(context_gl->early_z_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST));
+        GL_EXTCALL(glSamplerParameteri(context_gl->early_z_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+        GL_EXTCALL(glSamplerParameteri(context_gl->early_z_sampler, GL_TEXTURE_COMPARE_MODE, GL_NONE));
+    }
+    wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+    wined3d_texture_gl_bind(texture_gl, context_gl, FALSE);
+    /* Levels that a view of an earlier draw left on the texture. */
+    gl_tex = wined3d_texture_gl_get_gl_texture(texture_gl, FALSE);
+    if (texture_gl->target != GL_TEXTURE_2D_MULTISAMPLE && texture_gl->target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+            && (gl_tex->view_levels || gl_tex->sampler_desc.mip_base_level))
+    {
+        gl_info->gl_ops.gl.p_glTexParameteri(texture_gl->target, GL_TEXTURE_BASE_LEVEL, 0);
+        gl_info->gl_ops.gl.p_glTexParameteri(texture_gl->target, GL_TEXTURE_MAX_LEVEL, texture_gl->t.level_count - 1);
+        gl_tex->sampler_desc.mip_base_level = 0;
+        gl_tex->view_levels = false;
+    }
+    GL_EXTCALL(glBindSampler(unit, context_gl->early_z_sampler));
+    checkGLcall("bind early depth test texture");
+    if (unit < ARRAY_SIZE(context_gl->unit_bindings))
+        context_gl->unit_bindings[unit].view = NULL;
+
+    value[0] = dsv->sub_resource_idx % texture_gl->t.level_count;
+    value[1] = dsv->sub_resource_idx / texture_gl->t.level_count;
+    wined3d_early_z_margin(dsv->format, wined3d_shader_frag_z(state->shader[WINED3D_SHADER_TYPE_PIXEL],
+            context_gl->c.d3d_info), &value[2]);
+    wined3d_glsl_upload_early_z(context_gl, value);
+    context_gl->c.uses_fbo_attached_resources = 1;
+}
+
 /* Context activation is done by the caller. */
 static BOOL context_apply_draw_state(struct wined3d_context *context,
         const struct wined3d_device *device, const struct wined3d_state *state, BOOL indexed)
@@ -5086,6 +5304,19 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
         context_gl->ps_coverage_test = !context_gl->ps_coverage_test;
         context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
     }
+    /* WINESKIN: the pixel shader variant follows whether, and how, the shader tests the depth itself
+     * (wined3d_context_gl_find_early_z()). */
+    {
+        uint16_t early_z = wined3d_context_gl_find_early_z(context_gl, state);
+
+        if (early_z != context_gl->ps_early_z)
+        {
+            TRACE_(d3d_perf)("Pixel shader %p tests the depth itself: %#x.\n",
+                    state->shader[WINED3D_SHADER_TYPE_PIXEL], early_z);
+            context_gl->ps_early_z = early_z;
+            context->shader_update_mask |= 1u << WINED3D_SHADER_TYPE_PIXEL;
+        }
+    }
     /* WINESKIN: the pixel and geometry shader variants follow the forced
      * sample count (wined3d_state_forced_samples(), which is never 1, and
      * ps_compile_args.forced_sample_one). */
@@ -5225,6 +5456,8 @@ static BOOL context_apply_draw_state(struct wined3d_context *context,
     if (context_gl->nvfp_anchor_slots & ~context_gl->nvfp_anchor_draw)
         wined3d_context_gl_restore_nvfp_anchors(context_gl, state);
     wined3d_glsl_upload_ps_constants(context_gl, state); /* WINESKIN */
+    if (context_gl->ps_early_z) /* WINESKIN */
+        wined3d_context_gl_bind_early_z(context_gl, state);
     context->shader_update_mask &= 1u << WINED3D_SHADER_TYPE_COMPUTE;
     context->constant_update_mask = 0;
 
