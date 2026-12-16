@@ -334,6 +334,9 @@ static void opengl_context_init( struct opengl_context *context )
         str = version;
         context->attrs.major = 3;
         context->attrs.minor = 0;
+        /* GL_CONTEXT_FLAGS: forward-compatible if it was asked for so */
+        context->attrs.flags = context->attrs.flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB ?
+                               GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0;
         TRACE( "context %p presented as version %s\n", context, str );
     }
 
@@ -3188,23 +3191,25 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
     }
 
     /* WINESKIN: a compatibility context, as Windows gives its newest version (wglCreateContext(), which opengl32 asks
-     * for as the compatibility profile without a version, a version below 3.0, version 3.0 without the
-     * forward-compatible flag, or neither a version nor a profile), is a legacy context presented as 3.0
-     * (opengl_context_init()), with GLSL 1.30 (winemac.drv: glsl130.c). */
-    legacy_gl30 = (attrs.major >= 0 && attrs.major < 3) || (attrs.major == 3 && attrs.minor <= 0 && !attrs.flags)
+     * for as the compatibility profile without a version, a version below 3.0, or neither a version nor a profile),
+     * and a context of version 3.0, is a legacy context presented as 3.0 (opengl_context_init()), with GLSL 1.30
+     * (winemac.drv: glsl130.c). A forward-compatible 3.0 context keeps its flag (GL_CONTEXT_FLAGS); its GL also has
+     * what 3.0 deprecates. macOS's core contexts take no GLSL 1.30. */
+    legacy_gl30 = (attrs.major >= 0 && attrs.major < 3) || (attrs.major == 3 && attrs.minor <= 0)
                   || (attrs.major < 0 && !(attrs.profile & WGL_CONTEXT_CORE_PROFILE_BIT_ARB));
 
     /* WINESKIN: no version and no profile is version 1.0, a legacy context (SketchUp 2017: macOS can't share
      * it with the core root context, so it failed, and SketchUp saw "OpenGL 0.0") */
-    if ((attrs.major >= 0 && attrs.major < 3) || (attrs.major == 3 && attrs.minor <= 1 && !attrs.flags)
-        || (attrs.major < 0 && !attrs.profile))
+    if ((attrs.major >= 0 && attrs.major < 3) || (attrs.major == 3 && attrs.minor <= 0)
+        || (attrs.major == 3 && attrs.minor == 1 && !attrs.flags) || (attrs.major < 0 && !attrs.profile))
     {
         WARN( "Ignoring legacy OpenGL version %d.%d\n", attrs.major, attrs.minor == -1 ? 0 : attrs.minor );
+        if (!(attrs.major == 3 && attrs.minor <= 0)) attrs.flags = 0;
         attrs.profile = WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB;
         attrs.major = attrs.minor = -1;
-        attrs.flags = 0;
     }
-    else if ((attrs.major > 3 || attrs.minor >= 2) && !attrs.profile)
+    /* a forward-compatible 3.1 context has nothing a core one lacks */
+    else if ((attrs.major > 3 || attrs.minor >= 2 || attrs.flags) && !attrs.profile)
     {
         WARN( "Using default core profile for context version %d.%d\n", attrs.major, attrs.minor );
         attrs.profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB;
