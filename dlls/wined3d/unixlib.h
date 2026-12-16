@@ -108,7 +108,17 @@ struct wined3d_cl_build_params
     UINT32 work_group_size; /* out: the kernel's maximum */
     UINT64 kernel; /* out */
     UINT32 ahead;  /* out: enum wined3d_cl_ahead, what unix_cl_prebuild did with the source */
-    UINT32 padding;
+    /* out, for the hitch log (hitch_log.c), in microseconds: the time unix_cl_prebuild's thread took over the source
+     * (WINED3D_CL_AHEAD_BUILT, _WAITED and _FAILED); and, as this build began, the sources that thread had gone
+     * through of those it has (0 of 0 without one) and how long it had been building another */
+    UINT32 ahead_us;
+    UINT32 thread_done, thread_count;
+    UINT32 thread_busy_us;
+    /* in: const unsigned char *, or 0, and its size: the binary of an earlier build of the source
+     * (CL_PROGRAM_BINARIES, kept by the kernel record, cl_precompile.h), which the program is made of; the source is
+     * built if that fails */
+    UINT32 binary_size;
+    UINT64 binary;
 };
 
 /* WINESKIN: unix_cl_prebuild builds kernel sources ahead of their first use, one after another on a thread of
@@ -121,6 +131,17 @@ enum wined3d_cl_ahead
     WINED3D_CL_AHEAD_WAITED,    /* being built ahead when it was asked for: the build waited for it */
     WINED3D_CL_AHEAD_FAILED,    /* built ahead, and the build failed */
     WINED3D_CL_AHEAD_FIRST,     /* asked for before it was built ahead */
+    WINED3D_CL_AHEAD_RECORDED,  /* made from wined3d_cl_build_params.binary */
+};
+
+/* WINESKIN: unix_cl_kernel_binary gives the binary of a kernel's program (CL_PROGRAM_BINARIES), for the kernel
+ * record; none while its build goes on. */
+struct wined3d_cl_kernel_binary_params
+{
+    UINT64 kernel;
+    UINT64 buffer;  /* unsigned char *, or 0 to ask for the size */
+    UINT32 size;    /* in: of the buffer; out: of the binary, 0 for none */
+    UINT32 padding;
 };
 
 struct wined3d_cl_prebuild_params
@@ -377,6 +398,7 @@ enum unix_funcs
     unix_nv_fastpath_program_state, /* WINESKIN */
     unix_cl_prebuild, /* WINESKIN */
     unix_cl_prebuild_stop, /* WINESKIN */
+    unix_cl_kernel_binary, /* WINESKIN */
 };
 
 #endif

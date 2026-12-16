@@ -3441,6 +3441,7 @@ enum wined3d_hitch_kind
 extern bool wined3d_hitch_log_on;
 LONGLONG wined3d_hitch_begin(void);
 void wined3d_hitch_end(enum wined3d_hitch_kind kind, LONGLONG start, unsigned int id);
+void wined3d_hitch_end_kernel(LONGLONG start, UINT64 hash, unsigned int size, const char *how);
 void wined3d_hitch_frame(void);
 void wined3d_hitch_op(ULONGLONG ticks, const char *format, ...) __WINE_PRINTF_ATTR(2, 3);
 /* The time-stamp counter: operations are timed by it, a call each takes a few nanoseconds. */

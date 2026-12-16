@@ -6,8 +6,14 @@
  * longer than 40 ms (WINESKIN_HITCH_MS), with the number and time of the shader programs compiled
  * and linked and of the OpenCL kernels built in it, the time the command stream thread waited for
  * the program's commands (the program itself was slow), the time of the buffer swap and the rest (the command
- * stream's own work), the three kinds of its operations that took longest and the longest single one with what it worked on, and a line for
- * each such build of 20 ms or more. With OS X's multithreaded OpenGL engine a program's shaders are compiled when the command
+ * stream's own work), the three kinds of its operations that took longest and the longest single one with what it worked on, a line for
+ * each shader program build of 20 ms or more, and a line for every kernel build: the hash the kernel record
+ * (cl_precompile.h) keeps its source by, so that builds can be compared between runs and with the record, its time
+ * (with the record's reads and writes), and whether it was made from the record's binary, or the record's thread
+ * had built it ahead (and in how long: a build the system's compile service still has takes about half a
+ * millisecond, a cold one tens to hundreds), was building it, or had not reached it, how far that thread had got and
+ * how long it had been building another source, which a build at once waits for in the compile service. With OS X's
+ * multithreaded OpenGL engine a program's shaders are compiled when the command
  * stream next waits for the engine, which is at the latest when it asks whether the program
  * linked, so a program's time is taken from its creation to that answer. The directory is looked
  * for when the device's first frame is presented and every 600 frames after that; nothing is
@@ -165,8 +171,20 @@ void wined3d_hitch_end(enum wined3d_hitch_kind kind, LONGLONG start, unsigned in
 
     hitch_time[kind] += elapsed;
     ++hitch_count[kind];
-    if (kind <= WINED3D_HITCH_KERNEL && elapsed * 1000 >= 20 * hitch_freq)
+    if (kind == WINED3D_HITCH_PROGRAM && elapsed * 1000 >= 20 * hitch_freq)
         hitch_write("  %s %u: %.1f ms", hitch_names[kind], id, elapsed * 1000.0 / hitch_freq);
+}
+
+/* An OpenCL kernel whose source has "size" bytes and the kernel record's hash "hash" was built since "start";
+ * "how" says what the build was. */
+void wined3d_hitch_end_kernel(LONGLONG start, UINT64 hash, unsigned int size, const char *how)
+{
+    LONGLONG elapsed = hitch_now() - start;
+
+    hitch_time[WINED3D_HITCH_KERNEL] += elapsed;
+    ++hitch_count[WINED3D_HITCH_KERNEL];
+    hitch_write("  OpenCL kernel %08x%08x, %u bytes: %.1f ms, %s", (unsigned int)(hash >> 32), (unsigned int)hash,
+            size, elapsed * 1000.0 / hitch_freq, how);
 }
 
 /* The longest operation since the last frame took "ticks" of the time-stamp counter; the text says what it was.

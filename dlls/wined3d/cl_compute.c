@@ -189,12 +189,56 @@ static uint64_t cl_current_group(void)
 
 #include "cl_precompile.h"
 
+/* The hitch log's line for a kernel build (hitch_log.c). */
+static void cl_hitch_kernel(LONGLONG start, const char *source, const struct wined3d_cl_build_params *params)
+{
+    size_t size = strlen(source);
+    char how[256];
+    int len;
+
+    switch (params->ahead)
+    {
+        case WINED3D_CL_AHEAD_RECORDED:
+            len = snprintf(how, sizeof(how), "made from the record's binary");
+            break;
+        case WINED3D_CL_AHEAD_BUILT:
+            len = snprintf(how, sizeof(how), "built ahead in %.1f ms", params->ahead_us / 1000.0);
+            break;
+        case WINED3D_CL_AHEAD_WAITED:
+            if (params->ahead_us)
+                len = snprintf(how, sizeof(how), "waited for while built ahead in %.1f ms", params->ahead_us / 1000.0);
+            else
+                len = snprintf(how, sizeof(how), "waited for while built ahead, then built at once");
+            break;
+        case WINED3D_CL_AHEAD_FAILED:
+            len = snprintf(how, sizeof(how), "built at once: its build ahead failed in %.1f ms",
+                    params->ahead_us / 1000.0);
+            break;
+        case WINED3D_CL_AHEAD_FIRST:
+            len = snprintf(how, sizeof(how), "built at once before it was built ahead");
+            break;
+        default:
+            len = snprintf(how, sizeof(how), "built at once, %s", params->thread_count
+                    ? "not among those built ahead" : "nothing being built ahead");
+            break;
+    }
+    if (params->thread_count && len < sizeof(how))
+        len += snprintf(how + len, sizeof(how) - len, "; ahead %u of %u gone through", params->thread_done,
+                params->thread_count);
+    if (params->thread_busy_us && len < sizeof(how))
+        snprintf(how + len, sizeof(how) - len, ", %.1f ms into building another", params->thread_busy_us / 1000.0);
+    wined3d_hitch_end_kernel(start, cl_record_hash(CL_RECORD_HASH_INIT, source, size), size, how);
+}
+
 bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size, uint64_t *handle)
 {
     struct wined3d_cl_build_params params;
     LONGLONG hitch_start = wined3d_hitch_log_on ? wined3d_hitch_begin() : 0; /* see hitch_log.c */
     LARGE_INTEGER start, end;
+    unsigned char *binary;
+    DWORD binary_size;
     NTSTATUS status;
+    bool ret = false;
 
     memset(&params, 0, sizeof(params));
     params.group = cl_current_group();
@@ -203,43 +247,52 @@ bool wined3d_cl_build_kernel(const char *source, const unsigned int *group_size,
     params.group_size[1] = group_size[1];
     params.group_size[2] = group_size[2];
     QueryPerformanceCounter(&start);
+    binary = cl_record_binary(source, &binary_size);
+    params.binary = (ULONG_PTR)binary;
+    params.binary_size = binary_size;
     status = WINE_UNIX_CALL(unix_cl_build, &params);
     QueryPerformanceCounter(&end);
-    if (hitch_start)
-        wined3d_hitch_end(WINED3D_HITCH_KERNEL, hitch_start, 0);
-    // if ((status = WINE_UNIX_CALL(unix_cl_build, &params)))
     if (status)
     {
         ERR("Failed to build an OpenCL kernel, status %#lx.\n", status);
-        return false;
     }
-    if (params.work_group_size < group_size[0] * group_size[1] * group_size[2])
+    else if (params.work_group_size < group_size[0] * group_size[1] * group_size[2])
     {
         FIXME("Thread group %ux%ux%u exceeds the kernel's work group size %u.\n",
                 group_size[0], group_size[1], group_size[2], params.work_group_size);
         wined3d_cl_release_kernel(params.kernel);
-        return false;
     }
-    *handle = params.kernel;
-    if (TRACE_ON(d3d_perf))
+    else
     {
-        LARGE_INTEGER frequency;
+        *handle = params.kernel;
+        if (TRACE_ON(d3d_perf))
+        {
+            LARGE_INTEGER frequency;
 
-        QueryPerformanceFrequency(&frequency);
-        TRACE_(d3d_perf)("Built an OpenCL kernel of %u bytes in %.2f ms (built ahead: %u).\n",
-                (unsigned int)strlen(source), (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart,
-                params.ahead);
+            QueryPerformanceFrequency(&frequency);
+            TRACE_(d3d_perf)("Built an OpenCL kernel of %u bytes in %.2f ms (built ahead: %u).\n",
+                    (unsigned int)strlen(source), (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart,
+                    params.ahead);
+        }
+        cl_record_built(source, params.ahead, end.QuadPart - start.QuadPart, params.kernel,
+                binary && params.ahead != WINED3D_CL_AHEAD_RECORDED);
+        ret = true;
     }
-    cl_record_built(source, params.ahead, end.QuadPart - start.QuadPart);
-    return true;
+    free(binary);
+    /* with the record's reads and writes */
+    if (hitch_start)
+        cl_hitch_kernel(hitch_start, source, &params);
+    return ret;
 }
 
 void wined3d_cl_release_kernel(uint64_t handle)
 {
     struct wined3d_cl_release_kernel_params params = {.kernel = handle};
 
-    if (handle)
-        WINE_UNIX_CALL(unix_cl_release_kernel, &params);
+    if (!handle)
+        return;
+    cl_record_release(handle);
+    WINE_UNIX_CALL(unix_cl_release_kernel, &params);
 }
 
 void wined3d_cl_finish(void)
@@ -1452,6 +1505,7 @@ static NTSTATUS cl_run_kernel(struct wined3d_context_gl *context_gl, struct wine
     GLenum target;
 
     params->group = (ULONG_PTR)context_gl->c.device;
+    cl_record_poll();
     if (cl_used && params->kernel != cl_counter_ops_kernel(context_gl->c.device))
         cl_emit_counter_ops(context_gl);
     if ((status = WINE_UNIX_CALL(unix_cl_dispatch, params)) != STATUS_OBJECT_NAME_NOT_FOUND)
