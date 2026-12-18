@@ -343,7 +343,7 @@ static BOOL create_gl_objects(WineRemoteGLSurface *remote, CGLContextObj cgl)
 }
 
 /* The size of the read framebuffer's first color attachment. */
-static BOOL read_framebuffer_size(int *width, int *height)
+bool macdrv_read_framebuffer_size(int *width, int *height)
 {
     GLint type = GL_NONE, name = 0, binding = 0, w = 0, h = 0;
 
@@ -409,7 +409,7 @@ void macdrv_remote_gl_present(WineOpenGLContext *context)
 
     /* The frame has the size of the framebuffer it was drawn into, which is the window's size when the
        program started the frame: the window can have another by now. */
-    if (!read_framebuffer_size(&width, &height)) return;
+    if (!macdrv_read_framebuffer_size(&width, &height)) return;
 
     if (remote->surfaceWidth != width || remote->surfaceHeight != height)
         create_surfaces(remote, width, height);

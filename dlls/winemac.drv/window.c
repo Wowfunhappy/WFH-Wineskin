@@ -1275,6 +1275,7 @@ static void macdrv_client_surface_detach(struct client_surface *client)
     TRACE("%s\n", debugstr_client_surface(client));
 
     macdrv_remote_gl_detach(surface); /* WINESKIN */
+    macdrv_opengl_surface_detach(surface); /* WINESKIN */
 
     if (surface->cocoa_view)
     {

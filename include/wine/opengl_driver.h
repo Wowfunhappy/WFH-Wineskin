@@ -315,6 +315,8 @@ struct opengl_driver_funcs
     BOOL (*p_null_surface_create)( int format, struct opengl_drawable **drawable );
     BOOL (*p_cleanup_thread)(void);
     BOOL broken_sharing;
+    /* WINESKIN: whether a new window drawable presents frames that the program draws into a framebuffer surface */
+    BOOL (*p_surface_presents_framebuffer)( struct opengl_drawable *drawable );
 };
 
 #endif /* WINE_UNIX_LIB */

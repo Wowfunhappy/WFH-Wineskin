@@ -126,6 +126,7 @@ extern int topmost_float_inactive;
 extern bool capture_displays_for_fullscreen;
 extern bool full_screen_space; /* WINESKIN */
 extern bool paced_vertical_sync; /* WINESKIN */
+extern bool swap_thread; /* WINESKIN */
 extern bool left_option_is_alt;
 extern bool right_option_is_alt;
 extern bool left_command_is_ctrl;
@@ -642,6 +643,16 @@ extern void macdrv_remote_gl_make_current(WineOpenGLContext *context, WineRemote
 extern void macdrv_remote_gl_present(WineOpenGLContext *context);
 extern bool macdrv_remote_gl_context_attached(WineOpenGLContext *context);
 extern void macdrv_remote_gl_forget(WineOpenGLContext *context);
+extern bool macdrv_read_framebuffer_size(int *width, int *height);
+/* WINESKIN: buffer swaps on a context and thread of their own (cocoa_present_gl.m) */
+struct macdrv_gl_presenter;
+extern struct macdrv_gl_presenter *macdrv_gl_presenter_create(WineContentView *view);
+extern void macdrv_gl_presenter_destroy(struct macdrv_gl_presenter *presenter);
+extern void macdrv_gl_presenter_retain(struct macdrv_gl_presenter *presenter);
+extern void macdrv_gl_presenter_release(struct macdrv_gl_presenter *presenter);
+extern void macdrv_gl_presenter_make_current(WineOpenGLContext *context);
+extern void macdrv_gl_presenter_present(struct macdrv_gl_presenter *presenter, WineOpenGLContext *context,
+                                        CGRect rect, int interval);
 /* WINESKIN: see show_program_gamma() in cocoa_display.m */
 extern void macdrv_set_program_gamma(uint32_t count, const CGGammaValue *red, const CGGammaValue *green,
                                      const CGGammaValue *blue);

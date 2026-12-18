@@ -546,6 +546,18 @@ of frames a second. `HKCU\Software\Wine\Mac Driver\MultithreadedOpenGL` = `n` tu
 that ask OpenGL for something wait for that thread, which is why winemac remembers whether the surface
 backing size is enabled instead of asking at every buffer swap (`backingSizeEnabled`).
 
+A buffer swap with vertical sync is queued on the GPU for the display's next refresh, and the GPU runs
+nothing that the swapping context issues after it until then: a game whose frames take longer than a
+refresh, swapping on the context it draws with, gets every second refresh. winemac swaps a window's buffers
+on a thread with an OpenGL context of its own (`dlls/winemac.drv/cocoa_present_gl.m`): the game draws into
+win32u's framebuffer surface, each frame is copied into an IOSurface, and the thread draws that into the
+window and swaps with the game's swap interval, while the game goes on with its next frame. At most one swap
+waits. At 60 Hz with vertical sync, Nex Machina runs at 45-46 frames a second instead of 32-33 and Sable at
+47 instead of 33-36. It takes about 90 MB of a 32-bit game's address space at 1920x1080.
+`HKCU\Software\Wine\Mac Driver\SwapThread` = `n` turns it off. Windows whose pixel format has multisampling,
+stereo, accumulation or auxiliary buffers, a copying swap or colours of other than 8 bits swap on the
+game's own context.
+
 10.9's OpenGL offers no program binary formats (`GL_NUM_PROGRAM_BINARY_FORMATS` is 0), so linked shader
 programs can't be kept on disk: a shader is compiled the first time each run draws with it.
 

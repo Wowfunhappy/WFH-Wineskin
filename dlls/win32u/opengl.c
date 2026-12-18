@@ -2308,6 +2308,9 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
     if (!drawable)
     {
         struct client_surface *client;
+#ifdef __APPLE__
+        BOOL other_process = FALSE; /* WINESKIN */
+#endif
 
         /* WINESKIN: winemac gives a window's OpenGL surface the window's size in Windows'
          * coordinates, and the window server scales it to the window on screen, so a program in an
@@ -2324,9 +2327,12 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
                 WARN( "Failed to create a drawable for window %p, format %d\n", hwnd, format );
 #ifdef __APPLE__
             /* WINESKIN: see above; a child of another process's window draws into a framebuffer
-               surface, whose frames winemac copies to the other process (winemac's cocoa_remote_gl.m). */
-            else if (is_other_process_window_tree( hwnd ) &&
-                     drawable->funcs != &framebuffer_surface_funcs)
+               surface, whose frames winemac copies to the other process (winemac's cocoa_remote_gl.m); so does
+               a window whose buffers winemac swaps on a thread of their own (its cocoa_present_gl.m). */
+            else if (drawable->funcs != &framebuffer_surface_funcs &&
+                     ((other_process = is_other_process_window_tree( hwnd )) ||
+                      (driver_funcs->p_surface_presents_framebuffer &&
+                       driver_funcs->p_surface_presents_framebuffer( drawable ))))
 #else
             else if (!raw && emulate_modeset && drawable->funcs != &framebuffer_surface_funcs)
 #endif /* WINESKIN */
@@ -2334,6 +2340,9 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
                 struct opengl_drawable *framebuffer = framebuffer_surface_create( format, client, NULL, drawable );
                 opengl_drawable_release( drawable );
                 drawable = framebuffer;
+#ifdef __APPLE__
+                if (other_process) /* WINESKIN */
+#endif
                 ERR( "Using experimental framebuffer OpenGL surface\n" );
             }
 

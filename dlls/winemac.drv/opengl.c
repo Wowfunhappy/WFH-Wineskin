@@ -1190,6 +1190,71 @@ static void macdrv_surface_destroy(struct opengl_drawable *base)
     TRACE("drawable %s\n", debugstr_opengl_drawable(base));
 }
 
+/* WINESKIN: a window's buffers swapped by a presenter (cocoa_present_gl.m). One thread can destroy the window while another
+ * presents to it: the pointer is read and cleared under the mutex, and who presents holds a reference. */
+static pthread_mutex_t presenter_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL drawable_presents_framebuffer(struct opengl_drawable *drawable)
+{
+    struct macdrv_client_surface *surface;
+
+    if (!drawable->client) return FALSE;
+    surface = impl_from_client_surface(drawable->client);
+    return surface->presents_framebuffer && !surface->remote;
+}
+
+/* A reference to the drawable's presenter, which its first swap makes; NULL once the window is gone. */
+static struct macdrv_gl_presenter *drawable_presenter(struct opengl_drawable *drawable)
+{
+    struct macdrv_client_surface *surface = impl_from_client_surface(drawable->client);
+    struct macdrv_gl_presenter *presenter;
+
+    pthread_mutex_lock(&presenter_mutex);
+    if (!surface->presenter && !surface->detached) surface->presenter = macdrv_gl_presenter_create(surface->cocoa_view);
+    if ((presenter = surface->presenter)) macdrv_gl_presenter_retain(presenter);
+    pthread_mutex_unlock(&presenter_mutex);
+    return presenter;
+}
+
+void macdrv_opengl_surface_detach(struct macdrv_client_surface *surface)
+{
+    struct macdrv_gl_presenter *presenter;
+
+    pthread_mutex_lock(&presenter_mutex);
+    presenter = surface->presenter;
+    surface->presenter = NULL;
+    surface->detached = TRUE;
+    pthread_mutex_unlock(&presenter_mutex);
+    macdrv_gl_presenter_destroy(presenter);
+}
+
+/* WINESKIN: whether a presenter swaps a new window drawable's buffers, where one can show what the drawable would: whole
+ * frames of an opaque surface with 8 bits a colour. The program then draws into a framebuffer surface (win32u). Formats
+ * with multisampling, stereo, accumulation or auxiliary buffers or a copying swap draw into the window themselves.
+ * The Mac Driver setting SwapThread=n turns it off; WINESKIN_SWAP_THREAD=0 or 1 in the environment goes before the setting. */
+static BOOL macdrv_surface_presents_framebuffer(struct opengl_drawable *drawable)
+{
+    const pixel_format *pf = &pixel_formats[drawable->format - 1];
+    const struct color_mode *mode = &color_modes[pf->color_mode];
+    struct macdrv_client_surface *surface;
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *env = getenv("WINESKIN_SWAP_THREAD");
+        enabled = env && *env ? atoi(env) : swap_thread;
+    }
+    if (!enabled || !drawable->client || gl_surface_mode != GL_SURFACE_IN_FRONT_OPAQUE) return FALSE;
+    if (!pf->double_buffer || pf->backing_store || pf->stereo || pf->sample_buffers || pf->accum_mode || pf->aux_buffers)
+        return FALSE;
+    if (mode->is_float || mode->red_bits != 8) return FALSE;
+
+    surface = impl_from_client_surface(drawable->client);
+    if (surface->remote || !surface->cocoa_view) return FALSE;
+    TRACE("%s\n", debugstr_opengl_drawable(drawable));
+    return surface->presents_framebuffer = TRUE;
+}
+
 static void macdrv_context_select_drawable(struct macdrv_context *context, struct opengl_drawable *drawable)
 {
     GLint enabled;
@@ -1207,6 +1272,11 @@ static void macdrv_context_select_drawable(struct macdrv_context *context, struc
             return;
         }
         macdrv_remote_gl_forget(context->context); /* WINESKIN */
+        if (surface->presents_framebuffer) /* WINESKIN: see cocoa_present_gl.m */
+        {
+            macdrv_gl_presenter_make_current(context->context);
+            return;
+        }
         macdrv_make_context_current(context->context, surface->cocoa_view, cgrect_from_rect(rect));
         return;
     }
@@ -1736,6 +1806,22 @@ static void macdrv_glCopyPixels(GLint x, GLint y, GLsizei width, GLsizei height,
     if (draw != read) macdrv_context_select_drawable(context, draw);
 }
 
+/* WINESKIN: swaps the drawable's buffers, on the context or through the drawable's presenter. */
+static void present_drawable(struct macdrv_context *context, struct opengl_drawable *drawable)
+{
+    struct macdrv_gl_presenter *presenter;
+
+    if (!drawable_presents_framebuffer(drawable))
+    {
+        macdrv_flush_opengl_context(context->context);
+        return;
+    }
+    if (!(presenter = drawable_presenter(drawable))) return;
+    macdrv_gl_presenter_present(presenter, context->context, cgrect_from_rect(drawable->client->virtual_rect),
+                                allow_vsync ? abs(drawable->interval) : 0);
+    macdrv_gl_presenter_release(presenter);
+}
+
 static void macdrv_surface_flush(struct opengl_drawable *base, UINT flags)
 {
     struct macdrv_context *context = macdrv_context_from_opengl_context(NtCurrentTeb()->glReserved2);
@@ -1743,11 +1829,11 @@ static void macdrv_surface_flush(struct opengl_drawable *base, UINT flags)
     TRACE("%s flags %#x\n", debugstr_opengl_drawable(base), flags);
 
     if (!context) return;
-    if (flags & GL_FLUSH_INTERVAL) set_swap_interval(context, base->interval);
+    if ((flags & GL_FLUSH_INTERVAL) && !drawable_presents_framebuffer(base)) set_swap_interval(context, base->interval); /* WINESKIN: presenter */
     if (flags & GL_FLUSH_UPDATED) macdrv_context_select_drawable(context, base);
     if (flags & GL_FLUSH_PRESENT)
     {
-        macdrv_flush_opengl_context(context->context);
+        present_drawable(context, base); /* WINESKIN */
         client_surface_present(base->client);
     }
 }
@@ -3501,7 +3587,7 @@ static BOOL macdrv_surface_swap(struct opengl_drawable *base)
     if (context)
     {
         macdrv_context_select_drawable(context, base);
-        macdrv_flush_opengl_context(context->context);
+        present_drawable(context, base); /* WINESKIN */
     }
     client_surface_present(base->client);
     return TRUE;
@@ -3530,6 +3616,7 @@ static const struct opengl_driver_funcs macdrv_driver_funcs =
     .p_pbuffer_create = macdrv_pbuffer_create,
     .p_cleanup_thread = macdrv_cleanup_thread,
     .broken_sharing = TRUE,
+    .p_surface_presents_framebuffer = macdrv_surface_presents_framebuffer, /* WINESKIN */
 };
 
 static const struct opengl_drawable_funcs macdrv_surface_funcs =

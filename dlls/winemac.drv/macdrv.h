@@ -265,6 +265,10 @@ struct macdrv_client_surface
     WineMetalSwapChain_id   metal_swapchain;
     WineRemoteGLSurface    *remote;            /* WINESKIN: see remote_gl.c */
     HWND                    remote_toplevel;   /* WINESKIN */
+    /* WINESKIN: see drawable_presenter() in opengl.c */
+    bool                    presents_framebuffer; /* a presenter swaps its buffers; the program's contexts stay out of the view */
+    bool                    detached;          /* gets no presenter any more */
+    struct macdrv_gl_presenter *presenter;     /* made for the first swap; under a mutex of opengl.c */
     HWND                    drawn_toplevel;    /* WINESKIN: the top-level window it last drew into, see macdrv_client_surface_update() */
 };
 
@@ -273,6 +277,7 @@ extern bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_s
 extern void macdrv_remote_gl_update(struct macdrv_client_surface *surface); /* WINESKIN */
 extern void macdrv_remote_gl_detach(struct macdrv_client_surface *surface); /* WINESKIN */
 extern void macdrv_opengl_surface_moved(struct client_surface *client); /* WINESKIN */
+extern void macdrv_opengl_surface_detach(struct macdrv_client_surface *surface); /* WINESKIN */
 
 extern struct macdrv_win_data *get_win_data(HWND hwnd);
 extern struct macdrv_win_data *try_get_win_data(HWND hwnd); /* WINESKIN */
