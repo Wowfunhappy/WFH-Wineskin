@@ -407,7 +407,15 @@ WineOpenGLContext *macdrv_create_opengl_context(void* cglctx)
 {
 @autoreleasepool
 {
-    return [[WineOpenGLContext alloc] initWithCGLContextObj:cglctx];
+    WineOpenGLContext *context = [[WineOpenGLContext alloc] initWithCGLContextObj:cglctx];
+
+    /* WINESKIN: 10.9's NVIDIA driver resolves a multisample framebuffer with glBlitFramebuffer() to one sample of each
+       pixel instead of their average in a context that never had a drawable, unless the last thing it drew was
+       multisampled (~/WineskinTests/swap3/msdrawable3.m). A context can work without one: its window's frames are
+       shown by a presenter (cocoa_present_gl.m), or the window isn't on screen yet. One that had a drawable before its
+       first use resolves as it should from then on. */
+    [context clearDrawableLeavingSurfaceOnScreen];
+    return context;
 }
 }
 
