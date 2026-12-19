@@ -122,6 +122,7 @@ void gl_vk_device_cleanup(struct gl_vk_device *device)
     {
         unsigned int j;
         if (device->push_constant_buffers[i]) wined3d_buffer_decref(device->push_constant_buffers[i]);
+        if (device->draw_parameter_buffers[i]) wined3d_buffer_decref(device->draw_parameter_buffers[i]);
         for (j = 0; j < ARRAY_SIZE(device->uniform_buffers[i]); ++j)
             if (device->uniform_buffers[i][j].buffer) wined3d_buffer_decref(device->uniform_buffers[i][j].buffer);
     }

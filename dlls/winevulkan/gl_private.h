@@ -99,6 +99,10 @@ struct gl_vk_device
         LONGLONG submit_ticks, present_ticks, last_report;
     } perf;
     struct wined3d_buffer *push_constant_buffers[GL_VK_STAGE_COUNT]; /* gl_draw.c */
+    /* For each stage: (first vertex, first instance, draw index, 0), (group counts of a dispatch, 0), which Vulkan's
+     * VertexIndex, InstanceIndex, DrawIndex and NumWorkgroups are made from, and what the buffer holds. */
+    struct wined3d_buffer *draw_parameter_buffers[GL_VK_STAGE_COUNT];
+    uint32_t draw_parameters[GL_VK_STAGE_COUNT][8];
     /* A constant buffer for each constant buffer slot of each stage: a uniform buffer descriptor's range is copied
      * into it when it is bound (wined3d reads a constant buffer whole). */
     struct { struct wined3d_buffer *buffer; unsigned int size; } uniform_buffers[GL_VK_STAGE_COUNT][14];
@@ -272,6 +276,7 @@ struct gl_vk_pipeline_stage
     struct gl_vk_slot_binding *bindings;
     uint32_t binding_count;
     uint32_t push_constant_slot; /* a constant buffer slot, or ~0u */
+    uint32_t draw_parameter_slot; /* the constant buffer slot of the draw's or dispatch's parameters, or ~0u */
     uint32_t cb_size[14]; /* the bytes the shader declares for each constant buffer slot */
 };
 
@@ -326,6 +331,7 @@ struct gl_vk_bind_state
     BOOL has_depth_bounds, depth_bounds_dirty;
     float depth_bias[3]; /* constant, clamp, slope */
     BOOL has_depth_bias, depth_bias_dirty;
+    UINT64 bound_stamp; /* the device's write stamp when the descriptors were last bound */
     unsigned char push_constants[256];
     BOOL pipeline_dirty, bindings_dirty, vertex_dirty, index_dirty, viewport_dirty, scissor_dirty, blend_dirty, stencil_dirty, push_dirty;
 };
