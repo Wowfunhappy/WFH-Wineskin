@@ -5031,6 +5031,28 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CheckFormatSupport(ID3D11Device5 *
             && format <= DXGI_FORMAT_BC7_UNORM_SRGB)
         *format_support = 0;
 
+    /* WINESKIN: the formats a swapchain's buffers can have are displayable (dxgi's swapchains take these), and those
+     * with an sRGB counterpart can be viewed as it. */
+    if (*format_support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)
+    {
+        switch (format)
+        {
+            case DXGI_FORMAT_R8G8B8A8_UNORM:
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8A8_UNORM:
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                *format_support |= D3D11_FORMAT_SUPPORT_DISPLAY | D3D11_FORMAT_SUPPORT_BACK_BUFFER_CAST;
+                break;
+            case DXGI_FORMAT_R10G10B10A2_UNORM:
+            case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                if (feature_level >= D3D_FEATURE_LEVEL_10_0)
+                    *format_support |= D3D11_FORMAT_SUPPORT_DISPLAY;
+                break;
+            default:
+                break;
+        }
+    }
+
     if (*format_support & (D3D11_FORMAT_SUPPORT_TEXTURE1D
             | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D))
     {
