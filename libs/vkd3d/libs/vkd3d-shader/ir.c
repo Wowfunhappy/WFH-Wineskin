@@ -15708,7 +15708,9 @@ static void vsir_validate_phi(struct validation_context *ctx, const struct vkd3d
                     "Invalid value register for incoming %u of type %#x in PHI instruction, "
                     "expected SSA, IMMCONST or IMMCONST64.", i, instruction->src[value_idx].reg.type);
 
-        if (instruction->src[value_idx].reg.dimension != VSIR_DIMENSION_SCALAR)
+        /* WINESKIN: the phis of a SPIR-V program join vectors too. */
+        if (instruction->src[value_idx].reg.dimension != VSIR_DIMENSION_SCALAR
+                && instruction->src[value_idx].reg.dimension != VSIR_DIMENSION_VEC4)
             validator_error(ctx, VKD3D_SHADER_ERROR_VSIR_INVALID_DIMENSION,
                     "Invalid value dimension %#x for incoming %u in PHI instruction, expected scalar.",
                     instruction->src[value_idx].reg.dimension, i);
@@ -15727,7 +15729,8 @@ static void vsir_validate_phi(struct validation_context *ctx, const struct vkd3d
                 "Invalid destination of type %#x in PHI instruction, expected SSA.",
                 instruction->dst[0].reg.type);
 
-    if (instruction->dst[0].reg.dimension != VSIR_DIMENSION_SCALAR)
+    if (instruction->dst[0].reg.dimension != VSIR_DIMENSION_SCALAR
+            && instruction->dst[0].reg.dimension != VSIR_DIMENSION_VEC4)
         validator_error(ctx, VKD3D_SHADER_ERROR_VSIR_INVALID_DIMENSION,
                 "Invalid destination dimension %#x in PHI instruction, expected scalar.",
                 instruction->dst[0].reg.dimension);
@@ -16733,7 +16736,7 @@ static enum vkd3d_result vsir_program_dce(struct vsir_program *program,
     unsigned int i;
 
     if ((ret = track_liveness(program, &tracker,
-            ctx->compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)))
+            vkd3d_shader_source_type_is_sm6(ctx->compile_info->source_type))))
         return ret;
 
     for (ins = vsir_program_iterator_head(&it), i = 0; ins; ins = vsir_program_iterator_next(&it), ++i)
@@ -18623,7 +18626,7 @@ enum vkd3d_result vsir_program_optimize(struct vsir_program *program, uint64_t c
     vsir_transformation_context_init(&ctx, program, config_flags, compile_info, message_context);
     vsir_optimize(&ctx);
     /* WINESKIN: other sources come from compilers that made their code for the target. */
-    if (compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)
+    if (vkd3d_shader_source_type_is_sm6(compile_info->source_type))
     {
         vsir_transform(&ctx, vsir_program_join_vectors);
         if (ctx.progress)
@@ -18646,7 +18649,7 @@ static enum vkd3d_result vsir_allocate_temp_registers_transform(struct vsir_prog
 
     /* WINESKIN: DXIL programs, whose values carry their kind (the program says shader model 5 by now). */
     if ((ret = vsir_allocate_temp_registers(program, ctx->message_context,
-            ctx->compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)) < 0)
+            vkd3d_shader_source_type_is_sm6(ctx->compile_info->source_type))) < 0)
         return ret;
     if (ctx->compile_info->target_type == VKD3D_SHADER_TARGET_DXBC_TPF)
         ret = vsir_update_dcl_temps(program, ctx->message_context);
@@ -19433,8 +19436,12 @@ enum vkd3d_result vsir_program_remap_descriptors_for_sm5(struct vsir_program *pr
                     || (b->binding.count != ~0u && first + count > b->register_index + b->binding.count)
                     || (b->shader_visibility != VKD3D_SHADER_VISIBILITY_ALL && b->shader_visibility != visibility))
                 continue;
-            binding = b;
-            break;
+            /* The bindings of a SPIR-V module may overlap: an array of descriptors at binding 1 has the
+             * registers of bindings 2 and up as well. The binding that starts at the range is its own. */
+            if (!binding || b->register_index == first)
+                binding = b;
+            if (b->register_index == first || compile_info->source_type != VKD3D_SHADER_SOURCE_SPIRV)
+                break;
         }
         if (bound && !binding)
         {

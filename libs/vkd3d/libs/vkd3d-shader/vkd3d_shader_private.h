@@ -299,6 +299,11 @@ enum vkd3d_shader_error
     VKD3D_SHADER_ERROR_FX_INVALID_DATA                  = 11002,
     VKD3D_SHADER_ERROR_FX_INVALID_SIZE                  = 11003,
     VKD3D_SHADER_ERROR_FX_OUT_OF_MEMORY                 = 11004,
+
+    VKD3D_SHADER_ERROR_SPVS_OUT_OF_MEMORY               = 12000,
+    VKD3D_SHADER_ERROR_SPVS_INVALID_MODULE              = 12001,
+    VKD3D_SHADER_ERROR_SPVS_NOT_IMPLEMENTED             = 12002,
+    VKD3D_SHADER_ERROR_SPVS_UNSUPPORTED                 = 12003,
 };
 
 static inline enum vkd3d_result vkd3d_result_from_shader_error(enum vkd3d_shader_error e)
@@ -2020,6 +2025,14 @@ int d3dbc_parse(const struct vkd3d_shader_compile_info *compile_info, uint64_t c
         struct vkd3d_shader_message_context *message_context, struct vsir_program *program);
 int dxil_parse(const struct vkd3d_shader_compile_info *compile_info, uint64_t config_flags,
         struct vkd3d_shader_message_context *message_context, struct vsir_program *program);
+int spirv_source_parse(const struct vkd3d_shader_compile_info *compile_info, uint64_t config_flags,
+        struct vkd3d_shader_message_context *message_context, struct vsir_program *program);
+
+/* WINESKIN: the sources whose parsers make a program at VSIR_NORMALISED_SM6 in blocks. */
+static inline bool vkd3d_shader_source_type_is_sm6(enum vkd3d_shader_source_type type)
+{
+    return type == VKD3D_SHADER_SOURCE_DXBC_DXIL || type == VKD3D_SHADER_SOURCE_SPIRV;
+}
 int tpf_parse(const struct vkd3d_shader_compile_info *compile_info, uint64_t config_flags,
         struct vkd3d_shader_message_context *message_context, struct vsir_program *program);
 int fx_parse(const struct vkd3d_shader_compile_info *compile_info,

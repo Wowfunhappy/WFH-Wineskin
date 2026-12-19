@@ -143,6 +143,8 @@ enum vkd3d_shader_structure_type
     VKD3D_SHADER_STRUCTURE_TYPE_DESCRIPTOR_INDEX_INFO,
     /** The structure is a vkd3d_shader_system_value_offset_info structure. WINESKIN. */
     VKD3D_SHADER_STRUCTURE_TYPE_SYSTEM_VALUE_OFFSET_INFO,
+    /** The structure is a vkd3d_shader_spirv_source_info structure. WINESKIN. */
+    VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_SOURCE_INFO,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_STRUCTURE_TYPE),
 };
@@ -1607,6 +1609,11 @@ enum vkd3d_shader_source_type
      * target profile. \since 1.17
      */
     VKD3D_SHADER_SOURCE_TX,
+    /**
+     * WINESKIN: A SPIR-V module for Vulkan, as a program gives it to
+     * vkCreateShaderModule(). See struct vkd3d_shader_spirv_source_info.
+     */
+    VKD3D_SHADER_SOURCE_SPIRV,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_SOURCE_TYPE),
 };
@@ -2690,6 +2697,107 @@ struct vkd3d_shader_system_value_offset_info
 
     /** The constant buffer register of the target, which no binding or slot uses. */
     unsigned int constant_buffer;
+};
+
+/** WINESKIN: The value of a specialization constant of a SPIR-V module. */
+struct vkd3d_shader_spirv_specialization_constant
+{
+    /** The SpecId decoration of the constant. */
+    uint32_t id;
+    /** The bits of the value; a boolean is true when they are not zero. */
+    uint32_t value;
+};
+
+/** WINESKIN: Flags of struct vkd3d_shader_spirv_source_info. */
+enum vkd3d_shader_spirv_source_flags
+{
+    /**
+     * The stage is the last one before rasterization: the y component of the
+     * position it writes is negated, from Vulkan's clip space, where y points
+     * down, to Direct3D's.
+     */
+    VKD3D_SHADER_SPIRV_SOURCE_FLIP_Y = 0x00000001,
+    /**
+     * The first vector of the constant buffer \a draw_parameter_register of
+     * register space \a draw_parameter_space holds the parameters of the draw:
+     * the first vertex (the vertex offset of an indexed draw), the first
+     * instance and the number of the draw in a multi-draw. The VertexIndex and
+     * InstanceIndex built-ins are SV_VertexID and SV_InstanceID plus the first
+     * two, BaseVertex, BaseInstance and DrawIndex are the three. For a compute
+     * shader the second vector holds the number of workgroups of the dispatch
+     * in each dimension, the NumWorkgroups built-in. Without this flag
+     * VertexIndex and InstanceIndex are SV_VertexID and SV_InstanceID, and a
+     * module that reads one of the others is refused.
+     */
+    VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS = 0x00000002,
+
+    VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_SPIRV_SOURCE_FLAGS),
+};
+
+/**
+ * WINESKIN: A chained structure for the source VKD3D_SHADER_SOURCE_SPIRV.
+ *
+ * Without it the module's first entry point is compiled, specialization
+ * constants have their default values, and positions are not changed.
+ *
+ * A descriptor of the module with DescriptorSet s and Binding b is the
+ * register b of register space s of struct vkd3d_shader_interface_info; an
+ * array of n descriptors is the registers b to b + n - 1, and its
+ * vkd3d_shader_resource_binding has register_index b and binding.count n.
+ * A uniform block is a constant buffer, a storage block that the module only
+ * reads a raw shader resource view, another storage block a raw unordered
+ * access view, a sampled image or a uniform texel buffer a shader resource
+ * view, a storage image or a storage texel buffer an unordered access view, a
+ * sampler a sampler, and a combined image sampler a shader resource view and a
+ * sampler with the same register. The push constant block is the constant
+ * buffer \a push_constant_register of register space \a push_constant_space.
+ *
+ * A user-defined input or output with Location l is the signature element
+ * with the semantic name "LOCATION" and the semantic index l.
+ *
+ * This structure extends vkd3d_shader_compile_info.
+ */
+struct vkd3d_shader_spirv_source_info
+{
+    /** Must be set to VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_SOURCE_INFO. */
+    enum vkd3d_shader_structure_type type;
+    /** Optional pointer to a structure containing further parameters. */
+    const void *next;
+
+    /** The name of the entry point; NULL for the first of the module. */
+    const char *entry_point;
+    /**
+     * The stage of the entry point; VKD3D_SHADER_VISIBILITY_ALL for any.
+     * Two entry points of one module may have one name in different stages.
+     */
+    enum vkd3d_shader_visibility stage;
+    /** The values of specialization constants. */
+    const struct vkd3d_shader_spirv_specialization_constant *specialization_constants;
+    unsigned int specialization_constant_count;
+    /** A combination of zero or more elements of enum vkd3d_shader_spirv_source_flags. */
+    unsigned int flags;
+    /** The register space and register of the push constant block. */
+    unsigned int push_constant_space;
+    unsigned int push_constant_register;
+    /** See VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS. */
+    unsigned int draw_parameter_space;
+    unsigned int draw_parameter_register;
+    /**
+     * Tessellation shaders: the number of control points of the input patch,
+     * the pipeline's patchControlPoints. 0 takes the size of the module's
+     * input arrays.
+     */
+    unsigned int patch_control_points;
+    /**
+     * A tessellation control shader: the domain (1 isolines, 2 triangles,
+     * 3 quads), the spacing and the primitives that the pipeline's
+     * tessellation evaluation shader declares with its execution modes, which
+     * a hull shader declares itself. 0 takes the module's own execution
+     * modes.
+     */
+    unsigned int tessellator_domain;
+    enum vkd3d_shader_tessellator_partitioning tessellator_partitioning;
+    enum vkd3d_shader_tessellator_output_primitive tessellator_output_primitive;
 };
 
 /**

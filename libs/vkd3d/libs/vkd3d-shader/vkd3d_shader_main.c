@@ -678,6 +678,8 @@ static const char *shader_get_source_type_suffix(enum vkd3d_shader_source_type t
             return "d3dbc";
         case VKD3D_SHADER_SOURCE_DXBC_DXIL:
             return "dxil";
+        case VKD3D_SHADER_SOURCE_SPIRV:
+            return "spv";
         default:
             FIXME("Unhandled source type %#x.\n", type);
             return "bin";
@@ -908,6 +910,10 @@ static enum vkd3d_result vsir_parse(const struct vkd3d_shader_compile_info *comp
 
         case VKD3D_SHADER_SOURCE_DXBC_DXIL:
             ret = dxil_parse(compile_info, config_flags, message_context, program);
+            break;
+
+        case VKD3D_SHADER_SOURCE_SPIRV:
+            ret = spirv_source_parse(compile_info, config_flags, message_context, program);
             break;
 
         default:
@@ -1833,7 +1839,7 @@ static int vsir_program_scan_index_info(struct vsir_program *program,
     int ret = VKD3D_ERROR_INVALID_ARGUMENT;
 
     if (compile_info->source_type != VKD3D_SHADER_SOURCE_DXBC_TPF
-            && compile_info->source_type != VKD3D_SHADER_SOURCE_DXBC_DXIL)
+            && !vkd3d_shader_source_type_is_sm6(compile_info->source_type))
         return VKD3D_OK;
     if ((descriptor_info = vkd3d_find_struct(compile_info->next, SCAN_DESCRIPTOR_INFO)))
         ret = vsir_program_scan_descriptor_indices(program, descriptor_info, info);
@@ -1971,14 +1977,14 @@ int vsir_program_compile(struct vsir_program *program, const struct vkd3d_shader
              * into the 5.0 form (vsir_program_lower_sm6_for_sm5()). Before both, the descriptors that the
              * descriptor index info has slots for get ranges of their own. */
             if ((compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_TPF
-                    || compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)
+                    || vkd3d_shader_source_type_is_sm6(compile_info->source_type))
                     && (ret = vsir_program_resolve_descriptor_indices(program, compile_info, message_context)) < 0)
                 return ret;
-            if (compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL
+            if (vkd3d_shader_source_type_is_sm6(compile_info->source_type)
                     && (ret = vsir_program_lower_sm6_for_sm5(program, config_flags, compile_info, message_context)) < 0)
                 return ret;
             if ((compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_TPF
-                    || compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)
+                    || vkd3d_shader_source_type_is_sm6(compile_info->source_type))
                     && (ret = vsir_program_remap_descriptors_for_sm5(program, compile_info, message_context)) < 0)
                 return ret;
             if ((ret = vsir_program_scan(program, &scan_info, message_context, true)) < 0)
@@ -2287,6 +2293,7 @@ const enum vkd3d_shader_source_type *vkd3d_shader_get_supported_source_types(uns
         VKD3D_SHADER_SOURCE_HLSL,
         VKD3D_SHADER_SOURCE_D3D_BYTECODE,
         VKD3D_SHADER_SOURCE_DXBC_DXIL,
+        VKD3D_SHADER_SOURCE_SPIRV,
         VKD3D_SHADER_SOURCE_FX,
         VKD3D_SHADER_SOURCE_TX,
     };
@@ -2356,6 +2363,12 @@ const enum vkd3d_shader_target_type *vkd3d_shader_get_supported_target_types(
 #endif
     };
 
+    static const enum vkd3d_shader_target_type spirv_types[] =
+    {
+        VKD3D_SHADER_TARGET_DXBC_TPF,
+        VKD3D_SHADER_TARGET_D3D_ASM,
+    };
+
     static const enum vkd3d_shader_target_type fx_types[] =
     {
         VKD3D_SHADER_TARGET_D3D_ASM,
@@ -2385,6 +2398,10 @@ const enum vkd3d_shader_target_type *vkd3d_shader_get_supported_target_types(
         case VKD3D_SHADER_SOURCE_DXBC_DXIL:
             *count = ARRAY_SIZE(dxbc_dxil_types);
             return dxbc_dxil_types;
+
+        case VKD3D_SHADER_SOURCE_SPIRV:
+            *count = ARRAY_SIZE(spirv_types);
+            return spirv_types;
 
         case VKD3D_SHADER_SOURCE_FX:
             *count = ARRAY_SIZE(fx_types);
