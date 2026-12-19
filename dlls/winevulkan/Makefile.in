@@ -1,12 +1,22 @@
 MODULE    = winevulkan.dll
 UNIXLIB   = winevulkan.so
 IMPORTLIB = winevulkan
-IMPORTS   = advapi32
+IMPORTS   = wined3d user32 advapi32
+EXTRAINCL = $(VKD3D_PE_CFLAGS)
 UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
 
 VER_FILEDESCRIPTION_STR = "Wine Vulkan ICD"
 
 SOURCES = \
+	gl_cmd.c \
+	gl_device.c \
+	gl_draw.c \
+	gl_format.c \
+	gl_main.c \
+	gl_objects.c \
+	gl_pass.c \
+	gl_pipeline.c \
+	gl_thunks.c \
 	loader.c \
 	loader_thunks.c \
 	vulkan.c \

@@ -21,6 +21,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 VkResult WINAPI vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *pAcquireInfo, uint32_t *pImageIndex)
 {
     struct vkAcquireNextImage2KHR_params params;
+    if (gl_vk_active) return gl_vkAcquireNextImage2KHR(device, pAcquireInfo, pImageIndex);
     params.device = device;
     params.pAcquireInfo = pAcquireInfo;
     params.pImageIndex = pImageIndex;
@@ -31,6 +32,7 @@ VkResult WINAPI vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImage
 VkResult WINAPI vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex)
 {
     struct vkAcquireNextImageKHR_params params;
+    if (gl_vk_active) return gl_vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
     params.device = device;
     params.swapchain = swapchain;
     params.timeout = timeout;
@@ -44,6 +46,7 @@ VkResult WINAPI vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
 VkResult WINAPI vkAcquirePerformanceConfigurationINTEL(VkDevice device, const VkPerformanceConfigurationAcquireInfoINTEL *pAcquireInfo, VkPerformanceConfigurationINTEL *pConfiguration)
 {
     struct vkAcquirePerformanceConfigurationINTEL_params params;
+    if (gl_vk_active) return gl_vkAcquirePerformanceConfigurationINTEL(device, pAcquireInfo, pConfiguration);
     params.device = device;
     params.pAcquireInfo = pAcquireInfo;
     params.pConfiguration = pConfiguration;
@@ -54,6 +57,7 @@ VkResult WINAPI vkAcquirePerformanceConfigurationINTEL(VkDevice device, const Vk
 VkResult WINAPI vkAcquireProfilingLockKHR(VkDevice device, const VkAcquireProfilingLockInfoKHR *pInfo)
 {
     struct vkAcquireProfilingLockKHR_params params;
+    if (gl_vk_active) return gl_vkAcquireProfilingLockKHR(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkAcquireProfilingLockKHR, &params);
@@ -63,6 +67,7 @@ VkResult WINAPI vkAcquireProfilingLockKHR(VkDevice device, const VkAcquireProfil
 VkResult WINAPI vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *pAllocateInfo, VkDescriptorSet *pDescriptorSets)
 {
     struct vkAllocateDescriptorSets_params params;
+    if (gl_vk_active) return gl_vkAllocateDescriptorSets(device, pAllocateInfo, pDescriptorSets);
     params.device = device;
     params.pAllocateInfo = pAllocateInfo;
     params.pDescriptorSets = pDescriptorSets;
@@ -73,6 +78,7 @@ VkResult WINAPI vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetA
 VkResult WINAPI vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo, const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory)
 {
     struct vkAllocateMemory_params params;
+    if (gl_vk_active) return gl_vkAllocateMemory(device, pAllocateInfo, pAllocator, pMemory);
     params.device = device;
     params.pAllocateInfo = pAllocateInfo;
     params.pAllocator = pAllocator;
@@ -84,6 +90,7 @@ VkResult WINAPI vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pA
 void WINAPI vkAntiLagUpdateAMD(VkDevice device, const VkAntiLagDataAMD *pData)
 {
     struct vkAntiLagUpdateAMD_params params;
+    if (gl_vk_active) { gl_vkAntiLagUpdateAMD(device, pData); return; }
     params.device = device;
     params.pData = pData;
     UNIX_CALL_CHECKED(vkAntiLagUpdateAMD, &params);
@@ -92,6 +99,7 @@ void WINAPI vkAntiLagUpdateAMD(VkDevice device, const VkAntiLagDataAMD *pData)
 VkResult WINAPI vkBeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo *pBeginInfo)
 {
     struct vkBeginCommandBuffer_params params;
+    if (gl_vk_active) return gl_vkBeginCommandBuffer(commandBuffer, pBeginInfo);
     params.commandBuffer = commandBuffer;
     params.pBeginInfo = pBeginInfo;
     UNIX_CALL_CHECKED(vkBeginCommandBuffer, &params);
@@ -101,6 +109,7 @@ VkResult WINAPI vkBeginCommandBuffer(VkCommandBuffer commandBuffer, const VkComm
 VkResult WINAPI vkBindAccelerationStructureMemoryNV(VkDevice device, uint32_t bindInfoCount, const VkBindAccelerationStructureMemoryInfoNV *pBindInfos)
 {
     struct vkBindAccelerationStructureMemoryNV_params params;
+    if (gl_vk_active) return gl_vkBindAccelerationStructureMemoryNV(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -111,6 +120,7 @@ VkResult WINAPI vkBindAccelerationStructureMemoryNV(VkDevice device, uint32_t bi
 VkResult WINAPI vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset)
 {
     struct vkBindBufferMemory_params params;
+    if (gl_vk_active) return gl_vkBindBufferMemory(device, buffer, memory, memoryOffset);
     params.device = device;
     params.buffer = buffer;
     params.memory = memory;
@@ -122,6 +132,7 @@ VkResult WINAPI vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMem
 VkResult WINAPI vkBindBufferMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindBufferMemoryInfo *pBindInfos)
 {
     struct vkBindBufferMemory2_params params;
+    if (gl_vk_active) return gl_vkBindBufferMemory2(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -132,6 +143,7 @@ VkResult WINAPI vkBindBufferMemory2(VkDevice device, uint32_t bindInfoCount, con
 VkResult WINAPI vkBindBufferMemory2KHR(VkDevice device, uint32_t bindInfoCount, const VkBindBufferMemoryInfo *pBindInfos)
 {
     struct vkBindBufferMemory2KHR_params params;
+    if (gl_vk_active) return gl_vkBindBufferMemory2KHR(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -142,6 +154,7 @@ VkResult WINAPI vkBindBufferMemory2KHR(VkDevice device, uint32_t bindInfoCount, 
 VkResult WINAPI vkBindDataGraphPipelineSessionMemoryARM(VkDevice device, uint32_t bindInfoCount, const VkBindDataGraphPipelineSessionMemoryInfoARM *pBindInfos)
 {
     struct vkBindDataGraphPipelineSessionMemoryARM_params params;
+    if (gl_vk_active) return gl_vkBindDataGraphPipelineSessionMemoryARM(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -152,6 +165,7 @@ VkResult WINAPI vkBindDataGraphPipelineSessionMemoryARM(VkDevice device, uint32_
 VkResult WINAPI vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset)
 {
     struct vkBindImageMemory_params params;
+    if (gl_vk_active) return gl_vkBindImageMemory(device, image, memory, memoryOffset);
     params.device = device;
     params.image = image;
     params.memory = memory;
@@ -163,6 +177,7 @@ VkResult WINAPI vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory
 VkResult WINAPI vkBindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
 {
     struct vkBindImageMemory2_params params;
+    if (gl_vk_active) return gl_vkBindImageMemory2(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -173,6 +188,7 @@ VkResult WINAPI vkBindImageMemory2(VkDevice device, uint32_t bindInfoCount, cons
 VkResult WINAPI vkBindImageMemory2KHR(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
 {
     struct vkBindImageMemory2KHR_params params;
+    if (gl_vk_active) return gl_vkBindImageMemory2KHR(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -183,6 +199,7 @@ VkResult WINAPI vkBindImageMemory2KHR(VkDevice device, uint32_t bindInfoCount, c
 VkResult WINAPI vkBindOpticalFlowSessionImageNV(VkDevice device, VkOpticalFlowSessionNV session, VkOpticalFlowSessionBindingPointNV bindingPoint, VkImageView view, VkImageLayout layout)
 {
     struct vkBindOpticalFlowSessionImageNV_params params;
+    if (gl_vk_active) return gl_vkBindOpticalFlowSessionImageNV(device, session, bindingPoint, view, layout);
     params.device = device;
     params.session = session;
     params.bindingPoint = bindingPoint;
@@ -195,6 +212,7 @@ VkResult WINAPI vkBindOpticalFlowSessionImageNV(VkDevice device, VkOpticalFlowSe
 VkResult WINAPI vkBindTensorMemoryARM(VkDevice device, uint32_t bindInfoCount, const VkBindTensorMemoryInfoARM *pBindInfos)
 {
     struct vkBindTensorMemoryARM_params params;
+    if (gl_vk_active) return gl_vkBindTensorMemoryARM(device, bindInfoCount, pBindInfos);
     params.device = device;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfos = pBindInfos;
@@ -205,6 +223,7 @@ VkResult WINAPI vkBindTensorMemoryARM(VkDevice device, uint32_t bindInfoCount, c
 VkResult WINAPI vkBindVideoSessionMemoryKHR(VkDevice device, VkVideoSessionKHR videoSession, uint32_t bindSessionMemoryInfoCount, const VkBindVideoSessionMemoryInfoKHR *pBindSessionMemoryInfos)
 {
     struct vkBindVideoSessionMemoryKHR_params params;
+    if (gl_vk_active) return gl_vkBindVideoSessionMemoryKHR(device, videoSession, bindSessionMemoryInfoCount, pBindSessionMemoryInfos);
     params.device = device;
     params.videoSession = videoSession;
     params.bindSessionMemoryInfoCount = bindSessionMemoryInfoCount;
@@ -216,6 +235,7 @@ VkResult WINAPI vkBindVideoSessionMemoryKHR(VkDevice device, VkVideoSessionKHR v
 VkResult WINAPI vkBuildAccelerationStructuresKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, uint32_t infoCount, const VkAccelerationStructureBuildGeometryInfoKHR *pInfos, const VkAccelerationStructureBuildRangeInfoKHR * const*ppBuildRangeInfos)
 {
     struct vkBuildAccelerationStructuresKHR_params params;
+    if (gl_vk_active) return gl_vkBuildAccelerationStructuresKHR(device, deferredOperation, infoCount, pInfos, ppBuildRangeInfos);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.infoCount = infoCount;
@@ -228,6 +248,7 @@ VkResult WINAPI vkBuildAccelerationStructuresKHR(VkDevice device, VkDeferredOper
 VkResult WINAPI vkBuildMicromapsEXT(VkDevice device, VkDeferredOperationKHR deferredOperation, uint32_t infoCount, const VkMicromapBuildInfoEXT *pInfos)
 {
     struct vkBuildMicromapsEXT_params params;
+    if (gl_vk_active) return gl_vkBuildMicromapsEXT(device, deferredOperation, infoCount, pInfos);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.infoCount = infoCount;
@@ -239,6 +260,7 @@ VkResult WINAPI vkBuildMicromapsEXT(VkDevice device, VkDeferredOperationKHR defe
 void WINAPI vkClearShaderInstrumentationMetricsARM(VkDevice device, VkShaderInstrumentationARM instrumentation)
 {
     struct vkClearShaderInstrumentationMetricsARM_params params;
+    if (gl_vk_active) { gl_vkClearShaderInstrumentationMetricsARM(device, instrumentation); return; }
     params.device = device;
     params.instrumentation = instrumentation;
     UNIX_CALL_CHECKED(vkClearShaderInstrumentationMetricsARM, &params);
@@ -247,6 +269,7 @@ void WINAPI vkClearShaderInstrumentationMetricsARM(VkDevice device, VkShaderInst
 void WINAPI vkCmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer, const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
 {
     struct vkCmdBeginConditionalRendering2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginConditionalRendering2EXT(commandBuffer, pConditionalRenderingBegin); return; }
     params.commandBuffer = commandBuffer;
     params.pConditionalRenderingBegin = pConditionalRenderingBegin;
     UNIX_CALL(vkCmdBeginConditionalRendering2EXT, &params);
@@ -255,6 +278,7 @@ void WINAPI vkCmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer, co
 void WINAPI vkCmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer, const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
     struct vkCmdBeginConditionalRenderingEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginConditionalRenderingEXT(commandBuffer, pConditionalRenderingBegin); return; }
     params.commandBuffer = commandBuffer;
     params.pConditionalRenderingBegin = pConditionalRenderingBegin;
     UNIX_CALL(vkCmdBeginConditionalRenderingEXT, &params);
@@ -263,6 +287,7 @@ void WINAPI vkCmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer, con
 void WINAPI vkCmdBeginCustomResolveEXT(VkCommandBuffer commandBuffer, const VkBeginCustomResolveInfoEXT *pBeginCustomResolveInfo)
 {
     struct vkCmdBeginCustomResolveEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginCustomResolveEXT(commandBuffer, pBeginCustomResolveInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBeginCustomResolveInfo = pBeginCustomResolveInfo;
     UNIX_CALL(vkCmdBeginCustomResolveEXT, &params);
@@ -271,6 +296,7 @@ void WINAPI vkCmdBeginCustomResolveEXT(VkCommandBuffer commandBuffer, const VkBe
 void WINAPI vkCmdBeginDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT *pLabelInfo)
 {
     struct vkCmdBeginDebugUtilsLabelEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginDebugUtilsLabelEXT(commandBuffer, pLabelInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pLabelInfo = pLabelInfo;
     UNIX_CALL(vkCmdBeginDebugUtilsLabelEXT, &params);
@@ -279,6 +305,7 @@ void WINAPI vkCmdBeginDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const Vk
 VkResult WINAPI vkCmdBeginGpaSampleAMD(VkCommandBuffer commandBuffer, VkGpaSessionAMD gpaSession, const VkGpaSampleBeginInfoAMD *pGpaSampleBeginInfo, uint32_t *pSampleID)
 {
     struct vkCmdBeginGpaSampleAMD_params params;
+    if (gl_vk_active) return gl_vkCmdBeginGpaSampleAMD(commandBuffer, gpaSession, pGpaSampleBeginInfo, pSampleID);
     params.commandBuffer = commandBuffer;
     params.gpaSession = gpaSession;
     params.pGpaSampleBeginInfo = pGpaSampleBeginInfo;
@@ -290,6 +317,7 @@ VkResult WINAPI vkCmdBeginGpaSampleAMD(VkCommandBuffer commandBuffer, VkGpaSessi
 VkResult WINAPI vkCmdBeginGpaSessionAMD(VkCommandBuffer commandBuffer, VkGpaSessionAMD gpaSession)
 {
     struct vkCmdBeginGpaSessionAMD_params params;
+    if (gl_vk_active) return gl_vkCmdBeginGpaSessionAMD(commandBuffer, gpaSession);
     params.commandBuffer = commandBuffer;
     params.gpaSession = gpaSession;
     UNIX_CALL_CHECKED(vkCmdBeginGpaSessionAMD, &params);
@@ -299,6 +327,7 @@ VkResult WINAPI vkCmdBeginGpaSessionAMD(VkCommandBuffer commandBuffer, VkGpaSess
 void WINAPI vkCmdBeginPerTileExecutionQCOM(VkCommandBuffer commandBuffer, const VkPerTileBeginInfoQCOM *pPerTileBeginInfo)
 {
     struct vkCmdBeginPerTileExecutionQCOM_params params;
+    if (gl_vk_active) { gl_vkCmdBeginPerTileExecutionQCOM(commandBuffer, pPerTileBeginInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPerTileBeginInfo = pPerTileBeginInfo;
     UNIX_CALL(vkCmdBeginPerTileExecutionQCOM, &params);
@@ -307,6 +336,7 @@ void WINAPI vkCmdBeginPerTileExecutionQCOM(VkCommandBuffer commandBuffer, const 
 void WINAPI vkCmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags)
 {
     struct vkCmdBeginQuery_params params;
+    if (gl_vk_active) { gl_vkCmdBeginQuery(commandBuffer, queryPool, query, flags); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.query = query;
@@ -317,6 +347,7 @@ void WINAPI vkCmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool
 void WINAPI vkCmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags, uint32_t index)
 {
     struct vkCmdBeginQueryIndexedEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginQueryIndexedEXT(commandBuffer, queryPool, query, flags, index); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.query = query;
@@ -328,6 +359,7 @@ void WINAPI vkCmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool
 void WINAPI vkCmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo *pRenderPassBegin, VkSubpassContents contents)
 {
     struct vkCmdBeginRenderPass_params params;
+    if (gl_vk_active) { gl_vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderPassBegin = pRenderPassBegin;
     params.contents = contents;
@@ -337,6 +369,7 @@ void WINAPI vkCmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPa
 void WINAPI vkCmdBeginRenderPass2(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo *pRenderPassBegin, const VkSubpassBeginInfo *pSubpassBeginInfo)
 {
     struct vkCmdBeginRenderPass2_params params;
+    if (gl_vk_active) { gl_vkCmdBeginRenderPass2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderPassBegin = pRenderPassBegin;
     params.pSubpassBeginInfo = pSubpassBeginInfo;
@@ -346,6 +379,7 @@ void WINAPI vkCmdBeginRenderPass2(VkCommandBuffer commandBuffer, const VkRenderP
 void WINAPI vkCmdBeginRenderPass2KHR(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo *pRenderPassBegin, const VkSubpassBeginInfo *pSubpassBeginInfo)
 {
     struct vkCmdBeginRenderPass2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdBeginRenderPass2KHR(commandBuffer, pRenderPassBegin, pSubpassBeginInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderPassBegin = pRenderPassBegin;
     params.pSubpassBeginInfo = pSubpassBeginInfo;
@@ -355,6 +389,7 @@ void WINAPI vkCmdBeginRenderPass2KHR(VkCommandBuffer commandBuffer, const VkRend
 void WINAPI vkCmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRenderingInfo)
 {
     struct vkCmdBeginRendering_params params;
+    if (gl_vk_active) { gl_vkCmdBeginRendering(commandBuffer, pRenderingInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderingInfo = pRenderingInfo;
     UNIX_CALL(vkCmdBeginRendering, &params);
@@ -363,6 +398,7 @@ void WINAPI vkCmdBeginRendering(VkCommandBuffer commandBuffer, const VkRendering
 void WINAPI vkCmdBeginRenderingKHR(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRenderingInfo)
 {
     struct vkCmdBeginRenderingKHR_params params;
+    if (gl_vk_active) { gl_vkCmdBeginRenderingKHR(commandBuffer, pRenderingInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderingInfo = pRenderingInfo;
     UNIX_CALL(vkCmdBeginRenderingKHR, &params);
@@ -371,6 +407,7 @@ void WINAPI vkCmdBeginRenderingKHR(VkCommandBuffer commandBuffer, const VkRender
 void WINAPI vkCmdBeginShaderInstrumentationARM(VkCommandBuffer commandBuffer, VkShaderInstrumentationARM instrumentation)
 {
     struct vkCmdBeginShaderInstrumentationARM_params params;
+    if (gl_vk_active) { gl_vkCmdBeginShaderInstrumentationARM(commandBuffer, instrumentation); return; }
     params.commandBuffer = commandBuffer;
     params.instrumentation = instrumentation;
     UNIX_CALL(vkCmdBeginShaderInstrumentationARM, &params);
@@ -379,6 +416,7 @@ void WINAPI vkCmdBeginShaderInstrumentationARM(VkCommandBuffer commandBuffer, Vk
 void WINAPI vkCmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer, uint32_t firstCounterRange, uint32_t counterRangeCount, const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
     struct vkCmdBeginTransformFeedback2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginTransformFeedback2EXT(commandBuffer, firstCounterRange, counterRangeCount, pCounterInfos); return; }
     params.commandBuffer = commandBuffer;
     params.firstCounterRange = firstCounterRange;
     params.counterRangeCount = counterRangeCount;
@@ -389,6 +427,7 @@ void WINAPI vkCmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer, uint3
 void WINAPI vkCmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer, uint32_t counterBufferCount, const VkBuffer *pCounterBuffers, const VkDeviceSize *pCounterBufferOffsets)
 {
     struct vkCmdBeginTransformFeedbackEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBeginTransformFeedbackEXT(commandBuffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets); return; }
     params.commandBuffer = commandBuffer;
     params.firstCounterBuffer = firstCounterBuffer;
     params.counterBufferCount = counterBufferCount;
@@ -400,6 +439,7 @@ void WINAPI vkCmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32
 void WINAPI vkCmdBeginVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoBeginCodingInfoKHR *pBeginInfo)
 {
     struct vkCmdBeginVideoCodingKHR_params params;
+    if (gl_vk_active) { gl_vkCmdBeginVideoCodingKHR(commandBuffer, pBeginInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBeginInfo = pBeginInfo;
     UNIX_CALL(vkCmdBeginVideoCodingKHR, &params);
@@ -408,6 +448,7 @@ void WINAPI vkCmdBeginVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVide
 void WINAPI vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(VkCommandBuffer commandBuffer, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pBindDescriptorBufferEmbeddedSamplersInfo)
 {
     struct vkCmdBindDescriptorBufferEmbeddedSamplers2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(commandBuffer, pBindDescriptorBufferEmbeddedSamplersInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBindDescriptorBufferEmbeddedSamplersInfo = pBindDescriptorBufferEmbeddedSamplersInfo;
     UNIX_CALL(vkCmdBindDescriptorBufferEmbeddedSamplers2EXT, &params);
@@ -416,6 +457,7 @@ void WINAPI vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(VkCommandBuffer comman
 void WINAPI vkCmdBindDescriptorBufferEmbeddedSamplersEXT(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set)
 {
     struct vkCmdBindDescriptorBufferEmbeddedSamplersEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindDescriptorBufferEmbeddedSamplersEXT(commandBuffer, pipelineBindPoint, layout, set); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.layout = layout;
@@ -426,6 +468,7 @@ void WINAPI vkCmdBindDescriptorBufferEmbeddedSamplersEXT(VkCommandBuffer command
 void WINAPI vkCmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer, uint32_t bufferCount, const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
 {
     struct vkCmdBindDescriptorBuffersEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindDescriptorBuffersEXT(commandBuffer, bufferCount, pBindingInfos); return; }
     params.commandBuffer = commandBuffer;
     params.bufferCount = bufferCount;
     params.pBindingInfos = pBindingInfos;
@@ -435,6 +478,7 @@ void WINAPI vkCmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer, uint32_
 void WINAPI vkCmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t *pDynamicOffsets)
 {
     struct vkCmdBindDescriptorSets_params params;
+    if (gl_vk_active) { gl_vkCmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.layout = layout;
@@ -449,6 +493,7 @@ void WINAPI vkCmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBin
 void WINAPI vkCmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
 {
     struct vkCmdBindDescriptorSets2_params params;
+    if (gl_vk_active) { gl_vkCmdBindDescriptorSets2(commandBuffer, pBindDescriptorSetsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBindDescriptorSetsInfo = pBindDescriptorSetsInfo;
     UNIX_CALL(vkCmdBindDescriptorSets2, &params);
@@ -457,6 +502,7 @@ void WINAPI vkCmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBind
 void WINAPI vkCmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
 {
     struct vkCmdBindDescriptorSets2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdBindDescriptorSets2KHR(commandBuffer, pBindDescriptorSetsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBindDescriptorSetsInfo = pBindDescriptorSetsInfo;
     UNIX_CALL(vkCmdBindDescriptorSets2KHR, &params);
@@ -465,6 +511,7 @@ void WINAPI vkCmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer, const VkB
 void WINAPI vkCmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType)
 {
     struct vkCmdBindIndexBuffer_params params;
+    if (gl_vk_active) { gl_vkCmdBindIndexBuffer(commandBuffer, buffer, offset, indexType); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -475,6 +522,7 @@ void WINAPI vkCmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
 void WINAPI vkCmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType indexType)
 {
     struct vkCmdBindIndexBuffer2_params params;
+    if (gl_vk_active) { gl_vkCmdBindIndexBuffer2(commandBuffer, buffer, offset, size, indexType); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -486,6 +534,7 @@ void WINAPI vkCmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer
 void WINAPI vkCmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType indexType)
 {
     struct vkCmdBindIndexBuffer2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdBindIndexBuffer2KHR(commandBuffer, buffer, offset, size, indexType); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -497,6 +546,7 @@ void WINAPI vkCmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buf
 void WINAPI vkCmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBindIndexBuffer3InfoKHR *pInfo)
 {
     struct vkCmdBindIndexBuffer3KHR_params params;
+    if (gl_vk_active) { gl_vkCmdBindIndexBuffer3KHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdBindIndexBuffer3KHR, &params);
@@ -505,6 +555,7 @@ void WINAPI vkCmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBind
 void WINAPI vkCmdBindInvocationMaskHUAWEI(VkCommandBuffer commandBuffer, VkImageView imageView, VkImageLayout imageLayout)
 {
     struct vkCmdBindInvocationMaskHUAWEI_params params;
+    if (gl_vk_active) { gl_vkCmdBindInvocationMaskHUAWEI(commandBuffer, imageView, imageLayout); return; }
     params.commandBuffer = commandBuffer;
     params.imageView = imageView;
     params.imageLayout = imageLayout;
@@ -514,6 +565,7 @@ void WINAPI vkCmdBindInvocationMaskHUAWEI(VkCommandBuffer commandBuffer, VkImage
 void WINAPI vkCmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline)
 {
     struct vkCmdBindPipeline_params params;
+    if (gl_vk_active) { gl_vkCmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.pipeline = pipeline;
@@ -523,6 +575,7 @@ void WINAPI vkCmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint
 void WINAPI vkCmdBindPipelineShaderGroupNV(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline, uint32_t groupIndex)
 {
     struct vkCmdBindPipelineShaderGroupNV_params params;
+    if (gl_vk_active) { gl_vkCmdBindPipelineShaderGroupNV(commandBuffer, pipelineBindPoint, pipeline, groupIndex); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.pipeline = pipeline;
@@ -533,6 +586,7 @@ void WINAPI vkCmdBindPipelineShaderGroupNV(VkCommandBuffer commandBuffer, VkPipe
 void WINAPI vkCmdBindResourceHeapEXT(VkCommandBuffer commandBuffer, const VkBindHeapInfoEXT *pBindInfo)
 {
     struct vkCmdBindResourceHeapEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindResourceHeapEXT(commandBuffer, pBindInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBindInfo = pBindInfo;
     UNIX_CALL(vkCmdBindResourceHeapEXT, &params);
@@ -541,6 +595,7 @@ void WINAPI vkCmdBindResourceHeapEXT(VkCommandBuffer commandBuffer, const VkBind
 void WINAPI vkCmdBindSamplerHeapEXT(VkCommandBuffer commandBuffer, const VkBindHeapInfoEXT *pBindInfo)
 {
     struct vkCmdBindSamplerHeapEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindSamplerHeapEXT(commandBuffer, pBindInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBindInfo = pBindInfo;
     UNIX_CALL(vkCmdBindSamplerHeapEXT, &params);
@@ -549,6 +604,7 @@ void WINAPI vkCmdBindSamplerHeapEXT(VkCommandBuffer commandBuffer, const VkBindH
 void WINAPI vkCmdBindShadersEXT(VkCommandBuffer commandBuffer, uint32_t stageCount, const VkShaderStageFlagBits *pStages, const VkShaderEXT *pShaders)
 {
     struct vkCmdBindShadersEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindShadersEXT(commandBuffer, stageCount, pStages, pShaders); return; }
     params.commandBuffer = commandBuffer;
     params.stageCount = stageCount;
     params.pStages = pStages;
@@ -559,6 +615,7 @@ void WINAPI vkCmdBindShadersEXT(VkCommandBuffer commandBuffer, uint32_t stageCou
 void WINAPI vkCmdBindShadingRateImageNV(VkCommandBuffer commandBuffer, VkImageView imageView, VkImageLayout imageLayout)
 {
     struct vkCmdBindShadingRateImageNV_params params;
+    if (gl_vk_active) { gl_vkCmdBindShadingRateImageNV(commandBuffer, imageView, imageLayout); return; }
     params.commandBuffer = commandBuffer;
     params.imageView = imageView;
     params.imageLayout = imageLayout;
@@ -568,6 +625,7 @@ void WINAPI vkCmdBindShadingRateImageNV(VkCommandBuffer commandBuffer, VkImageVi
 void WINAPI vkCmdBindTileMemoryQCOM(VkCommandBuffer commandBuffer, const VkTileMemoryBindInfoQCOM *pTileMemoryBindInfo)
 {
     struct vkCmdBindTileMemoryQCOM_params params;
+    if (gl_vk_active) { gl_vkCmdBindTileMemoryQCOM(commandBuffer, pTileMemoryBindInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pTileMemoryBindInfo = pTileMemoryBindInfo;
     UNIX_CALL(vkCmdBindTileMemoryQCOM, &params);
@@ -576,6 +634,7 @@ void WINAPI vkCmdBindTileMemoryQCOM(VkCommandBuffer commandBuffer, const VkTileM
 void WINAPI vkCmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
 {
     struct vkCmdBindTransformFeedbackBuffers2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindTransformFeedbackBuffers2EXT(commandBuffer, firstBinding, bindingCount, pBindingInfos); return; }
     params.commandBuffer = commandBuffer;
     params.firstBinding = firstBinding;
     params.bindingCount = bindingCount;
@@ -586,6 +645,7 @@ void WINAPI vkCmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer,
 void WINAPI vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes)
 {
     struct vkCmdBindTransformFeedbackBuffersEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindTransformFeedbackBuffersEXT(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes); return; }
     params.commandBuffer = commandBuffer;
     params.firstBinding = firstBinding;
     params.bindingCount = bindingCount;
@@ -598,6 +658,7 @@ void WINAPI vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, 
 void WINAPI vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer *pBuffers, const VkDeviceSize *pOffsets)
 {
     struct vkCmdBindVertexBuffers_params params;
+    if (gl_vk_active) { gl_vkCmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets); return; }
     params.commandBuffer = commandBuffer;
     params.firstBinding = firstBinding;
     params.bindingCount = bindingCount;
@@ -609,6 +670,7 @@ void WINAPI vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t first
 void WINAPI vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes, const VkDeviceSize *pStrides)
 {
     struct vkCmdBindVertexBuffers2_params params;
+    if (gl_vk_active) { gl_vkCmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides); return; }
     params.commandBuffer = commandBuffer;
     params.firstBinding = firstBinding;
     params.bindingCount = bindingCount;
@@ -622,6 +684,7 @@ void WINAPI vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firs
 void WINAPI vkCmdBindVertexBuffers2EXT(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes, const VkDeviceSize *pStrides)
 {
     struct vkCmdBindVertexBuffers2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdBindVertexBuffers2EXT(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides); return; }
     params.commandBuffer = commandBuffer;
     params.firstBinding = firstBinding;
     params.bindingCount = bindingCount;
@@ -635,6 +698,7 @@ void WINAPI vkCmdBindVertexBuffers2EXT(VkCommandBuffer commandBuffer, uint32_t f
 void WINAPI vkCmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBindVertexBuffer3InfoKHR *pBindingInfos)
 {
     struct vkCmdBindVertexBuffers3KHR_params params;
+    if (gl_vk_active) { gl_vkCmdBindVertexBuffers3KHR(commandBuffer, firstBinding, bindingCount, pBindingInfos); return; }
     params.commandBuffer = commandBuffer;
     params.firstBinding = firstBinding;
     params.bindingCount = bindingCount;
@@ -645,6 +709,7 @@ void WINAPI vkCmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t f
 void WINAPI vkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageBlit *pRegions, VkFilter filter)
 {
     struct vkCmdBlitImage_params params;
+    if (gl_vk_active) { gl_vkCmdBlitImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter); return; }
     params.commandBuffer = commandBuffer;
     params.srcImage = srcImage;
     params.srcImageLayout = srcImageLayout;
@@ -659,6 +724,7 @@ void WINAPI vkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkIm
 void WINAPI vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitImageInfo)
 {
     struct vkCmdBlitImage2_params params;
+    if (gl_vk_active) { gl_vkCmdBlitImage2(commandBuffer, pBlitImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBlitImageInfo = pBlitImageInfo;
     UNIX_CALL(vkCmdBlitImage2, &params);
@@ -667,6 +733,7 @@ void WINAPI vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo
 void WINAPI vkCmdBlitImage2KHR(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitImageInfo)
 {
     struct vkCmdBlitImage2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdBlitImage2KHR(commandBuffer, pBlitImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBlitImageInfo = pBlitImageInfo;
     UNIX_CALL(vkCmdBlitImage2KHR, &params);
@@ -675,6 +742,7 @@ void WINAPI vkCmdBlitImage2KHR(VkCommandBuffer commandBuffer, const VkBlitImageI
 void WINAPI vkCmdBuildAccelerationStructureNV(VkCommandBuffer commandBuffer, const VkAccelerationStructureInfoNV *pInfo, VkBuffer instanceData, VkDeviceSize instanceOffset, VkBool32 update, VkAccelerationStructureNV dst, VkAccelerationStructureNV src, VkBuffer scratch, VkDeviceSize scratchOffset)
 {
     struct vkCmdBuildAccelerationStructureNV_params params;
+    if (gl_vk_active) { gl_vkCmdBuildAccelerationStructureNV(commandBuffer, pInfo, instanceData, instanceOffset, update, dst, src, scratch, scratchOffset); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     params.instanceData = instanceData;
@@ -690,6 +758,7 @@ void WINAPI vkCmdBuildAccelerationStructureNV(VkCommandBuffer commandBuffer, con
 void WINAPI vkCmdBuildAccelerationStructuresIndirectKHR(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkAccelerationStructureBuildGeometryInfoKHR *pInfos, const VkDeviceAddress *pIndirectDeviceAddresses, const uint32_t *pIndirectStrides, const uint32_t * const*ppMaxPrimitiveCounts)
 {
     struct vkCmdBuildAccelerationStructuresIndirectKHR_params params;
+    if (gl_vk_active) { gl_vkCmdBuildAccelerationStructuresIndirectKHR(commandBuffer, infoCount, pInfos, pIndirectDeviceAddresses, pIndirectStrides, ppMaxPrimitiveCounts); return; }
     params.commandBuffer = commandBuffer;
     params.infoCount = infoCount;
     params.pInfos = pInfos;
@@ -702,6 +771,7 @@ void WINAPI vkCmdBuildAccelerationStructuresIndirectKHR(VkCommandBuffer commandB
 void WINAPI vkCmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkAccelerationStructureBuildGeometryInfoKHR *pInfos, const VkAccelerationStructureBuildRangeInfoKHR * const*ppBuildRangeInfos)
 {
     struct vkCmdBuildAccelerationStructuresKHR_params params;
+    if (gl_vk_active) { gl_vkCmdBuildAccelerationStructuresKHR(commandBuffer, infoCount, pInfos, ppBuildRangeInfos); return; }
     params.commandBuffer = commandBuffer;
     params.infoCount = infoCount;
     params.pInfos = pInfos;
@@ -712,6 +782,7 @@ void WINAPI vkCmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, u
 void WINAPI vkCmdBuildClusterAccelerationStructureIndirectNV(VkCommandBuffer commandBuffer, const VkClusterAccelerationStructureCommandsInfoNV *pCommandInfos)
 {
     struct vkCmdBuildClusterAccelerationStructureIndirectNV_params params;
+    if (gl_vk_active) { gl_vkCmdBuildClusterAccelerationStructureIndirectNV(commandBuffer, pCommandInfos); return; }
     params.commandBuffer = commandBuffer;
     params.pCommandInfos = pCommandInfos;
     UNIX_CALL(vkCmdBuildClusterAccelerationStructureIndirectNV, &params);
@@ -720,6 +791,7 @@ void WINAPI vkCmdBuildClusterAccelerationStructureIndirectNV(VkCommandBuffer com
 void WINAPI vkCmdBuildMicromapsEXT(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkMicromapBuildInfoEXT *pInfos)
 {
     struct vkCmdBuildMicromapsEXT_params params;
+    if (gl_vk_active) { gl_vkCmdBuildMicromapsEXT(commandBuffer, infoCount, pInfos); return; }
     params.commandBuffer = commandBuffer;
     params.infoCount = infoCount;
     params.pInfos = pInfos;
@@ -729,6 +801,7 @@ void WINAPI vkCmdBuildMicromapsEXT(VkCommandBuffer commandBuffer, uint32_t infoC
 void WINAPI vkCmdBuildPartitionedAccelerationStructuresNV(VkCommandBuffer commandBuffer, const VkBuildPartitionedAccelerationStructureInfoNV *pBuildInfo)
 {
     struct vkCmdBuildPartitionedAccelerationStructuresNV_params params;
+    if (gl_vk_active) { gl_vkCmdBuildPartitionedAccelerationStructuresNV(commandBuffer, pBuildInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pBuildInfo = pBuildInfo;
     UNIX_CALL(vkCmdBuildPartitionedAccelerationStructuresNV, &params);
@@ -737,6 +810,7 @@ void WINAPI vkCmdBuildPartitionedAccelerationStructuresNV(VkCommandBuffer comman
 void WINAPI vkCmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount, const VkClearAttachment *pAttachments, uint32_t rectCount, const VkClearRect *pRects)
 {
     struct vkCmdClearAttachments_params params;
+    if (gl_vk_active) { gl_vkCmdClearAttachments(commandBuffer, attachmentCount, pAttachments, rectCount, pRects); return; }
     params.commandBuffer = commandBuffer;
     params.attachmentCount = attachmentCount;
     params.pAttachments = pAttachments;
@@ -748,6 +822,7 @@ void WINAPI vkCmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attach
 void WINAPI vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearColorValue *pColor, uint32_t rangeCount, const VkImageSubresourceRange *pRanges)
 {
     struct vkCmdClearColorImage_params params;
+    if (gl_vk_active) { gl_vkCmdClearColorImage(commandBuffer, image, imageLayout, pColor, rangeCount, pRanges); return; }
     params.commandBuffer = commandBuffer;
     params.image = image;
     params.imageLayout = imageLayout;
@@ -760,6 +835,7 @@ void WINAPI vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, V
 void WINAPI vkCmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearDepthStencilValue *pDepthStencil, uint32_t rangeCount, const VkImageSubresourceRange *pRanges)
 {
     struct vkCmdClearDepthStencilImage_params params;
+    if (gl_vk_active) { gl_vkCmdClearDepthStencilImage(commandBuffer, image, imageLayout, pDepthStencil, rangeCount, pRanges); return; }
     params.commandBuffer = commandBuffer;
     params.image = image;
     params.imageLayout = imageLayout;
@@ -772,6 +848,7 @@ void WINAPI vkCmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage i
 void WINAPI vkCmdControlVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoCodingControlInfoKHR *pCodingControlInfo)
 {
     struct vkCmdControlVideoCodingKHR_params params;
+    if (gl_vk_active) { gl_vkCmdControlVideoCodingKHR(commandBuffer, pCodingControlInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCodingControlInfo = pCodingControlInfo;
     UNIX_CALL(vkCmdControlVideoCodingKHR, &params);
@@ -780,6 +857,7 @@ void WINAPI vkCmdControlVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVi
 void WINAPI vkCmdConvertCooperativeVectorMatrixNV(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkConvertCooperativeVectorMatrixInfoNV *pInfos)
 {
     struct vkCmdConvertCooperativeVectorMatrixNV_params params;
+    if (gl_vk_active) { gl_vkCmdConvertCooperativeVectorMatrixNV(commandBuffer, infoCount, pInfos); return; }
     params.commandBuffer = commandBuffer;
     params.infoCount = infoCount;
     params.pInfos = pInfos;
@@ -789,6 +867,7 @@ void WINAPI vkCmdConvertCooperativeVectorMatrixNV(VkCommandBuffer commandBuffer,
 void WINAPI vkCmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *pInfo)
 {
     struct vkCmdCopyAccelerationStructureKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyAccelerationStructureKHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdCopyAccelerationStructureKHR, &params);
@@ -797,6 +876,7 @@ void WINAPI vkCmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer, con
 void WINAPI vkCmdCopyAccelerationStructureNV(VkCommandBuffer commandBuffer, VkAccelerationStructureNV dst, VkAccelerationStructureNV src, VkCopyAccelerationStructureModeKHR mode)
 {
     struct vkCmdCopyAccelerationStructureNV_params params;
+    if (gl_vk_active) { gl_vkCmdCopyAccelerationStructureNV(commandBuffer, dst, src, mode); return; }
     params.commandBuffer = commandBuffer;
     params.dst = dst;
     params.src = src;
@@ -807,6 +887,7 @@ void WINAPI vkCmdCopyAccelerationStructureNV(VkCommandBuffer commandBuffer, VkAc
 void WINAPI vkCmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
 {
     struct vkCmdCopyAccelerationStructureToMemoryKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyAccelerationStructureToMemoryKHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdCopyAccelerationStructureToMemoryKHR, &params);
@@ -815,6 +896,7 @@ void WINAPI vkCmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuf
 void WINAPI vkCmdCopyBuffer(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer, uint32_t regionCount, const VkBufferCopy *pRegions)
 {
     struct vkCmdCopyBuffer_params params;
+    if (gl_vk_active) { gl_vkCmdCopyBuffer(commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions); return; }
     params.commandBuffer = commandBuffer;
     params.srcBuffer = srcBuffer;
     params.dstBuffer = dstBuffer;
@@ -826,6 +908,7 @@ void WINAPI vkCmdCopyBuffer(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, V
 void WINAPI vkCmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCopyBufferInfo)
 {
     struct vkCmdCopyBuffer2_params params;
+    if (gl_vk_active) { gl_vkCmdCopyBuffer2(commandBuffer, pCopyBufferInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyBufferInfo = pCopyBufferInfo;
     UNIX_CALL(vkCmdCopyBuffer2, &params);
@@ -834,6 +917,7 @@ void WINAPI vkCmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferIn
 void WINAPI vkCmdCopyBuffer2KHR(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCopyBufferInfo)
 {
     struct vkCmdCopyBuffer2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyBuffer2KHR(commandBuffer, pCopyBufferInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyBufferInfo = pCopyBufferInfo;
     UNIX_CALL(vkCmdCopyBuffer2KHR, &params);
@@ -842,6 +926,7 @@ void WINAPI vkCmdCopyBuffer2KHR(VkCommandBuffer commandBuffer, const VkCopyBuffe
 void WINAPI vkCmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkBufferImageCopy *pRegions)
 {
     struct vkCmdCopyBufferToImage_params params;
+    if (gl_vk_active) { gl_vkCmdCopyBufferToImage(commandBuffer, srcBuffer, dstImage, dstImageLayout, regionCount, pRegions); return; }
     params.commandBuffer = commandBuffer;
     params.srcBuffer = srcBuffer;
     params.dstImage = dstImage;
@@ -854,6 +939,7 @@ void WINAPI vkCmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBu
 void WINAPI vkCmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
     struct vkCmdCopyBufferToImage2_params params;
+    if (gl_vk_active) { gl_vkCmdCopyBufferToImage2(commandBuffer, pCopyBufferToImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyBufferToImageInfo = pCopyBufferToImageInfo;
     UNIX_CALL(vkCmdCopyBufferToImage2, &params);
@@ -862,6 +948,7 @@ void WINAPI vkCmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyB
 void WINAPI vkCmdCopyBufferToImage2KHR(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
     struct vkCmdCopyBufferToImage2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyBufferToImage2KHR(commandBuffer, pCopyBufferToImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyBufferToImageInfo = pCopyBufferToImageInfo;
     UNIX_CALL(vkCmdCopyBufferToImage2KHR, &params);
@@ -870,6 +957,7 @@ void WINAPI vkCmdCopyBufferToImage2KHR(VkCommandBuffer commandBuffer, const VkCo
 void WINAPI vkCmdCopyGpaSessionResultsAMD(VkCommandBuffer commandBuffer, VkGpaSessionAMD gpaSession)
 {
     struct vkCmdCopyGpaSessionResultsAMD_params params;
+    if (gl_vk_active) { gl_vkCmdCopyGpaSessionResultsAMD(commandBuffer, gpaSession); return; }
     params.commandBuffer = commandBuffer;
     params.gpaSession = gpaSession;
     UNIX_CALL(vkCmdCopyGpaSessionResultsAMD, &params);
@@ -878,6 +966,7 @@ void WINAPI vkCmdCopyGpaSessionResultsAMD(VkCommandBuffer commandBuffer, VkGpaSe
 void WINAPI vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageCopy *pRegions)
 {
     struct vkCmdCopyImage_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions); return; }
     params.commandBuffer = commandBuffer;
     params.srcImage = srcImage;
     params.srcImageLayout = srcImageLayout;
@@ -891,6 +980,7 @@ void WINAPI vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkIm
 void WINAPI vkCmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyImageInfo)
 {
     struct vkCmdCopyImage2_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImage2(commandBuffer, pCopyImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyImageInfo = pCopyImageInfo;
     UNIX_CALL(vkCmdCopyImage2, &params);
@@ -899,6 +989,7 @@ void WINAPI vkCmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo
 void WINAPI vkCmdCopyImage2KHR(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyImageInfo)
 {
     struct vkCmdCopyImage2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImage2KHR(commandBuffer, pCopyImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyImageInfo = pCopyImageInfo;
     UNIX_CALL(vkCmdCopyImage2KHR, &params);
@@ -907,6 +998,7 @@ void WINAPI vkCmdCopyImage2KHR(VkCommandBuffer commandBuffer, const VkCopyImageI
 void WINAPI vkCmdCopyImageToBuffer(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkBuffer dstBuffer, uint32_t regionCount, const VkBufferImageCopy *pRegions)
 {
     struct vkCmdCopyImageToBuffer_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImageToBuffer(commandBuffer, srcImage, srcImageLayout, dstBuffer, regionCount, pRegions); return; }
     params.commandBuffer = commandBuffer;
     params.srcImage = srcImage;
     params.srcImageLayout = srcImageLayout;
@@ -919,6 +1011,7 @@ void WINAPI vkCmdCopyImageToBuffer(VkCommandBuffer commandBuffer, VkImage srcIma
 void WINAPI vkCmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
     struct vkCmdCopyImageToBuffer2_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImageToBuffer2(commandBuffer, pCopyImageToBufferInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyImageToBufferInfo = pCopyImageToBufferInfo;
     UNIX_CALL(vkCmdCopyImageToBuffer2, &params);
@@ -927,6 +1020,7 @@ void WINAPI vkCmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyI
 void WINAPI vkCmdCopyImageToBuffer2KHR(VkCommandBuffer commandBuffer, const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
     struct vkCmdCopyImageToBuffer2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImageToBuffer2KHR(commandBuffer, pCopyImageToBufferInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyImageToBufferInfo = pCopyImageToBufferInfo;
     UNIX_CALL(vkCmdCopyImageToBuffer2KHR, &params);
@@ -935,6 +1029,7 @@ void WINAPI vkCmdCopyImageToBuffer2KHR(VkCommandBuffer commandBuffer, const VkCo
 void WINAPI vkCmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
 {
     struct vkCmdCopyImageToMemoryKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyImageToMemoryKHR(commandBuffer, pCopyMemoryInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyMemoryInfo = pCopyMemoryInfo;
     UNIX_CALL(vkCmdCopyImageToMemoryKHR, &params);
@@ -943,6 +1038,7 @@ void WINAPI vkCmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer, const VkCop
 void WINAPI vkCmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer, const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
 {
     struct vkCmdCopyMemoryIndirectKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryIndirectKHR(commandBuffer, pCopyMemoryIndirectInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyMemoryIndirectInfo = pCopyMemoryIndirectInfo;
     UNIX_CALL(vkCmdCopyMemoryIndirectKHR, &params);
@@ -951,6 +1047,7 @@ void WINAPI vkCmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer, const VkCo
 void WINAPI vkCmdCopyMemoryIndirectNV(VkCommandBuffer commandBuffer, VkDeviceAddress copyBufferAddress, uint32_t copyCount, uint32_t stride)
 {
     struct vkCmdCopyMemoryIndirectNV_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryIndirectNV(commandBuffer, copyBufferAddress, copyCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.copyBufferAddress = copyBufferAddress;
     params.copyCount = copyCount;
@@ -961,6 +1058,7 @@ void WINAPI vkCmdCopyMemoryIndirectNV(VkCommandBuffer commandBuffer, VkDeviceAdd
 void WINAPI vkCmdCopyMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
 {
     struct vkCmdCopyMemoryKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryKHR(commandBuffer, pCopyMemoryInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyMemoryInfo = pCopyMemoryInfo;
     UNIX_CALL(vkCmdCopyMemoryKHR, &params);
@@ -969,6 +1067,7 @@ void WINAPI vkCmdCopyMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDevice
 void WINAPI vkCmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer, const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
 {
     struct vkCmdCopyMemoryToAccelerationStructureKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryToAccelerationStructureKHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdCopyMemoryToAccelerationStructureKHR, &params);
@@ -977,6 +1076,7 @@ void WINAPI vkCmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuf
 void WINAPI vkCmdCopyMemoryToImageIndirectKHR(VkCommandBuffer commandBuffer, const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
 {
     struct vkCmdCopyMemoryToImageIndirectKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryToImageIndirectKHR(commandBuffer, pCopyMemoryToImageIndirectInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyMemoryToImageIndirectInfo = pCopyMemoryToImageIndirectInfo;
     UNIX_CALL(vkCmdCopyMemoryToImageIndirectKHR, &params);
@@ -985,6 +1085,7 @@ void WINAPI vkCmdCopyMemoryToImageIndirectKHR(VkCommandBuffer commandBuffer, con
 void WINAPI vkCmdCopyMemoryToImageIndirectNV(VkCommandBuffer commandBuffer, VkDeviceAddress copyBufferAddress, uint32_t copyCount, uint32_t stride, VkImage dstImage, VkImageLayout dstImageLayout, const VkImageSubresourceLayers *pImageSubresources)
 {
     struct vkCmdCopyMemoryToImageIndirectNV_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryToImageIndirectNV(commandBuffer, copyBufferAddress, copyCount, stride, dstImage, dstImageLayout, pImageSubresources); return; }
     params.commandBuffer = commandBuffer;
     params.copyBufferAddress = copyBufferAddress;
     params.copyCount = copyCount;
@@ -998,6 +1099,7 @@ void WINAPI vkCmdCopyMemoryToImageIndirectNV(VkCommandBuffer commandBuffer, VkDe
 void WINAPI vkCmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
 {
     struct vkCmdCopyMemoryToImageKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryToImageKHR(commandBuffer, pCopyMemoryInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyMemoryInfo = pCopyMemoryInfo;
     UNIX_CALL(vkCmdCopyMemoryToImageKHR, &params);
@@ -1006,6 +1108,7 @@ void WINAPI vkCmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCop
 void WINAPI vkCmdCopyMemoryToMicromapEXT(VkCommandBuffer commandBuffer, const VkCopyMemoryToMicromapInfoEXT *pInfo)
 {
     struct vkCmdCopyMemoryToMicromapEXT_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMemoryToMicromapEXT(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdCopyMemoryToMicromapEXT, &params);
@@ -1014,6 +1117,7 @@ void WINAPI vkCmdCopyMemoryToMicromapEXT(VkCommandBuffer commandBuffer, const Vk
 void WINAPI vkCmdCopyMicromapEXT(VkCommandBuffer commandBuffer, const VkCopyMicromapInfoEXT *pInfo)
 {
     struct vkCmdCopyMicromapEXT_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMicromapEXT(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdCopyMicromapEXT, &params);
@@ -1022,6 +1126,7 @@ void WINAPI vkCmdCopyMicromapEXT(VkCommandBuffer commandBuffer, const VkCopyMicr
 void WINAPI vkCmdCopyMicromapToMemoryEXT(VkCommandBuffer commandBuffer, const VkCopyMicromapToMemoryInfoEXT *pInfo)
 {
     struct vkCmdCopyMicromapToMemoryEXT_params params;
+    if (gl_vk_active) { gl_vkCmdCopyMicromapToMemoryEXT(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdCopyMicromapToMemoryEXT, &params);
@@ -1030,6 +1135,7 @@ void WINAPI vkCmdCopyMicromapToMemoryEXT(VkCommandBuffer commandBuffer, const Vk
 void WINAPI vkCmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags)
 {
     struct vkCmdCopyQueryPoolResults_params params;
+    if (gl_vk_active) { gl_vkCmdCopyQueryPoolResults(commandBuffer, queryPool, firstQuery, queryCount, dstBuffer, dstOffset, stride, flags); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.firstQuery = firstQuery;
@@ -1044,6 +1150,7 @@ void WINAPI vkCmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool
 void WINAPI vkCmdCopyQueryPoolResultsToMemoryKHR(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount, const VkStridedDeviceAddressRangeKHR *pDstRange, VkAddressCommandFlagsKHR dstFlags, VkQueryResultFlags queryResultFlags)
 {
     struct vkCmdCopyQueryPoolResultsToMemoryKHR_params params;
+    if (gl_vk_active) { gl_vkCmdCopyQueryPoolResultsToMemoryKHR(commandBuffer, queryPool, firstQuery, queryCount, pDstRange, dstFlags, queryResultFlags); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.firstQuery = firstQuery;
@@ -1057,6 +1164,7 @@ void WINAPI vkCmdCopyQueryPoolResultsToMemoryKHR(VkCommandBuffer commandBuffer, 
 void WINAPI vkCmdCopyTensorARM(VkCommandBuffer commandBuffer, const VkCopyTensorInfoARM *pCopyTensorInfo)
 {
     struct vkCmdCopyTensorARM_params params;
+    if (gl_vk_active) { gl_vkCmdCopyTensorARM(commandBuffer, pCopyTensorInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pCopyTensorInfo = pCopyTensorInfo;
     UNIX_CALL(vkCmdCopyTensorARM, &params);
@@ -1065,6 +1173,7 @@ void WINAPI vkCmdCopyTensorARM(VkCommandBuffer commandBuffer, const VkCopyTensor
 void WINAPI vkCmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer, const VkCuLaunchInfoNVX *pLaunchInfo)
 {
     struct vkCmdCuLaunchKernelNVX_params params;
+    if (gl_vk_active) { gl_vkCmdCuLaunchKernelNVX(commandBuffer, pLaunchInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pLaunchInfo = pLaunchInfo;
     UNIX_CALL(vkCmdCuLaunchKernelNVX, &params);
@@ -1073,6 +1182,7 @@ void WINAPI vkCmdCuLaunchKernelNVX(VkCommandBuffer commandBuffer, const VkCuLaun
 void WINAPI vkCmdDebugMarkerBeginEXT(VkCommandBuffer commandBuffer, const VkDebugMarkerMarkerInfoEXT *pMarkerInfo)
 {
     struct vkCmdDebugMarkerBeginEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDebugMarkerBeginEXT(commandBuffer, pMarkerInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pMarkerInfo = pMarkerInfo;
     UNIX_CALL(vkCmdDebugMarkerBeginEXT, &params);
@@ -1081,6 +1191,7 @@ void WINAPI vkCmdDebugMarkerBeginEXT(VkCommandBuffer commandBuffer, const VkDebu
 void WINAPI vkCmdDebugMarkerEndEXT(VkCommandBuffer commandBuffer)
 {
     struct vkCmdDebugMarkerEndEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDebugMarkerEndEXT(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdDebugMarkerEndEXT, &params);
 }
@@ -1088,6 +1199,7 @@ void WINAPI vkCmdDebugMarkerEndEXT(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdDebugMarkerInsertEXT(VkCommandBuffer commandBuffer, const VkDebugMarkerMarkerInfoEXT *pMarkerInfo)
 {
     struct vkCmdDebugMarkerInsertEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDebugMarkerInsertEXT(commandBuffer, pMarkerInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pMarkerInfo = pMarkerInfo;
     UNIX_CALL(vkCmdDebugMarkerInsertEXT, &params);
@@ -1096,6 +1208,7 @@ void WINAPI vkCmdDebugMarkerInsertEXT(VkCommandBuffer commandBuffer, const VkDeb
 void WINAPI vkCmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDecodeInfoKHR *pDecodeInfo)
 {
     struct vkCmdDecodeVideoKHR_params params;
+    if (gl_vk_active) { gl_vkCmdDecodeVideoKHR(commandBuffer, pDecodeInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pDecodeInfo = pDecodeInfo;
     UNIX_CALL(vkCmdDecodeVideoKHR, &params);
@@ -1104,6 +1217,7 @@ void WINAPI vkCmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDeco
 void WINAPI vkCmdDecompressMemoryEXT(VkCommandBuffer commandBuffer, const VkDecompressMemoryInfoEXT *pDecompressMemoryInfoEXT)
 {
     struct vkCmdDecompressMemoryEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDecompressMemoryEXT(commandBuffer, pDecompressMemoryInfoEXT); return; }
     params.commandBuffer = commandBuffer;
     params.pDecompressMemoryInfoEXT = pDecompressMemoryInfoEXT;
     UNIX_CALL(vkCmdDecompressMemoryEXT, &params);
@@ -1112,6 +1226,7 @@ void WINAPI vkCmdDecompressMemoryEXT(VkCommandBuffer commandBuffer, const VkDeco
 void WINAPI vkCmdDecompressMemoryIndirectCountEXT(VkCommandBuffer commandBuffer, VkMemoryDecompressionMethodFlagsEXT decompressionMethod, VkDeviceAddress indirectCommandsAddress, VkDeviceAddress indirectCommandsCountAddress, uint32_t maxDecompressionCount, uint32_t stride)
 {
     struct vkCmdDecompressMemoryIndirectCountEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDecompressMemoryIndirectCountEXT(commandBuffer, decompressionMethod, indirectCommandsAddress, indirectCommandsCountAddress, maxDecompressionCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.decompressionMethod = decompressionMethod;
     params.indirectCommandsAddress = indirectCommandsAddress;
@@ -1124,6 +1239,7 @@ void WINAPI vkCmdDecompressMemoryIndirectCountEXT(VkCommandBuffer commandBuffer,
 void WINAPI vkCmdDecompressMemoryIndirectCountNV(VkCommandBuffer commandBuffer, VkDeviceAddress indirectCommandsAddress, VkDeviceAddress indirectCommandsCountAddress, uint32_t stride)
 {
     struct vkCmdDecompressMemoryIndirectCountNV_params params;
+    if (gl_vk_active) { gl_vkCmdDecompressMemoryIndirectCountNV(commandBuffer, indirectCommandsAddress, indirectCommandsCountAddress, stride); return; }
     params.commandBuffer = commandBuffer;
     params.indirectCommandsAddress = indirectCommandsAddress;
     params.indirectCommandsCountAddress = indirectCommandsCountAddress;
@@ -1134,6 +1250,7 @@ void WINAPI vkCmdDecompressMemoryIndirectCountNV(VkCommandBuffer commandBuffer, 
 void WINAPI vkCmdDecompressMemoryNV(VkCommandBuffer commandBuffer, uint32_t decompressRegionCount, const VkDecompressMemoryRegionNV *pDecompressMemoryRegions)
 {
     struct vkCmdDecompressMemoryNV_params params;
+    if (gl_vk_active) { gl_vkCmdDecompressMemoryNV(commandBuffer, decompressRegionCount, pDecompressMemoryRegions); return; }
     params.commandBuffer = commandBuffer;
     params.decompressRegionCount = decompressRegionCount;
     params.pDecompressMemoryRegions = pDecompressMemoryRegions;
@@ -1143,6 +1260,7 @@ void WINAPI vkCmdDecompressMemoryNV(VkCommandBuffer commandBuffer, uint32_t deco
 void WINAPI vkCmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     struct vkCmdDispatch_params params;
+    if (gl_vk_active) { gl_vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ); return; }
     params.commandBuffer = commandBuffer;
     params.groupCountX = groupCountX;
     params.groupCountY = groupCountY;
@@ -1153,6 +1271,7 @@ void WINAPI vkCmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, u
 void WINAPI vkCmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     struct vkCmdDispatchBase_params params;
+    if (gl_vk_active) { gl_vkCmdDispatchBase(commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ); return; }
     params.commandBuffer = commandBuffer;
     params.baseGroupX = baseGroupX;
     params.baseGroupY = baseGroupY;
@@ -1166,6 +1285,7 @@ void WINAPI vkCmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX
 void WINAPI vkCmdDispatchBaseKHR(VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     struct vkCmdDispatchBaseKHR_params params;
+    if (gl_vk_active) { gl_vkCmdDispatchBaseKHR(commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY, groupCountZ); return; }
     params.commandBuffer = commandBuffer;
     params.baseGroupX = baseGroupX;
     params.baseGroupY = baseGroupY;
@@ -1179,6 +1299,7 @@ void WINAPI vkCmdDispatchBaseKHR(VkCommandBuffer commandBuffer, uint32_t baseGro
 void WINAPI vkCmdDispatchDataGraphARM(VkCommandBuffer commandBuffer, VkDataGraphPipelineSessionARM session, const VkDataGraphPipelineDispatchInfoARM *pInfo)
 {
     struct vkCmdDispatchDataGraphARM_params params;
+    if (gl_vk_active) { gl_vkCmdDispatchDataGraphARM(commandBuffer, session, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.session = session;
     params.pInfo = pInfo;
@@ -1188,6 +1309,7 @@ void WINAPI vkCmdDispatchDataGraphARM(VkCommandBuffer commandBuffer, VkDataGraph
 void WINAPI vkCmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset)
 {
     struct vkCmdDispatchIndirect_params params;
+    if (gl_vk_active) { gl_vkCmdDispatchIndirect(commandBuffer, buffer, offset); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1197,6 +1319,7 @@ void WINAPI vkCmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer
 void WINAPI vkCmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndirect2InfoKHR *pInfo)
 {
     struct vkCmdDispatchIndirect2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdDispatchIndirect2KHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDispatchIndirect2KHR, &params);
@@ -1205,6 +1328,7 @@ void WINAPI vkCmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDis
 void WINAPI vkCmdDispatchTileQCOM(VkCommandBuffer commandBuffer, const VkDispatchTileInfoQCOM *pDispatchTileInfo)
 {
     struct vkCmdDispatchTileQCOM_params params;
+    if (gl_vk_active) { gl_vkCmdDispatchTileQCOM(commandBuffer, pDispatchTileInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pDispatchTileInfo = pDispatchTileInfo;
     UNIX_CALL(vkCmdDispatchTileQCOM, &params);
@@ -1213,6 +1337,7 @@ void WINAPI vkCmdDispatchTileQCOM(VkCommandBuffer commandBuffer, const VkDispatc
 void WINAPI vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
 {
     struct vkCmdDraw_params params;
+    if (gl_vk_active) { gl_vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance); return; }
     params.commandBuffer = commandBuffer;
     params.vertexCount = vertexCount;
     params.instanceCount = instanceCount;
@@ -1224,6 +1349,7 @@ void WINAPI vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint3
 void WINAPI vkCmdDrawClusterHUAWEI(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     struct vkCmdDrawClusterHUAWEI_params params;
+    if (gl_vk_active) { gl_vkCmdDrawClusterHUAWEI(commandBuffer, groupCountX, groupCountY, groupCountZ); return; }
     params.commandBuffer = commandBuffer;
     params.groupCountX = groupCountX;
     params.groupCountY = groupCountY;
@@ -1234,6 +1360,7 @@ void WINAPI vkCmdDrawClusterHUAWEI(VkCommandBuffer commandBuffer, uint32_t group
 void WINAPI vkCmdDrawClusterIndirectHUAWEI(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset)
 {
     struct vkCmdDrawClusterIndirectHUAWEI_params params;
+    if (gl_vk_active) { gl_vkCmdDrawClusterIndirectHUAWEI(commandBuffer, buffer, offset); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1243,6 +1370,7 @@ void WINAPI vkCmdDrawClusterIndirectHUAWEI(VkCommandBuffer commandBuffer, VkBuff
 void WINAPI vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
 {
     struct vkCmdDrawIndexed_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance); return; }
     params.commandBuffer = commandBuffer;
     params.indexCount = indexCount;
     params.instanceCount = instanceCount;
@@ -1255,6 +1383,7 @@ void WINAPI vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
 void WINAPI vkCmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
     struct vkCmdDrawIndexedIndirect_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexedIndirect(commandBuffer, buffer, offset, drawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1266,6 +1395,7 @@ void WINAPI vkCmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buf
 void WINAPI vkCmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
 {
     struct vkCmdDrawIndexedIndirect2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexedIndirect2KHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDrawIndexedIndirect2KHR, &params);
@@ -1274,6 +1404,7 @@ void WINAPI vkCmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer, const Vk
 void WINAPI vkCmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawIndexedIndirectCount_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1287,6 +1418,7 @@ void WINAPI vkCmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffe
 void WINAPI vkCmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirectCount2InfoKHR *pInfo)
 {
     struct vkCmdDrawIndexedIndirectCount2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexedIndirectCount2KHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDrawIndexedIndirectCount2KHR, &params);
@@ -1295,6 +1427,7 @@ void WINAPI vkCmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer, con
 void WINAPI vkCmdDrawIndexedIndirectCountAMD(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawIndexedIndirectCountAMD_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexedIndirectCountAMD(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1308,6 +1441,7 @@ void WINAPI vkCmdDrawIndexedIndirectCountAMD(VkCommandBuffer commandBuffer, VkBu
 void WINAPI vkCmdDrawIndexedIndirectCountKHR(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawIndexedIndirectCountKHR_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndexedIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1321,6 +1455,7 @@ void WINAPI vkCmdDrawIndexedIndirectCountKHR(VkCommandBuffer commandBuffer, VkBu
 void WINAPI vkCmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
     struct vkCmdDrawIndirect_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirect(commandBuffer, buffer, offset, drawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1332,6 +1467,7 @@ void WINAPI vkCmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, Vk
 void WINAPI vkCmdDrawIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
 {
     struct vkCmdDrawIndirect2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirect2KHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDrawIndirect2KHR, &params);
@@ -1340,6 +1476,7 @@ void WINAPI vkCmdDrawIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawInd
 void WINAPI vkCmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance, const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo, uint32_t counterOffset, uint32_t vertexStride)
 {
     struct vkCmdDrawIndirectByteCount2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirectByteCount2EXT(commandBuffer, instanceCount, firstInstance, pCounterInfo, counterOffset, vertexStride); return; }
     params.commandBuffer = commandBuffer;
     params.instanceCount = instanceCount;
     params.firstInstance = firstInstance;
@@ -1352,6 +1489,7 @@ void WINAPI vkCmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer, uint32
 void WINAPI vkCmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance, VkBuffer counterBuffer, VkDeviceSize counterBufferOffset, uint32_t counterOffset, uint32_t vertexStride)
 {
     struct vkCmdDrawIndirectByteCountEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirectByteCountEXT(commandBuffer, instanceCount, firstInstance, counterBuffer, counterBufferOffset, counterOffset, vertexStride); return; }
     params.commandBuffer = commandBuffer;
     params.instanceCount = instanceCount;
     params.firstInstance = firstInstance;
@@ -1365,6 +1503,7 @@ void WINAPI vkCmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_
 void WINAPI vkCmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawIndirectCount_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1378,6 +1517,7 @@ void WINAPI vkCmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffe
 void WINAPI vkCmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirectCount2InfoKHR *pInfo)
 {
     struct vkCmdDrawIndirectCount2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirectCount2KHR(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDrawIndirectCount2KHR, &params);
@@ -1386,6 +1526,7 @@ void WINAPI vkCmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer, const VkDr
 void WINAPI vkCmdDrawIndirectCountAMD(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawIndirectCountAMD_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirectCountAMD(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1399,6 +1540,7 @@ void WINAPI vkCmdDrawIndirectCountAMD(VkCommandBuffer commandBuffer, VkBuffer bu
 void WINAPI vkCmdDrawIndirectCountKHR(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawIndirectCountKHR_params params;
+    if (gl_vk_active) { gl_vkCmdDrawIndirectCountKHR(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1412,6 +1554,7 @@ void WINAPI vkCmdDrawIndirectCountKHR(VkCommandBuffer commandBuffer, VkBuffer bu
 void WINAPI vkCmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     struct vkCmdDrawMeshTasksEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksEXT(commandBuffer, groupCountX, groupCountY, groupCountZ); return; }
     params.commandBuffer = commandBuffer;
     params.groupCountX = groupCountX;
     params.groupCountY = groupCountY;
@@ -1422,6 +1565,7 @@ void WINAPI vkCmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t groupC
 void WINAPI vkCmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
 {
     struct vkCmdDrawMeshTasksIndirect2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksIndirect2EXT(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDrawMeshTasksIndirect2EXT, &params);
@@ -1430,6 +1574,7 @@ void WINAPI vkCmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer, const 
 void WINAPI vkCmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer, const VkDrawIndirectCount2InfoKHR *pInfo)
 {
     struct vkCmdDrawMeshTasksIndirectCount2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksIndirectCount2EXT(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdDrawMeshTasksIndirectCount2EXT, &params);
@@ -1438,6 +1583,7 @@ void WINAPI vkCmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer, c
 void WINAPI vkCmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawMeshTasksIndirectCountEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksIndirectCountEXT(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1451,6 +1597,7 @@ void WINAPI vkCmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, Vk
 void WINAPI vkCmdDrawMeshTasksIndirectCountNV(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
     struct vkCmdDrawMeshTasksIndirectCountNV_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksIndirectCountNV(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1464,6 +1611,7 @@ void WINAPI vkCmdDrawMeshTasksIndirectCountNV(VkCommandBuffer commandBuffer, VkB
 void WINAPI vkCmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
     struct vkCmdDrawMeshTasksIndirectEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksIndirectEXT(commandBuffer, buffer, offset, drawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1475,6 +1623,7 @@ void WINAPI vkCmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffe
 void WINAPI vkCmdDrawMeshTasksIndirectNV(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
     struct vkCmdDrawMeshTasksIndirectNV_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksIndirectNV(commandBuffer, buffer, offset, drawCount, stride); return; }
     params.commandBuffer = commandBuffer;
     params.buffer = buffer;
     params.offset = offset;
@@ -1486,6 +1635,7 @@ void WINAPI vkCmdDrawMeshTasksIndirectNV(VkCommandBuffer commandBuffer, VkBuffer
 void WINAPI vkCmdDrawMeshTasksNV(VkCommandBuffer commandBuffer, uint32_t taskCount, uint32_t firstTask)
 {
     struct vkCmdDrawMeshTasksNV_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMeshTasksNV(commandBuffer, taskCount, firstTask); return; }
     params.commandBuffer = commandBuffer;
     params.taskCount = taskCount;
     params.firstTask = firstTask;
@@ -1495,6 +1645,7 @@ void WINAPI vkCmdDrawMeshTasksNV(VkCommandBuffer commandBuffer, uint32_t taskCou
 void WINAPI vkCmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount, const VkMultiDrawInfoEXT *pVertexInfo, uint32_t instanceCount, uint32_t firstInstance, uint32_t stride)
 {
     struct vkCmdDrawMultiEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMultiEXT(commandBuffer, drawCount, pVertexInfo, instanceCount, firstInstance, stride); return; }
     params.commandBuffer = commandBuffer;
     params.drawCount = drawCount;
     params.pVertexInfo = pVertexInfo;
@@ -1507,6 +1658,7 @@ void WINAPI vkCmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
 void WINAPI vkCmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount, const VkMultiDrawIndexedInfoEXT *pIndexInfo, uint32_t instanceCount, uint32_t firstInstance, uint32_t stride, const int32_t *pVertexOffset)
 {
     struct vkCmdDrawMultiIndexedEXT_params params;
+    if (gl_vk_active) { gl_vkCmdDrawMultiIndexedEXT(commandBuffer, drawCount, pIndexInfo, instanceCount, firstInstance, stride, pVertexOffset); return; }
     params.commandBuffer = commandBuffer;
     params.drawCount = drawCount;
     params.pIndexInfo = pIndexInfo;
@@ -1520,6 +1672,7 @@ void WINAPI vkCmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t dra
 void WINAPI vkCmdEncodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoEncodeInfoKHR *pEncodeInfo)
 {
     struct vkCmdEncodeVideoKHR_params params;
+    if (gl_vk_active) { gl_vkCmdEncodeVideoKHR(commandBuffer, pEncodeInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pEncodeInfo = pEncodeInfo;
     UNIX_CALL(vkCmdEncodeVideoKHR, &params);
@@ -1528,6 +1681,7 @@ void WINAPI vkCmdEncodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoEnco
 void WINAPI vkCmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 {
     struct vkCmdEndConditionalRenderingEXT_params params;
+    if (gl_vk_active) { gl_vkCmdEndConditionalRenderingEXT(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdEndConditionalRenderingEXT, &params);
 }
@@ -1535,6 +1689,7 @@ void WINAPI vkCmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer)
 {
     struct vkCmdEndDebugUtilsLabelEXT_params params;
+    if (gl_vk_active) { gl_vkCmdEndDebugUtilsLabelEXT(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdEndDebugUtilsLabelEXT, &params);
 }
@@ -1542,6 +1697,7 @@ void WINAPI vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdEndGpaSampleAMD(VkCommandBuffer commandBuffer, VkGpaSessionAMD gpaSession, uint32_t sampleID)
 {
     struct vkCmdEndGpaSampleAMD_params params;
+    if (gl_vk_active) { gl_vkCmdEndGpaSampleAMD(commandBuffer, gpaSession, sampleID); return; }
     params.commandBuffer = commandBuffer;
     params.gpaSession = gpaSession;
     params.sampleID = sampleID;
@@ -1551,6 +1707,7 @@ void WINAPI vkCmdEndGpaSampleAMD(VkCommandBuffer commandBuffer, VkGpaSessionAMD 
 VkResult WINAPI vkCmdEndGpaSessionAMD(VkCommandBuffer commandBuffer, VkGpaSessionAMD gpaSession)
 {
     struct vkCmdEndGpaSessionAMD_params params;
+    if (gl_vk_active) return gl_vkCmdEndGpaSessionAMD(commandBuffer, gpaSession);
     params.commandBuffer = commandBuffer;
     params.gpaSession = gpaSession;
     UNIX_CALL_CHECKED(vkCmdEndGpaSessionAMD, &params);
@@ -1560,6 +1717,7 @@ VkResult WINAPI vkCmdEndGpaSessionAMD(VkCommandBuffer commandBuffer, VkGpaSessio
 void WINAPI vkCmdEndPerTileExecutionQCOM(VkCommandBuffer commandBuffer, const VkPerTileEndInfoQCOM *pPerTileEndInfo)
 {
     struct vkCmdEndPerTileExecutionQCOM_params params;
+    if (gl_vk_active) { gl_vkCmdEndPerTileExecutionQCOM(commandBuffer, pPerTileEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPerTileEndInfo = pPerTileEndInfo;
     UNIX_CALL(vkCmdEndPerTileExecutionQCOM, &params);
@@ -1568,6 +1726,7 @@ void WINAPI vkCmdEndPerTileExecutionQCOM(VkCommandBuffer commandBuffer, const Vk
 void WINAPI vkCmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query)
 {
     struct vkCmdEndQuery_params params;
+    if (gl_vk_active) { gl_vkCmdEndQuery(commandBuffer, queryPool, query); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.query = query;
@@ -1577,6 +1736,7 @@ void WINAPI vkCmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, 
 void WINAPI vkCmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, uint32_t index)
 {
     struct vkCmdEndQueryIndexedEXT_params params;
+    if (gl_vk_active) { gl_vkCmdEndQueryIndexedEXT(commandBuffer, queryPool, query, index); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.query = query;
@@ -1587,6 +1747,7 @@ void WINAPI vkCmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool q
 void WINAPI vkCmdEndRenderPass(VkCommandBuffer commandBuffer)
 {
     struct vkCmdEndRenderPass_params params;
+    if (gl_vk_active) { gl_vkCmdEndRenderPass(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdEndRenderPass, &params);
 }
@@ -1594,6 +1755,7 @@ void WINAPI vkCmdEndRenderPass(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdEndRenderPass2(VkCommandBuffer commandBuffer, const VkSubpassEndInfo *pSubpassEndInfo)
 {
     struct vkCmdEndRenderPass2_params params;
+    if (gl_vk_active) { gl_vkCmdEndRenderPass2(commandBuffer, pSubpassEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pSubpassEndInfo = pSubpassEndInfo;
     UNIX_CALL(vkCmdEndRenderPass2, &params);
@@ -1602,6 +1764,7 @@ void WINAPI vkCmdEndRenderPass2(VkCommandBuffer commandBuffer, const VkSubpassEn
 void WINAPI vkCmdEndRenderPass2KHR(VkCommandBuffer commandBuffer, const VkSubpassEndInfo *pSubpassEndInfo)
 {
     struct vkCmdEndRenderPass2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdEndRenderPass2KHR(commandBuffer, pSubpassEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pSubpassEndInfo = pSubpassEndInfo;
     UNIX_CALL(vkCmdEndRenderPass2KHR, &params);
@@ -1610,6 +1773,7 @@ void WINAPI vkCmdEndRenderPass2KHR(VkCommandBuffer commandBuffer, const VkSubpas
 void WINAPI vkCmdEndRendering(VkCommandBuffer commandBuffer)
 {
     struct vkCmdEndRendering_params params;
+    if (gl_vk_active) { gl_vkCmdEndRendering(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdEndRendering, &params);
 }
@@ -1617,6 +1781,7 @@ void WINAPI vkCmdEndRendering(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdEndRendering2EXT(VkCommandBuffer commandBuffer, const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
     struct vkCmdEndRendering2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdEndRendering2EXT(commandBuffer, pRenderingEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderingEndInfo = pRenderingEndInfo;
     UNIX_CALL(vkCmdEndRendering2EXT, &params);
@@ -1625,6 +1790,7 @@ void WINAPI vkCmdEndRendering2EXT(VkCommandBuffer commandBuffer, const VkRenderi
 void WINAPI vkCmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
     struct vkCmdEndRendering2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdEndRendering2KHR(commandBuffer, pRenderingEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pRenderingEndInfo = pRenderingEndInfo;
     UNIX_CALL(vkCmdEndRendering2KHR, &params);
@@ -1633,6 +1799,7 @@ void WINAPI vkCmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderi
 void WINAPI vkCmdEndRenderingKHR(VkCommandBuffer commandBuffer)
 {
     struct vkCmdEndRenderingKHR_params params;
+    if (gl_vk_active) { gl_vkCmdEndRenderingKHR(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdEndRenderingKHR, &params);
 }
@@ -1640,6 +1807,7 @@ void WINAPI vkCmdEndRenderingKHR(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdEndShaderInstrumentationARM(VkCommandBuffer commandBuffer)
 {
     struct vkCmdEndShaderInstrumentationARM_params params;
+    if (gl_vk_active) { gl_vkCmdEndShaderInstrumentationARM(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdEndShaderInstrumentationARM, &params);
 }
@@ -1647,6 +1815,7 @@ void WINAPI vkCmdEndShaderInstrumentationARM(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdEndTransformFeedback2EXT(VkCommandBuffer commandBuffer, uint32_t firstCounterRange, uint32_t counterRangeCount, const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
     struct vkCmdEndTransformFeedback2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdEndTransformFeedback2EXT(commandBuffer, firstCounterRange, counterRangeCount, pCounterInfos); return; }
     params.commandBuffer = commandBuffer;
     params.firstCounterRange = firstCounterRange;
     params.counterRangeCount = counterRangeCount;
@@ -1657,6 +1826,7 @@ void WINAPI vkCmdEndTransformFeedback2EXT(VkCommandBuffer commandBuffer, uint32_
 void WINAPI vkCmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer, uint32_t counterBufferCount, const VkBuffer *pCounterBuffers, const VkDeviceSize *pCounterBufferOffsets)
 {
     struct vkCmdEndTransformFeedbackEXT_params params;
+    if (gl_vk_active) { gl_vkCmdEndTransformFeedbackEXT(commandBuffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets); return; }
     params.commandBuffer = commandBuffer;
     params.firstCounterBuffer = firstCounterBuffer;
     params.counterBufferCount = counterBufferCount;
@@ -1668,6 +1838,7 @@ void WINAPI vkCmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t
 void WINAPI vkCmdEndVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoEndCodingInfoKHR *pEndCodingInfo)
 {
     struct vkCmdEndVideoCodingKHR_params params;
+    if (gl_vk_active) { gl_vkCmdEndVideoCodingKHR(commandBuffer, pEndCodingInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pEndCodingInfo = pEndCodingInfo;
     UNIX_CALL(vkCmdEndVideoCodingKHR, &params);
@@ -1676,6 +1847,7 @@ void WINAPI vkCmdEndVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoE
 void WINAPI vkCmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCount, const VkCommandBuffer *pCommandBuffers)
 {
     struct vkCmdExecuteCommands_params params;
+    if (gl_vk_active) { gl_vkCmdExecuteCommands(commandBuffer, commandBufferCount, pCommandBuffers); return; }
     params.commandBuffer = commandBuffer;
     params.commandBufferCount = commandBufferCount;
     params.pCommandBuffers = pCommandBuffers;
@@ -1685,6 +1857,7 @@ void WINAPI vkCmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t command
 void WINAPI vkCmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPreprocessed, const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo)
 {
     struct vkCmdExecuteGeneratedCommandsEXT_params params;
+    if (gl_vk_active) { gl_vkCmdExecuteGeneratedCommandsEXT(commandBuffer, isPreprocessed, pGeneratedCommandsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.isPreprocessed = isPreprocessed;
     params.pGeneratedCommandsInfo = pGeneratedCommandsInfo;
@@ -1694,6 +1867,7 @@ void WINAPI vkCmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBo
 void WINAPI vkCmdExecuteGeneratedCommandsNV(VkCommandBuffer commandBuffer, VkBool32 isPreprocessed, const VkGeneratedCommandsInfoNV *pGeneratedCommandsInfo)
 {
     struct vkCmdExecuteGeneratedCommandsNV_params params;
+    if (gl_vk_active) { gl_vkCmdExecuteGeneratedCommandsNV(commandBuffer, isPreprocessed, pGeneratedCommandsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.isPreprocessed = isPreprocessed;
     params.pGeneratedCommandsInfo = pGeneratedCommandsInfo;
@@ -1703,6 +1877,7 @@ void WINAPI vkCmdExecuteGeneratedCommandsNV(VkCommandBuffer commandBuffer, VkBoo
 void WINAPI vkCmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize size, uint32_t data)
 {
     struct vkCmdFillBuffer_params params;
+    if (gl_vk_active) { gl_vkCmdFillBuffer(commandBuffer, dstBuffer, dstOffset, size, data); return; }
     params.commandBuffer = commandBuffer;
     params.dstBuffer = dstBuffer;
     params.dstOffset = dstOffset;
@@ -1714,6 +1889,7 @@ void WINAPI vkCmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, V
 void WINAPI vkCmdFillMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddressRangeKHR *pDstRange, VkAddressCommandFlagsKHR dstFlags, uint32_t data)
 {
     struct vkCmdFillMemoryKHR_params params;
+    if (gl_vk_active) { gl_vkCmdFillMemoryKHR(commandBuffer, pDstRange, dstFlags, data); return; }
     params.commandBuffer = commandBuffer;
     params.pDstRange = pDstRange;
     params.dstFlags = dstFlags;
@@ -1724,6 +1900,7 @@ void WINAPI vkCmdFillMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddr
 void WINAPI vkCmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT *pLabelInfo)
 {
     struct vkCmdInsertDebugUtilsLabelEXT_params params;
+    if (gl_vk_active) { gl_vkCmdInsertDebugUtilsLabelEXT(commandBuffer, pLabelInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pLabelInfo = pLabelInfo;
     UNIX_CALL(vkCmdInsertDebugUtilsLabelEXT, &params);
@@ -1732,6 +1909,7 @@ void WINAPI vkCmdInsertDebugUtilsLabelEXT(VkCommandBuffer commandBuffer, const V
 void WINAPI vkCmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
 {
     struct vkCmdNextSubpass_params params;
+    if (gl_vk_active) { gl_vkCmdNextSubpass(commandBuffer, contents); return; }
     params.commandBuffer = commandBuffer;
     params.contents = contents;
     UNIX_CALL(vkCmdNextSubpass, &params);
@@ -1740,6 +1918,7 @@ void WINAPI vkCmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents co
 void WINAPI vkCmdNextSubpass2(VkCommandBuffer commandBuffer, const VkSubpassBeginInfo *pSubpassBeginInfo, const VkSubpassEndInfo *pSubpassEndInfo)
 {
     struct vkCmdNextSubpass2_params params;
+    if (gl_vk_active) { gl_vkCmdNextSubpass2(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pSubpassBeginInfo = pSubpassBeginInfo;
     params.pSubpassEndInfo = pSubpassEndInfo;
@@ -1749,6 +1928,7 @@ void WINAPI vkCmdNextSubpass2(VkCommandBuffer commandBuffer, const VkSubpassBegi
 void WINAPI vkCmdNextSubpass2KHR(VkCommandBuffer commandBuffer, const VkSubpassBeginInfo *pSubpassBeginInfo, const VkSubpassEndInfo *pSubpassEndInfo)
 {
     struct vkCmdNextSubpass2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdNextSubpass2KHR(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pSubpassBeginInfo = pSubpassBeginInfo;
     params.pSubpassEndInfo = pSubpassEndInfo;
@@ -1758,6 +1938,7 @@ void WINAPI vkCmdNextSubpass2KHR(VkCommandBuffer commandBuffer, const VkSubpassB
 void WINAPI vkCmdOpticalFlowExecuteNV(VkCommandBuffer commandBuffer, VkOpticalFlowSessionNV session, const VkOpticalFlowExecuteInfoNV *pExecuteInfo)
 {
     struct vkCmdOpticalFlowExecuteNV_params params;
+    if (gl_vk_active) { gl_vkCmdOpticalFlowExecuteNV(commandBuffer, session, pExecuteInfo); return; }
     params.commandBuffer = commandBuffer;
     params.session = session;
     params.pExecuteInfo = pExecuteInfo;
@@ -1767,6 +1948,7 @@ void WINAPI vkCmdOpticalFlowExecuteNV(VkCommandBuffer commandBuffer, VkOpticalFl
 void WINAPI vkCmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier *pMemoryBarriers, uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier *pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier *pImageMemoryBarriers)
 {
     struct vkCmdPipelineBarrier_params params;
+    if (gl_vk_active) { gl_vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers); return; }
     params.commandBuffer = commandBuffer;
     params.srcStageMask = srcStageMask;
     params.dstStageMask = dstStageMask;
@@ -1783,6 +1965,7 @@ void WINAPI vkCmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageF
 void WINAPI vkCmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo)
 {
     struct vkCmdPipelineBarrier2_params params;
+    if (gl_vk_active) { gl_vkCmdPipelineBarrier2(commandBuffer, pDependencyInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pDependencyInfo = pDependencyInfo;
     UNIX_CALL(vkCmdPipelineBarrier2, &params);
@@ -1791,6 +1974,7 @@ void WINAPI vkCmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDepende
 void WINAPI vkCmdPipelineBarrier2KHR(VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo)
 {
     struct vkCmdPipelineBarrier2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdPipelineBarrier2KHR(commandBuffer, pDependencyInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pDependencyInfo = pDependencyInfo;
     UNIX_CALL(vkCmdPipelineBarrier2KHR, &params);
@@ -1799,6 +1983,7 @@ void WINAPI vkCmdPipelineBarrier2KHR(VkCommandBuffer commandBuffer, const VkDepe
 void WINAPI vkCmdPreprocessGeneratedCommandsEXT(VkCommandBuffer commandBuffer, const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo, VkCommandBuffer stateCommandBuffer)
 {
     struct vkCmdPreprocessGeneratedCommandsEXT_params params;
+    if (gl_vk_active) { gl_vkCmdPreprocessGeneratedCommandsEXT(commandBuffer, pGeneratedCommandsInfo, stateCommandBuffer); return; }
     params.commandBuffer = commandBuffer;
     params.pGeneratedCommandsInfo = pGeneratedCommandsInfo;
     params.stateCommandBuffer = stateCommandBuffer;
@@ -1808,6 +1993,7 @@ void WINAPI vkCmdPreprocessGeneratedCommandsEXT(VkCommandBuffer commandBuffer, c
 void WINAPI vkCmdPreprocessGeneratedCommandsNV(VkCommandBuffer commandBuffer, const VkGeneratedCommandsInfoNV *pGeneratedCommandsInfo)
 {
     struct vkCmdPreprocessGeneratedCommandsNV_params params;
+    if (gl_vk_active) { gl_vkCmdPreprocessGeneratedCommandsNV(commandBuffer, pGeneratedCommandsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pGeneratedCommandsInfo = pGeneratedCommandsInfo;
     UNIX_CALL(vkCmdPreprocessGeneratedCommandsNV, &params);
@@ -1816,6 +2002,7 @@ void WINAPI vkCmdPreprocessGeneratedCommandsNV(VkCommandBuffer commandBuffer, co
 void WINAPI vkCmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void *pValues)
 {
     struct vkCmdPushConstants_params params;
+    if (gl_vk_active) { gl_vkCmdPushConstants(commandBuffer, layout, stageFlags, offset, size, pValues); return; }
     params.commandBuffer = commandBuffer;
     params.layout = layout;
     params.stageFlags = stageFlags;
@@ -1828,6 +2015,7 @@ void WINAPI vkCmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout l
 void WINAPI vkCmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
 {
     struct vkCmdPushConstants2_params params;
+    if (gl_vk_active) { gl_vkCmdPushConstants2(commandBuffer, pPushConstantsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushConstantsInfo = pPushConstantsInfo;
     UNIX_CALL(vkCmdPushConstants2, &params);
@@ -1836,6 +2024,7 @@ void WINAPI vkCmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConst
 void WINAPI vkCmdPushConstants2KHR(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
 {
     struct vkCmdPushConstants2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdPushConstants2KHR(commandBuffer, pPushConstantsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushConstantsInfo = pPushConstantsInfo;
     UNIX_CALL(vkCmdPushConstants2KHR, &params);
@@ -1844,6 +2033,7 @@ void WINAPI vkCmdPushConstants2KHR(VkCommandBuffer commandBuffer, const VkPushCo
 void WINAPI vkCmdPushDataEXT(VkCommandBuffer commandBuffer, const VkPushDataInfoEXT *pPushDataInfo)
 {
     struct vkCmdPushDataEXT_params params;
+    if (gl_vk_active) { gl_vkCmdPushDataEXT(commandBuffer, pPushDataInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushDataInfo = pPushDataInfo;
     UNIX_CALL(vkCmdPushDataEXT, &params);
@@ -1852,6 +2042,7 @@ void WINAPI vkCmdPushDataEXT(VkCommandBuffer commandBuffer, const VkPushDataInfo
 void WINAPI vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites)
 {
     struct vkCmdPushDescriptorSet_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSet(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.layout = layout;
@@ -1864,6 +2055,7 @@ void WINAPI vkCmdPushDescriptorSet(VkCommandBuffer commandBuffer, VkPipelineBind
 void WINAPI vkCmdPushDescriptorSet2(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
 {
     struct vkCmdPushDescriptorSet2_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSet2(commandBuffer, pPushDescriptorSetInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushDescriptorSetInfo = pPushDescriptorSetInfo;
     UNIX_CALL(vkCmdPushDescriptorSet2, &params);
@@ -1872,6 +2064,7 @@ void WINAPI vkCmdPushDescriptorSet2(VkCommandBuffer commandBuffer, const VkPushD
 void WINAPI vkCmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
 {
     struct vkCmdPushDescriptorSet2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSet2KHR(commandBuffer, pPushDescriptorSetInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushDescriptorSetInfo = pPushDescriptorSetInfo;
     UNIX_CALL(vkCmdPushDescriptorSet2KHR, &params);
@@ -1880,6 +2073,7 @@ void WINAPI vkCmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPu
 void WINAPI vkCmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites)
 {
     struct vkCmdPushDescriptorSetKHR_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSetKHR(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.layout = layout;
@@ -1892,6 +2086,7 @@ void WINAPI vkCmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer, VkPipelineB
 void WINAPI vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate, VkPipelineLayout layout, uint32_t set, const void *pData)
 {
     struct vkCmdPushDescriptorSetWithTemplate_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSetWithTemplate(commandBuffer, descriptorUpdateTemplate, layout, set, pData); return; }
     params.commandBuffer = commandBuffer;
     params.descriptorUpdateTemplate = descriptorUpdateTemplate;
     params.layout = layout;
@@ -1903,6 +2098,7 @@ void WINAPI vkCmdPushDescriptorSetWithTemplate(VkCommandBuffer commandBuffer, Vk
 void WINAPI vkCmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer, const VkPushDescriptorSetWithTemplateInfo *pPushDescriptorSetWithTemplateInfo)
 {
     struct vkCmdPushDescriptorSetWithTemplate2_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSetWithTemplate2(commandBuffer, pPushDescriptorSetWithTemplateInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushDescriptorSetWithTemplateInfo = pPushDescriptorSetWithTemplateInfo;
     UNIX_CALL(vkCmdPushDescriptorSetWithTemplate2, &params);
@@ -1911,6 +2107,7 @@ void WINAPI vkCmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer, c
 void WINAPI vkCmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer, const VkPushDescriptorSetWithTemplateInfo *pPushDescriptorSetWithTemplateInfo)
 {
     struct vkCmdPushDescriptorSetWithTemplate2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSetWithTemplate2KHR(commandBuffer, pPushDescriptorSetWithTemplateInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pPushDescriptorSetWithTemplateInfo = pPushDescriptorSetWithTemplateInfo;
     UNIX_CALL(vkCmdPushDescriptorSetWithTemplate2KHR, &params);
@@ -1919,6 +2116,7 @@ void WINAPI vkCmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer
 void WINAPI vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate, VkPipelineLayout layout, uint32_t set, const void *pData)
 {
     struct vkCmdPushDescriptorSetWithTemplateKHR_params params;
+    if (gl_vk_active) { gl_vkCmdPushDescriptorSetWithTemplateKHR(commandBuffer, descriptorUpdateTemplate, layout, set, pData); return; }
     params.commandBuffer = commandBuffer;
     params.descriptorUpdateTemplate = descriptorUpdateTemplate;
     params.layout = layout;
@@ -1930,6 +2128,7 @@ void WINAPI vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
 void WINAPI vkCmdResetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask)
 {
     struct vkCmdResetEvent_params params;
+    if (gl_vk_active) { gl_vkCmdResetEvent(commandBuffer, event, stageMask); return; }
     params.commandBuffer = commandBuffer;
     params.event = event;
     params.stageMask = stageMask;
@@ -1939,6 +2138,7 @@ void WINAPI vkCmdResetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipe
 void WINAPI vkCmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags2 stageMask)
 {
     struct vkCmdResetEvent2_params params;
+    if (gl_vk_active) { gl_vkCmdResetEvent2(commandBuffer, event, stageMask); return; }
     params.commandBuffer = commandBuffer;
     params.event = event;
     params.stageMask = stageMask;
@@ -1948,6 +2148,7 @@ void WINAPI vkCmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent event, VkPip
 void WINAPI vkCmdResetEvent2KHR(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags2 stageMask)
 {
     struct vkCmdResetEvent2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdResetEvent2KHR(commandBuffer, event, stageMask); return; }
     params.commandBuffer = commandBuffer;
     params.event = event;
     params.stageMask = stageMask;
@@ -1957,6 +2158,7 @@ void WINAPI vkCmdResetEvent2KHR(VkCommandBuffer commandBuffer, VkEvent event, Vk
 void WINAPI vkCmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount)
 {
     struct vkCmdResetQueryPool_params params;
+    if (gl_vk_active) { gl_vkCmdResetQueryPool(commandBuffer, queryPool, firstQuery, queryCount); return; }
     params.commandBuffer = commandBuffer;
     params.queryPool = queryPool;
     params.firstQuery = firstQuery;
@@ -1967,6 +2169,7 @@ void WINAPI vkCmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool query
 void WINAPI vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageResolve *pRegions)
 {
     struct vkCmdResolveImage_params params;
+    if (gl_vk_active) { gl_vkCmdResolveImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions); return; }
     params.commandBuffer = commandBuffer;
     params.srcImage = srcImage;
     params.srcImageLayout = srcImageLayout;
@@ -1980,6 +2183,7 @@ void WINAPI vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage, V
 void WINAPI vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pResolveImageInfo)
 {
     struct vkCmdResolveImage2_params params;
+    if (gl_vk_active) { gl_vkCmdResolveImage2(commandBuffer, pResolveImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pResolveImageInfo = pResolveImageInfo;
     UNIX_CALL(vkCmdResolveImage2, &params);
@@ -1988,6 +2192,7 @@ void WINAPI vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveIma
 void WINAPI vkCmdResolveImage2KHR(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pResolveImageInfo)
 {
     struct vkCmdResolveImage2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdResolveImage2KHR(commandBuffer, pResolveImageInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pResolveImageInfo = pResolveImageInfo;
     UNIX_CALL(vkCmdResolveImage2KHR, &params);
@@ -1996,6 +2201,7 @@ void WINAPI vkCmdResolveImage2KHR(VkCommandBuffer commandBuffer, const VkResolve
 void WINAPI vkCmdSetAlphaToCoverageEnableEXT(VkCommandBuffer commandBuffer, VkBool32 alphaToCoverageEnable)
 {
     struct vkCmdSetAlphaToCoverageEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetAlphaToCoverageEnableEXT(commandBuffer, alphaToCoverageEnable); return; }
     params.commandBuffer = commandBuffer;
     params.alphaToCoverageEnable = alphaToCoverageEnable;
     UNIX_CALL(vkCmdSetAlphaToCoverageEnableEXT, &params);
@@ -2004,6 +2210,7 @@ void WINAPI vkCmdSetAlphaToCoverageEnableEXT(VkCommandBuffer commandBuffer, VkBo
 void WINAPI vkCmdSetAlphaToOneEnableEXT(VkCommandBuffer commandBuffer, VkBool32 alphaToOneEnable)
 {
     struct vkCmdSetAlphaToOneEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetAlphaToOneEnableEXT(commandBuffer, alphaToOneEnable); return; }
     params.commandBuffer = commandBuffer;
     params.alphaToOneEnable = alphaToOneEnable;
     UNIX_CALL(vkCmdSetAlphaToOneEnableEXT, &params);
@@ -2012,6 +2219,7 @@ void WINAPI vkCmdSetAlphaToOneEnableEXT(VkCommandBuffer commandBuffer, VkBool32 
 void WINAPI vkCmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer commandBuffer, VkImageAspectFlags aspectMask)
 {
     struct vkCmdSetAttachmentFeedbackLoopEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetAttachmentFeedbackLoopEnableEXT(commandBuffer, aspectMask); return; }
     params.commandBuffer = commandBuffer;
     params.aspectMask = aspectMask;
     UNIX_CALL(vkCmdSetAttachmentFeedbackLoopEnableEXT, &params);
@@ -2020,6 +2228,7 @@ void WINAPI vkCmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer commandBuffe
 void WINAPI vkCmdSetBlendConstants(VkCommandBuffer commandBuffer, const float blendConstants[4])
 {
     struct vkCmdSetBlendConstants_params params;
+    if (gl_vk_active) { gl_vkCmdSetBlendConstants(commandBuffer, blendConstants); return; }
     params.commandBuffer = commandBuffer;
     params.blendConstants = blendConstants;
     UNIX_CALL(vkCmdSetBlendConstants, &params);
@@ -2028,6 +2237,7 @@ void WINAPI vkCmdSetBlendConstants(VkCommandBuffer commandBuffer, const float bl
 void WINAPI vkCmdSetCheckpointNV(VkCommandBuffer commandBuffer, const void *pCheckpointMarker)
 {
     struct vkCmdSetCheckpointNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCheckpointNV(commandBuffer, pCheckpointMarker); return; }
     params.commandBuffer = commandBuffer;
     params.pCheckpointMarker = pCheckpointMarker;
     UNIX_CALL(vkCmdSetCheckpointNV, &params);
@@ -2036,6 +2246,7 @@ void WINAPI vkCmdSetCheckpointNV(VkCommandBuffer commandBuffer, const void *pChe
 void WINAPI vkCmdSetCoarseSampleOrderNV(VkCommandBuffer commandBuffer, VkCoarseSampleOrderTypeNV sampleOrderType, uint32_t customSampleOrderCount, const VkCoarseSampleOrderCustomNV *pCustomSampleOrders)
 {
     struct vkCmdSetCoarseSampleOrderNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoarseSampleOrderNV(commandBuffer, sampleOrderType, customSampleOrderCount, pCustomSampleOrders); return; }
     params.commandBuffer = commandBuffer;
     params.sampleOrderType = sampleOrderType;
     params.customSampleOrderCount = customSampleOrderCount;
@@ -2046,6 +2257,7 @@ void WINAPI vkCmdSetCoarseSampleOrderNV(VkCommandBuffer commandBuffer, VkCoarseS
 void WINAPI vkCmdSetColorBlendAdvancedEXT(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkColorBlendAdvancedEXT *pColorBlendAdvanced)
 {
     struct vkCmdSetColorBlendAdvancedEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetColorBlendAdvancedEXT(commandBuffer, firstAttachment, attachmentCount, pColorBlendAdvanced); return; }
     params.commandBuffer = commandBuffer;
     params.firstAttachment = firstAttachment;
     params.attachmentCount = attachmentCount;
@@ -2056,6 +2268,7 @@ void WINAPI vkCmdSetColorBlendAdvancedEXT(VkCommandBuffer commandBuffer, uint32_
 void WINAPI vkCmdSetColorBlendEnableEXT(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkBool32 *pColorBlendEnables)
 {
     struct vkCmdSetColorBlendEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetColorBlendEnableEXT(commandBuffer, firstAttachment, attachmentCount, pColorBlendEnables); return; }
     params.commandBuffer = commandBuffer;
     params.firstAttachment = firstAttachment;
     params.attachmentCount = attachmentCount;
@@ -2066,6 +2279,7 @@ void WINAPI vkCmdSetColorBlendEnableEXT(VkCommandBuffer commandBuffer, uint32_t 
 void WINAPI vkCmdSetColorBlendEquationEXT(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkColorBlendEquationEXT *pColorBlendEquations)
 {
     struct vkCmdSetColorBlendEquationEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetColorBlendEquationEXT(commandBuffer, firstAttachment, attachmentCount, pColorBlendEquations); return; }
     params.commandBuffer = commandBuffer;
     params.firstAttachment = firstAttachment;
     params.attachmentCount = attachmentCount;
@@ -2076,6 +2290,7 @@ void WINAPI vkCmdSetColorBlendEquationEXT(VkCommandBuffer commandBuffer, uint32_
 void WINAPI vkCmdSetColorWriteEnableEXT(VkCommandBuffer commandBuffer, uint32_t attachmentCount, const VkBool32 *pColorWriteEnables)
 {
     struct vkCmdSetColorWriteEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetColorWriteEnableEXT(commandBuffer, attachmentCount, pColorWriteEnables); return; }
     params.commandBuffer = commandBuffer;
     params.attachmentCount = attachmentCount;
     params.pColorWriteEnables = pColorWriteEnables;
@@ -2085,6 +2300,7 @@ void WINAPI vkCmdSetColorWriteEnableEXT(VkCommandBuffer commandBuffer, uint32_t 
 void WINAPI vkCmdSetColorWriteMaskEXT(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkColorComponentFlags *pColorWriteMasks)
 {
     struct vkCmdSetColorWriteMaskEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetColorWriteMaskEXT(commandBuffer, firstAttachment, attachmentCount, pColorWriteMasks); return; }
     params.commandBuffer = commandBuffer;
     params.firstAttachment = firstAttachment;
     params.attachmentCount = attachmentCount;
@@ -2095,6 +2311,7 @@ void WINAPI vkCmdSetColorWriteMaskEXT(VkCommandBuffer commandBuffer, uint32_t fi
 void WINAPI vkCmdSetComputeOccupancyPriorityNV(VkCommandBuffer commandBuffer, const VkComputeOccupancyPriorityParametersNV *pParameters)
 {
     struct vkCmdSetComputeOccupancyPriorityNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetComputeOccupancyPriorityNV(commandBuffer, pParameters); return; }
     params.commandBuffer = commandBuffer;
     params.pParameters = pParameters;
     UNIX_CALL(vkCmdSetComputeOccupancyPriorityNV, &params);
@@ -2103,6 +2320,7 @@ void WINAPI vkCmdSetComputeOccupancyPriorityNV(VkCommandBuffer commandBuffer, co
 void WINAPI vkCmdSetConservativeRasterizationModeEXT(VkCommandBuffer commandBuffer, VkConservativeRasterizationModeEXT conservativeRasterizationMode)
 {
     struct vkCmdSetConservativeRasterizationModeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetConservativeRasterizationModeEXT(commandBuffer, conservativeRasterizationMode); return; }
     params.commandBuffer = commandBuffer;
     params.conservativeRasterizationMode = conservativeRasterizationMode;
     UNIX_CALL(vkCmdSetConservativeRasterizationModeEXT, &params);
@@ -2111,6 +2329,7 @@ void WINAPI vkCmdSetConservativeRasterizationModeEXT(VkCommandBuffer commandBuff
 void WINAPI vkCmdSetCoverageModulationModeNV(VkCommandBuffer commandBuffer, VkCoverageModulationModeNV coverageModulationMode)
 {
     struct vkCmdSetCoverageModulationModeNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoverageModulationModeNV(commandBuffer, coverageModulationMode); return; }
     params.commandBuffer = commandBuffer;
     params.coverageModulationMode = coverageModulationMode;
     UNIX_CALL(vkCmdSetCoverageModulationModeNV, &params);
@@ -2119,6 +2338,7 @@ void WINAPI vkCmdSetCoverageModulationModeNV(VkCommandBuffer commandBuffer, VkCo
 void WINAPI vkCmdSetCoverageModulationTableEnableNV(VkCommandBuffer commandBuffer, VkBool32 coverageModulationTableEnable)
 {
     struct vkCmdSetCoverageModulationTableEnableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoverageModulationTableEnableNV(commandBuffer, coverageModulationTableEnable); return; }
     params.commandBuffer = commandBuffer;
     params.coverageModulationTableEnable = coverageModulationTableEnable;
     UNIX_CALL(vkCmdSetCoverageModulationTableEnableNV, &params);
@@ -2127,6 +2347,7 @@ void WINAPI vkCmdSetCoverageModulationTableEnableNV(VkCommandBuffer commandBuffe
 void WINAPI vkCmdSetCoverageModulationTableNV(VkCommandBuffer commandBuffer, uint32_t coverageModulationTableCount, const float *pCoverageModulationTable)
 {
     struct vkCmdSetCoverageModulationTableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoverageModulationTableNV(commandBuffer, coverageModulationTableCount, pCoverageModulationTable); return; }
     params.commandBuffer = commandBuffer;
     params.coverageModulationTableCount = coverageModulationTableCount;
     params.pCoverageModulationTable = pCoverageModulationTable;
@@ -2136,6 +2357,7 @@ void WINAPI vkCmdSetCoverageModulationTableNV(VkCommandBuffer commandBuffer, uin
 void WINAPI vkCmdSetCoverageReductionModeNV(VkCommandBuffer commandBuffer, VkCoverageReductionModeNV coverageReductionMode)
 {
     struct vkCmdSetCoverageReductionModeNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoverageReductionModeNV(commandBuffer, coverageReductionMode); return; }
     params.commandBuffer = commandBuffer;
     params.coverageReductionMode = coverageReductionMode;
     UNIX_CALL(vkCmdSetCoverageReductionModeNV, &params);
@@ -2144,6 +2366,7 @@ void WINAPI vkCmdSetCoverageReductionModeNV(VkCommandBuffer commandBuffer, VkCov
 void WINAPI vkCmdSetCoverageToColorEnableNV(VkCommandBuffer commandBuffer, VkBool32 coverageToColorEnable)
 {
     struct vkCmdSetCoverageToColorEnableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoverageToColorEnableNV(commandBuffer, coverageToColorEnable); return; }
     params.commandBuffer = commandBuffer;
     params.coverageToColorEnable = coverageToColorEnable;
     UNIX_CALL(vkCmdSetCoverageToColorEnableNV, &params);
@@ -2152,6 +2375,7 @@ void WINAPI vkCmdSetCoverageToColorEnableNV(VkCommandBuffer commandBuffer, VkBoo
 void WINAPI vkCmdSetCoverageToColorLocationNV(VkCommandBuffer commandBuffer, uint32_t coverageToColorLocation)
 {
     struct vkCmdSetCoverageToColorLocationNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetCoverageToColorLocationNV(commandBuffer, coverageToColorLocation); return; }
     params.commandBuffer = commandBuffer;
     params.coverageToColorLocation = coverageToColorLocation;
     UNIX_CALL(vkCmdSetCoverageToColorLocationNV, &params);
@@ -2160,6 +2384,7 @@ void WINAPI vkCmdSetCoverageToColorLocationNV(VkCommandBuffer commandBuffer, uin
 void WINAPI vkCmdSetCullMode(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode)
 {
     struct vkCmdSetCullMode_params params;
+    if (gl_vk_active) { gl_vkCmdSetCullMode(commandBuffer, cullMode); return; }
     params.commandBuffer = commandBuffer;
     params.cullMode = cullMode;
     UNIX_CALL(vkCmdSetCullMode, &params);
@@ -2168,6 +2393,7 @@ void WINAPI vkCmdSetCullMode(VkCommandBuffer commandBuffer, VkCullModeFlags cull
 void WINAPI vkCmdSetCullModeEXT(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode)
 {
     struct vkCmdSetCullModeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetCullModeEXT(commandBuffer, cullMode); return; }
     params.commandBuffer = commandBuffer;
     params.cullMode = cullMode;
     UNIX_CALL(vkCmdSetCullModeEXT, &params);
@@ -2176,6 +2402,7 @@ void WINAPI vkCmdSetCullModeEXT(VkCommandBuffer commandBuffer, VkCullModeFlags c
 void WINAPI vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor)
 {
     struct vkCmdSetDepthBias_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBias(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor); return; }
     params.commandBuffer = commandBuffer;
     params.depthBiasConstantFactor = depthBiasConstantFactor;
     params.depthBiasClamp = depthBiasClamp;
@@ -2186,6 +2413,7 @@ void WINAPI vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasCons
 void WINAPI vkCmdSetDepthBias2EXT(VkCommandBuffer commandBuffer, const VkDepthBiasInfoEXT *pDepthBiasInfo)
 {
     struct vkCmdSetDepthBias2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBias2EXT(commandBuffer, pDepthBiasInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pDepthBiasInfo = pDepthBiasInfo;
     UNIX_CALL(vkCmdSetDepthBias2EXT, &params);
@@ -2194,6 +2422,7 @@ void WINAPI vkCmdSetDepthBias2EXT(VkCommandBuffer commandBuffer, const VkDepthBi
 void WINAPI vkCmdSetDepthBiasEnable(VkCommandBuffer commandBuffer, VkBool32 depthBiasEnable)
 {
     struct vkCmdSetDepthBiasEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBiasEnable(commandBuffer, depthBiasEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthBiasEnable = depthBiasEnable;
     UNIX_CALL(vkCmdSetDepthBiasEnable, &params);
@@ -2202,6 +2431,7 @@ void WINAPI vkCmdSetDepthBiasEnable(VkCommandBuffer commandBuffer, VkBool32 dept
 void WINAPI vkCmdSetDepthBiasEnableEXT(VkCommandBuffer commandBuffer, VkBool32 depthBiasEnable)
 {
     struct vkCmdSetDepthBiasEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBiasEnableEXT(commandBuffer, depthBiasEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthBiasEnable = depthBiasEnable;
     UNIX_CALL(vkCmdSetDepthBiasEnableEXT, &params);
@@ -2210,6 +2440,7 @@ void WINAPI vkCmdSetDepthBiasEnableEXT(VkCommandBuffer commandBuffer, VkBool32 d
 void WINAPI vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds, float maxDepthBounds)
 {
     struct vkCmdSetDepthBounds_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBounds(commandBuffer, minDepthBounds, maxDepthBounds); return; }
     params.commandBuffer = commandBuffer;
     params.minDepthBounds = minDepthBounds;
     params.maxDepthBounds = maxDepthBounds;
@@ -2219,6 +2450,7 @@ void WINAPI vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBou
 void WINAPI vkCmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable)
 {
     struct vkCmdSetDepthBoundsTestEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBoundsTestEnable(commandBuffer, depthBoundsTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthBoundsTestEnable = depthBoundsTestEnable;
     UNIX_CALL(vkCmdSetDepthBoundsTestEnable, &params);
@@ -2227,6 +2459,7 @@ void WINAPI vkCmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer, VkBool3
 void WINAPI vkCmdSetDepthBoundsTestEnableEXT(VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable)
 {
     struct vkCmdSetDepthBoundsTestEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthBoundsTestEnableEXT(commandBuffer, depthBoundsTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthBoundsTestEnable = depthBoundsTestEnable;
     UNIX_CALL(vkCmdSetDepthBoundsTestEnableEXT, &params);
@@ -2235,6 +2468,7 @@ void WINAPI vkCmdSetDepthBoundsTestEnableEXT(VkCommandBuffer commandBuffer, VkBo
 void WINAPI vkCmdSetDepthClampEnableEXT(VkCommandBuffer commandBuffer, VkBool32 depthClampEnable)
 {
     struct vkCmdSetDepthClampEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthClampEnableEXT(commandBuffer, depthClampEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthClampEnable = depthClampEnable;
     UNIX_CALL(vkCmdSetDepthClampEnableEXT, &params);
@@ -2243,6 +2477,7 @@ void WINAPI vkCmdSetDepthClampEnableEXT(VkCommandBuffer commandBuffer, VkBool32 
 void WINAPI vkCmdSetDepthClampRangeEXT(VkCommandBuffer commandBuffer, VkDepthClampModeEXT depthClampMode, const VkDepthClampRangeEXT *pDepthClampRange)
 {
     struct vkCmdSetDepthClampRangeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthClampRangeEXT(commandBuffer, depthClampMode, pDepthClampRange); return; }
     params.commandBuffer = commandBuffer;
     params.depthClampMode = depthClampMode;
     params.pDepthClampRange = pDepthClampRange;
@@ -2252,6 +2487,7 @@ void WINAPI vkCmdSetDepthClampRangeEXT(VkCommandBuffer commandBuffer, VkDepthCla
 void WINAPI vkCmdSetDepthClipEnableEXT(VkCommandBuffer commandBuffer, VkBool32 depthClipEnable)
 {
     struct vkCmdSetDepthClipEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthClipEnableEXT(commandBuffer, depthClipEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthClipEnable = depthClipEnable;
     UNIX_CALL(vkCmdSetDepthClipEnableEXT, &params);
@@ -2260,6 +2496,7 @@ void WINAPI vkCmdSetDepthClipEnableEXT(VkCommandBuffer commandBuffer, VkBool32 d
 void WINAPI vkCmdSetDepthClipNegativeOneToOneEXT(VkCommandBuffer commandBuffer, VkBool32 negativeOneToOne)
 {
     struct vkCmdSetDepthClipNegativeOneToOneEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthClipNegativeOneToOneEXT(commandBuffer, negativeOneToOne); return; }
     params.commandBuffer = commandBuffer;
     params.negativeOneToOne = negativeOneToOne;
     UNIX_CALL(vkCmdSetDepthClipNegativeOneToOneEXT, &params);
@@ -2268,6 +2505,7 @@ void WINAPI vkCmdSetDepthClipNegativeOneToOneEXT(VkCommandBuffer commandBuffer, 
 void WINAPI vkCmdSetDepthCompareOp(VkCommandBuffer commandBuffer, VkCompareOp depthCompareOp)
 {
     struct vkCmdSetDepthCompareOp_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthCompareOp(commandBuffer, depthCompareOp); return; }
     params.commandBuffer = commandBuffer;
     params.depthCompareOp = depthCompareOp;
     UNIX_CALL(vkCmdSetDepthCompareOp, &params);
@@ -2276,6 +2514,7 @@ void WINAPI vkCmdSetDepthCompareOp(VkCommandBuffer commandBuffer, VkCompareOp de
 void WINAPI vkCmdSetDepthCompareOpEXT(VkCommandBuffer commandBuffer, VkCompareOp depthCompareOp)
 {
     struct vkCmdSetDepthCompareOpEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthCompareOpEXT(commandBuffer, depthCompareOp); return; }
     params.commandBuffer = commandBuffer;
     params.depthCompareOp = depthCompareOp;
     UNIX_CALL(vkCmdSetDepthCompareOpEXT, &params);
@@ -2284,6 +2523,7 @@ void WINAPI vkCmdSetDepthCompareOpEXT(VkCommandBuffer commandBuffer, VkCompareOp
 void WINAPI vkCmdSetDepthTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthTestEnable)
 {
     struct vkCmdSetDepthTestEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthTestEnable(commandBuffer, depthTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthTestEnable = depthTestEnable;
     UNIX_CALL(vkCmdSetDepthTestEnable, &params);
@@ -2292,6 +2532,7 @@ void WINAPI vkCmdSetDepthTestEnable(VkCommandBuffer commandBuffer, VkBool32 dept
 void WINAPI vkCmdSetDepthTestEnableEXT(VkCommandBuffer commandBuffer, VkBool32 depthTestEnable)
 {
     struct vkCmdSetDepthTestEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthTestEnableEXT(commandBuffer, depthTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthTestEnable = depthTestEnable;
     UNIX_CALL(vkCmdSetDepthTestEnableEXT, &params);
@@ -2300,6 +2541,7 @@ void WINAPI vkCmdSetDepthTestEnableEXT(VkCommandBuffer commandBuffer, VkBool32 d
 void WINAPI vkCmdSetDepthWriteEnable(VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable)
 {
     struct vkCmdSetDepthWriteEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthWriteEnable(commandBuffer, depthWriteEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthWriteEnable = depthWriteEnable;
     UNIX_CALL(vkCmdSetDepthWriteEnable, &params);
@@ -2308,6 +2550,7 @@ void WINAPI vkCmdSetDepthWriteEnable(VkCommandBuffer commandBuffer, VkBool32 dep
 void WINAPI vkCmdSetDepthWriteEnableEXT(VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable)
 {
     struct vkCmdSetDepthWriteEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDepthWriteEnableEXT(commandBuffer, depthWriteEnable); return; }
     params.commandBuffer = commandBuffer;
     params.depthWriteEnable = depthWriteEnable;
     UNIX_CALL(vkCmdSetDepthWriteEnableEXT, &params);
@@ -2316,6 +2559,7 @@ void WINAPI vkCmdSetDepthWriteEnableEXT(VkCommandBuffer commandBuffer, VkBool32 
 void WINAPI vkCmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer, const VkSetDescriptorBufferOffsetsInfoEXT *pSetDescriptorBufferOffsetsInfo)
 {
     struct vkCmdSetDescriptorBufferOffsets2EXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDescriptorBufferOffsets2EXT(commandBuffer, pSetDescriptorBufferOffsetsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pSetDescriptorBufferOffsetsInfo = pSetDescriptorBufferOffsetsInfo;
     UNIX_CALL(vkCmdSetDescriptorBufferOffsets2EXT, &params);
@@ -2324,6 +2568,7 @@ void WINAPI vkCmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer, c
 void WINAPI vkCmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t setCount, const uint32_t *pBufferIndices, const VkDeviceSize *pOffsets)
 {
     struct vkCmdSetDescriptorBufferOffsetsEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDescriptorBufferOffsetsEXT(commandBuffer, pipelineBindPoint, layout, firstSet, setCount, pBufferIndices, pOffsets); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.layout = layout;
@@ -2337,6 +2582,7 @@ void WINAPI vkCmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer commandBuffer, Vk
 void WINAPI vkCmdSetDeviceMask(VkCommandBuffer commandBuffer, uint32_t deviceMask)
 {
     struct vkCmdSetDeviceMask_params params;
+    if (gl_vk_active) { gl_vkCmdSetDeviceMask(commandBuffer, deviceMask); return; }
     params.commandBuffer = commandBuffer;
     params.deviceMask = deviceMask;
     UNIX_CALL(vkCmdSetDeviceMask, &params);
@@ -2345,6 +2591,7 @@ void WINAPI vkCmdSetDeviceMask(VkCommandBuffer commandBuffer, uint32_t deviceMas
 void WINAPI vkCmdSetDeviceMaskKHR(VkCommandBuffer commandBuffer, uint32_t deviceMask)
 {
     struct vkCmdSetDeviceMaskKHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetDeviceMaskKHR(commandBuffer, deviceMask); return; }
     params.commandBuffer = commandBuffer;
     params.deviceMask = deviceMask;
     UNIX_CALL(vkCmdSetDeviceMaskKHR, &params);
@@ -2353,6 +2600,7 @@ void WINAPI vkCmdSetDeviceMaskKHR(VkCommandBuffer commandBuffer, uint32_t device
 void WINAPI vkCmdSetDiscardRectangleEXT(VkCommandBuffer commandBuffer, uint32_t firstDiscardRectangle, uint32_t discardRectangleCount, const VkRect2D *pDiscardRectangles)
 {
     struct vkCmdSetDiscardRectangleEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDiscardRectangleEXT(commandBuffer, firstDiscardRectangle, discardRectangleCount, pDiscardRectangles); return; }
     params.commandBuffer = commandBuffer;
     params.firstDiscardRectangle = firstDiscardRectangle;
     params.discardRectangleCount = discardRectangleCount;
@@ -2363,6 +2611,7 @@ void WINAPI vkCmdSetDiscardRectangleEXT(VkCommandBuffer commandBuffer, uint32_t 
 void WINAPI vkCmdSetDiscardRectangleEnableEXT(VkCommandBuffer commandBuffer, VkBool32 discardRectangleEnable)
 {
     struct vkCmdSetDiscardRectangleEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDiscardRectangleEnableEXT(commandBuffer, discardRectangleEnable); return; }
     params.commandBuffer = commandBuffer;
     params.discardRectangleEnable = discardRectangleEnable;
     UNIX_CALL(vkCmdSetDiscardRectangleEnableEXT, &params);
@@ -2371,6 +2620,7 @@ void WINAPI vkCmdSetDiscardRectangleEnableEXT(VkCommandBuffer commandBuffer, VkB
 void WINAPI vkCmdSetDiscardRectangleModeEXT(VkCommandBuffer commandBuffer, VkDiscardRectangleModeEXT discardRectangleMode)
 {
     struct vkCmdSetDiscardRectangleModeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetDiscardRectangleModeEXT(commandBuffer, discardRectangleMode); return; }
     params.commandBuffer = commandBuffer;
     params.discardRectangleMode = discardRectangleMode;
     UNIX_CALL(vkCmdSetDiscardRectangleModeEXT, &params);
@@ -2379,6 +2629,7 @@ void WINAPI vkCmdSetDiscardRectangleModeEXT(VkCommandBuffer commandBuffer, VkDis
 void WINAPI vkCmdSetDispatchParametersARM(VkCommandBuffer commandBuffer, const VkDispatchParametersARM *pDispatchParameters)
 {
     struct vkCmdSetDispatchParametersARM_params params;
+    if (gl_vk_active) { gl_vkCmdSetDispatchParametersARM(commandBuffer, pDispatchParameters); return; }
     params.commandBuffer = commandBuffer;
     params.pDispatchParameters = pDispatchParameters;
     UNIX_CALL(vkCmdSetDispatchParametersARM, &params);
@@ -2387,6 +2638,7 @@ void WINAPI vkCmdSetDispatchParametersARM(VkCommandBuffer commandBuffer, const V
 void WINAPI vkCmdSetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask)
 {
     struct vkCmdSetEvent_params params;
+    if (gl_vk_active) { gl_vkCmdSetEvent(commandBuffer, event, stageMask); return; }
     params.commandBuffer = commandBuffer;
     params.event = event;
     params.stageMask = stageMask;
@@ -2396,6 +2648,7 @@ void WINAPI vkCmdSetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipeli
 void WINAPI vkCmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent event, const VkDependencyInfo *pDependencyInfo)
 {
     struct vkCmdSetEvent2_params params;
+    if (gl_vk_active) { gl_vkCmdSetEvent2(commandBuffer, event, pDependencyInfo); return; }
     params.commandBuffer = commandBuffer;
     params.event = event;
     params.pDependencyInfo = pDependencyInfo;
@@ -2405,6 +2658,7 @@ void WINAPI vkCmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent event, const V
 void WINAPI vkCmdSetEvent2KHR(VkCommandBuffer commandBuffer, VkEvent event, const VkDependencyInfo *pDependencyInfo)
 {
     struct vkCmdSetEvent2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetEvent2KHR(commandBuffer, event, pDependencyInfo); return; }
     params.commandBuffer = commandBuffer;
     params.event = event;
     params.pDependencyInfo = pDependencyInfo;
@@ -2414,6 +2668,7 @@ void WINAPI vkCmdSetEvent2KHR(VkCommandBuffer commandBuffer, VkEvent event, cons
 void WINAPI vkCmdSetExclusiveScissorEnableNV(VkCommandBuffer commandBuffer, uint32_t firstExclusiveScissor, uint32_t exclusiveScissorCount, const VkBool32 *pExclusiveScissorEnables)
 {
     struct vkCmdSetExclusiveScissorEnableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetExclusiveScissorEnableNV(commandBuffer, firstExclusiveScissor, exclusiveScissorCount, pExclusiveScissorEnables); return; }
     params.commandBuffer = commandBuffer;
     params.firstExclusiveScissor = firstExclusiveScissor;
     params.exclusiveScissorCount = exclusiveScissorCount;
@@ -2424,6 +2679,7 @@ void WINAPI vkCmdSetExclusiveScissorEnableNV(VkCommandBuffer commandBuffer, uint
 void WINAPI vkCmdSetExclusiveScissorNV(VkCommandBuffer commandBuffer, uint32_t firstExclusiveScissor, uint32_t exclusiveScissorCount, const VkRect2D *pExclusiveScissors)
 {
     struct vkCmdSetExclusiveScissorNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetExclusiveScissorNV(commandBuffer, firstExclusiveScissor, exclusiveScissorCount, pExclusiveScissors); return; }
     params.commandBuffer = commandBuffer;
     params.firstExclusiveScissor = firstExclusiveScissor;
     params.exclusiveScissorCount = exclusiveScissorCount;
@@ -2434,6 +2690,7 @@ void WINAPI vkCmdSetExclusiveScissorNV(VkCommandBuffer commandBuffer, uint32_t f
 void WINAPI vkCmdSetExtraPrimitiveOverestimationSizeEXT(VkCommandBuffer commandBuffer, float extraPrimitiveOverestimationSize)
 {
     struct vkCmdSetExtraPrimitiveOverestimationSizeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetExtraPrimitiveOverestimationSizeEXT(commandBuffer, extraPrimitiveOverestimationSize); return; }
     params.commandBuffer = commandBuffer;
     params.extraPrimitiveOverestimationSize = extraPrimitiveOverestimationSize;
     UNIX_CALL(vkCmdSetExtraPrimitiveOverestimationSizeEXT, &params);
@@ -2442,6 +2699,7 @@ void WINAPI vkCmdSetExtraPrimitiveOverestimationSizeEXT(VkCommandBuffer commandB
 void WINAPI vkCmdSetFragmentShadingRateEnumNV(VkCommandBuffer commandBuffer, VkFragmentShadingRateNV shadingRate, const VkFragmentShadingRateCombinerOpKHR combinerOps[2])
 {
     struct vkCmdSetFragmentShadingRateEnumNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetFragmentShadingRateEnumNV(commandBuffer, shadingRate, combinerOps); return; }
     params.commandBuffer = commandBuffer;
     params.shadingRate = shadingRate;
     params.combinerOps = combinerOps;
@@ -2451,6 +2709,7 @@ void WINAPI vkCmdSetFragmentShadingRateEnumNV(VkCommandBuffer commandBuffer, VkF
 void WINAPI vkCmdSetFragmentShadingRateKHR(VkCommandBuffer commandBuffer, const VkExtent2D *pFragmentSize, const VkFragmentShadingRateCombinerOpKHR combinerOps[2])
 {
     struct vkCmdSetFragmentShadingRateKHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetFragmentShadingRateKHR(commandBuffer, pFragmentSize, combinerOps); return; }
     params.commandBuffer = commandBuffer;
     params.pFragmentSize = pFragmentSize;
     params.combinerOps = combinerOps;
@@ -2460,6 +2719,7 @@ void WINAPI vkCmdSetFragmentShadingRateKHR(VkCommandBuffer commandBuffer, const 
 void WINAPI vkCmdSetFrontFace(VkCommandBuffer commandBuffer, VkFrontFace frontFace)
 {
     struct vkCmdSetFrontFace_params params;
+    if (gl_vk_active) { gl_vkCmdSetFrontFace(commandBuffer, frontFace); return; }
     params.commandBuffer = commandBuffer;
     params.frontFace = frontFace;
     UNIX_CALL(vkCmdSetFrontFace, &params);
@@ -2468,6 +2728,7 @@ void WINAPI vkCmdSetFrontFace(VkCommandBuffer commandBuffer, VkFrontFace frontFa
 void WINAPI vkCmdSetFrontFaceEXT(VkCommandBuffer commandBuffer, VkFrontFace frontFace)
 {
     struct vkCmdSetFrontFaceEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetFrontFaceEXT(commandBuffer, frontFace); return; }
     params.commandBuffer = commandBuffer;
     params.frontFace = frontFace;
     UNIX_CALL(vkCmdSetFrontFaceEXT, &params);
@@ -2476,6 +2737,7 @@ void WINAPI vkCmdSetFrontFaceEXT(VkCommandBuffer commandBuffer, VkFrontFace fron
 void WINAPI vkCmdSetLineRasterizationModeEXT(VkCommandBuffer commandBuffer, VkLineRasterizationModeEXT lineRasterizationMode)
 {
     struct vkCmdSetLineRasterizationModeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetLineRasterizationModeEXT(commandBuffer, lineRasterizationMode); return; }
     params.commandBuffer = commandBuffer;
     params.lineRasterizationMode = lineRasterizationMode;
     UNIX_CALL(vkCmdSetLineRasterizationModeEXT, &params);
@@ -2484,6 +2746,7 @@ void WINAPI vkCmdSetLineRasterizationModeEXT(VkCommandBuffer commandBuffer, VkLi
 void WINAPI vkCmdSetLineStipple(VkCommandBuffer commandBuffer, uint32_t lineStippleFactor, uint16_t lineStipplePattern)
 {
     struct vkCmdSetLineStipple_params params;
+    if (gl_vk_active) { gl_vkCmdSetLineStipple(commandBuffer, lineStippleFactor, lineStipplePattern); return; }
     params.commandBuffer = commandBuffer;
     params.lineStippleFactor = lineStippleFactor;
     params.lineStipplePattern = lineStipplePattern;
@@ -2493,6 +2756,7 @@ void WINAPI vkCmdSetLineStipple(VkCommandBuffer commandBuffer, uint32_t lineStip
 void WINAPI vkCmdSetLineStippleEXT(VkCommandBuffer commandBuffer, uint32_t lineStippleFactor, uint16_t lineStipplePattern)
 {
     struct vkCmdSetLineStippleEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetLineStippleEXT(commandBuffer, lineStippleFactor, lineStipplePattern); return; }
     params.commandBuffer = commandBuffer;
     params.lineStippleFactor = lineStippleFactor;
     params.lineStipplePattern = lineStipplePattern;
@@ -2502,6 +2766,7 @@ void WINAPI vkCmdSetLineStippleEXT(VkCommandBuffer commandBuffer, uint32_t lineS
 void WINAPI vkCmdSetLineStippleEnableEXT(VkCommandBuffer commandBuffer, VkBool32 stippledLineEnable)
 {
     struct vkCmdSetLineStippleEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetLineStippleEnableEXT(commandBuffer, stippledLineEnable); return; }
     params.commandBuffer = commandBuffer;
     params.stippledLineEnable = stippledLineEnable;
     UNIX_CALL(vkCmdSetLineStippleEnableEXT, &params);
@@ -2510,6 +2775,7 @@ void WINAPI vkCmdSetLineStippleEnableEXT(VkCommandBuffer commandBuffer, VkBool32
 void WINAPI vkCmdSetLineStippleKHR(VkCommandBuffer commandBuffer, uint32_t lineStippleFactor, uint16_t lineStipplePattern)
 {
     struct vkCmdSetLineStippleKHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetLineStippleKHR(commandBuffer, lineStippleFactor, lineStipplePattern); return; }
     params.commandBuffer = commandBuffer;
     params.lineStippleFactor = lineStippleFactor;
     params.lineStipplePattern = lineStipplePattern;
@@ -2519,6 +2785,7 @@ void WINAPI vkCmdSetLineStippleKHR(VkCommandBuffer commandBuffer, uint32_t lineS
 void WINAPI vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
 {
     struct vkCmdSetLineWidth_params params;
+    if (gl_vk_active) { gl_vkCmdSetLineWidth(commandBuffer, lineWidth); return; }
     params.commandBuffer = commandBuffer;
     params.lineWidth = lineWidth;
     UNIX_CALL(vkCmdSetLineWidth, &params);
@@ -2527,6 +2794,7 @@ void WINAPI vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
 void WINAPI vkCmdSetLogicOpEXT(VkCommandBuffer commandBuffer, VkLogicOp logicOp)
 {
     struct vkCmdSetLogicOpEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetLogicOpEXT(commandBuffer, logicOp); return; }
     params.commandBuffer = commandBuffer;
     params.logicOp = logicOp;
     UNIX_CALL(vkCmdSetLogicOpEXT, &params);
@@ -2535,6 +2803,7 @@ void WINAPI vkCmdSetLogicOpEXT(VkCommandBuffer commandBuffer, VkLogicOp logicOp)
 void WINAPI vkCmdSetLogicOpEnableEXT(VkCommandBuffer commandBuffer, VkBool32 logicOpEnable)
 {
     struct vkCmdSetLogicOpEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetLogicOpEnableEXT(commandBuffer, logicOpEnable); return; }
     params.commandBuffer = commandBuffer;
     params.logicOpEnable = logicOpEnable;
     UNIX_CALL(vkCmdSetLogicOpEnableEXT, &params);
@@ -2543,6 +2812,7 @@ void WINAPI vkCmdSetLogicOpEnableEXT(VkCommandBuffer commandBuffer, VkBool32 log
 void WINAPI vkCmdSetPatchControlPointsEXT(VkCommandBuffer commandBuffer, uint32_t patchControlPoints)
 {
     struct vkCmdSetPatchControlPointsEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetPatchControlPointsEXT(commandBuffer, patchControlPoints); return; }
     params.commandBuffer = commandBuffer;
     params.patchControlPoints = patchControlPoints;
     UNIX_CALL(vkCmdSetPatchControlPointsEXT, &params);
@@ -2551,6 +2821,7 @@ void WINAPI vkCmdSetPatchControlPointsEXT(VkCommandBuffer commandBuffer, uint32_
 VkResult WINAPI vkCmdSetPerformanceMarkerINTEL(VkCommandBuffer commandBuffer, const VkPerformanceMarkerInfoINTEL *pMarkerInfo)
 {
     struct vkCmdSetPerformanceMarkerINTEL_params params;
+    if (gl_vk_active) return gl_vkCmdSetPerformanceMarkerINTEL(commandBuffer, pMarkerInfo);
     params.commandBuffer = commandBuffer;
     params.pMarkerInfo = pMarkerInfo;
     UNIX_CALL_CHECKED(vkCmdSetPerformanceMarkerINTEL, &params);
@@ -2560,6 +2831,7 @@ VkResult WINAPI vkCmdSetPerformanceMarkerINTEL(VkCommandBuffer commandBuffer, co
 VkResult WINAPI vkCmdSetPerformanceOverrideINTEL(VkCommandBuffer commandBuffer, const VkPerformanceOverrideInfoINTEL *pOverrideInfo)
 {
     struct vkCmdSetPerformanceOverrideINTEL_params params;
+    if (gl_vk_active) return gl_vkCmdSetPerformanceOverrideINTEL(commandBuffer, pOverrideInfo);
     params.commandBuffer = commandBuffer;
     params.pOverrideInfo = pOverrideInfo;
     UNIX_CALL_CHECKED(vkCmdSetPerformanceOverrideINTEL, &params);
@@ -2569,6 +2841,7 @@ VkResult WINAPI vkCmdSetPerformanceOverrideINTEL(VkCommandBuffer commandBuffer, 
 VkResult WINAPI vkCmdSetPerformanceStreamMarkerINTEL(VkCommandBuffer commandBuffer, const VkPerformanceStreamMarkerInfoINTEL *pMarkerInfo)
 {
     struct vkCmdSetPerformanceStreamMarkerINTEL_params params;
+    if (gl_vk_active) return gl_vkCmdSetPerformanceStreamMarkerINTEL(commandBuffer, pMarkerInfo);
     params.commandBuffer = commandBuffer;
     params.pMarkerInfo = pMarkerInfo;
     UNIX_CALL_CHECKED(vkCmdSetPerformanceStreamMarkerINTEL, &params);
@@ -2578,6 +2851,7 @@ VkResult WINAPI vkCmdSetPerformanceStreamMarkerINTEL(VkCommandBuffer commandBuff
 void WINAPI vkCmdSetPolygonModeEXT(VkCommandBuffer commandBuffer, VkPolygonMode polygonMode)
 {
     struct vkCmdSetPolygonModeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetPolygonModeEXT(commandBuffer, polygonMode); return; }
     params.commandBuffer = commandBuffer;
     params.polygonMode = polygonMode;
     UNIX_CALL(vkCmdSetPolygonModeEXT, &params);
@@ -2586,6 +2860,7 @@ void WINAPI vkCmdSetPolygonModeEXT(VkCommandBuffer commandBuffer, VkPolygonMode 
 void WINAPI vkCmdSetPrimitiveRestartEnable(VkCommandBuffer commandBuffer, VkBool32 primitiveRestartEnable)
 {
     struct vkCmdSetPrimitiveRestartEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetPrimitiveRestartEnable(commandBuffer, primitiveRestartEnable); return; }
     params.commandBuffer = commandBuffer;
     params.primitiveRestartEnable = primitiveRestartEnable;
     UNIX_CALL(vkCmdSetPrimitiveRestartEnable, &params);
@@ -2594,6 +2869,7 @@ void WINAPI vkCmdSetPrimitiveRestartEnable(VkCommandBuffer commandBuffer, VkBool
 void WINAPI vkCmdSetPrimitiveRestartEnableEXT(VkCommandBuffer commandBuffer, VkBool32 primitiveRestartEnable)
 {
     struct vkCmdSetPrimitiveRestartEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetPrimitiveRestartEnableEXT(commandBuffer, primitiveRestartEnable); return; }
     params.commandBuffer = commandBuffer;
     params.primitiveRestartEnable = primitiveRestartEnable;
     UNIX_CALL(vkCmdSetPrimitiveRestartEnableEXT, &params);
@@ -2602,6 +2878,7 @@ void WINAPI vkCmdSetPrimitiveRestartEnableEXT(VkCommandBuffer commandBuffer, VkB
 void WINAPI vkCmdSetPrimitiveRestartIndexEXT(VkCommandBuffer commandBuffer, uint32_t primitiveRestartIndex)
 {
     struct vkCmdSetPrimitiveRestartIndexEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetPrimitiveRestartIndexEXT(commandBuffer, primitiveRestartIndex); return; }
     params.commandBuffer = commandBuffer;
     params.primitiveRestartIndex = primitiveRestartIndex;
     UNIX_CALL(vkCmdSetPrimitiveRestartIndexEXT, &params);
@@ -2610,6 +2887,7 @@ void WINAPI vkCmdSetPrimitiveRestartIndexEXT(VkCommandBuffer commandBuffer, uint
 void WINAPI vkCmdSetPrimitiveTopology(VkCommandBuffer commandBuffer, VkPrimitiveTopology primitiveTopology)
 {
     struct vkCmdSetPrimitiveTopology_params params;
+    if (gl_vk_active) { gl_vkCmdSetPrimitiveTopology(commandBuffer, primitiveTopology); return; }
     params.commandBuffer = commandBuffer;
     params.primitiveTopology = primitiveTopology;
     UNIX_CALL(vkCmdSetPrimitiveTopology, &params);
@@ -2618,6 +2896,7 @@ void WINAPI vkCmdSetPrimitiveTopology(VkCommandBuffer commandBuffer, VkPrimitive
 void WINAPI vkCmdSetPrimitiveTopologyEXT(VkCommandBuffer commandBuffer, VkPrimitiveTopology primitiveTopology)
 {
     struct vkCmdSetPrimitiveTopologyEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetPrimitiveTopologyEXT(commandBuffer, primitiveTopology); return; }
     params.commandBuffer = commandBuffer;
     params.primitiveTopology = primitiveTopology;
     UNIX_CALL(vkCmdSetPrimitiveTopologyEXT, &params);
@@ -2626,6 +2905,7 @@ void WINAPI vkCmdSetPrimitiveTopologyEXT(VkCommandBuffer commandBuffer, VkPrimit
 void WINAPI vkCmdSetProvokingVertexModeEXT(VkCommandBuffer commandBuffer, VkProvokingVertexModeEXT provokingVertexMode)
 {
     struct vkCmdSetProvokingVertexModeEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetProvokingVertexModeEXT(commandBuffer, provokingVertexMode); return; }
     params.commandBuffer = commandBuffer;
     params.provokingVertexMode = provokingVertexMode;
     UNIX_CALL(vkCmdSetProvokingVertexModeEXT, &params);
@@ -2634,6 +2914,7 @@ void WINAPI vkCmdSetProvokingVertexModeEXT(VkCommandBuffer commandBuffer, VkProv
 void WINAPI vkCmdSetRasterizationSamplesEXT(VkCommandBuffer commandBuffer, VkSampleCountFlagBits rasterizationSamples)
 {
     struct vkCmdSetRasterizationSamplesEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetRasterizationSamplesEXT(commandBuffer, rasterizationSamples); return; }
     params.commandBuffer = commandBuffer;
     params.rasterizationSamples = rasterizationSamples;
     UNIX_CALL(vkCmdSetRasterizationSamplesEXT, &params);
@@ -2642,6 +2923,7 @@ void WINAPI vkCmdSetRasterizationSamplesEXT(VkCommandBuffer commandBuffer, VkSam
 void WINAPI vkCmdSetRasterizationStreamEXT(VkCommandBuffer commandBuffer, uint32_t rasterizationStream)
 {
     struct vkCmdSetRasterizationStreamEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetRasterizationStreamEXT(commandBuffer, rasterizationStream); return; }
     params.commandBuffer = commandBuffer;
     params.rasterizationStream = rasterizationStream;
     UNIX_CALL(vkCmdSetRasterizationStreamEXT, &params);
@@ -2650,6 +2932,7 @@ void WINAPI vkCmdSetRasterizationStreamEXT(VkCommandBuffer commandBuffer, uint32
 void WINAPI vkCmdSetRasterizerDiscardEnable(VkCommandBuffer commandBuffer, VkBool32 rasterizerDiscardEnable)
 {
     struct vkCmdSetRasterizerDiscardEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetRasterizerDiscardEnable(commandBuffer, rasterizerDiscardEnable); return; }
     params.commandBuffer = commandBuffer;
     params.rasterizerDiscardEnable = rasterizerDiscardEnable;
     UNIX_CALL(vkCmdSetRasterizerDiscardEnable, &params);
@@ -2658,6 +2941,7 @@ void WINAPI vkCmdSetRasterizerDiscardEnable(VkCommandBuffer commandBuffer, VkBoo
 void WINAPI vkCmdSetRasterizerDiscardEnableEXT(VkCommandBuffer commandBuffer, VkBool32 rasterizerDiscardEnable)
 {
     struct vkCmdSetRasterizerDiscardEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetRasterizerDiscardEnableEXT(commandBuffer, rasterizerDiscardEnable); return; }
     params.commandBuffer = commandBuffer;
     params.rasterizerDiscardEnable = rasterizerDiscardEnable;
     UNIX_CALL(vkCmdSetRasterizerDiscardEnableEXT, &params);
@@ -2666,6 +2950,7 @@ void WINAPI vkCmdSetRasterizerDiscardEnableEXT(VkCommandBuffer commandBuffer, Vk
 void WINAPI vkCmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer commandBuffer, uint32_t pipelineStackSize)
 {
     struct vkCmdSetRayTracingPipelineStackSizeKHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetRayTracingPipelineStackSizeKHR(commandBuffer, pipelineStackSize); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineStackSize = pipelineStackSize;
     UNIX_CALL(vkCmdSetRayTracingPipelineStackSizeKHR, &params);
@@ -2674,6 +2959,7 @@ void WINAPI vkCmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer commandBuffer
 void WINAPI vkCmdSetRenderingAttachmentLocations(VkCommandBuffer commandBuffer, const VkRenderingAttachmentLocationInfo *pLocationInfo)
 {
     struct vkCmdSetRenderingAttachmentLocations_params params;
+    if (gl_vk_active) { gl_vkCmdSetRenderingAttachmentLocations(commandBuffer, pLocationInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pLocationInfo = pLocationInfo;
     UNIX_CALL(vkCmdSetRenderingAttachmentLocations, &params);
@@ -2682,6 +2968,7 @@ void WINAPI vkCmdSetRenderingAttachmentLocations(VkCommandBuffer commandBuffer, 
 void WINAPI vkCmdSetRenderingAttachmentLocationsKHR(VkCommandBuffer commandBuffer, const VkRenderingAttachmentLocationInfo *pLocationInfo)
 {
     struct vkCmdSetRenderingAttachmentLocationsKHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetRenderingAttachmentLocationsKHR(commandBuffer, pLocationInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pLocationInfo = pLocationInfo;
     UNIX_CALL(vkCmdSetRenderingAttachmentLocationsKHR, &params);
@@ -2690,6 +2977,7 @@ void WINAPI vkCmdSetRenderingAttachmentLocationsKHR(VkCommandBuffer commandBuffe
 void WINAPI vkCmdSetRenderingInputAttachmentIndices(VkCommandBuffer commandBuffer, const VkRenderingInputAttachmentIndexInfo *pInputAttachmentIndexInfo)
 {
     struct vkCmdSetRenderingInputAttachmentIndices_params params;
+    if (gl_vk_active) { gl_vkCmdSetRenderingInputAttachmentIndices(commandBuffer, pInputAttachmentIndexInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInputAttachmentIndexInfo = pInputAttachmentIndexInfo;
     UNIX_CALL(vkCmdSetRenderingInputAttachmentIndices, &params);
@@ -2698,6 +2986,7 @@ void WINAPI vkCmdSetRenderingInputAttachmentIndices(VkCommandBuffer commandBuffe
 void WINAPI vkCmdSetRenderingInputAttachmentIndicesKHR(VkCommandBuffer commandBuffer, const VkRenderingInputAttachmentIndexInfo *pInputAttachmentIndexInfo)
 {
     struct vkCmdSetRenderingInputAttachmentIndicesKHR_params params;
+    if (gl_vk_active) { gl_vkCmdSetRenderingInputAttachmentIndicesKHR(commandBuffer, pInputAttachmentIndexInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInputAttachmentIndexInfo = pInputAttachmentIndexInfo;
     UNIX_CALL(vkCmdSetRenderingInputAttachmentIndicesKHR, &params);
@@ -2706,6 +2995,7 @@ void WINAPI vkCmdSetRenderingInputAttachmentIndicesKHR(VkCommandBuffer commandBu
 void WINAPI vkCmdSetRepresentativeFragmentTestEnableNV(VkCommandBuffer commandBuffer, VkBool32 representativeFragmentTestEnable)
 {
     struct vkCmdSetRepresentativeFragmentTestEnableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetRepresentativeFragmentTestEnableNV(commandBuffer, representativeFragmentTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.representativeFragmentTestEnable = representativeFragmentTestEnable;
     UNIX_CALL(vkCmdSetRepresentativeFragmentTestEnableNV, &params);
@@ -2714,6 +3004,7 @@ void WINAPI vkCmdSetRepresentativeFragmentTestEnableNV(VkCommandBuffer commandBu
 void WINAPI vkCmdSetSampleLocationsEXT(VkCommandBuffer commandBuffer, const VkSampleLocationsInfoEXT *pSampleLocationsInfo)
 {
     struct vkCmdSetSampleLocationsEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetSampleLocationsEXT(commandBuffer, pSampleLocationsInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pSampleLocationsInfo = pSampleLocationsInfo;
     UNIX_CALL(vkCmdSetSampleLocationsEXT, &params);
@@ -2722,6 +3013,7 @@ void WINAPI vkCmdSetSampleLocationsEXT(VkCommandBuffer commandBuffer, const VkSa
 void WINAPI vkCmdSetSampleLocationsEnableEXT(VkCommandBuffer commandBuffer, VkBool32 sampleLocationsEnable)
 {
     struct vkCmdSetSampleLocationsEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetSampleLocationsEnableEXT(commandBuffer, sampleLocationsEnable); return; }
     params.commandBuffer = commandBuffer;
     params.sampleLocationsEnable = sampleLocationsEnable;
     UNIX_CALL(vkCmdSetSampleLocationsEnableEXT, &params);
@@ -2730,6 +3022,7 @@ void WINAPI vkCmdSetSampleLocationsEnableEXT(VkCommandBuffer commandBuffer, VkBo
 void WINAPI vkCmdSetSampleMaskEXT(VkCommandBuffer commandBuffer, VkSampleCountFlagBits samples, const VkSampleMask *pSampleMask)
 {
     struct vkCmdSetSampleMaskEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetSampleMaskEXT(commandBuffer, samples, pSampleMask); return; }
     params.commandBuffer = commandBuffer;
     params.samples = samples;
     params.pSampleMask = pSampleMask;
@@ -2739,6 +3032,7 @@ void WINAPI vkCmdSetSampleMaskEXT(VkCommandBuffer commandBuffer, VkSampleCountFl
 void WINAPI vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D *pScissors)
 {
     struct vkCmdSetScissor_params params;
+    if (gl_vk_active) { gl_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors); return; }
     params.commandBuffer = commandBuffer;
     params.firstScissor = firstScissor;
     params.scissorCount = scissorCount;
@@ -2749,6 +3043,7 @@ void WINAPI vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor
 void WINAPI vkCmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissorCount, const VkRect2D *pScissors)
 {
     struct vkCmdSetScissorWithCount_params params;
+    if (gl_vk_active) { gl_vkCmdSetScissorWithCount(commandBuffer, scissorCount, pScissors); return; }
     params.commandBuffer = commandBuffer;
     params.scissorCount = scissorCount;
     params.pScissors = pScissors;
@@ -2758,6 +3053,7 @@ void WINAPI vkCmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t sci
 void WINAPI vkCmdSetScissorWithCountEXT(VkCommandBuffer commandBuffer, uint32_t scissorCount, const VkRect2D *pScissors)
 {
     struct vkCmdSetScissorWithCountEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetScissorWithCountEXT(commandBuffer, scissorCount, pScissors); return; }
     params.commandBuffer = commandBuffer;
     params.scissorCount = scissorCount;
     params.pScissors = pScissors;
@@ -2767,6 +3063,7 @@ void WINAPI vkCmdSetScissorWithCountEXT(VkCommandBuffer commandBuffer, uint32_t 
 void WINAPI vkCmdSetShadingRateImageEnableNV(VkCommandBuffer commandBuffer, VkBool32 shadingRateImageEnable)
 {
     struct vkCmdSetShadingRateImageEnableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetShadingRateImageEnableNV(commandBuffer, shadingRateImageEnable); return; }
     params.commandBuffer = commandBuffer;
     params.shadingRateImageEnable = shadingRateImageEnable;
     UNIX_CALL(vkCmdSetShadingRateImageEnableNV, &params);
@@ -2775,6 +3072,7 @@ void WINAPI vkCmdSetShadingRateImageEnableNV(VkCommandBuffer commandBuffer, VkBo
 void WINAPI vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t compareMask)
 {
     struct vkCmdSetStencilCompareMask_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilCompareMask(commandBuffer, faceMask, compareMask); return; }
     params.commandBuffer = commandBuffer;
     params.faceMask = faceMask;
     params.compareMask = compareMask;
@@ -2784,6 +3082,7 @@ void WINAPI vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkStencilF
 void WINAPI vkCmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp, VkCompareOp compareOp)
 {
     struct vkCmdSetStencilOp_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilOp(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp); return; }
     params.commandBuffer = commandBuffer;
     params.faceMask = faceMask;
     params.failOp = failOp;
@@ -2796,6 +3095,7 @@ void WINAPI vkCmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags 
 void WINAPI vkCmdSetStencilOpEXT(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp, VkCompareOp compareOp)
 {
     struct vkCmdSetStencilOpEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilOpEXT(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp); return; }
     params.commandBuffer = commandBuffer;
     params.faceMask = faceMask;
     params.failOp = failOp;
@@ -2808,6 +3108,7 @@ void WINAPI vkCmdSetStencilOpEXT(VkCommandBuffer commandBuffer, VkStencilFaceFla
 void WINAPI vkCmdSetStencilReference(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t reference)
 {
     struct vkCmdSetStencilReference_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilReference(commandBuffer, faceMask, reference); return; }
     params.commandBuffer = commandBuffer;
     params.faceMask = faceMask;
     params.reference = reference;
@@ -2817,6 +3118,7 @@ void WINAPI vkCmdSetStencilReference(VkCommandBuffer commandBuffer, VkStencilFac
 void WINAPI vkCmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable)
 {
     struct vkCmdSetStencilTestEnable_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilTestEnable(commandBuffer, stencilTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.stencilTestEnable = stencilTestEnable;
     UNIX_CALL(vkCmdSetStencilTestEnable, &params);
@@ -2825,6 +3127,7 @@ void WINAPI vkCmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 st
 void WINAPI vkCmdSetStencilTestEnableEXT(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable)
 {
     struct vkCmdSetStencilTestEnableEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilTestEnableEXT(commandBuffer, stencilTestEnable); return; }
     params.commandBuffer = commandBuffer;
     params.stencilTestEnable = stencilTestEnable;
     UNIX_CALL(vkCmdSetStencilTestEnableEXT, &params);
@@ -2833,6 +3136,7 @@ void WINAPI vkCmdSetStencilTestEnableEXT(VkCommandBuffer commandBuffer, VkBool32
 void WINAPI vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t writeMask)
 {
     struct vkCmdSetStencilWriteMask_params params;
+    if (gl_vk_active) { gl_vkCmdSetStencilWriteMask(commandBuffer, faceMask, writeMask); return; }
     params.commandBuffer = commandBuffer;
     params.faceMask = faceMask;
     params.writeMask = writeMask;
@@ -2842,6 +3146,7 @@ void WINAPI vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStencilFac
 void WINAPI vkCmdSetTessellationDomainOriginEXT(VkCommandBuffer commandBuffer, VkTessellationDomainOrigin domainOrigin)
 {
     struct vkCmdSetTessellationDomainOriginEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetTessellationDomainOriginEXT(commandBuffer, domainOrigin); return; }
     params.commandBuffer = commandBuffer;
     params.domainOrigin = domainOrigin;
     UNIX_CALL(vkCmdSetTessellationDomainOriginEXT, &params);
@@ -2850,6 +3155,7 @@ void WINAPI vkCmdSetTessellationDomainOriginEXT(VkCommandBuffer commandBuffer, V
 void WINAPI vkCmdSetVertexInputEXT(VkCommandBuffer commandBuffer, uint32_t vertexBindingDescriptionCount, const VkVertexInputBindingDescription2EXT *pVertexBindingDescriptions, uint32_t vertexAttributeDescriptionCount, const VkVertexInputAttributeDescription2EXT *pVertexAttributeDescriptions)
 {
     struct vkCmdSetVertexInputEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetVertexInputEXT(commandBuffer, vertexBindingDescriptionCount, pVertexBindingDescriptions, vertexAttributeDescriptionCount, pVertexAttributeDescriptions); return; }
     params.commandBuffer = commandBuffer;
     params.vertexBindingDescriptionCount = vertexBindingDescriptionCount;
     params.pVertexBindingDescriptions = pVertexBindingDescriptions;
@@ -2861,6 +3167,7 @@ void WINAPI vkCmdSetVertexInputEXT(VkCommandBuffer commandBuffer, uint32_t verte
 void WINAPI vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport *pViewports)
 {
     struct vkCmdSetViewport_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports); return; }
     params.commandBuffer = commandBuffer;
     params.firstViewport = firstViewport;
     params.viewportCount = viewportCount;
@@ -2871,6 +3178,7 @@ void WINAPI vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewpo
 void WINAPI vkCmdSetViewportShadingRatePaletteNV(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkShadingRatePaletteNV *pShadingRatePalettes)
 {
     struct vkCmdSetViewportShadingRatePaletteNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewportShadingRatePaletteNV(commandBuffer, firstViewport, viewportCount, pShadingRatePalettes); return; }
     params.commandBuffer = commandBuffer;
     params.firstViewport = firstViewport;
     params.viewportCount = viewportCount;
@@ -2881,6 +3189,7 @@ void WINAPI vkCmdSetViewportShadingRatePaletteNV(VkCommandBuffer commandBuffer, 
 void WINAPI vkCmdSetViewportSwizzleNV(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewportSwizzleNV *pViewportSwizzles)
 {
     struct vkCmdSetViewportSwizzleNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewportSwizzleNV(commandBuffer, firstViewport, viewportCount, pViewportSwizzles); return; }
     params.commandBuffer = commandBuffer;
     params.firstViewport = firstViewport;
     params.viewportCount = viewportCount;
@@ -2891,6 +3200,7 @@ void WINAPI vkCmdSetViewportSwizzleNV(VkCommandBuffer commandBuffer, uint32_t fi
 void WINAPI vkCmdSetViewportWScalingEnableNV(VkCommandBuffer commandBuffer, VkBool32 viewportWScalingEnable)
 {
     struct vkCmdSetViewportWScalingEnableNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewportWScalingEnableNV(commandBuffer, viewportWScalingEnable); return; }
     params.commandBuffer = commandBuffer;
     params.viewportWScalingEnable = viewportWScalingEnable;
     UNIX_CALL(vkCmdSetViewportWScalingEnableNV, &params);
@@ -2899,6 +3209,7 @@ void WINAPI vkCmdSetViewportWScalingEnableNV(VkCommandBuffer commandBuffer, VkBo
 void WINAPI vkCmdSetViewportWScalingNV(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewportWScalingNV *pViewportWScalings)
 {
     struct vkCmdSetViewportWScalingNV_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewportWScalingNV(commandBuffer, firstViewport, viewportCount, pViewportWScalings); return; }
     params.commandBuffer = commandBuffer;
     params.firstViewport = firstViewport;
     params.viewportCount = viewportCount;
@@ -2909,6 +3220,7 @@ void WINAPI vkCmdSetViewportWScalingNV(VkCommandBuffer commandBuffer, uint32_t f
 void WINAPI vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t viewportCount, const VkViewport *pViewports)
 {
     struct vkCmdSetViewportWithCount_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewportWithCount(commandBuffer, viewportCount, pViewports); return; }
     params.commandBuffer = commandBuffer;
     params.viewportCount = viewportCount;
     params.pViewports = pViewports;
@@ -2918,6 +3230,7 @@ void WINAPI vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t vi
 void WINAPI vkCmdSetViewportWithCountEXT(VkCommandBuffer commandBuffer, uint32_t viewportCount, const VkViewport *pViewports)
 {
     struct vkCmdSetViewportWithCountEXT_params params;
+    if (gl_vk_active) { gl_vkCmdSetViewportWithCountEXT(commandBuffer, viewportCount, pViewports); return; }
     params.commandBuffer = commandBuffer;
     params.viewportCount = viewportCount;
     params.pViewports = pViewports;
@@ -2927,6 +3240,7 @@ void WINAPI vkCmdSetViewportWithCountEXT(VkCommandBuffer commandBuffer, uint32_t
 void WINAPI vkCmdSubpassShadingHUAWEI(VkCommandBuffer commandBuffer)
 {
     struct vkCmdSubpassShadingHUAWEI_params params;
+    if (gl_vk_active) { gl_vkCmdSubpassShadingHUAWEI(commandBuffer); return; }
     params.commandBuffer = commandBuffer;
     UNIX_CALL(vkCmdSubpassShadingHUAWEI, &params);
 }
@@ -2934,6 +3248,7 @@ void WINAPI vkCmdSubpassShadingHUAWEI(VkCommandBuffer commandBuffer)
 void WINAPI vkCmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer, VkDeviceAddress indirectDeviceAddress)
 {
     struct vkCmdTraceRaysIndirect2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdTraceRaysIndirect2KHR(commandBuffer, indirectDeviceAddress); return; }
     params.commandBuffer = commandBuffer;
     params.indirectDeviceAddress = indirectDeviceAddress;
     UNIX_CALL(vkCmdTraceRaysIndirect2KHR, &params);
@@ -2942,6 +3257,7 @@ void WINAPI vkCmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer, VkDeviceAd
 void WINAPI vkCmdTraceRaysIndirectKHR(VkCommandBuffer commandBuffer, const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable, const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable, const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable, const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable, VkDeviceAddress indirectDeviceAddress)
 {
     struct vkCmdTraceRaysIndirectKHR_params params;
+    if (gl_vk_active) { gl_vkCmdTraceRaysIndirectKHR(commandBuffer, pRaygenShaderBindingTable, pMissShaderBindingTable, pHitShaderBindingTable, pCallableShaderBindingTable, indirectDeviceAddress); return; }
     params.commandBuffer = commandBuffer;
     params.pRaygenShaderBindingTable = pRaygenShaderBindingTable;
     params.pMissShaderBindingTable = pMissShaderBindingTable;
@@ -2954,6 +3270,7 @@ void WINAPI vkCmdTraceRaysIndirectKHR(VkCommandBuffer commandBuffer, const VkStr
 void WINAPI vkCmdTraceRaysKHR(VkCommandBuffer commandBuffer, const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable, const VkStridedDeviceAddressRegionKHR *pMissShaderBindingTable, const VkStridedDeviceAddressRegionKHR *pHitShaderBindingTable, const VkStridedDeviceAddressRegionKHR *pCallableShaderBindingTable, uint32_t width, uint32_t height, uint32_t depth)
 {
     struct vkCmdTraceRaysKHR_params params;
+    if (gl_vk_active) { gl_vkCmdTraceRaysKHR(commandBuffer, pRaygenShaderBindingTable, pMissShaderBindingTable, pHitShaderBindingTable, pCallableShaderBindingTable, width, height, depth); return; }
     params.commandBuffer = commandBuffer;
     params.pRaygenShaderBindingTable = pRaygenShaderBindingTable;
     params.pMissShaderBindingTable = pMissShaderBindingTable;
@@ -2968,6 +3285,7 @@ void WINAPI vkCmdTraceRaysKHR(VkCommandBuffer commandBuffer, const VkStridedDevi
 void WINAPI vkCmdTraceRaysNV(VkCommandBuffer commandBuffer, VkBuffer raygenShaderBindingTableBuffer, VkDeviceSize raygenShaderBindingOffset, VkBuffer missShaderBindingTableBuffer, VkDeviceSize missShaderBindingOffset, VkDeviceSize missShaderBindingStride, VkBuffer hitShaderBindingTableBuffer, VkDeviceSize hitShaderBindingOffset, VkDeviceSize hitShaderBindingStride, VkBuffer callableShaderBindingTableBuffer, VkDeviceSize callableShaderBindingOffset, VkDeviceSize callableShaderBindingStride, uint32_t width, uint32_t height, uint32_t depth)
 {
     struct vkCmdTraceRaysNV_params params;
+    if (gl_vk_active) { gl_vkCmdTraceRaysNV(commandBuffer, raygenShaderBindingTableBuffer, raygenShaderBindingOffset, missShaderBindingTableBuffer, missShaderBindingOffset, missShaderBindingStride, hitShaderBindingTableBuffer, hitShaderBindingOffset, hitShaderBindingStride, callableShaderBindingTableBuffer, callableShaderBindingOffset, callableShaderBindingStride, width, height, depth); return; }
     params.commandBuffer = commandBuffer;
     params.raygenShaderBindingTableBuffer = raygenShaderBindingTableBuffer;
     params.raygenShaderBindingOffset = raygenShaderBindingOffset;
@@ -2989,6 +3307,7 @@ void WINAPI vkCmdTraceRaysNV(VkCommandBuffer commandBuffer, VkBuffer raygenShade
 void WINAPI vkCmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize dataSize, const void *pData)
 {
     struct vkCmdUpdateBuffer_params params;
+    if (gl_vk_active) { gl_vkCmdUpdateBuffer(commandBuffer, dstBuffer, dstOffset, dataSize, pData); return; }
     params.commandBuffer = commandBuffer;
     params.dstBuffer = dstBuffer;
     params.dstOffset = dstOffset;
@@ -3000,6 +3319,7 @@ void WINAPI vkCmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 void WINAPI vkCmdUpdateMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddressRangeKHR *pDstRange, VkAddressCommandFlagsKHR dstFlags, VkDeviceSize dataSize, const void *pData)
 {
     struct vkCmdUpdateMemoryKHR_params params;
+    if (gl_vk_active) { gl_vkCmdUpdateMemoryKHR(commandBuffer, pDstRange, dstFlags, dataSize, pData); return; }
     params.commandBuffer = commandBuffer;
     params.pDstRange = pDstRange;
     params.dstFlags = dstFlags;
@@ -3011,6 +3331,7 @@ void WINAPI vkCmdUpdateMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAd
 void WINAPI vkCmdUpdatePipelineIndirectBufferNV(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline)
 {
     struct vkCmdUpdatePipelineIndirectBufferNV_params params;
+    if (gl_vk_active) { gl_vkCmdUpdatePipelineIndirectBufferNV(commandBuffer, pipelineBindPoint, pipeline); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineBindPoint = pipelineBindPoint;
     params.pipeline = pipeline;
@@ -3020,6 +3341,7 @@ void WINAPI vkCmdUpdatePipelineIndirectBufferNV(VkCommandBuffer commandBuffer, V
 void WINAPI vkCmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent *pEvents, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, uint32_t memoryBarrierCount, const VkMemoryBarrier *pMemoryBarriers, uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier *pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier *pImageMemoryBarriers)
 {
     struct vkCmdWaitEvents_params params;
+    if (gl_vk_active) { gl_vkCmdWaitEvents(commandBuffer, eventCount, pEvents, srcStageMask, dstStageMask, memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers); return; }
     params.commandBuffer = commandBuffer;
     params.eventCount = eventCount;
     params.pEvents = pEvents;
@@ -3037,6 +3359,7 @@ void WINAPI vkCmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount, 
 void WINAPI vkCmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent *pEvents, const VkDependencyInfo *pDependencyInfos)
 {
     struct vkCmdWaitEvents2_params params;
+    if (gl_vk_active) { gl_vkCmdWaitEvents2(commandBuffer, eventCount, pEvents, pDependencyInfos); return; }
     params.commandBuffer = commandBuffer;
     params.eventCount = eventCount;
     params.pEvents = pEvents;
@@ -3047,6 +3370,7 @@ void WINAPI vkCmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 void WINAPI vkCmdWaitEvents2KHR(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent *pEvents, const VkDependencyInfo *pDependencyInfos)
 {
     struct vkCmdWaitEvents2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdWaitEvents2KHR(commandBuffer, eventCount, pEvents, pDependencyInfos); return; }
     params.commandBuffer = commandBuffer;
     params.eventCount = eventCount;
     params.pEvents = pEvents;
@@ -3057,6 +3381,7 @@ void WINAPI vkCmdWaitEvents2KHR(VkCommandBuffer commandBuffer, uint32_t eventCou
 void WINAPI vkCmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer, uint32_t accelerationStructureCount, const VkAccelerationStructureKHR *pAccelerationStructures, VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
 {
     struct vkCmdWriteAccelerationStructuresPropertiesKHR_params params;
+    if (gl_vk_active) { gl_vkCmdWriteAccelerationStructuresPropertiesKHR(commandBuffer, accelerationStructureCount, pAccelerationStructures, queryType, queryPool, firstQuery); return; }
     params.commandBuffer = commandBuffer;
     params.accelerationStructureCount = accelerationStructureCount;
     params.pAccelerationStructures = pAccelerationStructures;
@@ -3069,6 +3394,7 @@ void WINAPI vkCmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer comman
 void WINAPI vkCmdWriteAccelerationStructuresPropertiesNV(VkCommandBuffer commandBuffer, uint32_t accelerationStructureCount, const VkAccelerationStructureNV *pAccelerationStructures, VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
 {
     struct vkCmdWriteAccelerationStructuresPropertiesNV_params params;
+    if (gl_vk_active) { gl_vkCmdWriteAccelerationStructuresPropertiesNV(commandBuffer, accelerationStructureCount, pAccelerationStructures, queryType, queryPool, firstQuery); return; }
     params.commandBuffer = commandBuffer;
     params.accelerationStructureCount = accelerationStructureCount;
     params.pAccelerationStructures = pAccelerationStructures;
@@ -3081,6 +3407,7 @@ void WINAPI vkCmdWriteAccelerationStructuresPropertiesNV(VkCommandBuffer command
 void WINAPI vkCmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkBuffer dstBuffer, VkDeviceSize dstOffset, uint32_t marker)
 {
     struct vkCmdWriteBufferMarker2AMD_params params;
+    if (gl_vk_active) { gl_vkCmdWriteBufferMarker2AMD(commandBuffer, stage, dstBuffer, dstOffset, marker); return; }
     params.commandBuffer = commandBuffer;
     params.stage = stage;
     params.dstBuffer = dstBuffer;
@@ -3092,6 +3419,7 @@ void WINAPI vkCmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer, VkPipeline
 void WINAPI vkCmdWriteBufferMarkerAMD(VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkBuffer dstBuffer, VkDeviceSize dstOffset, uint32_t marker)
 {
     struct vkCmdWriteBufferMarkerAMD_params params;
+    if (gl_vk_active) { gl_vkCmdWriteBufferMarkerAMD(commandBuffer, pipelineStage, dstBuffer, dstOffset, marker); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineStage = pipelineStage;
     params.dstBuffer = dstBuffer;
@@ -3103,6 +3431,7 @@ void WINAPI vkCmdWriteBufferMarkerAMD(VkCommandBuffer commandBuffer, VkPipelineS
 void WINAPI vkCmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMarkerInfoAMD *pInfo)
 {
     struct vkCmdWriteMarkerToMemoryAMD_params params;
+    if (gl_vk_active) { gl_vkCmdWriteMarkerToMemoryAMD(commandBuffer, pInfo); return; }
     params.commandBuffer = commandBuffer;
     params.pInfo = pInfo;
     UNIX_CALL(vkCmdWriteMarkerToMemoryAMD, &params);
@@ -3111,6 +3440,7 @@ void WINAPI vkCmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkM
 void WINAPI vkCmdWriteMicromapsPropertiesEXT(VkCommandBuffer commandBuffer, uint32_t micromapCount, const VkMicromapEXT *pMicromaps, VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
 {
     struct vkCmdWriteMicromapsPropertiesEXT_params params;
+    if (gl_vk_active) { gl_vkCmdWriteMicromapsPropertiesEXT(commandBuffer, micromapCount, pMicromaps, queryType, queryPool, firstQuery); return; }
     params.commandBuffer = commandBuffer;
     params.micromapCount = micromapCount;
     params.pMicromaps = pMicromaps;
@@ -3123,6 +3453,7 @@ void WINAPI vkCmdWriteMicromapsPropertiesEXT(VkCommandBuffer commandBuffer, uint
 void WINAPI vkCmdWriteTimestamp(VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkQueryPool queryPool, uint32_t query)
 {
     struct vkCmdWriteTimestamp_params params;
+    if (gl_vk_active) { gl_vkCmdWriteTimestamp(commandBuffer, pipelineStage, queryPool, query); return; }
     params.commandBuffer = commandBuffer;
     params.pipelineStage = pipelineStage;
     params.queryPool = queryPool;
@@ -3133,6 +3464,7 @@ void WINAPI vkCmdWriteTimestamp(VkCommandBuffer commandBuffer, VkPipelineStageFl
 void WINAPI vkCmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query)
 {
     struct vkCmdWriteTimestamp2_params params;
+    if (gl_vk_active) { gl_vkCmdWriteTimestamp2(commandBuffer, stage, queryPool, query); return; }
     params.commandBuffer = commandBuffer;
     params.stage = stage;
     params.queryPool = queryPool;
@@ -3143,6 +3475,7 @@ void WINAPI vkCmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageF
 void WINAPI vkCmdWriteTimestamp2KHR(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query)
 {
     struct vkCmdWriteTimestamp2KHR_params params;
+    if (gl_vk_active) { gl_vkCmdWriteTimestamp2KHR(commandBuffer, stage, queryPool, query); return; }
     params.commandBuffer = commandBuffer;
     params.stage = stage;
     params.queryPool = queryPool;
@@ -3153,6 +3486,7 @@ void WINAPI vkCmdWriteTimestamp2KHR(VkCommandBuffer commandBuffer, VkPipelineSta
 VkResult WINAPI vkCompileDeferredNV(VkDevice device, VkPipeline pipeline, uint32_t shader)
 {
     struct vkCompileDeferredNV_params params;
+    if (gl_vk_active) return gl_vkCompileDeferredNV(device, pipeline, shader);
     params.device = device;
     params.pipeline = pipeline;
     params.shader = shader;
@@ -3163,6 +3497,7 @@ VkResult WINAPI vkCompileDeferredNV(VkDevice device, VkPipeline pipeline, uint32
 VkResult WINAPI vkConvertCooperativeVectorMatrixNV(VkDevice device, const VkConvertCooperativeVectorMatrixInfoNV *pInfo)
 {
     struct vkConvertCooperativeVectorMatrixNV_params params;
+    if (gl_vk_active) return gl_vkConvertCooperativeVectorMatrixNV(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkConvertCooperativeVectorMatrixNV, &params);
@@ -3172,6 +3507,7 @@ VkResult WINAPI vkConvertCooperativeVectorMatrixNV(VkDevice device, const VkConv
 VkResult WINAPI vkCopyAccelerationStructureKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyAccelerationStructureInfoKHR *pInfo)
 {
     struct vkCopyAccelerationStructureKHR_params params;
+    if (gl_vk_active) return gl_vkCopyAccelerationStructureKHR(device, deferredOperation, pInfo);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pInfo = pInfo;
@@ -3182,6 +3518,7 @@ VkResult WINAPI vkCopyAccelerationStructureKHR(VkDevice device, VkDeferredOperat
 VkResult WINAPI vkCopyAccelerationStructureToMemoryKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
 {
     struct vkCopyAccelerationStructureToMemoryKHR_params params;
+    if (gl_vk_active) return gl_vkCopyAccelerationStructureToMemoryKHR(device, deferredOperation, pInfo);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pInfo = pInfo;
@@ -3192,6 +3529,7 @@ VkResult WINAPI vkCopyAccelerationStructureToMemoryKHR(VkDevice device, VkDeferr
 VkResult WINAPI vkCopyImageToImage(VkDevice device, const VkCopyImageToImageInfo *pCopyImageToImageInfo)
 {
     struct vkCopyImageToImage_params params;
+    if (gl_vk_active) return gl_vkCopyImageToImage(device, pCopyImageToImageInfo);
     params.device = device;
     params.pCopyImageToImageInfo = pCopyImageToImageInfo;
     UNIX_CALL_CHECKED(vkCopyImageToImage, &params);
@@ -3201,6 +3539,7 @@ VkResult WINAPI vkCopyImageToImage(VkDevice device, const VkCopyImageToImageInfo
 VkResult WINAPI vkCopyImageToImageEXT(VkDevice device, const VkCopyImageToImageInfo *pCopyImageToImageInfo)
 {
     struct vkCopyImageToImageEXT_params params;
+    if (gl_vk_active) return gl_vkCopyImageToImageEXT(device, pCopyImageToImageInfo);
     params.device = device;
     params.pCopyImageToImageInfo = pCopyImageToImageInfo;
     UNIX_CALL_CHECKED(vkCopyImageToImageEXT, &params);
@@ -3210,6 +3549,7 @@ VkResult WINAPI vkCopyImageToImageEXT(VkDevice device, const VkCopyImageToImageI
 VkResult WINAPI vkCopyImageToMemory(VkDevice device, const VkCopyImageToMemoryInfo *pCopyImageToMemoryInfo)
 {
     struct vkCopyImageToMemory_params params;
+    if (gl_vk_active) return gl_vkCopyImageToMemory(device, pCopyImageToMemoryInfo);
     params.device = device;
     params.pCopyImageToMemoryInfo = pCopyImageToMemoryInfo;
     UNIX_CALL_CHECKED(vkCopyImageToMemory, &params);
@@ -3219,6 +3559,7 @@ VkResult WINAPI vkCopyImageToMemory(VkDevice device, const VkCopyImageToMemoryIn
 VkResult WINAPI vkCopyImageToMemoryEXT(VkDevice device, const VkCopyImageToMemoryInfo *pCopyImageToMemoryInfo)
 {
     struct vkCopyImageToMemoryEXT_params params;
+    if (gl_vk_active) return gl_vkCopyImageToMemoryEXT(device, pCopyImageToMemoryInfo);
     params.device = device;
     params.pCopyImageToMemoryInfo = pCopyImageToMemoryInfo;
     UNIX_CALL_CHECKED(vkCopyImageToMemoryEXT, &params);
@@ -3228,6 +3569,7 @@ VkResult WINAPI vkCopyImageToMemoryEXT(VkDevice device, const VkCopyImageToMemor
 VkResult WINAPI vkCopyMemoryToAccelerationStructureKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
 {
     struct vkCopyMemoryToAccelerationStructureKHR_params params;
+    if (gl_vk_active) return gl_vkCopyMemoryToAccelerationStructureKHR(device, deferredOperation, pInfo);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pInfo = pInfo;
@@ -3238,6 +3580,7 @@ VkResult WINAPI vkCopyMemoryToAccelerationStructureKHR(VkDevice device, VkDeferr
 VkResult WINAPI vkCopyMemoryToImage(VkDevice device, const VkCopyMemoryToImageInfo *pCopyMemoryToImageInfo)
 {
     struct vkCopyMemoryToImage_params params;
+    if (gl_vk_active) return gl_vkCopyMemoryToImage(device, pCopyMemoryToImageInfo);
     params.device = device;
     params.pCopyMemoryToImageInfo = pCopyMemoryToImageInfo;
     UNIX_CALL_CHECKED(vkCopyMemoryToImage, &params);
@@ -3247,6 +3590,7 @@ VkResult WINAPI vkCopyMemoryToImage(VkDevice device, const VkCopyMemoryToImageIn
 VkResult WINAPI vkCopyMemoryToImageEXT(VkDevice device, const VkCopyMemoryToImageInfo *pCopyMemoryToImageInfo)
 {
     struct vkCopyMemoryToImageEXT_params params;
+    if (gl_vk_active) return gl_vkCopyMemoryToImageEXT(device, pCopyMemoryToImageInfo);
     params.device = device;
     params.pCopyMemoryToImageInfo = pCopyMemoryToImageInfo;
     UNIX_CALL_CHECKED(vkCopyMemoryToImageEXT, &params);
@@ -3256,6 +3600,7 @@ VkResult WINAPI vkCopyMemoryToImageEXT(VkDevice device, const VkCopyMemoryToImag
 VkResult WINAPI vkCopyMemoryToMicromapEXT(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyMemoryToMicromapInfoEXT *pInfo)
 {
     struct vkCopyMemoryToMicromapEXT_params params;
+    if (gl_vk_active) return gl_vkCopyMemoryToMicromapEXT(device, deferredOperation, pInfo);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pInfo = pInfo;
@@ -3266,6 +3611,7 @@ VkResult WINAPI vkCopyMemoryToMicromapEXT(VkDevice device, VkDeferredOperationKH
 VkResult WINAPI vkCopyMicromapEXT(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyMicromapInfoEXT *pInfo)
 {
     struct vkCopyMicromapEXT_params params;
+    if (gl_vk_active) return gl_vkCopyMicromapEXT(device, deferredOperation, pInfo);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pInfo = pInfo;
@@ -3276,6 +3622,7 @@ VkResult WINAPI vkCopyMicromapEXT(VkDevice device, VkDeferredOperationKHR deferr
 VkResult WINAPI vkCopyMicromapToMemoryEXT(VkDevice device, VkDeferredOperationKHR deferredOperation, const VkCopyMicromapToMemoryInfoEXT *pInfo)
 {
     struct vkCopyMicromapToMemoryEXT_params params;
+    if (gl_vk_active) return gl_vkCopyMicromapToMemoryEXT(device, deferredOperation, pInfo);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pInfo = pInfo;
@@ -3286,6 +3633,7 @@ VkResult WINAPI vkCopyMicromapToMemoryEXT(VkDevice device, VkDeferredOperationKH
 VkResult WINAPI vkCreateAccelerationStructure2KHR(VkDevice device, const VkAccelerationStructureCreateInfo2KHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkAccelerationStructureKHR *pAccelerationStructure)
 {
     struct vkCreateAccelerationStructure2KHR_params params;
+    if (gl_vk_active) return gl_vkCreateAccelerationStructure2KHR(device, pCreateInfo, pAllocator, pAccelerationStructure);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3297,6 +3645,7 @@ VkResult WINAPI vkCreateAccelerationStructure2KHR(VkDevice device, const VkAccel
 VkResult WINAPI vkCreateAccelerationStructureKHR(VkDevice device, const VkAccelerationStructureCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkAccelerationStructureKHR *pAccelerationStructure)
 {
     struct vkCreateAccelerationStructureKHR_params params;
+    if (gl_vk_active) return gl_vkCreateAccelerationStructureKHR(device, pCreateInfo, pAllocator, pAccelerationStructure);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3308,6 +3657,7 @@ VkResult WINAPI vkCreateAccelerationStructureKHR(VkDevice device, const VkAccele
 VkResult WINAPI vkCreateAccelerationStructureNV(VkDevice device, const VkAccelerationStructureCreateInfoNV *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkAccelerationStructureNV *pAccelerationStructure)
 {
     struct vkCreateAccelerationStructureNV_params params;
+    if (gl_vk_active) return gl_vkCreateAccelerationStructureNV(device, pCreateInfo, pAllocator, pAccelerationStructure);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3319,6 +3669,7 @@ VkResult WINAPI vkCreateAccelerationStructureNV(VkDevice device, const VkAcceler
 VkResult WINAPI vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
 {
     struct vkCreateBuffer_params params;
+    if (gl_vk_active) return gl_vkCreateBuffer(device, pCreateInfo, pAllocator, pBuffer);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3330,6 +3681,7 @@ VkResult WINAPI vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreat
 VkResult WINAPI vkCreateBufferView(VkDevice device, const VkBufferViewCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkBufferView *pView)
 {
     struct vkCreateBufferView_params params;
+    if (gl_vk_active) return gl_vkCreateBufferView(device, pCreateInfo, pAllocator, pView);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3341,6 +3693,7 @@ VkResult WINAPI vkCreateBufferView(VkDevice device, const VkBufferViewCreateInfo
 VkResult WINAPI vkCreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkComputePipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
     struct vkCreateComputePipelines_params params;
+    if (gl_vk_active) return gl_vkCreateComputePipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     params.device = device;
     params.pipelineCache = pipelineCache;
     params.createInfoCount = createInfoCount;
@@ -3354,6 +3707,7 @@ VkResult WINAPI vkCreateComputePipelines(VkDevice device, VkPipelineCache pipeli
 VkResult WINAPI vkCreateCuFunctionNVX(VkDevice device, const VkCuFunctionCreateInfoNVX *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkCuFunctionNVX *pFunction)
 {
     struct vkCreateCuFunctionNVX_params params;
+    if (gl_vk_active) return gl_vkCreateCuFunctionNVX(device, pCreateInfo, pAllocator, pFunction);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3365,6 +3719,7 @@ VkResult WINAPI vkCreateCuFunctionNVX(VkDevice device, const VkCuFunctionCreateI
 VkResult WINAPI vkCreateCuModuleNVX(VkDevice device, const VkCuModuleCreateInfoNVX *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkCuModuleNVX *pModule)
 {
     struct vkCreateCuModuleNVX_params params;
+    if (gl_vk_active) return gl_vkCreateCuModuleNVX(device, pCreateInfo, pAllocator, pModule);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3376,6 +3731,7 @@ VkResult WINAPI vkCreateCuModuleNVX(VkDevice device, const VkCuModuleCreateInfoN
 VkResult WINAPI vkCreateDataGraphPipelineSessionARM(VkDevice device, const VkDataGraphPipelineSessionCreateInfoARM *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDataGraphPipelineSessionARM *pSession)
 {
     struct vkCreateDataGraphPipelineSessionARM_params params;
+    if (gl_vk_active) return gl_vkCreateDataGraphPipelineSessionARM(device, pCreateInfo, pAllocator, pSession);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3387,6 +3743,7 @@ VkResult WINAPI vkCreateDataGraphPipelineSessionARM(VkDevice device, const VkDat
 VkResult WINAPI vkCreateDataGraphPipelinesARM(VkDevice device, VkDeferredOperationKHR deferredOperation, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkDataGraphPipelineCreateInfoARM *pCreateInfos, const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
     struct vkCreateDataGraphPipelinesARM_params params;
+    if (gl_vk_active) return gl_vkCreateDataGraphPipelinesARM(device, deferredOperation, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pipelineCache = pipelineCache;
@@ -3401,6 +3758,7 @@ VkResult WINAPI vkCreateDataGraphPipelinesARM(VkDevice device, VkDeferredOperati
 VkResult WINAPI vkCreateDebugReportCallbackEXT(VkInstance instance, const VkDebugReportCallbackCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDebugReportCallbackEXT *pCallback)
 {
     struct vkCreateDebugReportCallbackEXT_params params;
+    if (gl_vk_active) return gl_vkCreateDebugReportCallbackEXT(instance, pCreateInfo, pAllocator, pCallback);
     params.instance = instance;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3412,6 +3770,7 @@ VkResult WINAPI vkCreateDebugReportCallbackEXT(VkInstance instance, const VkDebu
 VkResult WINAPI vkCreateDebugUtilsMessengerEXT(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDebugUtilsMessengerEXT *pMessenger)
 {
     struct vkCreateDebugUtilsMessengerEXT_params params;
+    if (gl_vk_active) return gl_vkCreateDebugUtilsMessengerEXT(instance, pCreateInfo, pAllocator, pMessenger);
     params.instance = instance;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3423,6 +3782,7 @@ VkResult WINAPI vkCreateDebugUtilsMessengerEXT(VkInstance instance, const VkDebu
 VkResult WINAPI vkCreateDeferredOperationKHR(VkDevice device, const VkAllocationCallbacks *pAllocator, VkDeferredOperationKHR *pDeferredOperation)
 {
     struct vkCreateDeferredOperationKHR_params params;
+    if (gl_vk_active) return gl_vkCreateDeferredOperationKHR(device, pAllocator, pDeferredOperation);
     params.device = device;
     params.pAllocator = pAllocator;
     params.pDeferredOperation = pDeferredOperation;
@@ -3433,6 +3793,7 @@ VkResult WINAPI vkCreateDeferredOperationKHR(VkDevice device, const VkAllocation
 VkResult WINAPI vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool)
 {
     struct vkCreateDescriptorPool_params params;
+    if (gl_vk_active) return gl_vkCreateDescriptorPool(device, pCreateInfo, pAllocator, pDescriptorPool);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3444,6 +3805,7 @@ VkResult WINAPI vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCr
 VkResult WINAPI vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorSetLayout *pSetLayout)
 {
     struct vkCreateDescriptorSetLayout_params params;
+    if (gl_vk_active) return gl_vkCreateDescriptorSetLayout(device, pCreateInfo, pAllocator, pSetLayout);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3455,6 +3817,7 @@ VkResult WINAPI vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorS
 VkResult WINAPI vkCreateDescriptorUpdateTemplate(VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
 {
     struct vkCreateDescriptorUpdateTemplate_params params;
+    if (gl_vk_active) return gl_vkCreateDescriptorUpdateTemplate(device, pCreateInfo, pAllocator, pDescriptorUpdateTemplate);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3466,6 +3829,7 @@ VkResult WINAPI vkCreateDescriptorUpdateTemplate(VkDevice device, const VkDescri
 VkResult WINAPI vkCreateDescriptorUpdateTemplateKHR(VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
 {
     struct vkCreateDescriptorUpdateTemplateKHR_params params;
+    if (gl_vk_active) return gl_vkCreateDescriptorUpdateTemplateKHR(device, pCreateInfo, pAllocator, pDescriptorUpdateTemplate);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3477,6 +3841,7 @@ VkResult WINAPI vkCreateDescriptorUpdateTemplateKHR(VkDevice device, const VkDes
 VkResult WINAPI vkCreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkEvent *pEvent)
 {
     struct vkCreateEvent_params params;
+    if (gl_vk_active) return gl_vkCreateEvent(device, pCreateInfo, pAllocator, pEvent);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3488,6 +3853,7 @@ VkResult WINAPI vkCreateEvent(VkDevice device, const VkEventCreateInfo *pCreateI
 VkResult WINAPI vkCreateFence(VkDevice device, const VkFenceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkFence *pFence)
 {
     struct vkCreateFence_params params;
+    if (gl_vk_active) return gl_vkCreateFence(device, pCreateInfo, pAllocator, pFence);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3499,6 +3865,7 @@ VkResult WINAPI vkCreateFence(VkDevice device, const VkFenceCreateInfo *pCreateI
 VkResult WINAPI vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkFramebuffer *pFramebuffer)
 {
     struct vkCreateFramebuffer_params params;
+    if (gl_vk_active) return gl_vkCreateFramebuffer(device, pCreateInfo, pAllocator, pFramebuffer);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3510,6 +3877,7 @@ VkResult WINAPI vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateIn
 VkResult WINAPI vkCreateGpaSessionAMD(VkDevice device, const VkGpaSessionCreateInfoAMD *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkGpaSessionAMD *pGpaSession)
 {
     struct vkCreateGpaSessionAMD_params params;
+    if (gl_vk_active) return gl_vkCreateGpaSessionAMD(device, pCreateInfo, pAllocator, pGpaSession);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3521,6 +3889,7 @@ VkResult WINAPI vkCreateGpaSessionAMD(VkDevice device, const VkGpaSessionCreateI
 VkResult WINAPI vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkGraphicsPipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
     struct vkCreateGraphicsPipelines_params params;
+    if (gl_vk_active) return gl_vkCreateGraphicsPipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     params.device = device;
     params.pipelineCache = pipelineCache;
     params.createInfoCount = createInfoCount;
@@ -3534,6 +3903,7 @@ VkResult WINAPI vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipel
 VkResult WINAPI vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
     struct vkCreateImage_params params;
+    if (gl_vk_active) return gl_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3545,6 +3915,7 @@ VkResult WINAPI vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateI
 VkResult WINAPI vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkImageView *pView)
 {
     struct vkCreateImageView_params params;
+    if (gl_vk_active) return gl_vkCreateImageView(device, pCreateInfo, pAllocator, pView);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3556,6 +3927,7 @@ VkResult WINAPI vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *
 VkResult WINAPI vkCreateIndirectCommandsLayoutEXT(VkDevice device, const VkIndirectCommandsLayoutCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkIndirectCommandsLayoutEXT *pIndirectCommandsLayout)
 {
     struct vkCreateIndirectCommandsLayoutEXT_params params;
+    if (gl_vk_active) return gl_vkCreateIndirectCommandsLayoutEXT(device, pCreateInfo, pAllocator, pIndirectCommandsLayout);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3567,6 +3939,7 @@ VkResult WINAPI vkCreateIndirectCommandsLayoutEXT(VkDevice device, const VkIndir
 VkResult WINAPI vkCreateIndirectCommandsLayoutNV(VkDevice device, const VkIndirectCommandsLayoutCreateInfoNV *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkIndirectCommandsLayoutNV *pIndirectCommandsLayout)
 {
     struct vkCreateIndirectCommandsLayoutNV_params params;
+    if (gl_vk_active) return gl_vkCreateIndirectCommandsLayoutNV(device, pCreateInfo, pAllocator, pIndirectCommandsLayout);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3578,6 +3951,7 @@ VkResult WINAPI vkCreateIndirectCommandsLayoutNV(VkDevice device, const VkIndire
 VkResult WINAPI vkCreateIndirectExecutionSetEXT(VkDevice device, const VkIndirectExecutionSetCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkIndirectExecutionSetEXT *pIndirectExecutionSet)
 {
     struct vkCreateIndirectExecutionSetEXT_params params;
+    if (gl_vk_active) return gl_vkCreateIndirectExecutionSetEXT(device, pCreateInfo, pAllocator, pIndirectExecutionSet);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3589,6 +3963,7 @@ VkResult WINAPI vkCreateIndirectExecutionSetEXT(VkDevice device, const VkIndirec
 VkResult WINAPI vkCreateMicromapEXT(VkDevice device, const VkMicromapCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkMicromapEXT *pMicromap)
 {
     struct vkCreateMicromapEXT_params params;
+    if (gl_vk_active) return gl_vkCreateMicromapEXT(device, pCreateInfo, pAllocator, pMicromap);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3600,6 +3975,7 @@ VkResult WINAPI vkCreateMicromapEXT(VkDevice device, const VkMicromapCreateInfoE
 VkResult WINAPI vkCreateOpticalFlowSessionNV(VkDevice device, const VkOpticalFlowSessionCreateInfoNV *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkOpticalFlowSessionNV *pSession)
 {
     struct vkCreateOpticalFlowSessionNV_params params;
+    if (gl_vk_active) return gl_vkCreateOpticalFlowSessionNV(device, pCreateInfo, pAllocator, pSession);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3611,6 +3987,7 @@ VkResult WINAPI vkCreateOpticalFlowSessionNV(VkDevice device, const VkOpticalFlo
 VkResult WINAPI vkCreatePipelineBinariesKHR(VkDevice device, const VkPipelineBinaryCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkPipelineBinaryHandlesInfoKHR *pBinaries)
 {
     struct vkCreatePipelineBinariesKHR_params params;
+    if (gl_vk_active) return gl_vkCreatePipelineBinariesKHR(device, pCreateInfo, pAllocator, pBinaries);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3622,6 +3999,7 @@ VkResult WINAPI vkCreatePipelineBinariesKHR(VkDevice device, const VkPipelineBin
 VkResult WINAPI vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkPipelineCache *pPipelineCache)
 {
     struct vkCreatePipelineCache_params params;
+    if (gl_vk_active) return gl_vkCreatePipelineCache(device, pCreateInfo, pAllocator, pPipelineCache);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3633,6 +4011,7 @@ VkResult WINAPI vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCrea
 VkResult WINAPI vkCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkPipelineLayout *pPipelineLayout)
 {
     struct vkCreatePipelineLayout_params params;
+    if (gl_vk_active) return gl_vkCreatePipelineLayout(device, pCreateInfo, pAllocator, pPipelineLayout);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3644,6 +4023,7 @@ VkResult WINAPI vkCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCr
 VkResult WINAPI vkCreatePrivateDataSlot(VkDevice device, const VkPrivateDataSlotCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkPrivateDataSlot *pPrivateDataSlot)
 {
     struct vkCreatePrivateDataSlot_params params;
+    if (gl_vk_active) return gl_vkCreatePrivateDataSlot(device, pCreateInfo, pAllocator, pPrivateDataSlot);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3655,6 +4035,7 @@ VkResult WINAPI vkCreatePrivateDataSlot(VkDevice device, const VkPrivateDataSlot
 VkResult WINAPI vkCreatePrivateDataSlotEXT(VkDevice device, const VkPrivateDataSlotCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkPrivateDataSlot *pPrivateDataSlot)
 {
     struct vkCreatePrivateDataSlotEXT_params params;
+    if (gl_vk_active) return gl_vkCreatePrivateDataSlotEXT(device, pCreateInfo, pAllocator, pPrivateDataSlot);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3666,6 +4047,7 @@ VkResult WINAPI vkCreatePrivateDataSlotEXT(VkDevice device, const VkPrivateDataS
 VkResult WINAPI vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkQueryPool *pQueryPool)
 {
     struct vkCreateQueryPool_params params;
+    if (gl_vk_active) return gl_vkCreateQueryPool(device, pCreateInfo, pAllocator, pQueryPool);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3677,6 +4059,7 @@ VkResult WINAPI vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *
 VkResult WINAPI vkCreateRayTracingPipelinesKHR(VkDevice device, VkDeferredOperationKHR deferredOperation, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoKHR *pCreateInfos, const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
     struct vkCreateRayTracingPipelinesKHR_params params;
+    if (gl_vk_active) return gl_vkCreateRayTracingPipelinesKHR(device, deferredOperation, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     params.device = device;
     params.deferredOperation = deferredOperation;
     params.pipelineCache = pipelineCache;
@@ -3691,6 +4074,7 @@ VkResult WINAPI vkCreateRayTracingPipelinesKHR(VkDevice device, VkDeferredOperat
 VkResult WINAPI vkCreateRayTracingPipelinesNV(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoNV *pCreateInfos, const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
 {
     struct vkCreateRayTracingPipelinesNV_params params;
+    if (gl_vk_active) return gl_vkCreateRayTracingPipelinesNV(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
     params.device = device;
     params.pipelineCache = pipelineCache;
     params.createInfoCount = createInfoCount;
@@ -3704,6 +4088,7 @@ VkResult WINAPI vkCreateRayTracingPipelinesNV(VkDevice device, VkPipelineCache p
 VkResult WINAPI vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
 {
     struct vkCreateRenderPass_params params;
+    if (gl_vk_active) return gl_vkCreateRenderPass(device, pCreateInfo, pAllocator, pRenderPass);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3715,6 +4100,7 @@ VkResult WINAPI vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo
 VkResult WINAPI vkCreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2 *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
 {
     struct vkCreateRenderPass2_params params;
+    if (gl_vk_active) return gl_vkCreateRenderPass2(device, pCreateInfo, pAllocator, pRenderPass);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3726,6 +4112,7 @@ VkResult WINAPI vkCreateRenderPass2(VkDevice device, const VkRenderPassCreateInf
 VkResult WINAPI vkCreateRenderPass2KHR(VkDevice device, const VkRenderPassCreateInfo2 *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
 {
     struct vkCreateRenderPass2KHR_params params;
+    if (gl_vk_active) return gl_vkCreateRenderPass2KHR(device, pCreateInfo, pAllocator, pRenderPass);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3737,6 +4124,7 @@ VkResult WINAPI vkCreateRenderPass2KHR(VkDevice device, const VkRenderPassCreate
 VkResult WINAPI vkCreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
 {
     struct vkCreateSampler_params params;
+    if (gl_vk_active) return gl_vkCreateSampler(device, pCreateInfo, pAllocator, pSampler);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3748,6 +4136,7 @@ VkResult WINAPI vkCreateSampler(VkDevice device, const VkSamplerCreateInfo *pCre
 VkResult WINAPI vkCreateSamplerYcbcrConversion(VkDevice device, const VkSamplerYcbcrConversionCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSamplerYcbcrConversion *pYcbcrConversion)
 {
     struct vkCreateSamplerYcbcrConversion_params params;
+    if (gl_vk_active) return gl_vkCreateSamplerYcbcrConversion(device, pCreateInfo, pAllocator, pYcbcrConversion);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3759,6 +4148,7 @@ VkResult WINAPI vkCreateSamplerYcbcrConversion(VkDevice device, const VkSamplerY
 VkResult WINAPI vkCreateSamplerYcbcrConversionKHR(VkDevice device, const VkSamplerYcbcrConversionCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSamplerYcbcrConversion *pYcbcrConversion)
 {
     struct vkCreateSamplerYcbcrConversionKHR_params params;
+    if (gl_vk_active) return gl_vkCreateSamplerYcbcrConversionKHR(device, pCreateInfo, pAllocator, pYcbcrConversion);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3770,6 +4160,7 @@ VkResult WINAPI vkCreateSamplerYcbcrConversionKHR(VkDevice device, const VkSampl
 VkResult WINAPI vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSemaphore *pSemaphore)
 {
     struct vkCreateSemaphore_params params;
+    if (gl_vk_active) return gl_vkCreateSemaphore(device, pCreateInfo, pAllocator, pSemaphore);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3781,6 +4172,7 @@ VkResult WINAPI vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *
 VkResult WINAPI vkCreateShaderInstrumentationARM(VkDevice device, const VkShaderInstrumentationCreateInfoARM *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkShaderInstrumentationARM *pInstrumentation)
 {
     struct vkCreateShaderInstrumentationARM_params params;
+    if (gl_vk_active) return gl_vkCreateShaderInstrumentationARM(device, pCreateInfo, pAllocator, pInstrumentation);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3792,6 +4184,7 @@ VkResult WINAPI vkCreateShaderInstrumentationARM(VkDevice device, const VkShader
 VkResult WINAPI vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkShaderModule *pShaderModule)
 {
     struct vkCreateShaderModule_params params;
+    if (gl_vk_active) return gl_vkCreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3803,6 +4196,7 @@ VkResult WINAPI vkCreateShaderModule(VkDevice device, const VkShaderModuleCreate
 VkResult WINAPI vkCreateShadersEXT(VkDevice device, uint32_t createInfoCount, const VkShaderCreateInfoEXT *pCreateInfos, const VkAllocationCallbacks *pAllocator, VkShaderEXT *pShaders)
 {
     struct vkCreateShadersEXT_params params;
+    if (gl_vk_active) return gl_vkCreateShadersEXT(device, createInfoCount, pCreateInfos, pAllocator, pShaders);
     params.device = device;
     params.createInfoCount = createInfoCount;
     params.pCreateInfos = pCreateInfos;
@@ -3815,6 +4209,7 @@ VkResult WINAPI vkCreateShadersEXT(VkDevice device, uint32_t createInfoCount, co
 VkResult WINAPI vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSwapchainKHR *pSwapchain)
 {
     struct vkCreateSwapchainKHR_params params;
+    if (gl_vk_active) return gl_vkCreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3826,6 +4221,7 @@ VkResult WINAPI vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
 VkResult WINAPI vkCreateTensorARM(VkDevice device, const VkTensorCreateInfoARM *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkTensorARM *pTensor)
 {
     struct vkCreateTensorARM_params params;
+    if (gl_vk_active) return gl_vkCreateTensorARM(device, pCreateInfo, pAllocator, pTensor);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3837,6 +4233,7 @@ VkResult WINAPI vkCreateTensorARM(VkDevice device, const VkTensorCreateInfoARM *
 VkResult WINAPI vkCreateTensorViewARM(VkDevice device, const VkTensorViewCreateInfoARM *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkTensorViewARM *pView)
 {
     struct vkCreateTensorViewARM_params params;
+    if (gl_vk_active) return gl_vkCreateTensorViewARM(device, pCreateInfo, pAllocator, pView);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3848,6 +4245,7 @@ VkResult WINAPI vkCreateTensorViewARM(VkDevice device, const VkTensorViewCreateI
 VkResult WINAPI vkCreateValidationCacheEXT(VkDevice device, const VkValidationCacheCreateInfoEXT *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkValidationCacheEXT *pValidationCache)
 {
     struct vkCreateValidationCacheEXT_params params;
+    if (gl_vk_active) return gl_vkCreateValidationCacheEXT(device, pCreateInfo, pAllocator, pValidationCache);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3859,6 +4257,7 @@ VkResult WINAPI vkCreateValidationCacheEXT(VkDevice device, const VkValidationCa
 VkResult WINAPI vkCreateVideoSessionKHR(VkDevice device, const VkVideoSessionCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkVideoSessionKHR *pVideoSession)
 {
     struct vkCreateVideoSessionKHR_params params;
+    if (gl_vk_active) return gl_vkCreateVideoSessionKHR(device, pCreateInfo, pAllocator, pVideoSession);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3870,6 +4269,7 @@ VkResult WINAPI vkCreateVideoSessionKHR(VkDevice device, const VkVideoSessionCre
 VkResult WINAPI vkCreateVideoSessionParametersKHR(VkDevice device, const VkVideoSessionParametersCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkVideoSessionParametersKHR *pVideoSessionParameters)
 {
     struct vkCreateVideoSessionParametersKHR_params params;
+    if (gl_vk_active) return gl_vkCreateVideoSessionParametersKHR(device, pCreateInfo, pAllocator, pVideoSessionParameters);
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3881,6 +4281,7 @@ VkResult WINAPI vkCreateVideoSessionParametersKHR(VkDevice device, const VkVideo
 VkResult WINAPI vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32SurfaceCreateInfoKHR *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
 {
     struct vkCreateWin32SurfaceKHR_params params;
+    if (gl_vk_active) return gl_vkCreateWin32SurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
     params.instance = instance;
     params.pCreateInfo = pCreateInfo;
     params.pAllocator = pAllocator;
@@ -3892,6 +4293,7 @@ VkResult WINAPI vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32Surfac
 VkResult WINAPI vkDebugMarkerSetObjectNameEXT(VkDevice device, const VkDebugMarkerObjectNameInfoEXT *pNameInfo)
 {
     struct vkDebugMarkerSetObjectNameEXT_params params;
+    if (gl_vk_active) return gl_vkDebugMarkerSetObjectNameEXT(device, pNameInfo);
     params.device = device;
     params.pNameInfo = pNameInfo;
     UNIX_CALL_CHECKED(vkDebugMarkerSetObjectNameEXT, &params);
@@ -3901,6 +4303,7 @@ VkResult WINAPI vkDebugMarkerSetObjectNameEXT(VkDevice device, const VkDebugMark
 VkResult WINAPI vkDebugMarkerSetObjectTagEXT(VkDevice device, const VkDebugMarkerObjectTagInfoEXT *pTagInfo)
 {
     struct vkDebugMarkerSetObjectTagEXT_params params;
+    if (gl_vk_active) return gl_vkDebugMarkerSetObjectTagEXT(device, pTagInfo);
     params.device = device;
     params.pTagInfo = pTagInfo;
     UNIX_CALL_CHECKED(vkDebugMarkerSetObjectTagEXT, &params);
@@ -3910,6 +4313,7 @@ VkResult WINAPI vkDebugMarkerSetObjectTagEXT(VkDevice device, const VkDebugMarke
 void WINAPI vkDebugReportMessageEXT(VkInstance instance, VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT objectType, uint64_t object, size_t location, int32_t messageCode, const char *pLayerPrefix, const char *pMessage)
 {
     struct vkDebugReportMessageEXT_params params;
+    if (gl_vk_active) { gl_vkDebugReportMessageEXT(instance, flags, objectType, object, location, messageCode, pLayerPrefix, pMessage); return; }
     params.instance = instance;
     params.flags = flags;
     params.objectType = objectType;
@@ -3924,6 +4328,7 @@ void WINAPI vkDebugReportMessageEXT(VkInstance instance, VkDebugReportFlagsEXT f
 VkResult WINAPI vkDeferredOperationJoinKHR(VkDevice device, VkDeferredOperationKHR operation)
 {
     struct vkDeferredOperationJoinKHR_params params;
+    if (gl_vk_active) return gl_vkDeferredOperationJoinKHR(device, operation);
     params.device = device;
     params.operation = operation;
     UNIX_CALL_CHECKED(vkDeferredOperationJoinKHR, &params);
@@ -3933,6 +4338,7 @@ VkResult WINAPI vkDeferredOperationJoinKHR(VkDevice device, VkDeferredOperationK
 void WINAPI vkDestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR accelerationStructure, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyAccelerationStructureKHR_params params;
+    if (gl_vk_active) { gl_vkDestroyAccelerationStructureKHR(device, accelerationStructure, pAllocator); return; }
     params.device = device;
     params.accelerationStructure = accelerationStructure;
     params.pAllocator = pAllocator;
@@ -3942,6 +4348,7 @@ void WINAPI vkDestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStr
 void WINAPI vkDestroyAccelerationStructureNV(VkDevice device, VkAccelerationStructureNV accelerationStructure, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyAccelerationStructureNV_params params;
+    if (gl_vk_active) { gl_vkDestroyAccelerationStructureNV(device, accelerationStructure, pAllocator); return; }
     params.device = device;
     params.accelerationStructure = accelerationStructure;
     params.pAllocator = pAllocator;
@@ -3951,6 +4358,7 @@ void WINAPI vkDestroyAccelerationStructureNV(VkDevice device, VkAccelerationStru
 void WINAPI vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyBuffer_params params;
+    if (gl_vk_active) { gl_vkDestroyBuffer(device, buffer, pAllocator); return; }
     params.device = device;
     params.buffer = buffer;
     params.pAllocator = pAllocator;
@@ -3960,6 +4368,7 @@ void WINAPI vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocation
 void WINAPI vkDestroyBufferView(VkDevice device, VkBufferView bufferView, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyBufferView_params params;
+    if (gl_vk_active) { gl_vkDestroyBufferView(device, bufferView, pAllocator); return; }
     params.device = device;
     params.bufferView = bufferView;
     params.pAllocator = pAllocator;
@@ -3969,6 +4378,7 @@ void WINAPI vkDestroyBufferView(VkDevice device, VkBufferView bufferView, const 
 void WINAPI vkDestroyCuFunctionNVX(VkDevice device, VkCuFunctionNVX function, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyCuFunctionNVX_params params;
+    if (gl_vk_active) { gl_vkDestroyCuFunctionNVX(device, function, pAllocator); return; }
     params.device = device;
     params.function = function;
     params.pAllocator = pAllocator;
@@ -3978,6 +4388,7 @@ void WINAPI vkDestroyCuFunctionNVX(VkDevice device, VkCuFunctionNVX function, co
 void WINAPI vkDestroyCuModuleNVX(VkDevice device, VkCuModuleNVX module, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyCuModuleNVX_params params;
+    if (gl_vk_active) { gl_vkDestroyCuModuleNVX(device, module, pAllocator); return; }
     params.device = device;
     params.module = module;
     params.pAllocator = pAllocator;
@@ -3987,6 +4398,7 @@ void WINAPI vkDestroyCuModuleNVX(VkDevice device, VkCuModuleNVX module, const Vk
 void WINAPI vkDestroyDataGraphPipelineSessionARM(VkDevice device, VkDataGraphPipelineSessionARM session, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDataGraphPipelineSessionARM_params params;
+    if (gl_vk_active) { gl_vkDestroyDataGraphPipelineSessionARM(device, session, pAllocator); return; }
     params.device = device;
     params.session = session;
     params.pAllocator = pAllocator;
@@ -3996,6 +4408,7 @@ void WINAPI vkDestroyDataGraphPipelineSessionARM(VkDevice device, VkDataGraphPip
 void WINAPI vkDestroyDebugReportCallbackEXT(VkInstance instance, VkDebugReportCallbackEXT callback, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDebugReportCallbackEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyDebugReportCallbackEXT(instance, callback, pAllocator); return; }
     params.instance = instance;
     params.callback = callback;
     params.pAllocator = pAllocator;
@@ -4005,6 +4418,7 @@ void WINAPI vkDestroyDebugReportCallbackEXT(VkInstance instance, VkDebugReportCa
 void WINAPI vkDestroyDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMessengerEXT messenger, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDebugUtilsMessengerEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyDebugUtilsMessengerEXT(instance, messenger, pAllocator); return; }
     params.instance = instance;
     params.messenger = messenger;
     params.pAllocator = pAllocator;
@@ -4014,6 +4428,7 @@ void WINAPI vkDestroyDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMes
 void WINAPI vkDestroyDeferredOperationKHR(VkDevice device, VkDeferredOperationKHR operation, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDeferredOperationKHR_params params;
+    if (gl_vk_active) { gl_vkDestroyDeferredOperationKHR(device, operation, pAllocator); return; }
     params.device = device;
     params.operation = operation;
     params.pAllocator = pAllocator;
@@ -4023,6 +4438,7 @@ void WINAPI vkDestroyDeferredOperationKHR(VkDevice device, VkDeferredOperationKH
 void WINAPI vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDescriptorPool_params params;
+    if (gl_vk_active) { gl_vkDestroyDescriptorPool(device, descriptorPool, pAllocator); return; }
     params.device = device;
     params.descriptorPool = descriptorPool;
     params.pAllocator = pAllocator;
@@ -4032,6 +4448,7 @@ void WINAPI vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptor
 void WINAPI vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDescriptorSetLayout_params params;
+    if (gl_vk_active) { gl_vkDestroyDescriptorSetLayout(device, descriptorSetLayout, pAllocator); return; }
     params.device = device;
     params.descriptorSetLayout = descriptorSetLayout;
     params.pAllocator = pAllocator;
@@ -4041,6 +4458,7 @@ void WINAPI vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout 
 void WINAPI vkDestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDescriptorUpdateTemplate_params params;
+    if (gl_vk_active) { gl_vkDestroyDescriptorUpdateTemplate(device, descriptorUpdateTemplate, pAllocator); return; }
     params.device = device;
     params.descriptorUpdateTemplate = descriptorUpdateTemplate;
     params.pAllocator = pAllocator;
@@ -4050,6 +4468,7 @@ void WINAPI vkDestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdat
 void WINAPI vkDestroyDescriptorUpdateTemplateKHR(VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyDescriptorUpdateTemplateKHR_params params;
+    if (gl_vk_active) { gl_vkDestroyDescriptorUpdateTemplateKHR(device, descriptorUpdateTemplate, pAllocator); return; }
     params.device = device;
     params.descriptorUpdateTemplate = descriptorUpdateTemplate;
     params.pAllocator = pAllocator;
@@ -4059,6 +4478,7 @@ void WINAPI vkDestroyDescriptorUpdateTemplateKHR(VkDevice device, VkDescriptorUp
 void WINAPI vkDestroyEvent(VkDevice device, VkEvent event, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyEvent_params params;
+    if (gl_vk_active) { gl_vkDestroyEvent(device, event, pAllocator); return; }
     params.device = device;
     params.event = event;
     params.pAllocator = pAllocator;
@@ -4068,6 +4488,7 @@ void WINAPI vkDestroyEvent(VkDevice device, VkEvent event, const VkAllocationCal
 void WINAPI vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyFence_params params;
+    if (gl_vk_active) { gl_vkDestroyFence(device, fence, pAllocator); return; }
     params.device = device;
     params.fence = fence;
     params.pAllocator = pAllocator;
@@ -4077,6 +4498,7 @@ void WINAPI vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCal
 void WINAPI vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyFramebuffer_params params;
+    if (gl_vk_active) { gl_vkDestroyFramebuffer(device, framebuffer, pAllocator); return; }
     params.device = device;
     params.framebuffer = framebuffer;
     params.pAllocator = pAllocator;
@@ -4086,6 +4508,7 @@ void WINAPI vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer, con
 void WINAPI vkDestroyGpaSessionAMD(VkDevice device, VkGpaSessionAMD gpaSession, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyGpaSessionAMD_params params;
+    if (gl_vk_active) { gl_vkDestroyGpaSessionAMD(device, gpaSession, pAllocator); return; }
     params.device = device;
     params.gpaSession = gpaSession;
     params.pAllocator = pAllocator;
@@ -4095,6 +4518,7 @@ void WINAPI vkDestroyGpaSessionAMD(VkDevice device, VkGpaSessionAMD gpaSession, 
 void WINAPI vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyImage_params params;
+    if (gl_vk_active) { gl_vkDestroyImage(device, image, pAllocator); return; }
     params.device = device;
     params.image = image;
     params.pAllocator = pAllocator;
@@ -4104,6 +4528,7 @@ void WINAPI vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCal
 void WINAPI vkDestroyImageView(VkDevice device, VkImageView imageView, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyImageView_params params;
+    if (gl_vk_active) { gl_vkDestroyImageView(device, imageView, pAllocator); return; }
     params.device = device;
     params.imageView = imageView;
     params.pAllocator = pAllocator;
@@ -4113,6 +4538,7 @@ void WINAPI vkDestroyImageView(VkDevice device, VkImageView imageView, const VkA
 void WINAPI vkDestroyIndirectCommandsLayoutEXT(VkDevice device, VkIndirectCommandsLayoutEXT indirectCommandsLayout, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyIndirectCommandsLayoutEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyIndirectCommandsLayoutEXT(device, indirectCommandsLayout, pAllocator); return; }
     params.device = device;
     params.indirectCommandsLayout = indirectCommandsLayout;
     params.pAllocator = pAllocator;
@@ -4122,6 +4548,7 @@ void WINAPI vkDestroyIndirectCommandsLayoutEXT(VkDevice device, VkIndirectComman
 void WINAPI vkDestroyIndirectCommandsLayoutNV(VkDevice device, VkIndirectCommandsLayoutNV indirectCommandsLayout, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyIndirectCommandsLayoutNV_params params;
+    if (gl_vk_active) { gl_vkDestroyIndirectCommandsLayoutNV(device, indirectCommandsLayout, pAllocator); return; }
     params.device = device;
     params.indirectCommandsLayout = indirectCommandsLayout;
     params.pAllocator = pAllocator;
@@ -4131,6 +4558,7 @@ void WINAPI vkDestroyIndirectCommandsLayoutNV(VkDevice device, VkIndirectCommand
 void WINAPI vkDestroyIndirectExecutionSetEXT(VkDevice device, VkIndirectExecutionSetEXT indirectExecutionSet, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyIndirectExecutionSetEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyIndirectExecutionSetEXT(device, indirectExecutionSet, pAllocator); return; }
     params.device = device;
     params.indirectExecutionSet = indirectExecutionSet;
     params.pAllocator = pAllocator;
@@ -4140,6 +4568,7 @@ void WINAPI vkDestroyIndirectExecutionSetEXT(VkDevice device, VkIndirectExecutio
 void WINAPI vkDestroyMicromapEXT(VkDevice device, VkMicromapEXT micromap, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyMicromapEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyMicromapEXT(device, micromap, pAllocator); return; }
     params.device = device;
     params.micromap = micromap;
     params.pAllocator = pAllocator;
@@ -4149,6 +4578,7 @@ void WINAPI vkDestroyMicromapEXT(VkDevice device, VkMicromapEXT micromap, const 
 void WINAPI vkDestroyOpticalFlowSessionNV(VkDevice device, VkOpticalFlowSessionNV session, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyOpticalFlowSessionNV_params params;
+    if (gl_vk_active) { gl_vkDestroyOpticalFlowSessionNV(device, session, pAllocator); return; }
     params.device = device;
     params.session = session;
     params.pAllocator = pAllocator;
@@ -4158,6 +4588,7 @@ void WINAPI vkDestroyOpticalFlowSessionNV(VkDevice device, VkOpticalFlowSessionN
 void WINAPI vkDestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyPipeline_params params;
+    if (gl_vk_active) { gl_vkDestroyPipeline(device, pipeline, pAllocator); return; }
     params.device = device;
     params.pipeline = pipeline;
     params.pAllocator = pAllocator;
@@ -4167,6 +4598,7 @@ void WINAPI vkDestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllo
 void WINAPI vkDestroyPipelineBinaryKHR(VkDevice device, VkPipelineBinaryKHR pipelineBinary, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyPipelineBinaryKHR_params params;
+    if (gl_vk_active) { gl_vkDestroyPipelineBinaryKHR(device, pipelineBinary, pAllocator); return; }
     params.device = device;
     params.pipelineBinary = pipelineBinary;
     params.pAllocator = pAllocator;
@@ -4176,6 +4608,7 @@ void WINAPI vkDestroyPipelineBinaryKHR(VkDevice device, VkPipelineBinaryKHR pipe
 void WINAPI vkDestroyPipelineCache(VkDevice device, VkPipelineCache pipelineCache, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyPipelineCache_params params;
+    if (gl_vk_active) { gl_vkDestroyPipelineCache(device, pipelineCache, pAllocator); return; }
     params.device = device;
     params.pipelineCache = pipelineCache;
     params.pAllocator = pAllocator;
@@ -4185,6 +4618,7 @@ void WINAPI vkDestroyPipelineCache(VkDevice device, VkPipelineCache pipelineCach
 void WINAPI vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyPipelineLayout_params params;
+    if (gl_vk_active) { gl_vkDestroyPipelineLayout(device, pipelineLayout, pAllocator); return; }
     params.device = device;
     params.pipelineLayout = pipelineLayout;
     params.pAllocator = pAllocator;
@@ -4194,6 +4628,7 @@ void WINAPI vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout pipelineLa
 void WINAPI vkDestroyPrivateDataSlot(VkDevice device, VkPrivateDataSlot privateDataSlot, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyPrivateDataSlot_params params;
+    if (gl_vk_active) { gl_vkDestroyPrivateDataSlot(device, privateDataSlot, pAllocator); return; }
     params.device = device;
     params.privateDataSlot = privateDataSlot;
     params.pAllocator = pAllocator;
@@ -4203,6 +4638,7 @@ void WINAPI vkDestroyPrivateDataSlot(VkDevice device, VkPrivateDataSlot privateD
 void WINAPI vkDestroyPrivateDataSlotEXT(VkDevice device, VkPrivateDataSlot privateDataSlot, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyPrivateDataSlotEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyPrivateDataSlotEXT(device, privateDataSlot, pAllocator); return; }
     params.device = device;
     params.privateDataSlot = privateDataSlot;
     params.pAllocator = pAllocator;
@@ -4212,6 +4648,7 @@ void WINAPI vkDestroyPrivateDataSlotEXT(VkDevice device, VkPrivateDataSlot priva
 void WINAPI vkDestroyQueryPool(VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyQueryPool_params params;
+    if (gl_vk_active) { gl_vkDestroyQueryPool(device, queryPool, pAllocator); return; }
     params.device = device;
     params.queryPool = queryPool;
     params.pAllocator = pAllocator;
@@ -4221,6 +4658,7 @@ void WINAPI vkDestroyQueryPool(VkDevice device, VkQueryPool queryPool, const VkA
 void WINAPI vkDestroyRenderPass(VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyRenderPass_params params;
+    if (gl_vk_active) { gl_vkDestroyRenderPass(device, renderPass, pAllocator); return; }
     params.device = device;
     params.renderPass = renderPass;
     params.pAllocator = pAllocator;
@@ -4230,6 +4668,7 @@ void WINAPI vkDestroyRenderPass(VkDevice device, VkRenderPass renderPass, const 
 void WINAPI vkDestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroySampler_params params;
+    if (gl_vk_active) { gl_vkDestroySampler(device, sampler, pAllocator); return; }
     params.device = device;
     params.sampler = sampler;
     params.pAllocator = pAllocator;
@@ -4239,6 +4678,7 @@ void WINAPI vkDestroySampler(VkDevice device, VkSampler sampler, const VkAllocat
 void WINAPI vkDestroySamplerYcbcrConversion(VkDevice device, VkSamplerYcbcrConversion ycbcrConversion, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroySamplerYcbcrConversion_params params;
+    if (gl_vk_active) { gl_vkDestroySamplerYcbcrConversion(device, ycbcrConversion, pAllocator); return; }
     params.device = device;
     params.ycbcrConversion = ycbcrConversion;
     params.pAllocator = pAllocator;
@@ -4248,6 +4688,7 @@ void WINAPI vkDestroySamplerYcbcrConversion(VkDevice device, VkSamplerYcbcrConve
 void WINAPI vkDestroySamplerYcbcrConversionKHR(VkDevice device, VkSamplerYcbcrConversion ycbcrConversion, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroySamplerYcbcrConversionKHR_params params;
+    if (gl_vk_active) { gl_vkDestroySamplerYcbcrConversionKHR(device, ycbcrConversion, pAllocator); return; }
     params.device = device;
     params.ycbcrConversion = ycbcrConversion;
     params.pAllocator = pAllocator;
@@ -4257,6 +4698,7 @@ void WINAPI vkDestroySamplerYcbcrConversionKHR(VkDevice device, VkSamplerYcbcrCo
 void WINAPI vkDestroySemaphore(VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroySemaphore_params params;
+    if (gl_vk_active) { gl_vkDestroySemaphore(device, semaphore, pAllocator); return; }
     params.device = device;
     params.semaphore = semaphore;
     params.pAllocator = pAllocator;
@@ -4266,6 +4708,7 @@ void WINAPI vkDestroySemaphore(VkDevice device, VkSemaphore semaphore, const VkA
 void WINAPI vkDestroyShaderEXT(VkDevice device, VkShaderEXT shader, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyShaderEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyShaderEXT(device, shader, pAllocator); return; }
     params.device = device;
     params.shader = shader;
     params.pAllocator = pAllocator;
@@ -4275,6 +4718,7 @@ void WINAPI vkDestroyShaderEXT(VkDevice device, VkShaderEXT shader, const VkAllo
 void WINAPI vkDestroyShaderInstrumentationARM(VkDevice device, VkShaderInstrumentationARM instrumentation, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyShaderInstrumentationARM_params params;
+    if (gl_vk_active) { gl_vkDestroyShaderInstrumentationARM(device, instrumentation, pAllocator); return; }
     params.device = device;
     params.instrumentation = instrumentation;
     params.pAllocator = pAllocator;
@@ -4284,6 +4728,7 @@ void WINAPI vkDestroyShaderInstrumentationARM(VkDevice device, VkShaderInstrumen
 void WINAPI vkDestroyShaderModule(VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyShaderModule_params params;
+    if (gl_vk_active) { gl_vkDestroyShaderModule(device, shaderModule, pAllocator); return; }
     params.device = device;
     params.shaderModule = shaderModule;
     params.pAllocator = pAllocator;
@@ -4293,6 +4738,7 @@ void WINAPI vkDestroyShaderModule(VkDevice device, VkShaderModule shaderModule, 
 void WINAPI vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroySurfaceKHR_params params;
+    if (gl_vk_active) { gl_vkDestroySurfaceKHR(instance, surface, pAllocator); return; }
     params.instance = instance;
     params.surface = surface;
     params.pAllocator = pAllocator;
@@ -4302,6 +4748,7 @@ void WINAPI vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const
 void WINAPI vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroySwapchainKHR_params params;
+    if (gl_vk_active) { gl_vkDestroySwapchainKHR(device, swapchain, pAllocator); return; }
     params.device = device;
     params.swapchain = swapchain;
     params.pAllocator = pAllocator;
@@ -4311,6 +4758,7 @@ void WINAPI vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, con
 void WINAPI vkDestroyTensorARM(VkDevice device, VkTensorARM tensor, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyTensorARM_params params;
+    if (gl_vk_active) { gl_vkDestroyTensorARM(device, tensor, pAllocator); return; }
     params.device = device;
     params.tensor = tensor;
     params.pAllocator = pAllocator;
@@ -4320,6 +4768,7 @@ void WINAPI vkDestroyTensorARM(VkDevice device, VkTensorARM tensor, const VkAllo
 void WINAPI vkDestroyTensorViewARM(VkDevice device, VkTensorViewARM tensorView, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyTensorViewARM_params params;
+    if (gl_vk_active) { gl_vkDestroyTensorViewARM(device, tensorView, pAllocator); return; }
     params.device = device;
     params.tensorView = tensorView;
     params.pAllocator = pAllocator;
@@ -4329,6 +4778,7 @@ void WINAPI vkDestroyTensorViewARM(VkDevice device, VkTensorViewARM tensorView, 
 void WINAPI vkDestroyValidationCacheEXT(VkDevice device, VkValidationCacheEXT validationCache, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyValidationCacheEXT_params params;
+    if (gl_vk_active) { gl_vkDestroyValidationCacheEXT(device, validationCache, pAllocator); return; }
     params.device = device;
     params.validationCache = validationCache;
     params.pAllocator = pAllocator;
@@ -4338,6 +4788,7 @@ void WINAPI vkDestroyValidationCacheEXT(VkDevice device, VkValidationCacheEXT va
 void WINAPI vkDestroyVideoSessionKHR(VkDevice device, VkVideoSessionKHR videoSession, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyVideoSessionKHR_params params;
+    if (gl_vk_active) { gl_vkDestroyVideoSessionKHR(device, videoSession, pAllocator); return; }
     params.device = device;
     params.videoSession = videoSession;
     params.pAllocator = pAllocator;
@@ -4347,6 +4798,7 @@ void WINAPI vkDestroyVideoSessionKHR(VkDevice device, VkVideoSessionKHR videoSes
 void WINAPI vkDestroyVideoSessionParametersKHR(VkDevice device, VkVideoSessionParametersKHR videoSessionParameters, const VkAllocationCallbacks *pAllocator)
 {
     struct vkDestroyVideoSessionParametersKHR_params params;
+    if (gl_vk_active) { gl_vkDestroyVideoSessionParametersKHR(device, videoSessionParameters, pAllocator); return; }
     params.device = device;
     params.videoSessionParameters = videoSessionParameters;
     params.pAllocator = pAllocator;
@@ -4356,6 +4808,7 @@ void WINAPI vkDestroyVideoSessionParametersKHR(VkDevice device, VkVideoSessionPa
 VkResult WINAPI vkDeviceWaitIdle(VkDevice device)
 {
     struct vkDeviceWaitIdle_params params;
+    if (gl_vk_active) return gl_vkDeviceWaitIdle(device);
     params.device = device;
     UNIX_CALL_CHECKED(vkDeviceWaitIdle, &params);
     return params.result;
@@ -4364,6 +4817,7 @@ VkResult WINAPI vkDeviceWaitIdle(VkDevice device)
 VkResult WINAPI vkEndCommandBuffer(VkCommandBuffer commandBuffer)
 {
     struct vkEndCommandBuffer_params params;
+    if (gl_vk_active) return gl_vkEndCommandBuffer(commandBuffer);
     params.commandBuffer = commandBuffer;
     UNIX_CALL_CHECKED(vkEndCommandBuffer, &params);
     return params.result;
@@ -4372,6 +4826,7 @@ VkResult WINAPI vkEndCommandBuffer(VkCommandBuffer commandBuffer)
 VkResult WINAPI vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkLayerProperties *pProperties)
 {
     struct vkEnumerateDeviceLayerProperties_params params;
+    if (gl_vk_active) return gl_vkEnumerateDeviceLayerProperties(physicalDevice, pPropertyCount, pProperties);
     params.physicalDevice = physicalDevice;
     params.pPropertyCount = pPropertyCount;
     params.pProperties = pProperties;
@@ -4382,6 +4837,7 @@ VkResult WINAPI vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice
 VkResult WINAPI vkEnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t *pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties *pPhysicalDeviceGroupProperties)
 {
     struct vkEnumeratePhysicalDeviceGroups_params params;
+    if (gl_vk_active) return gl_vkEnumeratePhysicalDeviceGroups(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
     params.instance = instance;
     params.pPhysicalDeviceGroupCount = pPhysicalDeviceGroupCount;
     params.pPhysicalDeviceGroupProperties = pPhysicalDeviceGroupProperties;
@@ -4392,6 +4848,7 @@ VkResult WINAPI vkEnumeratePhysicalDeviceGroups(VkInstance instance, uint32_t *p
 VkResult WINAPI vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t *pPhysicalDeviceGroupCount, VkPhysicalDeviceGroupProperties *pPhysicalDeviceGroupProperties)
 {
     struct vkEnumeratePhysicalDeviceGroupsKHR_params params;
+    if (gl_vk_active) return gl_vkEnumeratePhysicalDeviceGroupsKHR(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
     params.instance = instance;
     params.pPhysicalDeviceGroupCount = pPhysicalDeviceGroupCount;
     params.pPhysicalDeviceGroupProperties = pPhysicalDeviceGroupProperties;
@@ -4402,6 +4859,7 @@ VkResult WINAPI vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, uint32_t
 VkResult WINAPI vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, uint32_t *pCounterCount, VkPerformanceCounterARM *pCounters, VkPerformanceCounterDescriptionARM *pCounterDescriptions)
 {
     struct vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM_params params;
+    if (gl_vk_active) return gl_vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM(physicalDevice, queueFamilyIndex, pCounterCount, pCounters, pCounterDescriptions);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     params.pCounterCount = pCounterCount;
@@ -4414,6 +4872,7 @@ VkResult WINAPI vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionA
 VkResult WINAPI vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, uint32_t *pCounterCount, VkPerformanceCounterKHR *pCounters, VkPerformanceCounterDescriptionKHR *pCounterDescriptions)
 {
     struct vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR_params params;
+    if (gl_vk_active) return gl_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(physicalDevice, queueFamilyIndex, pCounterCount, pCounters, pCounterDescriptions);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     params.pCounterCount = pCounterCount;
@@ -4426,6 +4885,7 @@ VkResult WINAPI vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(
 VkResult WINAPI vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM(VkPhysicalDevice physicalDevice, uint32_t *pDescriptionCount, VkShaderInstrumentationMetricDescriptionARM *pDescriptions)
 {
     struct vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM_params params;
+    if (gl_vk_active) return gl_vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM(physicalDevice, pDescriptionCount, pDescriptions);
     params.physicalDevice = physicalDevice;
     params.pDescriptionCount = pDescriptionCount;
     params.pDescriptions = pDescriptions;
@@ -4436,6 +4896,7 @@ VkResult WINAPI vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM(VkPhysi
 VkResult WINAPI vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysicalDeviceCount, VkPhysicalDevice *pPhysicalDevices)
 {
     struct vkEnumeratePhysicalDevices_params params;
+    if (gl_vk_active) return gl_vkEnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices);
     params.instance = instance;
     params.pPhysicalDeviceCount = pPhysicalDeviceCount;
     params.pPhysicalDevices = pPhysicalDevices;
@@ -4446,6 +4907,7 @@ VkResult WINAPI vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysi
 VkResult WINAPI vkFlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange *pMemoryRanges)
 {
     struct vkFlushMappedMemoryRanges_params params;
+    if (gl_vk_active) return gl_vkFlushMappedMemoryRanges(device, memoryRangeCount, pMemoryRanges);
     params.device = device;
     params.memoryRangeCount = memoryRangeCount;
     params.pMemoryRanges = pMemoryRanges;
@@ -4456,6 +4918,7 @@ VkResult WINAPI vkFlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeC
 VkResult WINAPI vkFreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool, uint32_t descriptorSetCount, const VkDescriptorSet *pDescriptorSets)
 {
     struct vkFreeDescriptorSets_params params;
+    if (gl_vk_active) return gl_vkFreeDescriptorSets(device, descriptorPool, descriptorSetCount, pDescriptorSets);
     params.device = device;
     params.descriptorPool = descriptorPool;
     params.descriptorSetCount = descriptorSetCount;
@@ -4467,6 +4930,7 @@ VkResult WINAPI vkFreeDescriptorSets(VkDevice device, VkDescriptorPool descripto
 void WINAPI vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *pAllocator)
 {
     struct vkFreeMemory_params params;
+    if (gl_vk_active) { gl_vkFreeMemory(device, memory, pAllocator); return; }
     params.device = device;
     params.memory = memory;
     params.pAllocator = pAllocator;
@@ -4476,6 +4940,7 @@ void WINAPI vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocat
 void WINAPI vkGetAccelerationStructureBuildSizesKHR(VkDevice device, VkAccelerationStructureBuildTypeKHR buildType, const VkAccelerationStructureBuildGeometryInfoKHR *pBuildInfo, const uint32_t *pMaxPrimitiveCounts, VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
 {
     struct vkGetAccelerationStructureBuildSizesKHR_params params;
+    if (gl_vk_active) { gl_vkGetAccelerationStructureBuildSizesKHR(device, buildType, pBuildInfo, pMaxPrimitiveCounts, pSizeInfo); return; }
     params.device = device;
     params.buildType = buildType;
     params.pBuildInfo = pBuildInfo;
@@ -4487,6 +4952,7 @@ void WINAPI vkGetAccelerationStructureBuildSizesKHR(VkDevice device, VkAccelerat
 VkDeviceAddress WINAPI vkGetAccelerationStructureDeviceAddressKHR(VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *pInfo)
 {
     struct vkGetAccelerationStructureDeviceAddressKHR_params params;
+    if (gl_vk_active) return gl_vkGetAccelerationStructureDeviceAddressKHR(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetAccelerationStructureDeviceAddressKHR, &params);
@@ -4496,6 +4962,7 @@ VkDeviceAddress WINAPI vkGetAccelerationStructureDeviceAddressKHR(VkDevice devic
 VkResult WINAPI vkGetAccelerationStructureHandleNV(VkDevice device, VkAccelerationStructureNV accelerationStructure, size_t dataSize, void *pData)
 {
     struct vkGetAccelerationStructureHandleNV_params params;
+    if (gl_vk_active) return gl_vkGetAccelerationStructureHandleNV(device, accelerationStructure, dataSize, pData);
     params.device = device;
     params.accelerationStructure = accelerationStructure;
     params.dataSize = dataSize;
@@ -4507,6 +4974,7 @@ VkResult WINAPI vkGetAccelerationStructureHandleNV(VkDevice device, VkAccelerati
 void WINAPI vkGetAccelerationStructureMemoryRequirementsNV(VkDevice device, const VkAccelerationStructureMemoryRequirementsInfoNV *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetAccelerationStructureMemoryRequirementsNV_params params;
+    if (gl_vk_active) { gl_vkGetAccelerationStructureMemoryRequirementsNV(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4516,6 +4984,7 @@ void WINAPI vkGetAccelerationStructureMemoryRequirementsNV(VkDevice device, cons
 VkResult WINAPI vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT(VkDevice device, const VkAccelerationStructureCaptureDescriptorDataInfoEXT *pInfo, void *pData)
 {
     struct vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -4526,6 +4995,7 @@ VkResult WINAPI vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT(VkDevic
 VkDeviceAddress WINAPI vkGetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
 {
     struct vkGetBufferDeviceAddress_params params;
+    if (gl_vk_active) return gl_vkGetBufferDeviceAddress(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetBufferDeviceAddress, &params);
@@ -4535,6 +5005,7 @@ VkDeviceAddress WINAPI vkGetBufferDeviceAddress(VkDevice device, const VkBufferD
 VkDeviceAddress WINAPI vkGetBufferDeviceAddressEXT(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
 {
     struct vkGetBufferDeviceAddressEXT_params params;
+    if (gl_vk_active) return gl_vkGetBufferDeviceAddressEXT(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetBufferDeviceAddressEXT, &params);
@@ -4544,6 +5015,7 @@ VkDeviceAddress WINAPI vkGetBufferDeviceAddressEXT(VkDevice device, const VkBuff
 VkDeviceAddress WINAPI vkGetBufferDeviceAddressKHR(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
 {
     struct vkGetBufferDeviceAddressKHR_params params;
+    if (gl_vk_active) return gl_vkGetBufferDeviceAddressKHR(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetBufferDeviceAddressKHR, &params);
@@ -4553,6 +5025,7 @@ VkDeviceAddress WINAPI vkGetBufferDeviceAddressKHR(VkDevice device, const VkBuff
 void WINAPI vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements *pMemoryRequirements)
 {
     struct vkGetBufferMemoryRequirements_params params;
+    if (gl_vk_active) { gl_vkGetBufferMemoryRequirements(device, buffer, pMemoryRequirements); return; }
     params.device = device;
     params.buffer = buffer;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4562,6 +5035,7 @@ void WINAPI vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMe
 void WINAPI vkGetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2 *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetBufferMemoryRequirements2_params params;
+    if (gl_vk_active) { gl_vkGetBufferMemoryRequirements2(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4571,6 +5045,7 @@ void WINAPI vkGetBufferMemoryRequirements2(VkDevice device, const VkBufferMemory
 void WINAPI vkGetBufferMemoryRequirements2KHR(VkDevice device, const VkBufferMemoryRequirementsInfo2 *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetBufferMemoryRequirements2KHR_params params;
+    if (gl_vk_active) { gl_vkGetBufferMemoryRequirements2KHR(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4580,6 +5055,7 @@ void WINAPI vkGetBufferMemoryRequirements2KHR(VkDevice device, const VkBufferMem
 uint64_t WINAPI vkGetBufferOpaqueCaptureAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
 {
     struct vkGetBufferOpaqueCaptureAddress_params params;
+    if (gl_vk_active) return gl_vkGetBufferOpaqueCaptureAddress(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetBufferOpaqueCaptureAddress, &params);
@@ -4589,6 +5065,7 @@ uint64_t WINAPI vkGetBufferOpaqueCaptureAddress(VkDevice device, const VkBufferD
 uint64_t WINAPI vkGetBufferOpaqueCaptureAddressKHR(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
 {
     struct vkGetBufferOpaqueCaptureAddressKHR_params params;
+    if (gl_vk_active) return gl_vkGetBufferOpaqueCaptureAddressKHR(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetBufferOpaqueCaptureAddressKHR, &params);
@@ -4598,6 +5075,7 @@ uint64_t WINAPI vkGetBufferOpaqueCaptureAddressKHR(VkDevice device, const VkBuff
 VkResult WINAPI vkGetBufferOpaqueCaptureDescriptorDataEXT(VkDevice device, const VkBufferCaptureDescriptorDataInfoEXT *pInfo, void *pData)
 {
     struct vkGetBufferOpaqueCaptureDescriptorDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetBufferOpaqueCaptureDescriptorDataEXT(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -4608,6 +5086,7 @@ VkResult WINAPI vkGetBufferOpaqueCaptureDescriptorDataEXT(VkDevice device, const
 VkResult WINAPI vkGetCalibratedTimestampsEXT(VkDevice device, uint32_t timestampCount, const VkCalibratedTimestampInfoKHR *pTimestampInfos, uint64_t *pTimestamps, uint64_t *pMaxDeviation)
 {
     struct vkGetCalibratedTimestampsEXT_params params;
+    if (gl_vk_active) return gl_vkGetCalibratedTimestampsEXT(device, timestampCount, pTimestampInfos, pTimestamps, pMaxDeviation);
     params.device = device;
     params.timestampCount = timestampCount;
     params.pTimestampInfos = pTimestampInfos;
@@ -4620,6 +5099,7 @@ VkResult WINAPI vkGetCalibratedTimestampsEXT(VkDevice device, uint32_t timestamp
 VkResult WINAPI vkGetCalibratedTimestampsKHR(VkDevice device, uint32_t timestampCount, const VkCalibratedTimestampInfoKHR *pTimestampInfos, uint64_t *pTimestamps, uint64_t *pMaxDeviation)
 {
     struct vkGetCalibratedTimestampsKHR_params params;
+    if (gl_vk_active) return gl_vkGetCalibratedTimestampsKHR(device, timestampCount, pTimestampInfos, pTimestamps, pMaxDeviation);
     params.device = device;
     params.timestampCount = timestampCount;
     params.pTimestampInfos = pTimestampInfos;
@@ -4632,6 +5112,7 @@ VkResult WINAPI vkGetCalibratedTimestampsKHR(VkDevice device, uint32_t timestamp
 void WINAPI vkGetClusterAccelerationStructureBuildSizesNV(VkDevice device, const VkClusterAccelerationStructureInputInfoNV *pInfo, VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
 {
     struct vkGetClusterAccelerationStructureBuildSizesNV_params params;
+    if (gl_vk_active) { gl_vkGetClusterAccelerationStructureBuildSizesNV(device, pInfo, pSizeInfo); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pSizeInfo = pSizeInfo;
@@ -4641,6 +5122,7 @@ void WINAPI vkGetClusterAccelerationStructureBuildSizesNV(VkDevice device, const
 VkResult WINAPI vkGetDataGraphPipelineAvailablePropertiesARM(VkDevice device, const VkDataGraphPipelineInfoARM *pPipelineInfo, uint32_t *pPropertiesCount, VkDataGraphPipelinePropertyARM *pProperties)
 {
     struct vkGetDataGraphPipelineAvailablePropertiesARM_params params;
+    if (gl_vk_active) return gl_vkGetDataGraphPipelineAvailablePropertiesARM(device, pPipelineInfo, pPropertiesCount, pProperties);
     params.device = device;
     params.pPipelineInfo = pPipelineInfo;
     params.pPropertiesCount = pPropertiesCount;
@@ -4652,6 +5134,7 @@ VkResult WINAPI vkGetDataGraphPipelineAvailablePropertiesARM(VkDevice device, co
 VkResult WINAPI vkGetDataGraphPipelinePropertiesARM(VkDevice device, const VkDataGraphPipelineInfoARM *pPipelineInfo, uint32_t propertiesCount, VkDataGraphPipelinePropertyQueryResultARM *pProperties)
 {
     struct vkGetDataGraphPipelinePropertiesARM_params params;
+    if (gl_vk_active) return gl_vkGetDataGraphPipelinePropertiesARM(device, pPipelineInfo, propertiesCount, pProperties);
     params.device = device;
     params.pPipelineInfo = pPipelineInfo;
     params.propertiesCount = propertiesCount;
@@ -4663,6 +5146,7 @@ VkResult WINAPI vkGetDataGraphPipelinePropertiesARM(VkDevice device, const VkDat
 VkResult WINAPI vkGetDataGraphPipelineSessionBindPointRequirementsARM(VkDevice device, const VkDataGraphPipelineSessionBindPointRequirementsInfoARM *pInfo, uint32_t *pBindPointRequirementCount, VkDataGraphPipelineSessionBindPointRequirementARM *pBindPointRequirements)
 {
     struct vkGetDataGraphPipelineSessionBindPointRequirementsARM_params params;
+    if (gl_vk_active) return gl_vkGetDataGraphPipelineSessionBindPointRequirementsARM(device, pInfo, pBindPointRequirementCount, pBindPointRequirements);
     params.device = device;
     params.pInfo = pInfo;
     params.pBindPointRequirementCount = pBindPointRequirementCount;
@@ -4674,6 +5158,7 @@ VkResult WINAPI vkGetDataGraphPipelineSessionBindPointRequirementsARM(VkDevice d
 void WINAPI vkGetDataGraphPipelineSessionMemoryRequirementsARM(VkDevice device, const VkDataGraphPipelineSessionMemoryRequirementsInfoARM *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetDataGraphPipelineSessionMemoryRequirementsARM_params params;
+    if (gl_vk_active) { gl_vkGetDataGraphPipelineSessionMemoryRequirementsARM(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4683,6 +5168,7 @@ void WINAPI vkGetDataGraphPipelineSessionMemoryRequirementsARM(VkDevice device, 
 uint32_t WINAPI vkGetDeferredOperationMaxConcurrencyKHR(VkDevice device, VkDeferredOperationKHR operation)
 {
     struct vkGetDeferredOperationMaxConcurrencyKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeferredOperationMaxConcurrencyKHR(device, operation);
     params.device = device;
     params.operation = operation;
     UNIX_CALL_CHECKED(vkGetDeferredOperationMaxConcurrencyKHR, &params);
@@ -4692,6 +5178,7 @@ uint32_t WINAPI vkGetDeferredOperationMaxConcurrencyKHR(VkDevice device, VkDefer
 VkResult WINAPI vkGetDeferredOperationResultKHR(VkDevice device, VkDeferredOperationKHR operation)
 {
     struct vkGetDeferredOperationResultKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeferredOperationResultKHR(device, operation);
     params.device = device;
     params.operation = operation;
     UNIX_CALL_CHECKED(vkGetDeferredOperationResultKHR, &params);
@@ -4701,6 +5188,7 @@ VkResult WINAPI vkGetDeferredOperationResultKHR(VkDevice device, VkDeferredOpera
 void WINAPI vkGetDescriptorEXT(VkDevice device, const VkDescriptorGetInfoEXT *pDescriptorInfo, size_t dataSize, void *pDescriptor)
 {
     struct vkGetDescriptorEXT_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorEXT(device, pDescriptorInfo, dataSize, pDescriptor); return; }
     params.device = device;
     params.pDescriptorInfo = pDescriptorInfo;
     params.dataSize = dataSize;
@@ -4711,6 +5199,7 @@ void WINAPI vkGetDescriptorEXT(VkDevice device, const VkDescriptorGetInfoEXT *pD
 void WINAPI vkGetDescriptorSetHostMappingVALVE(VkDevice device, VkDescriptorSet descriptorSet, void **ppData)
 {
     struct vkGetDescriptorSetHostMappingVALVE_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorSetHostMappingVALVE(device, descriptorSet, ppData); return; }
     params.device = device;
     params.descriptorSet = descriptorSet;
     params.ppData = ppData;
@@ -4720,6 +5209,7 @@ void WINAPI vkGetDescriptorSetHostMappingVALVE(VkDevice device, VkDescriptorSet 
 void WINAPI vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice device, VkDescriptorSetLayout layout, uint32_t binding, VkDeviceSize *pOffset)
 {
     struct vkGetDescriptorSetLayoutBindingOffsetEXT_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorSetLayoutBindingOffsetEXT(device, layout, binding, pOffset); return; }
     params.device = device;
     params.layout = layout;
     params.binding = binding;
@@ -4730,6 +5220,7 @@ void WINAPI vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice device, VkDescript
 void WINAPI vkGetDescriptorSetLayoutHostMappingInfoVALVE(VkDevice device, const VkDescriptorSetBindingReferenceVALVE *pBindingReference, VkDescriptorSetLayoutHostMappingInfoVALVE *pHostMapping)
 {
     struct vkGetDescriptorSetLayoutHostMappingInfoVALVE_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorSetLayoutHostMappingInfoVALVE(device, pBindingReference, pHostMapping); return; }
     params.device = device;
     params.pBindingReference = pBindingReference;
     params.pHostMapping = pHostMapping;
@@ -4739,6 +5230,7 @@ void WINAPI vkGetDescriptorSetLayoutHostMappingInfoVALVE(VkDevice device, const 
 void WINAPI vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetLayout layout, VkDeviceSize *pLayoutSizeInBytes)
 {
     struct vkGetDescriptorSetLayoutSizeEXT_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorSetLayoutSizeEXT(device, layout, pLayoutSizeInBytes); return; }
     params.device = device;
     params.layout = layout;
     params.pLayoutSizeInBytes = pLayoutSizeInBytes;
@@ -4748,6 +5240,7 @@ void WINAPI vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetLayo
 void WINAPI vkGetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo, VkDescriptorSetLayoutSupport *pSupport)
 {
     struct vkGetDescriptorSetLayoutSupport_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorSetLayoutSupport(device, pCreateInfo, pSupport); return; }
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pSupport = pSupport;
@@ -4757,6 +5250,7 @@ void WINAPI vkGetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorS
 void WINAPI vkGetDescriptorSetLayoutSupportKHR(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo, VkDescriptorSetLayoutSupport *pSupport)
 {
     struct vkGetDescriptorSetLayoutSupportKHR_params params;
+    if (gl_vk_active) { gl_vkGetDescriptorSetLayoutSupportKHR(device, pCreateInfo, pSupport); return; }
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pSupport = pSupport;
@@ -4766,6 +5260,7 @@ void WINAPI vkGetDescriptorSetLayoutSupportKHR(VkDevice device, const VkDescript
 void WINAPI vkGetDeviceAccelerationStructureCompatibilityKHR(VkDevice device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo, VkAccelerationStructureCompatibilityKHR *pCompatibility)
 {
     struct vkGetDeviceAccelerationStructureCompatibilityKHR_params params;
+    if (gl_vk_active) { gl_vkGetDeviceAccelerationStructureCompatibilityKHR(device, pVersionInfo, pCompatibility); return; }
     params.device = device;
     params.pVersionInfo = pVersionInfo;
     params.pCompatibility = pCompatibility;
@@ -4775,6 +5270,7 @@ void WINAPI vkGetDeviceAccelerationStructureCompatibilityKHR(VkDevice device, co
 void WINAPI vkGetDeviceBufferMemoryRequirements(VkDevice device, const VkDeviceBufferMemoryRequirements *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetDeviceBufferMemoryRequirements_params params;
+    if (gl_vk_active) { gl_vkGetDeviceBufferMemoryRequirements(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4784,6 +5280,7 @@ void WINAPI vkGetDeviceBufferMemoryRequirements(VkDevice device, const VkDeviceB
 void WINAPI vkGetDeviceBufferMemoryRequirementsKHR(VkDevice device, const VkDeviceBufferMemoryRequirements *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetDeviceBufferMemoryRequirementsKHR_params params;
+    if (gl_vk_active) { gl_vkGetDeviceBufferMemoryRequirementsKHR(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4793,6 +5290,7 @@ void WINAPI vkGetDeviceBufferMemoryRequirementsKHR(VkDevice device, const VkDevi
 uint64_t WINAPI vkGetDeviceCombinedImageSamplerIndexNVX(VkDevice device, uint64_t imageViewIndex, uint64_t samplerIndex)
 {
     struct vkGetDeviceCombinedImageSamplerIndexNVX_params params;
+    if (gl_vk_active) return gl_vkGetDeviceCombinedImageSamplerIndexNVX(device, imageViewIndex, samplerIndex);
     params.device = device;
     params.imageViewIndex = imageViewIndex;
     params.samplerIndex = samplerIndex;
@@ -4803,6 +5301,7 @@ uint64_t WINAPI vkGetDeviceCombinedImageSamplerIndexNVX(VkDevice device, uint64_
 VkResult WINAPI vkGetDeviceFaultDebugInfoKHR(VkDevice device, VkDeviceFaultDebugInfoKHR *pDebugInfo)
 {
     struct vkGetDeviceFaultDebugInfoKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeviceFaultDebugInfoKHR(device, pDebugInfo);
     params.device = device;
     params.pDebugInfo = pDebugInfo;
     UNIX_CALL_CHECKED(vkGetDeviceFaultDebugInfoKHR, &params);
@@ -4812,6 +5311,7 @@ VkResult WINAPI vkGetDeviceFaultDebugInfoKHR(VkDevice device, VkDeviceFaultDebug
 VkResult WINAPI vkGetDeviceFaultInfoEXT(VkDevice device, VkDeviceFaultCountsEXT *pFaultCounts, VkDeviceFaultInfoEXT *pFaultInfo)
 {
     struct vkGetDeviceFaultInfoEXT_params params;
+    if (gl_vk_active) return gl_vkGetDeviceFaultInfoEXT(device, pFaultCounts, pFaultInfo);
     params.device = device;
     params.pFaultCounts = pFaultCounts;
     params.pFaultInfo = pFaultInfo;
@@ -4822,6 +5322,7 @@ VkResult WINAPI vkGetDeviceFaultInfoEXT(VkDevice device, VkDeviceFaultCountsEXT 
 VkResult WINAPI vkGetDeviceFaultReportsKHR(VkDevice device, uint64_t timeout, uint32_t *pFaultCounts, VkDeviceFaultInfoKHR *pFaultInfo)
 {
     struct vkGetDeviceFaultReportsKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeviceFaultReportsKHR(device, timeout, pFaultCounts, pFaultInfo);
     params.device = device;
     params.timeout = timeout;
     params.pFaultCounts = pFaultCounts;
@@ -4833,6 +5334,7 @@ VkResult WINAPI vkGetDeviceFaultReportsKHR(VkDevice device, uint64_t timeout, ui
 void WINAPI vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags *pPeerMemoryFeatures)
 {
     struct vkGetDeviceGroupPeerMemoryFeatures_params params;
+    if (gl_vk_active) { gl_vkGetDeviceGroupPeerMemoryFeatures(device, heapIndex, localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures); return; }
     params.device = device;
     params.heapIndex = heapIndex;
     params.localDeviceIndex = localDeviceIndex;
@@ -4844,6 +5346,7 @@ void WINAPI vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapInd
 void WINAPI vkGetDeviceGroupPeerMemoryFeaturesKHR(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags *pPeerMemoryFeatures)
 {
     struct vkGetDeviceGroupPeerMemoryFeaturesKHR_params params;
+    if (gl_vk_active) { gl_vkGetDeviceGroupPeerMemoryFeaturesKHR(device, heapIndex, localDeviceIndex, remoteDeviceIndex, pPeerMemoryFeatures); return; }
     params.device = device;
     params.heapIndex = heapIndex;
     params.localDeviceIndex = localDeviceIndex;
@@ -4855,6 +5358,7 @@ void WINAPI vkGetDeviceGroupPeerMemoryFeaturesKHR(VkDevice device, uint32_t heap
 VkResult WINAPI vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice device, VkDeviceGroupPresentCapabilitiesKHR *pDeviceGroupPresentCapabilities)
 {
     struct vkGetDeviceGroupPresentCapabilitiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeviceGroupPresentCapabilitiesKHR(device, pDeviceGroupPresentCapabilities);
     params.device = device;
     params.pDeviceGroupPresentCapabilities = pDeviceGroupPresentCapabilities;
     UNIX_CALL_CHECKED(vkGetDeviceGroupPresentCapabilitiesKHR, &params);
@@ -4864,6 +5368,7 @@ VkResult WINAPI vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice device, VkDevice
 VkResult WINAPI vkGetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfaceKHR surface, VkDeviceGroupPresentModeFlagsKHR *pModes)
 {
     struct vkGetDeviceGroupSurfacePresentModesKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeviceGroupSurfacePresentModesKHR(device, surface, pModes);
     params.device = device;
     params.surface = surface;
     params.pModes = pModes;
@@ -4874,6 +5379,7 @@ VkResult WINAPI vkGetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfac
 void WINAPI vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetDeviceImageMemoryRequirements_params params;
+    if (gl_vk_active) { gl_vkGetDeviceImageMemoryRequirements(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4883,6 +5389,7 @@ void WINAPI vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceIm
 void WINAPI vkGetDeviceImageMemoryRequirementsKHR(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetDeviceImageMemoryRequirementsKHR_params params;
+    if (gl_vk_active) { gl_vkGetDeviceImageMemoryRequirementsKHR(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -4892,6 +5399,7 @@ void WINAPI vkGetDeviceImageMemoryRequirementsKHR(VkDevice device, const VkDevic
 void WINAPI vkGetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
     struct vkGetDeviceImageSparseMemoryRequirements_params params;
+    if (gl_vk_active) { gl_vkGetDeviceImageSparseMemoryRequirements(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pSparseMemoryRequirementCount = pSparseMemoryRequirementCount;
@@ -4902,6 +5410,7 @@ void WINAPI vkGetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDe
 void WINAPI vkGetDeviceImageSparseMemoryRequirementsKHR(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
     struct vkGetDeviceImageSparseMemoryRequirementsKHR_params params;
+    if (gl_vk_active) { gl_vkGetDeviceImageSparseMemoryRequirementsKHR(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pSparseMemoryRequirementCount = pSparseMemoryRequirementCount;
@@ -4912,6 +5421,7 @@ void WINAPI vkGetDeviceImageSparseMemoryRequirementsKHR(VkDevice device, const V
 void WINAPI vkGetDeviceImageSubresourceLayout(VkDevice device, const VkDeviceImageSubresourceInfo *pInfo, VkSubresourceLayout2 *pLayout)
 {
     struct vkGetDeviceImageSubresourceLayout_params params;
+    if (gl_vk_active) { gl_vkGetDeviceImageSubresourceLayout(device, pInfo, pLayout); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pLayout = pLayout;
@@ -4921,6 +5431,7 @@ void WINAPI vkGetDeviceImageSubresourceLayout(VkDevice device, const VkDeviceIma
 void WINAPI vkGetDeviceImageSubresourceLayoutKHR(VkDevice device, const VkDeviceImageSubresourceInfo *pInfo, VkSubresourceLayout2 *pLayout)
 {
     struct vkGetDeviceImageSubresourceLayoutKHR_params params;
+    if (gl_vk_active) { gl_vkGetDeviceImageSubresourceLayoutKHR(device, pInfo, pLayout); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pLayout = pLayout;
@@ -4930,6 +5441,7 @@ void WINAPI vkGetDeviceImageSubresourceLayoutKHR(VkDevice device, const VkDevice
 void WINAPI vkGetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory, VkDeviceSize *pCommittedMemoryInBytes)
 {
     struct vkGetDeviceMemoryCommitment_params params;
+    if (gl_vk_active) { gl_vkGetDeviceMemoryCommitment(device, memory, pCommittedMemoryInBytes); return; }
     params.device = device;
     params.memory = memory;
     params.pCommittedMemoryInBytes = pCommittedMemoryInBytes;
@@ -4939,6 +5451,7 @@ void WINAPI vkGetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory, 
 uint64_t WINAPI vkGetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
 {
     struct vkGetDeviceMemoryOpaqueCaptureAddress_params params;
+    if (gl_vk_active) return gl_vkGetDeviceMemoryOpaqueCaptureAddress(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetDeviceMemoryOpaqueCaptureAddress, &params);
@@ -4948,6 +5461,7 @@ uint64_t WINAPI vkGetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const VkD
 uint64_t WINAPI vkGetDeviceMemoryOpaqueCaptureAddressKHR(VkDevice device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
 {
     struct vkGetDeviceMemoryOpaqueCaptureAddressKHR_params params;
+    if (gl_vk_active) return gl_vkGetDeviceMemoryOpaqueCaptureAddressKHR(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetDeviceMemoryOpaqueCaptureAddressKHR, &params);
@@ -4957,6 +5471,7 @@ uint64_t WINAPI vkGetDeviceMemoryOpaqueCaptureAddressKHR(VkDevice device, const 
 void WINAPI vkGetDeviceMicromapCompatibilityEXT(VkDevice device, const VkMicromapVersionInfoEXT *pVersionInfo, VkAccelerationStructureCompatibilityKHR *pCompatibility)
 {
     struct vkGetDeviceMicromapCompatibilityEXT_params params;
+    if (gl_vk_active) { gl_vkGetDeviceMicromapCompatibilityEXT(device, pVersionInfo, pCompatibility); return; }
     params.device = device;
     params.pVersionInfo = pVersionInfo;
     params.pCompatibility = pCompatibility;
@@ -4966,6 +5481,7 @@ void WINAPI vkGetDeviceMicromapCompatibilityEXT(VkDevice device, const VkMicroma
 void WINAPI vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue *pQueue)
 {
     struct vkGetDeviceQueue_params params;
+    if (gl_vk_active) { gl_vkGetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue); return; }
     params.device = device;
     params.queueFamilyIndex = queueFamilyIndex;
     params.queueIndex = queueIndex;
@@ -4976,6 +5492,7 @@ void WINAPI vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_
 void WINAPI vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *pQueueInfo, VkQueue *pQueue)
 {
     struct vkGetDeviceQueue2_params params;
+    if (gl_vk_active) { gl_vkGetDeviceQueue2(device, pQueueInfo, pQueue); return; }
     params.device = device;
     params.pQueueInfo = pQueueInfo;
     params.pQueue = pQueue;
@@ -4985,6 +5502,7 @@ void WINAPI vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *pQueueI
 VkResult WINAPI vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI(VkDevice device, VkRenderPass renderpass, VkExtent2D *pMaxWorkgroupSize)
 {
     struct vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI_params params;
+    if (gl_vk_active) return gl_vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI(device, renderpass, pMaxWorkgroupSize);
     params.device = device;
     params.renderpass = renderpass;
     params.pMaxWorkgroupSize = pMaxWorkgroupSize;
@@ -4995,6 +5513,7 @@ VkResult WINAPI vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI(VkDevice device,
 void WINAPI vkGetDeviceTensorMemoryRequirementsARM(VkDevice device, const VkDeviceTensorMemoryRequirementsARM *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetDeviceTensorMemoryRequirementsARM_params params;
+    if (gl_vk_active) { gl_vkGetDeviceTensorMemoryRequirementsARM(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5004,6 +5523,7 @@ void WINAPI vkGetDeviceTensorMemoryRequirementsARM(VkDevice device, const VkDevi
 VkResult WINAPI vkGetDynamicRenderingTilePropertiesQCOM(VkDevice device, const VkRenderingInfo *pRenderingInfo, VkTilePropertiesQCOM *pProperties)
 {
     struct vkGetDynamicRenderingTilePropertiesQCOM_params params;
+    if (gl_vk_active) return gl_vkGetDynamicRenderingTilePropertiesQCOM(device, pRenderingInfo, pProperties);
     params.device = device;
     params.pRenderingInfo = pRenderingInfo;
     params.pProperties = pProperties;
@@ -5014,6 +5534,7 @@ VkResult WINAPI vkGetDynamicRenderingTilePropertiesQCOM(VkDevice device, const V
 VkResult WINAPI vkGetEncodedVideoSessionParametersKHR(VkDevice device, const VkVideoEncodeSessionParametersGetInfoKHR *pVideoSessionParametersInfo, VkVideoEncodeSessionParametersFeedbackInfoKHR *pFeedbackInfo, size_t *pDataSize, void *pData)
 {
     struct vkGetEncodedVideoSessionParametersKHR_params params;
+    if (gl_vk_active) return gl_vkGetEncodedVideoSessionParametersKHR(device, pVideoSessionParametersInfo, pFeedbackInfo, pDataSize, pData);
     params.device = device;
     params.pVideoSessionParametersInfo = pVideoSessionParametersInfo;
     params.pFeedbackInfo = pFeedbackInfo;
@@ -5026,6 +5547,7 @@ VkResult WINAPI vkGetEncodedVideoSessionParametersKHR(VkDevice device, const VkV
 VkResult WINAPI vkGetEventStatus(VkDevice device, VkEvent event)
 {
     struct vkGetEventStatus_params params;
+    if (gl_vk_active) return gl_vkGetEventStatus(device, event);
     params.device = device;
     params.event = event;
     UNIX_CALL_CHECKED(vkGetEventStatus, &params);
@@ -5035,6 +5557,7 @@ VkResult WINAPI vkGetEventStatus(VkDevice device, VkEvent event)
 VkResult WINAPI vkGetFenceStatus(VkDevice device, VkFence fence)
 {
     struct vkGetFenceStatus_params params;
+    if (gl_vk_active) return gl_vkGetFenceStatus(device, fence);
     params.device = device;
     params.fence = fence;
     UNIX_CALL_CHECKED(vkGetFenceStatus, &params);
@@ -5044,6 +5567,7 @@ VkResult WINAPI vkGetFenceStatus(VkDevice device, VkFence fence)
 VkResult WINAPI vkGetFenceWin32HandleKHR(VkDevice device, const VkFenceGetWin32HandleInfoKHR *pGetWin32HandleInfo, HANDLE *pHandle)
 {
     struct vkGetFenceWin32HandleKHR_params params;
+    if (gl_vk_active) return gl_vkGetFenceWin32HandleKHR(device, pGetWin32HandleInfo, pHandle);
     params.device = device;
     params.pGetWin32HandleInfo = pGetWin32HandleInfo;
     params.pHandle = pHandle;
@@ -5054,6 +5578,7 @@ VkResult WINAPI vkGetFenceWin32HandleKHR(VkDevice device, const VkFenceGetWin32H
 VkResult WINAPI vkGetFramebufferTilePropertiesQCOM(VkDevice device, VkFramebuffer framebuffer, uint32_t *pPropertiesCount, VkTilePropertiesQCOM *pProperties)
 {
     struct vkGetFramebufferTilePropertiesQCOM_params params;
+    if (gl_vk_active) return gl_vkGetFramebufferTilePropertiesQCOM(device, framebuffer, pPropertiesCount, pProperties);
     params.device = device;
     params.framebuffer = framebuffer;
     params.pPropertiesCount = pPropertiesCount;
@@ -5065,6 +5590,7 @@ VkResult WINAPI vkGetFramebufferTilePropertiesQCOM(VkDevice device, VkFramebuffe
 void WINAPI vkGetGeneratedCommandsMemoryRequirementsEXT(VkDevice device, const VkGeneratedCommandsMemoryRequirementsInfoEXT *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetGeneratedCommandsMemoryRequirementsEXT_params params;
+    if (gl_vk_active) { gl_vkGetGeneratedCommandsMemoryRequirementsEXT(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5074,6 +5600,7 @@ void WINAPI vkGetGeneratedCommandsMemoryRequirementsEXT(VkDevice device, const V
 void WINAPI vkGetGeneratedCommandsMemoryRequirementsNV(VkDevice device, const VkGeneratedCommandsMemoryRequirementsInfoNV *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetGeneratedCommandsMemoryRequirementsNV_params params;
+    if (gl_vk_active) { gl_vkGetGeneratedCommandsMemoryRequirementsNV(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5083,6 +5610,7 @@ void WINAPI vkGetGeneratedCommandsMemoryRequirementsNV(VkDevice device, const Vk
 VkResult WINAPI vkGetGpaDeviceClockInfoAMD(VkDevice device, VkGpaDeviceGetClockInfoAMD *pInfo)
 {
     struct vkGetGpaDeviceClockInfoAMD_params params;
+    if (gl_vk_active) return gl_vkGetGpaDeviceClockInfoAMD(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetGpaDeviceClockInfoAMD, &params);
@@ -5092,6 +5620,7 @@ VkResult WINAPI vkGetGpaDeviceClockInfoAMD(VkDevice device, VkGpaDeviceGetClockI
 VkResult WINAPI vkGetGpaSessionResultsAMD(VkDevice device, VkGpaSessionAMD gpaSession, uint32_t sampleID, size_t *pSizeInBytes, void *pData)
 {
     struct vkGetGpaSessionResultsAMD_params params;
+    if (gl_vk_active) return gl_vkGetGpaSessionResultsAMD(device, gpaSession, sampleID, pSizeInBytes, pData);
     params.device = device;
     params.gpaSession = gpaSession;
     params.sampleID = sampleID;
@@ -5104,6 +5633,7 @@ VkResult WINAPI vkGetGpaSessionResultsAMD(VkDevice device, VkGpaSessionAMD gpaSe
 VkResult WINAPI vkGetGpaSessionStatusAMD(VkDevice device, VkGpaSessionAMD gpaSession)
 {
     struct vkGetGpaSessionStatusAMD_params params;
+    if (gl_vk_active) return gl_vkGetGpaSessionStatusAMD(device, gpaSession);
     params.device = device;
     params.gpaSession = gpaSession;
     UNIX_CALL_CHECKED(vkGetGpaSessionStatusAMD, &params);
@@ -5113,6 +5643,7 @@ VkResult WINAPI vkGetGpaSessionStatusAMD(VkDevice device, VkGpaSessionAMD gpaSes
 void WINAPI vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements *pMemoryRequirements)
 {
     struct vkGetImageMemoryRequirements_params params;
+    if (gl_vk_active) { gl_vkGetImageMemoryRequirements(device, image, pMemoryRequirements); return; }
     params.device = device;
     params.image = image;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5122,6 +5653,7 @@ void WINAPI vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemor
 void WINAPI vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetImageMemoryRequirements2_params params;
+    if (gl_vk_active) { gl_vkGetImageMemoryRequirements2(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5131,6 +5663,7 @@ void WINAPI vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRe
 void WINAPI vkGetImageMemoryRequirements2KHR(VkDevice device, const VkImageMemoryRequirementsInfo2 *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetImageMemoryRequirements2KHR_params params;
+    if (gl_vk_active) { gl_vkGetImageMemoryRequirements2KHR(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5140,6 +5673,7 @@ void WINAPI vkGetImageMemoryRequirements2KHR(VkDevice device, const VkImageMemor
 VkResult WINAPI vkGetImageOpaqueCaptureDataEXT(VkDevice device, uint32_t imageCount, const VkImage *pImages, VkHostAddressRangeEXT *pDatas)
 {
     struct vkGetImageOpaqueCaptureDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetImageOpaqueCaptureDataEXT(device, imageCount, pImages, pDatas);
     params.device = device;
     params.imageCount = imageCount;
     params.pImages = pImages;
@@ -5151,6 +5685,7 @@ VkResult WINAPI vkGetImageOpaqueCaptureDataEXT(VkDevice device, uint32_t imageCo
 VkResult WINAPI vkGetImageOpaqueCaptureDescriptorDataEXT(VkDevice device, const VkImageCaptureDescriptorDataInfoEXT *pInfo, void *pData)
 {
     struct vkGetImageOpaqueCaptureDescriptorDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetImageOpaqueCaptureDescriptorDataEXT(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -5161,6 +5696,7 @@ VkResult WINAPI vkGetImageOpaqueCaptureDescriptorDataEXT(VkDevice device, const 
 void WINAPI vkGetImageSparseMemoryRequirements(VkDevice device, VkImage image, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements *pSparseMemoryRequirements)
 {
     struct vkGetImageSparseMemoryRequirements_params params;
+    if (gl_vk_active) { gl_vkGetImageSparseMemoryRequirements(device, image, pSparseMemoryRequirementCount, pSparseMemoryRequirements); return; }
     params.device = device;
     params.image = image;
     params.pSparseMemoryRequirementCount = pSparseMemoryRequirementCount;
@@ -5171,6 +5707,7 @@ void WINAPI vkGetImageSparseMemoryRequirements(VkDevice device, VkImage image, u
 void WINAPI vkGetImageSparseMemoryRequirements2(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
     struct vkGetImageSparseMemoryRequirements2_params params;
+    if (gl_vk_active) { gl_vkGetImageSparseMemoryRequirements2(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pSparseMemoryRequirementCount = pSparseMemoryRequirementCount;
@@ -5181,6 +5718,7 @@ void WINAPI vkGetImageSparseMemoryRequirements2(VkDevice device, const VkImageSp
 void WINAPI vkGetImageSparseMemoryRequirements2KHR(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
     struct vkGetImageSparseMemoryRequirements2KHR_params params;
+    if (gl_vk_active) { gl_vkGetImageSparseMemoryRequirements2KHR(device, pInfo, pSparseMemoryRequirementCount, pSparseMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pSparseMemoryRequirementCount = pSparseMemoryRequirementCount;
@@ -5191,6 +5729,7 @@ void WINAPI vkGetImageSparseMemoryRequirements2KHR(VkDevice device, const VkImag
 void WINAPI vkGetImageSubresourceLayout(VkDevice device, VkImage image, const VkImageSubresource *pSubresource, VkSubresourceLayout *pLayout)
 {
     struct vkGetImageSubresourceLayout_params params;
+    if (gl_vk_active) { gl_vkGetImageSubresourceLayout(device, image, pSubresource, pLayout); return; }
     params.device = device;
     params.image = image;
     params.pSubresource = pSubresource;
@@ -5201,6 +5740,7 @@ void WINAPI vkGetImageSubresourceLayout(VkDevice device, VkImage image, const Vk
 void WINAPI vkGetImageSubresourceLayout2(VkDevice device, VkImage image, const VkImageSubresource2 *pSubresource, VkSubresourceLayout2 *pLayout)
 {
     struct vkGetImageSubresourceLayout2_params params;
+    if (gl_vk_active) { gl_vkGetImageSubresourceLayout2(device, image, pSubresource, pLayout); return; }
     params.device = device;
     params.image = image;
     params.pSubresource = pSubresource;
@@ -5211,6 +5751,7 @@ void WINAPI vkGetImageSubresourceLayout2(VkDevice device, VkImage image, const V
 void WINAPI vkGetImageSubresourceLayout2EXT(VkDevice device, VkImage image, const VkImageSubresource2 *pSubresource, VkSubresourceLayout2 *pLayout)
 {
     struct vkGetImageSubresourceLayout2EXT_params params;
+    if (gl_vk_active) { gl_vkGetImageSubresourceLayout2EXT(device, image, pSubresource, pLayout); return; }
     params.device = device;
     params.image = image;
     params.pSubresource = pSubresource;
@@ -5221,6 +5762,7 @@ void WINAPI vkGetImageSubresourceLayout2EXT(VkDevice device, VkImage image, cons
 void WINAPI vkGetImageSubresourceLayout2KHR(VkDevice device, VkImage image, const VkImageSubresource2 *pSubresource, VkSubresourceLayout2 *pLayout)
 {
     struct vkGetImageSubresourceLayout2KHR_params params;
+    if (gl_vk_active) { gl_vkGetImageSubresourceLayout2KHR(device, image, pSubresource, pLayout); return; }
     params.device = device;
     params.image = image;
     params.pSubresource = pSubresource;
@@ -5231,6 +5773,7 @@ void WINAPI vkGetImageSubresourceLayout2KHR(VkDevice device, VkImage image, cons
 VkResult WINAPI vkGetImageViewAddressNVX(VkDevice device, VkImageView imageView, VkImageViewAddressPropertiesNVX *pProperties)
 {
     struct vkGetImageViewAddressNVX_params params;
+    if (gl_vk_active) return gl_vkGetImageViewAddressNVX(device, imageView, pProperties);
     params.device = device;
     params.imageView = imageView;
     params.pProperties = pProperties;
@@ -5241,6 +5784,7 @@ VkResult WINAPI vkGetImageViewAddressNVX(VkDevice device, VkImageView imageView,
 uint64_t WINAPI vkGetImageViewHandle64NVX(VkDevice device, const VkImageViewHandleInfoNVX *pInfo)
 {
     struct vkGetImageViewHandle64NVX_params params;
+    if (gl_vk_active) return gl_vkGetImageViewHandle64NVX(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetImageViewHandle64NVX, &params);
@@ -5250,6 +5794,7 @@ uint64_t WINAPI vkGetImageViewHandle64NVX(VkDevice device, const VkImageViewHand
 uint32_t WINAPI vkGetImageViewHandleNVX(VkDevice device, const VkImageViewHandleInfoNVX *pInfo)
 {
     struct vkGetImageViewHandleNVX_params params;
+    if (gl_vk_active) return gl_vkGetImageViewHandleNVX(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetImageViewHandleNVX, &params);
@@ -5259,6 +5804,7 @@ uint32_t WINAPI vkGetImageViewHandleNVX(VkDevice device, const VkImageViewHandle
 VkResult WINAPI vkGetImageViewOpaqueCaptureDescriptorDataEXT(VkDevice device, const VkImageViewCaptureDescriptorDataInfoEXT *pInfo, void *pData)
 {
     struct vkGetImageViewOpaqueCaptureDescriptorDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetImageViewOpaqueCaptureDescriptorDataEXT(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -5269,6 +5815,7 @@ VkResult WINAPI vkGetImageViewOpaqueCaptureDescriptorDataEXT(VkDevice device, co
 void WINAPI vkGetLatencyTimingsLegacyNV(VkDevice device, void *pTimings)
 {
     struct vkGetLatencyTimingsLegacyNV_params params;
+    if (gl_vk_active) { gl_vkGetLatencyTimingsLegacyNV(device, pTimings); return; }
     params.device = device;
     params.pTimings = pTimings;
     UNIX_CALL_CHECKED(vkGetLatencyTimingsLegacyNV, &params);
@@ -5277,6 +5824,7 @@ void WINAPI vkGetLatencyTimingsLegacyNV(VkDevice device, void *pTimings)
 void WINAPI vkGetLatencyTimingsNV(VkDevice device, VkSwapchainKHR swapchain, VkGetLatencyMarkerInfoNV *pLatencyMarkerInfo)
 {
     struct vkGetLatencyTimingsNV_params params;
+    if (gl_vk_active) { gl_vkGetLatencyTimingsNV(device, swapchain, pLatencyMarkerInfo); return; }
     params.device = device;
     params.swapchain = swapchain;
     params.pLatencyMarkerInfo = pLatencyMarkerInfo;
@@ -5286,6 +5834,7 @@ void WINAPI vkGetLatencyTimingsNV(VkDevice device, VkSwapchainKHR swapchain, VkG
 VkResult WINAPI vkGetMemoryHostPointerPropertiesEXT(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, const void *pHostPointer, VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
 {
     struct vkGetMemoryHostPointerPropertiesEXT_params params;
+    if (gl_vk_active) return gl_vkGetMemoryHostPointerPropertiesEXT(device, handleType, pHostPointer, pMemoryHostPointerProperties);
     params.device = device;
     params.handleType = handleType;
     params.pHostPointer = pHostPointer;
@@ -5297,6 +5846,7 @@ VkResult WINAPI vkGetMemoryHostPointerPropertiesEXT(VkDevice device, VkExternalM
 VkResult WINAPI vkGetMemoryWin32HandleKHR(VkDevice device, const VkMemoryGetWin32HandleInfoKHR *pGetWin32HandleInfo, HANDLE *pHandle)
 {
     struct vkGetMemoryWin32HandleKHR_params params;
+    if (gl_vk_active) return gl_vkGetMemoryWin32HandleKHR(device, pGetWin32HandleInfo, pHandle);
     params.device = device;
     params.pGetWin32HandleInfo = pGetWin32HandleInfo;
     params.pHandle = pHandle;
@@ -5307,6 +5857,7 @@ VkResult WINAPI vkGetMemoryWin32HandleKHR(VkDevice device, const VkMemoryGetWin3
 VkResult WINAPI vkGetMemoryWin32HandlePropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE handle, VkMemoryWin32HandlePropertiesKHR *pMemoryWin32HandleProperties)
 {
     struct vkGetMemoryWin32HandlePropertiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetMemoryWin32HandlePropertiesKHR(device, handleType, handle, pMemoryWin32HandleProperties);
     params.device = device;
     params.handleType = handleType;
     params.handle = handle;
@@ -5318,6 +5869,7 @@ VkResult WINAPI vkGetMemoryWin32HandlePropertiesKHR(VkDevice device, VkExternalM
 void WINAPI vkGetMicromapBuildSizesEXT(VkDevice device, VkAccelerationStructureBuildTypeKHR buildType, const VkMicromapBuildInfoEXT *pBuildInfo, VkMicromapBuildSizesInfoEXT *pSizeInfo)
 {
     struct vkGetMicromapBuildSizesEXT_params params;
+    if (gl_vk_active) { gl_vkGetMicromapBuildSizesEXT(device, buildType, pBuildInfo, pSizeInfo); return; }
     params.device = device;
     params.buildType = buildType;
     params.pBuildInfo = pBuildInfo;
@@ -5328,6 +5880,7 @@ void WINAPI vkGetMicromapBuildSizesEXT(VkDevice device, VkAccelerationStructureB
 void WINAPI vkGetPartitionedAccelerationStructuresBuildSizesNV(VkDevice device, const VkPartitionedAccelerationStructureInstancesInputNV *pInfo, VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
 {
     struct vkGetPartitionedAccelerationStructuresBuildSizesNV_params params;
+    if (gl_vk_active) { gl_vkGetPartitionedAccelerationStructuresBuildSizesNV(device, pInfo, pSizeInfo); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pSizeInfo = pSizeInfo;
@@ -5337,6 +5890,7 @@ void WINAPI vkGetPartitionedAccelerationStructuresBuildSizesNV(VkDevice device, 
 VkResult WINAPI vkGetPastPresentationTimingEXT(VkDevice device, const VkPastPresentationTimingInfoEXT *pPastPresentationTimingInfo, VkPastPresentationTimingPropertiesEXT *pPastPresentationTimingProperties)
 {
     struct vkGetPastPresentationTimingEXT_params params;
+    if (gl_vk_active) return gl_vkGetPastPresentationTimingEXT(device, pPastPresentationTimingInfo, pPastPresentationTimingProperties);
     params.device = device;
     params.pPastPresentationTimingInfo = pPastPresentationTimingInfo;
     params.pPastPresentationTimingProperties = pPastPresentationTimingProperties;
@@ -5347,6 +5901,7 @@ VkResult WINAPI vkGetPastPresentationTimingEXT(VkDevice device, const VkPastPres
 VkResult WINAPI vkGetPerformanceParameterINTEL(VkDevice device, VkPerformanceParameterTypeINTEL parameter, VkPerformanceValueINTEL *pValue)
 {
     struct vkGetPerformanceParameterINTEL_params params;
+    if (gl_vk_active) return gl_vkGetPerformanceParameterINTEL(device, parameter, pValue);
     params.device = device;
     params.parameter = parameter;
     params.pValue = pValue;
@@ -5357,6 +5912,7 @@ VkResult WINAPI vkGetPerformanceParameterINTEL(VkDevice device, VkPerformancePar
 VkResult WINAPI vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(VkPhysicalDevice physicalDevice, uint32_t *pTimeDomainCount, VkTimeDomainKHR *pTimeDomains)
 {
     struct vkGetPhysicalDeviceCalibrateableTimeDomainsEXT_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(physicalDevice, pTimeDomainCount, pTimeDomains);
     params.physicalDevice = physicalDevice;
     params.pTimeDomainCount = pTimeDomainCount;
     params.pTimeDomains = pTimeDomains;
@@ -5367,6 +5923,7 @@ VkResult WINAPI vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(VkPhysicalDevice 
 VkResult WINAPI vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(VkPhysicalDevice physicalDevice, uint32_t *pTimeDomainCount, VkTimeDomainKHR *pTimeDomains)
 {
     struct vkGetPhysicalDeviceCalibrateableTimeDomainsKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(physicalDevice, pTimeDomainCount, pTimeDomains);
     params.physicalDevice = physicalDevice;
     params.pTimeDomainCount = pTimeDomainCount;
     params.pTimeDomains = pTimeDomains;
@@ -5377,6 +5934,7 @@ VkResult WINAPI vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(VkPhysicalDevice 
 VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixFlexibleDimensionsPropertiesNV *pProperties)
 {
     struct vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(physicalDevice, pPropertyCount, pProperties);
     params.physicalDevice = physicalDevice;
     params.pPropertyCount = pPropertyCount;
     params.pProperties = pProperties;
@@ -5387,6 +5945,7 @@ VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsProperties
 VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceCooperativeMatrixInfo2EXT *pCooperativeMatrixInfo, uint32_t *pPropertyCount, VkCooperativeMatrixProperties2EXT *pProperties)
 {
     struct vkGetPhysicalDeviceCooperativeMatrixProperties2EXT_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(physicalDevice, pCooperativeMatrixInfo, pPropertyCount, pProperties);
     params.physicalDevice = physicalDevice;
     params.pCooperativeMatrixInfo = pCooperativeMatrixInfo;
     params.pPropertyCount = pPropertyCount;
@@ -5398,6 +5957,7 @@ VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(VkPhysicalDev
 VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixPropertiesKHR *pProperties)
 {
     struct vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice, pPropertyCount, pProperties);
     params.physicalDevice = physicalDevice;
     params.pPropertyCount = pPropertyCount;
     params.pProperties = pProperties;
@@ -5408,6 +5968,7 @@ VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(VkPhysicalDevi
 VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixPropertiesNV(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeMatrixPropertiesNV *pProperties)
 {
     struct vkGetPhysicalDeviceCooperativeMatrixPropertiesNV_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV(physicalDevice, pPropertyCount, pProperties);
     params.physicalDevice = physicalDevice;
     params.pPropertyCount = pPropertyCount;
     params.pProperties = pProperties;
@@ -5418,6 +5979,7 @@ VkResult WINAPI vkGetPhysicalDeviceCooperativeMatrixPropertiesNV(VkPhysicalDevic
 VkResult WINAPI vkGetPhysicalDeviceCooperativeVectorPropertiesNV(VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount, VkCooperativeVectorPropertiesNV *pProperties)
 {
     struct vkGetPhysicalDeviceCooperativeVectorPropertiesNV_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceCooperativeVectorPropertiesNV(physicalDevice, pPropertyCount, pProperties);
     params.physicalDevice = physicalDevice;
     params.pPropertyCount = pPropertyCount;
     params.pProperties = pProperties;
@@ -5428,6 +5990,7 @@ VkResult WINAPI vkGetPhysicalDeviceCooperativeVectorPropertiesNV(VkPhysicalDevic
 VkDeviceSize WINAPI vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice, VkDescriptorType descriptorType)
 {
     struct vkGetPhysicalDeviceDescriptorSizeEXT_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceDescriptorSizeEXT(physicalDevice, descriptorType);
     params.physicalDevice = physicalDevice;
     params.descriptorType = descriptorType;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceDescriptorSizeEXT, &params);
@@ -5437,6 +6000,7 @@ VkDeviceSize WINAPI vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physic
 void WINAPI vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties)
 {
     struct vkGetPhysicalDeviceExternalBufferProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalBufferProperties(physicalDevice, pExternalBufferInfo, pExternalBufferProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalBufferInfo = pExternalBufferInfo;
     params.pExternalBufferProperties = pExternalBufferProperties;
@@ -5446,6 +6010,7 @@ void WINAPI vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physica
 void WINAPI vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties)
 {
     struct vkGetPhysicalDeviceExternalBufferPropertiesKHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalBufferPropertiesKHR(physicalDevice, pExternalBufferInfo, pExternalBufferProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalBufferInfo = pExternalBufferInfo;
     params.pExternalBufferProperties = pExternalBufferProperties;
@@ -5455,6 +6020,7 @@ void WINAPI vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice phys
 void WINAPI vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo, VkExternalFenceProperties *pExternalFenceProperties)
 {
     struct vkGetPhysicalDeviceExternalFenceProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalFenceProperties(physicalDevice, pExternalFenceInfo, pExternalFenceProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalFenceInfo = pExternalFenceInfo;
     params.pExternalFenceProperties = pExternalFenceProperties;
@@ -5464,6 +6030,7 @@ void WINAPI vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physical
 void WINAPI vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo, VkExternalFenceProperties *pExternalFenceProperties)
 {
     struct vkGetPhysicalDeviceExternalFencePropertiesKHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalFencePropertiesKHR(physicalDevice, pExternalFenceInfo, pExternalFenceProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalFenceInfo = pExternalFenceInfo;
     params.pExternalFenceProperties = pExternalFenceProperties;
@@ -5473,6 +6040,7 @@ void WINAPI vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice physi
 void WINAPI vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo, VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
 {
     struct vkGetPhysicalDeviceExternalSemaphoreProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalSemaphoreProperties(physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalSemaphoreInfo = pExternalSemaphoreInfo;
     params.pExternalSemaphoreProperties = pExternalSemaphoreProperties;
@@ -5482,6 +6050,7 @@ void WINAPI vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice phys
 void WINAPI vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo, VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
 {
     struct vkGetPhysicalDeviceExternalSemaphorePropertiesKHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalSemaphoreInfo = pExternalSemaphoreInfo;
     params.pExternalSemaphoreProperties = pExternalSemaphoreProperties;
@@ -5491,6 +6060,7 @@ void WINAPI vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice p
 void WINAPI vkGetPhysicalDeviceExternalTensorPropertiesARM(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalTensorInfoARM *pExternalTensorInfo, VkExternalTensorPropertiesARM *pExternalTensorProperties)
 {
     struct vkGetPhysicalDeviceExternalTensorPropertiesARM_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceExternalTensorPropertiesARM(physicalDevice, pExternalTensorInfo, pExternalTensorProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pExternalTensorInfo = pExternalTensorInfo;
     params.pExternalTensorProperties = pExternalTensorProperties;
@@ -5500,6 +6070,7 @@ void WINAPI vkGetPhysicalDeviceExternalTensorPropertiesARM(VkPhysicalDevice phys
 void WINAPI vkGetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures *pFeatures)
 {
     struct vkGetPhysicalDeviceFeatures_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceFeatures(physicalDevice, pFeatures); return; }
     params.physicalDevice = physicalDevice;
     params.pFeatures = pFeatures;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceFeatures, &params);
@@ -5508,6 +6079,7 @@ void WINAPI vkGetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice, VkPhysi
 void WINAPI vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 *pFeatures)
 {
     struct vkGetPhysicalDeviceFeatures2_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceFeatures2(physicalDevice, pFeatures); return; }
     params.physicalDevice = physicalDevice;
     params.pFeatures = pFeatures;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceFeatures2, &params);
@@ -5516,6 +6088,7 @@ void WINAPI vkGetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhys
 void WINAPI vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 *pFeatures)
 {
     struct vkGetPhysicalDeviceFeatures2KHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceFeatures2KHR(physicalDevice, pFeatures); return; }
     params.physicalDevice = physicalDevice;
     params.pFeatures = pFeatures;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceFeatures2KHR, &params);
@@ -5524,6 +6097,7 @@ void WINAPI vkGetPhysicalDeviceFeatures2KHR(VkPhysicalDevice physicalDevice, VkP
 void WINAPI vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties *pFormatProperties)
 {
     struct vkGetPhysicalDeviceFormatProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceFormatProperties(physicalDevice, format, pFormatProperties); return; }
     params.physicalDevice = physicalDevice;
     params.format = format;
     params.pFormatProperties = pFormatProperties;
@@ -5533,6 +6107,7 @@ void WINAPI vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
 void WINAPI vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2 *pFormatProperties)
 {
     struct vkGetPhysicalDeviceFormatProperties2_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, pFormatProperties); return; }
     params.physicalDevice = physicalDevice;
     params.format = format;
     params.pFormatProperties = pFormatProperties;
@@ -5542,6 +6117,7 @@ void WINAPI vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice
 void WINAPI vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2 *pFormatProperties)
 {
     struct vkGetPhysicalDeviceFormatProperties2KHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceFormatProperties2KHR(physicalDevice, format, pFormatProperties); return; }
     params.physicalDevice = physicalDevice;
     params.format = format;
     params.pFormatProperties = pFormatProperties;
@@ -5551,6 +6127,7 @@ void WINAPI vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice physicalDev
 VkResult WINAPI vkGetPhysicalDeviceFragmentShadingRatesKHR(VkPhysicalDevice physicalDevice, uint32_t *pFragmentShadingRateCount, VkPhysicalDeviceFragmentShadingRateKHR *pFragmentShadingRates)
 {
     struct vkGetPhysicalDeviceFragmentShadingRatesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceFragmentShadingRatesKHR(physicalDevice, pFragmentShadingRateCount, pFragmentShadingRates);
     params.physicalDevice = physicalDevice;
     params.pFragmentShadingRateCount = pFragmentShadingRateCount;
     params.pFragmentShadingRates = pFragmentShadingRates;
@@ -5561,6 +6138,7 @@ VkResult WINAPI vkGetPhysicalDeviceFragmentShadingRatesKHR(VkPhysicalDevice phys
 VkResult WINAPI vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *pImageFormatProperties)
 {
     struct vkGetPhysicalDeviceImageFormatProperties_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceImageFormatProperties(physicalDevice, format, type, tiling, usage, flags, pImageFormatProperties);
     params.physicalDevice = physicalDevice;
     params.format = format;
     params.type = type;
@@ -5575,6 +6153,7 @@ VkResult WINAPI vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physic
 VkResult WINAPI vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo, VkImageFormatProperties2 *pImageFormatProperties)
 {
     struct vkGetPhysicalDeviceImageFormatProperties2_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceImageFormatProperties2(physicalDevice, pImageFormatInfo, pImageFormatProperties);
     params.physicalDevice = physicalDevice;
     params.pImageFormatInfo = pImageFormatInfo;
     params.pImageFormatProperties = pImageFormatProperties;
@@ -5585,6 +6164,7 @@ VkResult WINAPI vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physi
 VkResult WINAPI vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo, VkImageFormatProperties2 *pImageFormatProperties)
 {
     struct vkGetPhysicalDeviceImageFormatProperties2KHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceImageFormatProperties2KHR(physicalDevice, pImageFormatInfo, pImageFormatProperties);
     params.physicalDevice = physicalDevice;
     params.pImageFormatInfo = pImageFormatInfo;
     params.pImageFormatProperties = pImageFormatProperties;
@@ -5595,6 +6175,7 @@ VkResult WINAPI vkGetPhysicalDeviceImageFormatProperties2KHR(VkPhysicalDevice ph
 void WINAPI vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties *pMemoryProperties)
 {
     struct vkGetPhysicalDeviceMemoryProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pMemoryProperties = pMemoryProperties;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceMemoryProperties, &params);
@@ -5603,6 +6184,7 @@ void WINAPI vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice,
 void WINAPI vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2 *pMemoryProperties)
 {
     struct vkGetPhysicalDeviceMemoryProperties2_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pMemoryProperties = pMemoryProperties;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceMemoryProperties2, &params);
@@ -5611,6 +6193,7 @@ void WINAPI vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice
 void WINAPI vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2 *pMemoryProperties)
 {
     struct vkGetPhysicalDeviceMemoryProperties2KHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceMemoryProperties2KHR(physicalDevice, pMemoryProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pMemoryProperties = pMemoryProperties;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceMemoryProperties2KHR, &params);
@@ -5619,6 +6202,7 @@ void WINAPI vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice physicalDev
 void WINAPI vkGetPhysicalDeviceMultisamplePropertiesEXT(VkPhysicalDevice physicalDevice, VkSampleCountFlagBits samples, VkMultisamplePropertiesEXT *pMultisampleProperties)
 {
     struct vkGetPhysicalDeviceMultisamplePropertiesEXT_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceMultisamplePropertiesEXT(physicalDevice, samples, pMultisampleProperties); return; }
     params.physicalDevice = physicalDevice;
     params.samples = samples;
     params.pMultisampleProperties = pMultisampleProperties;
@@ -5628,6 +6212,7 @@ void WINAPI vkGetPhysicalDeviceMultisamplePropertiesEXT(VkPhysicalDevice physica
 VkResult WINAPI vkGetPhysicalDeviceOpticalFlowImageFormatsNV(VkPhysicalDevice physicalDevice, const VkOpticalFlowImageFormatInfoNV *pOpticalFlowImageFormatInfo, uint32_t *pFormatCount, VkOpticalFlowImageFormatPropertiesNV *pImageFormatProperties)
 {
     struct vkGetPhysicalDeviceOpticalFlowImageFormatsNV_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceOpticalFlowImageFormatsNV(physicalDevice, pOpticalFlowImageFormatInfo, pFormatCount, pImageFormatProperties);
     params.physicalDevice = physicalDevice;
     params.pOpticalFlowImageFormatInfo = pOpticalFlowImageFormatInfo;
     params.pFormatCount = pFormatCount;
@@ -5639,6 +6224,7 @@ VkResult WINAPI vkGetPhysicalDeviceOpticalFlowImageFormatsNV(VkPhysicalDevice ph
 VkResult WINAPI vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t *pRectCount, VkRect2D *pRects)
 {
     struct vkGetPhysicalDevicePresentRectanglesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDevicePresentRectanglesKHR(physicalDevice, surface, pRectCount, pRects);
     params.physicalDevice = physicalDevice;
     params.surface = surface;
     params.pRectCount = pRectCount;
@@ -5650,6 +6236,7 @@ VkResult WINAPI vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physica
 void WINAPI vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties)
 {
     struct vkGetPhysicalDeviceProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceProperties(physicalDevice, pProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pProperties = pProperties;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties, &params);
@@ -5658,6 +6245,7 @@ void WINAPI vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhy
 void WINAPI vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties)
 {
     struct vkGetPhysicalDeviceProperties2_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceProperties2(physicalDevice, pProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pProperties = pProperties;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties2, &params);
@@ -5666,6 +6254,7 @@ void WINAPI vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPh
 void WINAPI vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties)
 {
     struct vkGetPhysicalDeviceProperties2KHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceProperties2KHR(physicalDevice, pProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pProperties = pProperties;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceProperties2KHR, &params);
@@ -5674,6 +6263,7 @@ void WINAPI vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, V
 VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, const VkQueueFamilyDataGraphPropertiesARM *pQueueFamilyDataGraphProperties, VkBaseOutStructure *pProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM(physicalDevice, queueFamilyIndex, pQueueFamilyDataGraphProperties, pProperties);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     params.pQueueFamilyDataGraphProperties = pQueueFamilyDataGraphProperties;
@@ -5685,6 +6275,7 @@ VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationProperties
 VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphOpticalFlowImageFormatsARM(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, const VkQueueFamilyDataGraphPropertiesARM *pQueueFamilyDataGraphProperties, const VkDataGraphOpticalFlowImageFormatInfoARM *pOpticalFlowImageFormatInfo, uint32_t *pFormatCount, VkDataGraphOpticalFlowImageFormatPropertiesARM *pImageFormatProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyDataGraphOpticalFlowImageFormatsARM_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceQueueFamilyDataGraphOpticalFlowImageFormatsARM(physicalDevice, queueFamilyIndex, pQueueFamilyDataGraphProperties, pOpticalFlowImageFormatInfo, pFormatCount, pImageFormatProperties);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     params.pQueueFamilyDataGraphProperties = pQueueFamilyDataGraphProperties;
@@ -5698,6 +6289,7 @@ VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphOpticalFlowImageFormatsAR
 void WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceQueueFamilyDataGraphProcessingEngineInfoARM *pQueueFamilyDataGraphProcessingEngineInfo, VkQueueFamilyDataGraphProcessingEnginePropertiesARM *pQueueFamilyDataGraphProcessingEngineProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM(physicalDevice, pQueueFamilyDataGraphProcessingEngineInfo, pQueueFamilyDataGraphProcessingEngineProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pQueueFamilyDataGraphProcessingEngineInfo = pQueueFamilyDataGraphProcessingEngineInfo;
     params.pQueueFamilyDataGraphProcessingEngineProperties = pQueueFamilyDataGraphProcessingEngineProperties;
@@ -5707,6 +6299,7 @@ void WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM
 VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, uint32_t *pQueueFamilyDataGraphPropertyCount, VkQueueFamilyDataGraphPropertiesARM *pQueueFamilyDataGraphProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM(physicalDevice, queueFamilyIndex, pQueueFamilyDataGraphPropertyCount, pQueueFamilyDataGraphProperties);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     params.pQueueFamilyDataGraphPropertyCount = pQueueFamilyDataGraphPropertyCount;
@@ -5718,6 +6311,7 @@ VkResult WINAPI vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM(VkPhysicalD
 void WINAPI vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR(VkPhysicalDevice physicalDevice, const VkQueryPoolPerformanceCreateInfoKHR *pPerformanceQueryCreateInfo, uint32_t *pNumPasses)
 {
     struct vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR(physicalDevice, pPerformanceQueryCreateInfo, pNumPasses); return; }
     params.physicalDevice = physicalDevice;
     params.pPerformanceQueryCreateInfo = pPerformanceQueryCreateInfo;
     params.pNumPasses = pNumPasses;
@@ -5727,6 +6321,7 @@ void WINAPI vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR(VkPhysicalDe
 void WINAPI vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount, VkQueueFamilyProperties *pQueueFamilyProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pQueueFamilyPropertyCount = pQueueFamilyPropertyCount;
     params.pQueueFamilyProperties = pQueueFamilyProperties;
@@ -5736,6 +6331,7 @@ void WINAPI vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDe
 void WINAPI vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount, VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyProperties2_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pQueueFamilyPropertyCount = pQueueFamilyPropertyCount;
     params.pQueueFamilyProperties = pQueueFamilyProperties;
@@ -5745,6 +6341,7 @@ void WINAPI vkGetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalD
 void WINAPI vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount, VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
     struct vkGetPhysicalDeviceQueueFamilyProperties2KHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceQueueFamilyProperties2KHR(physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pQueueFamilyPropertyCount = pQueueFamilyPropertyCount;
     params.pQueueFamilyProperties = pQueueFamilyProperties;
@@ -5754,6 +6351,7 @@ void WINAPI vkGetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice physic
 void WINAPI vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling, uint32_t *pPropertyCount, VkSparseImageFormatProperties *pProperties)
 {
     struct vkGetPhysicalDeviceSparseImageFormatProperties_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceSparseImageFormatProperties(physicalDevice, format, type, samples, usage, tiling, pPropertyCount, pProperties); return; }
     params.physicalDevice = physicalDevice;
     params.format = format;
     params.type = type;
@@ -5768,6 +6366,7 @@ void WINAPI vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice phys
 void WINAPI vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo, uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
 {
     struct vkGetPhysicalDeviceSparseImageFormatProperties2_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceSparseImageFormatProperties2(physicalDevice, pFormatInfo, pPropertyCount, pProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pFormatInfo = pFormatInfo;
     params.pPropertyCount = pPropertyCount;
@@ -5778,6 +6377,7 @@ void WINAPI vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice phy
 void WINAPI vkGetPhysicalDeviceSparseImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo, uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
 {
     struct vkGetPhysicalDeviceSparseImageFormatProperties2KHR_params params;
+    if (gl_vk_active) { gl_vkGetPhysicalDeviceSparseImageFormatProperties2KHR(physicalDevice, pFormatInfo, pPropertyCount, pProperties); return; }
     params.physicalDevice = physicalDevice;
     params.pFormatInfo = pFormatInfo;
     params.pPropertyCount = pPropertyCount;
@@ -5788,6 +6388,7 @@ void WINAPI vkGetPhysicalDeviceSparseImageFormatProperties2KHR(VkPhysicalDevice 
 VkResult WINAPI vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV(VkPhysicalDevice physicalDevice, uint32_t *pCombinationCount, VkFramebufferMixedSamplesCombinationNV *pCombinations)
 {
     struct vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV(physicalDevice, pCombinationCount, pCombinations);
     params.physicalDevice = physicalDevice;
     params.pCombinationCount = pCombinationCount;
     params.pCombinations = pCombinations;
@@ -5798,6 +6399,7 @@ VkResult WINAPI vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsN
 VkResult WINAPI vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo, VkSurfaceCapabilities2KHR *pSurfaceCapabilities)
 {
     struct vkGetPhysicalDeviceSurfaceCapabilities2KHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, pSurfaceInfo, pSurfaceCapabilities);
     params.physicalDevice = physicalDevice;
     params.pSurfaceInfo = pSurfaceInfo;
     params.pSurfaceCapabilities = pSurfaceCapabilities;
@@ -5808,6 +6410,7 @@ VkResult WINAPI vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice phys
 VkResult WINAPI vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR *pSurfaceCapabilities)
 {
     struct vkGetPhysicalDeviceSurfaceCapabilitiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, pSurfaceCapabilities);
     params.physicalDevice = physicalDevice;
     params.surface = surface;
     params.pSurfaceCapabilities = pSurfaceCapabilities;
@@ -5818,6 +6421,7 @@ VkResult WINAPI vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physi
 VkResult WINAPI vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo, uint32_t *pSurfaceFormatCount, VkSurfaceFormat2KHR *pSurfaceFormats)
 {
     struct vkGetPhysicalDeviceSurfaceFormats2KHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, pSurfaceInfo, pSurfaceFormatCount, pSurfaceFormats);
     params.physicalDevice = physicalDevice;
     params.pSurfaceInfo = pSurfaceInfo;
     params.pSurfaceFormatCount = pSurfaceFormatCount;
@@ -5829,6 +6433,7 @@ VkResult WINAPI vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalD
 VkResult WINAPI vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t *pSurfaceFormatCount, VkSurfaceFormatKHR *pSurfaceFormats)
 {
     struct vkGetPhysicalDeviceSurfaceFormatsKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, pSurfaceFormatCount, pSurfaceFormats);
     params.physicalDevice = physicalDevice;
     params.surface = surface;
     params.pSurfaceFormatCount = pSurfaceFormatCount;
@@ -5840,6 +6445,7 @@ VkResult WINAPI vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDe
 VkResult WINAPI vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t *pPresentModeCount, VkPresentModeKHR *pPresentModes)
 {
     struct vkGetPhysicalDeviceSurfacePresentModesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, pPresentModeCount, pPresentModes);
     params.physicalDevice = physicalDevice;
     params.surface = surface;
     params.pPresentModeCount = pPresentModeCount;
@@ -5851,6 +6457,7 @@ VkResult WINAPI vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physi
 VkResult WINAPI vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, VkSurfaceKHR surface, VkBool32 *pSupported)
 {
     struct vkGetPhysicalDeviceSurfaceSupportKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, queueFamilyIndex, surface, pSupported);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     params.surface = surface;
@@ -5862,6 +6469,7 @@ VkResult WINAPI vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDe
 VkResult WINAPI vkGetPhysicalDeviceToolProperties(VkPhysicalDevice physicalDevice, uint32_t *pToolCount, VkPhysicalDeviceToolProperties *pToolProperties)
 {
     struct vkGetPhysicalDeviceToolProperties_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceToolProperties(physicalDevice, pToolCount, pToolProperties);
     params.physicalDevice = physicalDevice;
     params.pToolCount = pToolCount;
     params.pToolProperties = pToolProperties;
@@ -5872,6 +6480,7 @@ VkResult WINAPI vkGetPhysicalDeviceToolProperties(VkPhysicalDevice physicalDevic
 VkResult WINAPI vkGetPhysicalDeviceToolPropertiesEXT(VkPhysicalDevice physicalDevice, uint32_t *pToolCount, VkPhysicalDeviceToolProperties *pToolProperties)
 {
     struct vkGetPhysicalDeviceToolPropertiesEXT_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceToolPropertiesEXT(physicalDevice, pToolCount, pToolProperties);
     params.physicalDevice = physicalDevice;
     params.pToolCount = pToolCount;
     params.pToolProperties = pToolProperties;
@@ -5882,6 +6491,7 @@ VkResult WINAPI vkGetPhysicalDeviceToolPropertiesEXT(VkPhysicalDevice physicalDe
 VkResult WINAPI vkGetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice, const VkVideoProfileInfoKHR *pVideoProfile, VkVideoCapabilitiesKHR *pCapabilities)
 {
     struct vkGetPhysicalDeviceVideoCapabilitiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceVideoCapabilitiesKHR(physicalDevice, pVideoProfile, pCapabilities);
     params.physicalDevice = physicalDevice;
     params.pVideoProfile = pVideoProfile;
     params.pCapabilities = pCapabilities;
@@ -5892,6 +6502,7 @@ VkResult WINAPI vkGetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physica
 VkResult WINAPI vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR *pQualityLevelInfo, VkVideoEncodeQualityLevelPropertiesKHR *pQualityLevelProperties)
 {
     struct vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR(physicalDevice, pQualityLevelInfo, pQualityLevelProperties);
     params.physicalDevice = physicalDevice;
     params.pQualityLevelInfo = pQualityLevelInfo;
     params.pQualityLevelProperties = pQualityLevelProperties;
@@ -5902,6 +6513,7 @@ VkResult WINAPI vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR(VkPhysic
 VkResult WINAPI vkGetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceVideoFormatInfoKHR *pVideoFormatInfo, uint32_t *pVideoFormatPropertyCount, VkVideoFormatPropertiesKHR *pVideoFormatProperties)
 {
     struct vkGetPhysicalDeviceVideoFormatPropertiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceVideoFormatPropertiesKHR(physicalDevice, pVideoFormatInfo, pVideoFormatPropertyCount, pVideoFormatProperties);
     params.physicalDevice = physicalDevice;
     params.pVideoFormatInfo = pVideoFormatInfo;
     params.pVideoFormatPropertyCount = pVideoFormatPropertyCount;
@@ -5913,6 +6525,7 @@ VkResult WINAPI vkGetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice phy
 VkBool32 WINAPI vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex)
 {
     struct vkGetPhysicalDeviceWin32PresentationSupportKHR_params params;
+    if (gl_vk_active) return gl_vkGetPhysicalDeviceWin32PresentationSupportKHR(physicalDevice, queueFamilyIndex);
     params.physicalDevice = physicalDevice;
     params.queueFamilyIndex = queueFamilyIndex;
     UNIX_CALL_CHECKED(vkGetPhysicalDeviceWin32PresentationSupportKHR, &params);
@@ -5922,6 +6535,7 @@ VkBool32 WINAPI vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice 
 VkResult WINAPI vkGetPipelineBinaryDataKHR(VkDevice device, const VkPipelineBinaryDataInfoKHR *pInfo, VkPipelineBinaryKeyKHR *pPipelineBinaryKey, size_t *pPipelineBinaryDataSize, void *pPipelineBinaryData)
 {
     struct vkGetPipelineBinaryDataKHR_params params;
+    if (gl_vk_active) return gl_vkGetPipelineBinaryDataKHR(device, pInfo, pPipelineBinaryKey, pPipelineBinaryDataSize, pPipelineBinaryData);
     params.device = device;
     params.pInfo = pInfo;
     params.pPipelineBinaryKey = pPipelineBinaryKey;
@@ -5934,6 +6548,7 @@ VkResult WINAPI vkGetPipelineBinaryDataKHR(VkDevice device, const VkPipelineBina
 VkResult WINAPI vkGetPipelineCacheData(VkDevice device, VkPipelineCache pipelineCache, size_t *pDataSize, void *pData)
 {
     struct vkGetPipelineCacheData_params params;
+    if (gl_vk_active) return gl_vkGetPipelineCacheData(device, pipelineCache, pDataSize, pData);
     params.device = device;
     params.pipelineCache = pipelineCache;
     params.pDataSize = pDataSize;
@@ -5945,6 +6560,7 @@ VkResult WINAPI vkGetPipelineCacheData(VkDevice device, VkPipelineCache pipeline
 VkResult WINAPI vkGetPipelineExecutableInternalRepresentationsKHR(VkDevice device, const VkPipelineExecutableInfoKHR *pExecutableInfo, uint32_t *pInternalRepresentationCount, VkPipelineExecutableInternalRepresentationKHR *pInternalRepresentations)
 {
     struct vkGetPipelineExecutableInternalRepresentationsKHR_params params;
+    if (gl_vk_active) return gl_vkGetPipelineExecutableInternalRepresentationsKHR(device, pExecutableInfo, pInternalRepresentationCount, pInternalRepresentations);
     params.device = device;
     params.pExecutableInfo = pExecutableInfo;
     params.pInternalRepresentationCount = pInternalRepresentationCount;
@@ -5956,6 +6572,7 @@ VkResult WINAPI vkGetPipelineExecutableInternalRepresentationsKHR(VkDevice devic
 VkResult WINAPI vkGetPipelineExecutablePropertiesKHR(VkDevice device, const VkPipelineInfoKHR *pPipelineInfo, uint32_t *pExecutableCount, VkPipelineExecutablePropertiesKHR *pProperties)
 {
     struct vkGetPipelineExecutablePropertiesKHR_params params;
+    if (gl_vk_active) return gl_vkGetPipelineExecutablePropertiesKHR(device, pPipelineInfo, pExecutableCount, pProperties);
     params.device = device;
     params.pPipelineInfo = pPipelineInfo;
     params.pExecutableCount = pExecutableCount;
@@ -5967,6 +6584,7 @@ VkResult WINAPI vkGetPipelineExecutablePropertiesKHR(VkDevice device, const VkPi
 VkResult WINAPI vkGetPipelineExecutableStatisticsKHR(VkDevice device, const VkPipelineExecutableInfoKHR *pExecutableInfo, uint32_t *pStatisticCount, VkPipelineExecutableStatisticKHR *pStatistics)
 {
     struct vkGetPipelineExecutableStatisticsKHR_params params;
+    if (gl_vk_active) return gl_vkGetPipelineExecutableStatisticsKHR(device, pExecutableInfo, pStatisticCount, pStatistics);
     params.device = device;
     params.pExecutableInfo = pExecutableInfo;
     params.pStatisticCount = pStatisticCount;
@@ -5978,6 +6596,7 @@ VkResult WINAPI vkGetPipelineExecutableStatisticsKHR(VkDevice device, const VkPi
 VkDeviceAddress WINAPI vkGetPipelineIndirectDeviceAddressNV(VkDevice device, const VkPipelineIndirectDeviceAddressInfoNV *pInfo)
 {
     struct vkGetPipelineIndirectDeviceAddressNV_params params;
+    if (gl_vk_active) return gl_vkGetPipelineIndirectDeviceAddressNV(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkGetPipelineIndirectDeviceAddressNV, &params);
@@ -5987,6 +6606,7 @@ VkDeviceAddress WINAPI vkGetPipelineIndirectDeviceAddressNV(VkDevice device, con
 void WINAPI vkGetPipelineIndirectMemoryRequirementsNV(VkDevice device, const VkComputePipelineCreateInfo *pCreateInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetPipelineIndirectMemoryRequirementsNV_params params;
+    if (gl_vk_active) { gl_vkGetPipelineIndirectMemoryRequirementsNV(device, pCreateInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -5996,6 +6616,7 @@ void WINAPI vkGetPipelineIndirectMemoryRequirementsNV(VkDevice device, const VkC
 VkResult WINAPI vkGetPipelineKeyKHR(VkDevice device, const VkPipelineCreateInfoKHR *pPipelineCreateInfo, VkPipelineBinaryKeyKHR *pPipelineKey)
 {
     struct vkGetPipelineKeyKHR_params params;
+    if (gl_vk_active) return gl_vkGetPipelineKeyKHR(device, pPipelineCreateInfo, pPipelineKey);
     params.device = device;
     params.pPipelineCreateInfo = pPipelineCreateInfo;
     params.pPipelineKey = pPipelineKey;
@@ -6006,6 +6627,7 @@ VkResult WINAPI vkGetPipelineKeyKHR(VkDevice device, const VkPipelineCreateInfoK
 VkResult WINAPI vkGetPipelinePropertiesEXT(VkDevice device, const VkPipelineInfoKHR *pPipelineInfo, VkBaseOutStructure *pPipelineProperties)
 {
     struct vkGetPipelinePropertiesEXT_params params;
+    if (gl_vk_active) return gl_vkGetPipelinePropertiesEXT(device, pPipelineInfo, pPipelineProperties);
     params.device = device;
     params.pPipelineInfo = pPipelineInfo;
     params.pPipelineProperties = pPipelineProperties;
@@ -6016,6 +6638,7 @@ VkResult WINAPI vkGetPipelinePropertiesEXT(VkDevice device, const VkPipelineInfo
 void WINAPI vkGetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t *pData)
 {
     struct vkGetPrivateData_params params;
+    if (gl_vk_active) { gl_vkGetPrivateData(device, objectType, objectHandle, privateDataSlot, pData); return; }
     params.device = device;
     params.objectType = objectType;
     params.objectHandle = objectHandle;
@@ -6027,6 +6650,7 @@ void WINAPI vkGetPrivateData(VkDevice device, VkObjectType objectType, uint64_t 
 void WINAPI vkGetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t *pData)
 {
     struct vkGetPrivateDataEXT_params params;
+    if (gl_vk_active) { gl_vkGetPrivateDataEXT(device, objectType, objectHandle, privateDataSlot, pData); return; }
     params.device = device;
     params.objectType = objectType;
     params.objectHandle = objectHandle;
@@ -6038,6 +6662,7 @@ void WINAPI vkGetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64
 VkResult WINAPI vkGetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount, size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags)
 {
     struct vkGetQueryPoolResults_params params;
+    if (gl_vk_active) return gl_vkGetQueryPoolResults(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
     params.device = device;
     params.queryPool = queryPool;
     params.firstQuery = firstQuery;
@@ -6053,6 +6678,7 @@ VkResult WINAPI vkGetQueryPoolResults(VkDevice device, VkQueryPool queryPool, ui
 void WINAPI vkGetQueueCheckpointData2NV(VkQueue queue, uint32_t *pCheckpointDataCount, VkCheckpointData2NV *pCheckpointData)
 {
     struct vkGetQueueCheckpointData2NV_params params;
+    if (gl_vk_active) { gl_vkGetQueueCheckpointData2NV(queue, pCheckpointDataCount, pCheckpointData); return; }
     params.queue = queue;
     params.pCheckpointDataCount = pCheckpointDataCount;
     params.pCheckpointData = pCheckpointData;
@@ -6062,6 +6688,7 @@ void WINAPI vkGetQueueCheckpointData2NV(VkQueue queue, uint32_t *pCheckpointData
 void WINAPI vkGetQueueCheckpointDataNV(VkQueue queue, uint32_t *pCheckpointDataCount, VkCheckpointDataNV *pCheckpointData)
 {
     struct vkGetQueueCheckpointDataNV_params params;
+    if (gl_vk_active) { gl_vkGetQueueCheckpointDataNV(queue, pCheckpointDataCount, pCheckpointData); return; }
     params.queue = queue;
     params.pCheckpointDataCount = pCheckpointDataCount;
     params.pCheckpointData = pCheckpointData;
@@ -6071,6 +6698,7 @@ void WINAPI vkGetQueueCheckpointDataNV(VkQueue queue, uint32_t *pCheckpointDataC
 VkResult WINAPI vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(VkDevice device, VkPipeline pipeline, uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void *pData)
 {
     struct vkGetRayTracingCaptureReplayShaderGroupHandlesKHR_params params;
+    if (gl_vk_active) return gl_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(device, pipeline, firstGroup, groupCount, dataSize, pData);
     params.device = device;
     params.pipeline = pipeline;
     params.firstGroup = firstGroup;
@@ -6084,6 +6712,7 @@ VkResult WINAPI vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(VkDevice devic
 VkResult WINAPI vkGetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline pipeline, uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void *pData)
 {
     struct vkGetRayTracingShaderGroupHandlesKHR_params params;
+    if (gl_vk_active) return gl_vkGetRayTracingShaderGroupHandlesKHR(device, pipeline, firstGroup, groupCount, dataSize, pData);
     params.device = device;
     params.pipeline = pipeline;
     params.firstGroup = firstGroup;
@@ -6097,6 +6726,7 @@ VkResult WINAPI vkGetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline
 VkResult WINAPI vkGetRayTracingShaderGroupHandlesNV(VkDevice device, VkPipeline pipeline, uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void *pData)
 {
     struct vkGetRayTracingShaderGroupHandlesNV_params params;
+    if (gl_vk_active) return gl_vkGetRayTracingShaderGroupHandlesNV(device, pipeline, firstGroup, groupCount, dataSize, pData);
     params.device = device;
     params.pipeline = pipeline;
     params.firstGroup = firstGroup;
@@ -6110,6 +6740,7 @@ VkResult WINAPI vkGetRayTracingShaderGroupHandlesNV(VkDevice device, VkPipeline 
 VkDeviceSize WINAPI vkGetRayTracingShaderGroupStackSizeKHR(VkDevice device, VkPipeline pipeline, uint32_t group, VkShaderGroupShaderKHR groupShader)
 {
     struct vkGetRayTracingShaderGroupStackSizeKHR_params params;
+    if (gl_vk_active) return gl_vkGetRayTracingShaderGroupStackSizeKHR(device, pipeline, group, groupShader);
     params.device = device;
     params.pipeline = pipeline;
     params.group = group;
@@ -6121,6 +6752,7 @@ VkDeviceSize WINAPI vkGetRayTracingShaderGroupStackSizeKHR(VkDevice device, VkPi
 void WINAPI vkGetRenderAreaGranularity(VkDevice device, VkRenderPass renderPass, VkExtent2D *pGranularity)
 {
     struct vkGetRenderAreaGranularity_params params;
+    if (gl_vk_active) { gl_vkGetRenderAreaGranularity(device, renderPass, pGranularity); return; }
     params.device = device;
     params.renderPass = renderPass;
     params.pGranularity = pGranularity;
@@ -6130,6 +6762,7 @@ void WINAPI vkGetRenderAreaGranularity(VkDevice device, VkRenderPass renderPass,
 void WINAPI vkGetRenderingAreaGranularity(VkDevice device, const VkRenderingAreaInfo *pRenderingAreaInfo, VkExtent2D *pGranularity)
 {
     struct vkGetRenderingAreaGranularity_params params;
+    if (gl_vk_active) { gl_vkGetRenderingAreaGranularity(device, pRenderingAreaInfo, pGranularity); return; }
     params.device = device;
     params.pRenderingAreaInfo = pRenderingAreaInfo;
     params.pGranularity = pGranularity;
@@ -6139,6 +6772,7 @@ void WINAPI vkGetRenderingAreaGranularity(VkDevice device, const VkRenderingArea
 void WINAPI vkGetRenderingAreaGranularityKHR(VkDevice device, const VkRenderingAreaInfo *pRenderingAreaInfo, VkExtent2D *pGranularity)
 {
     struct vkGetRenderingAreaGranularityKHR_params params;
+    if (gl_vk_active) { gl_vkGetRenderingAreaGranularityKHR(device, pRenderingAreaInfo, pGranularity); return; }
     params.device = device;
     params.pRenderingAreaInfo = pRenderingAreaInfo;
     params.pGranularity = pGranularity;
@@ -6148,6 +6782,7 @@ void WINAPI vkGetRenderingAreaGranularityKHR(VkDevice device, const VkRenderingA
 VkResult WINAPI vkGetSamplerOpaqueCaptureDescriptorDataEXT(VkDevice device, const VkSamplerCaptureDescriptorDataInfoEXT *pInfo, void *pData)
 {
     struct vkGetSamplerOpaqueCaptureDescriptorDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetSamplerOpaqueCaptureDescriptorDataEXT(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -6158,6 +6793,7 @@ VkResult WINAPI vkGetSamplerOpaqueCaptureDescriptorDataEXT(VkDevice device, cons
 VkResult WINAPI vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t *pValue)
 {
     struct vkGetSemaphoreCounterValue_params params;
+    if (gl_vk_active) return gl_vkGetSemaphoreCounterValue(device, semaphore, pValue);
     params.device = device;
     params.semaphore = semaphore;
     params.pValue = pValue;
@@ -6168,6 +6804,7 @@ VkResult WINAPI vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphor
 VkResult WINAPI vkGetSemaphoreCounterValueKHR(VkDevice device, VkSemaphore semaphore, uint64_t *pValue)
 {
     struct vkGetSemaphoreCounterValueKHR_params params;
+    if (gl_vk_active) return gl_vkGetSemaphoreCounterValueKHR(device, semaphore, pValue);
     params.device = device;
     params.semaphore = semaphore;
     params.pValue = pValue;
@@ -6178,6 +6815,7 @@ VkResult WINAPI vkGetSemaphoreCounterValueKHR(VkDevice device, VkSemaphore semap
 VkResult WINAPI vkGetSemaphoreWin32HandleKHR(VkDevice device, const VkSemaphoreGetWin32HandleInfoKHR *pGetWin32HandleInfo, HANDLE *pHandle)
 {
     struct vkGetSemaphoreWin32HandleKHR_params params;
+    if (gl_vk_active) return gl_vkGetSemaphoreWin32HandleKHR(device, pGetWin32HandleInfo, pHandle);
     params.device = device;
     params.pGetWin32HandleInfo = pGetWin32HandleInfo;
     params.pHandle = pHandle;
@@ -6188,6 +6826,7 @@ VkResult WINAPI vkGetSemaphoreWin32HandleKHR(VkDevice device, const VkSemaphoreG
 VkResult WINAPI vkGetShaderBinaryDataEXT(VkDevice device, VkShaderEXT shader, size_t *pDataSize, void *pData)
 {
     struct vkGetShaderBinaryDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetShaderBinaryDataEXT(device, shader, pDataSize, pData);
     params.device = device;
     params.shader = shader;
     params.pDataSize = pDataSize;
@@ -6199,6 +6838,7 @@ VkResult WINAPI vkGetShaderBinaryDataEXT(VkDevice device, VkShaderEXT shader, si
 VkResult WINAPI vkGetShaderInfoAMD(VkDevice device, VkPipeline pipeline, VkShaderStageFlagBits shaderStage, VkShaderInfoTypeAMD infoType, size_t *pInfoSize, void *pInfo)
 {
     struct vkGetShaderInfoAMD_params params;
+    if (gl_vk_active) return gl_vkGetShaderInfoAMD(device, pipeline, shaderStage, infoType, pInfoSize, pInfo);
     params.device = device;
     params.pipeline = pipeline;
     params.shaderStage = shaderStage;
@@ -6212,6 +6852,7 @@ VkResult WINAPI vkGetShaderInfoAMD(VkDevice device, VkPipeline pipeline, VkShade
 VkResult WINAPI vkGetShaderInstrumentationValuesARM(VkDevice device, VkShaderInstrumentationARM instrumentation, uint32_t *pMetricBlockCount, void *pMetricValues, VkShaderInstrumentationValuesFlagsARM flags)
 {
     struct vkGetShaderInstrumentationValuesARM_params params;
+    if (gl_vk_active) return gl_vkGetShaderInstrumentationValuesARM(device, instrumentation, pMetricBlockCount, pMetricValues, flags);
     params.device = device;
     params.instrumentation = instrumentation;
     params.pMetricBlockCount = pMetricBlockCount;
@@ -6224,6 +6865,7 @@ VkResult WINAPI vkGetShaderInstrumentationValuesARM(VkDevice device, VkShaderIns
 void WINAPI vkGetShaderModuleCreateInfoIdentifierEXT(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo, VkShaderModuleIdentifierEXT *pIdentifier)
 {
     struct vkGetShaderModuleCreateInfoIdentifierEXT_params params;
+    if (gl_vk_active) { gl_vkGetShaderModuleCreateInfoIdentifierEXT(device, pCreateInfo, pIdentifier); return; }
     params.device = device;
     params.pCreateInfo = pCreateInfo;
     params.pIdentifier = pIdentifier;
@@ -6233,6 +6875,7 @@ void WINAPI vkGetShaderModuleCreateInfoIdentifierEXT(VkDevice device, const VkSh
 void WINAPI vkGetShaderModuleIdentifierEXT(VkDevice device, VkShaderModule shaderModule, VkShaderModuleIdentifierEXT *pIdentifier)
 {
     struct vkGetShaderModuleIdentifierEXT_params params;
+    if (gl_vk_active) { gl_vkGetShaderModuleIdentifierEXT(device, shaderModule, pIdentifier); return; }
     params.device = device;
     params.shaderModule = shaderModule;
     params.pIdentifier = pIdentifier;
@@ -6242,6 +6885,7 @@ void WINAPI vkGetShaderModuleIdentifierEXT(VkDevice device, VkShaderModule shade
 void WINAPI vkGetSleepStatusLegacyNV(VkDevice device, VkBool32 *pLowLatencyMode)
 {
     struct vkGetSleepStatusLegacyNV_params params;
+    if (gl_vk_active) { gl_vkGetSleepStatusLegacyNV(device, pLowLatencyMode); return; }
     params.device = device;
     params.pLowLatencyMode = pLowLatencyMode;
     UNIX_CALL_CHECKED(vkGetSleepStatusLegacyNV, &params);
@@ -6250,6 +6894,7 @@ void WINAPI vkGetSleepStatusLegacyNV(VkDevice device, VkBool32 *pLowLatencyMode)
 VkResult WINAPI vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t *pSwapchainImageCount, VkImage *pSwapchainImages)
 {
     struct vkGetSwapchainImagesKHR_params params;
+    if (gl_vk_active) return gl_vkGetSwapchainImagesKHR(device, swapchain, pSwapchainImageCount, pSwapchainImages);
     params.device = device;
     params.swapchain = swapchain;
     params.pSwapchainImageCount = pSwapchainImageCount;
@@ -6261,6 +6906,7 @@ VkResult WINAPI vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchai
 VkResult WINAPI vkGetSwapchainTimeDomainPropertiesEXT(VkDevice device, VkSwapchainKHR swapchain, VkSwapchainTimeDomainPropertiesEXT *pSwapchainTimeDomainProperties, uint64_t *pTimeDomainsCounter)
 {
     struct vkGetSwapchainTimeDomainPropertiesEXT_params params;
+    if (gl_vk_active) return gl_vkGetSwapchainTimeDomainPropertiesEXT(device, swapchain, pSwapchainTimeDomainProperties, pTimeDomainsCounter);
     params.device = device;
     params.swapchain = swapchain;
     params.pSwapchainTimeDomainProperties = pSwapchainTimeDomainProperties;
@@ -6272,6 +6918,7 @@ VkResult WINAPI vkGetSwapchainTimeDomainPropertiesEXT(VkDevice device, VkSwapcha
 VkResult WINAPI vkGetSwapchainTimingPropertiesEXT(VkDevice device, VkSwapchainKHR swapchain, VkSwapchainTimingPropertiesEXT *pSwapchainTimingProperties, uint64_t *pSwapchainTimingPropertiesCounter)
 {
     struct vkGetSwapchainTimingPropertiesEXT_params params;
+    if (gl_vk_active) return gl_vkGetSwapchainTimingPropertiesEXT(device, swapchain, pSwapchainTimingProperties, pSwapchainTimingPropertiesCounter);
     params.device = device;
     params.swapchain = swapchain;
     params.pSwapchainTimingProperties = pSwapchainTimingProperties;
@@ -6283,6 +6930,7 @@ VkResult WINAPI vkGetSwapchainTimingPropertiesEXT(VkDevice device, VkSwapchainKH
 void WINAPI vkGetTensorMemoryRequirementsARM(VkDevice device, const VkTensorMemoryRequirementsInfoARM *pInfo, VkMemoryRequirements2 *pMemoryRequirements)
 {
     struct vkGetTensorMemoryRequirementsARM_params params;
+    if (gl_vk_active) { gl_vkGetTensorMemoryRequirementsARM(device, pInfo, pMemoryRequirements); return; }
     params.device = device;
     params.pInfo = pInfo;
     params.pMemoryRequirements = pMemoryRequirements;
@@ -6292,6 +6940,7 @@ void WINAPI vkGetTensorMemoryRequirementsARM(VkDevice device, const VkTensorMemo
 VkResult WINAPI vkGetTensorOpaqueCaptureDataARM(VkDevice device, uint32_t tensorCount, const VkTensorARM *pTensors, VkHostAddressRangeEXT *pDatas)
 {
     struct vkGetTensorOpaqueCaptureDataARM_params params;
+    if (gl_vk_active) return gl_vkGetTensorOpaqueCaptureDataARM(device, tensorCount, pTensors, pDatas);
     params.device = device;
     params.tensorCount = tensorCount;
     params.pTensors = pTensors;
@@ -6303,6 +6952,7 @@ VkResult WINAPI vkGetTensorOpaqueCaptureDataARM(VkDevice device, uint32_t tensor
 VkResult WINAPI vkGetTensorOpaqueCaptureDescriptorDataARM(VkDevice device, const VkTensorCaptureDescriptorDataInfoARM *pInfo, void *pData)
 {
     struct vkGetTensorOpaqueCaptureDescriptorDataARM_params params;
+    if (gl_vk_active) return gl_vkGetTensorOpaqueCaptureDescriptorDataARM(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -6313,6 +6963,7 @@ VkResult WINAPI vkGetTensorOpaqueCaptureDescriptorDataARM(VkDevice device, const
 VkResult WINAPI vkGetTensorViewOpaqueCaptureDescriptorDataARM(VkDevice device, const VkTensorViewCaptureDescriptorDataInfoARM *pInfo, void *pData)
 {
     struct vkGetTensorViewOpaqueCaptureDescriptorDataARM_params params;
+    if (gl_vk_active) return gl_vkGetTensorViewOpaqueCaptureDescriptorDataARM(device, pInfo, pData);
     params.device = device;
     params.pInfo = pInfo;
     params.pData = pData;
@@ -6323,6 +6974,7 @@ VkResult WINAPI vkGetTensorViewOpaqueCaptureDescriptorDataARM(VkDevice device, c
 VkResult WINAPI vkGetValidationCacheDataEXT(VkDevice device, VkValidationCacheEXT validationCache, size_t *pDataSize, void *pData)
 {
     struct vkGetValidationCacheDataEXT_params params;
+    if (gl_vk_active) return gl_vkGetValidationCacheDataEXT(device, validationCache, pDataSize, pData);
     params.device = device;
     params.validationCache = validationCache;
     params.pDataSize = pDataSize;
@@ -6334,6 +6986,7 @@ VkResult WINAPI vkGetValidationCacheDataEXT(VkDevice device, VkValidationCacheEX
 VkResult WINAPI vkGetVideoSessionMemoryRequirementsKHR(VkDevice device, VkVideoSessionKHR videoSession, uint32_t *pMemoryRequirementsCount, VkVideoSessionMemoryRequirementsKHR *pMemoryRequirements)
 {
     struct vkGetVideoSessionMemoryRequirementsKHR_params params;
+    if (gl_vk_active) return gl_vkGetVideoSessionMemoryRequirementsKHR(device, videoSession, pMemoryRequirementsCount, pMemoryRequirements);
     params.device = device;
     params.videoSession = videoSession;
     params.pMemoryRequirementsCount = pMemoryRequirementsCount;
@@ -6345,6 +6998,7 @@ VkResult WINAPI vkGetVideoSessionMemoryRequirementsKHR(VkDevice device, VkVideoS
 VkResult WINAPI vkImportFenceWin32HandleKHR(VkDevice device, const VkImportFenceWin32HandleInfoKHR *pImportFenceWin32HandleInfo)
 {
     struct vkImportFenceWin32HandleKHR_params params;
+    if (gl_vk_active) return gl_vkImportFenceWin32HandleKHR(device, pImportFenceWin32HandleInfo);
     params.device = device;
     params.pImportFenceWin32HandleInfo = pImportFenceWin32HandleInfo;
     UNIX_CALL_CHECKED(vkImportFenceWin32HandleKHR, &params);
@@ -6354,6 +7008,7 @@ VkResult WINAPI vkImportFenceWin32HandleKHR(VkDevice device, const VkImportFence
 VkResult WINAPI vkImportSemaphoreWin32HandleKHR(VkDevice device, const VkImportSemaphoreWin32HandleInfoKHR *pImportSemaphoreWin32HandleInfo)
 {
     struct vkImportSemaphoreWin32HandleKHR_params params;
+    if (gl_vk_active) return gl_vkImportSemaphoreWin32HandleKHR(device, pImportSemaphoreWin32HandleInfo);
     params.device = device;
     params.pImportSemaphoreWin32HandleInfo = pImportSemaphoreWin32HandleInfo;
     UNIX_CALL_CHECKED(vkImportSemaphoreWin32HandleKHR, &params);
@@ -6363,6 +7018,7 @@ VkResult WINAPI vkImportSemaphoreWin32HandleKHR(VkDevice device, const VkImportS
 VkResult WINAPI vkInitializePerformanceApiINTEL(VkDevice device, const VkInitializePerformanceApiInfoINTEL *pInitializeInfo)
 {
     struct vkInitializePerformanceApiINTEL_params params;
+    if (gl_vk_active) return gl_vkInitializePerformanceApiINTEL(device, pInitializeInfo);
     params.device = device;
     params.pInitializeInfo = pInitializeInfo;
     UNIX_CALL_CHECKED(vkInitializePerformanceApiINTEL, &params);
@@ -6372,6 +7028,7 @@ VkResult WINAPI vkInitializePerformanceApiINTEL(VkDevice device, const VkInitial
 VkResult WINAPI vkInvalidateMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange *pMemoryRanges)
 {
     struct vkInvalidateMappedMemoryRanges_params params;
+    if (gl_vk_active) return gl_vkInvalidateMappedMemoryRanges(device, memoryRangeCount, pMemoryRanges);
     params.device = device;
     params.memoryRangeCount = memoryRangeCount;
     params.pMemoryRanges = pMemoryRanges;
@@ -6382,6 +7039,7 @@ VkResult WINAPI vkInvalidateMappedMemoryRanges(VkDevice device, uint32_t memoryR
 void WINAPI vkLatencySleepLegacyNV(VkDevice device, VkSemaphore signalSemaphore, uint64_t value)
 {
     struct vkLatencySleepLegacyNV_params params;
+    if (gl_vk_active) { gl_vkLatencySleepLegacyNV(device, signalSemaphore, value); return; }
     params.device = device;
     params.signalSemaphore = signalSemaphore;
     params.value = value;
@@ -6391,6 +7049,7 @@ void WINAPI vkLatencySleepLegacyNV(VkDevice device, VkSemaphore signalSemaphore,
 VkResult WINAPI vkLatencySleepNV(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepInfoNV *pSleepInfo)
 {
     struct vkLatencySleepNV_params params;
+    if (gl_vk_active) return gl_vkLatencySleepNV(device, swapchain, pSleepInfo);
     params.device = device;
     params.swapchain = swapchain;
     params.pSleepInfo = pSleepInfo;
@@ -6401,6 +7060,7 @@ VkResult WINAPI vkLatencySleepNV(VkDevice device, VkSwapchainKHR swapchain, cons
 VkResult WINAPI vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **ppData)
 {
     struct vkMapMemory_params params;
+    if (gl_vk_active) return gl_vkMapMemory(device, memory, offset, size, flags, ppData);
     params.device = device;
     params.memory = memory;
     params.offset = offset;
@@ -6414,6 +7074,7 @@ VkResult WINAPI vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize
 VkResult WINAPI vkMapMemory2(VkDevice device, const VkMemoryMapInfo *pMemoryMapInfo, void **ppData)
 {
     struct vkMapMemory2_params params;
+    if (gl_vk_active) return gl_vkMapMemory2(device, pMemoryMapInfo, ppData);
     params.device = device;
     params.pMemoryMapInfo = pMemoryMapInfo;
     params.ppData = ppData;
@@ -6424,6 +7085,7 @@ VkResult WINAPI vkMapMemory2(VkDevice device, const VkMemoryMapInfo *pMemoryMapI
 VkResult WINAPI vkMapMemory2KHR(VkDevice device, const VkMemoryMapInfo *pMemoryMapInfo, void **ppData)
 {
     struct vkMapMemory2KHR_params params;
+    if (gl_vk_active) return gl_vkMapMemory2KHR(device, pMemoryMapInfo, ppData);
     params.device = device;
     params.pMemoryMapInfo = pMemoryMapInfo;
     params.ppData = ppData;
@@ -6434,6 +7096,7 @@ VkResult WINAPI vkMapMemory2KHR(VkDevice device, const VkMemoryMapInfo *pMemoryM
 VkResult WINAPI vkMergePipelineCaches(VkDevice device, VkPipelineCache dstCache, uint32_t srcCacheCount, const VkPipelineCache *pSrcCaches)
 {
     struct vkMergePipelineCaches_params params;
+    if (gl_vk_active) return gl_vkMergePipelineCaches(device, dstCache, srcCacheCount, pSrcCaches);
     params.device = device;
     params.dstCache = dstCache;
     params.srcCacheCount = srcCacheCount;
@@ -6445,6 +7108,7 @@ VkResult WINAPI vkMergePipelineCaches(VkDevice device, VkPipelineCache dstCache,
 VkResult WINAPI vkMergeValidationCachesEXT(VkDevice device, VkValidationCacheEXT dstCache, uint32_t srcCacheCount, const VkValidationCacheEXT *pSrcCaches)
 {
     struct vkMergeValidationCachesEXT_params params;
+    if (gl_vk_active) return gl_vkMergeValidationCachesEXT(device, dstCache, srcCacheCount, pSrcCaches);
     params.device = device;
     params.dstCache = dstCache;
     params.srcCacheCount = srcCacheCount;
@@ -6456,6 +7120,7 @@ VkResult WINAPI vkMergeValidationCachesEXT(VkDevice device, VkValidationCacheEXT
 void WINAPI vkQueueBeginDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT *pLabelInfo)
 {
     struct vkQueueBeginDebugUtilsLabelEXT_params params;
+    if (gl_vk_active) { gl_vkQueueBeginDebugUtilsLabelEXT(queue, pLabelInfo); return; }
     params.queue = queue;
     params.pLabelInfo = pLabelInfo;
     UNIX_CALL_CHECKED(vkQueueBeginDebugUtilsLabelEXT, &params);
@@ -6464,6 +7129,7 @@ void WINAPI vkQueueBeginDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabe
 VkResult WINAPI vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo *pBindInfo, VkFence fence)
 {
     struct vkQueueBindSparse_params params;
+    if (gl_vk_active) return gl_vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
     params.queue = queue;
     params.bindInfoCount = bindInfoCount;
     params.pBindInfo = pBindInfo;
@@ -6475,6 +7141,7 @@ VkResult WINAPI vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount, const V
 void WINAPI vkQueueEndDebugUtilsLabelEXT(VkQueue queue)
 {
     struct vkQueueEndDebugUtilsLabelEXT_params params;
+    if (gl_vk_active) { gl_vkQueueEndDebugUtilsLabelEXT(queue); return; }
     params.queue = queue;
     UNIX_CALL_CHECKED(vkQueueEndDebugUtilsLabelEXT, &params);
 }
@@ -6482,6 +7149,7 @@ void WINAPI vkQueueEndDebugUtilsLabelEXT(VkQueue queue)
 void WINAPI vkQueueInsertDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLabelEXT *pLabelInfo)
 {
     struct vkQueueInsertDebugUtilsLabelEXT_params params;
+    if (gl_vk_active) { gl_vkQueueInsertDebugUtilsLabelEXT(queue, pLabelInfo); return; }
     params.queue = queue;
     params.pLabelInfo = pLabelInfo;
     UNIX_CALL_CHECKED(vkQueueInsertDebugUtilsLabelEXT, &params);
@@ -6490,6 +7158,7 @@ void WINAPI vkQueueInsertDebugUtilsLabelEXT(VkQueue queue, const VkDebugUtilsLab
 void WINAPI vkQueueNotifyOutOfBandLegacyNV(VkQueue queue, uint32_t queueType)
 {
     struct vkQueueNotifyOutOfBandLegacyNV_params params;
+    if (gl_vk_active) { gl_vkQueueNotifyOutOfBandLegacyNV(queue, queueType); return; }
     params.queue = queue;
     params.queueType = queueType;
     UNIX_CALL_CHECKED(vkQueueNotifyOutOfBandLegacyNV, &params);
@@ -6498,6 +7167,7 @@ void WINAPI vkQueueNotifyOutOfBandLegacyNV(VkQueue queue, uint32_t queueType)
 void WINAPI vkQueueNotifyOutOfBandNV(VkQueue queue, const VkOutOfBandQueueTypeInfoNV *pQueueTypeInfo)
 {
     struct vkQueueNotifyOutOfBandNV_params params;
+    if (gl_vk_active) { gl_vkQueueNotifyOutOfBandNV(queue, pQueueTypeInfo); return; }
     params.queue = queue;
     params.pQueueTypeInfo = pQueueTypeInfo;
     UNIX_CALL_CHECKED(vkQueueNotifyOutOfBandNV, &params);
@@ -6506,6 +7176,7 @@ void WINAPI vkQueueNotifyOutOfBandNV(VkQueue queue, const VkOutOfBandQueueTypeIn
 VkResult WINAPI vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
     struct vkQueuePresentKHR_params params;
+    if (gl_vk_active) return gl_vkQueuePresentKHR(queue, pPresentInfo);
     params.queue = queue;
     params.pPresentInfo = pPresentInfo;
     UNIX_CALL_CHECKED(vkQueuePresentKHR, &params);
@@ -6515,6 +7186,7 @@ VkResult WINAPI vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresen
 VkResult WINAPI vkQueueSetPerfHintQCOM(VkQueue queue, const VkPerfHintInfoQCOM *pPerfHintInfo)
 {
     struct vkQueueSetPerfHintQCOM_params params;
+    if (gl_vk_active) return gl_vkQueueSetPerfHintQCOM(queue, pPerfHintInfo);
     params.queue = queue;
     params.pPerfHintInfo = pPerfHintInfo;
     UNIX_CALL_CHECKED(vkQueueSetPerfHintQCOM, &params);
@@ -6524,6 +7196,7 @@ VkResult WINAPI vkQueueSetPerfHintQCOM(VkQueue queue, const VkPerfHintInfoQCOM *
 VkResult WINAPI vkQueueSetPerformanceConfigurationINTEL(VkQueue queue, VkPerformanceConfigurationINTEL configuration)
 {
     struct vkQueueSetPerformanceConfigurationINTEL_params params;
+    if (gl_vk_active) return gl_vkQueueSetPerformanceConfigurationINTEL(queue, configuration);
     params.queue = queue;
     params.configuration = configuration;
     UNIX_CALL_CHECKED(vkQueueSetPerformanceConfigurationINTEL, &params);
@@ -6533,6 +7206,7 @@ VkResult WINAPI vkQueueSetPerformanceConfigurationINTEL(VkQueue queue, VkPerform
 VkResult WINAPI vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
 {
     struct vkQueueSubmit_params params;
+    if (gl_vk_active) return gl_vkQueueSubmit(queue, submitCount, pSubmits, fence);
     params.queue = queue;
     params.submitCount = submitCount;
     params.pSubmits = pSubmits;
@@ -6544,6 +7218,7 @@ VkResult WINAPI vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmi
 VkResult WINAPI vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
 {
     struct vkQueueSubmit2_params params;
+    if (gl_vk_active) return gl_vkQueueSubmit2(queue, submitCount, pSubmits, fence);
     params.queue = queue;
     params.submitCount = submitCount;
     params.pSubmits = pSubmits;
@@ -6555,6 +7230,7 @@ VkResult WINAPI vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubm
 VkResult WINAPI vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
 {
     struct vkQueueSubmit2KHR_params params;
+    if (gl_vk_active) return gl_vkQueueSubmit2KHR(queue, submitCount, pSubmits, fence);
     params.queue = queue;
     params.submitCount = submitCount;
     params.pSubmits = pSubmits;
@@ -6566,6 +7242,7 @@ VkResult WINAPI vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkS
 VkResult WINAPI vkQueueWaitIdle(VkQueue queue)
 {
     struct vkQueueWaitIdle_params params;
+    if (gl_vk_active) return gl_vkQueueWaitIdle(queue);
     params.queue = queue;
     UNIX_CALL_CHECKED(vkQueueWaitIdle, &params);
     return params.result;
@@ -6574,6 +7251,7 @@ VkResult WINAPI vkQueueWaitIdle(VkQueue queue)
 VkResult WINAPI vkRegisterCustomBorderColorEXT(VkDevice device, const VkSamplerCustomBorderColorCreateInfoEXT *pBorderColor, VkBool32 requestIndex, uint32_t *pIndex)
 {
     struct vkRegisterCustomBorderColorEXT_params params;
+    if (gl_vk_active) return gl_vkRegisterCustomBorderColorEXT(device, pBorderColor, requestIndex, pIndex);
     params.device = device;
     params.pBorderColor = pBorderColor;
     params.requestIndex = requestIndex;
@@ -6585,6 +7263,7 @@ VkResult WINAPI vkRegisterCustomBorderColorEXT(VkDevice device, const VkSamplerC
 VkResult WINAPI vkReleaseCapturedPipelineDataKHR(VkDevice device, const VkReleaseCapturedPipelineDataInfoKHR *pInfo, const VkAllocationCallbacks *pAllocator)
 {
     struct vkReleaseCapturedPipelineDataKHR_params params;
+    if (gl_vk_active) return gl_vkReleaseCapturedPipelineDataKHR(device, pInfo, pAllocator);
     params.device = device;
     params.pInfo = pInfo;
     params.pAllocator = pAllocator;
@@ -6595,6 +7274,7 @@ VkResult WINAPI vkReleaseCapturedPipelineDataKHR(VkDevice device, const VkReleas
 VkResult WINAPI vkReleasePerformanceConfigurationINTEL(VkDevice device, VkPerformanceConfigurationINTEL configuration)
 {
     struct vkReleasePerformanceConfigurationINTEL_params params;
+    if (gl_vk_active) return gl_vkReleasePerformanceConfigurationINTEL(device, configuration);
     params.device = device;
     params.configuration = configuration;
     UNIX_CALL_CHECKED(vkReleasePerformanceConfigurationINTEL, &params);
@@ -6604,6 +7284,7 @@ VkResult WINAPI vkReleasePerformanceConfigurationINTEL(VkDevice device, VkPerfor
 void WINAPI vkReleaseProfilingLockKHR(VkDevice device)
 {
     struct vkReleaseProfilingLockKHR_params params;
+    if (gl_vk_active) { gl_vkReleaseProfilingLockKHR(device); return; }
     params.device = device;
     UNIX_CALL_CHECKED(vkReleaseProfilingLockKHR, &params);
 }
@@ -6611,6 +7292,7 @@ void WINAPI vkReleaseProfilingLockKHR(VkDevice device)
 VkResult WINAPI vkReleaseSwapchainImagesEXT(VkDevice device, const VkReleaseSwapchainImagesInfoKHR *pReleaseInfo)
 {
     struct vkReleaseSwapchainImagesEXT_params params;
+    if (gl_vk_active) return gl_vkReleaseSwapchainImagesEXT(device, pReleaseInfo);
     params.device = device;
     params.pReleaseInfo = pReleaseInfo;
     UNIX_CALL_CHECKED(vkReleaseSwapchainImagesEXT, &params);
@@ -6620,6 +7302,7 @@ VkResult WINAPI vkReleaseSwapchainImagesEXT(VkDevice device, const VkReleaseSwap
 VkResult WINAPI vkReleaseSwapchainImagesKHR(VkDevice device, const VkReleaseSwapchainImagesInfoKHR *pReleaseInfo)
 {
     struct vkReleaseSwapchainImagesKHR_params params;
+    if (gl_vk_active) return gl_vkReleaseSwapchainImagesKHR(device, pReleaseInfo);
     params.device = device;
     params.pReleaseInfo = pReleaseInfo;
     UNIX_CALL_CHECKED(vkReleaseSwapchainImagesKHR, &params);
@@ -6629,6 +7312,7 @@ VkResult WINAPI vkReleaseSwapchainImagesKHR(VkDevice device, const VkReleaseSwap
 VkResult WINAPI vkResetCommandBuffer(VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags)
 {
     struct vkResetCommandBuffer_params params;
+    if (gl_vk_active) return gl_vkResetCommandBuffer(commandBuffer, flags);
     params.commandBuffer = commandBuffer;
     params.flags = flags;
     UNIX_CALL_CHECKED(vkResetCommandBuffer, &params);
@@ -6638,6 +7322,7 @@ VkResult WINAPI vkResetCommandBuffer(VkCommandBuffer commandBuffer, VkCommandBuf
 VkResult WINAPI vkResetCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags)
 {
     struct vkResetCommandPool_params params;
+    if (gl_vk_active) return gl_vkResetCommandPool(device, commandPool, flags);
     params.device = device;
     params.commandPool = commandPool;
     params.flags = flags;
@@ -6648,6 +7333,7 @@ VkResult WINAPI vkResetCommandPool(VkDevice device, VkCommandPool commandPool, V
 VkResult WINAPI vkResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags)
 {
     struct vkResetDescriptorPool_params params;
+    if (gl_vk_active) return gl_vkResetDescriptorPool(device, descriptorPool, flags);
     params.device = device;
     params.descriptorPool = descriptorPool;
     params.flags = flags;
@@ -6658,6 +7344,7 @@ VkResult WINAPI vkResetDescriptorPool(VkDevice device, VkDescriptorPool descript
 VkResult WINAPI vkResetEvent(VkDevice device, VkEvent event)
 {
     struct vkResetEvent_params params;
+    if (gl_vk_active) return gl_vkResetEvent(device, event);
     params.device = device;
     params.event = event;
     UNIX_CALL_CHECKED(vkResetEvent, &params);
@@ -6667,6 +7354,7 @@ VkResult WINAPI vkResetEvent(VkDevice device, VkEvent event)
 VkResult WINAPI vkResetFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences)
 {
     struct vkResetFences_params params;
+    if (gl_vk_active) return gl_vkResetFences(device, fenceCount, pFences);
     params.device = device;
     params.fenceCount = fenceCount;
     params.pFences = pFences;
@@ -6677,6 +7365,7 @@ VkResult WINAPI vkResetFences(VkDevice device, uint32_t fenceCount, const VkFenc
 VkResult WINAPI vkResetGpaSessionAMD(VkDevice device, VkGpaSessionAMD gpaSession)
 {
     struct vkResetGpaSessionAMD_params params;
+    if (gl_vk_active) return gl_vkResetGpaSessionAMD(device, gpaSession);
     params.device = device;
     params.gpaSession = gpaSession;
     UNIX_CALL_CHECKED(vkResetGpaSessionAMD, &params);
@@ -6686,6 +7375,7 @@ VkResult WINAPI vkResetGpaSessionAMD(VkDevice device, VkGpaSessionAMD gpaSession
 void WINAPI vkResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount)
 {
     struct vkResetQueryPool_params params;
+    if (gl_vk_active) { gl_vkResetQueryPool(device, queryPool, firstQuery, queryCount); return; }
     params.device = device;
     params.queryPool = queryPool;
     params.firstQuery = firstQuery;
@@ -6696,6 +7386,7 @@ void WINAPI vkResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t fi
 void WINAPI vkResetQueryPoolEXT(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount)
 {
     struct vkResetQueryPoolEXT_params params;
+    if (gl_vk_active) { gl_vkResetQueryPoolEXT(device, queryPool, firstQuery, queryCount); return; }
     params.device = device;
     params.queryPool = queryPool;
     params.firstQuery = firstQuery;
@@ -6706,6 +7397,7 @@ void WINAPI vkResetQueryPoolEXT(VkDevice device, VkQueryPool queryPool, uint32_t
 VkResult WINAPI vkSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
 {
     struct vkSetDebugUtilsObjectNameEXT_params params;
+    if (gl_vk_active) return gl_vkSetDebugUtilsObjectNameEXT(device, pNameInfo);
     params.device = device;
     params.pNameInfo = pNameInfo;
     UNIX_CALL_CHECKED(vkSetDebugUtilsObjectNameEXT, &params);
@@ -6715,6 +7407,7 @@ VkResult WINAPI vkSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtils
 VkResult WINAPI vkSetDebugUtilsObjectTagEXT(VkDevice device, const VkDebugUtilsObjectTagInfoEXT *pTagInfo)
 {
     struct vkSetDebugUtilsObjectTagEXT_params params;
+    if (gl_vk_active) return gl_vkSetDebugUtilsObjectTagEXT(device, pTagInfo);
     params.device = device;
     params.pTagInfo = pTagInfo;
     UNIX_CALL_CHECKED(vkSetDebugUtilsObjectTagEXT, &params);
@@ -6724,6 +7417,7 @@ VkResult WINAPI vkSetDebugUtilsObjectTagEXT(VkDevice device, const VkDebugUtilsO
 void WINAPI vkSetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory, float priority)
 {
     struct vkSetDeviceMemoryPriorityEXT_params params;
+    if (gl_vk_active) { gl_vkSetDeviceMemoryPriorityEXT(device, memory, priority); return; }
     params.device = device;
     params.memory = memory;
     params.priority = priority;
@@ -6733,6 +7427,7 @@ void WINAPI vkSetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
 VkResult WINAPI vkSetEvent(VkDevice device, VkEvent event)
 {
     struct vkSetEvent_params params;
+    if (gl_vk_active) return gl_vkSetEvent(device, event);
     params.device = device;
     params.event = event;
     UNIX_CALL_CHECKED(vkSetEvent, &params);
@@ -6742,6 +7437,7 @@ VkResult WINAPI vkSetEvent(VkDevice device, VkEvent event)
 VkResult WINAPI vkSetGpaDeviceClockModeAMD(VkDevice device, VkGpaDeviceClockModeInfoAMD *pInfo)
 {
     struct vkSetGpaDeviceClockModeAMD_params params;
+    if (gl_vk_active) return gl_vkSetGpaDeviceClockModeAMD(device, pInfo);
     params.device = device;
     params.pInfo = pInfo;
     UNIX_CALL_CHECKED(vkSetGpaDeviceClockModeAMD, &params);
@@ -6751,6 +7447,7 @@ VkResult WINAPI vkSetGpaDeviceClockModeAMD(VkDevice device, VkGpaDeviceClockMode
 void WINAPI vkSetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount, const VkSwapchainKHR *pSwapchains, const VkHdrMetadataEXT *pMetadata)
 {
     struct vkSetHdrMetadataEXT_params params;
+    if (gl_vk_active) { gl_vkSetHdrMetadataEXT(device, swapchainCount, pSwapchains, pMetadata); return; }
     params.device = device;
     params.swapchainCount = swapchainCount;
     params.pSwapchains = pSwapchains;
@@ -6761,6 +7458,7 @@ void WINAPI vkSetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount, const 
 void WINAPI vkSetLatencyMarkerLegacyNV(VkDevice device, uint64_t frameID, uint32_t marker)
 {
     struct vkSetLatencyMarkerLegacyNV_params params;
+    if (gl_vk_active) { gl_vkSetLatencyMarkerLegacyNV(device, frameID, marker); return; }
     params.device = device;
     params.frameID = frameID;
     params.marker = marker;
@@ -6770,6 +7468,7 @@ void WINAPI vkSetLatencyMarkerLegacyNV(VkDevice device, uint64_t frameID, uint32
 void WINAPI vkSetLatencyMarkerNV(VkDevice device, VkSwapchainKHR swapchain, const VkSetLatencyMarkerInfoNV *pLatencyMarkerInfo)
 {
     struct vkSetLatencyMarkerNV_params params;
+    if (gl_vk_active) { gl_vkSetLatencyMarkerNV(device, swapchain, pLatencyMarkerInfo); return; }
     params.device = device;
     params.swapchain = swapchain;
     params.pLatencyMarkerInfo = pLatencyMarkerInfo;
@@ -6779,6 +7478,7 @@ void WINAPI vkSetLatencyMarkerNV(VkDevice device, VkSwapchainKHR swapchain, cons
 void WINAPI vkSetLatencySleepModeLegacyNV(VkDevice device, VkBool32 lowLatencyMode, VkBool32 lowLatencyBoost, uint32_t minimumIntervalUs)
 {
     struct vkSetLatencySleepModeLegacyNV_params params;
+    if (gl_vk_active) { gl_vkSetLatencySleepModeLegacyNV(device, lowLatencyMode, lowLatencyBoost, minimumIntervalUs); return; }
     params.device = device;
     params.lowLatencyMode = lowLatencyMode;
     params.lowLatencyBoost = lowLatencyBoost;
@@ -6789,6 +7489,7 @@ void WINAPI vkSetLatencySleepModeLegacyNV(VkDevice device, VkBool32 lowLatencyMo
 VkResult WINAPI vkSetLatencySleepModeNV(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV *pSleepModeInfo)
 {
     struct vkSetLatencySleepModeNV_params params;
+    if (gl_vk_active) return gl_vkSetLatencySleepModeNV(device, swapchain, pSleepModeInfo);
     params.device = device;
     params.swapchain = swapchain;
     params.pSleepModeInfo = pSleepModeInfo;
@@ -6799,6 +7500,7 @@ VkResult WINAPI vkSetLatencySleepModeNV(VkDevice device, VkSwapchainKHR swapchai
 VkResult WINAPI vkSetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t data)
 {
     struct vkSetPrivateData_params params;
+    if (gl_vk_active) return gl_vkSetPrivateData(device, objectType, objectHandle, privateDataSlot, data);
     params.device = device;
     params.objectType = objectType;
     params.objectHandle = objectHandle;
@@ -6811,6 +7513,7 @@ VkResult WINAPI vkSetPrivateData(VkDevice device, VkObjectType objectType, uint6
 VkResult WINAPI vkSetPrivateDataEXT(VkDevice device, VkObjectType objectType, uint64_t objectHandle, VkPrivateDataSlot privateDataSlot, uint64_t data)
 {
     struct vkSetPrivateDataEXT_params params;
+    if (gl_vk_active) return gl_vkSetPrivateDataEXT(device, objectType, objectHandle, privateDataSlot, data);
     params.device = device;
     params.objectType = objectType;
     params.objectHandle = objectHandle;
@@ -6823,6 +7526,7 @@ VkResult WINAPI vkSetPrivateDataEXT(VkDevice device, VkObjectType objectType, ui
 VkResult WINAPI vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice device, VkSwapchainKHR swapchain, uint32_t size)
 {
     struct vkSetSwapchainPresentTimingQueueSizeEXT_params params;
+    if (gl_vk_active) return gl_vkSetSwapchainPresentTimingQueueSizeEXT(device, swapchain, size);
     params.device = device;
     params.swapchain = swapchain;
     params.size = size;
@@ -6833,6 +7537,7 @@ VkResult WINAPI vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice device, VkSwapc
 void WINAPI vkShutdownLatencyDeviceLegacyNV(VkDevice device)
 {
     struct vkShutdownLatencyDeviceLegacyNV_params params;
+    if (gl_vk_active) { gl_vkShutdownLatencyDeviceLegacyNV(device); return; }
     params.device = device;
     UNIX_CALL_CHECKED(vkShutdownLatencyDeviceLegacyNV, &params);
 }
@@ -6840,6 +7545,7 @@ void WINAPI vkShutdownLatencyDeviceLegacyNV(VkDevice device)
 VkResult WINAPI vkSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
 {
     struct vkSignalSemaphore_params params;
+    if (gl_vk_active) return gl_vkSignalSemaphore(device, pSignalInfo);
     params.device = device;
     params.pSignalInfo = pSignalInfo;
     UNIX_CALL_CHECKED(vkSignalSemaphore, &params);
@@ -6849,6 +7555,7 @@ VkResult WINAPI vkSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *
 VkResult WINAPI vkSignalSemaphoreKHR(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
 {
     struct vkSignalSemaphoreKHR_params params;
+    if (gl_vk_active) return gl_vkSignalSemaphoreKHR(device, pSignalInfo);
     params.device = device;
     params.pSignalInfo = pSignalInfo;
     UNIX_CALL_CHECKED(vkSignalSemaphoreKHR, &params);
@@ -6858,6 +7565,7 @@ VkResult WINAPI vkSignalSemaphoreKHR(VkDevice device, const VkSemaphoreSignalInf
 void WINAPI vkSubmitDebugUtilsMessageEXT(VkInstance instance, VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity, VkDebugUtilsMessageTypeFlagsEXT messageTypes, const VkDebugUtilsMessengerCallbackDataEXT *pCallbackData)
 {
     struct vkSubmitDebugUtilsMessageEXT_params params;
+    if (gl_vk_active) { gl_vkSubmitDebugUtilsMessageEXT(instance, messageSeverity, messageTypes, pCallbackData); return; }
     params.instance = instance;
     params.messageSeverity = messageSeverity;
     params.messageTypes = messageTypes;
@@ -6868,6 +7576,7 @@ void WINAPI vkSubmitDebugUtilsMessageEXT(VkInstance instance, VkDebugUtilsMessag
 VkResult WINAPI vkTransitionImageLayout(VkDevice device, uint32_t transitionCount, const VkHostImageLayoutTransitionInfo *pTransitions)
 {
     struct vkTransitionImageLayout_params params;
+    if (gl_vk_active) return gl_vkTransitionImageLayout(device, transitionCount, pTransitions);
     params.device = device;
     params.transitionCount = transitionCount;
     params.pTransitions = pTransitions;
@@ -6878,6 +7587,7 @@ VkResult WINAPI vkTransitionImageLayout(VkDevice device, uint32_t transitionCoun
 VkResult WINAPI vkTransitionImageLayoutEXT(VkDevice device, uint32_t transitionCount, const VkHostImageLayoutTransitionInfo *pTransitions)
 {
     struct vkTransitionImageLayoutEXT_params params;
+    if (gl_vk_active) return gl_vkTransitionImageLayoutEXT(device, transitionCount, pTransitions);
     params.device = device;
     params.transitionCount = transitionCount;
     params.pTransitions = pTransitions;
@@ -6888,6 +7598,7 @@ VkResult WINAPI vkTransitionImageLayoutEXT(VkDevice device, uint32_t transitionC
 void WINAPI vkTrimCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags)
 {
     struct vkTrimCommandPool_params params;
+    if (gl_vk_active) { gl_vkTrimCommandPool(device, commandPool, flags); return; }
     params.device = device;
     params.commandPool = commandPool;
     params.flags = flags;
@@ -6897,6 +7608,7 @@ void WINAPI vkTrimCommandPool(VkDevice device, VkCommandPool commandPool, VkComm
 void WINAPI vkTrimCommandPoolKHR(VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags)
 {
     struct vkTrimCommandPoolKHR_params params;
+    if (gl_vk_active) { gl_vkTrimCommandPoolKHR(device, commandPool, flags); return; }
     params.device = device;
     params.commandPool = commandPool;
     params.flags = flags;
@@ -6906,6 +7618,7 @@ void WINAPI vkTrimCommandPoolKHR(VkDevice device, VkCommandPool commandPool, VkC
 void WINAPI vkUninitializePerformanceApiINTEL(VkDevice device)
 {
     struct vkUninitializePerformanceApiINTEL_params params;
+    if (gl_vk_active) { gl_vkUninitializePerformanceApiINTEL(device); return; }
     params.device = device;
     UNIX_CALL_CHECKED(vkUninitializePerformanceApiINTEL, &params);
 }
@@ -6913,6 +7626,7 @@ void WINAPI vkUninitializePerformanceApiINTEL(VkDevice device)
 void WINAPI vkUnmapMemory(VkDevice device, VkDeviceMemory memory)
 {
     struct vkUnmapMemory_params params;
+    if (gl_vk_active) { gl_vkUnmapMemory(device, memory); return; }
     params.device = device;
     params.memory = memory;
     UNIX_CALL_CHECKED(vkUnmapMemory, &params);
@@ -6921,6 +7635,7 @@ void WINAPI vkUnmapMemory(VkDevice device, VkDeviceMemory memory)
 VkResult WINAPI vkUnmapMemory2(VkDevice device, const VkMemoryUnmapInfo *pMemoryUnmapInfo)
 {
     struct vkUnmapMemory2_params params;
+    if (gl_vk_active) return gl_vkUnmapMemory2(device, pMemoryUnmapInfo);
     params.device = device;
     params.pMemoryUnmapInfo = pMemoryUnmapInfo;
     UNIX_CALL_CHECKED(vkUnmapMemory2, &params);
@@ -6930,6 +7645,7 @@ VkResult WINAPI vkUnmapMemory2(VkDevice device, const VkMemoryUnmapInfo *pMemory
 VkResult WINAPI vkUnmapMemory2KHR(VkDevice device, const VkMemoryUnmapInfo *pMemoryUnmapInfo)
 {
     struct vkUnmapMemory2KHR_params params;
+    if (gl_vk_active) return gl_vkUnmapMemory2KHR(device, pMemoryUnmapInfo);
     params.device = device;
     params.pMemoryUnmapInfo = pMemoryUnmapInfo;
     UNIX_CALL_CHECKED(vkUnmapMemory2KHR, &params);
@@ -6939,6 +7655,7 @@ VkResult WINAPI vkUnmapMemory2KHR(VkDevice device, const VkMemoryUnmapInfo *pMem
 void WINAPI vkUnregisterCustomBorderColorEXT(VkDevice device, uint32_t index)
 {
     struct vkUnregisterCustomBorderColorEXT_params params;
+    if (gl_vk_active) { gl_vkUnregisterCustomBorderColorEXT(device, index); return; }
     params.device = device;
     params.index = index;
     UNIX_CALL_CHECKED(vkUnregisterCustomBorderColorEXT, &params);
@@ -6947,6 +7664,7 @@ void WINAPI vkUnregisterCustomBorderColorEXT(VkDevice device, uint32_t index)
 void WINAPI vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void *pData)
 {
     struct vkUpdateDescriptorSetWithTemplate_params params;
+    if (gl_vk_active) { gl_vkUpdateDescriptorSetWithTemplate(device, descriptorSet, descriptorUpdateTemplate, pData); return; }
     params.device = device;
     params.descriptorSet = descriptorSet;
     params.descriptorUpdateTemplate = descriptorUpdateTemplate;
@@ -6957,6 +7675,7 @@ void WINAPI vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet d
 void WINAPI vkUpdateDescriptorSetWithTemplateKHR(VkDevice device, VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void *pData)
 {
     struct vkUpdateDescriptorSetWithTemplateKHR_params params;
+    if (gl_vk_active) { gl_vkUpdateDescriptorSetWithTemplateKHR(device, descriptorSet, descriptorUpdateTemplate, pData); return; }
     params.device = device;
     params.descriptorSet = descriptorSet;
     params.descriptorUpdateTemplate = descriptorUpdateTemplate;
@@ -6967,6 +7686,7 @@ void WINAPI vkUpdateDescriptorSetWithTemplateKHR(VkDevice device, VkDescriptorSe
 void WINAPI vkUpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites, uint32_t descriptorCopyCount, const VkCopyDescriptorSet *pDescriptorCopies)
 {
     struct vkUpdateDescriptorSets_params params;
+    if (gl_vk_active) { gl_vkUpdateDescriptorSets(device, descriptorWriteCount, pDescriptorWrites, descriptorCopyCount, pDescriptorCopies); return; }
     params.device = device;
     params.descriptorWriteCount = descriptorWriteCount;
     params.pDescriptorWrites = pDescriptorWrites;
@@ -6978,6 +7698,7 @@ void WINAPI vkUpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCoun
 void WINAPI vkUpdateIndirectExecutionSetPipelineEXT(VkDevice device, VkIndirectExecutionSetEXT indirectExecutionSet, uint32_t executionSetWriteCount, const VkWriteIndirectExecutionSetPipelineEXT *pExecutionSetWrites)
 {
     struct vkUpdateIndirectExecutionSetPipelineEXT_params params;
+    if (gl_vk_active) { gl_vkUpdateIndirectExecutionSetPipelineEXT(device, indirectExecutionSet, executionSetWriteCount, pExecutionSetWrites); return; }
     params.device = device;
     params.indirectExecutionSet = indirectExecutionSet;
     params.executionSetWriteCount = executionSetWriteCount;
@@ -6988,6 +7709,7 @@ void WINAPI vkUpdateIndirectExecutionSetPipelineEXT(VkDevice device, VkIndirectE
 void WINAPI vkUpdateIndirectExecutionSetShaderEXT(VkDevice device, VkIndirectExecutionSetEXT indirectExecutionSet, uint32_t executionSetWriteCount, const VkWriteIndirectExecutionSetShaderEXT *pExecutionSetWrites)
 {
     struct vkUpdateIndirectExecutionSetShaderEXT_params params;
+    if (gl_vk_active) { gl_vkUpdateIndirectExecutionSetShaderEXT(device, indirectExecutionSet, executionSetWriteCount, pExecutionSetWrites); return; }
     params.device = device;
     params.indirectExecutionSet = indirectExecutionSet;
     params.executionSetWriteCount = executionSetWriteCount;
@@ -6998,6 +7720,7 @@ void WINAPI vkUpdateIndirectExecutionSetShaderEXT(VkDevice device, VkIndirectExe
 VkResult WINAPI vkUpdateVideoSessionParametersKHR(VkDevice device, VkVideoSessionParametersKHR videoSessionParameters, const VkVideoSessionParametersUpdateInfoKHR *pUpdateInfo)
 {
     struct vkUpdateVideoSessionParametersKHR_params params;
+    if (gl_vk_active) return gl_vkUpdateVideoSessionParametersKHR(device, videoSessionParameters, pUpdateInfo);
     params.device = device;
     params.videoSessionParameters = videoSessionParameters;
     params.pUpdateInfo = pUpdateInfo;
@@ -7008,6 +7731,7 @@ VkResult WINAPI vkUpdateVideoSessionParametersKHR(VkDevice device, VkVideoSessio
 VkResult WINAPI vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences, VkBool32 waitAll, uint64_t timeout)
 {
     struct vkWaitForFences_params params;
+    if (gl_vk_active) return gl_vkWaitForFences(device, fenceCount, pFences, waitAll, timeout);
     params.device = device;
     params.fenceCount = fenceCount;
     params.pFences = pFences;
@@ -7020,6 +7744,7 @@ VkResult WINAPI vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFe
 VkResult WINAPI vkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain, const VkPresentWait2InfoKHR *pPresentWait2Info)
 {
     struct vkWaitForPresent2KHR_params params;
+    if (gl_vk_active) return gl_vkWaitForPresent2KHR(device, swapchain, pPresentWait2Info);
     params.device = device;
     params.swapchain = swapchain;
     params.pPresentWait2Info = pPresentWait2Info;
@@ -7030,6 +7755,7 @@ VkResult WINAPI vkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain, 
 VkResult WINAPI vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout)
 {
     struct vkWaitForPresentKHR_params params;
+    if (gl_vk_active) return gl_vkWaitForPresentKHR(device, swapchain, presentId, timeout);
     params.device = device;
     params.swapchain = swapchain;
     params.presentId = presentId;
@@ -7041,6 +7767,7 @@ VkResult WINAPI vkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, u
 VkResult WINAPI vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *pWaitInfo, uint64_t timeout)
 {
     struct vkWaitSemaphores_params params;
+    if (gl_vk_active) return gl_vkWaitSemaphores(device, pWaitInfo, timeout);
     params.device = device;
     params.pWaitInfo = pWaitInfo;
     params.timeout = timeout;
@@ -7051,6 +7778,7 @@ VkResult WINAPI vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *pWa
 VkResult WINAPI vkWaitSemaphoresKHR(VkDevice device, const VkSemaphoreWaitInfo *pWaitInfo, uint64_t timeout)
 {
     struct vkWaitSemaphoresKHR_params params;
+    if (gl_vk_active) return gl_vkWaitSemaphoresKHR(device, pWaitInfo, timeout);
     params.device = device;
     params.pWaitInfo = pWaitInfo;
     params.timeout = timeout;
@@ -7061,6 +7789,7 @@ VkResult WINAPI vkWaitSemaphoresKHR(VkDevice device, const VkSemaphoreWaitInfo *
 VkResult WINAPI vkWriteAccelerationStructuresPropertiesKHR(VkDevice device, uint32_t accelerationStructureCount, const VkAccelerationStructureKHR *pAccelerationStructures, VkQueryType queryType, size_t dataSize, void *pData, size_t stride)
 {
     struct vkWriteAccelerationStructuresPropertiesKHR_params params;
+    if (gl_vk_active) return gl_vkWriteAccelerationStructuresPropertiesKHR(device, accelerationStructureCount, pAccelerationStructures, queryType, dataSize, pData, stride);
     params.device = device;
     params.accelerationStructureCount = accelerationStructureCount;
     params.pAccelerationStructures = pAccelerationStructures;
@@ -7075,6 +7804,7 @@ VkResult WINAPI vkWriteAccelerationStructuresPropertiesKHR(VkDevice device, uint
 VkResult WINAPI vkWriteMicromapsPropertiesEXT(VkDevice device, uint32_t micromapCount, const VkMicromapEXT *pMicromaps, VkQueryType queryType, size_t dataSize, void *pData, size_t stride)
 {
     struct vkWriteMicromapsPropertiesEXT_params params;
+    if (gl_vk_active) return gl_vkWriteMicromapsPropertiesEXT(device, micromapCount, pMicromaps, queryType, dataSize, pData, stride);
     params.device = device;
     params.micromapCount = micromapCount;
     params.pMicromaps = pMicromaps;
@@ -7089,6 +7819,7 @@ VkResult WINAPI vkWriteMicromapsPropertiesEXT(VkDevice device, uint32_t micromap
 VkResult WINAPI vkWriteResourceDescriptorsEXT(VkDevice device, uint32_t resourceCount, const VkResourceDescriptorInfoEXT *pResources, const VkHostAddressRangeEXT *pDescriptors)
 {
     struct vkWriteResourceDescriptorsEXT_params params;
+    if (gl_vk_active) return gl_vkWriteResourceDescriptorsEXT(device, resourceCount, pResources, pDescriptors);
     params.device = device;
     params.resourceCount = resourceCount;
     params.pResources = pResources;
@@ -7100,6 +7831,7 @@ VkResult WINAPI vkWriteResourceDescriptorsEXT(VkDevice device, uint32_t resource
 VkResult WINAPI vkWriteSamplerDescriptorsEXT(VkDevice device, uint32_t samplerCount, const VkSamplerCreateInfo *pSamplers, const VkHostAddressRangeEXT *pDescriptors)
 {
     struct vkWriteSamplerDescriptorsEXT_params params;
+    if (gl_vk_active) return gl_vkWriteSamplerDescriptorsEXT(device, samplerCount, pSamplers, pDescriptors);
     params.device = device;
     params.samplerCount = samplerCount;
     params.pSamplers = pSamplers;

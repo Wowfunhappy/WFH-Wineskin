@@ -23,6 +23,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 
+static BOOL wine_vk_init_once(void);
+
 /* For now default to 4 as it felt like a reasonable version feature wise to support.
  * Version 5 adds more extensive version checks. Something to tackle later.
  */
@@ -34,6 +36,7 @@ static struct vulkan_instance_extensions instance_extensions; /* supported clien
 
 VkResult WINAPI vkEnumerateInstanceLayerProperties(uint32_t *count, VkLayerProperties *properties)
 {
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkEnumerateInstanceLayerProperties(count, properties); /* WINESKIN */
     TRACE("%p, %p\n", count, properties);
 
     *count = 0;
@@ -88,6 +91,8 @@ PFN_vkVoidFunction WINAPI vkGetInstanceProcAddr(VkInstance instance, const char 
 {
     void *func;
 
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkGetInstanceProcAddr(instance, name); /* WINESKIN */
+
     TRACE("%p, %s\n", instance, debugstr_a(name));
 
     if (!name)
@@ -133,6 +138,8 @@ PFN_vkVoidFunction WINAPI vkGetDeviceProcAddr(VkDevice device, const char *name)
 {
     void *func;
     TRACE("%p, %s\n", device, debugstr_a(name));
+
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkGetDeviceProcAddr(device, name); /* WINESKIN */
 
     /* The spec leaves return value undefined for a NULL device, let's just return NULL. */
     if (!device || !name)
@@ -197,6 +204,7 @@ PFN_vkVoidFunction WINAPI vkGetDeviceProcAddr(VkDevice device, const char *name)
 
 void * WINAPI vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
 {
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkGetInstanceProcAddr(instance, name); /* WINESKIN */
     TRACE("%p, %s\n", instance, debugstr_a(name));
 
     if (!is_available_instance_function(instance, name))
@@ -340,7 +348,8 @@ static BOOL WINAPI wine_vk_init(INIT_ONCE *once, void *param, void **context)
         .extensions = &instance_extensions,
     };
 
-    return !__wine_init_unix_call() && !UNIX_CALL(init, &params);
+    if (!__wine_init_unix_call() && !UNIX_CALL(init, &params)) return TRUE;
+    return gl_vk_init(); /* WINESKIN: the module's own implementation (gl_*.c) */
 }
 
 static BOOL  wine_vk_init_once(void)
@@ -376,6 +385,8 @@ VkResult WINAPI vkCreateInstance(const VkInstanceCreateInfo *create_info,
     const VkApplicationInfo *app_info;
     struct VkInstance_T *instance;
     uint32_t device_count = 8, i;
+
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkCreateInstance(create_info, allocator, ret); /* WINESKIN */
 
     TRACE("create_info %p, allocator %p, instance %p\n", create_info, allocator, ret);
 
@@ -434,6 +445,8 @@ void WINAPI vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *
 {
     struct vkDestroyInstance_params params;
 
+    if (wine_vk_init_once() && gl_vk_active) { gl_vkDestroyInstance(instance, pAllocator); return; } /* WINESKIN */
+
     params.instance = instance;
     params.pAllocator = pAllocator;
     UNIX_CALL_CHECKED(vkDestroyInstance, &params);
@@ -472,6 +485,8 @@ VkResult WINAPI vkEnumerateInstanceExtensionProperties(const char *layer_name,
     struct vulkan_instance_extensions extensions = {0};
     VkExtensionProperties *host_properties;
     VkResult res;
+
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkEnumerateInstanceExtensionProperties(layer_name, count, properties); /* WINESKIN */
 
     TRACE("%p, %p, %p\n", layer_name, count, properties);
 
@@ -546,6 +561,8 @@ VkResult WINAPI vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_d
     VkExtensionProperties *host_properties;
     VkResult res;
 
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkEnumerateDeviceExtensionProperties(physical_device, layer_name, count, properties); /* WINESKIN */
+
     TRACE("%p, %p, %p, %p\n", physical_device, layer_name, count, properties);
 
     if (layer_name)
@@ -601,6 +618,8 @@ VkResult WINAPI vkEnumerateInstanceVersion(uint32_t *version)
 {
     struct vkEnumerateInstanceVersion_params params;
 
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkEnumerateInstanceVersion(version); /* WINESKIN */
+
     TRACE("%p\n", version);
 
     if (!wine_vk_init_once())
@@ -621,6 +640,8 @@ VkResult WINAPI vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceC
     struct vkCreateDevice_params params;
     uint32_t queue_count = 0, i;
     VkDevice device;
+
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkCreateDevice(physical_device, create_info, allocator, ret); /* WINESKIN */
 
     TRACE("Enabling %u client device extensions\n", create_info->enabledExtensionCount);
     for (uint32_t i = 0; i < create_info->enabledExtensionCount; i++)
@@ -658,6 +679,8 @@ void WINAPI vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *alloca
 {
     struct vkDestroyDevice_params params;
 
+    if (wine_vk_init_once() && gl_vk_active) { gl_vkDestroyDevice(device, allocator); return; } /* WINESKIN */
+
     params.device = device;
     params.pAllocator = allocator;
     UNIX_CALL_CHECKED(vkDestroyDevice, &params);
@@ -669,6 +692,8 @@ VkResult WINAPI vkCreateCommandPool(VkDevice device, const VkCommandPoolCreateIn
 {
     struct vkCreateCommandPool_params params;
     struct vk_command_pool *cmd_pool;
+
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkCreateCommandPool(device, create_info, allocator, ret); /* WINESKIN */
 
     if (!(cmd_pool = vulkan_client_object_create(sizeof(*cmd_pool))))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -693,6 +718,8 @@ void WINAPI vkDestroyCommandPool(VkDevice device, VkCommandPool handle, const Vk
     struct vk_command_pool *cmd_pool = command_pool_from_handle(handle);
     struct vkDestroyCommandPool_params params;
     VkCommandBuffer buffer, cursor;
+
+    if (wine_vk_init_once() && gl_vk_active) { gl_vkDestroyCommandPool(device, handle, allocator); return; } /* WINESKIN */
 
     if (!cmd_pool)
         return;
@@ -719,6 +746,8 @@ VkResult WINAPI vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferA
     struct vk_command_pool *pool = command_pool_from_handle(allocate_info->commandPool);
     struct vkAllocateCommandBuffers_params params;
     uint32_t i;
+
+    if (wine_vk_init_once() && gl_vk_active) return gl_vkAllocateCommandBuffers(device, allocate_info, buffers); /* WINESKIN */
 
     for (i = 0; i < allocate_info->commandBufferCount; i++)
         buffers[i] = vulkan_client_object_create(sizeof(*buffers[i]));
@@ -748,6 +777,8 @@ void WINAPI vkFreeCommandBuffers(VkDevice device, VkCommandPool cmd_pool, uint32
 {
     struct vkFreeCommandBuffers_params params;
     uint32_t i;
+
+    if (wine_vk_init_once() && gl_vk_active) { gl_vkFreeCommandBuffers(device, cmd_pool, count, buffers); return; } /* WINESKIN */
 
     params.device = device;
     params.commandPool = cmd_pool;

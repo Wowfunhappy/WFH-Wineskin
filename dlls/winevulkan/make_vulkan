@@ -74,6 +74,8 @@ WINE_VULKAN_THUNKS_C = "vulkan_thunks.c"
 WINE_VULKAN_THUNKS_H = "vulkan_thunks.h"
 WINE_VULKAN_LOADER_THUNKS_C = "loader_thunks.c"
 WINE_VULKAN_LOADER_THUNKS_H = "loader_thunks.h"
+WINE_VULKAN_GL_THUNKS_C = "gl_thunks.c"
+WINE_VULKAN_GL_THUNKS_H = "gl_thunks.h"
 
 # Extension enum values start at a certain offset (EXT_BASE).
 # Relative to the offset each extension has a block (EXT_BLOCK_SIZE)
@@ -884,10 +886,30 @@ class Function(Type):
         thunk += "\n"
         return thunk
 
+    # WINESKIN: the call into the module's own Vulkan implementation (gl_*.c), made when it is in use.
+    def gen_gl_call(self):
+        args = ", ".join(p.name for p in self.params)
+        if self.type == "void":
+            return f"    if (gl_vk_active) {{ gl_{self.name}({args}); return; }}\n"
+        return f"    if (gl_vk_active) return gl_{self.name}({args});\n"
+
+    def gen_gl_prototype(self):
+        return f"{self.type} WINAPI gl_{self.name}({self.gen_params()})"
+
+    def gen_gl_stub(self):
+        stub = self.gen_gl_prototype() + "\n{\n"
+        stub += f"    static LONG reported;\n    gl_vk_stub(\"{self.name}\", &reported);\n"
+        if self.type == "VkResult":
+            stub += "    return VK_ERROR_FEATURE_NOT_PRESENT;\n"
+        elif self.type != "void":
+            stub += "    return 0;\n"
+        return stub + "}\n\n"
+
     def gen_thunk(self):
         thunk  = f"{self.type} WINAPI {self.name}({self.gen_params()})\n"
         thunk += u"{\n"
         thunk += f"    struct {self.name}_params params;\n"
+        thunk += self.gen_gl_call()
 
         for p in self.params:
             thunk += f"    params.{p.name} = {p.name};\n"
@@ -2556,6 +2578,56 @@ class Generator(object):
         f.write("    return NULL;\n")
         f.write("}\n")
 
+    # WINESKIN: the entry points of the module's own Vulkan implementation. A function gl_*.c defines is used; every
+    # other function of the API gets a stub here that reports its first call.
+    def generate_gl_thunks(self, fh, fc):
+        import glob
+        defined = set()
+        for path in glob.glob("gl_*.c"):
+            if path == WINE_VULKAN_GL_THUNKS_C: continue
+            with open(path) as src:
+                text = src.read()
+                defined.update(re.findall(r"WINAPI gl_(vk\w+)\(", text))
+                for name in re.findall(r"^PLAIN_OBJECT\((\w+),", text, re.M):
+                    defined.update(("vkCreate" + name, "vkDestroy" + name))
+        funcs = sorted(Type.all(Function, Function.needs_exposing), key=lambda func: func.name)
+        unknown = defined - set(func.name for func in funcs)
+        if unknown:
+            raise Exception("gl_*.c define functions the API does not have: " + ", ".join(sorted(unknown)))
+
+        self._generate_copyright(fh)
+        fh.write("#ifndef __WINE_VULKAN_GL_THUNKS_H\n#define __WINE_VULKAN_GL_THUNKS_H\n\n")
+        for func in funcs:
+            fh.write(func.gen_gl_prototype() + ";\n")
+        fh.write("\n#endif /* __WINE_VULKAN_GL_THUNKS_H */\n")
+
+        self._generate_copyright(fc)
+        fc.write("#include \"vulkan_loader.h\"\n\n")
+        for func in funcs:
+            if func.name not in defined:
+                fc.write(func.gen_gl_stub())
+        fc.write("static const struct gl_vk_func gl_vk_funcs[] =\n{\n")
+        for func in funcs:
+            flags = []
+            if func.name not in defined: flags.append("GL_VK_FUNC_STUB")
+            if func.extensions: flags.append("GL_VK_FUNC_EXTENSION")
+            if func.is_device(): flags.append("GL_VK_FUNC_DEVICE")
+            fc.write(f"    {{\"{func.name}\", gl_{func.name}, {' | '.join(flags) or '0'}}},\n")
+        fc.write("};\n\n")
+        for name, base in (("feature", "VkPhysicalDeviceFeatures2"), ("property", "VkPhysicalDeviceProperties2")):
+            fc.write(f"const struct gl_vk_chain_struct gl_vk_{name}_structs[] =\n{{\n")
+            for struct in sorted(Type.get(base).struct_extensions, key=lambda struct: struct.name):
+                fc.write(f"    {{{struct.chain_type.values}, sizeof({struct.name}), \"{struct.name}\"}},\n")
+            fc.write("    {0}\n};\n\n")
+        fc.write("const struct gl_vk_func *gl_vk_find_func(const char *name)\n{\n")
+        fc.write("    unsigned int low = 0, high = ARRAY_SIZE(gl_vk_funcs);\n")
+        fc.write("    while (low < high)\n    {\n")
+        fc.write("        unsigned int mid = (low + high) / 2;\n")
+        fc.write("        int cmp = strcmp(name, gl_vk_funcs[mid].name);\n")
+        fc.write("        if (!cmp) return &gl_vk_funcs[mid];\n")
+        fc.write("        if (cmp < 0) high = mid; else low = mid + 1;\n")
+        fc.write("    }\n    return NULL;\n}\n")
+
     def generate_loader_thunks_h(self, f):
         self._generate_copyright(f)
 
@@ -3004,6 +3076,9 @@ def main():
 
     with open(WINE_VULKAN_LOADER_THUNKS_C, "w") as f:
         generator.generate_loader_thunks_c(f)
+
+    with open(WINE_VULKAN_GL_THUNKS_H, "w") as fh, open(WINE_VULKAN_GL_THUNKS_C, "w") as fc:
+        generator.generate_gl_thunks(fh, fc)
 
     with open(WINE_VULKAN_JSON, "w") as f:
         generate_vulkan_json(f)

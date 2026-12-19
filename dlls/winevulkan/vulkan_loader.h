@@ -34,6 +34,8 @@
 #include "wine/list.h"
 
 #include "loader_thunks.h"
+#include "gl_thunks.h"
+#include "gl_private.h"
 
 /* Magic value defined by Vulkan ICD / Loader spec */
 #define VULKAN_ICD_MAGIC_VALUE 0x01CDC0DE
