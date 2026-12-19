@@ -3074,8 +3074,9 @@ static void *mac_thread_gsbase(void)
  * what it reads from %gs because the thread's pthread TSD slots at the same offsets hold it:
  * %gs:0x30 the TEB (slot 6), %gs:0x58 the TLS pointer (slot 11, libc's ttyname key), %gs:0x60 the
  * PEB (slot 12, libc's localtime key), %gs:0x1780 the TLS expansion slots (slot 752, a pthread key
- * reserved at startup; the PE loader sets it). The Unix loader replaces ttyname() and localtime()
- * with versions that use no key. %gs:0x8, the stack base (slot 1), is libc's pointer to the thread's
+ * reserved at startup; the PE loader sets it). %gs:0x68, the last error (slot 13, libc's gmtime key), is
+ * one that programs write, with SetLastError() inlined: gmtime() would take that for its buffer. The Unix
+ * loader replaces ttyname(), localtime() and gmtime() with versions that use no key. %gs:0x8, the stack base (slot 1), is libc's pointer to the thread's
  * errno: a thread with a native stack has a page of its own directly above the stack (its address is
  * the stack base; Instrumentation[3], from virtual_alloc_thread_stack), errno moves to that page, and
  * the slot holds the stack base (Chromium's blink tells the main thread from others by the stack range

@@ -1834,11 +1834,17 @@ static ULONG_PTR get_image_address(void)
 /* WINESKIN: support for Windows code on the pthread %gs base (signal_x86_64.c
  * wineskin_init_teb_slots), after marzent/winecx 0a3e723e47. */
 static __thread struct tm wineskin_localtime_buffer;
+static __thread struct tm wineskin_gmtime_buffer;
 static __thread char wineskin_ttyname_buffer[128];
 
 static struct tm *wineskin_localtime( const time_t *timep )
 {
     return localtime_r( timep, &wineskin_localtime_buffer );
+}
+
+static struct tm *wineskin_gmtime( const time_t *timep )
+{
+    return gmtime_r( timep, &wineskin_gmtime_buffer );
 }
 
 static char *wineskin_ttyname( int fd )
@@ -1890,6 +1896,7 @@ static void wineskin_init_gsbase(void)
         return;
     }
     wineskin_replace_function( localtime, wineskin_localtime );
+    wineskin_replace_function( gmtime, wineskin_gmtime );
     wineskin_replace_function( ttyname, wineskin_ttyname );
     wineskin_reserve_tsd_slot( FIELD_OFFSET( TEB, TlsExpansionSlots ) / sizeof(void *) );
 }
