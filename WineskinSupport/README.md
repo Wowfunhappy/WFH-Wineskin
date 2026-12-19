@@ -873,8 +873,9 @@ A wrapper is named by its file name, and identified by its program. The blank wr
 `CFBundleIdentifier`; once a program is chosen, the launcher writes one made from the program's file name
 and a hash of its path in the prefix (`com.wowfunhappy.wfhwineskin.<program>-<hash>`), so no two wrappers
 share an identifier and LaunchServices never opens one wrapper for another. When the program changes,
-the identifier follows: the launcher rewrites Info.plist, registers the bundle, says "<name> was updated.
-Please open it again." and quits. On the first launch after a copy or rename, it writes the new
+the identifier follows: the launcher rewrites Info.plist and registers the bundle when the configuration window closes or runs
+the program. (Found to be another at a launch, as for a copy of a wrapper, it says "<name> was updated. Please open it again."
+and quits.) On the first launch after a copy or rename, it writes the new
 `CFBundleName`, registers the bundle and relaunches once, so the menu bar, Cmd-Tab, Keep in Dock and
 Recent Items show the wrapper's name.
 
@@ -886,7 +887,7 @@ The Windows user's folder (`C:\users\Wineskin`) is the wrapper's own folder in `
 after the wrapper the first time, kept in `Wineskin.plist` as `DataFolder`), where settings and saved games
 outlast the wrapper. It is laid over the folder in the prefix ("folders that are other Unix folders" in `dlls/ntdll/unix/file.c`): the prefix's has
 the empty folders that Windows programs expect (`Saved Games`, `AppData\Local\Temp`, ...) and what installers put there, since a program run with
-"Install Software…" or "Run Other Program…" (or `Wineskin --install`) has the prefix's folder alone, so that a per-user install is part of the wrapper. When
+"Install Software…" (or `Wineskin --install`) has the prefix's folder alone, so that a per-user install is part of the wrapper. When
 the program runs, it sees both: what it makes goes to Application Support, a file of the prefix's that it changes is copied there first, and what it
 deletes is deleted in both. Documents, Downloads, Music, Pictures and Videos are the
 Mac's, but for Documents with "Documents in Application Support" (off by default) in the configuration window; turning that off moves
@@ -911,15 +912,19 @@ update the prefix (`wineboot --update`), which refreshes the files a prefix copi
 visual style, placeholder DLLs and registry defaults. Run it with no arguments to choose wrappers in a
 dialog, with wrapper paths, or with `--update-apps-folder` for every wrapper in /Applications.
 
+The Program menu lists what is in the wrapper (`shortcuts.m`): what the shortcuts on the Windows desktop and in the Start menu open, by their names,
+then the C: drive's other programs. A shortcut brings its arguments, folder and icon. It can be a link that a program of the wrapper opens, as a store makes
+for each of its games (`steam://rungameid/228300`): `Program` then holds the link, and Windows' `start` opens it. A program outside the wrapper is never
+the wrapper's: "Install Software…" runs an installer, or copies a folder or zip file to `C:\Programs`, and asks before it makes a program the wrapper's. "Run Other" runs something in the wrapper once, as the wrapper's own program runs.
+
 The bundle's icon is the program's own, so Finder shows what the Dock shows while it runs. When the
 program changes (chosen in the configuration window, or found changed at launch; `IconProgram` in
 `Wineskin.plist` records which program the icon came from), `MatchBundleIcon` reads the program's first
 icon group from its resources and writes it as `Contents/Resources/Wineskin.icns`. A program without an
 icon gets `Blank.icns`, the blank wrapper's.
 
-Opening a wrapper with no program, or with Option held, shows the configuration window: install
-software, choose the program and its arguments, Wine's tools (configuration, registry, command prompt,
-task manager), and the Mac driver options, among them "Full screen in its own Space" (see "Full screen
+Opening a wrapper with no program, or with Option held, shows the configuration window: the program and its arguments, install
+software, Wine's tools (configuration, registry, command prompt, task manager), and the Mac driver options, among them "Full screen in its own Space" (see "Full screen
 and display modes").
 
 ## Experimental Direct3D 12

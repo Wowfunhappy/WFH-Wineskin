@@ -20,6 +20,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import "profiles.h"
+#import "shortcuts.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -30,7 +31,13 @@
 #include <signal.h>
 #include <unistd.h>
 
+/* What the wrapper opens: a program's path, relative to the prefix, or a link that a program of the wrapper opens, as a
+   store's shortcut for a game is ("steam://rungameid/1"). Chosen by a shortcut, it comes with the shortcut's name,
+   the folder the program starts in when that isn't its own, and the shortcut's icon file. */
 static NSString *const kProgramKey = @"Program";
+static NSString *const kProgramNameKey = @"ProgramName";
+static NSString *const kDirectoryKey = @"WorkingDirectory";
+static NSString *const kProgramIconKey = @"ProgramIcon";
 static NSString *const kArgumentsKey = @"Arguments";
 static NSString *const kDebugLogKey = @"DebugLog";
 static NSString *const kOptionAsAltKey = @"OptionAsAlt";
@@ -212,7 +219,7 @@ static BOOL Relaunch(BOOL configure)
                                                    configuration:configuration error:NULL] != nil;
 }
 
-/* After the identifier changed, asks the user to open the wrapper again, under the identity Launch
+/* When the identifier turns out to be another at a launch, asks the user to open the wrapper again, under the identity Launch
    Services now has for it, and quits. */
 static void AskToOpenAgain(void)
 {
@@ -260,11 +267,16 @@ static void ShowLaunchFailure(NSString *message, NSString *information)
 - (BOOL)hasOtherUserFolder;
 - (void)save;
 - (NSString *)programUnixPath;
+- (NSString *)programLink;
+- (NSString *)unixPathForStoredPath:(NSString *)stored;
+- (BOOL)canRun;
 - (NSString *)storedPathForUnixPath:(NSString *)path;
 - (NSString *)driveCPath;
-/* Programs run to install something (Install Software…, Run Other Program…): the Windows user's folder is the
-   prefix's, without Application Support, so that what they put there is part of the wrapper. */
+/* An installer runs (Install Software…): the Windows user's folder is the
+   prefix's, without Application Support, so that what it puts there is part of the wrapper. */
 @property (assign) BOOL installing;
+/* Whether a program is being run as the wrapper's own does, its settings the person's (StartWine()). */
+@property (assign) BOOL runningProgram;
 @end
 
 /* The Zstandard decoder (zstddeclib.c, compiled with this file). */
@@ -428,12 +440,31 @@ static NSString *UnpackedLibraries(NSString *lib)
     return standard;
 }
 
-- (NSString *)programUnixPath
+- (NSString *)unixPathForStoredPath:(NSString *)stored
 {
-    NSString *stored = self.config[kProgramKey];
     if (!stored.length) return nil;
     if ([stored isAbsolutePath]) return stored;
     return [self.prefixPath stringByAppendingPathComponent:stored];
+}
+
+/* The program the wrapper opens; nil when it opens a link. */
+- (NSString *)programUnixPath
+{
+    return [self programLink] ? nil : [self unixPathForStoredPath:self.config[kProgramKey]];
+}
+
+/* The link the wrapper opens; nil when it opens a program. */
+- (NSString *)programLink
+{
+    NSString *stored = self.config[kProgramKey];
+    return stored.length && IsProgramLink(stored) ? stored : nil;
+}
+
+/* Whether there is something to open, and a Windows environment to open it in. */
+- (BOOL)canRun
+{
+    NSString *program = [self programUnixPath];
+    return [self prefixExists] && ([self programLink] || (program && [[NSFileManager defaultManager] fileExistsAtPath:program]));
 }
 
 /* Whether the prefix's Windows user is kWindowsUser: it has no user folder of another name. */
@@ -555,13 +586,13 @@ static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *dir
 }
 
 /* Starts an installer or a tool for the wrapper, or has Wine set up its registry: what it sets there is the
-   wrapper's (UserRegistryPath()). The user folders are put in place first: the environment tells Wine where they
+   wrapper's (UserRegistryPath()), but for a program that runs as the wrapper's own does (Wrapper.runningProgram). The user folders are put in place first: the environment tells Wine where they
    are. */
 static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSString *logName)
 {
     if ([w prefixExists] && !keepUserFolderInPrefix) ApplyDataFolders(w);
     NSMutableDictionary *env = [[w environment] mutableCopy];
-    env[@"WINESKIN_WRAPPER_REGISTRY"] = @"1";
+    if (!w.runningProgram) env[@"WINESKIN_WRAPPER_REGISTRY"] = @"1";
     return StartWineWithEnvironment(w, args, directory, logName, env);
 }
 
@@ -648,6 +679,23 @@ static void ApplyDisplayScale(Wrapper *w)
    this one, the wrapper's application, as an empty launcher; and the 64-bit loader on its own starts
    the 32-bit one. So a 64-bit program gets the 64-bit preloader and loader, told not to switch
    (WINELOADERNOEXEC, as Wine's loaders tell each other). */
+static NSArray *LoaderCommand(Wrapper *w, BOOL is64Bit, NSMutableDictionary *env)
+{
+    if (is64Bit)
+    {
+        NSString *dir = [w.enginePath stringByAppendingPathComponent:@"lib/wine/x86_64-unix"];
+        NSString *preloader = [dir stringByAppendingPathComponent:@"wine-preloader"];
+        NSString *loader = [dir stringByAppendingPathComponent:@"wine"];
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:preloader] &&
+            [[NSFileManager defaultManager] isExecutableFileAtPath:loader])
+        {
+            env[@"WINELOADERNOEXEC"] = @"1";
+            return @[ preloader, loader ];
+        }
+    }
+    return @[ [w wineBinary] ];
+}
+
 static NSArray *LoaderCommandForProgram(Wrapper *w, NSString *program, NSMutableDictionary *env)
 {
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:program];
@@ -664,19 +712,32 @@ static NSArray *LoaderCommandForProgram(Wrapper *w, NSString *program, NSMutable
     }
     [fh closeFile];
 
-    if (OSSwapLittleToHostInt16(machine) == 0x8664 /* IMAGE_FILE_MACHINE_AMD64 */)
+    return LoaderCommand(w, OSSwapLittleToHostInt16(machine) == 0x8664 /* IMAGE_FILE_MACHINE_AMD64 */, env);
+}
+
+/* A command line's arguments: white space separates them, but not inside double quotes, which are no part of them. */
+static NSArray *SplitArguments(NSString *string)
+{
+    NSMutableArray *arguments = [NSMutableArray array];
+    NSMutableString *current = nil;
+    BOOL quoted = NO;
+
+    for (NSUInteger i = 0; i < string.length; i++)
     {
-        NSString *dir = [w.enginePath stringByAppendingPathComponent:@"lib/wine/x86_64-unix"];
-        NSString *preloader = [dir stringByAppendingPathComponent:@"wine-preloader"];
-        NSString *loader = [dir stringByAppendingPathComponent:@"wine"];
-        if ([[NSFileManager defaultManager] isExecutableFileAtPath:preloader] &&
-            [[NSFileManager defaultManager] isExecutableFileAtPath:loader])
+        unichar c = [string characterAtIndex:i];
+
+        if (!quoted && [[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:c])
         {
-            env[@"WINELOADERNOEXEC"] = @"1";
-            return @[ preloader, loader ];
+            if (current) [arguments addObject:current];
+            current = nil;
+            continue;
         }
+        if (!current) current = [NSMutableString string];
+        if (c == '"') quoted = !quoted;
+        else [current appendFormat:@"%C", c];
     }
-    return @[ [w wineBinary] ];
+    if (current) [arguments addObject:current];
+    return arguments;
 }
 
 /* Each user's Desktop folder is a directory in the prefix rather than Wine's link to the Mac's
@@ -1350,7 +1411,7 @@ static BOOL WriteIcns(NSData *ico, NSString *path)
    program without an icon leaves the blank wrapper's. Done when the program changes. */
 static void MatchBundleIcon(Wrapper *w)
 {
-    NSString *stored = w.config[kProgramKey] ?: @"";
+    NSString *stored = w.config[kProgramKey] ?: @"", *iconFile = [w unixPathForStoredPath:w.config[kProgramIconKey]];
     if ([w.config[kIconProgramKey] isEqual:stored]) return;
 
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -1360,7 +1421,8 @@ static void MatchBundleIcon(Wrapper *w)
     NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:
                       [NSString stringWithFormat:@"wineskin-%d.icns", getpid()]];
     NSString *program = [w programUnixPath];
-    NSData *ico = program ? ProgramIconData(program) : nil;
+    NSData *ico = iconFile ? [NSData dataWithContentsOfFile:iconFile] : nil;
+    if (!ico && program) ico = ProgramIconData(program);
     BOOL changed = NO;
 
     if (ico && WriteIcns(ico, temp))
@@ -1560,7 +1622,9 @@ static void StartSessionWatcher(void)
 /* Replace this process with Wine running the configured program. */
 static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 {
-    NSString *program = [w programUnixPath];
+    /* Windows' own "start" opens a link, with the program that has its scheme in the registry, and ends */
+    NSString *link = [w programLink];
+    NSString *program = link ? [w.prefixPath stringByAppendingPathComponent:@"drive_c/windows/system32/start.exe"] : [w programUnixPath];
     NSString *log = LogFilePath(w, @"Last Run");
 
     KeepDesktopInPrefix(w);
@@ -1570,11 +1634,11 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     MatchBundleIcon(w);
     /* after the user folders are in place: the environment tells Wine where they are */
     NSMutableDictionary *env = [[w environment] mutableCopy];
-    NSMutableArray *args = [LoaderCommandForProgram(w, program, env) mutableCopy];
+    NSMutableArray *args = [link ? LoaderCommand(w, YES, env) : LoaderCommandForProgram(w, program, env) mutableCopy];
     [args addObject:program];
-    NSString *argString = w.config[kArgumentsKey];
-    if (argString.length)
-        [args addObjectsFromArray:[argString componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]];
+    NSUInteger paths = args.count;
+    if (link) [args addObject:link];
+    [args addObjectsFromArray:SplitArguments(w.config[kArgumentsKey])];
     /* the profiles that match the program (profiles.m) */
     NSMutableArray *profileArgs = [NSMutableArray array], *profileLog = [NSMutableArray array];
     ApplyProfiles(w.enginePath, w.config, program, env, profileArgs, profileLog);
@@ -1582,7 +1646,9 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     [args addObjectsFromArray:extraArgs];
     [args removeObject:@""];
 
-    chdir([[program stringByDeletingLastPathComponent] fileSystemRepresentation]);
+    NSString *directory = [w unixPathForStoredPath:w.config[kDirectoryKey]];
+    if (!directory || chdir(directory.fileSystemRepresentation))
+        chdir([[program stringByDeletingLastPathComponent] fileSystemRepresentation]);
     int fd = open([log fileSystemRepresentation], O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
     for (NSString *line in profileLog) fprintf(stderr, "WFH Wineskin: %s\n", line.UTF8String);
@@ -1592,7 +1658,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     for (NSString *key in env) setenv([key UTF8String], [env[key] UTF8String], 1);
 
     char **argv = calloc(args.count + 1, sizeof(char *));
-    for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup([args[i] fileSystemRepresentation]);
+    for (NSUInteger i = 0; i < args.count; i++) argv[i] = strdup(i < paths ? [args[i] fileSystemRepresentation] : [args[i] UTF8String]);
     StartSessionWatcher();
     execv(argv[0], argv);
     int error = errno;
@@ -1604,10 +1670,17 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 
 #pragma mark - Configuration window
 
-@interface ConfigController : NSObject <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@interface ConfigController : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property (strong) Wrapper *wrapper;
 @property (strong) NSWindow *window;
-@property (strong) NSTextField *programField;
+@property (strong) NSPopUpButton *programPopUp;
+@property (strong) NSPopUpButton *runOtherPopUp;
+@property (strong) NSButton *runButton;
+@property (strong) NSButton *installButton;
+@property (strong) NSButton *doneButton;
+@property (strong) NSArray *shortcuts;   /* Choice: what the wrapper's shortcuts open */
+@property (strong) NSArray *otherPrograms; /* Choice: its programs that no shortcut opens */
+@property (assign) NSUInteger search;
 @property (strong) NSTextField *argumentsField;
 @property (strong) NSButton *debugLogBox;
 @property (strong) NSButton *optionAltBox;
@@ -1637,6 +1710,16 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     [self.window.contentView addSubview:b];
     [self.busyControls addObject:b];
     return b;
+}
+
+- (NSPopUpButton *)popUp:(NSRect)frame pullsDown:(BOOL)pullsDown action:(SEL)action
+{
+    NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:pullsDown];
+    p.target = self;
+    p.action = action;
+    [self.window.contentView addSubview:p];
+    [self.busyControls addObject:p];
+    return p;
 }
 
 - (NSButton *)checkbox:(NSString *)title key:(NSString *)key frame:(NSRect)frame
@@ -1672,28 +1755,25 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     [self.window center];
 
     CGFloat y = 468;
+    [self label:@"Install" frame:NSMakeRect(20, y, 520, 20) bold:YES];
+    y -= 34;
+    self.installButton = [self button:@"Install Software…" action:@selector(installSoftware:) frame:NSMakeRect(14, y, 170, 32)];
+    [self button:@"Open C: Drive" action:@selector(openDriveC:) frame:NSMakeRect(186, y, 170, 32)];
+
+    y -= 40;
     [self label:@"Program" frame:NSMakeRect(20, y, 520, 20) bold:YES];
     y -= 28;
-    self.programField = [[NSTextField alloc] initWithFrame:NSMakeRect(20, y, 410, 22)];
-    self.programField.editable = NO;
-    [self.programField.cell setPlaceholderString:@"No program chosen"];
-    [self.window.contentView addSubview:self.programField];
-    [self button:@"Choose…" action:@selector(chooseProgram:) frame:NSMakeRect(434, y - 6, 110, 32)];
-    y -= 30;
+    self.programPopUp = [self popUp:NSMakeRect(17, y - 4, 416, 26) pullsDown:NO action:@selector(programPicked:)];
+    self.runButton = [self button:@"Run" action:@selector(runProgram:) frame:NSMakeRect(434, y - 6, 110, 32)];
+    y -= 32;
     [self label:@"Arguments:" frame:NSMakeRect(20, y - 2, 80, 20) bold:NO];
     self.argumentsField = [[NSTextField alloc] initWithFrame:NSMakeRect(100, y, 330, 22)];
     self.argumentsField.target = self;
     self.argumentsField.action = @selector(optionChanged:);
     [self.window.contentView addSubview:self.argumentsField];
-    [self button:@"Run" action:@selector(runProgram:) frame:NSMakeRect(434, y - 6, 110, 32)];
+    self.runOtherPopUp = [self popUp:NSMakeRect(437, y - 2, 106, 26) pullsDown:YES action:@selector(otherPicked:)];
 
-    y -= 48;
-    [self label:@"Install" frame:NSMakeRect(20, y, 520, 20) bold:YES];
-    y -= 34;
-    [self button:@"Install Software…" action:@selector(installSoftware:) frame:NSMakeRect(14, y, 170, 32)];
-    [self button:@"Open C: Drive" action:@selector(openDriveC:) frame:NSMakeRect(186, y, 170, 32)];
-    [self button:@"Run Other Program…" action:@selector(runOther:) frame:NSMakeRect(358, y, 186, 32)];
-
+    y -= 8;
     y -= 40;
     [self label:@"Tools" frame:NSMakeRect(20, y, 520, 20) bold:YES];
     y -= 34;
@@ -1751,9 +1831,8 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.status = [self label:@"Hold Option while opening this app to return to this window."
                         frame:NSMakeRect(42, 16, 380, 20) bold:NO];
     self.status.textColor = [NSColor disabledControlTextColor];
-    NSButton *done = [self button:@"Done" action:@selector(done:) frame:NSMakeRect(434, 10, 110, 32)];
-    done.keyEquivalent = @"\r";
-    [self.busyControls removeObject:done];
+    self.doneButton = [self button:@"Done" action:@selector(done:) frame:NSMakeRect(434, 10, 110, 32)];
+    [self.busyControls removeObject:self.doneButton];
 
     [self refresh];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -1763,11 +1842,104 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     if (![self.wrapper prefixExists]) [self createPrefix];
 }
 
+/* What the wrapper opens; nil for nothing yet. */
+- (Choice *)currentChoice
+{
+    Wrapper *w = self.wrapper;
+    NSString *program = [w programLink] ?: [w programUnixPath];
+    if (!program) return nil;
+    Choice *choice = [Choice choiceWithProgram:program];
+    if ([w.config[kProgramNameKey] length]) choice.name = w.config[kProgramNameKey];
+    choice.arguments = [w.config[kArgumentsKey] length] ? w.config[kArgumentsKey] : nil;
+    return choice;
+}
+
 - (void)refresh
 {
-    NSString *program = self.wrapper.config[kProgramKey];
-    self.programField.stringValue = program ?: @"";
     self.argumentsField.stringValue = self.wrapper.config[kArgumentsKey] ?: @"";
+    [self findPrograms];
+}
+
+/* Fills the two menus with what is on the C: drive: its shortcuts at once, and the programs when they have been
+   looked for, which takes a moment on a large drive. */
+- (void)findPrograms
+{
+    NSUInteger search = ++self.search;
+
+    self.shortcuts = ShortcutChoices([self.wrapper driveCPath], DataFolderPath(self.wrapper));
+    [self fillMenus];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSArray *programs = [self programs];
+        /* in the default mode: not while one of the menus is open */
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+            if (search != self.search) return;
+            self.otherPrograms = [self choicesForPrograms:programs without:self.shortcuts];
+            [self fillMenus];
+        });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    });
+}
+
+/* The programs that none of the shortcuts opens, by name; two of one name with their folders. */
+- (NSArray *)choicesForPrograms:(NSArray *)programs without:(NSArray *)shortcuts
+{
+    NSMutableArray *choices = [NSMutableArray array];
+    NSMutableSet *opened = [NSMutableSet set];
+    NSCountedSet *names = [NSCountedSet set];
+
+    for (Choice *shortcut in shortcuts) [opened addObject:shortcut.program.lowercaseString];
+    for (NSString *path in programs)
+    {
+        if ([opened containsObject:path.lowercaseString]) continue;
+        [choices addObject:[Choice choiceWithProgram:path]];
+        [names addObject:path.lastPathComponent.lowercaseString];
+    }
+    for (Choice *choice in choices)
+        if ([names countForObject:choice.name.lowercaseString] > 1)
+            choice.name = [NSString stringWithFormat:@"%@ — %@", choice.name,
+                           [choice.program stringByDeletingLastPathComponent].lastPathComponent];
+    [choices sortUsingComparator:^NSComparisonResult(Choice *a, Choice *b) { return [a.name localizedStandardCompare:b.name]; }];
+    return choices;
+}
+
+- (void)fillMenus
+{
+    Choice *current = [self currentChoice];
+
+    for (NSPopUpButton *popUp in @[ self.programPopUp, self.runOtherPopUp ])
+    {
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+        NSMenuItem *selected = nil;
+        menu.autoenablesItems = NO;
+        if (popUp == self.runOtherPopUp) [menu addItemWithTitle:@"Run Other" action:NULL keyEquivalent:@""];
+        for (NSArray *choices in @[ self.shortcuts ?: @[], self.otherPrograms ?: @[] ])
+        {
+            if (choices.count && menu.numberOfItems > (popUp == self.runOtherPopUp)) [menu addItem:[NSMenuItem separatorItem]];
+            for (Choice *choice in choices)
+            {
+                NSMenuItem *item = [menu addItemWithTitle:choice.name action:NULL keyEquivalent:@""];
+                item.representedObject = choice;
+                /* chosen by that shortcut, or the same program run the same way */
+                if (current && !selected && [choice.program caseInsensitiveCompare:current.program] == NSOrderedSame &&
+                    ([choice.name isEqualToString:current.name] || [choice isEqual:current])) selected = item;
+            }
+        }
+        if (popUp == self.programPopUp && !selected)
+        {
+            selected = [menu insertItemWithTitle:current ? current.name : @"No Program Chosen" action:NULL keyEquivalent:@"" atIndex:0];
+            selected.representedObject = current;
+            selected.enabled = current != nil;
+            if (menu.numberOfItems > 1) [menu insertItem:[NSMenuItem separatorItem] atIndex:1];
+        }
+        if (menu.numberOfItems > 1) [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"Other…" action:NULL keyEquivalent:@""];
+        popUp.menu = menu;
+        if (popUp == self.programPopUp) [popUp selectItem:selected];
+    }
+    self.runButton.enabled = !self.busyCount && [self.wrapper canRun];
+    /* Return does what comes next */
+    self.installButton.keyEquivalent = current ? @"" : @"\r";
+    self.doneButton.keyEquivalent = current ? @"\r" : @"";
 }
 
 - (void)setBusy:(BOOL)busy message:(NSString *)message
@@ -1775,6 +1947,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.busyCount += busy ? 1 : -1;
     BOOL anyBusy = self.busyCount > 0;
     for (NSControl *c in self.busyControls) c.enabled = !anyBusy;
+    self.runButton.enabled = !anyBusy && [self.wrapper canRun];
     if (anyBusy) [self.spinner startAnimation:nil]; else [self.spinner stopAnimation:nil];
     self.status.stringValue = message ?: @"";
 }
@@ -1857,7 +2030,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 }
 
 /* Runs an open panel and takes it off the screen at once: its own ordering out waits for the main run loop,
-   which a modal alert that follows (AskToOpenAgain()) never returns to, and the panel would hide the alert. */
+   which a sheet or a modal alert that follows would keep waiting, with the panel in front of it. */
 - (NSInteger)runPanel:(NSOpenPanel *)panel
 {
     NSInteger result = [panel runModal];
@@ -1883,32 +2056,158 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     return @[ path ];
 }
 
+/* Brings software into the wrapper: an installer runs, and a folder or a zip file is copied to the C: drive. */
 - (void)installSoftware:(id)sender
 {
     NSOpenPanel *panel = [self exePanel];
-    panel.title = @"Choose the installer to run";
+    panel.allowedFileTypes = @[ @"exe", @"EXE", @"msi", @"MSI", @"bat", @"BAT", @"zip", @"ZIP" ];
+    panel.canChooseDirectories = YES;
+    panel.prompt = @"Install";
+    panel.message = @"Choose an installer, or the folder or zip file of a program that needs no installer.";
     if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
-    NSString *installer = panel.URL.path;
-    NSSet *before = [NSSet setWithArray:[self programs]];
+
+    NSString *path = panel.URL.path.stringByStandardizingPath;
+    BOOL isDir = NO;
+    [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
+    if (!isDir && ![path.pathExtension.lowercaseString isEqualToString:@"zip"]) [self runInstaller:path copiedTo:nil];
+    else if (isDir && [self isInWrapper:path])
+        self.status.stringValue = [NSString stringWithFormat:@"%@ is already on the C: drive.", path.lastPathComponent];
+    else [self importIntoWrapper:path];
+}
+
+/* Whether a file is on the C: drive, the Windows user's folder in Application Support with it. */
+- (BOOL)isInWrapper:(NSString *)path
+{
+    for (NSString *folder in @[ [self.wrapper driveCPath], DataFolderPath(self.wrapper) ])
+        if ([path.stringByResolvingSymlinksInPath hasPrefix:[folder.stringByResolvingSymlinksInPath stringByAppendingString:@"/"]]) return YES;
+    return NO;
+}
+
+/* Runs an installer: what it puts into the Windows user's folder and registry is the wrapper's. One that came in a zip
+   file or a folder of its own was copied to the C: drive to run; that copy goes when it has installed something. */
+- (void)runInstaller:(NSString *)installer copiedTo:(NSString *)copy
+{
+    NSArray *before = [self allChoices];
     self.wrapper.installing = YES;
     [self runWine:[self argsForFile:installer] directory:[installer stringByDeletingLastPathComponent]
               log:@"Install" message:@"Installing… (the installer runs in its own windows)" waitServer:YES
        completion:^(int status) {
         self.wrapper.installing = NO;
-        [self offerProgramsNotIn:before];
+        NSMutableArray *added = [[self allChoices] mutableCopy];
+        [added removeObjectsInArray:before];
+        if (copy && added.count) [[NSFileManager defaultManager] removeItemAtPath:copy error:NULL];
+        [self refresh];
+        if (added.count) [self offerChoices:added status:@"Installed."];
+        else self.status.stringValue = @"The installer added no programs.";
     }];
 }
 
-- (void)runOther:(id)sender
+/* The installer in a folder that has no program: the one nearest its top. nil when there is none. */
+- (NSString *)installerInFolder:(NSString *)folder
+{
+    NSString *best = nil;
+    for (NSString *item in [[NSFileManager defaultManager] enumeratorAtPath:folder])
+    {
+        NSString *name = item.lastPathComponent.lowercaseString;
+        if ([name hasPrefix:@"unins"] || [name rangeOfString:@"redist"].location != NSNotFound) continue;
+        if (![@[ @"exe", @"msi" ] containsObject:name.pathExtension]) continue;
+        if (!best || item.pathComponents.count < best.pathComponents.count) best = item;
+    }
+    return best ? [folder stringByAppendingPathComponent:best] : nil;
+}
+
+/* What the wrapper can open, shortcuts first. */
+- (NSArray *)allChoices
+{
+    NSArray *shortcuts = ShortcutChoices([self.wrapper driveCPath], DataFolderPath(self.wrapper));
+    return [shortcuts arrayByAddingObjectsFromArray:[self choicesForPrograms:[self programs] without:shortcuts]];
+}
+
+- (void)otherPicked:(id)sender
+{
+    Choice *choice = self.runOtherPopUp.selectedItem.representedObject;
+    if (choice || (choice = [self chooseOther:@"Choose a program to run."])) [self runChoice:choice];
+}
+
+/* Runs something once as the wrapper's own program runs, with the person's folders and registry. */
+- (void)runChoice:(Choice *)choice
+{
+    NSArray *args = choice.isLink ? @[ @"start", choice.program ] : [self argsForFile:choice.program];
+    NSString *directory = choice.directory ?: choice.isLink ? nil : [choice.program stringByDeletingLastPathComponent];
+
+    self.wrapper.runningProgram = YES;
+    [self runWine:[args arrayByAddingObjectsFromArray:SplitArguments(choice.arguments)] directory:choice.directory ?: directory
+              log:@"Other Program" message:[NSString stringWithFormat:@"Running %@…", choice.name]
+       waitServer:YES completion:^(int status) {
+        self.wrapper.runningProgram = NO;
+        [self refresh];  /* a store may have made shortcuts for what it installed */
+    }];
+}
+
+/* Asks for a program or a shortcut on the C: drive. Only what is in the wrapper can be run from it: for a program
+   outside, it offers to bring that in. nil when nothing was chosen. */
+- (Choice *)chooseOther:(NSString *)message
 {
     NSOpenPanel *panel = [self exePanel];
-    panel.directoryURL = [NSURL fileURLWithPath:[self.wrapper driveCPath]];
-    if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
-    NSString *path = panel.URL.path;
-    self.wrapper.installing = YES;
-    [self runWine:[self argsForFile:path] directory:[path stringByDeletingLastPathComponent]
-              log:@"Other Program" message:[NSString stringWithFormat:@"Running %@…", path.lastPathComponent]
-       waitServer:YES completion:^(int status) { self.wrapper.installing = NO; }];
+    NSString *driveC = [self.wrapper driveCPath], *data = DataFolderPath(self.wrapper), *current = [self.wrapper programUnixPath];
+
+    panel.allowedFileTypes = @[ @"exe", @"EXE", @"bat", @"BAT", @"lnk", @"LNK", @"url", @"URL" ];
+    panel.message = message;
+    panel.delegate = self;
+    panel.directoryURL = [NSURL fileURLWithPath:current ? [current stringByDeletingLastPathComponent] : driveC];
+    if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return nil;
+
+    NSString *path = panel.URL.path.stringByStandardizingPath;
+    if ([@[ @"lnk", @"url" ] containsObject:path.pathExtension.lowercaseString])
+    {
+        Choice *choice = ReadShortcut(path, driveC, data);
+        if (!choice)
+            [self tell:[NSString stringWithFormat:@"“%@” opens no program in “%@”.", path.lastPathComponent, [self.wrapper name]] information:@""];
+        return choice;
+    }
+    if ([self isInWrapper:path]) return [Choice choiceWithProgram:path];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"“%@” isn’t in “%@” yet.", path.lastPathComponent, [self.wrapper name]];
+    alert.informativeText = @"If it is an installer, run it. If it is the program itself, copy it in.";
+    [alert addButtonWithTitle:@"Run Installer"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Copy In"];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse answer) {
+        [alert.window orderOut:nil];
+        if (answer == NSAlertFirstButtonReturn) [self runInstaller:path copiedTo:nil];
+        else if (answer == NSAlertThirdButtonReturn) [self importIntoWrapper:path];
+    }];
+    return nil;
+}
+
+- (void)tell:(NSString *)message information:(NSString *)information
+{
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = message;
+    alert.informativeText = information;
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+}
+
+/* Whether a folder, by its path on the C: drive in lower case, holds programs of Windows itself or what comes with it:
+   nothing a wrapper is for. */
+- (BOOL)isWindowsOwnFolder:(NSString *)path
+{
+    if ([path isEqualToString:@"/windows"] || [path isEqualToString:@"/programdata"]) return YES;
+    for (NSString *name in @[ @"/common files", @"/internet explorer", @"/windows media player", @"/windows nt" ])
+        if ([path hasSuffix:name]) return YES;
+    return NO;
+}
+
+/* The panels that choose a program of the wrapper dim Windows' own folders. */
+- (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url
+{
+    NSString *path = url.path.stringByResolvingSymlinksInPath, *driveC = [self.wrapper driveCPath].stringByResolvingSymlinksInPath;
+
+    if (![path hasPrefix:[driveC stringByAppendingString:@"/"]]) return YES;
+    for (path = [path substringFromIndex:driveC.length].lowercaseString; path.length > 1; path = [path stringByDeletingLastPathComponent])
+        if ([self isWindowsOwnFolder:path]) return NO;
+    return YES;
 }
 
 /* The programs in the C: drive. Uninstallers and setup programs are left out, as are Windows' own folders
@@ -1933,10 +2232,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
             [e skipDescendants];
             continue;
         }
-        if ([lower isEqualToString:@"/windows"] ||
-            [lower isEqualToString:@"/programdata"] || [lower hasSuffix:@"/common files"] ||
-            [lower hasSuffix:@"/internet explorer"] || [lower hasSuffix:@"/windows media player"] ||
-            [lower hasSuffix:@"/windows nt"]) {
+        if ([self isWindowsOwnFolder:lower]) {
             [e skipDescendants];
             continue;
         }
@@ -1951,43 +2247,37 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     return found;
 }
 
-/* The programs an installer added. */
-- (void)offerProgramsNotIn:(NSSet *)before
+/* Asks whether the wrapper opens one of the things just added, when it opens nothing yet. Of programs without a
+   shortcut, the largest is first: a game's own executable is usually its largest. */
+- (void)offerChoices:(NSArray *)added status:(NSString *)status
 {
-    NSMutableArray *programs = [NSMutableArray array];
-    for (NSString *path in [self programs])
-        if (![before containsObject:path]) [programs addObject:path];
-    [self offerPrograms:programs];
-}
-
-/* Asks which of "programs" the wrapper runs, largest first: a game's own executable is usually its largest. */
-- (void)offerPrograms:(NSArray *)found
-{
-    NSMutableArray *programs = [found mutableCopy];
-    [programs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        unsigned long long sa = [[[NSFileManager defaultManager] attributesOfItemAtPath:a error:NULL] fileSize];
-        unsigned long long sb = [[[NSFileManager defaultManager] attributesOfItemAtPath:b error:NULL] fileSize];
+    unsigned long long (^size)(Choice *) = ^unsigned long long(Choice *choice) {
+        return [[[NSFileManager defaultManager] attributesOfItemAtPath:choice.program error:NULL] fileSize];
+    };
+    self.status.stringValue = status;
+    if ([self currentChoice]) return;
+    self.chooserItems = [added sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(Choice *a, Choice *b) {
+        BOOL as = [self.shortcuts containsObject:a], bs = [self.shortcuts containsObject:b];
+        if (as != bs) return as ? NSOrderedAscending : NSOrderedDescending;
+        if (as) return NSOrderedSame;
+        unsigned long long sa = size(a), sb = size(b);
         return sa > sb ? NSOrderedAscending : sa < sb ? NSOrderedDescending : NSOrderedSame;
     }];
-    if (!programs.count) {
-        self.status.stringValue = @"Installed. Choose the program to run.";
-        return;
-    }
-    self.chooserItems = programs;
-    self.chooserPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, 300)
+    self.chooserPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 260)
                                                    styleMask:NSTitledWindowMask backing:NSBackingStoreBuffered defer:NO];
     NSView *content = self.chooserPanel.contentView;
-    NSTextField *title = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 262, 480, 20)];
-    title.stringValue = @"Which program should this wrapper run?";
+    NSTextField *title = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 222, 380, 20)];
+    title.stringValue = [NSString stringWithFormat:@"What should “%@” open?", [self.wrapper name]];
     title.bezeled = NO; title.drawsBackground = NO; title.editable = NO;
     title.font = [NSFont boldSystemFontOfSize:13];
     [content addSubview:title];
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 56, 480, 198)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 56, 380, 158)];
     scroll.hasVerticalScroller = YES;
     scroll.borderType = NSBezelBorder;
     self.chooserTable = [[NSTableView alloc] initWithFrame:scroll.bounds];
-    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"path"];
-    col.width = 460;
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"name"];
+    col.width = 360;
+    col.editable = NO;  /* Return chooses */
     [self.chooserTable addTableColumn:col];
     self.chooserTable.headerView = nil;
     self.chooserTable.dataSource = self;
@@ -1997,11 +2287,11 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     scroll.documentView = self.chooserTable;
     [content addSubview:scroll];
     [self.chooserTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-    NSButton *ok = [[NSButton alloc] initWithFrame:NSMakeRect(394, 12, 112, 32)];
-    ok.title = @"Use Program"; ok.bezelStyle = NSRoundedBezelStyle; ok.keyEquivalent = @"\r";
+    NSButton *ok = [[NSButton alloc] initWithFrame:NSMakeRect(310, 12, 96, 32)];
+    ok.title = @"Choose"; ok.bezelStyle = NSRoundedBezelStyle; ok.keyEquivalent = @"\r";
     ok.target = self; ok.action = @selector(chooserOK:);
     [content addSubview:ok];
-    NSButton *cancel = [[NSButton alloc] initWithFrame:NSMakeRect(282, 12, 112, 32)];
+    NSButton *cancel = [[NSButton alloc] initWithFrame:NSMakeRect(214, 12, 96, 32)];
     cancel.title = @"Not Now"; cancel.bezelStyle = NSRoundedBezelStyle; cancel.keyEquivalent = @"\033";
     cancel.target = self; cancel.action = @selector(chooserCancel:);
     [content addSubview:cancel];
@@ -2012,7 +2302,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 
 - (id)tableView:(NSTableView *)tableView objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row
 {
-    return [self.chooserItems[row] substringFromIndex:[self.wrapper driveCPath].length - @"drive_c".length];
+    return [self.chooserItems[row] name];
 }
 
 - (void)endChooser
@@ -2025,27 +2315,52 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 - (void)chooserOK:(id)sender
 {
     NSInteger row = self.chooserTable.selectedRow;
-    NSString *program = row >= 0 ? self.chooserItems[row] : nil;
+    Choice *choice = row >= 0 ? self.chooserItems[row] : nil;
 
-    /* the sheet goes first: setting the program can end in an alert */
+    /* the sheet goes first: choosing can end in an alert */
     [self endChooser];
-    if (program) [self setProgram:program];
+    if (choice) [self setChoice:choice];
 }
 
 - (void)chooserCancel:(id)sender { [self endChooser]; }
 
-- (void)setProgram:(NSString *)path
+- (void)programPicked:(id)sender
 {
-    self.wrapper.config[kProgramKey] = [self.wrapper storedPathForUnixPath:path];
+    NSMenuItem *item = self.programPopUp.selectedItem;
+    Choice *choice = item.representedObject;
+
+    if (!choice)
+    {
+        [self fillMenus];  /* the menu shows the wrapper's again while the panel is open */
+        choice = [self chooseOther:@"Choose the program this app opens."];
+    }
+    else if ([choice isEqual:[self currentChoice]] && [choice.name isEqualToString:[self currentChoice].name]) return;
+    if (choice) [self setChoice:choice];
+}
+
+/* Gives the bundle the identifier of what it opens now (UpdateIdentity()), when the window goes: the wrapper is
+   opened under it the next time, while this window is the application that was opened. */
+- (void)finishIdentity
+{
+    BOOL configChanged;
+    UpdateIdentity(self.wrapper.config, &configChanged);
+    if (configChanged) [self.wrapper save];
+}
+
+/* Makes something what the wrapper opens. */
+- (void)setChoice:(Choice *)choice
+{
+    NSMutableDictionary *c = self.wrapper.config;
+    c[kProgramKey] = choice.isLink ? choice.program : [self.wrapper storedPathForUnixPath:choice.program];
+    c[kArgumentsKey] = choice.arguments ?: @"";
+    [c removeObjectsForKeys:@[ kProgramNameKey, kDirectoryKey, kProgramIconKey, kIconProgramKey ]];
+    if (choice.isLink || ![choice.name hasPrefix:choice.program.lastPathComponent]) c[kProgramNameKey] = choice.name;
+    if (choice.directory) c[kDirectoryKey] = [self.wrapper storedPathForUnixPath:choice.directory];
+    if (choice.icon) c[kProgramIconKey] = [self.wrapper storedPathForUnixPath:choice.icon];
     [self.wrapper save];
     MatchBundleIcon(self.wrapper);
-    BOOL configChanged;
-    IdentityChange change = UpdateIdentity(self.wrapper.config, &configChanged);
-    if (configChanged) [self.wrapper save];
-    if (change == IdentityIdentifierChanged)
-        AskToOpenAgain();
     [self refresh];
-    self.status.stringValue = [NSString stringWithFormat:@"%@ will run when this app opens.", path.lastPathComponent];
+    self.status.stringValue = [NSString stringWithFormat:@"%@ will run when this app opens.", choice.name];
 }
 
 /* The programs in a folder of the C: drive, as -programs finds them in the whole drive. */
@@ -2071,8 +2386,24 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     return folder;
 }
 
+/* Asks whether to run the installer that is all that a zip file or folder has. */
+- (void)offerInstaller:(NSString *)installer of:(NSString *)source copiedTo:(NSString *)folder
+{
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"“%@” has an installer in it.", source.lastPathComponent];
+    alert.informativeText = [NSString stringWithFormat:@"Do you want to run “%@”?", installer.lastPathComponent];
+    [alert addButtonWithTitle:@"Run Installer"];
+    [alert addButtonWithTitle:@"Cancel"];
+    self.status.stringValue = @"";
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse answer) {
+        [alert.window orderOut:nil];
+        if (answer == NSAlertFirstButtonReturn) [self runInstaller:installer copiedTo:folder];
+        else [[NSFileManager defaultManager] removeItemAtPath:folder error:NULL];
+    }];
+}
+
 /* Copies a program, a folder or a zip file from outside the wrapper into C:\Programs, in the background,
-   then sets the program, or asks which one when the copy has several. */
+   then offers its programs (-offerChoices:status:). */
 - (void)importIntoWrapper:(NSString *)source
 {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -2138,7 +2469,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
             ok = [bfm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:&error]
                     && [bfm copyItemAtPath:source toPath:program error:&error];
 
-        /* a run loop block, not the main dispatch queue: a modal alert that follows (AskToOpenAgain()) draws
+        /* a run loop block, not the main dispatch queue: a modal alert that follows draws
            nothing when it runs inside a main queue callout */
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
             if (!ok) {
@@ -2147,46 +2478,22 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
                         error ? [@": " stringByAppendingString:error.localizedDescription] : @"."];
                 return;
             }
-            if (program) { [self setProgram:program]; return; }
-            NSArray *found = [self programsInFolder:folder];
-            if (found.count == 1) [self setProgram:found[0]];
-            else if (found.count) {
-                self.status.stringValue = [NSString stringWithFormat:@"Copied %@.", source.lastPathComponent];
-                [self offerPrograms:found];
+            NSArray *found = program ? @[ program ] : [self programsInFolder:folder];
+            [self refresh];
+            if (found.count)
+                [self offerChoices:[self choicesForPrograms:found without:@[]]
+                            status:[NSString stringWithFormat:@"Copied %@.", source.lastPathComponent]];
+            else {
+                NSString *installer = [self installerInFolder:folder];
+                if (installer) [self offerInstaller:installer of:source copiedTo:folder];
+                else {
+                    [[NSFileManager defaultManager] removeItemAtPath:folder error:NULL];
+                    self.status.stringValue = [NSString stringWithFormat:@"%@ has no Windows program in it.", source.lastPathComponent];
+                }
             }
-            else self.status.stringValue = [NSString stringWithFormat:@"Copied %@, but it has no Windows program in it.",
-                    source.lastPathComponent];
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
     });
-}
-
-- (void)chooseProgram:(id)sender
-{
-    NSOpenPanel *panel = [self exePanel];
-    panel.allowedFileTypes = @[ @"exe", @"EXE", @"bat", @"BAT", @"zip", @"ZIP" ];
-    panel.canChooseDirectories = YES;
-    panel.message = @"Choose a program, or a folder or zip file to copy into the wrapper.";
-    NSString *current = [self.wrapper programUnixPath];
-    panel.directoryURL = [NSURL fileURLWithPath:current ? [current stringByDeletingLastPathComponent] : [self.wrapper driveCPath]];
-    if ([self runPanel:panel] != NSFileHandlingPanelOKButton) return;
-
-    NSString *path = panel.URL.path.stringByStandardizingPath;
-    NSString *driveC = [self.wrapper driveCPath].stringByResolvingSymlinksInPath;
-    NSString *resolved = path.stringByResolvingSymlinksInPath;
-    BOOL isDir = NO;
-
-    [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
-    if ([resolved hasPrefix:[driveC stringByAppendingString:@"/"]]) {
-        /* already in the wrapper: a program is set, a folder offers its programs */
-        if (!isDir) { [self setProgram:path]; return; }
-        NSArray *found = [self programsInFolder:path];
-        if (found.count == 1) [self setProgram:found[0]];
-        else if (found.count) [self offerPrograms:found];
-        else self.status.stringValue = @"That folder has no Windows program in it.";
-        return;
-    }
-    [self importIntoWrapper:path];
 }
 
 /* Saves the window's options; YES when the Mac driver options in the registry need applying. */
@@ -2227,7 +2534,7 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 - (void)runProgram:(id)sender
 {
     if ([self saveOptions]) ApplyRegistryOptions(self.wrapper, NO);
-    if (![self.wrapper programUnixPath]) { [self chooseProgram:nil]; return; }
+    [self finishIdentity];
     if (Relaunch(NO)) exit(0);
     ExecProgram(self.wrapper, @[]);
 }
@@ -2268,7 +2575,9 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
 
 - (void)windowWillClose:(NSNotification *)notification
 {
-    if (notification.object == self.window) [NSApp terminate:nil];
+    if (notification.object != self.window) return;
+    [self finishIdentity];
+    [NSApp terminate:nil];
 }
 
 @end
@@ -2395,8 +2704,7 @@ int main(int argc, const char *argv[])
         if (change == IdentityNameChanged && Relaunch(optionHeld))
             return 0;
 
-        NSString *program = [wrapper programUnixPath];
-        if (!optionHeld && program && [[NSFileManager defaultManager] fileExistsAtPath:program] && [wrapper prefixExists])
+        if (!optionHeld && [wrapper canRun])
             ExecProgram(wrapper, @[]);
 
         signal(SIGPIPE, SIG_IGN);
