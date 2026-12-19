@@ -1933,6 +1933,25 @@ static bool shader_cl_native_divide(void)
     return !keep;
 }
 
+/* log, exp and sincos are the GPU's own instructions, as in the shaders of draws. OpenCL's functions of those names are
+ * routines of a higher precision than Direct3D asks for, and log2(), sin() and cos() take 6 to 8 times as long; the native
+ * ones are within Direct3D's limits on NVIDIA's OpenCL of OS X 10.9 (~/WineskinTests/perf/tools/clnativemath.c), whose
+ * sqrt() and rsqrt() are the GPU's own already. WINESKIN_CL_PRECISE_MATH=1 uses the routines. */
+static const char shader_cl_prelude_native[] =
+    "#define log2 native_log2\n"
+    "#define exp2 native_exp2\n"
+    "#define sin native_sin\n"
+    "#define cos native_cos\n";
+
+static bool shader_cl_native_math(void)
+{
+    static int keep = -1;
+
+    if (keep < 0)
+        keep = !!getenv("WINESKIN_CL_PRECISE_MATH");
+    return !keep;
+}
+
 static void shader_cl_div(const struct wined3d_shader_instruction *ins)
 {
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
@@ -2079,6 +2098,41 @@ static void shader_cl_split_groups(const struct wined3d_shader *shader, bool sha
     }
 }
 
+/* Elements "first" to "last" of shader_cl_declare_split_array()'s function, by its index. */
+static void shader_cl_append_split_array_select(struct wined3d_string_buffer *buffer, unsigned int first, unsigned int last)
+{
+    unsigned int middle = first + (last - first + 1) / 2;
+
+    if (first == last)
+    {
+        shader_addline(buffer, "a%u", first);
+        return;
+    }
+    shader_addline(buffer, "(i < %u ? ", middle);
+    shader_cl_append_split_array_select(buffer, first, middle - 1);
+    shader_addline(buffer, " : ");
+    shader_cl_append_split_array_select(buffer, middle, last);
+    shader_addline(buffer, ")");
+}
+
+/* X<idx>_AT(i): the element "i" of an indexable temporary that is kept in "count" variables (shader_cl_split_array()). */
+static void shader_cl_declare_split_array(struct wined3d_string_buffer *buffer, unsigned int idx, unsigned int count)
+{
+    unsigned int i;
+
+    if (!count)
+        return;
+    shader_addline(buffer, "float4 W wx%u(int i", idx);
+    for (i = 0; i < count; ++i)
+        shader_addline(buffer, ", float4 a%u", i);
+    shader_addline(buffer, ")\n{\n    return ");
+    shader_cl_append_split_array_select(buffer, 0, count - 1);
+    shader_addline(buffer, ";\n}\n#define X%u_AT(i) wx%u(i", idx, idx);
+    for (i = 0; i < count; ++i)
+        shader_addline(buffer, ", X%u_%u", idx, i);
+    shader_addline(buffer, ")\n");
+}
+
 /* Writes the kernel's source to priv->shader_buffer and its bindings to "kernel". */
 static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *context_gl,
         struct shader_glsl_priv *priv, const struct wined3d_shader *shader,
@@ -2192,6 +2246,8 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
     /* See shader_cl_native_divide(). */
     shader_addline(buffer, "%s", shader_cl_native_divide() ? shader_cl_prelude_divide : "#define WDIV(a, b) ((a) / (b))\n");
     shader_addline(buffer, "%s", shader_cl_prelude_formats);
+    if (shader_cl_native_math())
+        shader_addline(buffer, "%s", shader_cl_prelude_native);
     shader_addline(buffer, "int W wcmp(uint f, float r, float t)\n{\n"
             "    switch (f)\n    {\n"
             "        case 1: return 0;\n        case 2: return r < t;\n        case 3: return r == t;\n"
@@ -2207,6 +2263,10 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
                     reg_maps->icb->data[4 * i + 2], reg_maps->icb->data[4 * i + 3]);
         shader_addline(buffer, "};\n");
     }
+
+    LIST_FOR_EACH_ENTRY(idx_temp_reg, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
+        shader_cl_declare_split_array(buffer, idx_temp_reg->register_idx,
+                shader_cl_split_array(reg_maps, idx_temp_reg->register_idx));
 
     for (i = 0; i < ARRAY_SIZE(reg_maps->resource_info); ++i)
     {
@@ -2422,6 +2482,12 @@ static bool shader_glsl_generate_cl_kernel(const struct wined3d_context_gl *cont
         shader_addline(buffer, "float4 R%u = 0.0f;\n", i);
     LIST_FOR_EACH_ENTRY(idx_temp_reg, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
     {
+        if ((count = shader_cl_split_array(reg_maps, idx_temp_reg->register_idx)))
+        {
+            for (i = 0; i < count; ++i)
+                shader_addline(buffer, "float4 X%u_%u = 0.0f;\n", idx_temp_reg->register_idx, i);
+            continue;
+        }
         shader_addline(buffer, "float4 X%u[%u];\n", idx_temp_reg->register_idx, idx_temp_reg->register_size);
     }
     shader_addline(buffer, "float4 tmp0 = 0.0f, tmp1 = 0.0f, tmp_precise[2];\n");

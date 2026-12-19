@@ -1155,6 +1155,10 @@ struct wined3d_shader_indexable_temp
     unsigned int register_idx;
     unsigned int register_size;
     unsigned int component_count;
+    /* WINESKIN: the components instructions write, and whether one writes an element whose index it computes, or
+     * one past the end (shader_cl_split_array()). */
+    unsigned int written_mask;
+    bool indexed_writes;
 };
 
 #define WINED3D_SHADER_VERSION(major, minor) (((major) << 8) | (minor))

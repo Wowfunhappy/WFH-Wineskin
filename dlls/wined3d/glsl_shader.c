@@ -4472,6 +4472,25 @@ static bool shader_glsl_imm_float_changes(const struct wined3d_shader_register *
     return false;
 }
 
+/* WINESKIN: the number of elements of the indexable temporary x<idx> when an OpenCL kernel keeps them in variables
+ * of their own, X<idx>_<element>, and 0 when it keeps them in an array. OpenCL puts a private array in memory, where
+ * each access costs about as much as 100 arithmetic instructions: a kernel that copies a vector to an array in a loop,
+ * to pick a component by index, took 5.5 times as long with it (~/WineskinTests/twostep). An element read by a
+ * computed index is selected from the variables (shader_cl_declare_split_array()). Arrays written by a computed index
+ * and arrays that would take more than half of a thread's 63 registers stay in memory. */
+static unsigned int shader_cl_split_array(const struct wined3d_shader_reg_maps *reg_maps, unsigned int idx)
+{
+    const struct wined3d_shader_indexable_temp *temp;
+
+    LIST_FOR_EACH_ENTRY(temp, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
+    {
+        if (temp->register_idx == idx)
+            return temp->indexed_writes || temp->register_size > 32
+                    || temp->register_size * wined3d_popcount(temp->written_mask) > 32 ? 0 : temp->register_size;
+    }
+    return 0;
+}
+
 static void shader_glsl_get_register_name(const struct wined3d_shader_register *reg,
         enum wined3d_data_type data_type, struct wined3d_string_buffer *register_name,
         BOOL *is_swizzled, const struct wined3d_shader_context *ctx)
@@ -4906,6 +4925,16 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
             break;
 
         case WINED3DSPR_IDXTEMP:
+            if (priv->cl_key && (length = shader_cl_split_array(reg_maps, reg->idx[0].offset))) /* WINESKIN */
+            {
+                if (reg->idx[1].rel_addr)
+                    string_buffer_sprintf(register_name, "X%u_AT(%s + %u)",
+                            reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);
+                else
+                    string_buffer_sprintf(register_name, "X%u_%u",
+                            reg->idx[0].offset, min(reg->idx[1].offset, length - 1));
+                break;
+            }
             if (reg->idx[1].rel_addr)
                 string_buffer_sprintf(register_name, "X%u[%s + %u]",
                         reg->idx[0].offset, rel_param1.param_str, reg->idx[1].offset);

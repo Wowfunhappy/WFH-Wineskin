@@ -716,6 +716,25 @@ static void shader_record_input_components(struct wined3d_shader_reg_maps *reg_m
     reg_maps->input_components[src->reg.idx[0].offset] |= components;
 }
 
+/* WINESKIN: see struct wined3d_shader_indexable_temp. */
+static void shader_record_indexable_temp_write(struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_shader_dst_param *dst)
+{
+    const struct wined3d_shader_register *reg = &dst->reg;
+    struct wined3d_shader_indexable_temp *temp;
+
+    if (reg->type != WINED3DSPR_IDXTEMP)
+        return;
+    LIST_FOR_EACH_ENTRY(temp, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
+    {
+        if (temp->register_idx != reg->idx[0].offset)
+            continue;
+        temp->written_mask |= dst->write_mask & WINED3DSP_WRITEMASK_ALL;
+        if (reg->idx[1].rel_addr || reg->idx[1].offset >= temp->register_size)
+            temp->indexed_writes = true;
+    }
+}
+
 static BOOL shader_record_register_usage(struct wined3d_shader *shader, struct wined3d_shader_reg_maps *reg_maps,
         const struct wined3d_shader_register *reg, enum wined3d_shader_type shader_type, unsigned int constf_size)
 {
@@ -1699,6 +1718,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                     return E_OUTOFMEMORY;
 
                 *reg = ins.declaration.indexable_temp;
+                reg->written_mask = 0;
+                reg->indexed_writes = false;
                 list_add_tail(&reg_maps->indexable_temps, &reg->entry);
             }
         }
@@ -1986,6 +2007,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
                         shader_version.type, constf_size))
                     return WINED3DERR_INVALIDCALL;
                 shader_record_input_read(reg_maps, &ins.dst[i].reg, FALSE); /* WINESKIN */
+                shader_record_indexable_temp_write(reg_maps, &ins.dst[i]); /* WINESKIN */
 
                 if (shader_version.type == WINED3D_SHADER_TYPE_VERTEX)
                 {
