@@ -747,7 +747,6 @@ static void wined3d_cs_exec_present(struct wined3d_cs *cs, const void *data)
     }
     else
         swapchain->swapchain_ops->swapchain_present(swapchain, &op->src_rect, &op->dst_rect, op->swap_interval, op->flags);
-    wined3d_shader_precompile_presented(); /* WINESKIN */
 
     /* Discard buffers if the swap effect allows it. */
     back_buffer = swapchain->back_buffers[desc->backbuffer_count - 1];

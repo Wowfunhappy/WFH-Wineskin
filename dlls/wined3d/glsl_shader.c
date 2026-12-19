@@ -165,17 +165,20 @@ struct shader_glsl_priv
      * whether to generate without one (a carrier that did not compile). */
     struct glsl_nvfp_program *nvfp_pending;
     bool nvfp_suppress;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects(): whether objects are released, after how many
-     * milliseconds unattached, the objects that hold their code, least recently attached first (struct
-     * glsl_shared_shader), and how many hold a placeholder's. While a generator runs again for an object
-     * (shader_glsl_regenerate()), "restore_id" is that object, "restore_hash" the hash of its source,
-     * "generated" whether the generator reached its compile, and "restored" whether it compiled the source;
+    /* WINESKIN: see wined3d_glsl_make_shader_room(): whether objects are released, whether all are before each new
+     * program (for tests), the objects that hold their code, least recently attached first (struct
+     * glsl_shared_shader), and how many those are and how many hold a placeholder's. "wanted" is set by the thread
+     * that watches the address space, and "room" counts the objects still to give up for it. While a generator runs
+     * again for an object (shader_glsl_regenerate()), "restore_id" is that object, "restore_hash" the hash of its
+     * source, "generated" whether the generator reached its compile, and "restored" whether it compiled the source;
      * "restores" counts the objects that got their source back (shader_glsl_restore_object()). */
     struct
     {
-        bool enabled;
-        DWORD after;
+        bool enabled, always;
         struct list idle;
+        LONG idle_count, wanted;
+        unsigned int room;
+        HANDLE thread, stop;
         unsigned int released, restores;
         GLuint restore_id;
         UINT64 restore_hash;
@@ -1239,14 +1242,13 @@ struct glsl_shared_shader
     GLuint id;
     GLint type;                 /* 0 until a second shader asked for the source or a variant took it */
     unsigned int refs;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     struct list idle_entry;     /* in shader_glsl_priv.release.idle while it is a variant's and holds its code */
-    DWORD attached;             /* GetTickCount() when it was compiled, taken or attached for a link */
     bool variant;               /* the object of a variant of a Direct3D shader (find_glsl_vertex_shader(), ...) */
     bool released;              /* it holds a placeholder's code */
 };
 
-/* WINESKIN: compiles the placeholder of a stage into "id" (wined3d_glsl_release_idle_objects()). */
+/* WINESKIN: compiles the placeholder of a stage into "id" (wined3d_glsl_make_shader_room()). */
 static void shader_glsl_compile_placeholder(const struct wined3d_gl_info *gl_info, GLenum type, GLuint id)
 {
     char source[160];
@@ -1281,7 +1283,6 @@ static void shader_glsl_compile_placeholder(const struct wined3d_gl_info *gl_inf
 /* WINESKIN: the object was attached for a link, or a shader was compiled to it: it holds its code. */
 static void shader_glsl_object_attached(struct shader_glsl_priv *priv, struct glsl_shared_shader *shared)
 {
-    shared->attached = GetTickCount();
     if (!shared->variant)
         return;
     if (shared->released)
@@ -1289,12 +1290,14 @@ static void shader_glsl_object_attached(struct shader_glsl_priv *priv, struct gl
         shared->released = false;
         --priv->release.released;
     }
+    if (list_empty(&shared->idle_entry))
+        InterlockedIncrement(&priv->release.idle_count);
     list_remove(&shared->idle_entry);
     list_add_tail(&priv->release.idle, &shared->idle_entry);
 }
 
 /* WINESKIN: "id" of GL type "type" is the object of a new variant of a Direct3D shader, generated without a
- * translation of the NVIDIA fast path: see wined3d_glsl_release_idle_objects(). */
+ * translation of the NVIDIA fast path: see wined3d_glsl_make_shader_room(). */
 static void shader_glsl_track_variant(struct shader_glsl_priv *priv, GLuint id, GLenum type)
 {
     struct glsl_shared_shader *shared;
@@ -1309,30 +1312,42 @@ static void shader_glsl_track_variant(struct shader_glsl_priv *priv, GLuint id, 
         shader_glsl_object_attached(priv, shared);
 }
 
-/* WINESKIN: shader objects that no program is to be linked from give their code back.
+/* WINESKIN: shader objects are given up when a 32-bit process runs out of address space, and only then.
  *
  * The driver keeps a compiled shader object's code in the process, ~110 KB of
  * the Mac's half of a 32-bit process's address space for each of the
  * thousands of objects a game can have (Ori and the Blind Forest has ~3,300),
- * and wined3d keeps every object for the programs it may link later. A
- * linked program has code of its own and doesn't change until it is linked
- * again (~/WineskinTests/shrelease/probe/firstdraw.c: it draws what it was
- * linked from, at its first draw too, after its objects were compiled again
- * from other sources), so an object is needed only for programs still to be
- * linked from it, and in steady play new programs are rare.
+ * and wined3d keeps every object for the programs it may link later. As long
+ * as there is space they all stay: an object that is compiled already saves
+ * the render thread a compile when a program needs it.
  *
- * In a 32-bit process, the object of a variant of a Direct3D shader
- * (shader_glsl_track_variant()) that no program was linked from for
- * priv->release.after milliseconds (SHADER_RELEASE_AFTER_DEFAULT seconds; the
- * environment's WINESKIN_SHADER_RELEASE_AFTER=<seconds> sets it) is compiled
- * again from a placeholder of its stage here, at a presentation,
- * SHADER_RELEASE_BATCH at a time; the driver frees its code
- * (~/WineskinTests/oricrash-probe/shmem.c: 343 MB for Ori's 3,199 objects).
- * The object, and so its name, stays: programs are found by their objects'
- * names (struct glsl_program_key), which a deleted object would give back to
- * the driver to hand out again. Objects released early leave their space to
- * what the driver allocates later; its heap doesn't give freed space back to
- * the address space.
+ * A thread of the device (shader_glsl_space_thread()) looks once a second at
+ * the address space left to the Mac's side. Below SHADER_LOW_SPACE it asks for
+ * room, which the command stream thread makes at its next presentations
+ * (wined3d_glsl_make_shader_room()): SHADER_ROOM_OBJECTS objects, at most
+ * SHADER_ROOM_BATCH a presentation, those least likely to be needed first:
+ *
+ * 1. Objects of variants of Direct3D shaders (shader_glsl_track_variant())
+ *    that the program has had, least recently linked from first. A linked
+ *    program has code of its own and doesn't change until it is linked again
+ *    (~/WineskinTests/shrelease/probe/firstdraw.c: it draws what it was linked
+ *    from, at its first draw too, after its objects were compiled again from
+ *    other sources), so such an object is needed only for another program to
+ *    be linked from it.
+ * 2. Objects compiled ahead of time that the program has not asked for yet
+ *    (shader_precompile.h precompile_evict()).
+ *
+ * The driver's heap keeps the space an object gives back for its own later
+ * allocations, and the process's free address space does not grow with it
+ * (Ori: 220 MB given back, at the least 941 MB free against 937). So room is
+ * asked for again only when the free space has shrunk by SHADER_SPACE_STEP
+ * since the last time, not for as long as it is low.
+ *
+ * An object of the first kind is compiled again from a placeholder of its
+ * stage, and the driver frees its code (~/WineskinTests/oricrash-probe/shmem.c:
+ * 343 MB for Ori's 3,199 objects). The object, and so its name, stays: programs
+ * are found by their objects' names (struct glsl_program_key), which a deleted
+ * object would give back to the driver to hand out again.
  *
  * Every attachment of such an object for a link (set_glsl_shader_program(),
  * wined3d_glsl_so_emu_program()) first gives it its source back
@@ -1349,33 +1364,28 @@ static void shader_glsl_track_variant(struct shader_glsl_priv *priv, GLuint id, 
  * variant with a translation of the NVIDIA fast path (a 64-bit process's)
  * keeps its code.
  *
- * WINESKIN_NO_SHADER_RELEASE=1 keeps every object's code; a 64-bit process
- * keeps it too. */
-#define SHADER_RELEASE_AFTER_DEFAULT    30
-#define SHADER_RELEASE_BATCH            16
+ * WINESKIN_NO_SHADER_RELEASE=1 keeps the objects of the first kind. For tests,
+ * WINESKIN_SHADER_LOW_SPACE=<MB> sets the limit and
+ * WINESKIN_SHADER_RELEASE_ALWAYS=1 releases every object before each new
+ * program. A 64-bit process keeps everything. */
+#define SHADER_ROOM_OBJECTS     256
+#define SHADER_ROOM_BATCH       16
+#define SHADER_SPACE_STEP       (4u * 1024 * 1024)
 
-/* At a presentation, with the device's context current. */
-void wined3d_glsl_release_idle_objects(struct wined3d_context_gl *context_gl)
+/* Releases up to "max" of the objects programs were linked from. Returns how many. */
+static unsigned int shader_glsl_release_objects(const struct wined3d_gl_info *gl_info, struct shader_glsl_priv *priv,
+        unsigned int max)
 {
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    struct wined3d_device *device = context_gl->c.device;
-    struct shader_glsl_priv *priv;
     unsigned int count = 0;
     struct list *head;
-    DWORD now;
 
-    if (device->shader_backend != &glsl_shader_backend || !(priv = device->shader_priv) || !priv->release.enabled
-            || list_empty(&priv->release.idle))
-        return;
-    now = GetTickCount();
-    while (count < SHADER_RELEASE_BATCH && (head = list_head(&priv->release.idle)))
+    while (count < max && (head = list_head(&priv->release.idle)))
     {
         struct glsl_shared_shader *shared = LIST_ENTRY(head, struct glsl_shared_shader, idle_entry);
 
-        if (now - shared->attached < priv->release.after)
-            break;
         list_remove(&shared->idle_entry);
         list_init(&shared->idle_entry);
+        InterlockedDecrement(&priv->release.idle_count);
         shader_glsl_compile_placeholder(gl_info, shared->type, shared->id);
         shared->released = true;
         ++count;
@@ -1386,7 +1396,60 @@ void wined3d_glsl_release_idle_objects(struct wined3d_context_gl *context_gl)
         checkGLcall("release shader objects");
         TRACE_(d3d_perf)("Released %u shader objects; %u hold a placeholder.\n", count, priv->release.released);
     }
+    return count;
 }
+
+/* At a presentation, with the device's context current. */
+void wined3d_glsl_make_shader_room(struct wined3d_context_gl *context_gl)
+{
+#ifndef _WIN64
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_device *device = context_gl->c.device;
+    struct shader_glsl_priv *priv;
+    unsigned int count;
+
+    if (device->shader_backend != &glsl_shader_backend || !(priv = device->shader_priv))
+        return;
+    if (ReadNoFence(&priv->release.wanted))
+    {
+        InterlockedExchange(&priv->release.wanted, 0);
+        priv->release.room = SHADER_ROOM_OBJECTS;
+    }
+    if (!priv->release.room)
+        return;
+    count = shader_glsl_release_objects(gl_info, priv, min(priv->release.room, SHADER_ROOM_BATCH));
+    priv->release.room -= count;
+    if (count)
+        return;
+    if ((count = precompile_evict(gl_info, priv->release.room)))
+        TRACE_(d3d_perf)("Little address space is left: gave up %u compiled shaders.\n", count);
+    priv->release.room = 0;
+#endif
+}
+
+#ifndef _WIN64
+static DWORD WINAPI shader_glsl_space_thread(void *arg)
+{
+    struct shader_glsl_priv *priv = arg;
+    SIZE_T space, last = ~(SIZE_T)0;
+
+    SetThreadDescription(GetCurrentThread(), L"wined3d_shader_space");
+    while (WaitForSingleObject(priv->release.stop, 1000) == WAIT_TIMEOUT)
+    {
+        if (!precompile_space_low(&space))
+        {
+            last = ~(SIZE_T)0;
+        }
+        else if (space < last - SHADER_SPACE_STEP)
+        {
+            TRACE_(d3d_perf)("%u MB of address space are left.\n", (unsigned int)(space >> 20));
+            last = space;
+            InterlockedExchange(&priv->release.wanted, 1);
+        }
+    }
+    return 0;
+}
+#endif
 
 static int glsl_shared_shader_compare_hash(const void *key, const struct wine_rb_entry *entry)
 {
@@ -1433,6 +1496,8 @@ static void shader_glsl_release_object(const struct wined3d_gl_info *gl_info, GL
             return;
         wine_rb_remove(&priv->shared_by_id, &shared->id_entry);
         wine_rb_remove(&priv->shared_by_hash, &shared->hash_entry);
+        if (!list_empty(&shared->idle_entry)) /* WINESKIN */
+            InterlockedDecrement(&priv->release.idle_count);
         list_remove(&shared->idle_entry); /* WINESKIN */
         if (shared->released) /* WINESKIN */
             --priv->release.released;
@@ -1477,7 +1542,7 @@ static GLuint shader_glsl_compile_or_take(const struct wined3d_gl_info *gl_info,
             {
                 TRACE("Shader object %u has the source of %u.\n", shared->id, shader);
                 GL_EXTCALL(glDeleteShader(shader));
-                /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+                /* WINESKIN: see wined3d_glsl_make_shader_room() */
                 if (shared->released)
                 {
                     TRACE_(d3d_perf)("Shader object %u gets its source back.\n", shared->id);
@@ -1492,7 +1557,7 @@ static GLuint shader_glsl_compile_or_take(const struct wined3d_gl_info *gl_info,
     }
 
     /* a dump (WINESKIN_D3D_GLSL_DUMP) gets every shader's source: each is compiled here */
-    if (!shader_glsl_dump_directory() && (ready = wined3d_shader_precompile_take(gl_info, shader, src)))
+    if (!shader_glsl_dump_directory() && (ready = wined3d_shader_precompile_take(gl_info, priv ? &priv->release.idle_count : NULL, shader, src)))
         shader = ready;
     else
         shader_glsl_compile(gl_info, shader, src);
@@ -1504,7 +1569,6 @@ static GLuint shader_glsl_compile_or_take(const struct wined3d_gl_info *gl_info,
         shared->type = 0;
         shared->refs = 1;
         list_init(&shared->idle_entry); /* WINESKIN */
-        shared->attached = GetTickCount();
         shared->variant = shared->released = false;
         if (wine_rb_put(&priv->shared_by_id, &shared->id, &shared->id_entry) == -1)
             free(shared);
@@ -16155,7 +16219,7 @@ static GLuint find_glsl_fragment_shader(const struct wined3d_context_gl *context
     gl_shaders[shader_data->num_gl_shaders].nvfp = priv->nvfp_pending; /* WINESKIN */
     priv->nvfp_pending = NULL;
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     shader_glsl_track_variant(priv, gl_shaders[shader_data->num_gl_shaders - 1].nvfp ? 0 : ret,
             GL_FRAGMENT_SHADER);
 
@@ -16306,7 +16370,7 @@ static GLuint find_glsl_vertex_shader(const struct wined3d_context_gl *context_g
     }
     gl_shaders[shader_data->num_gl_shaders].nvfp = shader_glsl_nvfp_keep_carrier(priv, ret); /* WINESKIN */
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     shader_glsl_track_variant(priv, gl_shaders[shader_data->num_gl_shaders - 1].nvfp ? 0 : ret,
             GL_VERTEX_SHADER);
 
@@ -16378,7 +16442,7 @@ static GLuint find_glsl_hull_shader(const struct wined3d_context_gl *context_gl,
     gl_shaders[shader_data->num_gl_shaders].nvfp_shadow_mask = nvfp_shadow_mask;
     gl_shaders[shader_data->num_gl_shaders].minmax_mask = minmax_mask;
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     shader_glsl_track_variant(priv, gl_shaders[shader_data->num_gl_shaders - 1].nvfp ? 0 : ret,
             GL_TESS_CONTROL_SHADER);
 
@@ -16446,7 +16510,7 @@ static GLuint find_glsl_domain_shader(const struct wined3d_context_gl *context_g
     gl_shaders[shader_data->num_gl_shaders].nvfp = shader_glsl_nvfp_keep_carrier(priv, ret); /* WINESKIN */
     gl_shaders[shader_data->num_gl_shaders].args = *args;
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     shader_glsl_track_variant(priv, gl_shaders[shader_data->num_gl_shaders - 1].nvfp ? 0 : ret,
             GL_TESS_EVALUATION_SHADER);
 
@@ -16514,14 +16578,14 @@ static GLuint find_glsl_geometry_shader(const struct wined3d_context_gl *context
     gl_shaders[shader_data->num_gl_shaders].nvfp = shader_glsl_nvfp_keep_carrier(priv, ret); /* WINESKIN */
     gl_shaders[shader_data->num_gl_shaders].args = *args;
     gl_shaders[shader_data->num_gl_shaders++].id = ret;
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     shader_glsl_track_variant(priv, gl_shaders[shader_data->num_gl_shaders - 1].nvfp ? 0 : ret,
             GL_GEOMETRY_SHADER);
 
     return ret;
 }
 
-/* WINESKIN: see wined3d_glsl_release_idle_objects(). Runs the generator of the variant of "shader" whose object is
+/* WINESKIN: see wined3d_glsl_make_shader_room(). Runs the generator of the variant of "shader" whose object is
  * "shared" again, with the variant's arguments, and compiles into that object if the source it generates has the
  * object's hash. Returns whether it compiled; priv->release.generated tells whether priv->shader_buffer holds the
  * generated source. */
@@ -16583,7 +16647,7 @@ static bool shader_glsl_regenerate(const struct wined3d_context_gl *context_gl, 
 }
 
 /* WINESKIN: "id" is about to be attached to a program to link, for "shader" (NULL for none). An object that holds a
- * placeholder's code (wined3d_glsl_release_idle_objects()) gets its source back first: the source its variant's
+ * placeholder's code (wined3d_glsl_make_shader_room()) gets its source back first: the source its variant's
  * generator generates again, if it has the object's hash, or else the shader cache's source of that hash. Returns
  * FALSE when it holds a placeholder's code still: there is no source with its hash, and a program linked from it
  * would not be the one it was before. */
@@ -18330,10 +18394,9 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     entry->minmax_locations = NULL; /* WINESKIN */
     memset(&entry->cb_uniforms, 0, sizeof(entry->cb_uniforms)); /* WINESKIN */
     memset(&entry->so_emu_cb_uniforms, 0, sizeof(entry->so_emu_cb_uniforms)); /* WINESKIN */
-    /* WINESKIN: with WINESKIN_SHADER_RELEASE_AFTER=0, for tests, every object gives its code back before each new program, which
-     * restores the ones it is linked from. */
-    while (priv->release.enabled && !priv->release.after && !list_empty(&priv->release.idle))
-        wined3d_glsl_release_idle_objects((struct wined3d_context_gl *)context_gl);
+    /* WINESKIN: for tests, see wined3d_glsl_make_shader_room() */
+    if (priv->release.always)
+        shader_glsl_release_objects(gl_info, priv, ~0u);
 
     /* Add the hash table entry */
     add_glsl_program_entry(priv, entry);
@@ -19807,20 +19870,17 @@ static HRESULT shader_glsl_alloc(struct wined3d_device *device, const struct win
     /* WINESKIN: see struct glsl_shared_shader */
     wine_rb_init(&priv->shared_by_hash, glsl_shared_shader_compare_hash);
     wine_rb_init(&priv->shared_by_id, glsl_shared_shader_compare_id);
-    /* WINESKIN: see wined3d_glsl_release_idle_objects() */
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
     list_init(&priv->release.idle);
 #ifndef _WIN64
     if (!(priv->release.enabled = !getenv("WINESKIN_NO_SHADER_RELEASE")))
-    {
         TRACE_(d3d_perf)("Shader objects keep their code (WINESKIN_NO_SHADER_RELEASE).\n");
-    }
-    else
-    {
-        const char *after = getenv("WINESKIN_SHADER_RELEASE_AFTER");
-
-        priv->release.after = (after && *after ? strtoul(after, NULL, 10) : SHADER_RELEASE_AFTER_DEFAULT) * 1000;
-        TRACE_(d3d_perf)("Shader objects not attached for %lu s give their code back.\n", priv->release.after / 1000);
-    }
+    priv->release.always = priv->release.enabled && getenv("WINESKIN_SHADER_RELEASE_ALWAYS");
+    /* a small stack: it is address space too */
+    if (!(priv->release.stop = CreateEventW(NULL, TRUE, FALSE, NULL))
+            || !(priv->release.thread = CreateThread(NULL, 0x10000, shader_glsl_space_thread, priv,
+            STACK_SIZE_PARAM_IS_A_RESERVATION, NULL)))
+        ERR("Failed to watch the address space, error %lu.\n", GetLastError());
 #endif
 
     priv->next_constant_version = 1;
@@ -19850,6 +19910,15 @@ static void shader_glsl_free(struct wined3d_device *device, struct wined3d_conte
 {
     struct shader_glsl_priv *priv = device->shader_priv;
 
+    /* WINESKIN: see wined3d_glsl_make_shader_room() */
+    if (priv->release.thread)
+    {
+        SetEvent(priv->release.stop);
+        WaitForSingleObject(priv->release.thread, INFINITE);
+        CloseHandle(priv->release.thread);
+    }
+    if (priv->release.stop)
+        CloseHandle(priv->release.stop);
     wined3d_shader_precompile_stop(); /* WINESKIN */
     if (context) shader_glsl_free_object_pools(priv, wined3d_context_gl(context)->gl_info); /* WINESKIN */
     wine_rb_destroy(&priv->program_lookup, NULL, NULL);

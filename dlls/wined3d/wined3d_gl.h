@@ -1130,7 +1130,7 @@ GLuint wined3d_glsl_so_emu_program(struct wined3d_context_gl *context_gl, const 
         unsigned int *components, GLint *scale_location);
 GLuint wined3d_glsl_so_emu_restore_program(struct wined3d_context_gl *context_gl);
 /* WINESKIN: see glsl_shader.c. */
-void wined3d_glsl_release_idle_objects(struct wined3d_context_gl *context_gl);
+void wined3d_glsl_make_shader_room(struct wined3d_context_gl *context_gl);
 void wined3d_context_gl_flush_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_const_bo_address *data, size_t size);
 void wined3d_context_gl_free_fence(struct wined3d_fence *fence);
