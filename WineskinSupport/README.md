@@ -553,8 +553,8 @@ on a thread with an OpenGL context of its own (`dlls/winemac.drv/cocoa_present_g
 win32u's framebuffer surface, each frame is copied into an IOSurface, and the thread draws that into the
 window and swaps with the game's swap interval, while the game goes on with its next frame. At most one swap
 waits. At 60 Hz with vertical sync, Nex Machina runs at 45-46 frames a second instead of 32-33 and Sable at
-47 instead of 33-36. It takes about 90 MB of a 32-bit game's address space at 1920x1080.
-`HKCU\Software\Wine\Mac Driver\SwapThread` = `n` turns it off. Windows whose pixel format has multisampling,
+47 instead of 33-36. It is on in 64-bit processes only: it would take about 90 MB of a 32-bit game's address
+space at 1920x1080. `HKCU\Software\Wine\Mac Driver\SwapThread` = `y` or `n` sets it for both. Windows whose pixel format has multisampling,
 stereo, accumulation or auxiliary buffers, a copying swap or colours of other than 8 bits swap on the
 game's own context.
 

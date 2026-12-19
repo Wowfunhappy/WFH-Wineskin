@@ -57,7 +57,8 @@ bool enable_app_nap = false;
 bool native_menu_bar = true; /* WINESKIN */
 bool native_file_dialogs = true; /* WINESKIN */
 bool full_screen_space = true; /* WINESKIN */
-bool swap_thread = true; /* WINESKIN: see cocoa_present_gl.m */
+/* WINESKIN: see cocoa_present_gl.m; its buffers take ~90 MB of address space for a 1920x1080 window, too much for a 32-bit process */
+bool swap_thread = sizeof(void *) > 4;
 bool paced_vertical_sync = false; /* WINESKIN: see -[WineOpenGLContext wine_paceToDisplay:] */
 
 pthread_key_t macdrv_thread_data_key = 0;

@@ -1231,7 +1231,8 @@ void macdrv_opengl_surface_detach(struct macdrv_client_surface *surface)
 /* WINESKIN: whether a presenter swaps a new window drawable's buffers, where one can show what the drawable would: whole
  * frames of an opaque surface with 8 bits a colour. The program then draws into a framebuffer surface (win32u). Formats
  * with multisampling, stereo, accumulation or auxiliary buffers or a copying swap draw into the window themselves.
- * The Mac Driver setting SwapThread=n turns it off; WINESKIN_SWAP_THREAD=0 or 1 in the environment goes before the setting. */
+ * It is on in 64-bit processes (swap_thread); the Mac Driver setting SwapThread=y or n sets it for both kinds, and
+ * WINESKIN_SWAP_THREAD=0 or 1 in the environment goes before the setting. */
 static BOOL macdrv_surface_presents_framebuffer(struct opengl_drawable *drawable)
 {
     const pixel_format *pf = &pixel_formats[drawable->format - 1];
