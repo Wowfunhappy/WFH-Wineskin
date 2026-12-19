@@ -3660,32 +3660,73 @@ static void *wined3d_cs_st_require_space(struct wined3d_device_context *context,
  * glGetShaderiv(), each waiting for a lock of GLEngine the other holds; with or without the multithreaded
  * engine), and the other thread's calls can also wait forever on what the command stream's context has
  * queued and not flushed. While such another thread exists (wined3d_gl_workers, shader_precompile.h), the
- * command stream thread holds wined3d_command_cs while it runs an operation, polls queries or flushes, and
- * flushes its context before it lets the lock go to that thread (wined3d_gl_worker_waiting) or goes idle;
- * the other thread makes its calls holding the lock, between those. */
+ * command stream thread holds wined3d_command_cs while it runs an operation, polls queries or flushes; the other
+ * thread makes its calls holding the lock, between those, and only while the command stream's context has nothing
+ * queued that isn't flushed (wined3d_gl_worker_cs->gl_unflushed).
+ *
+ * When the other thread wants the lock (wined3d_gl_worker_waiting), the command stream thread flushes after the
+ * operation it is in, or at once when it has none, and hands the lock over: it sets wined3d_gl_worker_handover and the
+ * event the other thread waits on, and takes the lock again only after that thread has had it. So each turn of the
+ * other thread costs one flush. The command stream thread flushes before it goes to sleep, and the lock is free then.
+ *
+ * The other thread decides by two things how much of the time it takes (shader_precompile.h
+ * precompile_gl_lock()): since when the command stream has had nothing to do (idle_since), and how long in all the
+ * command stream thread has waited for the lock (wined3d_gl_worker_waited). Times are the performance counter's. */
 LONG wined3d_gl_workers;
 LONG wined3d_gl_worker_waiting;
+LONG wined3d_gl_worker_handover;
+HANDLE wined3d_gl_worker_event;
+LONGLONG wined3d_gl_worker_waited;
+struct wined3d_cs *wined3d_gl_worker_cs;
+
+/* Only the command stream thread writes it. A 32-bit process has no 64-bit store but this one. */
+static void wined3d_cs_set_idle_since(struct wined3d_cs *cs, LONGLONG time)
+{
+    LONGLONG old = cs->idle_since, seen;
+
+    while ((seen = InterlockedCompareExchange64(&cs->idle_since, time, old)) != old)
+        old = seen;
+}
 
 static void wined3d_cs_command_lock(struct wined3d_cs *cs)
 {
     if ((cs->serialize_commands || ReadNoFence(&wined3d_gl_workers)) && !cs->command_lock_depth++)
-        EnterCriticalSection(&wined3d_command_cs);
+    {
+        BOOL handover = cs == wined3d_gl_worker_cs && ReadNoFence(&wined3d_gl_worker_handover);
+
+        if (handover || !TryEnterCriticalSection(&wined3d_command_cs))
+        {
+            LONGLONG start = wineskin_qpc();
+
+            while (handover && ReadNoFence(&wined3d_gl_worker_handover))
+                SwitchToThread();
+            EnterCriticalSection(&wined3d_command_cs);
+            InterlockedExchangeAdd64(&wined3d_gl_worker_waited, wineskin_qpc() - start);
+        }
+        WriteNoFence(&cs->gl_unflushed, 1);
+    }
 }
 
-static void wined3d_cs_gl_worker_flush(void)
+static void wined3d_cs_gl_worker_flush(struct wined3d_cs *cs)
 {
     struct wined3d_context_gl *context_gl;
 
     if ((context_gl = wined3d_context_gl_get_current()))
         context_gl->gl_info->gl_ops.gl.p_glFlush();
+    WriteNoFence(&cs->gl_unflushed, 0);
 }
 
 static void wined3d_cs_command_unlock(struct wined3d_cs *cs)
 {
     if (cs->command_lock_depth && !--cs->command_lock_depth)
     {
-        if (ReadNoFence(&wined3d_gl_worker_waiting))
-            wined3d_cs_gl_worker_flush();
+        if (cs == wined3d_gl_worker_cs && ReadNoFence(&wined3d_gl_worker_waiting))
+        {
+            if (ReadNoFence(&cs->gl_unflushed))
+                wined3d_cs_gl_worker_flush(cs);
+            InterlockedExchange(&wined3d_gl_worker_handover, 1);
+            SetEvent(wined3d_gl_worker_event);
+        }
         LeaveCriticalSection(&wined3d_command_cs);
     }
 }
@@ -3697,12 +3738,25 @@ static void wined3d_cs_command_unlock(struct wined3d_cs *cs)
  * thread waits for the lock while the device that stops the last worker holds it) and then start the next one. */
 void wined3d_cs_begin_gl_worker(struct wined3d_cs *cs)
 {
+    wined3d_gl_worker_cs = cs;
+    WriteNoFence(&cs->gl_unflushed, 1);
     InterlockedIncrement(&wined3d_gl_workers);
     if (!cs->command_lock_depth)
     {
         cs->command_lock_depth = 1;
         EnterCriticalSection(&wined3d_command_cs);
     }
+}
+
+/* WINESKIN: while the command stream has nothing to do: flushes for the other thread, and hands it the lock if it wants
+ * it (wined3d_cs_command_lock()). */
+static void wined3d_cs_idle_flush(struct wined3d_cs *cs)
+{
+    if (!ReadNoFence(&wined3d_gl_workers) || !ReadNoFence(&cs->gl_unflushed))
+        return;
+    wined3d_cs_command_lock(cs);
+    wined3d_cs_gl_worker_flush(cs);
+    wined3d_cs_command_unlock(cs);
 }
 
 static void wined3d_cs_st_submit(struct wined3d_device_context *context, enum wined3d_cs_queue_id queue_id)
@@ -3721,11 +3775,15 @@ static void wined3d_cs_st_submit(struct wined3d_device_context *context, enum wi
         ERR("Invalid opcode %#x.\n", opcode);
     else
     {
+        if (cs->idle_since) /* WINESKIN: see wined3d_cs_command_lock() */
+            wined3d_cs_set_idle_since(cs, 0);
         wined3d_cs_command_lock(cs); /* WINESKIN */
         if (wined3d_cl_pending(cs->c.device)) /* WINESKIN */
             wined3d_cs_cl_before_op(cs, &data[start]);
         wined3d_cs_op_handlers[opcode](cs, &data[start]);
         wined3d_cs_command_unlock(cs); /* WINESKIN */
+        if (ReadNoFence(&wined3d_gl_workers)) /* WINESKIN */
+            wined3d_cs_set_idle_since(cs, wineskin_qpc());
     }
 
     if (cs->data == data)
@@ -4824,11 +4882,12 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
                     wined3d_cs_command_unlock(cs);
                 }
                 /* WINESKIN: see wined3d_cs_command_lock() */
-                if (!spin_count && ReadNoFence(&wined3d_gl_workers))
+                if (ReadNoFence(&wined3d_gl_workers))
                 {
-                    wined3d_cs_command_lock(cs);
-                    wined3d_cs_gl_worker_flush();
-                    wined3d_cs_command_unlock(cs);
+                    if (!spin_count)
+                        wined3d_cs_set_idle_since(cs, wineskin_qpc());
+                    if (ReadNoFence(&wined3d_gl_worker_waiting))
+                        wined3d_cs_idle_flush(cs);
                 }
                 if (!spin_count && wined3d_hitch_log_on) /* WINESKIN: see hitch_log.c */
                     hitch_idle = wined3d_hitch_begin();
@@ -4855,9 +4914,14 @@ static DWORD WINAPI wined3d_cs_run(void *ctx)
 no_flush: /* WINESKIN */
                     idle_poll = TRUE; /* WINESKIN: see cs_query_poll_due() */
                     if (poll)
+                    {
                         poll = WINED3D_CS_QUERY_POLL_INTERVAL - 1;
+                    }
                     else
+                    {
+                        wined3d_cs_idle_flush(cs); /* WINESKIN */
                         wined3d_cs_wait_event(cs);
+                    }
                 }
                 continue;
             }
@@ -4870,6 +4934,8 @@ no_flush: /* WINESKIN */
         spin_count = 0;
         idle_poll = FALSE; /* WINESKIN */
         idle_start = 0; /* WINESKIN */
+        if (cs->idle_since) /* WINESKIN: see wined3d_cs_command_lock() */
+            wined3d_cs_set_idle_since(cs, 0);
 
         run = wined3d_cs_execute_next(cs, queue);
     }

@@ -58,7 +58,13 @@
  * programs the command stream thread has linked for a draw of its own in this run: the driver
  * has their code. (Unity draws with all the shaders of a game while it loads.) Each step
  * (a shader, or linking and drawing) takes the OpenGL calls for itself, so that the command stream
- * thread can go on between them.
+ * thread can go on between them (precompile_gl_lock()).
+ *
+ * NVIDIA's driver also keeps the code on the disk, in a file for each executable, for the processes
+ * that start later (~/WineskinTests/perf/tools/procwarm.c: a first draw takes 2.4 ms in the next one,
+ * 143 ms in the first). Linking and drawing ahead then saves the program nothing, and the worker only
+ * compiles the shaders: once PRECOMPILE_CACHED_DRAWS draws in a row were quick, it draws with one program in
+ * PRECOMPILE_CACHED_PROBE, and with all again when such a draw is slow.
  *
  * A 32-bit process can run out of address space, and a compiled shader
  * object that waits to be taken holds about 120 KB of it. When little is left,
@@ -71,9 +77,8 @@
  * is kept beside the cache in <name>.glsl-cache.use; a source given up that
  * the program uses again is compiled when it is drawn with, like one never
  * seen, and is compiled ahead from then on. Nothing is given up for its age
- * or number alone. After its pass the worker stays in such a process, without its OpenGL
- * context (while a worker has one, the command stream thread locks each operation and
- * flushes when it goes idle), to write that file.
+ * or number alone. After its pass the worker stays in such a process to write that file,
+ * without its OpenGL context (while a worker has one, the command stream thread locks each operation).
  *
  * HKCU\Software\Wine\Direct3D\ShaderPrecompile "n" (or WINE_D3D_CONFIG
  * "ShaderPrecompile=n") turns it off. WINEDEBUG=+d3d_perf reports what the
@@ -106,6 +111,9 @@ WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 #define SHADER_LOW_SPACE        (160u * 1024 * 1024)
 #define PRECOMPILE_JUDGE        48          /* sources asked for that decide about another build's file */
 #define PRECOMPILE_JUDGE_STOP   16          /* the fewest that decide when the device stops */
+#define PRECOMPILE_CACHED_US    10000       /* a first draw that takes less had the program's code from the driver's cache */
+#define PRECOMPILE_CACHED_DRAWS 16          /* so many of them in a row, and only one program in */
+#define PRECOMPILE_CACHED_PROBE 8           /* so many is still drawn with */
 
 struct precompile_header
 {
@@ -796,6 +804,48 @@ static GLuint precompile_compile(const struct wined3d_gl_info *gl_info, GLenum t
 static BOOL precompile_gl_lock(void);
 static void precompile_gl_unlock(void);
 
+/* Gives each sampler of the current program a texture unit of its own. They all have unit 0 after a link, and OpenGL
+ * refuses a draw with samplers of two types at one unit, for which the driver then generates no code. */
+static void precompile_set_sampler_units(const struct wined3d_gl_info *gl_info, GLuint program)
+{
+    GLint count = 0, size, location, units[32], unit = 0, i, j;
+    char name[128];
+    GLenum type;
+
+    GL_EXTCALL(glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count));
+    for (i = 0; i < count; ++i)
+    {
+        name[0] = 0;
+        GL_EXTCALL(glGetActiveUniform(program, i, sizeof(name), NULL, &size, &type, name));
+        switch (type)
+        {
+            case GL_SAMPLER_1D: case GL_SAMPLER_2D: case GL_SAMPLER_3D: case GL_SAMPLER_CUBE:
+            case GL_SAMPLER_1D_SHADOW: case GL_SAMPLER_2D_SHADOW: case GL_SAMPLER_CUBE_SHADOW:
+            case GL_SAMPLER_2D_RECT: case GL_SAMPLER_2D_RECT_SHADOW:
+            case GL_SAMPLER_1D_ARRAY: case GL_SAMPLER_2D_ARRAY: case GL_SAMPLER_CUBE_MAP_ARRAY:
+            case GL_SAMPLER_1D_ARRAY_SHADOW: case GL_SAMPLER_2D_ARRAY_SHADOW: case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW:
+            case GL_SAMPLER_2D_MULTISAMPLE: case GL_SAMPLER_2D_MULTISAMPLE_ARRAY: case GL_SAMPLER_BUFFER:
+            case GL_INT_SAMPLER_1D: case GL_INT_SAMPLER_2D: case GL_INT_SAMPLER_3D: case GL_INT_SAMPLER_CUBE:
+            case GL_INT_SAMPLER_2D_RECT: case GL_INT_SAMPLER_1D_ARRAY: case GL_INT_SAMPLER_2D_ARRAY:
+            case GL_INT_SAMPLER_CUBE_MAP_ARRAY: case GL_INT_SAMPLER_2D_MULTISAMPLE:
+            case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY: case GL_INT_SAMPLER_BUFFER:
+            case GL_UNSIGNED_INT_SAMPLER_1D: case GL_UNSIGNED_INT_SAMPLER_2D: case GL_UNSIGNED_INT_SAMPLER_3D:
+            case GL_UNSIGNED_INT_SAMPLER_CUBE: case GL_UNSIGNED_INT_SAMPLER_2D_RECT:
+            case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY: case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
+            case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY: case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE:
+            case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY: case GL_UNSIGNED_INT_SAMPLER_BUFFER:
+                break;
+            default:
+                continue;
+        }
+        size = min(size, (GLint)ARRAY_SIZE(units));
+        for (j = 0; j < size; ++j)
+            units[j] = unit++;
+        location = GL_EXTCALL(glGetUniformLocation(program, name));
+        GL_EXTCALL(glUniform1iv(location, size, units));
+    }
+}
+
 /* The worker's draw with recorded program "idx": link it and draw once into a
  * framebuffer of its sample count. First its shaders, each while this thread
  * has the OpenGL calls: an entry the worker has not compiled yet it compiles
@@ -804,14 +854,16 @@ static void precompile_gl_unlock(void);
  * entries' objects are held (busy) while they are linked, so that the command
  * stream thread takes them only afterwards. No entry is busy while this
  * thread waits for the OpenGL calls: the command stream thread may wait for a
- * busy one while it has them. Returns whether the draw was made; "compiled" counts the shaders. */
+ * busy one while it has them. Without "draw" only the shaders that nobody has compiled yet are compiled.
+ * Returns whether the draw was made, and in "draw_us" how long it took; "compiled" counts the shaders. */
 static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, unsigned int idx,
-        GLuint fbo[2], GLuint vao, unsigned int *compiled)
+        GLuint fbo[2], GLuint vao, BOOL draw, unsigned int *draw_us, unsigned int *compiled)
 {
+    LARGE_INTEGER start, end, frequency;
     GLuint ids[4] = {0}, own[4] = {0}, program;
     struct precompile_program_data data;
     int held[4] = {-1, -1, -1, -1};
-    BOOL ok = FALSE, used, locked;
+    BOOL ok = FALSE, used, locked = FALSE;
     GLint status = 0;
     unsigned int i;
 
@@ -823,8 +875,24 @@ static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, unsig
     {
         unsigned int first = i, last = i, k;
 
-        if (i < 4 && !data.shaders[i])
-            continue;
+        if (i < 4)
+        {
+            int e;
+
+            /* no turn for a shader that needs no work */
+            if (!data.shaders[i])
+                continue;
+            EnterCriticalSection(&precompile_cs);
+            used = (e = find_entry_index(data.shaders[i])) >= 0 && (precompile.entries[e].state == PRECOMPILE_READY
+                    || (!draw && precompile.entries[e].state != PRECOMPILE_PENDING));
+            LeaveCriticalSection(&precompile_cs);
+            if (used)
+                continue;
+        }
+        else if (!draw)
+        {
+            goto done;
+        }
         if (!(locked = precompile_gl_lock()))
             goto done;
         EnterCriticalSection(&precompile_cs);
@@ -934,10 +1002,15 @@ static BOOL precompile_warm_program(const struct wined3d_gl_info *gl_info, unsig
         GL_EXTCALL(glBindFramebuffer(GL_FRAMEBUFFER, fbo[data.samples > 1]));
         GL_EXTCALL(glBindVertexArray(vao));
         GL_EXTCALL(glUseProgram(program));
+        precompile_set_sampler_units(gl_info, program);
+        QueryPerformanceCounter(&start);
         gl_info->gl_ops.gl.p_glDrawArrays(data.primitive, 0, data.primitive == GL_TRIANGLES_ADJACENCY ? 6
                 : data.primitive == GL_LINES_ADJACENCY ? 4 : 3);
         GL_EXTCALL(glUseProgram(0));
         gl_info->gl_ops.gl.p_glFinish();
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        *draw_us = (end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart;
         ok = gl_info->gl_ops.gl.p_glGetError() == GL_NO_ERROR;
     }
     GL_EXTCALL(glDeleteProgram(program));
@@ -983,22 +1056,111 @@ static GLuint precompile_create_fbo(const struct wined3d_gl_info *gl_info, unsig
  * its thread to answer messages, so the thread looks at its queue between
  * programs and shaders and is gone when the list is done. */
 /* The worker makes its OpenGL calls holding wined3d_command_cs, between the command stream thread's
- * operations (wined3d_cs_command_lock()): it takes the lock when the command stream thread doesn't hold it,
- * so that the worker only uses the time that thread leaves; FALSE when the device stops first, whose thread
- * holds the lock and waits for the worker. */
+ * operations (wined3d_cs_command_lock()), one step (a shader, or a link and a draw) at a time. A step can take 95 ms
+ * and can't be interrupted, and a command stream thread that has something to do meanwhile waits. How long it has
+ * waited is what the worker costs the program, and the worker keeps that to PRECOMPILE_SHARE percent of the
+ * time: it has a credit that grows by that share of the time, up to PRECOMPILE_CREDIT_US, and that each wait is taken
+ * from. A step may overdraw it, and the next one then begins only when it is made up for.
+ *
+ * - It begins with a credit of PRECOMPILE_OPENING_US. A pass whose programs the driver has on its disk takes seconds
+ *   (The Witness, 531 programs: 5 s of OpenGL calls), and the first seconds after a program made its device are the
+ *   ones in which waiting is noticed least.
+ * - While the command stream has nothing to do (a program that loads, or one that waits for the display) steps make
+ *   nobody wait and follow each other.
+ * - In a running program a step begins when the command stream has had nothing to do for PRECOMPILE_IDLE_US,
+ *   which is more often the end of a frame than a gap inside one.
+ * - A program that leaves no such time (without vertical sync, or slower than the display) gets a step whenever
+ *   the credit is full, so that the pass ends there too.
+ *
+ * For tests, WINESKIN_PRECOMPILE_SHARE=<percent> sets the share, 100 for no limit, and
+ * WINESKIN_PRECOMPILE_OPENING=<milliseconds> the first credit. */
+#define PRECOMPILE_SHARE        5
+#define PRECOMPILE_OPENING_US   4000000
+#define PRECOMPILE_CREDIT_US    30000
+#define PRECOMPILE_IDLE_US      300
+
+static struct
+{
+    LONGLONG frequency, last, credit, waited, waited_before;
+    unsigned int share, count;
+}
+precompile_turns;
+
+static BOOL precompile_turn_due(void)
+{
+    LONGLONG now, waited, idle_since, full;
+    LARGE_INTEGER counter;
+
+    QueryPerformanceCounter(&counter);
+    now = counter.QuadPart;
+    waited = InterlockedCompareExchange64(&wined3d_gl_worker_waited, 0, 0);
+    if (!precompile_turns.frequency)
+    {
+        const char *env = getenv("WINESKIN_PRECOMPILE_SHARE"), *opening = getenv("WINESKIN_PRECOMPILE_OPENING");
+
+        precompile_turns.share = env && *env ? strtoul(env, NULL, 10) : PRECOMPILE_SHARE;
+        QueryPerformanceFrequency(&counter);
+        precompile_turns.frequency = counter.QuadPart;
+        precompile_turns.credit = precompile_turns.frequency
+                * (opening && *opening ? (LONGLONG)strtoul(opening, NULL, 10) * 1000 : PRECOMPILE_OPENING_US) / 1000000;
+        precompile_turns.last = now;
+        precompile_turns.waited = precompile_turns.waited_before = waited;
+    }
+    if (precompile_turns.share >= 100)
+        return TRUE;
+    full = precompile_turns.frequency * PRECOMPILE_CREDIT_US / 1000000;
+    if (precompile_turns.credit < full)
+        precompile_turns.credit = min(full, precompile_turns.credit
+                + (now - precompile_turns.last) * precompile_turns.share / 100);
+    precompile_turns.credit -= waited - precompile_turns.waited;
+    precompile_turns.last = now;
+    precompile_turns.waited = waited;
+
+    if (precompile_turns.credit >= full)
+        return TRUE;
+    idle_since = InterlockedCompareExchange64(&wined3d_gl_worker_cs->idle_since, 0, 0);
+    return precompile_turns.credit > 0 && idle_since
+            && now - idle_since >= precompile_turns.frequency * PRECOMPILE_IDLE_US / 1000000;
+}
+
+/* FALSE when the device stops first, whose thread holds the lock and waits for the worker. The lock is taken when it is
+ * free and everything is flushed, or else handed over by the command stream thread (wined3d_cs_command_lock()). A
+ * turn that isn't handed over soon is asked for again only if one is still due: the command stream may have gone on. */
 static BOOL precompile_gl_lock(void)
 {
-    InterlockedExchange(&wined3d_gl_worker_waiting, 1);
-    while (!TryEnterCriticalSection(&wined3d_command_cs))
+    for (;;)
     {
         if (precompile.stop)
         {
             InterlockedExchange(&wined3d_gl_worker_waiting, 0);
+            InterlockedExchange(&wined3d_gl_worker_handover, 0);
             return FALSE;
         }
-        Sleep(1);
+        if (!ReadNoFence(&wined3d_gl_worker_handover))
+        {
+            if (!precompile_turn_due())
+            {
+                Sleep(1);
+                continue;
+            }
+            if (TryEnterCriticalSection(&wined3d_command_cs))
+            {
+                if (!ReadNoFence(&wined3d_gl_worker_cs->gl_unflushed))
+                    break;
+                LeaveCriticalSection(&wined3d_command_cs);
+            }
+            InterlockedExchange(&wined3d_gl_worker_waiting, 1);
+            WaitForSingleObject(wined3d_gl_worker_event, 5);
+            InterlockedExchange(&wined3d_gl_worker_waiting, 0);
+        }
+        if (ReadNoFence(&wined3d_gl_worker_handover))
+        {
+            EnterCriticalSection(&wined3d_command_cs);
+            break;
+        }
     }
-    InterlockedExchange(&wined3d_gl_worker_waiting, 0);
+    InterlockedExchange(&wined3d_gl_worker_handover, 0);
+    ++precompile_turns.count;
     return TRUE;
 }
 
@@ -1010,7 +1172,7 @@ static void precompile_gl_unlock(void)
 static DWORD WINAPI precompile_thread(void *arg)
 {
     const struct wined3d_gl_info *gl_info = precompile.gl_info;
-    unsigned int i, compiled = 0, failed = 0, warmed = 0, skipped = 0, samples = 0;
+    unsigned int i, compiled = 0, failed = 0, warmed = 0, skipped = 0, samples = 0, cached = 0, undrawn = 0, draw_us;
     LARGE_INTEGER start, now, frequency;
     GLuint fbo[2] = {0}, vao = 0;
     PIXELFORMATDESCRIPTOR pfd;
@@ -1023,6 +1185,7 @@ static DWORD WINAPI precompile_thread(void *arg)
     SetThreadDescription(GetCurrentThread(), L"wined3d_shader_precompile");
     TRACE_(d3d_perf)("Shader precompile worker started.\n");
 
+    memset(&precompile_turns, 0, sizeof(precompile_turns));
     if (!(window = CreateWindowA(WINED3D_OPENGL_WINDOW_CLASS_NAME, "WineD3D shader precompile window",
             WS_OVERLAPPEDWINDOW, 10, 10, 10, 10, NULL, NULL, NULL, NULL))
             || !(dc = GetDC(window)))
@@ -1066,7 +1229,7 @@ static DWORD WINAPI precompile_thread(void *arg)
     for (i = 0; i < precompile.programs_loaded && !precompile.stop; ++i)
     {
         DWORD program_samples;
-        BOOL used;
+        BOOL used, draw;
 
         EnterCriticalSection(&precompile_cs);
         program_samples = precompile.programs[i].data.samples;
@@ -1087,8 +1250,16 @@ static DWORD WINAPI precompile_thread(void *arg)
             break;
         }
 #endif
-        if (precompile_warm_program(gl_info, i, fbo, vao, &compiled))
+        draw = cached < PRECOMPILE_CACHED_DRAWS || !(i % PRECOMPILE_CACHED_PROBE);
+        if (precompile_warm_program(gl_info, i, fbo, vao, draw, &draw_us, &compiled))
+        {
             ++warmed;
+            cached = draw_us < PRECOMPILE_CACHED_US ? cached + 1 : 0;
+        }
+        else if (!draw)
+        {
+            ++undrawn;
+        }
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
             DispatchMessageW(&msg);
     }
@@ -1103,8 +1274,8 @@ static DWORD WINAPI precompile_thread(void *arg)
         locked = FALSE;
     }
     QueryPerformanceCounter(&now);
-    TRACE_(d3d_perf)("Drew with %u of %u programs (%u left out, in use already) in %u ms.\n", warmed,
-            precompile.programs_loaded, skipped,
+    TRACE_(d3d_perf)("Drew with %u of %u programs (%u left out, in use already, %u as the driver has their code) in %u ms.\n",
+            warmed, precompile.programs_loaded, skipped, undrawn,
             (unsigned int)((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart));
 
     for (i = 0; i < precompile.loaded && !precompile.stop; ++i)
@@ -1170,6 +1341,9 @@ static DWORD WINAPI precompile_thread(void *arg)
     QueryPerformanceCounter(&now);
     TRACE_(d3d_perf)("Precompiled %u shaders in %u ms, %u failed.\n", compiled,
             (unsigned int)((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart), failed);
+    TRACE_(d3d_perf)("Precompiled in %u turns; the command stream waited %u ms for them.\n", precompile_turns.count,
+            (unsigned int)((InterlockedCompareExchange64(&wined3d_gl_worker_waited, 0, 0) - precompile_turns.waited_before)
+            * 1000 / frequency.QuadPart));
 
 done:
     /* without the lock when the device stops: its thread waits for this one meanwhile */
@@ -1230,7 +1404,9 @@ static void precompile_start_worker(void)
      * starting with this operation's */
     if (context_gl && precompile.share_ctx && precompile.pixel_format)
         wined3d_cs_begin_gl_worker(context_gl->c.device->cs);
-    if (!precompile.share_ctx || !precompile.pixel_format
+    if (!wined3d_gl_worker_event) /* kept for the next device's worker */
+        wined3d_gl_worker_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!precompile.share_ctx || !precompile.pixel_format || !wined3d_gl_worker_event
             || !(precompile.progress = CreateEventW(NULL, TRUE, FALSE, NULL))
             || !(precompile.thread = CreateThread(NULL, 0, precompile_thread, NULL, 0, NULL)))
     {

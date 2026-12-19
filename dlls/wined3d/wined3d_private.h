@@ -4186,6 +4186,8 @@ struct wined3d_cs
     DWORD thread_id;
     BOOL serialize_commands;
     unsigned int command_lock_depth; /* WINESKIN: see wined3d_cs_command_lock() */
+    LONG gl_unflushed;               /* WINESKIN: see there */
+    LONGLONG DECLSPEC_ALIGN(8) idle_since; /* WINESKIN: see there; 0 while there are operations to run */
 
     struct wined3d_cs_queue queue[WINED3D_CS_QUEUE_COUNT];
     size_t data_size, start, end;
@@ -5747,6 +5749,10 @@ extern CRITICAL_SECTION wined3d_command_cs;
 /* WINESKIN: see wined3d_cs_command_lock() */
 extern LONG wined3d_gl_workers;
 extern LONG wined3d_gl_worker_waiting;
+extern LONG wined3d_gl_worker_handover;
+extern HANDLE wined3d_gl_worker_event;
+extern LONGLONG wined3d_gl_worker_waited;
+extern struct wined3d_cs *wined3d_gl_worker_cs;
 void wined3d_cs_begin_gl_worker(struct wined3d_cs *cs);
 
 #endif
