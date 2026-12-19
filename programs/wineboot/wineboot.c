@@ -1673,6 +1673,16 @@ static void update_user_profile(void)
 }
 
 /* execute rundll32 on the wine.inf file if necessary */
+/* WINESKIN: sets whether what this process and the ones it starts change of HKEY_CURRENT_USER is the wrapper's
+ * (registry.c in the server), and returns what it was */
+static BOOL set_wrapper_registry( BOOL enable )
+{
+    ULONG value = enable;
+
+    if (NtSetInformationProcess( GetCurrentProcess(), ProcessWineskinWrapperRegistry, &value, sizeof(value) )) return enable;
+    return value;
+}
+
 static void update_wineprefix( BOOL force )
 {
     const WCHAR *config_dir = _wgetenv( L"WINECONFIGDIR" );
@@ -1698,6 +1708,7 @@ static void update_wineprefix( BOOL force )
     {
         HANDLE process;
         DWORD count = 0;
+        BOOL wrapper = set_wrapper_registry( TRUE ); /* WINESKIN: the prefix is the wrapper's */
 
         if ((process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST )))
         {
@@ -1726,6 +1737,7 @@ static void update_wineprefix( BOOL force )
         }
         install_root_pnp_devices();
         update_user_profile();
+        set_wrapper_registry( wrapper );
 
         TRACE( "wine: configuration in %s has been updated.\n", debugstr_w(prettyprint_configdir()) );
     }
@@ -1932,14 +1944,23 @@ int __cdecl main( int argc, char *argv[] )
 
     if (init || (kill && !restart))
     {
+        /* WINESKIN: the services run for all programs of the session, whichever came first */
+        BOOL wrapper = set_wrapper_registry( FALSE );
+
         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServices", FALSE, FALSE );
         start_services_process();
+        set_wrapper_registry( wrapper );
     }
     if (init || update) update_wineprefix( update );
 
     create_volatile_environment_registry_key();
     create_known_dlls();
-    initialize_internet();
+    {
+        /* WINESKIN: the proxy is the Mac's */
+        BOOL wrapper = set_wrapper_registry( FALSE );
+        initialize_internet();
+        set_wrapper_registry( wrapper );
+    }
     create_sqmclient_registry_key();
 
     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunOnce", TRUE, TRUE );

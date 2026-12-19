@@ -1782,6 +1782,20 @@ void server_init_process( struct thread_data *data )
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
                      config_dir );
 
+    /* WINESKIN: the launcher starts installers and the configuration window's tools with this variable: what they
+     * set for the current user is the wrapper's (registry.c in the server). The processes they start have it from the
+     * server, not from the environment, so that one can change it for its own. */
+    if (getenv( "WINESKIN_WRAPPER_REGISTRY" ))
+    {
+        SERVER_START_REQ( set_process_wrapper_registry )
+        {
+            req->enable = 1;
+            wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        unsetenv( "WINESKIN_WRAPPER_REGISTRY" );
+    }
+
     native_machine = supported_machines[0];
     if (is_machine_64bit( native_machine ))
     {

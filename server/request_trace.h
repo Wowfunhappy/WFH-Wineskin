@@ -3578,6 +3578,16 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
+static void dump_set_process_wrapper_registry_request( const struct set_process_wrapper_registry_request *req )
+{
+    fprintf( stderr, " enable=%d", req->enable );
+}
+
+static void dump_set_process_wrapper_registry_reply( const struct set_process_wrapper_registry_reply *req )
+{
+    fprintf( stderr, " previous=%d", req->previous );
+}
+
 typedef void (*dump_func)( const void *req );
 
 static const dump_func req_dumpers[REQ_NB_REQUESTS] =
@@ -3894,6 +3904,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_request,
     (dump_func)dump_d3dkmt_sync_signal_request,
     (dump_func)dump_alpc_create_port_request,
+    (dump_func)dump_set_process_wrapper_registry_request,
 };
 
 static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
@@ -4210,6 +4221,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_d3dkmt_sync_wait_reply,
     NULL,
     (dump_func)dump_alpc_create_port_reply,
+    (dump_func)dump_set_process_wrapper_registry_reply,
 };
 
 static const char * const req_names[REQ_NB_REQUESTS] =
@@ -4526,6 +4538,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "d3dkmt_sync_wait",
     "d3dkmt_sync_signal",
     "alpc_create_port",
+    "set_process_wrapper_registry",
 };
 
 static const struct

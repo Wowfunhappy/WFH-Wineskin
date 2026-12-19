@@ -4396,3 +4396,11 @@ enum inproc_sync_type
 @REPLY
     obj_handle_t        handle;         /* handle to the ALPC port */
 @END
+
+
+/* WINESKIN: Set whether what the current process, and the ones it starts, change of HKEY_CURRENT_USER is the wrapper's */
+@REQ(set_process_wrapper_registry)
+    int                 enable;         /* the wrapper's, or the person's who runs it */
+@REPLY
+    int                 previous;       /* what it was */
+@END

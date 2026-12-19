@@ -107,6 +107,7 @@ static NSString *const kIdentifierPathKey = @"IdentifierPath";
 static NSString *DataFolderPath(Wrapper *w);
 static NSString *FolderRedirects(Wrapper *w, BOOL ready);
 static NSString *CacheFolderPath(Wrapper *w);
+static NSString *UserRegistryPath(Wrapper *w);
 /* While the build makes a wrapper's prefix, the Windows user's folder stays in it: nothing of the person
    who builds it is in the prefix, and nothing of the prefix in that person's Application Support. */
 static BOOL keepUserFolderInPrefix;
@@ -472,6 +473,9 @@ static NSString *UnpackedLibraries(NSString *lib)
     [env removeObjectForKey:@"WINESKIN_FOLDERS"];
     NSString *folders = FolderRedirects(self, NO);
     if (folders.length) env[@"WINESKIN_FOLDERS"] = folders;
+    [env removeObjectsForKeys:@[ @"WINESKIN_USER_REGISTRY", @"WINESKIN_WRAPPER_REGISTRY" ]];
+    NSString *registry = UserRegistryPath(self);
+    if (registry) env[@"WINESKIN_USER_REGISTRY"] = registry;
     [env removeObjectForKey:@"WINESKIN_CACHE_FOLDER"];
     if (!keepUserFolderInPrefix) env[@"WINESKIN_CACHE_FOLDER"] = CacheFolderPath(self);
     env[@"CFProcessPath"] = [[NSBundle mainBundle] executablePath];
@@ -550,11 +554,15 @@ static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *dir
     return task;
 }
 
-/* The user folders are put in place first: the environment tells Wine where they are. */
+/* Starts an installer or a tool for the wrapper, or has Wine set up its registry: what it sets there is the
+   wrapper's (UserRegistryPath()). The user folders are put in place first: the environment tells Wine where they
+   are. */
 static NSTask *StartWine(Wrapper *w, NSArray *args, NSString *directory, NSString *logName)
 {
     if ([w prefixExists] && !keepUserFolderInPrefix) ApplyDataFolders(w);
-    return StartWineWithEnvironment(w, args, directory, logName, [w environment]);
+    NSMutableDictionary *env = [[w environment] mutableCopy];
+    env[@"WINESKIN_WRAPPER_REGISTRY"] = @"1";
+    return StartWineWithEnvironment(w, args, directory, logName, env);
 }
 
 static void WaitForWineserver(Wrapper *w)
@@ -706,6 +714,17 @@ static NSString *DataFolderPath(Wrapper *w)
         [w save];
     }
     return [dirs.firstObject stringByAppendingPathComponent:name];
+}
+
+/* The file of what the wrapper's program changes in the registry of the Windows user (HKEY_CURRENT_USER), in the
+   wrapper's folder in Application Support. It is laid over the prefix's user.reg ("HKEY_CURRENT_USER in two layers"
+   in server/registry.c), which keeps what installers and the tools of the configuration window set, as
+   WINESKIN_WRAPPER_REGISTRY tells Wine for those (StartWine()). nil for a wrapper with no program: all it
+   has is the wrapper's. */
+static NSString *UserRegistryPath(Wrapper *w)
+{
+    if (keepUserFolderInPrefix || ![w.config[kProgramKey] length]) return nil;
+    return [DataFolderPath(w) stringByAppendingPathComponent:@"user.reg"];
 }
 
 /* The wrapper's folder in ~/Library/Caches, with the name of the one in Application Support. What is in
@@ -2321,7 +2340,8 @@ int main(int argc, const char *argv[])
     @autoreleasepool {
         if (argc == 3 && !strcmp(argv[1], kSessionWatchArgument)) return WatchSession(atoi(argv[2]));
         /* Command-line use: Wineskin --run <program args...> runs a program in this wrapper's prefix; --install
-           runs it as Install Software… does, with the Windows user's folder in the wrapper (Wrapper.installing). */
+           runs it as Install Software… does, with the Windows user's folder (Wrapper.installing) and registry
+           (StartWine()) in the wrapper. */
         if (argc > 2 && (!strcmp(argv[1], "--run") || !strcmp(argv[1], "--install"))) {
             Wrapper *w = [[Wrapper alloc] init];
             w.installing = !strcmp(argv[1], "--install");
@@ -2331,7 +2351,9 @@ int main(int argc, const char *argv[])
             NSTask *task = [[NSTask alloc] init];
             task.launchPath = [w wineBinary];
             task.arguments = args;
-            task.environment = [w environment];
+            NSMutableDictionary *env = [[w environment] mutableCopy];
+            if (w.installing) env[@"WINESKIN_WRAPPER_REGISTRY"] = @"1";
+            task.environment = env;
             [task launch];
             [task waitUntilExit];
             return task.terminationStatus;

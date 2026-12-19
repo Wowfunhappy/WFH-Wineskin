@@ -52,6 +52,8 @@ for pair in 64:x86_64 32:i386; do
       "$tools/winebuild/winebuild" --builtin "$tree/macopen.exe" )
     for name in notepad wordpad wmplayer winefile; do cp "$tree/macopen.exe" "$out/$name.exe"; done
 done
+# A clock and a game that no program asks for.
+rm -f "$ENGINE/Contents/Resources/Engine/lib/wine/"*-windows/{clock,winemine}.exe
 # The app profiles (WineskinSupport/profiles, applied by the launcher: wrapper/src/profiles.m).
 mkdir -p "$ENGINE/Contents/Resources/Engine/share/wineskin/profiles"
 for profile in "$WS_SUPPORT/profiles/"*.plist; do

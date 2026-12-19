@@ -894,6 +894,11 @@ what is there to the Mac's Documents. `AppData\Local\Temp` is a folder of the wr
 (`$(getconf DARWIN_USER_TEMP_DIR)com.wowfunhappy.wfhwineskin.<DataFolder>`), for installers too: the system empties it, at a restart and of what
 nothing has read for three days.
 
+The registry of the Windows user (`HKEY_CURRENT_USER`) has the same two layers. `prefix/user.reg` is the wrapper's: what installers, Wine's own prefix
+updates, the options of the configuration window and every tool opened from it (Registry Editor, Wine Configuration, Command Prompt) set. `user.reg` in the wrapper's folder in
+Application Support holds what the program itself changes: only the differences, deletions too. Programs see both as one, the person's over the wrapper's, and what is
+set in the wrapper's later takes the place of the person's value. Wine's own settings (`HKEY_CURRENT_USER\Software\Wine`) are the wrapper's, whoever sets them. `HKEY_LOCAL_MACHINE` is the wrapper's alone. See "HKEY_CURRENT_USER in two layers" in `server/registry.c`.
+
 A wrapper's shader cache (`dlls/wined3d/shader_precompile.h`) is in `~/Library/Caches/<DataFolder>/Shaders`, in a folder of
 the same name as the one in Application Support. The launcher names the folder to Wine in `WINESKIN_CACHE_FOLDER`;
 a program run without a launcher uses `~/Library/Caches/Wineskin/Shaders`. What every wrapper with the same engine shares (unpacked

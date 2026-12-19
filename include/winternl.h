@@ -2017,6 +2017,7 @@ typedef enum _PROCESSINFOCLASS {
     ProcessWineGrantAdminToken = 1002,
     ProcessWineskinHostFreeSpace = 1100, /* WINESKIN: two SIZE_T: see virtual_get_host_free_space() */
     ProcessWineskinUserFreeSpace = 1101, /* WINESKIN: a SIZE_T: see virtual_get_user_free_space() */
+    ProcessWineskinWrapperRegistry = 1102, /* WINESKIN: a ULONG, set to what it was: see wrapper_user_key in server/registry.c */
 #endif
 } PROCESSINFOCLASS;
 

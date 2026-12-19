@@ -704,6 +704,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->disable_boost   = 0;
     process->suspend         = 0;
     process->is_system       = 0;
+    process->wrapper_registry = parent ? parent->wrapper_registry : 0;  /* WINESKIN */
     process->debug_children  = 1;
     process->is_terminating  = 0;
     process->imagelen        = 0;
@@ -1953,6 +1954,13 @@ DECL_HANDLER(make_process_system)
             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
     }
     release_object( process );
+}
+
+/* WINESKIN: whether what the current process changes of HKEY_CURRENT_USER is the wrapper's (registry.c) */
+DECL_HANDLER(set_process_wrapper_registry)
+{
+    reply->previous = current->process->wrapper_registry;
+    current->process->wrapper_registry = !!req->enable;
 }
 
 /* grant a process a primary admin token with Default elevation */

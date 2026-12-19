@@ -171,7 +171,7 @@ update_wrapper()
 		# Through the wrapper's launcher, so that Wine's processes run as the wrapper's with its
 		# environment. --restart: the update is not a logon, so the programs that start at logon (the
 		# Run keys, the Startup folder) are not started; one would keep the wrapper running.
-		WINEDEBUG=-all "$app_contents/MacOS/Wineskin" --run wineboot --update --restart
+		WINEDEBUG=-all "$app_contents/MacOS/Wineskin" --install wineboot --update --restart
 		WINEPREFIX="$prefix" "$engine/bin/wineserver" -w
 
 		# The update installs the engine's Mono, whose installer records the folder it installed

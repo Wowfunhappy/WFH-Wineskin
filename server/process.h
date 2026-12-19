@@ -63,6 +63,7 @@ struct process
     int                  disable_boost;   /* disable priority boost */
     int                  suspend;         /* global process suspend count */
     unsigned int         is_system:1;     /* is it a system process? */
+    unsigned int         wrapper_registry:1; /* WINESKIN: does it change the wrapper's user registry? (registry.c) */
     unsigned int         debug_children:1;/* also debug all child processes */
     unsigned int         is_terminating:1;/* is process terminating? */
     unsigned int         gpu_drain:1;     /* WINESKIN: gets SIGUSR2 and a grace period before termination */

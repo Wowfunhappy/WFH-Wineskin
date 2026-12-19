@@ -1981,6 +1981,17 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
         SERVER_END_REQ;
         return ret;
 
+    case ProcessWineskinWrapperRegistry: /* WINESKIN */
+        if (size != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (handle != GetCurrentProcess()) return STATUS_NOT_SUPPORTED;
+        SERVER_START_REQ( set_process_wrapper_registry )
+        {
+            req->enable = *(ULONG *)info;
+            if (!(ret = wine_server_call( req ))) *(ULONG *)info = reply->previous;
+        }
+        SERVER_END_REQ;
+        break;
+
     case ProcessWineGrantAdminToken:
         SERVER_START_REQ( grant_process_admin_token )
         {

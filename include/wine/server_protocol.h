@@ -6323,6 +6323,20 @@ struct alpc_create_port_reply
 };
 
 
+
+struct set_process_wrapper_registry_request
+{
+    struct request_header __header;
+    int                 enable;
+};
+struct set_process_wrapper_registry_reply
+{
+    struct reply_header __header;
+    int                 previous;
+    char __pad_12[4];
+};
+
+
 enum request
 {
     REQ_new_process,
@@ -6637,6 +6651,7 @@ enum request
     REQ_d3dkmt_sync_wait,
     REQ_d3dkmt_sync_signal,
     REQ_alpc_create_port,
+    REQ_set_process_wrapper_registry,
     REQ_NB_REQUESTS
 };
 
@@ -6956,6 +6971,7 @@ union generic_request
     struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
     struct alpc_create_port_request alpc_create_port_request;
+    struct set_process_wrapper_registry_request set_process_wrapper_registry_request;
 };
 union generic_reply
 {
@@ -7273,8 +7289,9 @@ union generic_reply
     struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
     struct alpc_create_port_reply alpc_create_port_reply;
+    struct set_process_wrapper_registry_reply set_process_wrapper_registry_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 975
+#define SERVER_PROTOCOL_VERSION 976
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

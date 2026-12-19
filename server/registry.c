@@ -133,6 +133,26 @@ static const WCHAR wow6432node[] = {'W','o','w','6','4','3','2','N','o','d','e'}
 static const WCHAR symlink_value[] = {'S','y','m','b','o','l','i','c','L','i','n','k','V','a','l','u','e'};
 static const struct unicode_str symlink_str = { symlink_value, sizeof(symlink_value) };
 
+/* WINESKIN: HKEY_CURRENT_USER in two layers.
+ *
+ * A wrapper holds what makes its program run, and the ~/Library/Application Support of the person who runs it
+ * holds what is that person's. Of the current user's registry, the wrapper has what installers and the tools of
+ * its configuration window set (user.reg in the prefix), and Application Support has what the program changes:
+ * the file that WINESKIN_USER_REGISTRY names, which the wrapper's launcher (WineskinSupport/wrapper/src/main.m)
+ * sets. Without that variable the prefix's user.reg is all there is.
+ *
+ * Programs see one tree, current_user_key: the wrapper's layer with the person's over it. wrapper_user_key is
+ * the wrapper's layer alone, \Registry\WrapperUser. A process that writes to the wrapper
+ * (process->wrapper_registry, set_process_wrapper_registry) changes both (get_wrapper_key()), so what it sets
+ * replaces what the person's layer had; any other process changes the tree alone, but for Wine's own settings
+ * (writes_to_wrapper()). The person's file is what
+ * the tree has different from the wrapper's layer (save_key_changes()): keys and values in the format of the
+ * other registry files, and what isn't there any more, a value as "name"=- and a key as a line
+ * #delete=[path]. It is gone when nothing differs. */
+static struct key *current_user_key;
+static struct key *wrapper_user_key;
+static const char *user_layer_file;
+
 static void set_periodic_save_timer(void);
 static struct key_value *find_value( const struct key *key, struct unicode_str name, int *index );
 
@@ -161,6 +181,7 @@ struct file_load_info
     int         line;     /* current input line */
     WCHAR      *tmp;      /* temp buffer to use while parsing input */
     size_t      tmplen;   /* length of temp buffer */
+    int         changes;  /* WINESKIN: the file holds changes to the keys it is loaded over */
 };
 
 
@@ -366,6 +387,22 @@ static int grow_subkeys( struct key *key )
     return 1;
 }
 
+/* save what a key has besides its values */
+static void save_key_header( const struct key *key, const struct key *base, FILE *f )
+{
+    fprintf( f, "\n[" );
+    if (key != base) dump_path( key, base, f );
+    fprintf( f, "] %u\n", (unsigned int)((key->modif - ticks_1601_to_1970) / TICKS_PER_SEC) );
+    fprintf( f, "#time=%x%08x\n", (unsigned int)(key->modif >> 32), (unsigned int)key->modif );
+    if (key->class)
+    {
+        fprintf( f, "#class=\"" );
+        dump_strW( key->class, key->classlen, f, "\"\"" );
+        fprintf( f, "\"\n" );
+    }
+    if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
+}
+
 /* save a registry and all its subkeys to a text file */
 static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
 {
@@ -376,20 +413,95 @@ static void save_subkeys( const struct key *key, const struct key *base, FILE *f
     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
     if ((key->last_value >= 0) || (key->last_subkey == -1) || key->class || (key->flags & KEY_SYMLINK))
     {
-        fprintf( f, "\n[" );
-        if (key != base) dump_path( key, base, f );
-        fprintf( f, "] %u\n", (unsigned int)((key->modif - ticks_1601_to_1970) / TICKS_PER_SEC) );
-        fprintf( f, "#time=%x%08x\n", (unsigned int)(key->modif >> 32), (unsigned int)key->modif );
-        if (key->class)
-        {
-            fprintf( f, "#class=\"" );
-            dump_strW( key->class, key->classlen, f, "\"\"" );
-            fprintf( f, "\"\n" );
-        }
-        if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
+        save_key_header( key, base, f );
         for (i = 0; i <= key->last_value; i++) dump_value( &key->values[i], f );
     }
     for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f );
+}
+
+/* the order of names in the arrays of subkeys and values */
+static int compare_names( const WCHAR *name1, data_size_t len1, const WCHAR *name2, data_size_t len2 )
+{
+    int res = memicmp_strW( name1, name2, min( len1, len2 ));
+    return res ? res : (int)len1 - (int)len2;
+}
+
+/* WINESKIN: compares the values of a key with those it has in the wrapper's layer, and saves the differences
+ * when there is a file. Returns how many there are. */
+static unsigned int save_value_changes( const struct key *key, const struct key *wrapper, FILE *f )
+{
+    unsigned int count = 0;
+    int i = 0, j = 0;
+
+    while (i <= key->last_value || j <= wrapper->last_value)
+    {
+        const struct key_value *value = i <= key->last_value ? &key->values[i] : NULL;
+        const struct key_value *old = j <= wrapper->last_value ? &wrapper->values[j] : NULL;
+        int res = !old ? -1 : !value ? 1 : compare_names( value->name, value->namelen, old->name, old->namelen );
+
+        if (res <= 0) i++;
+        if (res >= 0) j++;
+        if (!res && value->type == old->type && value->len == old->len &&
+            (!value->len || !memcmp( value->data, old->data, value->len ))) continue;
+        count++;
+        if (!f) continue;
+        if (res <= 0) dump_value( value, f );
+        else if (old->namelen)
+        {
+            fputc( '\"', f );
+            dump_strW( old->name, old->namelen, f, "\"\"" );
+            fprintf( f, "\"=-\n" );
+        }
+        else fprintf( f, "@=-\n" );
+    }
+    return count;
+}
+
+/* WINESKIN: compares a key and its subkeys with the wrapper's layer, and saves the differences when there is a
+ * file. Returns how many there are. */
+static unsigned int save_key_changes( const struct key *key, const struct key *wrapper, FILE *f )
+{
+    unsigned int count;
+    int i = 0, j = 0;
+
+    if ((count = save_value_changes( key, wrapper, NULL )) && f)
+    {
+        save_key_header( key, current_user_key, f );
+        save_value_changes( key, wrapper, f );
+    }
+
+    while (i <= key->last_subkey || j <= wrapper->last_subkey)
+    {
+        const struct key *subkey = i <= key->last_subkey ? key->subkeys[i] : NULL;
+        const struct key *old = j <= wrapper->last_subkey ? wrapper->subkeys[j] : NULL;
+        int res = !old ? -1 : !subkey ? 1 : compare_names( subkey->obj.name->name, subkey->obj.name->len,
+                                                          old->obj.name->name, old->obj.name->len );
+
+        if (res <= 0) i++;
+        if (res >= 0) j++;
+        if (!res && !((subkey->flags ^ old->flags) & (KEY_SYMLINK | KEY_VOLATILE)) &&
+            subkey->classlen == old->classlen && (!old->classlen || !memcmp( subkey->class, old->class, old->classlen )))
+        {
+            count += save_key_changes( subkey, old, f );
+            continue;
+        }
+        if (res >= 0)
+        {
+            count++;
+            if (f)
+            {
+                fprintf( f, "\n#delete=[" );
+                dump_path( old, wrapper_user_key, f );
+                fprintf( f, "]\n" );
+            }
+        }
+        if (res <= 0 && !(subkey->flags & KEY_VOLATILE))
+        {
+            count++;
+            if (f) save_subkeys( subkey, current_user_key, f );
+        }
+    }
+    return count;
 }
 
 static void dump_operation( const struct key *key, const struct key_value *value, const char *op )
@@ -1317,6 +1429,53 @@ static void delete_value( struct key *key, struct unicode_str name )
     }
 }
 
+/* WINESKIN: the key that a key of the current user is in the wrapper's layer, made when it isn't there if
+ * create is set; NULL for a key that isn't the current user's, or that is deleted and has no place. */
+static struct key *get_wrapper_key( struct key *key, int create )
+{
+    struct key *parent, *ret;
+    struct key_init_data data = { .class = key->class, .classlen = key->classlen, .modif = current_time };
+    struct object_params params = { .ops = &key_ops, .init_data = &data };
+    int index;
+
+    if (key == current_user_key) return wrapper_user_key;
+    if (key->flags & (KEY_VOLATILE | KEY_DELETED)) return NULL;
+    if (!(parent = get_parent( key )) || !(parent = get_wrapper_key( parent, create ))) return NULL;
+
+    params.name.str = key->obj.name->name;
+    params.name.len = key->obj.name->len;
+    if ((ret = find_subkey( parent, params.name, &index )) || !create) return ret;
+
+    if (key->flags & KEY_SYMLINK) data.options = REG_OPTION_CREATE_LINK;
+    params.root = &parent->obj;
+    if (!(ret = create_named_object( &params ))) return NULL;
+    make_dirty( parent );
+    release_object( ret );  /* its parent holds it */
+    return ret;
+}
+
+/* WINESKIN: whether a key is HKEY_CURRENT_USER\Software\Wine or below it */
+static int is_wine_settings_key( const struct key *key )
+{
+    static const WCHAR softwareW[] = {'S','o','f','t','w','a','r','e'};
+    static const WCHAR wineW[] = {'W','i','n','e'};
+    const struct key *parent;
+
+    if (key->flags & KEY_DELETED) return 0;
+    for ( ; (parent = get_parent( key )); key = parent)
+        if (get_parent( parent ) == current_user_key)
+            return !compare_names( key->obj.name->name, key->obj.name->len, wineW, sizeof(wineW) ) &&
+                   !compare_names( parent->obj.name->name, parent->obj.name->len, softwareW, sizeof(softwareW) );
+    return 0;
+}
+
+/* WINESKIN: whether what the current process changes in a key is the wrapper's too. Wine's own settings always are:
+ * its list of the Mac's fonts, which every session brings up to date, goes with the fonts in HKEY_LOCAL_MACHINE. */
+static int writes_to_wrapper( const struct key *key )
+{
+    return wrapper_user_key && (current->process->wrapper_registry || is_wine_settings_key( key ));
+}
+
 /* get the registry key corresponding to an hkey handle */
 static struct key *get_hkey_obj( obj_handle_t hkey, unsigned int access )
 {
@@ -1602,6 +1761,12 @@ static int load_value( struct key *key, const char *buffer, struct file_load_inf
     struct key_value *value;
 
     if (!(value = parse_value_name( key, buffer, &len, info ))) return 0;
+    if (info->changes && !strcmp( buffer + len, "-" ))  /* WINESKIN */
+    {
+        struct unicode_str name = { value->name, value->namelen };
+        delete_value( key, name );
+        return 1;
+    }
     if (!(res = get_data_type( buffer + len, &type, &parse_type ))) goto error;
     buffer += len + res;
 
@@ -1687,9 +1852,33 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
     return res;
 }
 
+/* WINESKIN: deletes the key that a line #delete=[path] of a file of changes names */
+static void load_deleted_key( struct key *key, const char *buffer, struct file_load_info *info )
+{
+    struct unicode_str name;
+    data_size_t len;
+    int index;
+
+    if (!get_file_tmp_space( info, strlen(buffer) * sizeof(WCHAR) )) return;
+    len = info->tmplen;
+    if (parse_strW( info->tmp, &len, buffer, ']' ) == -1 || len <= sizeof(WCHAR))
+    {
+        file_read_error( "Malformed key", info );
+        return;
+    }
+    len -= sizeof(WCHAR);  /* terminating null */
+    for (name.str = info->tmp; len; name.str += name.len / sizeof(WCHAR) + 1)
+    {
+        name.len = get_path_element( name.str, len );
+        if (!(key = find_subkey( key, name, &index ))) return;
+        len -= min( len, name.len + sizeof(WCHAR) );
+    }
+    delete_key( key, 1 );
+}
+
 /* load all the keys from the input file */
 /* prefix_len is the number of key name prefixes to skip, or -1 for autodetection */
-static void load_keys( struct key *key, const char *filename, FILE *f, int prefix_len )
+static void load_keys( struct key *key, const char *filename, FILE *f, int prefix_len, int changes )
 {
     struct key *subkey = NULL;
     struct file_load_info info;
@@ -1701,6 +1890,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
     info.len    = 4;
     info.tmplen = 4;
     info.line   = 0;
+    info.changes = changes;
     if (!(info.buffer = mem_alloc( info.len ))) return;
     if (!(info.tmp = mem_alloc( info.tmplen )))
     {
@@ -1730,6 +1920,7 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
             if (prefix_len == -1) prefix_len = get_prefix_len( key, p + 1, &info );
             if (!(subkey = load_key( key, p + 1, prefix_len, &info, &modif )))
                 file_read_error( "Error creating key", &info );
+            else if (changes) subkey->modif = modif;
             break;
         case '@':   /* default value */
         case '\"':  /* value */
@@ -1737,7 +1928,8 @@ static void load_keys( struct key *key, const char *filename, FILE *f, int prefi
             else file_read_error( "Value without key", &info );
             break;
         case '#':   /* option */
-            if (subkey) load_key_option( subkey, p, &info );
+            if (changes && !strncmp( p, "#delete=[", 9 )) load_deleted_key( key, p + 9, &info );
+            else if (subkey) load_key_option( subkey, p, &info );
             else if (!load_global_option( p, &info )) goto done;
             break;
         case ';':   /* comment */
@@ -1773,7 +1965,7 @@ static void load_registry( struct key *key, obj_handle_t handle )
         FILE *f = fdopen( fd, "r" );
         if (f)
         {
-            load_keys( key, NULL, f, -1 );
+            load_keys( key, NULL, f, -1, 0 );
             fclose( f );
         }
         else file_set_error();
@@ -1787,7 +1979,7 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
 
     if ((f = fopen( filename, "r" )))
     {
-        load_keys( key, filename, f, 0 );
+        load_keys( key, filename, f, 0, 0 );
         fclose( f );
         if (get_error() == STATUS_NOT_REGISTRY_FILE)
         {
@@ -1802,6 +1994,35 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
     save_branch_info[save_branch_count++].key = (struct key *)grab_object( key );
     make_object_permanent( &key->obj );
     return (f != NULL);
+}
+
+/* WINESKIN: loads HKEY_CURRENT_USER in two layers (see wrapper_user_key) */
+static void load_user_layers( struct key *hkcu )
+{
+    static const WCHAR wrapper_userW[] = {'W','r','a','p','p','e','r','U','s','e','r'};
+    static const struct unicode_str wrapper_user = { wrapper_userW, sizeof(wrapper_userW) };
+    FILE *f;
+
+    if (!(wrapper_user_key = create_key_recursive( root_key, wrapper_user, current_time )))
+        fatal_error( "could not create the registry key of the wrapper's layer\n" );
+    current_user_key = (struct key *)grab_object( hkcu );
+    make_object_permanent( &hkcu->obj );
+
+    load_init_registry_from_file( "user.reg", wrapper_user_key );
+    if ((f = fopen( "user.reg", "r" )))
+    {
+        load_keys( hkcu, "user.reg", f, 0, 0 );
+        fclose( f );
+    }
+    if ((f = fopen( user_layer_file, "r" )))
+    {
+        load_keys( hkcu, user_layer_file, f, 0, 1 );
+        fclose( f );
+    }
+    clear_error();
+    /* both are as their files are */
+    make_clean( wrapper_user_key );
+    make_clean( hkcu );
 }
 
 static WCHAR *format_user_registry_path( const struct sid *sid, struct unicode_str *path )
@@ -1946,7 +2167,9 @@ void init_registry(void)
         !(hkcu = create_key_recursive( root_key, current_user_str, current_time )))
         fatal_error( "could not create HKEY_CURRENT_USER registry key\n" );
     free( current_user_path );
-    load_init_registry_from_file( "user.reg", hkcu );
+    user_layer_file = getenv( "WINESKIN_USER_REGISTRY" );  /* WINESKIN */
+    if (user_layer_file && user_layer_file[0] == '/') load_user_layers( hkcu );
+    else load_init_registry_from_file( "user.reg", hkcu );
 
     /* set the shared flag on Software\Classes\Wow6432Node for all platforms */
     for (i = 1; i < supported_machines_count; i++)
@@ -1998,13 +2221,9 @@ void init_registry(void)
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
 }
 
-/* save a registry branch to a file */
-static void save_all_subkeys( struct key *key, FILE *f )
+/* save the global options of a registry file */
+static void save_prefix_type( FILE *f )
 {
-    fprintf( f, "WINE REGISTRY Version 2\n" );
-    fprintf( f, ";; All keys relative to " );
-    dump_path( key, NULL, f );
-    fprintf( f, "\n" );
     switch (prefix_type)
     {
     case PREFIX_32BIT:
@@ -2016,7 +2235,63 @@ static void save_all_subkeys( struct key *key, FILE *f )
     default:
         break;
     }
+}
+
+/* save a registry branch to a file */
+static void save_all_subkeys( struct key *key, FILE *f )
+{
+    fprintf( f, "WINE REGISTRY Version 2\n" );
+    fprintf( f, ";; All keys relative to " );
+    dump_path( key == wrapper_user_key ? current_user_key : key, NULL, f );
+    fprintf( f, "\n" );
+    save_prefix_type( f );
     save_subkeys( key, key, f );
+}
+
+/* WINESKIN: saves the person's layer of HKEY_CURRENT_USER (see wrapper_user_key), whose folder is made for it */
+static int save_user_layer(void)
+{
+    char *tmp, *p;
+    int fd, ret = 0;
+    FILE *f;
+
+    if (!save_key_changes( current_user_key, wrapper_user_key, NULL ))
+    {
+        if ((ret = !unlink( user_layer_file ) || errno == ENOENT || errno == ENOTDIR)) make_clean( current_user_key );
+        return ret;
+    }
+
+    if (asprintf( &tmp, "%s.XXXXXX", user_layer_file ) == -1) return 0;
+    p = strrchr( tmp, '/' );
+    *p = 0;
+    if (p > tmp) mkdir( tmp, 0777 );
+    *p = '/';
+    if ((fd = mkstemp( tmp )) != -1)
+    {
+        fchmod( fd, 0644 );
+        if ((f = fdopen( fd, "w" )))
+        {
+            fprintf( f, "WINE REGISTRY Version 2\n;; What is changed of " );
+            dump_path( current_user_key, NULL, f );
+            fprintf( f, "\n" );
+            save_prefix_type( f );
+            save_key_changes( current_user_key, wrapper_user_key, f );
+            ret = !ferror( f );
+            if (fclose( f )) ret = 0;
+        }
+        else close( fd );
+        if (ret) ret = !rename( tmp, user_layer_file );
+        if (!ret) unlink( tmp );
+    }
+    free( tmp );
+    if (ret) make_clean( current_user_key );
+    return ret;
+}
+
+/* WINESKIN: whether the person's layer is to be saved: it changes with either of the two */
+static int is_user_layer_dirty(void)
+{
+    return wrapper_user_key && ((current_user_key->flags | wrapper_user_key->flags) & KEY_DIRTY);
 }
 
 /* save a registry branch to a file handle */
@@ -2121,6 +2396,7 @@ static void periodic_save( void *arg )
 
     if (fchdir( config_dir_fd ) == -1) return;
     save_timeout_user = NULL;
+    if (is_user_layer_dirty()) save_user_layer();  /* WINESKIN: before the wrapper's is clean */
     for (i = 0; i < save_branch_count; i++)
         save_branch( save_branch_info[i].key, save_branch_info[i].filename );
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
@@ -2140,6 +2416,8 @@ void flush_registry(void)
     int i;
 
     if (fchdir( config_dir_fd ) == -1) return;
+    if (is_user_layer_dirty() && !save_user_layer())  /* WINESKIN: before the wrapper's is clean */
+        fprintf( stderr, "wineserver: could not save the user registry to %s: %s\n", user_layer_file, strerror( errno ));
     for (i = 0; i < save_branch_count; i++)
     {
         if (!save_branch( save_branch_info[i].key, save_branch_info[i].filename ))
@@ -2187,8 +2465,15 @@ DECL_HANDLER(create_key)
         {
             reply->hkey = alloc_handle_no_access_check( current->process, key,
                                                         access, params.attr );
-            if (parent) touch_key( get_parent( key ), REG_NOTIFY_CHANGE_NAME );
+            /* WINESKIN: also without a root directory, or the key is never saved */
+            touch_key( get_parent( key ), REG_NOTIFY_CHANGE_NAME );
             if (debug_level > 1) dump_operation( key, NULL, "Create" );
+        }
+        if (writes_to_wrapper( key ))  /* WINESKIN */
+        {
+            unsigned int status = get_error();
+            get_wrapper_key( key, 1 );
+            set_error( status );
         }
         release_object( key );
     }
@@ -2231,7 +2516,10 @@ DECL_HANDLER(delete_key)
 
     if (key)
     {
-        delete_key( key, 0 );
+        struct key *wrapper = writes_to_wrapper( key ) ? get_wrapper_key( key, 0 ) : NULL;  /* WINESKIN */
+
+        /* what the wrapper's has below it, the person's layer has deleted */
+        if (delete_key( key, 0 ) && wrapper) delete_key( wrapper, 1 );
         release_object( key );
     }
 }
@@ -2279,6 +2567,11 @@ DECL_HANDLER(set_key_value)
         const char *data = (const char *)get_req_data() + req->namelen;
 
         set_value( key, name, req->type, data, datalen );
+        if (writes_to_wrapper( key ) && !get_error())  /* WINESKIN */
+        {
+            struct key *wrapper = get_wrapper_key( key, 1 );
+            if (wrapper) set_value( wrapper, name, req->type, data, datalen );
+        }
         release_object( key );
     }
 }
@@ -2318,6 +2611,12 @@ DECL_HANDLER(delete_key_value)
     if ((key = get_hkey_obj( req->hkey, KEY_SET_VALUE )))
     {
         delete_value( key, name );
+        if (writes_to_wrapper( key ) && !get_error())  /* WINESKIN */
+        {
+            struct key *wrapper = get_wrapper_key( key, 0 );
+            int index;
+            if (wrapper && find_value( wrapper, name, &index )) delete_value( wrapper, name );
+        }
         release_object( key );
     }
 }
@@ -2456,7 +2755,17 @@ DECL_HANDLER(rename_key)
     key = get_hkey_obj( req->hkey, KEY_WRITE );
     if (key)
     {
+        struct key *wrapper = writes_to_wrapper( key ) ? get_wrapper_key( key, 0 ) : NULL;  /* WINESKIN */
+
         rename_key( key, name );
+        if (wrapper && !get_error())
+        {
+            int index;
+            /* a key of that name there is one the person's layer has deleted */
+            struct key *old = find_subkey( get_parent( wrapper ), name, &index );
+            if (old && old != wrapper) delete_key( old, 1 );
+            rename_key( wrapper, name );
+        }
         release_object( key );
     }
 }
