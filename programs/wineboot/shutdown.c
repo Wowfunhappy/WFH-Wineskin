@@ -294,6 +294,43 @@ cleanup:
     return result;
 }
 
+/* WINESKIN: waits for a process that answered FALSE to WM_QUERYENDSESSION to exit on its own. Some programs (Steam)
+ * answer so to have the time to close themselves, and a session that ends goes on once they have: Windows waits with its
+ * "closing apps" screen. A program whose user canceled the question keeps its windows, and the session with them: one that
+ * shows a window after REFUSAL_WINDOW_TIME stays. One without a window gets REFUSAL_EXIT_TIME. */
+#define REFUSAL_WINDOW_TIME 3000
+#define REFUSAL_EXIT_TIME 30000
+
+static BOOL CALLBACK find_visible_window( HWND hwnd, LPARAM lparam )
+{
+    DWORD *pid = (DWORD *)lparam, window_pid;
+
+    GetWindowThreadProcessId( hwnd, &window_pid );
+    if (window_pid != *pid || !IsWindowVisible( hwnd )) return TRUE;
+    *pid = 0;
+    return FALSE;
+}
+
+static BOOL wait_for_refusing_process( HANDLE process, DWORD pid )
+{
+    DWORD start = GetTickCount(), elapsed, found;
+
+    while ((elapsed = GetTickCount() - start) < REFUSAL_EXIT_TIME)
+    {
+        if (WaitForSingleObject( process, 250 ) == WAIT_OBJECT_0)
+        {
+            WINE_TRACE( "process %04lx refused and has exited after %lu ms\n", pid, GetTickCount() - start );
+            return TRUE;
+        }
+        if (elapsed < REFUSAL_WINDOW_TIME) continue;
+        found = pid;
+        EnumWindows( find_visible_window, (LPARAM)&found );
+        if (!found) break;
+    }
+    WINE_TRACE( "process %04lx refused and stays\n", pid );
+    return FALSE;
+}
+
 /* send WM_QUERYENDSESSION and WM_ENDSESSION to all windows of a given process */
 static DWORD_PTR send_end_session_messages( struct window_info *win, UINT count, UINT flags )
 {
@@ -321,8 +358,9 @@ static DWORD_PTR send_end_session_messages( struct window_info *win, UINT count,
                                                 WM_ENDSESSION, end_session, 0 );
     if (end_session == 0)
     {
+        BOOL exited = wait_for_refusing_process( process_handle, win[0].pid ); /* WINESKIN */
         CloseHandle( process_handle );
-        return 0;
+        return exited;
     }
     if (result == -1)
     {

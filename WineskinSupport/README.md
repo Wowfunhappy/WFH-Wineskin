@@ -913,7 +913,7 @@ visual style, placeholder DLLs and registry defaults. Run it with no arguments t
 dialog, with wrapper paths, or with `--update-apps-folder` for every wrapper in /Applications.
 
 The Program menu lists what is in the wrapper (`shortcuts.m`): what the shortcuts on the Windows desktop and in the Start menu open, by their names,
-then the C: drive's other programs. A shortcut brings its arguments, folder and icon. It can be a link that a program of the wrapper opens, as a store makes
+then the C: drive's other programs, without those in the folder of a program that has a shortcut, which are its helpers. A shortcut brings its arguments, folder and icon. It can be a link that a program of the wrapper opens, as a store makes
 for each of its games (`steam://rungameid/228300`): `Program` then holds the link, and Windows' `start` opens it. A program outside the wrapper is never
 the wrapper's: "Install Software…" runs an installer, or copies a folder or zip file to `C:\Programs`, and asks before it makes a program the wrapper's. "Run Other" runs something in the wrapper once, as the wrapper's own program runs.
 

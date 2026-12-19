@@ -1880,17 +1880,32 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     });
 }
 
-/* The programs that none of the shortcuts opens, by name; two of one name with their folders. */
+/* The programs that no shortcut is there for, by name; two of one name with their folders. Those in the folder of a
+   program that has a shortcut, or below it, are that program's helpers (Steam has thirty). */
 - (NSArray *)choicesForPrograms:(NSArray *)programs without:(NSArray *)shortcuts
 {
     NSMutableArray *choices = [NSMutableArray array];
-    NSMutableSet *opened = [NSMutableSet set];
+    NSMutableSet *folders = [NSMutableSet set], *opened = [NSMutableSet set];
     NSCountedSet *names = [NSCountedSet set];
+    NSString *driveC = [self.wrapper driveCPath].lowercaseString;
 
-    for (Choice *shortcut in shortcuts) [opened addObject:shortcut.program.lowercaseString];
+    for (Choice *shortcut in shortcuts)
+    {
+        NSString *program = shortcut.program.lowercaseString, *folder = [program stringByDeletingLastPathComponent];
+        [opened addObject:program];
+        /* a folder that programs share is nobody's own */
+        if (!shortcut.isLink && ![folder isEqualToString:driveC] &&
+            ![@[ @"program files", @"program files (x86)", @"programs" ] containsObject:folder.lastPathComponent])
+            [folders addObject:folder];
+    }
     for (NSString *path in programs)
     {
-        if ([opened containsObject:path.lowercaseString]) continue;
+        NSString *folder = path.lowercaseString;
+        BOOL helper = [opened containsObject:folder];
+
+        while (!helper && folder.length > driveC.length)
+            helper = [folders containsObject:folder = [folder stringByDeletingLastPathComponent]];
+        if (helper) continue;
         [choices addObject:[Choice choiceWithProgram:path]];
         [names addObject:path.lastPathComponent.lowercaseString];
     }
