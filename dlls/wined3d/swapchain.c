@@ -751,6 +751,8 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
     if (context->d3d_info->fences)
         wined3d_context_gl_submit_command_fence(context_gl);
 
+    wined3d_glsl_release_idle_objects(context_gl); /* WINESKIN: see glsl_shader.c */
+
     wined3d_swapchain_gl_rotate(swapchain, context);
 
     TRACE("SwapBuffers called, Starting new frame\n");

@@ -157,6 +157,7 @@ struct precompile_entry
     DWORD last_launch;          /* the launch that last used the source (32-bit processes) */
     BOOL dropped;               /* given up for want of address space: not compiled ahead */
     BOOL used;                  /* asked for in this run */
+    DWORD offset;               /* of its record in the file, 0 for none (wined3d_shader_precompile_source()) */
 };
 
 /* <name>.glsl-cache.use: this header, then a record for each source */
@@ -279,6 +280,7 @@ static struct precompile_entry *add_entry(UINT64 hash, GLenum type, enum precomp
     entry->last_launch = precompile.launch;
     entry->dropped = FALSE;
     entry->used = FALSE;
+    entry->offset = 0;
     return entry;
 }
 
@@ -592,10 +594,14 @@ static void load_cache(const struct wined3d_gl_info *gl_info)
             }
             else if (!find_entry(record.hash) && (source = malloc(record.size + 1)))
             {
+                struct precompile_entry *entry;
+
                 memcpy(source, data + offset + sizeof(record), record.size);
                 source[record.size] = 0;
-                if (!add_entry(record.hash, record.type, PRECOMPILE_PENDING, source))
+                if (!(entry = add_entry(record.hash, record.type, PRECOMPILE_PENDING, source)))
                     free(source);
+                else
+                    entry->offset = offset;
             }
             offset += sizeof(record) + record.size;
         }
@@ -654,6 +660,16 @@ static void append_record(GLenum type, UINT64 hash, const char *source)
     append_record_data(type, hash, source, strlen(source));
 }
 
+/* Appends the record of an entry and notes where it is. */
+static void append_entry(struct precompile_entry *entry, const char *source)
+{
+    DWORD offset = precompile.file_size;
+
+    append_record(entry->type, entry->hash, source);
+    if (precompile.file_size != offset)
+        entry->offset = offset;
+}
+
 /* Decides about a file of another build of wined3d by the sources asked for so far (see the top of this file), and
  * writes what this run added to it. Returns whether the file is kept whole. precompile_cs is held. */
 static BOOL precompile_judge(void)
@@ -677,6 +693,9 @@ static BOOL precompile_judge(void)
                 precompile.entries[count++] = precompile.entries[i];
         }
         precompile.count = count;
+        /* the file is written anew below */
+        for (i = 0; i < precompile.count; ++i)
+            precompile.entries[i].offset = 0;
         for (i = count = 0; i < precompile.program_count; ++i)
         {
             const struct precompile_program_data *data = &precompile.programs[i].data;
@@ -716,7 +735,7 @@ static BOOL precompile_judge(void)
     for (i = first; i < precompile.count; ++i)
     {
         if (precompile.entries[i].source)
-            append_record(precompile.entries[i].type, precompile.entries[i].hash, precompile.entries[i].source);
+            append_entry(&precompile.entries[i], precompile.entries[i].source);
     }
     /* the sources this run added are copied only to be written here */
     for (i = precompile.count - added; i < precompile.count; ++i)
@@ -1303,7 +1322,7 @@ static GLuint wined3d_shader_precompile_take(const struct wined3d_gl_info *gl_in
                 added->used = TRUE;
                 if (precompile.unverified)
                     ++precompile.asked;
-                append_record(type, hash, source);
+                append_entry(added, source);
             }
             else
             {
@@ -1392,6 +1411,55 @@ static void wined3d_shader_precompile_program(GLuint vs, GLuint gs, GLuint ps, G
             append_record_data(0, hash, &data, sizeof(data));
     }
     LeaveCriticalSection(&precompile_cs);
+}
+
+/* WINESKIN: the source of "hash" (to be freed), for a shader object compiled again from it (glsl_shader.c
+ * shader_glsl_restore_object()): the one read from the file, or else the file's record of it; NULL for none. On
+ * the thread that compiles the device's shaders. */
+static char *wined3d_shader_precompile_source(UINT64 hash)
+{
+    struct precompile_entry *entry;
+    struct precompile_record record;
+    char *source = NULL;
+    DWORD read;
+
+    if (precompile.disabled || !precompile.started || precompile.owner != GetCurrentThreadId())
+        return NULL;
+
+    EnterCriticalSection(&precompile_cs);
+    entry = find_entry(hash);
+    if (entry && entry->source)
+    {
+        source = strdup(entry->source);
+    }
+    else if (entry && entry->offset && precompile.file != INVALID_HANDLE_VALUE)
+    {
+        if (SetFilePointer(precompile.file, entry->offset, NULL, FILE_BEGIN) == entry->offset
+                && ReadFile(precompile.file, &record, sizeof(record), &read, NULL) && read == sizeof(record)
+                && record.hash == hash && record.type && record.size && record.size <= PRECOMPILE_MAX_SOURCE
+                && (source = malloc(record.size + 1)))
+        {
+            if (ReadFile(precompile.file, source, record.size, &read, NULL) && read == record.size)
+            {
+                source[record.size] = 0;
+            }
+            else
+            {
+                free(source);
+                source = NULL;
+            }
+        }
+        /* records are appended at the end */
+        SetFilePointer(precompile.file, precompile.file_size, NULL, FILE_BEGIN);
+    }
+    LeaveCriticalSection(&precompile_cs);
+
+    if (source && hash_bytes(HASH_INIT, source, strlen(source)) != hash)
+    {
+        free(source);
+        source = NULL;
+    }
+    return source;
 }
 
 /* The device is deleting its shaders and contexts: called with its OpenGL context current. */
