@@ -1423,6 +1423,9 @@ static void MatchFontSmoothing(Wrapper *w)
 /* The argument that makes the launcher a session watcher (WatchSession) for the process given after it. */
 static const char *const kSessionWatchArgument = "--session-watch";
 static const int kSessionGraceSeconds = 10;
+/* A program that ends within kHandOverSeconds of its start, as Windows' "start" does with a link and a store's game that has
+   the store start it, has handed over to another, which may take this long to show something. */
+static const int kHandOverSeconds = 60, kHandOverGraceSeconds = 120;
 
 /* Whether a process of this bundle is an application in the Dock or has a window on screen. */
 static BOOL BundleApplicationShowing(void)
@@ -1488,7 +1491,8 @@ static void EndOrphans(void)
 /* The wrapper's Windows session ends with its application, however that ends (the program exits or
    crashes, or closes its last window and exits). Once the process the launcher became (ExecProgram) has
    exited and, for kSessionGraceSeconds, no process of the wrapper is in the Dock or has a window on screen
-   (a program it started may still take over, as from a game's launcher), wineboot ends the session as a
+   (a program it started may still take over, as from a game's launcher; kHandOverGraceSeconds for the first to show
+   something, when the program ended right after its start), wineboot ends the session as a
    Windows logoff does: it asks the programs left to end it (WM_QUERYENDSESSION, WM_ENDSESSION) and ends
    every process. wineserver -k then ends anything still running. A session that ends by itself ends the
    watch. Either way, Wine processes left without a server are ended (EndOrphans). Quitting the wrapper
@@ -1498,12 +1502,14 @@ static int WatchSession(pid_t app)
     Wrapper *w = [[Wrapper alloc] init];
     __block volatile BOOL serverGone = NO;
     struct kevent change, event;
-    int kq = kqueue(), idle = 0;
+    int kq = kqueue(), idle = 0, grace;
+    time_t start = time(NULL);
 
     if (kq < 0) return 1;
     EV_SET(&change, app, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     while (kevent(kq, &change, 1, &event, 1, NULL) < 0 && errno == EINTR) {}
     close(kq);
+    grace = time(NULL) - start < kHandOverSeconds ? kHandOverGraceSeconds : kSessionGraceSeconds;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         WaitForWineserver(w);
@@ -1512,9 +1518,10 @@ static int WatchSession(pid_t app)
     while (!serverGone)
     {
         @autoreleasepool {
-            idle = BundleApplicationShowing() ? 0 : idle + 1;
+            if (BundleApplicationShowing()) idle = 0, grace = kSessionGraceSeconds;
+            else idle++;
         }
-        if (idle > kSessionGraceSeconds)
+        if (idle > grace)
         {
             /* as a plain Wine process, not an application of the bundle (see wineskin_endSession in
                winemac's cocoa_app.m) */

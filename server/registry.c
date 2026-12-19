@@ -2009,6 +2009,7 @@ static void load_user_layers( struct key *hkcu )
     make_object_permanent( &hkcu->obj );
 
     load_init_registry_from_file( "user.reg", wrapper_user_key );
+    release_object( wrapper_user_key );  /* save_branch_info holds it */
     if ((f = fopen( "user.reg", "r" )))
     {
         load_keys( hkcu, "user.reg", f, 0, 0 );

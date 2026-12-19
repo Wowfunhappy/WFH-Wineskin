@@ -358,7 +358,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
          starts the real program in another process (Stagecast Creator's Creator.exe starts Java)
          gives the program the Dock icon that way. One that has windows keeps it.
        - An application whose last window goes offers the Dock icon ("Offer"), and agents with
-         windows ask for it.
+         windows ask for it. If none does, and it has no window ten seconds later either, it becomes an
+         agent, as a program without windows leaves the taskbar on Windows (a store's program that is
+         left in the notification area); the launcher then ends a session that has nothing to show
+         (WatchSession() in WineskinSupport/wrapper/src/main.m). Not the process the wrapper launched:
+         it is the wrapper's application for as long as it runs.
        - When the application quits or hands over, the agent that has windows and the lowest
          process id among those that look becomes the application.
        - When the application is activated (its Dock icon clicked), the agents' windows come forward
@@ -466,12 +470,30 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
-    /* The application's last window went: it offers the Dock icon. */
+    /* Whether the process has a window to come back to: a visible one, one in the Dock, or any while it is hidden. */
+    - (BOOL) wineskin_hasWindow
+    {
+        if ([NSApp isHidden] || [NSApp modalWindow]) return YES;
+        for (NSWindow* window in [NSApp windows])
+            if ([window isVisible] || [window isMiniaturized]) return YES;
+        return NO;
+    }
+
+    /* The application's last window went: it offers the Dock icon, and leaves the Dock if it goes on without a window. */
     - (void) wineskin_windowOrderedOut
     {
+        static unsigned int count;
+        const char* app_pid = getenv("WINESKIN_APP_PID");
+
         if (!wineskin_wrapper || [NSApp activationPolicy] != NSApplicationActivationPolicyRegular) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![self wineskin_hasVisibleWindow]) [self wineskin_post:@"Offer"];
+        });
+        if (app_pid && atoi(app_pid) == getpid()) return;
+        unsigned int this = ++count;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (this == count && [NSApp activationPolicy] == NSApplicationActivationPolicyRegular && ![self wineskin_hasWindow])
+                [self wineskin_becomeAgent];
         });
     }
 
