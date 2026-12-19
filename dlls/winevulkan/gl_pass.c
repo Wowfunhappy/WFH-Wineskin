@@ -4,6 +4,7 @@
  * A subpass binds its attachments' views as wined3d's render targets. Attachments that a pass clears on load are
  * cleared when the pass begins, within the render area; a subpass's resolve attachments are resolved when it ends. */
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "vulkan_loader.h"
 
@@ -33,8 +34,40 @@ VkResult WINAPI gl_vkCreateImageView(VkDevice device, const VkImageViewCreateInf
     view->type = info->viewType;
     view->format = info->format;
     view->range = info->subresourceRange;
+    view->components = info->components;
     if (view->range.levelCount == VK_REMAINING_MIP_LEVELS) view->range.levelCount = image->levels - view->range.baseMipLevel;
     if (view->range.layerCount == VK_REMAINING_ARRAY_LAYERS) view->range.layerCount = image->layers - view->range.baseArrayLayer;
+    /* Alpha alone from an R8 image: its texture is wined3d's A8, if nothing has read or written the image yet. */
+    if (image->format == VK_FORMAT_R8_UNORM && info->format == VK_FORMAT_R8_UNORM && info->components.r == VK_COMPONENT_SWIZZLE_ZERO
+            && info->components.g == VK_COMPONENT_SWIZZLE_ZERO && info->components.b == VK_COMPONENT_SWIZZLE_ZERO
+            && info->components.a == VK_COMPONENT_SWIZZLE_R && image->texture_format != WINED3DFMT_A8_UNORM)
+    {
+        struct wined3d_texture *previous = image->texture;
+
+        if (image->used) FIXME("An R8 image that is in use gets a view of its red as alpha: the view reads red.\n");
+        else
+        {
+            image->texture_format = WINED3DFMT_A8_UNORM;
+            if (SUCCEEDED(gl_vk_image_create_texture(gl_vk_device(device), image)))
+            {
+                wined3d_mutex_lock();
+                wined3d_texture_decref(previous);
+                wined3d_mutex_unlock();
+            }
+            else
+            {
+                image->texture_format = 0;
+                image->texture = previous;
+            }
+        }
+    }
+    else if (image->texture_format == WINED3DFMT_A8_UNORM && info->components.a != VK_COMPONENT_SWIZZLE_R)
+        FIXME("An image read as alpha alone gets a view with another component mapping: the view reads alpha.\n");
+    image->used = TRUE;
+    if (gl_vk_logging && (info->components.r > VK_COMPONENT_SWIZZLE_IDENTITY || info->components.g > VK_COMPONENT_SWIZZLE_IDENTITY
+            || info->components.b > VK_COMPONENT_SWIZZLE_IDENTITY || info->components.a > VK_COMPONENT_SWIZZLE_IDENTITY))
+        gl_vk_log("image view: format %u of an image of format %u, usage %#x, components %u %u %u %u", info->format, image->format,
+                image->usage, info->components.r, info->components.g, info->components.b, info->components.a);
     *ret = GL_VK_HANDLE(VkImageView, view);
     return VK_SUCCESS;
 }
@@ -60,7 +93,7 @@ struct wined3d_rendertarget_view *gl_vk_image_view_target(struct gl_vk_image_vie
 
     if (view->target) return view->target;
     memset(&desc, 0, sizeof(desc));
-    desc.format_id = gl_vk_wined3d_format(view->format);
+    desc.format_id = gl_vk_image_format(view->image, view->format);
     desc.u.texture.level_idx = view->range.baseMipLevel;
     desc.u.texture.level_count = 1;
     if (view->image->type == VK_IMAGE_TYPE_3D)
@@ -220,6 +253,17 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
 {
     const struct gl_vk_subpass *subpass = &pass->subpasses[index];
     uint32_t i, layer;
+
+    if (device->dump_frame && subpass->color_count && subpass->colors[0] != VK_ATTACHMENT_UNUSED)
+    {
+        const struct gl_vk_image_view *view = framebuffer->attachments[subpass->colors[0]];
+        char name[64];
+
+        snprintf(name, sizeof(name), "pass-%03u-fmt%u-%ux%u", device->dump_frame++, view->format, framebuffer->width, framebuffer->height);
+        if (view->image->samples == VK_SAMPLE_COUNT_1_BIT)
+            gl_vk_dump_texture(device, view->image->texture, view->range.baseArrayLayer * view->image->levels + view->range.baseMipLevel,
+                    max(view->image->extent.width >> view->range.baseMipLevel, 1), max(view->image->extent.height >> view->range.baseMipLevel, 1), name);
+    }
 
     for (i = 0; i < subpass->color_count; ++i)
     {

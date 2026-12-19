@@ -387,9 +387,8 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
     HRESULT hr;
     static LONG dynamic_reported;
 
-    if (is_dynamic(info, VK_DYNAMIC_STATE_DEPTH_BIAS) || is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK)
-            || is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK) || is_dynamic(info, VK_DYNAMIC_STATE_LINE_WIDTH))
-        unimplemented(&dynamic_reported, "Dynamic depth bias, stencil masks and line width (the pipeline's values are used)");
+    if (is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK) || is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK))
+        unimplemented(&dynamic_reported, "Dynamic stencil masks (the pipeline's values are used)");
 
     /* Vertex input. */
     if (vkd3d_shader_parse_input_signature(&dxbc, &signature, NULL) < 0) return E_FAIL;
@@ -522,6 +521,10 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
         unimplemented(&reported, "More than one viewport");
     }
 
+    pipeline->rasterizer_desc = raster_desc;
+    pipeline->depth_bias_enable = raster->depthBiasEnable;
+    pipeline->dynamic_depth_bias = raster->depthBiasEnable && is_dynamic(info, VK_DYNAMIC_STATE_DEPTH_BIAS);
+
     wined3d_mutex_lock();
     hr = wined3d_vertex_declaration_create(device->wined3d_device, elements, element_count, NULL, &null_parent_ops, &pipeline->declaration);
     if (SUCCEEDED(hr)) hr = wined3d_rasterizer_state_create(device->wined3d_device, &raster_desc, NULL, &null_parent_ops, &pipeline->rasterizer);
@@ -535,8 +538,12 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
 /* Called with the wined3d lock held. */
 void gl_vk_pipeline_cleanup_state(struct gl_vk_pipeline *pipeline)
 {
+    unsigned int i;
+
     if (pipeline->declaration) wined3d_vertex_declaration_decref(pipeline->declaration);
     if (pipeline->rasterizer) wined3d_rasterizer_state_decref(pipeline->rasterizer);
+    for (i = 0; i < ARRAY_SIZE(pipeline->bias_states); ++i)
+        if (pipeline->bias_states[i].state) wined3d_rasterizer_state_decref(pipeline->bias_states[i].state);
     if (pipeline->depth_stencil) wined3d_depth_stencil_state_decref(pipeline->depth_stencil);
     if (pipeline->blend) wined3d_blend_state_decref(pipeline->blend);
 }
@@ -789,6 +796,7 @@ static struct wined3d_buffer *buffer_for_draw(struct gl_vk_device *device, struc
         desc.access = WINED3D_RESOURCE_ACCESS_GPU;
         if (buffer->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_VERTEX_BUFFER;
         if (buffer->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_INDEX_BUFFER;
+        if (buffer->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_INDIRECT_BUFFER;
         if (buffer->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
                 | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) desc.bind_flags |= WINED3D_BIND_SHADER_RESOURCE;
         if (buffer->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT))
@@ -972,7 +980,7 @@ static struct wined3d_unordered_access_view *unordered_view(struct gl_vk_device 
         view = &d->view->unordered;
         if (*view) return *view;
         resource = wined3d_texture_get_resource(d->view->image->texture);
-        desc.format_id = gl_vk_wined3d_format(d->view->format);
+        desc.format_id = gl_vk_image_format(d->view->image, d->view->format);
         desc.u.texture.level_idx = d->view->range.baseMipLevel;
         desc.u.texture.level_count = 1;
         if (d->view->image->type == VK_IMAGE_TYPE_3D)
@@ -1025,7 +1033,7 @@ static struct wined3d_shader_resource_view *view_for_draw(struct gl_vk_image_vie
     if (!view) return NULL;
     if (view->resource) return view->resource;
     memset(&desc, 0, sizeof(desc));
-    desc.format_id = gl_vk_wined3d_format(view->format);
+    desc.format_id = gl_vk_image_format(view->image, view->format);
     desc.u.texture.level_idx = view->range.baseMipLevel;
     desc.u.texture.level_count = view->range.levelCount;
     desc.u.texture.layer_idx = view->range.baseArrayLayer;
@@ -1184,8 +1192,23 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
     }
 }
 
+static void dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state, uint32_t x, uint32_t y, uint32_t z,
+        struct gl_vk_buffer *indirect, VkDeviceSize indirect_offset);
+
 void gl_vk_dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state, uint32_t x, uint32_t y, uint32_t z)
 {
+    dispatch(device, state, x, y, z, NULL, 0);
+}
+
+void gl_vk_dispatch_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *state, struct gl_vk_buffer *buffer, VkDeviceSize offset)
+{
+    dispatch(device, state, 0, 0, 0, buffer, offset);
+}
+
+static void dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state, uint32_t x, uint32_t y, uint32_t z,
+        struct gl_vk_buffer *indirect, VkDeviceSize indirect_offset)
+{
+    struct wined3d_buffer *arguments = indirect ? buffer_for_draw(device, indirect) : NULL;
     struct gl_vk_pipeline *pipeline = state->pipelines[1];
     struct wined3d_unordered_access_view *none[8] = {NULL};
     struct wined3d_constant_buffer_state cb = {0};
@@ -1218,7 +1241,8 @@ void gl_vk_dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state,
         }
     }
     ++device->perf.dispatches;
-    wined3d_device_context_dispatch(device->context, x, y, z);
+    if (!indirect) wined3d_device_context_dispatch(device->context, x, y, z);
+    else if (arguments) wined3d_device_context_dispatch_indirect(device->context, arguments, indirect_offset);
     /* What a later stage reads must not stay bound as a target of this one. */
     wined3d_device_context_set_unordered_access_views(device->context, WINED3D_PIPELINE_COMPUTE, 0, ARRAY_SIZE(none), none, NULL);
     for (i = 0; i < written_count; ++i)
@@ -1264,14 +1288,36 @@ static void bind_push_constants(struct gl_vk_device *device, struct gl_vk_bind_s
     }
 }
 
-void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, uint32_t count, uint32_t instance_count,
-        uint32_t first, int32_t vertex_offset, uint32_t first_instance)
+/* The pipeline's rasterizer state with the depth bias a command set. */
+static struct wined3d_rasterizer_state *biased_rasterizer(struct gl_vk_device *device, struct gl_vk_pipeline *pipeline, const float bias[3])
+{
+    struct wined3d_rasterizer_state_desc desc = pipeline->rasterizer_desc;
+    struct wined3d_rasterizer_state *rasterizer;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(pipeline->bias_states); ++i)
+        if (pipeline->bias_states[i].state && !memcmp(pipeline->bias_states[i].bias, bias, sizeof(pipeline->bias_states[i].bias)))
+            return pipeline->bias_states[i].state;
+    desc.depth_bias = bias[0];
+    desc.depth_bias_clamp = bias[1];
+    desc.scale_bias = bias[2];
+    if (FAILED(wined3d_rasterizer_state_create(device->wined3d_device, &desc, NULL, &null_parent_ops, &rasterizer)))
+        return pipeline->rasterizer;
+    i = pipeline->bias_next++ % ARRAY_SIZE(pipeline->bias_states);
+    if (pipeline->bias_states[i].state) wined3d_rasterizer_state_decref(pipeline->bias_states[i].state);
+    memcpy(pipeline->bias_states[i].bias, bias, sizeof(pipeline->bias_states[i].bias));
+    pipeline->bias_states[i].state = rasterizer;
+    return rasterizer;
+}
+
+/* Sets what changed since the last draw. FALSE: the pipeline cannot draw. */
+static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed)
 {
     struct gl_vk_pipeline *pipeline = state->pipelines[0];
     struct wined3d_color blend_color;
     unsigned int i;
 
-    if (!pipeline || !pipeline->complete) return;
+    if (!pipeline || !pipeline->complete) return FALSE;
 
     if (state->pipeline_dirty)
     {
@@ -1282,10 +1328,14 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
         wined3d_device_context_set_primitive_type(device->context, pipeline->topology, pipeline->patch_points);
         wined3d_device_context_set_primitive_restart(device->context, pipeline->primitive_restart);
         wined3d_device_context_set_rasterizer_state(device->context, pipeline->rasterizer);
+        state->depth_bias_dirty = TRUE;
         if (pipeline->has_viewport) { state->viewport = pipeline->viewport; state->viewport_dirty = TRUE; }
         if (pipeline->has_scissor) { state->scissor = pipeline->scissor; state->scissor_dirty = TRUE; }
         state->blend_dirty = state->stencil_dirty = state->bindings_dirty = state->vertex_dirty = state->push_dirty = TRUE;
     }
+    if (state->depth_bias_dirty && pipeline->dynamic_depth_bias && state->has_depth_bias)
+        wined3d_device_context_set_rasterizer_state(device->context, biased_rasterizer(device, pipeline, state->depth_bias));
+    state->depth_bias_dirty = FALSE;
     if (state->blend_dirty)
     {
         const float *c = pipeline->blend_constants[0] || pipeline->blend_constants[1] || pipeline->blend_constants[2]
@@ -1350,8 +1400,28 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
     state->pipeline_dirty = state->blend_dirty = state->stencil_dirty = state->viewport_dirty = state->scissor_dirty = FALSE;
     state->depth_bounds_dirty = FALSE;
     state->vertex_dirty = state->bindings_dirty = state->push_dirty = FALSE;
+    return TRUE;
+}
 
+void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, uint32_t count, uint32_t instance_count,
+        uint32_t first, int32_t vertex_offset, uint32_t first_instance)
+{
+    if (!draw_prepare(device, state, indexed)) return;
     ++device->perf.draws;
     if (indexed) wined3d_device_context_draw_indexed(device->context, vertex_offset, first, count, first_instance, instance_count);
     else wined3d_device_context_draw(device->context, first, count, first_instance, instance_count);
+}
+
+void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, struct gl_vk_buffer *buffer,
+        VkDeviceSize offset, uint32_t count, uint32_t stride)
+{
+    struct wined3d_buffer *arguments;
+    uint32_t i;
+
+    if (!count || !draw_prepare(device, state, indexed) || !(arguments = buffer_for_draw(device, buffer))) return;
+    for (i = 0; i < count; ++i)
+    {
+        ++device->perf.draws;
+        wined3d_device_context_draw_indirect(device->context, arguments, offset + (VkDeviceSize)i * stride, indexed);
+    }
 }

@@ -296,7 +296,7 @@ static VkDeviceSize image_level_size(struct gl_vk_device *device, const struct g
 {
     unsigned int width = max(image->extent.width >> level, 1), height = max(image->extent.height >> level, 1);
     unsigned int depth = max(image->extent.depth >> level, 1), pitch, rows = height;
-    enum wined3d_format_id format = gl_vk_wined3d_format(image->format);
+    enum wined3d_format_id format = gl_vk_image_format(image, image->format);
 
     pitch = wined3d_calculate_format_pitch(device->physical_device->adapter, format, width);
     if (image->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && image->format <= VK_FORMAT_BC7_SRGB_BLOCK) rows = (height + 3) / 4;
@@ -564,7 +564,10 @@ VkResult WINAPI gl_vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInf
         free(pool);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    if (info->queryType != VK_QUERY_TYPE_TIMESTAMP)
+    pool->queries = calloc(max(info->queryCount, 1), sizeof(*pool->queries));
+    pool->issued = calloc(max(info->queryCount, 1), sizeof(*pool->issued));
+    pool->device = gl_vk_device(device);
+    if (info->queryType != VK_QUERY_TYPE_TIMESTAMP && info->queryType != VK_QUERY_TYPE_OCCLUSION)
     {
         static LONG reported;
         if (!InterlockedExchange(&reported, 1)) FIXME("Queries of type %u are not implemented; they stay unavailable.\n", info->queryType);
@@ -577,7 +580,18 @@ void WINAPI gl_vkDestroyQueryPool(VkDevice device, VkQueryPool handle, const VkA
 {
     struct gl_vk_query_pool *pool = OBJECT_OF(gl_vk_query_pool, handle);
 
+    uint32_t i;
+
     if (!pool) return;
+    if (pool->queries)
+    {
+        wined3d_mutex_lock();
+        for (i = 0; i < pool->count; ++i)
+            if (pool->queries[i]) wined3d_query_decref(pool->queries[i]);
+        wined3d_mutex_unlock();
+    }
+    free(pool->queries);
+    free(pool->issued);
     free(pool->values);
     free(pool->available);
     free(pool);
@@ -594,7 +608,30 @@ VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint
 
     for (i = 0; i < count && first + i < pool->count; ++i, out += stride)
     {
-        BOOL available = pool->available[first + i];
+        BOOL available;
+
+        /* An occlusion query that was ended has its result when wined3d has it; a caller that waits gets it. */
+        if (pool->issued && pool->issued[first + i] && !pool->available[first + i] && pool->queries[first + i])
+        {
+            UINT64 samples = 0;
+            HRESULT hr;
+
+            wined3d_mutex_lock();
+            while ((hr = wined3d_query_get_data(pool->queries[first + i], &samples, sizeof(samples), WINED3DGETDATA_FLUSH)) == S_FALSE
+                    && (flags & VK_QUERY_RESULT_WAIT_BIT))
+            {
+                wined3d_mutex_unlock();
+                Sleep(0);
+                wined3d_mutex_lock();
+            }
+            wined3d_mutex_unlock();
+            if (hr == S_OK)
+            {
+                pool->values[first + i] = samples;
+                pool->available[first + i] = TRUE;
+            }
+        }
+        available = pool->available[first + i];
 
         if ((SIZE_T)(out - (char *)data) + need > size) break;
         if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))

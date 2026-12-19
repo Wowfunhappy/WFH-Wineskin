@@ -142,7 +142,7 @@ HRESULT gl_vk_image_create_texture(struct gl_vk_device *device, struct gl_vk_ima
     memset(&desc, 0, sizeof(desc));
     desc.resource_type = image->type == VK_IMAGE_TYPE_1D ? WINED3D_RTYPE_TEXTURE_1D
             : image->type == VK_IMAGE_TYPE_3D ? WINED3D_RTYPE_TEXTURE_3D : WINED3D_RTYPE_TEXTURE_2D;
-    if ((desc.format = gl_vk_wined3d_format(image->format)) == WINED3DFMT_UNKNOWN) return E_INVALIDARG;
+    if ((desc.format = gl_vk_image_format(image, image->format)) == WINED3DFMT_UNKNOWN) return E_INVALIDARG;
     desc.multisample_type = image->samples > 1 ? (enum wined3d_multisample_type)image->samples : WINED3D_MULTISAMPLE_NONE;
     desc.access = WINED3D_RESOURCE_ACCESS_GPU;
     desc.width = image->extent.width;
@@ -329,41 +329,47 @@ VkResult WINAPI gl_vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR handle,
     return VK_SUCCESS;
 }
 
-/* WINESKIN_VK_DUMP=<directory>: when <directory>\trigger exists, the next presented image is written to
- * <directory>\present.bmp and the trigger is deleted. Images of 4 bytes a texel; the wined3d lock is held. */
-static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
+/* WINESKIN_VK_DUMP=<directory>: when <directory>\trigger exists at a present, the trigger is deleted, that image is
+ * written to <directory>\present.bmp, and during the frame that follows the first colour attachment of every render
+ * pass is written to <directory>\pass-<number>.bmp when the pass ends. Pictures are 8 bits a channel, converted by a
+ * blit; the wined3d lock is held. */
+static char dump_directory[MAX_PATH];
+
+void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *texture, unsigned int sub_resource, unsigned int width,
+        unsigned int height, const char *name)
 {
-    static char directory[MAX_PATH];
-    static LONG checked;
-    char path[MAX_PATH + 16];
+    RECT rect = {0, 0, width, height};
+    struct wined3d_texture *converted, *staging;
     struct wined3d_resource_desc desc;
-    struct wined3d_texture *staging;
     struct wined3d_map_desc map;
     BITMAPFILEHEADER file_header;
     BITMAPINFOHEADER header;
+    char path[MAX_PATH + 64];
     DWORD written, y;
     HANDLE file;
 
-    if (!InterlockedExchange(&checked, 1) && !GetEnvironmentVariableA("WINESKIN_VK_DUMP", directory, sizeof(directory)))
-        directory[0] = 0;
-    if (!directory[0]) return;
-    snprintf(path, sizeof(path), "%s\\trigger", directory);
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
-    DeleteFileA(path);
-
     memset(&desc, 0, sizeof(desc));
     desc.resource_type = WINED3D_RTYPE_TEXTURE_2D;
-    desc.format = gl_vk_wined3d_format(image->format);
-    desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
-    desc.width = image->extent.width;
-    desc.height = image->extent.height;
+    desc.format = WINED3DFMT_B8G8R8A8_UNORM;
+    desc.access = WINED3D_RESOURCE_ACCESS_GPU;
+    desc.bind_flags = WINED3D_BIND_RENDER_TARGET;
+    desc.width = width;
+    desc.height = height;
     desc.depth = 1;
-    if (FAILED(wined3d_texture_create(device->wined3d_device, &desc, 1, 1, 0, NULL, NULL, &null_parent_ops, &staging))) return;
+    if (FAILED(wined3d_texture_create(device->wined3d_device, &desc, 1, 1, 0, NULL, NULL, &null_parent_ops, &converted))) return;
+    desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
+    desc.bind_flags = 0;
+    if (FAILED(wined3d_texture_create(device->wined3d_device, &desc, 1, 1, 0, NULL, NULL, &null_parent_ops, &staging)))
+    {
+        wined3d_texture_decref(converted);
+        return;
+    }
+    wined3d_device_context_blt(device->context, converted, 0, &rect, texture, sub_resource, &rect, 0, NULL, WINED3D_TEXF_POINT);
     wined3d_device_context_copy_sub_resource_region(device->context, wined3d_texture_get_resource(staging), 0, 0, 0, 0,
-            wined3d_texture_get_resource(image->texture), 0, NULL, 0);
+            wined3d_texture_get_resource(converted), 0, NULL, 0);
     if (SUCCEEDED(wined3d_device_context_map(device->context, wined3d_texture_get_resource(staging), 0, &map, NULL, WINED3D_MAP_READ)))
     {
-        snprintf(path, sizeof(path), "%s\\present.bmp", directory);
+        snprintf(path, sizeof(path), "%s\\%s.bmp", dump_directory, name);
         file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file != INVALID_HANDLE_VALUE)
         {
@@ -371,21 +377,37 @@ static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
             memset(&header, 0, sizeof(header));
             file_header.bfType = 0x4d42;
             file_header.bfOffBits = sizeof(file_header) + sizeof(header);
-            file_header.bfSize = file_header.bfOffBits + desc.width * desc.height * 4;
+            file_header.bfSize = file_header.bfOffBits + width * height * 4;
             header.biSize = sizeof(header);
-            header.biWidth = desc.width;
-            header.biHeight = -(LONG)desc.height;
+            header.biWidth = width;
+            header.biHeight = -(LONG)height;
             header.biPlanes = 1;
             header.biBitCount = 32;
             WriteFile(file, &file_header, sizeof(file_header), &written, NULL);
             WriteFile(file, &header, sizeof(header), &written, NULL);
-            for (y = 0; y < desc.height; ++y)
-                WriteFile(file, (const char *)map.data + y * map.row_pitch, desc.width * 4, &written, NULL);
+            for (y = 0; y < height; ++y) WriteFile(file, (const char *)map.data + y * map.row_pitch, width * 4, &written, NULL);
             CloseHandle(file);
         }
         wined3d_device_context_unmap(device->context, wined3d_texture_get_resource(staging), 0);
     }
     wined3d_texture_decref(staging);
+    wined3d_texture_decref(converted);
+}
+
+static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
+{
+    static LONG checked;
+    char path[MAX_PATH + 16];
+
+    if (!InterlockedExchange(&checked, 1) && !GetEnvironmentVariableA("WINESKIN_VK_DUMP", dump_directory, sizeof(dump_directory)))
+        dump_directory[0] = 0;
+    if (!dump_directory[0]) return;
+    device->dump_frame = 0;
+    snprintf(path, sizeof(path), "%s\\trigger", dump_directory);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
+    DeleteFileA(path);
+    gl_vk_dump_texture(device, image->texture, 0, image->extent.width, image->extent.height, "present");
+    device->dump_frame = 1;
 }
 
 VkResult WINAPI gl_vkQueuePresentKHR(VkQueue handle, const VkPresentInfoKHR *info)
@@ -402,6 +424,7 @@ VkResult WINAPI gl_vkQueuePresentKHR(VkQueue handle, const VkPresentInfoKHR *inf
         struct gl_vk_image *image = &swapchain->images[info->pImageIndices[i]];
         RECT rect = {0, 0, image->extent.width, image->extent.height};
 
+        image->used = TRUE;
         if (!swapchain->wined3d_swapchain) r = VK_ERROR_OUT_OF_DATE_KHR;
         else
         {

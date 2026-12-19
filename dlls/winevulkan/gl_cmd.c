@@ -8,6 +8,7 @@
 #include "vulkan_loader.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+WINE_DECLARE_DEBUG_CHANNEL(vulkan_perf);
 
 enum gl_vk_cmd_op
 {
@@ -39,6 +40,17 @@ enum gl_vk_cmd_op
     GL_VK_CMD_COPY_QUERY_POOL_RESULTS,
     GL_VK_CMD_SET_DEPTH_BOUNDS,
     GL_VK_CMD_DISPATCH,
+    GL_VK_CMD_DISPATCH_INDIRECT,
+    GL_VK_CMD_DRAW_INDIRECT,
+    GL_VK_CMD_DRAW_INDEXED_INDIRECT,
+    GL_VK_CMD_SET_DEPTH_BIAS,
+    GL_VK_CMD_CLEAR_ATTACHMENTS,
+    GL_VK_CMD_RESOLVE_IMAGE,
+    GL_VK_CMD_EXECUTE_COMMANDS,
+    GL_VK_CMD_BEGIN_QUERY,
+    GL_VK_CMD_END_QUERY,
+    GL_VK_CMD_SET_EVENT,
+    GL_VK_CMD_RESET_EVENT,
 };
 
 struct gl_vk_cmd
@@ -158,6 +170,33 @@ struct cmd_query
     VkQueryResultFlags flags;
 };
 
+struct cmd_indirect
+{
+    struct gl_vk_buffer *buffer;
+    VkDeviceSize offset;
+    uint32_t count, stride;
+};
+
+struct cmd_clear_attachments
+{
+    uint32_t attachment_count, rect_count;
+    VkClearAttachment attachments[9];
+    VkClearRect rects[1];
+};
+
+struct cmd_resolve_image
+{
+    struct gl_vk_image *src, *dst;
+    uint32_t region_count;
+    VkImageResolve regions[1];
+};
+
+struct cmd_execute_commands
+{
+    uint32_t count;
+    struct gl_vk_command_buffer *buffers[1];
+};
+
 struct cmd_draw
 {
     uint32_t count, instance_count, first, first_instance;
@@ -211,6 +250,7 @@ void WINAPI gl_vkCmdClearColorImage(VkCommandBuffer buffer, VkImage image, VkIma
     if (!range_count || !(cmd = record(buffer, GL_VK_CMD_CLEAR_COLOR_IMAGE,
             offsetof(struct cmd_clear_color_image, ranges[range_count])))) return;
     cmd->image = GL_VK_OBJECT(gl_vk_image, image);
+    cmd->image->used = TRUE;
     cmd->color = *color;
     cmd->range_count = range_count;
     memcpy(cmd->ranges, ranges, range_count * sizeof(*ranges));
@@ -224,6 +264,7 @@ void WINAPI gl_vkCmdClearDepthStencilImage(VkCommandBuffer buffer, VkImage image
     if (!range_count || !(cmd = record(buffer, GL_VK_CMD_CLEAR_DEPTH_STENCIL_IMAGE,
             offsetof(struct cmd_clear_depth_stencil_image, ranges[range_count])))) return;
     cmd->image = GL_VK_OBJECT(gl_vk_image, image);
+    cmd->image->used = TRUE;
     cmd->value = *value;
     cmd->range_count = range_count;
     memcpy(cmd->ranges, ranges, range_count * sizeof(*ranges));
@@ -248,6 +289,7 @@ static void record_buffer_image(VkCommandBuffer buffer, enum gl_vk_cmd_op op, Vk
     if (!region_count || !(cmd = record(buffer, op, offsetof(struct cmd_copy_buffer_image, regions[region_count])))) return;
     cmd->buffer = GL_VK_OBJECT(gl_vk_buffer, vk_buffer);
     cmd->image = GL_VK_OBJECT(gl_vk_image, image);
+    cmd->image->used = TRUE;
     cmd->region_count = region_count;
     memcpy(cmd->regions, regions, region_count * sizeof(*regions));
 }
@@ -272,6 +314,7 @@ void WINAPI gl_vkCmdCopyImage(VkCommandBuffer buffer, VkImage src, VkImageLayout
     if (!region_count || !(cmd = record(buffer, GL_VK_CMD_COPY_IMAGE, offsetof(struct cmd_copy_image, regions[region_count])))) return;
     cmd->src = GL_VK_OBJECT(gl_vk_image, src);
     cmd->dst = GL_VK_OBJECT(gl_vk_image, dst);
+    cmd->src->used = cmd->dst->used = TRUE;
     cmd->region_count = region_count;
     memcpy(cmd->regions, regions, region_count * sizeof(*regions));
 }
@@ -284,6 +327,7 @@ void WINAPI gl_vkCmdBlitImage(VkCommandBuffer buffer, VkImage src, VkImageLayout
     if (!region_count || !(cmd = record(buffer, GL_VK_CMD_BLIT_IMAGE, offsetof(struct cmd_blit_image, regions[region_count])))) return;
     cmd->src = GL_VK_OBJECT(gl_vk_image, src);
     cmd->dst = GL_VK_OBJECT(gl_vk_image, dst);
+    cmd->src->used = cmd->dst->used = TRUE;
     cmd->filter = filter;
     cmd->region_count = region_count;
     memcpy(cmd->regions, regions, region_count * sizeof(*regions));
@@ -446,6 +490,124 @@ void WINAPI gl_vkCmdDraw(VkCommandBuffer buffer, uint32_t vertex_count, uint32_t
     cmd->vertex_offset = 0;
 }
 
+void WINAPI gl_vkCmdDispatchIndirect(VkCommandBuffer buffer, VkBuffer arguments, VkDeviceSize offset)
+{
+    struct cmd_indirect *cmd;
+
+    if (!(cmd = record(buffer, GL_VK_CMD_DISPATCH_INDIRECT, sizeof(*cmd)))) return;
+    cmd->buffer = GL_VK_OBJECT(gl_vk_buffer, arguments);
+    cmd->offset = offset;
+}
+
+static void record_draw_indirect(VkCommandBuffer buffer, enum gl_vk_cmd_op op, VkBuffer arguments, VkDeviceSize offset, uint32_t count,
+        uint32_t stride)
+{
+    struct cmd_indirect *cmd;
+
+    if (!(cmd = record(buffer, op, sizeof(*cmd)))) return;
+    cmd->buffer = GL_VK_OBJECT(gl_vk_buffer, arguments);
+    cmd->offset = offset;
+    cmd->count = count;
+    cmd->stride = stride;
+}
+
+void WINAPI gl_vkCmdDrawIndirect(VkCommandBuffer buffer, VkBuffer arguments, VkDeviceSize offset, uint32_t count, uint32_t stride)
+{
+    record_draw_indirect(buffer, GL_VK_CMD_DRAW_INDIRECT, arguments, offset, count, stride);
+}
+
+void WINAPI gl_vkCmdDrawIndexedIndirect(VkCommandBuffer buffer, VkBuffer arguments, VkDeviceSize offset, uint32_t count, uint32_t stride)
+{
+    record_draw_indirect(buffer, GL_VK_CMD_DRAW_INDEXED_INDIRECT, arguments, offset, count, stride);
+}
+
+void WINAPI gl_vkCmdSetDepthBias(VkCommandBuffer buffer, float constant, float clamp, float slope)
+{
+    float *cmd;
+
+    if (!(cmd = record(buffer, GL_VK_CMD_SET_DEPTH_BIAS, 3 * sizeof(float)))) return;
+    cmd[0] = constant;
+    cmd[1] = clamp;
+    cmd[2] = slope;
+}
+
+void WINAPI gl_vkCmdClearAttachments(VkCommandBuffer buffer, uint32_t attachment_count, const VkClearAttachment *attachments,
+        uint32_t rect_count, const VkClearRect *rects)
+{
+    struct cmd_clear_attachments *cmd;
+
+    if (!attachment_count || !rect_count || attachment_count > ARRAY_SIZE(cmd->attachments)
+            || !(cmd = record(buffer, GL_VK_CMD_CLEAR_ATTACHMENTS, offsetof(struct cmd_clear_attachments, rects[rect_count])))) return;
+    cmd->attachment_count = attachment_count;
+    cmd->rect_count = rect_count;
+    memcpy(cmd->attachments, attachments, attachment_count * sizeof(*attachments));
+    memcpy(cmd->rects, rects, rect_count * sizeof(*rects));
+}
+
+void WINAPI gl_vkCmdResolveImage(VkCommandBuffer buffer, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
+        uint32_t region_count, const VkImageResolve *regions)
+{
+    struct cmd_resolve_image *cmd;
+
+    if (!region_count || !(cmd = record(buffer, GL_VK_CMD_RESOLVE_IMAGE, offsetof(struct cmd_resolve_image, regions[region_count])))) return;
+    cmd->src = GL_VK_OBJECT(gl_vk_image, src);
+    cmd->dst = GL_VK_OBJECT(gl_vk_image, dst);
+    cmd->src->used = cmd->dst->used = TRUE;
+    cmd->region_count = region_count;
+    memcpy(cmd->regions, regions, region_count * sizeof(*regions));
+}
+
+void WINAPI gl_vkCmdExecuteCommands(VkCommandBuffer buffer, uint32_t count, const VkCommandBuffer *buffers)
+{
+    struct cmd_execute_commands *cmd;
+    uint32_t i;
+
+    if (!count || !(cmd = record(buffer, GL_VK_CMD_EXECUTE_COMMANDS, offsetof(struct cmd_execute_commands, buffers[count])))) return;
+    cmd->count = count;
+    for (i = 0; i < count; ++i) cmd->buffers[i] = (struct gl_vk_command_buffer *)buffers[i];
+}
+
+static void record_query(VkCommandBuffer buffer, enum gl_vk_cmd_op op, VkQueryPool pool, uint32_t query)
+{
+    struct cmd_query *cmd;
+
+    if (!(cmd = record(buffer, op, sizeof(*cmd)))) return;
+    cmd->pool = GL_VK_OBJECT(gl_vk_query_pool, pool);
+    cmd->first = query;
+    cmd->count = 1;
+}
+
+void WINAPI gl_vkCmdBeginQuery(VkCommandBuffer buffer, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags)
+{
+    record_query(buffer, GL_VK_CMD_BEGIN_QUERY, pool, query);
+}
+
+void WINAPI gl_vkCmdEndQuery(VkCommandBuffer buffer, VkQueryPool pool, uint32_t query)
+{
+    record_query(buffer, GL_VK_CMD_END_QUERY, pool, query);
+}
+
+void WINAPI gl_vkCmdSetEvent(VkCommandBuffer buffer, VkEvent event, VkPipelineStageFlags stages)
+{
+    struct gl_vk_sync **cmd;
+
+    if ((cmd = record(buffer, GL_VK_CMD_SET_EVENT, sizeof(*cmd)))) *cmd = GL_VK_OBJECT(gl_vk_sync, event);
+}
+
+void WINAPI gl_vkCmdResetEvent(VkCommandBuffer buffer, VkEvent event, VkPipelineStageFlags stages)
+{
+    struct gl_vk_sync **cmd;
+
+    if ((cmd = record(buffer, GL_VK_CMD_RESET_EVENT, sizeof(*cmd)))) *cmd = GL_VK_OBJECT(gl_vk_sync, event);
+}
+
+/* Commands are carried out in order, so an event a command buffer waits for was set by then. */
+void WINAPI gl_vkCmdWaitEvents(VkCommandBuffer buffer, uint32_t event_count, const VkEvent *events, VkPipelineStageFlags src_stages,
+        VkPipelineStageFlags dst_stages, uint32_t memory_count, const VkMemoryBarrier *memory_barriers, uint32_t buffer_count,
+        const VkBufferMemoryBarrier *buffer_barriers, uint32_t image_count, const VkImageMemoryBarrier *image_barriers)
+{
+}
+
 void WINAPI gl_vkCmdDispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint32_t z)
 {
     uint32_t *cmd;
@@ -557,7 +719,7 @@ static void execute_clear_color_image(struct gl_vk_device *device, const struct 
         for (level = 0; level < levels; ++level)
         {
             memset(&desc, 0, sizeof(desc));
-            desc.format_id = gl_vk_wined3d_format(image->format);
+            desc.format_id = gl_vk_image_format(image, image->format);
             desc.u.texture.level_idx = range->baseMipLevel + level;
             desc.u.texture.level_count = 1;
             desc.u.texture.layer_idx = image->type == VK_IMAGE_TYPE_3D ? 0 : range->baseArrayLayer;
@@ -592,7 +754,7 @@ static void execute_clear_depth_stencil_image(struct gl_vk_device *device, const
         for (level = 0; level < levels; ++level)
         {
             memset(&desc, 0, sizeof(desc));
-            desc.format_id = gl_vk_wined3d_format(image->format);
+            desc.format_id = gl_vk_image_format(image, image->format);
             desc.u.texture.level_idx = range->baseMipLevel + level;
             desc.u.texture.level_count = 1;
             desc.u.texture.layer_idx = range->baseArrayLayer;
@@ -629,7 +791,7 @@ static void region_layout(struct gl_vk_device *device, const struct gl_vk_image 
     unsigned int row_length = region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width;
     unsigned int rows = region->bufferImageHeight ? region->bufferImageHeight : region->imageExtent.height;
 
-    *row_pitch = wined3d_calculate_format_pitch(device->physical_device->adapter, gl_vk_wined3d_format(image->format), row_length);
+    *row_pitch = wined3d_calculate_format_pitch(device->physical_device->adapter, gl_vk_image_format(image, image->format), row_length);
     if (format_is_block(image->format)) rows = (rows + 3) / 4;
     *slice_pitch = *row_pitch * rows;
     box->left = region->imageOffset.x;
@@ -655,6 +817,11 @@ static void execute_copy_buffer_to_image(struct gl_vk_device *device, const stru
         region_layout(device, cmd->image, region, &row_pitch, &slice_pitch, &box);
         data = gl_vk_buffer_memory(device, cmd->buffer, region->bufferOffset, min(cmd->buffer->size - region->bufferOffset,
                 (VkDeviceSize)slice_pitch * region->imageExtent.depth * region->imageSubresource.layerCount), GL_VK_MEMORY_READ);
+        TRACE_(vulkan_perf)("Upload to image %p format %u %ux%u: region %ux%u at %d,%d level %u, row length %u, pitch %u, bytes %02x %02x %02x %02x.\n",
+                cmd->image, cmd->image->format, cmd->image->extent.width, cmd->image->extent.height, region->imageExtent.width,
+                region->imageExtent.height, region->imageOffset.x, region->imageOffset.y, region->imageSubresource.mipLevel,
+                region->bufferRowLength, row_pitch, (unsigned char)data[0], (unsigned char)data[1], (unsigned char)data[row_pitch],
+                (unsigned char)data[row_pitch + 1]);
         ++device->perf.image_uploads;
         device->perf.image_upload_bytes += (UINT64)slice_pitch * region->imageExtent.depth * region->imageSubresource.layerCount;
         for (layer = 0; layer < region->imageSubresource.layerCount; ++layer, data += slice_pitch * region->imageExtent.depth)
@@ -688,7 +855,7 @@ static void execute_copy_image_to_buffer(struct gl_vk_device *device, const stru
         memset(&desc, 0, sizeof(desc));
         desc.resource_type = cmd->image->type == VK_IMAGE_TYPE_1D ? WINED3D_RTYPE_TEXTURE_1D
                 : cmd->image->type == VK_IMAGE_TYPE_3D ? WINED3D_RTYPE_TEXTURE_3D : WINED3D_RTYPE_TEXTURE_2D;
-        desc.format = gl_vk_wined3d_format(cmd->image->format);
+        desc.format = gl_vk_image_format(cmd->image, cmd->image->format);
         desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
         desc.width = region->imageExtent.width;
         desc.height = region->imageExtent.height;
@@ -773,17 +940,100 @@ static void execute_fill_buffer(struct gl_vk_device *device, const struct cmd_fi
     for (i = 0; i < size / 4; ++i) words[i] = cmd->value;
 }
 
+static void execute_clear_attachments(struct gl_vk_device *device, const struct gl_vk_render_pass *pass,
+        const struct gl_vk_framebuffer *framebuffer, uint32_t subpass_index, const struct cmd_clear_attachments *cmd)
+{
+    const struct gl_vk_subpass *subpass = &pass->subpasses[subpass_index];
+    uint32_t i, j;
+
+    for (i = 0; i < cmd->attachment_count; ++i)
+    {
+        const VkClearAttachment *a = &cmd->attachments[i];
+        struct wined3d_rendertarget_view *view;
+        uint32_t attachment, flags = 0;
+
+        if (a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+        {
+            if (a->colorAttachment >= subpass->color_count) continue;
+            attachment = subpass->colors[a->colorAttachment];
+            flags = WINED3DCLEAR_TARGET;
+        }
+        else
+        {
+            attachment = subpass->depth;
+            if (a->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) flags |= WINED3DCLEAR_ZBUFFER;
+            if (a->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) flags |= WINED3DCLEAR_STENCIL;
+        }
+        if (attachment == VK_ATTACHMENT_UNUSED || !(view = gl_vk_image_view_target(framebuffer->attachments[attachment]))) continue;
+        for (j = 0; j < cmd->rect_count; ++j)
+        {
+            const VkRect2D *r = &cmd->rects[j].rect;
+            const RECT rect = {r->offset.x, r->offset.y, r->offset.x + r->extent.width, r->offset.y + r->extent.height};
+            const struct wined3d_color color = {a->clearValue.color.float32[0], a->clearValue.color.float32[1],
+                    a->clearValue.color.float32[2], a->clearValue.color.float32[3]};
+
+            if (cmd->rects[j].baseArrayLayer || cmd->rects[j].layerCount != framebuffer->attachments[attachment]->range.layerCount)
+            {
+                static LONG reported;
+                if (!InterlockedExchange(&reported, 1)) FIXME("Clears of some of an attachment's layers clear all of them.\n");
+            }
+            wined3d_device_context_clear_rendertarget_view(device->context, view, &rect, flags, &color,
+                    a->clearValue.depthStencil.depth, a->clearValue.depthStencil.stencil);
+        }
+    }
+}
+
+static void execute_resolve_image(struct gl_vk_device *device, const struct cmd_resolve_image *cmd)
+{
+    uint32_t i, layer;
+
+    for (i = 0; i < cmd->region_count; ++i)
+    {
+        const VkImageResolve *region = &cmd->regions[i];
+
+        if (region->srcOffset.x || region->srcOffset.y || region->dstOffset.x || region->dstOffset.y
+                || region->extent.width != max(cmd->src->extent.width >> region->srcSubresource.mipLevel, 1)
+                || region->extent.height != max(cmd->src->extent.height >> region->srcSubresource.mipLevel, 1))
+        {
+            static LONG reported;
+            if (!InterlockedExchange(&reported, 1)) FIXME("Resolves of a part of an image resolve all of it.\n");
+        }
+        for (layer = 0; layer < region->srcSubresource.layerCount; ++layer)
+            wined3d_device_context_resolve_sub_resource(device->context, wined3d_texture_get_resource(cmd->dst->texture),
+                    (region->dstSubresource.baseArrayLayer + layer) * cmd->dst->levels + region->dstSubresource.mipLevel,
+                    wined3d_texture_get_resource(cmd->src->texture),
+                    (region->srcSubresource.baseArrayLayer + layer) * cmd->src->levels + region->srcSubresource.mipLevel, 0,
+                    gl_vk_image_format(cmd->dst, cmd->dst->format));
+    }
+}
+
+/* What carries over from a command buffer into the secondary ones it executes. */
+struct execution
+{
+    const struct gl_vk_render_pass *pass;
+    const struct gl_vk_framebuffer *framebuffer;
+    uint32_t subpass;
+    struct gl_vk_bind_state *state;
+};
+
+static void execute_commands(struct gl_vk_device *device, struct gl_vk_command_buffer *buffer, struct execution *e);
+
 void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_command_buffer *buffer)
 {
-    const struct gl_vk_render_pass *pass = NULL;
-    const struct gl_vk_framebuffer *framebuffer = NULL;
-    const struct gl_vk_cmd *cmd;
-    struct gl_vk_bind_state *state;
-    uint32_t subpass = 0, i;
-    SIZE_T offset;
+    struct execution e = {0};
 
-    if (!(state = calloc(1, sizeof(*state)))) return;
-    state->pipeline_dirty = state->index_dirty = TRUE;
+    if (!(e.state = calloc(1, sizeof(*e.state)))) return;
+    e.state->pipeline_dirty = e.state->index_dirty = TRUE;
+    execute_commands(device, buffer, &e);
+    free(e.state);
+}
+
+static void execute_commands(struct gl_vk_device *device, struct gl_vk_command_buffer *buffer, struct execution *e)
+{
+    struct gl_vk_bind_state *state = e->state;
+    const struct gl_vk_cmd *cmd;
+    SIZE_T offset;
+    uint32_t i;
 
     for (offset = 0; offset < buffer->size; offset += cmd->size)
     {
@@ -817,20 +1067,20 @@ void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_comm
             case GL_VK_CMD_BEGIN_RENDER_PASS:
             {
                 const struct cmd_begin_render_pass *begin = (const void *)(cmd + 1);
-                pass = begin->pass;
-                framebuffer = begin->framebuffer;
-                subpass = 0;
+                e->pass = begin->pass;
+                e->framebuffer = begin->framebuffer;
+                e->subpass = 0;
                 ++device->perf.passes;
-                gl_vk_pass_begin(device, pass, framebuffer, &begin->area, begin->clear_values, begin->clear_count);
+                gl_vk_pass_begin(device, e->pass, e->framebuffer, &begin->area, begin->clear_values, begin->clear_count);
                 break;
             }
             case GL_VK_CMD_NEXT_SUBPASS:
-                gl_vk_pass_end(device, pass, framebuffer, subpass);
-                gl_vk_pass_subpass(device, pass, framebuffer, ++subpass);
+                gl_vk_pass_end(device, e->pass, e->framebuffer, e->subpass);
+                gl_vk_pass_subpass(device, e->pass, e->framebuffer, ++e->subpass);
                 break;
             case GL_VK_CMD_END_RENDER_PASS:
-                gl_vk_pass_end(device, pass, framebuffer, subpass);
-                pass = NULL;
+                gl_vk_pass_end(device, e->pass, e->framebuffer, e->subpass);
+                e->pass = NULL;
                 break;
             case GL_VK_CMD_BIND_PIPELINE:
             {
@@ -909,6 +1159,51 @@ void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_comm
                         draw->vertex_offset, draw->first_instance);
                 break;
             }
+            case GL_VK_CMD_DISPATCH_INDIRECT:
+            case GL_VK_CMD_DRAW_INDIRECT:
+            case GL_VK_CMD_DRAW_INDEXED_INDIRECT:
+            {
+                const struct cmd_indirect *indirect = (const void *)(cmd + 1);
+                if (cmd->op == GL_VK_CMD_DISPATCH_INDIRECT) gl_vk_dispatch_indirect(device, state, indirect->buffer, indirect->offset);
+                else gl_vk_draw_indirect(device, state, cmd->op == GL_VK_CMD_DRAW_INDEXED_INDIRECT, indirect->buffer, indirect->offset,
+                        indirect->count, indirect->stride);
+                break;
+            }
+            case GL_VK_CMD_SET_DEPTH_BIAS:
+                memcpy(state->depth_bias, cmd + 1, sizeof(state->depth_bias));
+                state->has_depth_bias = state->depth_bias_dirty = TRUE;
+                break;
+            case GL_VK_CMD_CLEAR_ATTACHMENTS:
+                if (e->pass) execute_clear_attachments(device, e->pass, e->framebuffer, e->subpass, (const void *)(cmd + 1));
+                break;
+            case GL_VK_CMD_RESOLVE_IMAGE:
+                execute_resolve_image(device, (const void *)(cmd + 1));
+                break;
+            case GL_VK_CMD_EXECUTE_COMMANDS:
+            {
+                const struct cmd_execute_commands *execute = (const void *)(cmd + 1);
+                for (i = 0; i < execute->count; ++i) execute_commands(device, execute->buffers[i], e);
+                /* A secondary command buffer's bindings do not carry back, nor the primary's into it: all is set again. */
+                state->pipeline_dirty = state->index_dirty = state->bindings_dirty = state->vertex_dirty = TRUE;
+                break;
+            }
+            case GL_VK_CMD_BEGIN_QUERY:
+            case GL_VK_CMD_END_QUERY:
+            {
+                const struct cmd_query *query = (const void *)(cmd + 1);
+                struct gl_vk_query_pool *pool = query->pool;
+
+                if (pool->type != VK_QUERY_TYPE_OCCLUSION || query->first >= pool->count) break;
+                if (!pool->queries[query->first] && FAILED(wined3d_query_create(device->wined3d_device, WINED3D_QUERY_TYPE_OCCLUSION,
+                        NULL, &null_parent_ops, &pool->queries[query->first]))) break;
+                wined3d_query_issue(pool->queries[query->first], cmd->op == GL_VK_CMD_BEGIN_QUERY ? WINED3DISSUE_BEGIN : WINED3DISSUE_END);
+                if (cmd->op == GL_VK_CMD_END_QUERY) pool->issued[query->first] = TRUE;
+                break;
+            }
+            case GL_VK_CMD_SET_EVENT:
+            case GL_VK_CMD_RESET_EVENT:
+                InterlockedExchange(&(*(struct gl_vk_sync *const *)(cmd + 1))->signaled, cmd->op == GL_VK_CMD_SET_EVENT);
+                break;
             case GL_VK_CMD_DISPATCH:
             {
                 const uint32_t *groups = (const uint32_t *)(cmd + 1);
@@ -929,6 +1224,7 @@ void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_comm
                 {
                     LARGE_INTEGER counter, frequency;
                     query->pool->available[query->first + i] = cmd->op == GL_VK_CMD_WRITE_TIMESTAMP;
+                    if (query->pool->issued) query->pool->issued[query->first + i] = FALSE;
                     if (cmd->op != GL_VK_CMD_WRITE_TIMESTAMP) continue;
                     QueryPerformanceCounter(&counter);
                     QueryPerformanceFrequency(&frequency);
@@ -945,7 +1241,6 @@ void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_comm
             }
         }
     }
-    free(state);
 }
 
 /* Command pools and buffers. */

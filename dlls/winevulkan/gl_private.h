@@ -33,6 +33,7 @@ struct gl_vk_chain_struct
 extern const struct gl_vk_chain_struct gl_vk_feature_structs[], gl_vk_property_structs[];
 const struct gl_vk_func *gl_vk_find_func(const char *name);
 
+enum wined3d_format_id gl_vk_wined3d_format(VkFormat format);
 struct gl_vk_instance;
 
 struct gl_vk_physical_device
@@ -88,6 +89,7 @@ struct gl_vk_device
     HWND hidden_window;
     UINT64 submit_serial; /* counts vkQueueSubmit() calls: memory is asked for its written pages once in each */
     UINT64 write_stamp; /* counts the times writes to memory were noticed */
+    unsigned int dump_frame; /* not 0 while a frame's render passes are written out: the number of the next (gl_device.c) */
     /* Counters for the "vulkan_perf" debug channel, printed and cleared once a second at a present (gl_device.c). */
     struct
     {
@@ -153,7 +155,14 @@ struct gl_vk_image
     struct gl_vk_memory *memory;
     VkDeviceSize offset;
     struct wined3d_texture *texture; /* gl_device.c */
+    /* The texture's wined3d format where it is not the image format's own: an image whose views read it through a
+     * component mapping that a wined3d format has (alpha alone from an R8 image: A8). 0: none. */
+    enum wined3d_format_id texture_format;
+    BOOL used; /* a command or a view has referred to the image */
 };
+
+/* The wined3d format of the image's texture, and of a view of the image in the image's format. */
+static inline enum wined3d_format_id gl_vk_image_format(const struct gl_vk_image *image, VkFormat view_format);
 
 struct gl_vk_swapchain
 {
@@ -172,6 +181,7 @@ struct gl_vk_image_view
     VkImageViewType type;
     VkFormat format;
     VkImageSubresourceRange range; /* with the counts resolved */
+    VkComponentMapping components;
     struct wined3d_rendertarget_view *target; /* made when the view is first an attachment (gl_pass.c) */
     struct wined3d_shader_resource_view *resource; /* made when the view is first read by a draw (gl_draw.c) */
     struct wined3d_unordered_access_view *unordered; /* made when a shader first writes through the view */
@@ -279,6 +289,11 @@ struct gl_vk_pipeline
     struct wined3d_blend_state *blend;
     struct wined3d_depth_stencil_state *depth_stencil;
     struct wined3d_rasterizer_state *rasterizer;
+    /* The rasterizer state with other depth bias values, for a dynamic depth bias: the last few asked for. */
+    struct wined3d_rasterizer_state_desc rasterizer_desc;
+    BOOL depth_bias_enable, dynamic_depth_bias;
+    struct { float bias[3]; struct wined3d_rasterizer_state *state; } bias_states[4];
+    unsigned int bias_next;
     enum wined3d_primitive_type topology;
     uint32_t patch_points, sample_mask, stencil_reference;
     uint32_t strides[16];
@@ -304,6 +319,8 @@ struct gl_vk_bind_state
     uint32_t stencil_reference;
     float blend_constants[4], depth_bounds[2];
     BOOL has_depth_bounds, depth_bounds_dirty;
+    float depth_bias[3]; /* constant, clamp, slope */
+    BOOL has_depth_bias, depth_bias_dirty;
     unsigned char push_constants[256];
     BOOL pipeline_dirty, bindings_dirty, vertex_dirty, index_dirty, viewport_dirty, scissor_dirty, blend_dirty, stencil_dirty, push_dirty;
 };
@@ -311,6 +328,9 @@ struct gl_vk_bind_state
 HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipeline *pipeline, const VkGraphicsPipelineCreateInfo *info,
         const void *vs_code, SIZE_T vs_size);
 void gl_vk_pipeline_cleanup_state(struct gl_vk_pipeline *pipeline);
+void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, struct gl_vk_buffer *buffer,
+        VkDeviceSize offset, uint32_t count, uint32_t stride);
+void gl_vk_dispatch_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *state, struct gl_vk_buffer *buffer, VkDeviceSize offset);
 void gl_vk_dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state, uint32_t x, uint32_t y, uint32_t z);
 /* The buffer's bytes in memory for a command: to read them (GL_VK_MEMORY_READ), to write some of them
  * (GL_VK_MEMORY_MODIFY), or to write every one of them (GL_VK_MEMORY_OVERWRITE: what they were is not fetched). */
@@ -331,6 +351,9 @@ struct gl_vk_query_pool
     uint32_t count;
     UINT64 *values;
     BOOL *available;
+    struct wined3d_query **queries; /* occlusion queries: made at their first vkCmdBeginQuery() */
+    BOOL *issued; /* begun and ended since the last reset: the result is wined3d's when it has it */
+    struct gl_vk_device *device;
 };
 
 /* A fence or an event. */
@@ -367,10 +390,17 @@ void gl_vk_pass_subpass(struct gl_vk_device *device, const struct gl_vk_render_p
 void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass *pass, const struct gl_vk_framebuffer *framebuffer,
         uint32_t subpass);
 BOOL gl_vk_format_is_depth(VkFormat format);
+void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *texture, unsigned int sub_resource, unsigned int width,
+        unsigned int height, const char *name);
 VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint32_t count, SIZE_T size, void *data,
         VkDeviceSize stride, VkQueryResultFlags flags);
 void gl_vk_command_buffer_reset(struct gl_vk_command_buffer *buffer);
 void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_command_buffer *buffer);
+
+static inline enum wined3d_format_id gl_vk_image_format(const struct gl_vk_image *image, VkFormat view_format)
+{
+    return image->texture_format && view_format == image->format ? image->texture_format : gl_vk_wined3d_format(view_format);
+}
 
 #define GL_VK_HANDLE(type, object) ((type)(UINT_PTR)(object))
 #define GL_VK_OBJECT(type, handle) ((struct type *)(UINT_PTR)(handle))
@@ -394,7 +424,6 @@ void gl_vk_fill_properties(struct gl_vk_physical_device *device, VkPhysicalDevic
 /* The first feature a chain asks for that the device has not, or NULL. */
 const char *gl_vk_missing_feature(struct gl_vk_physical_device *device, const VkPhysicalDeviceFeatures *features, const void *chain);
 void gl_vk_format_properties(struct gl_vk_physical_device *device, VkFormat format, VkFormatProperties *properties);
-enum wined3d_format_id gl_vk_wined3d_format(VkFormat format);
 
 extern BOOL gl_vk_active;
 BOOL gl_vk_init(void);

@@ -156,12 +156,6 @@ void WINAPI gl_vkCmdBeginPerTileExecutionQCOM(VkCommandBuffer commandBuffer, con
     gl_vk_stub("vkCmdBeginPerTileExecutionQCOM", &reported);
 }
 
-void WINAPI gl_vkCmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdBeginQuery", &reported);
-}
-
 void WINAPI gl_vkCmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags, uint32_t index)
 {
     static LONG reported;
@@ -382,12 +376,6 @@ void WINAPI gl_vkCmdBuildPartitionedAccelerationStructuresNV(VkCommandBuffer com
 {
     static LONG reported;
     gl_vk_stub("vkCmdBuildPartitionedAccelerationStructuresNV", &reported);
-}
-
-void WINAPI gl_vkCmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount, const VkClearAttachment *pAttachments, uint32_t rectCount, const VkClearRect *pRects)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdClearAttachments", &reported);
 }
 
 void WINAPI gl_vkCmdControlVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoCodingControlInfoKHR *pCodingControlInfo)
@@ -624,12 +612,6 @@ void WINAPI gl_vkCmdDispatchDataGraphARM(VkCommandBuffer commandBuffer, VkDataGr
     gl_vk_stub("vkCmdDispatchDataGraphARM", &reported);
 }
 
-void WINAPI gl_vkCmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdDispatchIndirect", &reported);
-}
-
 void WINAPI gl_vkCmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndirect2InfoKHR *pInfo)
 {
     static LONG reported;
@@ -652,12 +634,6 @@ void WINAPI gl_vkCmdDrawClusterIndirectHUAWEI(VkCommandBuffer commandBuffer, VkB
 {
     static LONG reported;
     gl_vk_stub("vkCmdDrawClusterIndirectHUAWEI", &reported);
-}
-
-void WINAPI gl_vkCmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdDrawIndexedIndirect", &reported);
 }
 
 void WINAPI gl_vkCmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
@@ -688,12 +664,6 @@ void WINAPI gl_vkCmdDrawIndexedIndirectCountKHR(VkCommandBuffer commandBuffer, V
 {
     static LONG reported;
     gl_vk_stub("vkCmdDrawIndexedIndirectCountKHR", &reported);
-}
-
-void WINAPI gl_vkCmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdDrawIndirect", &reported);
 }
 
 void WINAPI gl_vkCmdDrawIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
@@ -835,12 +805,6 @@ void WINAPI gl_vkCmdEndPerTileExecutionQCOM(VkCommandBuffer commandBuffer, const
     gl_vk_stub("vkCmdEndPerTileExecutionQCOM", &reported);
 }
 
-void WINAPI gl_vkCmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdEndQuery", &reported);
-}
-
 void WINAPI gl_vkCmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, uint32_t index)
 {
     static LONG reported;
@@ -905,12 +869,6 @@ void WINAPI gl_vkCmdEndVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVid
 {
     static LONG reported;
     gl_vk_stub("vkCmdEndVideoCodingKHR", &reported);
-}
-
-void WINAPI gl_vkCmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCount, const VkCommandBuffer *pCommandBuffers)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdExecuteCommands", &reported);
 }
 
 void WINAPI gl_vkCmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPreprocessed, const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo)
@@ -1045,12 +1003,6 @@ void WINAPI gl_vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuff
     gl_vk_stub("vkCmdPushDescriptorSetWithTemplateKHR", &reported);
 }
 
-void WINAPI gl_vkCmdResetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdResetEvent", &reported);
-}
-
 void WINAPI gl_vkCmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags2 stageMask)
 {
     static LONG reported;
@@ -1061,12 +1013,6 @@ void WINAPI gl_vkCmdResetEvent2KHR(VkCommandBuffer commandBuffer, VkEvent event,
 {
     static LONG reported;
     gl_vk_stub("vkCmdResetEvent2KHR", &reported);
-}
-
-void WINAPI gl_vkCmdResolveImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageResolve *pRegions)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdResolveImage", &reported);
 }
 
 void WINAPI gl_vkCmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pResolveImageInfo)
@@ -1199,12 +1145,6 @@ void WINAPI gl_vkCmdSetCullModeEXT(VkCommandBuffer commandBuffer, VkCullModeFlag
 {
     static LONG reported;
     gl_vk_stub("vkCmdSetCullModeEXT", &reported);
-}
-
-void WINAPI gl_vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdSetDepthBias", &reported);
 }
 
 void WINAPI gl_vkCmdSetDepthBias2EXT(VkCommandBuffer commandBuffer, const VkDepthBiasInfoEXT *pDepthBiasInfo)
@@ -1343,12 +1283,6 @@ void WINAPI gl_vkCmdSetDispatchParametersARM(VkCommandBuffer commandBuffer, cons
 {
     static LONG reported;
     gl_vk_stub("vkCmdSetDispatchParametersARM", &reported);
-}
-
-void WINAPI gl_vkCmdSetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdSetEvent", &reported);
 }
 
 void WINAPI gl_vkCmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent event, const VkDependencyInfo *pDependencyInfo)
@@ -1742,12 +1676,6 @@ void WINAPI gl_vkCmdUpdatePipelineIndirectBufferNV(VkCommandBuffer commandBuffer
 {
     static LONG reported;
     gl_vk_stub("vkCmdUpdatePipelineIndirectBufferNV", &reported);
-}
-
-void WINAPI gl_vkCmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent *pEvents, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, uint32_t memoryBarrierCount, const VkMemoryBarrier *pMemoryBarriers, uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier *pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier *pImageMemoryBarriers)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdWaitEvents", &reported);
 }
 
 void WINAPI gl_vkCmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent *pEvents, const VkDependencyInfo *pDependencyInfos)
@@ -3815,7 +3743,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdBeginGpaSampleAMD", gl_vkCmdBeginGpaSampleAMD, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdBeginGpaSessionAMD", gl_vkCmdBeginGpaSessionAMD, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdBeginPerTileExecutionQCOM", gl_vkCmdBeginPerTileExecutionQCOM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdBeginQuery", gl_vkCmdBeginQuery, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdBeginQuery", gl_vkCmdBeginQuery, GL_VK_FUNC_DEVICE},
     {"vkCmdBeginQueryIndexedEXT", gl_vkCmdBeginQueryIndexedEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdBeginRenderPass", gl_vkCmdBeginRenderPass, GL_VK_FUNC_DEVICE},
     {"vkCmdBeginRenderPass2", gl_vkCmdBeginRenderPass2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
@@ -3859,7 +3787,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdBuildClusterAccelerationStructureIndirectNV", gl_vkCmdBuildClusterAccelerationStructureIndirectNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdBuildMicromapsEXT", gl_vkCmdBuildMicromapsEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdBuildPartitionedAccelerationStructuresNV", gl_vkCmdBuildPartitionedAccelerationStructuresNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdClearAttachments", gl_vkCmdClearAttachments, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdClearAttachments", gl_vkCmdClearAttachments, GL_VK_FUNC_DEVICE},
     {"vkCmdClearColorImage", gl_vkCmdClearColorImage, GL_VK_FUNC_DEVICE},
     {"vkCmdClearDepthStencilImage", gl_vkCmdClearDepthStencilImage, GL_VK_FUNC_DEVICE},
     {"vkCmdControlVideoCodingKHR", gl_vkCmdControlVideoCodingKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -3907,20 +3835,20 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdDispatchBase", gl_vkCmdDispatchBase, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchBaseKHR", gl_vkCmdDispatchBaseKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchDataGraphARM", gl_vkCmdDispatchDataGraphARM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdDispatchIndirect", gl_vkCmdDispatchIndirect, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdDispatchIndirect", gl_vkCmdDispatchIndirect, GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchIndirect2KHR", gl_vkCmdDispatchIndirect2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchTileQCOM", gl_vkCmdDispatchTileQCOM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDraw", gl_vkCmdDraw, GL_VK_FUNC_DEVICE},
     {"vkCmdDrawClusterHUAWEI", gl_vkCmdDrawClusterHUAWEI, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawClusterIndirectHUAWEI", gl_vkCmdDrawClusterIndirectHUAWEI, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndexed", gl_vkCmdDrawIndexed, GL_VK_FUNC_DEVICE},
-    {"vkCmdDrawIndexedIndirect", gl_vkCmdDrawIndexedIndirect, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdDrawIndexedIndirect", gl_vkCmdDrawIndexedIndirect, GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndexedIndirect2KHR", gl_vkCmdDrawIndexedIndirect2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndexedIndirectCount", gl_vkCmdDrawIndexedIndirectCount, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndexedIndirectCount2KHR", gl_vkCmdDrawIndexedIndirectCount2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndexedIndirectCountAMD", gl_vkCmdDrawIndexedIndirectCountAMD, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndexedIndirectCountKHR", gl_vkCmdDrawIndexedIndirectCountKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdDrawIndirect", gl_vkCmdDrawIndirect, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdDrawIndirect", gl_vkCmdDrawIndirect, GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndirect2KHR", gl_vkCmdDrawIndirect2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndirectByteCount2EXT", gl_vkCmdDrawIndirectByteCount2EXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDrawIndirectByteCountEXT", gl_vkCmdDrawIndirectByteCountEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -3944,7 +3872,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdEndGpaSampleAMD", gl_vkCmdEndGpaSampleAMD, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdEndGpaSessionAMD", gl_vkCmdEndGpaSessionAMD, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdEndPerTileExecutionQCOM", gl_vkCmdEndPerTileExecutionQCOM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdEndQuery", gl_vkCmdEndQuery, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdEndQuery", gl_vkCmdEndQuery, GL_VK_FUNC_DEVICE},
     {"vkCmdEndQueryIndexedEXT", gl_vkCmdEndQueryIndexedEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdEndRenderPass", gl_vkCmdEndRenderPass, GL_VK_FUNC_DEVICE},
     {"vkCmdEndRenderPass2", gl_vkCmdEndRenderPass2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
@@ -3957,7 +3885,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdEndTransformFeedback2EXT", gl_vkCmdEndTransformFeedback2EXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdEndTransformFeedbackEXT", gl_vkCmdEndTransformFeedbackEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdEndVideoCodingKHR", gl_vkCmdEndVideoCodingKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdExecuteCommands", gl_vkCmdExecuteCommands, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdExecuteCommands", gl_vkCmdExecuteCommands, GL_VK_FUNC_DEVICE},
     {"vkCmdExecuteGeneratedCommandsEXT", gl_vkCmdExecuteGeneratedCommandsEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdExecuteGeneratedCommandsNV", gl_vkCmdExecuteGeneratedCommandsNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdFillBuffer", gl_vkCmdFillBuffer, GL_VK_FUNC_DEVICE},
@@ -3984,11 +3912,11 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdPushDescriptorSetWithTemplate2", gl_vkCmdPushDescriptorSetWithTemplate2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdPushDescriptorSetWithTemplate2KHR", gl_vkCmdPushDescriptorSetWithTemplate2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdPushDescriptorSetWithTemplateKHR", gl_vkCmdPushDescriptorSetWithTemplateKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdResetEvent", gl_vkCmdResetEvent, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdResetEvent", gl_vkCmdResetEvent, GL_VK_FUNC_DEVICE},
     {"vkCmdResetEvent2", gl_vkCmdResetEvent2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdResetEvent2KHR", gl_vkCmdResetEvent2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdResetQueryPool", gl_vkCmdResetQueryPool, GL_VK_FUNC_DEVICE},
-    {"vkCmdResolveImage", gl_vkCmdResolveImage, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdResolveImage", gl_vkCmdResolveImage, GL_VK_FUNC_DEVICE},
     {"vkCmdResolveImage2", gl_vkCmdResolveImage2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdResolveImage2KHR", gl_vkCmdResolveImage2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetAlphaToCoverageEnableEXT", gl_vkCmdSetAlphaToCoverageEnableEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -4012,7 +3940,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdSetCoverageToColorLocationNV", gl_vkCmdSetCoverageToColorLocationNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetCullMode", gl_vkCmdSetCullMode, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdSetCullModeEXT", gl_vkCmdSetCullModeEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdSetDepthBias", gl_vkCmdSetDepthBias, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdSetDepthBias", gl_vkCmdSetDepthBias, GL_VK_FUNC_DEVICE},
     {"vkCmdSetDepthBias2EXT", gl_vkCmdSetDepthBias2EXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDepthBiasEnable", gl_vkCmdSetDepthBiasEnable, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDepthBiasEnableEXT", gl_vkCmdSetDepthBiasEnableEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -4037,7 +3965,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdSetDiscardRectangleEnableEXT", gl_vkCmdSetDiscardRectangleEnableEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDiscardRectangleModeEXT", gl_vkCmdSetDiscardRectangleModeEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDispatchParametersARM", gl_vkCmdSetDispatchParametersARM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdSetEvent", gl_vkCmdSetEvent, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdSetEvent", gl_vkCmdSetEvent, GL_VK_FUNC_DEVICE},
     {"vkCmdSetEvent2", gl_vkCmdSetEvent2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdSetEvent2KHR", gl_vkCmdSetEvent2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetExclusiveScissorEnableNV", gl_vkCmdSetExclusiveScissorEnableNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -4107,7 +4035,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdUpdateBuffer", gl_vkCmdUpdateBuffer, GL_VK_FUNC_DEVICE},
     {"vkCmdUpdateMemoryKHR", gl_vkCmdUpdateMemoryKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdUpdatePipelineIndirectBufferNV", gl_vkCmdUpdatePipelineIndirectBufferNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdWaitEvents", gl_vkCmdWaitEvents, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdWaitEvents", gl_vkCmdWaitEvents, GL_VK_FUNC_DEVICE},
     {"vkCmdWaitEvents2", gl_vkCmdWaitEvents2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdWaitEvents2KHR", gl_vkCmdWaitEvents2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdWriteAccelerationStructuresPropertiesKHR", gl_vkCmdWriteAccelerationStructuresPropertiesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
