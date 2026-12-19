@@ -183,6 +183,7 @@ GLuint wined3d_so_emu_build_program(const struct wined3d_context_gl *context_gl,
         }
     }
     GL_EXTCALL(glLinkProgram(program));
+    shader_glsl_validate_link(gl_info, program);
     GL_EXTCALL(glDeleteShader(gs_id));
     GL_EXTCALL(glDeleteShader(fs_id));
     GL_EXTCALL(glGetProgramiv(program, GL_LINK_STATUS, &status));

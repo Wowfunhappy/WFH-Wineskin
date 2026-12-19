@@ -452,6 +452,8 @@ struct shader_glsl_ctx_priv
         unsigned int reg, component;
         char expr[400];
     } last_cmp;
+    /* WINESKIN: the operand being written is the constant of a sum (shader_glsl_add_sum_param()) and which */
+    const struct wined3d_shader_sum_constant *sum_constant;
 };
 
 struct glsl_context_data
@@ -1580,10 +1582,62 @@ static void shader_glsl_dump_program_source(const struct wined3d_gl_info *gl_inf
     free(shaders);
 }
 
+/* WINESKIN: the uniform of a constant that a sum adds (wined3d_shader_sum_constant()) is named after its bits, so that
+ * shaders with the same source have the same constants and a program's source says what its uniforms hold. */
+#define GLSL_SUM_CONSTANT_PREFIX "wined3d_sum_"
+
+static void shader_glsl_sum_constant_name(const struct wined3d_shader_sum_constant *constant, char name[64])
+{
+    const uint32_t *v = constant->value;
+
+    if (constant->scalar)
+        sprintf(name, GLSL_SUM_CONSTANT_PREFIX "%08x", v[0]);
+    else
+        sprintf(name, GLSL_SUM_CONSTANT_PREFIX "%08x_%08x_%08x_%08x", v[0], v[1], v[2], v[3]);
+}
+
+/* WINESKIN: sets those uniforms of a program that was just linked. Context activation is done by the caller. */
+static void shader_glsl_load_sum_constants(const struct wined3d_gl_info *gl_info, GLuint program)
+{
+    GLint count = 0, size, location, previous = -1;
+    char name[64];
+    GLenum type;
+    GLint i;
+
+    GL_EXTCALL(glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count));
+    for (i = 0; i < count; ++i)
+    {
+        unsigned int v[4] = {0};
+
+        name[0] = 0;
+        GL_EXTCALL(glGetActiveUniform(program, i, sizeof(name), NULL, &size, &type, name));
+        if (strncmp(name, GLSL_SUM_CONSTANT_PREFIX, strlen(GLSL_SUM_CONSTANT_PREFIX))
+                || sscanf(name + strlen(GLSL_SUM_CONSTANT_PREFIX), "%8x_%8x_%8x_%8x", &v[0], &v[1], &v[2], &v[3]) < 1)
+            continue;
+        location = GL_EXTCALL(glGetUniformLocation(program, name));
+        if (gl_info->gl_ops.ext.p_glProgramUniform4uiv)
+        {
+            GL_EXTCALL(glProgramUniform4uiv(program, location, 1, v));
+            continue;
+        }
+        if (previous == -1)
+        {
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+            GL_EXTCALL(glUseProgram(program));
+        }
+        GL_EXTCALL(glUniform4uiv(location, 1, v));
+    }
+    if (previous != -1)
+        GL_EXTCALL(glUseProgram(previous));
+    checkGLcall("load the constants of sums");
+}
+
 /* Context activation is done by the caller. */
 void shader_glsl_validate_link(const struct wined3d_gl_info *gl_info, GLuint program)
 {
     GLint tmp;
+
+    shader_glsl_load_sum_constants(gl_info, program); /* WINESKIN */
 
     if (!TRACE_ON(d3d_shader) && !FIXME_ON(d3d_shader))
         return;
@@ -3712,6 +3766,37 @@ static void shader_glsl_declare_generic_vertex_attribute(struct wined3d_string_b
                 component_type_info[type].glsl_scalar_type, index);
 }
 
+/* WINESKIN: whether the constants that sums add are written as uniforms (wined3d_shader_sum_constant()): not in OpenCL
+ * kernels, which another compiler builds, nor where GLSL has no bit casts. */
+static bool shader_glsl_hides_sum_constants(const struct wined3d_gl_info *gl_info, const struct shader_glsl_ctx_priv *priv)
+{
+    return !priv->cl_key && (gl_info->supported[ARB_SHADER_BIT_ENCODING] || gl_info->supported[ARB_GPU_SHADER5]);
+}
+
+/* WINESKIN: such a constant: its uniform, or its bits with wined3d_nan_guard (an unset uniform: 0) added when the shader has
+ * more constants than uniforms for them. */
+static void shader_glsl_append_sum_constant(struct wined3d_string_buffer *buffer,
+        const struct wined3d_shader_reg_maps *reg_maps, const struct wined3d_shader_sum_constant *constant)
+{
+    const uint32_t *v = constant->value;
+    unsigned int i;
+    char name[64];
+
+    for (i = 0; i < reg_maps->sum_constant_count; ++i)
+    {
+        if (memcmp(&reg_maps->sum_constants[i], constant, sizeof(*constant)))
+            continue;
+        shader_glsl_sum_constant_name(constant, name);
+        string_buffer_sprintf(buffer, "uintBitsToFloat(%s%s)", name, constant->scalar ? ".x" : "");
+        return;
+    }
+    if (constant->scalar)
+        string_buffer_sprintf(buffer, "intBitsToFloat(%#x + wined3d_nan_guard)", v[0]);
+    else
+        string_buffer_sprintf(buffer, "intBitsToFloat(ivec4(%#x, %#x, %#x, %#x) + wined3d_nan_guard)",
+                v[0], v[1], v[2], v[3]);
+}
+
 /** Generate the variable & register declarations for the GLSL output target */
 /* WINESKIN: macOS's OpenGL 4.1 lacks several GLSL extensions that shader model
  * 4 and 5 instructions are translated to. Each missing built-in is declared in
@@ -3844,6 +3929,20 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
     /* WINESKIN: built-in functions macOS's GLSL lacks. */
     if (version->major >= 4)
         shader_glsl_declare_missing_builtins(buffer, gl_info);
+
+    /* WINESKIN: see wined3d_shader_sum_constant() */
+    if (shader_glsl_hides_sum_constants(gl_info, ctx_priv))
+    {
+        char name[64];
+
+        if (version->major < 4 && reg_maps->sum_constants_left_out)
+            shader_addline(buffer, "uniform int wined3d_nan_guard;\n");
+        for (i = 0; i < reg_maps->sum_constant_count; ++i)
+        {
+            shader_glsl_sum_constant_name(&reg_maps->sum_constants[i], name);
+            shader_addline(buffer, "uniform uvec4 %s;\n", name);
+        }
+    }
 
     /* WINESKIN: see shader_glsl_guard_inf(). */
     if (wined3d_settings.multiply_special == 2 && version->major < 4)
@@ -4679,7 +4778,9 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                 }
                 else
                 {
-                    if (shader_constant_is_local(shader, reg->idx[0].offset))
+                    if (shader_constant_is_local(shader, reg->idx[0].offset) && priv->sum_constant) /* WINESKIN */
+                        shader_glsl_append_sum_constant(register_name, ctx->reg_maps, priv->sum_constant);
+                    else if (shader_constant_is_local(shader, reg->idx[0].offset))
                         string_buffer_sprintf(register_name, "%s_lc%u", prefix, reg->idx[0].offset);
                     else
                         string_buffer_sprintf(register_name, "%s_c[%u]", prefix, reg->idx[0].offset);
@@ -4791,6 +4892,11 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                                         reg->u.immconst_data[0]);
                                 break;
                             }
+                            if (priv->sum_constant) /* WINESKIN */
+                            {
+                                shader_glsl_append_sum_constant(register_name, ctx->reg_maps, priv->sum_constant);
+                                break;
+                            }
                             string_buffer_clear(register_name);
                             shader_glsl_append_imm_vec(register_name, (const float *)reg->u.immconst_data, 1, gl_info);
                             break;
@@ -4841,6 +4947,11 @@ static void shader_glsl_get_register_name(const struct wined3d_shader_register *
                                         "intBitsToFloat(ivec4(%#x, %#x, %#x, %#x) + wined3d_nan_guard)",
                                         reg->u.immconst_data[0], reg->u.immconst_data[1],
                                         reg->u.immconst_data[2], reg->u.immconst_data[3]);
+                                break;
+                            }
+                            if (priv->sum_constant) /* WINESKIN */
+                            {
+                                shader_glsl_append_sum_constant(register_name, ctx->reg_maps, priv->sum_constant);
                                 break;
                             }
                             string_buffer_clear(register_name);
@@ -5319,6 +5430,20 @@ static void shader_glsl_add_src_param(const struct wined3d_shader_instruction *i
         const struct wined3d_shader_src_param *wined3d_src, DWORD mask, struct glsl_src_param *glsl_src)
 {
     shader_glsl_add_src_param_ext(ins->ctx, wined3d_src, mask, glsl_src, wined3d_src->reg.data_type);
+}
+
+/* WINESKIN: source "src_idx" of a sum, whose constant the compiler isn't to see (wined3d_shader_sum_constant()). */
+static void shader_glsl_add_sum_param(const struct wined3d_shader_instruction *ins, unsigned int src_idx, DWORD mask,
+        struct glsl_src_param *glsl_src)
+{
+    struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
+    struct wined3d_shader_sum_constant constant;
+
+    if (shader_glsl_hides_sum_constants(priv->gl_info, priv)
+            && wined3d_shader_sum_constant(ins->ctx->shader, ins, src_idx, &constant))
+        priv->sum_constant = &constant;
+    shader_glsl_add_src_param(ins, &ins->src[src_idx], mask, glsl_src);
+    priv->sum_constant = NULL;
 }
 
 /* From a given parameter token, generate the corresponding GLSL string.
@@ -5970,8 +6095,8 @@ static void shader_glsl_binop(const struct wined3d_shader_instruction *ins)
     }
 
     write_mask = shader_glsl_append_dst(buffer, ins);
-    shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
-    shader_glsl_add_src_param(ins, &ins->src[1], write_mask, &src1_param);
+    shader_glsl_add_sum_param(ins, 0, write_mask, &src0_param); /* WINESKIN */
+    shader_glsl_add_sum_param(ins, 1, write_mask, &src1_param); /* WINESKIN */
     /* WINESKIN: a divisor that is one component repeated is written as that
      * component. NVIDIA's GLSL compiler on OS X 10.9 gets
      *     R1.xyz = R1.yzw * R1.xxx; R1.w = <computed>; o.xyz = R1.xyz / R1.www;
@@ -7125,7 +7250,7 @@ static void shader_glsl_mad(const struct wined3d_shader_instruction *ins)
     write_mask = shader_glsl_append_dst(ins->ctx->buffer, ins);
     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src0_param);
     shader_glsl_add_src_param(ins, &ins->src[1], write_mask, &src1_param);
-    shader_glsl_add_src_param(ins, &ins->src[2], write_mask, &src2_param);
+    shader_glsl_add_sum_param(ins, 2, write_mask, &src2_param); /* WINESKIN */
     /* WINESKIN: see shader_glsl_guard_inf(). */
     if (shader_glsl_zero_multiply(ins))
     {

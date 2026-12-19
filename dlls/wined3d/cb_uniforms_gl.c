@@ -123,7 +123,7 @@ static unsigned int cb_uniform_budget(const struct wined3d_gl_info *gl_info, con
             && (!reg_maps->uav_mask || !gl_info->nv_fastpath || !wined3d_glsl_nvfp_translate_enabled()))
         return 0;
     limit = cb_uniform_limit(gl_info, reg_maps->shader_version.type);
-    reserve = CB_UNIFORM_RESERVE + (reg_maps->icb ? reg_maps->icb->vec4_count : 0);
+    reserve = CB_UNIFORM_RESERVE + (reg_maps->icb ? reg_maps->icb->vec4_count : 0) + reg_maps->sum_constant_count;
     if (gl_info->nv_fastpath && reg_maps->shader_version.type != WINED3D_SHADER_TYPE_COMPUTE)
     {
         unsigned int bases = wined3d_bit_span64(reg_maps->uav_mask) + wined3d_bit_span64(reg_maps->uav_counter_mask);

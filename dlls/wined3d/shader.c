@@ -1271,6 +1271,94 @@ static void shader_track_temp_types(struct wined3d_shader_reg_maps *reg_maps, co
         shader_vote_temp_type(reg_maps, &ins->dst[i].reg, !!ins->dst[i].modifiers, sign_agnostic);
 }
 
+/* WINESKIN: whether source "src_idx" of an instruction is a constant that a sum of one to three components adds, and
+ * which. NVIDIA's GLSL compiler on 10.9 joins such sums of products by constants into one multiply-add of four
+ * components with both sets of constants, and loses or exchanges some of the added ones: a vector written in pieces
+ * ("o0.x = r1.y * 0.9 + 0.1; o0.y = r1.x * 0.7 + 0.2; ...", which code compiled for shader model 6 is full of) is
+ * wrong in up to three of four random programs of some shapes, a vector written by one instruction in none. With the added constants in
+ * uniforms, whose values the compiler can't see, none is wrong (~/WineskinTests/twostep: madall.c, madrule.c). */
+bool wined3d_shader_sum_constant(const struct wined3d_shader *shader, const struct wined3d_shader_instruction *ins,
+        unsigned int src_idx, struct wined3d_shader_sum_constant *constant)
+{
+    const struct wined3d_shader_src_param *src;
+    const struct wined3d_shader_lconst *lconst;
+
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_ADD:
+        case WINED3DSIH_SUB:
+            break;
+        case WINED3DSIH_MAD:
+            if (src_idx != 2)
+                return false;
+            break;
+        default:
+            return false;
+    }
+    if (!ins->dst_count || src_idx >= ins->src_count
+            || (ins->dst[0].write_mask & WINED3DSP_WRITEMASK_ALL) == WINED3DSP_WRITEMASK_ALL)
+        return false;
+
+    src = &ins->src[src_idx];
+    memset(constant, 0, sizeof(*constant));
+    if (src->reg.type == WINED3DSPR_IMMCONST && src->reg.data_type == WINED3D_DATA_FLOAT)
+    {
+        constant->scalar = src->reg.immconst_type == WINED3D_IMMCONST_SCALAR;
+        memcpy(constant->value, src->reg.u.immconst_data,
+                (constant->scalar ? 1 : 4) * sizeof(*constant->value));
+    }
+    else if (src->reg.type == WINED3DSPR_CONST && !src->reg.idx[0].rel_addr)
+    {
+        LIST_FOR_EACH_ENTRY(lconst, &shader->constantsF, struct wined3d_shader_lconst, entry)
+        {
+            if (lconst->idx == src->reg.idx[0].offset)
+                break;
+        }
+        if (&lconst->entry == &shader->constantsF)
+            return false;
+        memcpy(constant->value, lconst->value, sizeof(constant->value));
+    }
+    else
+    {
+        return false;
+    }
+    /* adding 0 is no sum to the compiler */
+    return constant->value[0] || constant->value[1] || constant->value[2] || constant->value[3];
+}
+
+/* WINESKIN: the most uniforms a shader's sums take. Shaders before version 4 have their constants in uniforms, of which a
+ * program's vertex and fragment shader should not have more than 512 together (cb_uniforms_gl.c). */
+#define MAX_SUM_CONSTANTS       48
+#define MAX_SUM_CONSTANTS_SM3   16
+
+static void shader_track_sum_constants(const struct wined3d_shader *shader, struct wined3d_shader_reg_maps *reg_maps,
+        const struct wined3d_shader_instruction *ins)
+{
+    struct wined3d_shader_sum_constant constant;
+    unsigned int i, j;
+
+    for (i = 0; i < min(ins->src_count, 3); ++i)
+    {
+        if (!wined3d_shader_sum_constant(shader, ins, i, &constant))
+            continue;
+        for (j = 0; j < reg_maps->sum_constant_count; ++j)
+        {
+            if (!memcmp(&reg_maps->sum_constants[j], &constant, sizeof(constant)))
+                break;
+        }
+        if (j < reg_maps->sum_constant_count)
+            continue;
+        if (j >= (reg_maps->shader_version.major < 4 ? MAX_SUM_CONSTANTS_SM3 : MAX_SUM_CONSTANTS)
+                || !wined3d_array_reserve((void **)&reg_maps->sum_constants, &reg_maps->sum_constants_size, j + 1,
+                sizeof(*reg_maps->sum_constants)))
+        {
+            reg_maps->sum_constants_left_out = true;
+            continue;
+        }
+        reg_maps->sum_constants[reg_maps->sum_constant_count++] = constant;
+    }
+}
+
 /* WINESKIN: turns the votes into wined3d_shader_reg_maps.temp_types. */
 static void shader_finish_temp_types(struct wined3d_shader_reg_maps *reg_maps)
 {
@@ -1566,6 +1654,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
         if (shader_version.major >= 4 && shader_version.type != WINED3D_SHADER_TYPE_HULL
                 && shader_int_temps_enabled()) /* WINESKIN */
             shader_track_temp_types(reg_maps, &ins);
+        shader_track_sum_constants(shader, reg_maps, &ins); /* WINESKIN */
 
         /* Handle declarations. */
         if (ins.handler_idx == WINED3DSIH_DCL
@@ -2461,6 +2550,7 @@ static void shader_cleanup_reg_maps(struct wined3d_shader_reg_maps *reg_maps)
     free(reg_maps->sampler_map.entries);
     free(reg_maps->temp_types); /* WINESKIN */
     free(reg_maps->temp_votes);
+    free(reg_maps->sum_constants); /* WINESKIN */
 
     LIST_FOR_EACH_ENTRY_SAFE(reg, reg_next, &reg_maps->indexable_temps, struct wined3d_shader_indexable_temp, entry)
         free(reg);

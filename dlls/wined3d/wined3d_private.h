@@ -1195,6 +1195,13 @@ static inline bool wined3d_shader_instruction_sign_agnostic(enum WINED3D_SHADER_
     }
 }
 
+/* WINESKIN: a constant that a sum of one to three components adds (wined3d_shader_sum_constant()). */
+struct wined3d_shader_sum_constant
+{
+    uint32_t value[4];
+    bool scalar;                                    /* value[0] alone */
+};
+
 struct wined3d_shader_reg_maps
 {
     struct wined3d_shader_version shader_version;
@@ -1209,6 +1216,12 @@ struct wined3d_shader_reg_maps
     uint8_t *temp_types;
     int *temp_votes;
     unsigned int temp_vote_count;
+    /* WINESKIN: the different constants that the shader's sums of one to three components add, which the GLSL
+     * backend reads from uniforms; "sum_constants_left_out" when there are more than it has uniforms for. */
+    struct wined3d_shader_sum_constant *sum_constants;
+    SIZE_T sum_constants_size;
+    unsigned int sum_constant_count;
+    bool sum_constants_left_out;
     uint32_t *constf;                               /* pixel, vertex */
     struct list indexable_temps;
     const struct wined3d_shader_immediate_constant_buffer *icb;
@@ -4958,6 +4971,8 @@ BOOL string_buffer_init(struct wined3d_string_buffer *buffer);
 void string_buffer_free(struct wined3d_string_buffer *buffer);
 unsigned int shader_find_free_input_register(const struct wined3d_shader_reg_maps *reg_maps,
         unsigned int max);
+bool wined3d_shader_sum_constant(const struct wined3d_shader *shader, const struct wined3d_shader_instruction *ins,
+        unsigned int src_idx, struct wined3d_shader_sum_constant *constant); /* WINESKIN */
 HRESULT shader_generate_code(const struct wined3d_shader *shader, struct wined3d_string_buffer *buffer,
         const struct wined3d_shader_reg_maps *reg_maps, void *backend_ctx,
         const DWORD *start, const DWORD *end);
