@@ -402,9 +402,9 @@ static void fill_limits(VkPhysicalDeviceLimits *l)
     l->maxPerStageResources = 128;
     l->maxDescriptorSetSamplers = 96;
     l->maxDescriptorSetUniformBuffers = 84;
-    l->maxDescriptorSetUniformBuffersDynamic = 8;
+    l->maxDescriptorSetUniformBuffersDynamic = 84;
     l->maxDescriptorSetStorageBuffers = 24;
-    l->maxDescriptorSetStorageBuffersDynamic = 4;
+    l->maxDescriptorSetStorageBuffersDynamic = 12;
     l->maxDescriptorSetSampledImages = 96;
     l->maxDescriptorSetStorageImages = 24;
     l->maxDescriptorSetInputAttachments = 4;

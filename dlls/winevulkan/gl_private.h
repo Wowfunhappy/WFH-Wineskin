@@ -291,6 +291,7 @@ struct gl_vk_pipeline
     struct wined3d_rasterizer_state *rasterizer;
     /* The rasterizer state with other depth bias values, for a dynamic depth bias: the last few asked for. */
     struct wined3d_rasterizer_state_desc rasterizer_desc;
+    struct wined3d_depth_stencil_state_desc depth_stencil_desc;
     BOOL depth_bias_enable, dynamic_depth_bias;
     struct { float bias[3]; struct wined3d_rasterizer_state *state; } bias_states[4];
     unsigned int bias_next;
@@ -304,12 +305,16 @@ struct gl_vk_pipeline
     float blend_constants[4];
 };
 
+/* The dynamic uniform and storage buffers a descriptor set layout can have (maxDescriptorSetUniformBuffersDynamic and
+ * maxDescriptorSetStorageBuffersDynamic). */
+#define GL_VK_MAX_DYNAMIC_BUFFERS 96
+
 /* What recorded commands have bound when a draw is carried out (gl_draw.c). */
 struct gl_vk_bind_state
 {
     struct gl_vk_pipeline *pipelines[2]; /* graphics, compute */
     struct gl_vk_descriptor_set *sets[2][8];
-    uint32_t dynamic_offsets[2][8][16];
+    uint32_t dynamic_offsets[2][8][GL_VK_MAX_DYNAMIC_BUFFERS];
     struct { struct gl_vk_buffer *buffer; VkDeviceSize offset; } vertex_buffers[16];
     struct gl_vk_buffer *index_buffer;
     VkDeviceSize index_offset;

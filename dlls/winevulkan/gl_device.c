@@ -344,13 +344,17 @@ void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *tex
     struct wined3d_map_desc map;
     BITMAPFILEHEADER file_header;
     BITMAPINFOHEADER header;
+    float low[4] = {1e30f, 1e30f, 1e30f, 1e30f}, high[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    double sum[4] = {0};
     char path[MAX_PATH + 64];
-    DWORD written, y;
+    unsigned char *row;
+    DWORD written, x, y, c;
     HANDLE file;
 
+    /* Through 32-bit floats, so that values above 1 and small ones show in the numbers. */
     memset(&desc, 0, sizeof(desc));
     desc.resource_type = WINED3D_RTYPE_TEXTURE_2D;
-    desc.format = WINED3DFMT_B8G8R8A8_UNORM;
+    desc.format = WINED3DFMT_R32G32B32A32_FLOAT;
     desc.access = WINED3D_RESOURCE_ACCESS_GPU;
     desc.bind_flags = WINED3D_BIND_RENDER_TARGET;
     desc.width = width;
@@ -367,27 +371,49 @@ void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *tex
     wined3d_device_context_blt(device->context, converted, 0, &rect, texture, sub_resource, &rect, 0, NULL, WINED3D_TEXF_POINT);
     wined3d_device_context_copy_sub_resource_region(device->context, wined3d_texture_get_resource(staging), 0, 0, 0, 0,
             wined3d_texture_get_resource(converted), 0, NULL, 0);
-    if (SUCCEEDED(wined3d_device_context_map(device->context, wined3d_texture_get_resource(staging), 0, &map, NULL, WINED3D_MAP_READ)))
+    if (SUCCEEDED(wined3d_device_context_map(device->context, wined3d_texture_get_resource(staging), 0, &map, NULL, WINED3D_MAP_READ))
+            && (row = malloc(width * 4)))
     {
         snprintf(path, sizeof(path), "%s\\%s.bmp", dump_directory, name);
         file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        memset(&file_header, 0, sizeof(file_header));
+        memset(&header, 0, sizeof(header));
+        file_header.bfType = 0x4d42;
+        file_header.bfOffBits = sizeof(file_header) + sizeof(header);
+        file_header.bfSize = file_header.bfOffBits + width * height * 4;
+        header.biSize = sizeof(header);
+        header.biWidth = width;
+        header.biHeight = -(LONG)height;
+        header.biPlanes = 1;
+        header.biBitCount = 32;
         if (file != INVALID_HANDLE_VALUE)
         {
-            memset(&file_header, 0, sizeof(file_header));
-            memset(&header, 0, sizeof(header));
-            file_header.bfType = 0x4d42;
-            file_header.bfOffBits = sizeof(file_header) + sizeof(header);
-            file_header.bfSize = file_header.bfOffBits + width * height * 4;
-            header.biSize = sizeof(header);
-            header.biWidth = width;
-            header.biHeight = -(LONG)height;
-            header.biPlanes = 1;
-            header.biBitCount = 32;
             WriteFile(file, &file_header, sizeof(file_header), &written, NULL);
             WriteFile(file, &header, sizeof(header), &written, NULL);
-            for (y = 0; y < height; ++y) WriteFile(file, (const char *)map.data + y * map.row_pitch, width * 4, &written, NULL);
-            CloseHandle(file);
         }
+        for (y = 0; y < height; ++y)
+        {
+            const float *texels = (const float *)((const char *)map.data + y * map.row_pitch);
+            for (x = 0; x < width; ++x)
+            {
+                for (c = 0; c < 4; ++c)
+                {
+                    float v = texels[x * 4 + c];
+                    if (v < low[c]) low[c] = v;
+                    if (v > high[c]) high[c] = v;
+                    sum[c] += v;
+                    /* Blue, green, red in a .bmp; values above 1 are cut off. */
+                    if (c < 3) row[x * 4 + 2 - c] = v <= 0.0f ? 0 : v >= 1.0f ? 255 : (unsigned char)(v * 255.0f + 0.5f);
+                }
+                row[x * 4 + 3] = 255;
+            }
+            if (file != INVALID_HANDLE_VALUE) WriteFile(file, row, width * 4, &written, NULL);
+        }
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        free(row);
+        TRACE_(vulkan_perf)("%s: red %g..%g mean %g, green %g..%g mean %g, blue %g..%g mean %g, alpha %g..%g mean %g.\n", name,
+                low[0], high[0], sum[0] / (width * height), low[1], high[1], sum[1] / (width * height), low[2], high[2],
+                sum[2] / (width * height), low[3], high[3], sum[3] / (width * height));
         wined3d_device_context_unmap(device->context, wined3d_texture_get_resource(staging), 0);
     }
     wined3d_texture_decref(staging);

@@ -522,6 +522,7 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
     }
 
     pipeline->rasterizer_desc = raster_desc;
+    pipeline->depth_stencil_desc = ds_desc;
     pipeline->depth_bias_enable = raster->depthBiasEnable;
     pipeline->dynamic_depth_bias = raster->depthBiasEnable && is_dynamic(info, VK_DYNAMIC_STATE_DEPTH_BIAS);
 
@@ -1136,13 +1137,24 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
         struct gl_vk_descriptor_set *set = b->set < ARRAY_SIZE(state->sets[point]) ? state->sets[point][b->set] : NULL;
         const struct gl_vk_layout_binding *layout_binding;
 
-        if (!set || b->binding >= set->layout->binding_count) continue;
+        if (!set || b->binding >= set->layout->binding_count)
+        {
+            if (device->dump_frame) TRACE_(vulkan_perf)("  stage %u slot type %u #%u: set %u binding %u has no set bound.\n", stage_index,
+                    b->type, b->slot, b->set, b->binding);
+            continue;
+        }
         layout_binding = &set->layout->bindings[b->binding];
         for (j = 0; j < b->count; ++j)
         {
             struct gl_vk_descriptor *d = set_descriptor(set, b->binding, j);
 
             if (!d) break;
+            if (device->dump_frame)
+                TRACE_(vulkan_perf)("  stage %u slot type %u #%u: set %u binding %u[%u] (layout type %u): buffer %p +%#I64x/%#I64x, view %p "
+                        "(format %u, image %p %ux%u), sampler %p, buffer view %p.\n", stage_index, b->type, b->slot + j, b->set, b->binding, j,
+                        layout_binding->type, d->buffer, d->offset, d->range, d->view, d->view ? d->view->format : 0,
+                        d->view ? d->view->image : NULL, d->view ? d->view->image->extent.width : 0,
+                        d->view ? d->view->image->extent.height : 0, d->sampler, d->buffer_view);
             switch (b->type)
             {
                 case VKD3D_SHADER_DESCRIPTOR_TYPE_CBV:
@@ -1218,6 +1230,8 @@ static void dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state
     struct wined3d_buffer_desc desc;
     uint32_t written_count = 0, i;
 
+    if (device->dump_frame)
+        TRACE_(vulkan_perf)("dispatch: pipeline %p%s, %u x %u x %u.\n", pipeline, pipeline && pipeline->complete ? "" : " (incomplete)", x, y, z);
     if (!pipeline || !pipeline->complete) return;
     stage = &pipeline->stages[GL_VK_STAGE_CS];
     wined3d_device_context_set_shader(device->context, WINED3D_SHADER_TYPE_COMPUTE, stage->shader);
@@ -1406,6 +1420,19 @@ static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *s
 void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, uint32_t count, uint32_t instance_count,
         uint32_t first, int32_t vertex_offset, uint32_t first_instance)
 {
+    if (device->dump_frame)
+    {
+        const struct gl_vk_pipeline *p = state->pipelines[0];
+
+        state->bindings_dirty = TRUE;
+        TRACE_(vulkan_perf)("draw: pipeline %p%s, %u %s, %u instances, viewport %g,%g %gx%g depth %g..%g; depth test %d write %d func %u, "
+                "stencil %d ref %u, cull %u front_ccw %d, bias %g, topology %u, vertex offset %d, first %u.\n", p,
+                p && p->complete ? "" : " (incomplete)", count, indexed ? "indices" : "vertices", instance_count, state->viewport.x,
+                state->viewport.y, state->viewport.width, state->viewport.height, state->viewport.minDepth, state->viewport.maxDepth,
+                p ? p->depth_stencil_desc.depth : 0, p ? p->depth_stencil_desc.depth_write : 0, p ? p->depth_stencil_desc.depth_func : 0,
+                p ? p->depth_stencil_desc.stencil : 0, state->stencil_reference, p ? p->rasterizer_desc.cull_mode : 0,
+                p ? p->rasterizer_desc.front_ccw : 0, p ? p->rasterizer_desc.depth_bias : 0.0f, p ? p->topology : 0, vertex_offset, first);
+    }
     if (!draw_prepare(device, state, indexed)) return;
     ++device->perf.draws;
     if (indexed) wined3d_device_context_draw_indexed(device->context, vertex_offset, first, count, first_instance, instance_count);

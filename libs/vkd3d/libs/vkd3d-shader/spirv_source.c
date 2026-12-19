@@ -414,6 +414,9 @@ struct spvs_parser
     struct spvs_phi *pending_phis;
     /* The result of the instruction is decorated NoContraction. */
     bool precise;
+    /* An output of the module is decorated Invariant: its value must be the one every other module computes from
+     * the same expression, so no floating-point operation of the module may be contracted or reordered. */
+    bool invariant;
 
     struct vkd3d_shader_instruction *dcls;
     size_t dcl_count, dcl_capacity;
@@ -825,6 +828,9 @@ static void spvs_parse_decoration(struct spvs_parser *p, struct spvs_deco *deco,
             break;
         case SpvDecorationNoContraction:
             deco->flags |= DECO_NO_CONTRACTION;
+            break;
+        case SpvDecorationInvariant:
+            p->invariant = true;
             break;
         case SpvDecorationNonUniform:
             deco->flags |= DECO_NONUNIFORM;
@@ -1675,7 +1681,7 @@ static struct vsir_src_operand spvs_op(struct spvs_parser *p, enum vkd3d_shader_
     for (i = 0; i < src_count; ++i)
         spvs_set_src(p, ins, i, &srcs[i]);
     spvs_ssa_dst(&ins->dst[0], id, data_type, comps);
-    if (p->precise && data_type == VSIR_DATA_F32 && opcode != VSIR_OP_MOV && opcode != VSIR_OP_MOVC)
+    if ((p->precise || p->invariant) && data_type == VSIR_DATA_F32 && opcode != VSIR_OP_MOV && opcode != VSIR_OP_MOVC)
         ins->flags |= VKD3DSI_PRECISE_XYZW;
     return spvs_ssa(id, data_type, comps);
 }

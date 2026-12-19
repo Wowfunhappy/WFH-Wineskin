@@ -9,6 +9,7 @@
 #include "vulkan_loader.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+WINE_DECLARE_DEBUG_CHANNEL(vulkan_perf);
 
 static void STDMETHODCALLTYPE null_object_destroyed(void *parent)
 {
@@ -254,15 +255,23 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
     const struct gl_vk_subpass *subpass = &pass->subpasses[index];
     uint32_t i, layer;
 
-    if (device->dump_frame && subpass->color_count && subpass->colors[0] != VK_ATTACHMENT_UNUSED)
+    if (device->dump_frame)
     {
-        const struct gl_vk_image_view *view = framebuffer->attachments[subpass->colors[0]];
+        unsigned int number = device->dump_frame++;
         char name[64];
 
-        snprintf(name, sizeof(name), "pass-%03u-fmt%u-%ux%u", device->dump_frame++, view->format, framebuffer->width, framebuffer->height);
-        if (view->image->samples == VK_SAMPLE_COUNT_1_BIT)
+        TRACE_(vulkan_perf)("end of pass %03u.\n", number);
+        for (i = 0; i < subpass->color_count; ++i)
+        {
+            const struct gl_vk_image_view *view;
+
+            if (subpass->colors[i] == VK_ATTACHMENT_UNUSED) continue;
+            view = framebuffer->attachments[subpass->colors[i]];
+            if (view->image->samples != VK_SAMPLE_COUNT_1_BIT) continue;
+            snprintf(name, sizeof(name), "pass-%03u-a%u-fmt%u-%ux%u", number, i, view->format, framebuffer->width, framebuffer->height);
             gl_vk_dump_texture(device, view->image->texture, view->range.baseArrayLayer * view->image->levels + view->range.baseMipLevel,
                     max(view->image->extent.width >> view->range.baseMipLevel, 1), max(view->image->extent.height >> view->range.baseMipLevel, 1), name);
+        }
     }
 
     for (i = 0; i < subpass->color_count; ++i)
