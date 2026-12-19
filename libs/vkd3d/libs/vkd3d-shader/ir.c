@@ -11941,6 +11941,7 @@ struct liveness_tracker
         bool fixed_mask;
         uint8_t mask;
         uint8_t classes; /* WINESKIN: TEMP_CLASS_* of its accesses */
+        bool local; /* WINESKIN: see track_local_temps() */
         unsigned int interior_loop_start, interior_loop_depth;
         unsigned int first_write, last_access, last_read;
     } *ssa_regs, *temp_regs;
@@ -12086,7 +12087,119 @@ static void liveness_tracker_cleanup(struct liveness_tracker *tracker)
     vkd3d_free(tracker->ssa_regs);
 }
 
-static enum vkd3d_result track_liveness(struct vsir_program *program, struct liveness_tracker *tracker)
+/* WINESKIN: whether an instruction begins or ends a stretch of instructions that are executed one after the other. */
+static bool vsir_opcode_is_control_flow(enum vkd3d_shader_opcode opcode)
+{
+    switch (opcode)
+    {
+        case VSIR_OP_CASE:
+        case VSIR_OP_DEFAULT:
+        case VSIR_OP_ELSE:
+        case VSIR_OP_ENDIF:
+        case VSIR_OP_ENDLOOP:
+        case VSIR_OP_ENDREP:
+        case VSIR_OP_ENDSWITCH:
+        case VSIR_OP_HS_CONTROL_POINT_PHASE:
+        case VSIR_OP_HS_FORK_PHASE:
+        case VSIR_OP_HS_JOIN_PHASE:
+        case VSIR_OP_IF:
+        case VSIR_OP_IFC:
+        case VSIR_OP_LABEL:
+        case VSIR_OP_LOOP:
+        case VSIR_OP_REP:
+        case VSIR_OP_SWITCH:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+/* WINESKIN */
+struct local_temp
+{
+    unsigned int stretch;
+    uint8_t written, read_before_write;
+    bool seen, shared;
+};
+
+static void local_temps_track_read(struct local_temp *temps, const struct vsir_src_operand *src, unsigned int stretch)
+{
+    struct local_temp *temp;
+
+    for (unsigned int i = 0; i < src->reg.idx_count; ++i)
+    {
+        if (src->reg.idx[i].rel_addr)
+            local_temps_track_read(temps, src->reg.idx[i].rel_addr, stretch);
+    }
+
+    if (src->reg.type != VSIR_REGISTER_TEMP)
+        return;
+
+    temp = &temps[src->reg.idx[0].offset];
+    if (!temp->seen || temp->stretch != stretch)
+        temp->shared = true;
+    for (unsigned int i = 0; i < VKD3D_VEC4_SIZE; ++i)
+        temp->read_before_write |= (1u << vsir_swizzle_get_component(src->swizzle, i)) & ~temp->written;
+}
+
+/* WINESKIN: A temporary is local when all its uses are in one stretch of instructions without control flow, and it has
+ * no component that is read there before it is written. Such a temporary carries nothing from one iteration of a loop
+ * to the next. */
+static enum vkd3d_result track_local_temps(struct vsir_program *program, struct liveness_tracker *tracker)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins;
+    unsigned int stretch = 0, i, j;
+    struct local_temp *temps;
+
+    if (!program->temp_count)
+        return VKD3D_OK;
+    if (!(temps = vkd3d_calloc(program->temp_count, sizeof(*temps))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        for (i = 0; i < ins->src_count; ++i)
+            local_temps_track_read(temps, &ins->src[i], stretch);
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            const struct vsir_operand *reg = &ins->dst[i].reg;
+            struct local_temp *temp;
+
+            for (j = 0; j < reg->idx_count; ++j)
+            {
+                if (reg->idx[j].rel_addr)
+                    local_temps_track_read(temps, reg->idx[j].rel_addr, stretch);
+            }
+            if (reg->type != VSIR_REGISTER_TEMP)
+                continue;
+
+            temp = &temps[reg->idx[0].offset];
+            if (!temp->seen)
+                temp->stretch = stretch;
+            else if (temp->stretch != stretch)
+                temp->shared = true;
+            temp->seen = true;
+            temp->written |= ins->dst[i].write_mask;
+        }
+
+        if (vsir_opcode_is_control_flow(ins->opcode))
+            ++stretch;
+    }
+
+    /* A component that nothing writes has no value to keep. */
+    for (i = 0; i < program->temp_count; ++i)
+        tracker->temp_regs[i].local = temps[i].seen && !temps[i].shared
+                && !(temps[i].read_before_write & temps[i].written);
+
+    vkd3d_free(temps);
+    return VKD3D_OK;
+}
+
+static enum vkd3d_result track_liveness(struct vsir_program *program,
+        struct liveness_tracker *tracker, bool local_temps)
 {
     struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
     struct vkd3d_shader_instruction *ins;
@@ -12101,6 +12214,13 @@ static enum vkd3d_result track_liveness(struct vsir_program *program, struct liv
         return VKD3D_ERROR_OUT_OF_MEMORY;
     tracker->ssa_regs = regs;
     tracker->temp_regs = &regs[program->ssa_count];
+    /* WINESKIN */
+    if (local_temps && track_local_temps(program, tracker) < 0)
+    {
+        vkd3d_free(regs);
+        tracker->ssa_regs = tracker->temp_regs = NULL;
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
 
     for (ins = vsir_program_iterator_head(&it), i = 0; ins; ins = vsir_program_iterator_next(&it), ++i)
     {
@@ -12167,6 +12287,8 @@ static enum vkd3d_result track_liveness(struct vsir_program *program, struct liv
                 {
                     struct liveness_tracker_reg *reg = &tracker->temp_regs[j];
 
+                    if (reg->local) /* WINESKIN */
+                        continue;
                     if (reg->first_write > loop_start)
                         reg->first_write = loop_start;
                     if (reg->last_access > loop_start && reg->last_access < i)
@@ -12664,7 +12786,7 @@ static enum vkd3d_result vsir_allocate_temp_registers(struct vsir_program *progr
     if (!program->ssa_count && !program->temp_count)
         return VKD3D_OK;
 
-    if ((ret = track_liveness(program, &tracker)))
+    if ((ret = track_liveness(program, &tracker, separate_classes)))
         return ret;
 
     if (!(regs = vkd3d_calloc(program->ssa_count + program->temp_count, sizeof(*regs))))
@@ -16610,7 +16732,8 @@ static enum vkd3d_result vsir_program_dce(struct vsir_program *program,
     enum vkd3d_result ret;
     unsigned int i;
 
-    if ((ret = track_liveness(program, &tracker)))
+    if ((ret = track_liveness(program, &tracker,
+            ctx->compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)))
         return ret;
 
     for (ins = vsir_program_iterator_head(&it), i = 0; ins; ins = vsir_program_iterator_next(&it), ++i)
@@ -17584,6 +17707,901 @@ static enum vkd3d_result vsir_program_cse(struct vsir_program *program,
     return VKD3D_OK;
 }
 
+/* WINESKIN */
+static bool vsir_register_index_equal(const struct vsir_register_index *a, const struct vsir_register_index *b)
+{
+    if (a->offset != b->offset || !a->rel_addr != !b->rel_addr)
+        return false;
+    if (!a->rel_addr)
+        return true;
+
+    return a->rel_addr->reg.type == VSIR_REGISTER_SSA && b->rel_addr->reg.type == VSIR_REGISTER_SSA
+            && a->rel_addr->reg.idx[0].offset == b->rel_addr->reg.idx[0].offset
+            && a->rel_addr->reg.dimension == b->rel_addr->reg.dimension
+            && vsir_swizzle_get_component(a->rel_addr->swizzle, 0)
+            == vsir_swizzle_get_component(b->rel_addr->swizzle, 0)
+            && a->rel_addr->modifiers == b->rel_addr->modifiers;
+}
+
+/* WINESKIN: whether two sources are components of one register, which nothing writes after its definition. */
+static bool vsir_src_operands_share_register(const struct vsir_program *program,
+        const struct vsir_src_operand *a, const struct vsir_src_operand *b)
+{
+    if (a->reg.type != b->reg.type || a->reg.idx_count != b->reg.idx_count || a->reg.dimension != b->reg.dimension
+            || a->modifiers != b->modifiers || a->reg.non_uniform != b->reg.non_uniform
+            || a->reg.precision != b->reg.precision || !is_read_only(program, a->reg.type)
+            || data_type_is_64_bit(a->reg.data_type) || data_type_is_64_bit(b->reg.data_type))
+        return false;
+    /* Every constant is a component of a vector of constants. */
+    if (a->reg.type == VSIR_REGISTER_IMMCONST)
+        return true;
+    if (a->reg.dimension != VSIR_DIMENSION_VEC4 || a->reg.type == VSIR_REGISTER_IMMCONST64)
+        return false;
+
+    for (unsigned int i = 0; i < a->reg.idx_count; ++i)
+    {
+        if (!vsir_register_index_equal(&a->reg.idx[i], &b->reg.idx[i]))
+            return false;
+    }
+
+    return true;
+}
+
+struct vsir_vector_temp
+{
+    struct vkd3d_shader_instruction *movs[VKD3D_VEC4_SIZE];
+    unsigned int segment;
+    unsigned int ssa_idx;
+    uint32_t write_mask;
+    bool read;
+    bool invalid;
+    bool joined;
+};
+
+static void vsir_vector_temps_track_reads(struct vsir_vector_temp *temps,
+        const struct vsir_operand *reg, unsigned int segment)
+{
+    for (unsigned int i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            vsir_vector_temps_track_reads(temps, &reg->idx[i].rel_addr->reg, segment);
+    }
+
+    if (reg->type == VSIR_REGISTER_TEMP)
+    {
+        struct vsir_vector_temp *temp = &temps[reg->idx[0].offset];
+
+        temp->read = true;
+        if (!temp->write_mask || temp->segment != segment || reg->dimension != VSIR_DIMENSION_VEC4)
+            temp->invalid = true;
+    }
+}
+
+static void vsir_vector_temps_replace(const struct vsir_vector_temp *temps, struct vsir_src_operand *src)
+{
+    const struct vsir_vector_temp *temp;
+
+    for (unsigned int i = 0; i < src->reg.idx_count; ++i)
+    {
+        if (src->reg.idx[i].rel_addr)
+            vsir_vector_temps_replace(temps, src->reg.idx[i].rel_addr);
+    }
+
+    if (src->reg.type != VSIR_REGISTER_TEMP || !(temp = &temps[src->reg.idx[0].offset])->joined)
+        return;
+
+    src->reg.type = VSIR_REGISTER_SSA;
+    src->reg.idx[0].offset = temp->ssa_idx;
+    /* The components that aren't written have no value; the instruction doesn't use them. */
+    for (unsigned int i = 0; i < VKD3D_VEC4_SIZE; ++i)
+    {
+        if (!(temp->write_mask & (1u << vsir_swizzle_get_component(src->swizzle, i))))
+            vsir_swizzle_set_component(&src->swizzle, i, 0);
+    }
+}
+
+/*
+ * WINESKIN: This pass joins
+ *
+ *      mov rN.x, aaa.b
+ *      mov rN.y, aaa.c
+ *      XXX ..., rN.xy
+ *
+ * into
+ *
+ *      mov srN.xy, aaa.bc
+ *      XXX ..., srN.xy
+ *
+ * from where copy propagation takes it. DXIL has no vectors: its instructions take the components of a vector
+ * one by one, and the parser puts them together in a temporary.
+ *
+ * It looks at temporaries whose components are each written once, by a MOV, in one stretch of instructions without
+ * control flow that contains all reads, after the writes.
+ */
+static enum vkd3d_result vsir_program_join_vectors(struct vsir_program *program,
+        struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct vkd3d_shader_instruction *ins, *last;
+    struct vsir_vector_temp *temps, *temp;
+    unsigned int segment = 0, i, j;
+    bool joined = false;
+
+    if (!program->temp_count)
+        return VKD3D_OK;
+    if (!(temps = vkd3d_calloc(program->temp_count, sizeof(*temps))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        if (vsir_opcode_is_control_flow(ins->opcode))
+            ++segment;
+
+        for (i = 0; i < ins->src_count; ++i)
+            vsir_vector_temps_track_reads(temps, &ins->src[i].reg, segment);
+
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            const struct vsir_dst_operand *dst = &ins->dst[i];
+
+            for (j = 0; j < dst->reg.idx_count; ++j)
+            {
+                if (dst->reg.idx[j].rel_addr)
+                    vsir_vector_temps_track_reads(temps, &dst->reg.idx[j].rel_addr->reg, segment);
+            }
+            if (dst->reg.type != VSIR_REGISTER_TEMP)
+                continue;
+
+            temp = &temps[dst->reg.idx[0].offset];
+            if (!temp->write_mask)
+                temp->segment = segment;
+            if (ins->opcode != VSIR_OP_MOV || ins->predicate || dst->modifiers || dst->shift || temp->read
+                    || temp->segment != segment || (temp->write_mask & dst->write_mask)
+                    || vkd3d_popcount(dst->write_mask) != 1 || data_type_is_64_bit(dst->reg.data_type))
+                temp->invalid = true;
+            else
+                temp->movs[vsir_write_mask_get_component_idx(dst->write_mask)] = ins;
+            temp->write_mask |= dst->write_mask;
+        }
+    }
+
+    for (i = 0; i < program->temp_count; ++i)
+    {
+        struct vsir_src_operand src;
+
+        temp = &temps[i];
+        /* The written components have to be the first ones, as an SSA register's are. */
+        if (temp->invalid || !temp->read || !temp->movs[0] || (temp->write_mask & (temp->write_mask + 1)))
+            continue;
+
+        src = temp->movs[0]->src[0];
+        for (j = 0, last = NULL; j < VKD3D_VEC4_SIZE && temp->movs[j]; ++j)
+        {
+            if (!vsir_src_operands_share_register(program, &src, &temp->movs[j]->src[0]))
+                break;
+            if (!last || temp->movs[j] > last)
+                last = temp->movs[j];
+        }
+        if (j < vkd3d_popcount(temp->write_mask))
+            continue;
+
+        for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
+        {
+            const struct vsir_src_operand *component = &temp->movs[temp->movs[j] ? j : 0]->src[0];
+            unsigned int c = component->reg.dimension == VSIR_DIMENSION_VEC4
+                    ? vsir_swizzle_get_component(component->swizzle, j) : 0;
+
+            if (src.reg.type == VSIR_REGISTER_IMMCONST)
+                src.reg.u.immconst_u32[j] = temp->movs[j] ? component->reg.u.immconst_u32[c] : 0;
+            else
+                vsir_swizzle_set_component(&src.swizzle, j, c);
+        }
+        if (src.reg.type == VSIR_REGISTER_IMMCONST)
+        {
+            src.reg.dimension = VSIR_DIMENSION_VEC4;
+            src.swizzle = VKD3D_SHADER_NO_SWIZZLE;
+        }
+
+        temp->joined = joined = true;
+        temp->ssa_idx = program->ssa_count++;
+        for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
+        {
+            if (temp->movs[j] && temp->movs[j] != last)
+                vkd3d_shader_instruction_make_nop(temp->movs[j]);
+        }
+        last->src[0] = src;
+        last->dst[0].reg.type = VSIR_REGISTER_SSA;
+        last->dst[0].reg.idx[0].offset = temp->ssa_idx;
+        last->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
+        last->dst[0].write_mask = temp->write_mask;
+    }
+
+    if (joined)
+    {
+        for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+        {
+            for (i = 0; i < ins->src_count; ++i)
+                vsir_vector_temps_replace(temps, &ins->src[i]);
+            for (i = 0; i < ins->dst_count; ++i)
+            {
+                for (j = 0; j < ins->dst[i].reg.idx_count; ++j)
+                {
+                    if (ins->dst[i].reg.idx[j].rel_addr)
+                        vsir_vector_temps_replace(temps, ins->dst[i].reg.idx[j].rel_addr);
+                }
+            }
+        }
+        ctx->progress = true;
+    }
+
+    vkd3d_free(temps);
+    return VKD3D_OK;
+}
+
+/* WINESKIN: instructions whose result depends on the neighbouring pixels' values of a source. */
+static bool vsir_opcode_takes_derivatives(enum vkd3d_shader_opcode opcode)
+{
+    switch (opcode)
+    {
+        case VSIR_OP_DSX:
+        case VSIR_OP_DSX_COARSE:
+        case VSIR_OP_DSX_FINE:
+        case VSIR_OP_DSY:
+        case VSIR_OP_DSY_COARSE:
+        case VSIR_OP_DSY_FINE:
+        case VSIR_OP_LOD:
+        case VSIR_OP_QUAD_READ_ACROSS_D:
+        case VSIR_OP_QUAD_READ_ACROSS_X:
+        case VSIR_OP_QUAD_READ_ACROSS_Y:
+        case VSIR_OP_QUAD_READ_LANE_AT:
+        case VSIR_OP_SAMPLE:
+        case VSIR_OP_SAMPLE_B:
+        case VSIR_OP_SAMPLE_B_CL_S:
+        case VSIR_OP_SAMPLE_C:
+        case VSIR_OP_SAMPLE_CL_S:
+        case VSIR_OP_SAMPLE_C_CL_S:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+/*
+ * WINESKIN: This pass moves instructions down to where their results are used,
+ * when that keeps some paths through the program from executing them:
+ *
+ *  - into the one arm of a selection that contains all the uses;
+ *
+ *  - past a selection that can leave a loop or the program, as in
+ *    "x = load(); if (done) break; use(x);".
+ *
+ * The compiler that makes DXIL loads all members of a structure at once, ahead
+ * of the tests that decide whether most of them are needed.
+ *
+ * Only instructions that write nothing but SSA registers and have no side
+ * effects move. There are these constraints:
+ *
+ *  - A source has to have the same value at the new place. SSA registers,
+ *    constants, inputs and shader resources always do; a temporary does when
+ *    nothing writes it between the two places. Those places are in the same
+ *    iteration of every loop around them, so that the instructions between
+ *    them in program order are all that can be executed between them.
+ *    UAVs, groupshared memory and indexable temporaries are left alone.
+ *
+ *  - An instruction never moves into a loop, where it would be executed more
+ *    often.
+ *
+ *  - Instructions that take derivatives don't move, and neither do those whose
+ *    results they read: a pixel that skips the new place would have no value
+ *    for its neighbours.
+ */
+struct vsir_sink_state
+{
+    /* The structured blocks of the program: the program or a hull shader
+     * phase, the arms of selections, the bodies of loops and switches. */
+    struct vsir_sink_block
+    {
+        unsigned int parent;
+        unsigned int depth;
+        /* The instruction that begins the selection, loop or switch, and the one that ends the block. */
+        unsigned int start, end;
+        unsigned int first;
+        unsigned int last_exit;
+        bool is_arm;
+        bool leaves;
+    } *blocks;
+    size_t block_count, block_capacity;
+
+    /* Places in a block that are reached only by some of the paths which reach
+     * the block's beginning. */
+    struct vsir_sink_exit
+    {
+        unsigned int idx;
+        unsigned int prev;
+    } *exits;
+    size_t exit_count, exit_capacity;
+
+    /* The block each instruction is in, the instruction before which it is
+     * emitted, and the next one emitted there. */
+    struct vsir_sink_instruction
+    {
+        unsigned int block;
+        unsigned int place;
+        unsigned int first_moved, next_moved;
+    } *instructions;
+
+    struct vsir_sink_ssa
+    {
+        unsigned int definition;
+        unsigned int first_use;
+        /* Not written exactly once ahead of all uses. */
+        bool irregular;
+        bool fixed;
+    } *ssas;
+
+    struct vsir_sink_use
+    {
+        unsigned int ins;
+        unsigned int next;
+    } *uses;
+    size_t use_count, use_capacity;
+
+    /* The first instruction after the current one that writes each temp. */
+    unsigned int *next_temp_write;
+};
+
+static unsigned int vsir_sink_begin_block(struct vsir_sink_state *state,
+        unsigned int parent, unsigned int start, unsigned int first, bool is_arm)
+{
+    struct vsir_sink_block *block;
+
+    if (!vkd3d_array_reserve((void **)&state->blocks, &state->block_capacity,
+            state->block_count + 1, sizeof(*state->blocks)))
+        return ~0u;
+
+    block = &state->blocks[state->block_count];
+    block->parent = parent;
+    block->depth = parent == ~0u ? 0 : state->blocks[parent].depth + 1;
+    block->start = start;
+    block->end = ~0u;
+    block->first = first;
+    block->last_exit = ~0u;
+    block->is_arm = is_arm;
+    block->leaves = false;
+
+    return state->block_count++;
+}
+
+static bool vsir_sink_add_exit(struct vsir_sink_state *state, unsigned int block, unsigned int idx)
+{
+    if (!vkd3d_array_reserve((void **)&state->exits, &state->exit_capacity,
+            state->exit_count + 1, sizeof(*state->exits)))
+        return false;
+
+    state->exits[state->exit_count].idx = idx;
+    state->exits[state->exit_count].prev = state->blocks[block].last_exit;
+    state->blocks[block].last_exit = state->exit_count++;
+
+    return true;
+}
+
+static bool vsir_sink_add_uses(struct vsir_sink_state *state, const struct vsir_operand *reg,
+        unsigned int ins_idx, bool fixed)
+{
+    struct vsir_sink_ssa *ssa;
+
+    for (unsigned int i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr && !vsir_sink_add_uses(state, &reg->idx[i].rel_addr->reg, ins_idx, fixed))
+            return false;
+    }
+
+    if (reg->type != VSIR_REGISTER_SSA)
+        return true;
+
+    if (!vkd3d_array_reserve((void **)&state->uses, &state->use_capacity,
+            state->use_count + 1, sizeof(*state->uses)))
+        return false;
+
+    ssa = &state->ssas[reg->idx[0].offset];
+    /* Not written yet: the value comes from an earlier iteration of a loop. */
+    if (ssa->definition == ~0u)
+        ssa->irregular = true;
+    if (fixed)
+        ssa->fixed = true;
+    state->uses[state->use_count].ins = ins_idx;
+    state->uses[state->use_count].next = ssa->first_use;
+    ssa->first_use = state->use_count++;
+
+    return true;
+}
+
+static enum vkd3d_result vsir_sink_scan(struct vsir_sink_state *state, struct vsir_program *program)
+{
+    unsigned int current, parent, block, idx = 0;
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_program_iterator it;
+
+    if ((current = vsir_sink_begin_block(state, ~0u, 0, 0, false)) == ~0u)
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+
+    it = vsir_program_iterator(&program->instructions);
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it), ++idx)
+    {
+        bool fixed = vsir_opcode_takes_derivatives(ins->opcode);
+
+        parent = state->blocks[current].parent;
+
+        switch (ins->opcode)
+        {
+            case VSIR_OP_HS_CONTROL_POINT_PHASE:
+            case VSIR_OP_HS_FORK_PHASE:
+            case VSIR_OP_HS_JOIN_PHASE:
+                if ((current = vsir_sink_begin_block(state, ~0u, idx, idx + 1, false)) == ~0u)
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                break;
+
+            case VSIR_OP_ELSE:
+                block = vsir_sink_begin_block(state, parent, state->blocks[current].start, idx + 1, true);
+                if (block == ~0u)
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                state->blocks[block].leaves = state->blocks[current].leaves;
+                state->blocks[current].end = idx;
+                current = block;
+                break;
+
+            case VSIR_OP_ENDIF:
+                if (state->blocks[current].leaves && !vsir_sink_add_exit(state, parent, idx + 1))
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                state->blocks[current].end = idx;
+                current = parent;
+                break;
+
+            case VSIR_OP_ENDLOOP:
+            case VSIR_OP_ENDREP:
+            case VSIR_OP_ENDSWITCH:
+                state->blocks[current].end = idx;
+                current = parent;
+                break;
+
+            case VSIR_OP_BREAK:
+            case VSIR_OP_CONTINUE:
+            case VSIR_OP_RET:
+                for (block = current; block != ~0u && state->blocks[block].is_arm; block = state->blocks[block].parent)
+                    state->blocks[block].leaves = true;
+                break;
+
+            case VSIR_OP_BREAKC:
+            case VSIR_OP_BREAKP:
+            case VSIR_OP_CONTINUEP:
+            case VSIR_OP_RETP:
+                if (!vsir_sink_add_exit(state, current, idx + 1))
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                break;
+
+            default:
+                break;
+        }
+
+        state->instructions[idx].block = current;
+        state->instructions[idx].place = idx;
+        state->instructions[idx].first_moved = ~0u;
+        state->instructions[idx].next_moved = ~0u;
+
+        for (unsigned int i = 0; i < ins->src_count; ++i)
+        {
+            if (!vsir_sink_add_uses(state, &ins->src[i].reg, idx, fixed))
+                return VKD3D_ERROR_OUT_OF_MEMORY;
+        }
+
+        for (unsigned int i = 0; i < ins->dst_count; ++i)
+        {
+            const struct vsir_operand *reg = &ins->dst[i].reg;
+
+            for (unsigned int j = 0; j < reg->idx_count; ++j)
+            {
+                if (reg->idx[j].rel_addr
+                        && !vsir_sink_add_uses(state, &reg->idx[j].rel_addr->reg, idx, fixed))
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+            }
+            if (reg->type == VSIR_REGISTER_SSA)
+            {
+                struct vsir_sink_ssa *ssa = &state->ssas[reg->idx[0].offset];
+
+                if (ssa->definition != ~0u)
+                    ssa->irregular = true;
+                ssa->definition = idx;
+            }
+        }
+
+        switch (ins->opcode)
+        {
+            case VSIR_OP_IF:
+            case VSIR_OP_IFC:
+                if ((current = vsir_sink_begin_block(state, current, idx, idx + 1, true)) == ~0u)
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                break;
+
+            case VSIR_OP_LOOP:
+            case VSIR_OP_REP:
+            case VSIR_OP_SWITCH:
+                if ((current = vsir_sink_begin_block(state, current, idx, idx + 1, false)) == ~0u)
+                    return VKD3D_ERROR_OUT_OF_MEMORY;
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    return VKD3D_OK;
+}
+
+/* Whether a source has the value it has now at every place before "*limit",
+ * which is lowered to the first one where it doesn't. */
+static bool vsir_sink_limit_by_source(const struct vsir_sink_state *state,
+        const struct vsir_program *program, const struct vsir_operand *reg, unsigned int *limit)
+{
+    for (unsigned int i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr
+                && !vsir_sink_limit_by_source(state, program, &reg->idx[i].rel_addr->reg, limit))
+            return false;
+    }
+
+    if (reg->type == VSIR_REGISTER_TEMP)
+    {
+        *limit = min(*limit, state->next_temp_write[reg->idx[0].offset]);
+        return true;
+    }
+
+    return reg->type == VSIR_REGISTER_NULL || is_read_only(program, reg->type);
+}
+
+static bool vsir_sink_can_move(const struct vsir_sink_state *state, const struct vsir_program *program,
+        const struct vkd3d_shader_instruction *ins, unsigned int *limit)
+{
+    bool writes_ssa = false;
+
+    if (vsir_instruction_has_side_effects(ins) || vsir_instruction_is_dcl(ins)
+            || vsir_opcode_takes_derivatives(ins->opcode) || ins->opcode == VSIR_OP_NOP
+            || ins->opcode == VSIR_OP_PHI || ins->predicate || ins->coissue)
+        return false;
+
+    for (unsigned int i = 0; i < ins->dst_count; ++i)
+    {
+        if (ins->dst[i].reg.type == VSIR_REGISTER_NULL)
+            continue;
+        if (ins->dst[i].reg.type != VSIR_REGISTER_SSA || state->ssas[ins->dst[i].reg.idx[0].offset].fixed
+                || state->ssas[ins->dst[i].reg.idx[0].offset].irregular)
+            return false;
+        writes_ssa = true;
+    }
+    if (!writes_ssa)
+        return false;
+
+    for (unsigned int i = 0; i < ins->src_count; ++i)
+    {
+        if (!vsir_sink_limit_by_source(state, program, &ins->src[i].reg, limit))
+            return false;
+    }
+
+    return true;
+}
+
+static unsigned int vsir_sink_common_block(const struct vsir_sink_state *state, unsigned int a, unsigned int b)
+{
+    const struct vsir_sink_block *blocks = state->blocks;
+
+    while (a != b)
+    {
+        if (a == ~0u || b == ~0u)
+            return ~0u;
+        if (blocks[a].depth >= blocks[b].depth)
+            a = blocks[a].parent;
+        else
+            b = blocks[b].parent;
+    }
+
+    return a;
+}
+
+/* The place of instruction "idx" in an enclosing block: its own, or the beginning of the selection, loop or
+ * switch of that block which it is in. */
+static unsigned int vsir_sink_place_in_block(const struct vsir_sink_state *state, unsigned int idx, unsigned int block)
+{
+    unsigned int place = state->instructions[idx].place, b;
+
+    for (b = state->instructions[idx].block; b != block; b = state->blocks[b].parent)
+        place = state->blocks[b].start;
+
+    return place;
+}
+
+static void vsir_sink_instruction(struct vsir_sink_state *state, const struct vsir_program *program,
+        const struct vkd3d_shader_instruction *ins, unsigned int idx)
+{
+    unsigned int block = ~0u, first_use = ~0u, limit = ~0u, place, b, u, i;
+    struct vsir_sink_instruction *info = &state->instructions[idx];
+    const unsigned int origin = info->block;
+
+    if (!vsir_sink_can_move(state, program, ins, &limit))
+        return;
+
+    for (i = 0; i < ins->dst_count; ++i)
+    {
+        if (ins->dst[i].reg.type != VSIR_REGISTER_SSA)
+            continue;
+        for (u = state->ssas[ins->dst[i].reg.idx[0].offset].first_use; u != ~0u; u = state->uses[u].next)
+        {
+            b = state->instructions[state->uses[u].ins].block;
+            if (block == ~0u)
+                block = b;
+            else if ((block = vsir_sink_common_block(state, block, b)) == ~0u)
+                return;
+        }
+    }
+    if (block == ~0u || vsir_sink_common_block(state, block, origin) != origin)
+        return;
+
+    for (b = block; b != origin; b = state->blocks[b].parent)
+    {
+        if (!state->blocks[b].is_arm)
+            block = state->blocks[b].parent;
+    }
+
+    for (i = 0; i < ins->dst_count; ++i)
+    {
+        if (ins->dst[i].reg.type != VSIR_REGISTER_SSA)
+            continue;
+        for (u = state->ssas[ins->dst[i].reg.idx[0].offset].first_use; u != ~0u; u = state->uses[u].next)
+            first_use = min(first_use, vsir_sink_place_in_block(state, state->uses[u].ins, block));
+    }
+
+    /* The last place in the block that fewer paths reach than its beginning, and that is before the first use. */
+    place = block == origin ? idx : state->blocks[block].first;
+    for (i = state->blocks[block].last_exit; i != ~0u; i = state->exits[i].prev)
+    {
+        if (state->exits[i].idx <= first_use)
+        {
+            place = max(place, state->exits[i].idx);
+            break;
+        }
+    }
+
+    /* A source that changes on the way keeps the instruction where it is. */
+    if (place <= idx || place > limit)
+        return;
+
+    info->block = block;
+    info->place = place;
+    info->next_moved = state->instructions[place].first_moved;
+    state->instructions[place].first_moved = idx;
+}
+
+static void vsir_sink_state_cleanup(struct vsir_sink_state *state)
+{
+    vkd3d_free(state->next_temp_write);
+    vkd3d_free(state->uses);
+    vkd3d_free(state->ssas);
+    vkd3d_free(state->instructions);
+    vkd3d_free(state->exits);
+    vkd3d_free(state->blocks);
+}
+
+static enum vkd3d_result vsir_sink_state_init(struct vsir_sink_state *state, struct vsir_program *program)
+{
+    enum vkd3d_result ret = VKD3D_ERROR_OUT_OF_MEMORY;
+
+    memset(state, 0, sizeof(*state));
+    if (!(state->instructions = vkd3d_calloc(program->instructions.count, sizeof(*state->instructions)))
+            || !(state->ssas = vkd3d_calloc(program->ssa_count, sizeof(*state->ssas)))
+            || !(state->next_temp_write = vkd3d_calloc(program->temp_count + 1, sizeof(*state->next_temp_write))))
+        goto fail;
+    for (unsigned int i = 0; i < program->ssa_count; ++i)
+    {
+        state->ssas[i].definition = ~0u;
+        state->ssas[i].first_use = ~0u;
+    }
+    memset(state->next_temp_write, 0xff, (program->temp_count + 1) * sizeof(*state->next_temp_write));
+
+    if ((ret = vsir_sink_scan(state, program)) < 0)
+        goto fail;
+
+    return VKD3D_OK;
+
+fail:
+    vsir_sink_state_cleanup(state);
+    return ret;
+}
+
+static enum vkd3d_result vsir_program_sink(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    struct vkd3d_shader_instruction_array *array = &program->instructions, sunk = {0};
+    struct vkd3d_shader_instruction *ins;
+    struct vsir_sink_state state;
+    unsigned int moved_count = 0;
+    enum vkd3d_result ret;
+
+    if (!program->ssa_count || !array->count)
+        return VKD3D_OK;
+
+    if ((ret = vsir_sink_state_init(&state, program)) < 0)
+        return ret;
+
+    /* From the last instruction back: the users of a value have their places before it gets its own. */
+    for (unsigned int i = array->count; i--;)
+    {
+        ins = &array->elements[i];
+        vsir_sink_instruction(&state, program, ins, i);
+        if (state.instructions[i].place != i)
+            ++moved_count;
+        for (unsigned int j = 0; j < ins->dst_count; ++j)
+        {
+            if (ins->dst[j].reg.type == VSIR_REGISTER_TEMP)
+                state.next_temp_write[ins->dst[j].reg.idx[0].offset] = i;
+        }
+    }
+    if (!moved_count)
+        goto done;
+
+    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+    if (!shader_instruction_array_init(&sunk, array->count))
+        goto done;
+    for (unsigned int i = 0; i < array->count; ++i)
+    {
+        for (unsigned int j = state.instructions[i].first_moved; j != ~0u; j = state.instructions[j].next_moved)
+        {
+            if (!(ins = shader_instruction_array_append(&sunk)))
+            {
+                shader_instruction_array_cleanup(&sunk);
+                goto done;
+            }
+            *ins = array->elements[j];
+        }
+        if (state.instructions[i].place != i)
+            continue;
+        if (!(ins = shader_instruction_array_append(&sunk)))
+        {
+            shader_instruction_array_cleanup(&sunk);
+            goto done;
+        }
+        *ins = array->elements[i];
+    }
+    vsir_program_replace_instructions(program, &sunk);
+    TRACE("Moved %u instructions to where their results are used.\n", moved_count);
+    ret = VKD3D_OK;
+
+done:
+    vsir_sink_state_cleanup(&state);
+    return ret;
+}
+
+static bool vsir_src_operand_replace_ssa_by_temp(struct vsir_src_operand *src,
+        unsigned int ssa_idx, unsigned int temp_idx)
+{
+    bool replaced = false;
+
+    for (unsigned int i = 0; i < src->reg.idx_count; ++i)
+    {
+        if (src->reg.idx[i].rel_addr)
+            replaced |= vsir_src_operand_replace_ssa_by_temp(src->reg.idx[i].rel_addr, ssa_idx, temp_idx);
+    }
+
+    if (src->reg.type != VSIR_REGISTER_SSA || src->reg.idx[0].offset != ssa_idx)
+        return replaced;
+
+    src->reg.type = VSIR_REGISTER_TEMP;
+    src->reg.idx[0].offset = temp_idx;
+    return true;
+}
+
+/*
+ * WINESKIN: This pass replaces srN by rM in the instructions that follow
+ *
+ *      mov srN, rM
+ *
+ * as long as rM has the value it had there. PHIs are such MOVs; those at the beginning of a loop copy temporaries that
+ * are written at its end, after most uses.
+ *
+ * Only uses in the block of the MOV or in one inside it are considered: between the MOV and such a use, only the
+ * instructions between them in program order are executed, and where the use is in a loop inside the block,
+ * those up to the end of that loop.
+ *
+ * A value that a loop leaves alone becomes "mov rM, rM" at its end, which is removed.
+ */
+static enum vkd3d_result vsir_program_propagate_temps(struct vsir_program *program,
+        struct vsir_transformation_context *ctx)
+{
+    struct vkd3d_shader_instruction_array *array = &program->instructions;
+    struct vkd3d_shader_instruction *ins, *user;
+    unsigned int block, end, next_write, use, u;
+    struct vsir_sink_state state;
+    enum vkd3d_result ret;
+
+    if (!program->ssa_count || !program->temp_count || !array->count)
+        return VKD3D_OK;
+    if ((ret = vsir_sink_state_init(&state, program)) < 0)
+        return ret;
+
+    for (unsigned int i = array->count; i--;)
+    {
+        const struct vsir_dst_operand *dst;
+        const struct vsir_src_operand *src;
+        const struct vsir_sink_ssa *ssa;
+
+        ins = &array->elements[i];
+        dst = ins->dst;
+        src = ins->src;
+
+        if (ins->opcode == VSIR_OP_MOV && !ins->predicate && dst->reg.type == VSIR_REGISTER_SSA
+                && dst->reg.dimension == VSIR_DIMENSION_SCALAR && !dst->modifiers && !dst->shift
+                && src->reg.type == VSIR_REGISTER_TEMP && src->reg.dimension == VSIR_DIMENSION_SCALAR && !src->modifiers
+                && !data_type_is_64_bit(dst->reg.data_type) && !data_type_is_64_bit(src->reg.data_type)
+                && !(ssa = &state.ssas[dst->reg.idx[0].offset])->irregular)
+        {
+            next_write = state.next_temp_write[src->reg.idx[0].offset];
+            for (u = ssa->first_use; u != ~0u; u = state.uses[u].next)
+            {
+                use = state.uses[u].ins;
+                end = ~0u;
+                for (block = state.instructions[use].block; block != ~0u && block != state.instructions[i].block;
+                        block = state.blocks[block].parent)
+                {
+                    if (!state.blocks[block].is_arm)
+                        end = state.blocks[block].end;
+                }
+                /* An instruction that writes the temp may read it. */
+                if (block == ~0u || (end == ~0u ? next_write < use : next_write <= end))
+                    continue;
+
+                user = &array->elements[use];
+                for (unsigned int j = 0; j < user->src_count; ++j)
+                {
+                    if (!vsir_operand_clone_indirect_indices(&user->src[j].reg, program))
+                        goto fail;
+                    vsir_src_operand_replace_ssa_by_temp(&user->src[j], dst->reg.idx[0].offset, src->reg.idx[0].offset);
+                }
+                for (unsigned int j = 0; j < user->dst_count; ++j)
+                {
+                    struct vsir_operand *reg = &user->dst[j].reg;
+
+                    if (!vsir_operand_clone_indirect_indices(reg, program))
+                        goto fail;
+                    for (unsigned int k = 0; k < reg->idx_count; ++k)
+                    {
+                        if (reg->idx[k].rel_addr)
+                            vsir_src_operand_replace_ssa_by_temp(reg->idx[k].rel_addr,
+                                    dst->reg.idx[0].offset, src->reg.idx[0].offset);
+                    }
+                }
+
+                if (user->opcode == VSIR_OP_MOV && !user->predicate && user->src[0].reg.type == VSIR_REGISTER_TEMP
+                        && user->dst[0].reg.type == VSIR_REGISTER_TEMP && !user->src[0].modifiers
+                        && !user->dst[0].modifiers && !user->dst[0].shift
+                        && user->src[0].reg.dimension == VSIR_DIMENSION_SCALAR
+                        && user->dst[0].reg.dimension == VSIR_DIMENSION_SCALAR
+                        && user->src[0].reg.idx[0].offset == user->dst[0].reg.idx[0].offset)
+                    vkd3d_shader_instruction_make_nop(user);
+            }
+        }
+
+        for (unsigned int j = 0; j < ins->dst_count; ++j)
+        {
+            if (ins->dst[j].reg.type == VSIR_REGISTER_TEMP)
+                state.next_temp_write[ins->dst[j].reg.idx[0].offset] = i;
+        }
+    }
+
+    vsir_sink_state_cleanup(&state);
+    return VKD3D_OK;
+
+fail:
+    vsir_sink_state_cleanup(&state);
+    return VKD3D_ERROR_OUT_OF_MEMORY;
+}
+
 static void vsir_optimize(struct vsir_transformation_context *ctx)
 {
     do
@@ -17604,6 +18622,16 @@ enum vkd3d_result vsir_program_optimize(struct vsir_program *program, uint64_t c
 
     vsir_transformation_context_init(&ctx, program, config_flags, compile_info, message_context);
     vsir_optimize(&ctx);
+    /* WINESKIN: other sources come from compilers that made their code for the target. */
+    if (compile_info->source_type == VKD3D_SHADER_SOURCE_DXBC_DXIL)
+    {
+        vsir_transform(&ctx, vsir_program_join_vectors);
+        if (ctx.progress)
+            vsir_optimize(&ctx);
+        vsir_transform(&ctx, vsir_program_sink);
+        vsir_transform(&ctx, vsir_program_propagate_temps);
+        vsir_transform(&ctx, vsir_program_dce);
+    }
 
     if (TRACE_ON() && ctx.result >= 0)
         vsir_program_trace(program);
@@ -21058,6 +22086,114 @@ static enum vkd3d_result sm5_lower_instructions(struct vsir_program *program, st
     return VKD3D_OK;
 }
 
+struct sm5_power
+{
+    /* exponent * log(x); an exponent of 0 for none. */
+    struct vsir_src_operand x;
+    float exponent;
+};
+
+static bool sm5_is_small_whole_number(float value)
+{
+    unsigned int n;
+
+    if (!(value >= 2.0f && value <= 16.0f) || value != (n = value))
+        return false;
+    /* The multiplications it takes. */
+    return vkd3d_log2i(n) + vkd3d_popcount(n) - 1 <= 4;
+}
+
+/* pow(x, n) is exp(n * log(x)) in DXIL. Multiplications do the same for a small whole n, without two operations that
+ * GPUs do slowly: for 0 and infinity the results are equal, for other x >= 0 they differ in rounding. log() of x < 0
+ * isn't a number; multiplications give x to the power of n, as Microsoft's shader model 5 compiler has it. A precise
+ * product keeps its instructions. */
+static enum vkd3d_result sm5_lower_whole_powers(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    struct sm5_lowering l = {.program = program, .it = &it};
+    const unsigned int ssa_count = program->ssa_count;
+    struct vkd3d_shader_instruction *ins;
+    struct sm5_power *powers, *power;
+    unsigned int i, n;
+
+    if (!ssa_count)
+        return VKD3D_OK;
+    if (!(powers = vkd3d_calloc(ssa_count, sizeof(*powers))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        struct vsir_src_operand base, result;
+        bool ok = true, any = false;
+
+        if ((ins->opcode != VSIR_OP_LOG && ins->opcode != VSIR_OP_MUL && ins->opcode != VSIR_OP_EXP)
+                || ins->predicate || ins->dst_count != 1 || ins->dst[0].modifiers || ins->dst[0].shift
+                || ins->dst[0].reg.type != VSIR_REGISTER_SSA || ins->dst[0].reg.dimension != VSIR_DIMENSION_SCALAR
+                || ins->dst[0].reg.data_type != VSIR_DATA_F32 || ins->flags & VKD3DSI_PRECISE_XYZW
+                || ins->dst[0].reg.idx[0].offset >= ssa_count)
+            continue;
+        power = &powers[ins->dst[0].reg.idx[0].offset];
+
+        if (ins->opcode == VSIR_OP_LOG)
+        {
+            if (!is_read_only(program, ins->src[0].reg.type))
+                continue;
+            power->x = ins->src[0];
+            power->exponent = 1.0f;
+            continue;
+        }
+
+        if (ins->opcode == VSIR_OP_MUL)
+        {
+            for (i = 0; i < 2; ++i)
+            {
+                const struct vsir_src_operand *log = &ins->src[i], *constant = &ins->src[!i];
+
+                if (log->reg.type == VSIR_REGISTER_SSA && !log->modifiers && log->reg.idx[0].offset < ssa_count
+                        && powers[log->reg.idx[0].offset].exponent == 1.0f
+                        && constant->reg.type == VSIR_REGISTER_IMMCONST && !constant->modifiers
+                        && sm5_is_small_whole_number(constant->reg.u.immconst_f32[0]))
+                {
+                    power->x = powers[log->reg.idx[0].offset].x;
+                    power->exponent = constant->reg.u.immconst_f32[0];
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (ins->src[0].reg.type != VSIR_REGISTER_SSA || ins->src[0].modifiers
+                || ins->src[0].reg.idx[0].offset >= ssa_count
+                || powers[ins->src[0].reg.idx[0].offset].exponent < 2.0f)
+            continue;
+
+        power = &powers[ins->src[0].reg.idx[0].offset];
+        l.location = ins->location;
+        base = power->x;
+        for (n = power->exponent; ok && n; n >>= 1)
+        {
+            if (n & 1)
+            {
+                if (any)
+                    ok = sm5_emit_op2(&l, VSIR_OP_MUL, VSIR_DATA_F32, &result, result, base);
+                else
+                    result = base;
+                any = true;
+            }
+            if (ok && n > 1)
+                ok = sm5_emit_op2(&l, VSIR_OP_MUL, VSIR_DATA_F32, &base, base, base);
+        }
+        if (!ok || !sm5_finish1(&l, VSIR_OP_MOV, result))
+        {
+            vkd3d_free(powers);
+            return VKD3D_ERROR_OUT_OF_MEMORY;
+        }
+    }
+
+    vkd3d_free(powers);
+    return VKD3D_OK;
+}
+
 /* I/O. A DXIL operand names an I/O register by signature element (its last index), preceded by the control
  * point or vertex in the inputs of hull, domain and geometry shaders and in the outputs of hull shaders,
  * preceded by the row within an element of several rows (and within tessellation factors). */
@@ -22216,6 +23352,60 @@ static enum vkd3d_result sm5_isolate_indexed_descriptor_results(struct vsir_prog
     return VKD3D_OK;
 }
 
+static void sm5_number_vector_reads(struct vsir_operand *reg, const unsigned int *numbers, unsigned int count)
+{
+    for (unsigned int i = 0; i < reg->idx_count; ++i)
+    {
+        if (reg->idx[i].rel_addr)
+            sm5_number_vector_reads(&reg->idx[i].rel_addr->reg, numbers, count);
+    }
+    if (reg->type == VSIR_REGISTER_TEMP && reg->idx[0].offset < count)
+        reg->idx[0].offset = numbers[reg->idx[0].offset];
+}
+
+/* The temporaries of a program as the DXIL parser makes it hold vectors that it puts together for single
+ * instructions, from the first component on; it uses the same few for all of them. Each vector gets a
+ * temporary of its own, which vsir_program_join_vectors() can follow. */
+static enum vkd3d_result sm5_number_vectors(struct vsir_program *program, struct vsir_transformation_context *ctx)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    const unsigned int old_count = program->temp_count;
+    unsigned int count, *numbers, i, j;
+    struct vkd3d_shader_instruction *ins;
+
+    if (!old_count)
+        return VKD3D_OK;
+    if (!(numbers = vkd3d_calloc(old_count, sizeof(*numbers))))
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    for (count = 0; count < old_count; ++count)
+        numbers[count] = count;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        for (i = 0; i < ins->src_count; ++i)
+            sm5_number_vector_reads(&ins->src[i].reg, numbers, old_count);
+        for (i = 0; i < ins->dst_count; ++i)
+        {
+            struct vsir_operand *reg = &ins->dst[i].reg;
+
+            for (j = 0; j < reg->idx_count; ++j)
+            {
+                if (reg->idx[j].rel_addr)
+                    sm5_number_vector_reads(&reg->idx[j].rel_addr->reg, numbers, old_count);
+            }
+            if (reg->type != VSIR_REGISTER_TEMP || reg->idx[0].offset >= old_count)
+                continue;
+            if (ins->dst[i].write_mask & VKD3DSP_WRITEMASK_0)
+                numbers[reg->idx[0].offset] = count++;
+            reg->idx[0].offset = numbers[reg->idx[0].offset];
+        }
+    }
+    program->temp_count = count;
+
+    vkd3d_free(numbers);
+    return VKD3D_OK;
+}
+
 enum vkd3d_result vsir_program_lower_sm6_for_sm5(struct vsir_program *program, uint64_t config_flags,
         const struct vkd3d_shader_compile_info *compile_info, struct vkd3d_shader_message_context *message_context)
 {
@@ -22225,9 +23415,11 @@ enum vkd3d_result vsir_program_lower_sm6_for_sm5(struct vsir_program *program, u
     VKD3D_ASSERT(program->cf_type == VSIR_CF_BLOCKS);
 
     vsir_transformation_context_init(&ctx, program, config_flags, compile_info, message_context);
+    vsir_transform(&ctx, sm5_number_vectors);
     vsir_transform(&ctx, sm5_lower_u64_switches);
     vsir_transform(&ctx, sm5_check_features);
     vsir_transform(&ctx, sm5_lower_instructions);
+    vsir_transform(&ctx, sm5_lower_whole_powers);
     vsir_transform(&ctx, sm5_narrow_buffer_loads);
     vsir_transform(&ctx, vsir_program_materialise_phi_ssas_to_temps);
     vsir_transform(&ctx, vsir_program_lower_switch_to_selection_ladder);
