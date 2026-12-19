@@ -1676,7 +1676,8 @@ static int load_key_option( struct key *key, const char *buffer, struct file_loa
             else if (*p >= 'a' && *p <= 'f') modif = (modif << 4) | (*p - 'a' + 10);
             else break;
         }
-        update_key_time( key, modif );
+        if (info->changes) key->modif = modif;  /* WINESKIN: the key has the time of the wrapper's layer */
+        else update_key_time( key, modif );
     }
     if (!strncmp( buffer, "#class=", 7 ))
     {
@@ -1764,7 +1765,10 @@ static int load_value( struct key *key, const char *buffer, struct file_load_inf
     if (info->changes && !strcmp( buffer + len, "-" ))  /* WINESKIN */
     {
         struct unicode_str name = { value->name, value->namelen };
+        timeout_t modif = key->modif;
+
         delete_value( key, name );
+        key->modif = modif;  /* it was deleted then, not now */
         return 1;
     }
     if (!(res = get_data_type( buffer + len, &type, &parse_type ))) goto error;
@@ -1856,7 +1860,9 @@ static int get_prefix_len( struct key *key, const char *name, struct file_load_i
 static void load_deleted_key( struct key *key, const char *buffer, struct file_load_info *info )
 {
     struct unicode_str name;
+    struct key *parent;
     data_size_t len;
+    timeout_t modif;
     int index;
 
     if (!get_file_tmp_space( info, strlen(buffer) * sizeof(WCHAR) )) return;
@@ -1873,7 +1879,10 @@ static void load_deleted_key( struct key *key, const char *buffer, struct file_l
         if (!(key = find_subkey( key, name, &index ))) return;
         len -= min( len, name.len + sizeof(WCHAR) );
     }
+    if (!(parent = get_parent( key ))) return;
+    modif = parent->modif;
     delete_key( key, 1 );
+    parent->modif = modif;  /* it was deleted then, not now */
 }
 
 /* load all the keys from the input file */

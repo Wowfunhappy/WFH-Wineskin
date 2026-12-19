@@ -403,6 +403,17 @@ static NSString* WineLocalizedString(unsigned int stringID)
         return NO;
     }
 
+    /* An agent without a window gives its activation to the wrapper's application, if there is one. */
+    - (BOOL) wineskin_passActivationToOwner
+    {
+        NSRunningApplication* owner;
+
+        if (!wineskin_wrapper || [NSApp activationPolicy] == NSApplicationActivationPolicyRegular) return NO;
+        if ([self wineskin_hasVisibleKeyableWindow] || !(owner = [self wineskin_dockOwner])) return NO;
+        [owner activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        return YES;
+    }
+
     - (void) wineskin_post:(NSString*)what
     {
         [self wineskin_post:what userInfo:@{ @"pid": @(getpid()) }];
@@ -2512,18 +2523,19 @@ static NSString* WineLocalizedString(unsigned int stringID)
         /* WINESKIN: an Apple event that activates the wrapper ("tell application id ... to activate")
            reaches any process of its bundle, often an agent with no window (explorer). An agent activated
            with no visible window that can take the keyboard (a Wine window, a file panel) hands the
-           activation to the wrapper's application, so the program comes forward. */
-        if (wineskin_wrapper && [NSApp activationPolicy] != NSApplicationActivationPolicyRegular &&
-            ![self wineskin_hasVisibleKeyableWindow])
+           activation to the wrapper's application, so the program comes forward. One that has asked for
+           the Dock icon (transformProcessToForeground:) shows a window, or is about to: a game can be
+           active a moment before its first window is on the screen, and one that lost the front then
+           (to the store that started it) would minimize itself. It hands over only if it has no window a
+           second later either, not even one in the Dock: Unreal makes its window minimized and restores it. */
+        if (!wineskin_wantsDock)
         {
-            NSRunningApplication* owner = [self wineskin_dockOwner];
-
-            if (owner)
-            {
-                [owner activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                return;
-            }
+            if ([self wineskin_passActivationToOwner]) return;
         }
+        else if (![self wineskin_hasVisibleKeyableWindow])
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if ([NSApp isActive] && ![self wineskin_hasWindow]) [self wineskin_passActivationToOwner];
+            });
 
         for (WineWindow* window in [NSApp windows]) /* WINESKIN: see -[WineWindow wineskin_updateShadow] */
             if ([window isKindOfClass:[WineWindow class]]) [window wineskin_updateShadow];
