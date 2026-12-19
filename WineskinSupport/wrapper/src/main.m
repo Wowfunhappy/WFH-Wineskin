@@ -82,8 +82,9 @@ static BOOL Msync(NSDictionary *config)
    folder (C:\users\Wineskin) is the wrapper's own folder in ~/Library/Application Support, named by
    kDataFolderKey: what a program saves for its user outlasts the wrapper, and the wrapper holds
    nothing of the person who runs it. In that folder, Documents is the Mac's Documents unless
-   kDocumentsInSupportKey is on, and Downloads, Music, Pictures and Videos are the Mac's. There are no
-   links: Wine looks each of those folders up where WINESKIN_FOLDERS says ("folders that are other Unix folders" in
+   kDocumentsInSupportKey is on, and Downloads, Music, Pictures and Videos are the Mac's; AppData\Local\Temp
+   is in the Mac's own temporary folder (TempFolderRedirect()). There are no links: Wine looks each of
+   those folders up where WINESKIN_FOLDERS says ("folders that are other Unix folders" in
    dlls/ntdll/unix/file.c; FolderRedirects()). Application Support is laid over the user's folder in the
    prefix, which has the empty folders Windows programs expect, so that it only gets the folders a
    program puts something into. See ApplyProfile().
@@ -716,6 +717,21 @@ static NSString *CacheFolderPath(Wrapper *w)
     return [dirs.firstObject stringByAppendingPathComponent:DataFolderPath(w).lastPathComponent];
 }
 
+/* The line of FolderRedirects() for a Windows user's AppData\Local\Temp: a folder of the wrapper's own in the Mac's
+   temporary folder, which the system empties (at a restart, and of what nothing has read for three days). It is
+   laid over the user's Temp folder in the prefix, since the system also removes a folder there that has nothing in
+   it, with the program still running: Wine makes it again for the next file put into it. */
+static NSString *TempFolderRedirect(Wrapper *w, NSString *user, NSString *place)
+{
+    char temp[PATH_MAX];
+    size_t len = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
+
+    if (!len || len > sizeof(temp)) return nil;
+    return [NSString stringWithFormat:@"C:\\users\\%@\\AppData\\Local\\Temp|%@\t%@", user,
+            [@(temp) stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", kBundleIdentifierBase,
+                                                     DataFolderPath(w).lastPathComponent]], place];
+}
+
 static BOOL IsLink(NSString *path)
 {
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL];
@@ -986,9 +1002,9 @@ static NSDictionary *UserFolderRedirects(Wrapper *w, NSString *home, BOOL profil
    WINESKIN_FOLDERS ("folders that are other Unix folders" in dlls/ntdll/unix/file.c): a line for each,
    its Windows path, "|" and the Mac folder. For the Wineskin user they are the user's folder
    (C:\users\Wineskin, also under kProfileAliasKey's name), with a tab and its place in the prefix, which
-   it is laid over, and its folders of UserFolderRedirects(); for
+   it is laid over, its folders of UserFolderRedirects() and its Temp folder (TempFolderRedirect()); for
    the users of a prefix that MigrateUser() could not bring over yet, their folders of
-   UserFolderRedirects(). With ready on, the places of the folders are readied first
+   UserFolderRedirects() and their Temp folder. With ready on, the places of the folders are readied first
    (ReadyFolderRedirect()). */
 static NSString *FolderRedirects(Wrapper *w, BOOL ready)
 {
@@ -1008,8 +1024,13 @@ static NSString *FolderRedirects(Wrapper *w, BOOL ready)
             for (NSString *name in names)
                 [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@|%@\t%@", name, data, ProfilePlace(w)]];
         for (NSString *name in names)
+        {
+            NSString *temp = TempFolderRedirect(w, name, [ProfilePlace(w) stringByAppendingPathComponent:@"AppData/Local/Temp"]);
+
             for (NSString *folder in folders)
                 [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@\\%@|%@", name, folder, folders[folder]]];
+            if (temp) [lines addObject:temp];
+        }
     }
     else
     {
@@ -1022,6 +1043,9 @@ static NSString *FolderRedirects(Wrapper *w, BOOL ready)
             folders = UserFolderRedirects(w, home, NO, ready);
             for (NSString *folder in folders)
                 [lines addObject:[NSString stringWithFormat:@"C:\\users\\%@\\%@|%@", user, folder, folders[folder]]];
+            NSString *temp = TempFolderRedirect(w, user, [folders[@"AppData"] ?: [home stringByAppendingPathComponent:@"AppData"]
+                                                          stringByAppendingPathComponent:@"Local/Temp"]);
+            if (temp) [lines addObject:temp];
         }
     }
     return [lines componentsJoinedByString:@"\n"];

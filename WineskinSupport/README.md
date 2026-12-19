@@ -890,7 +890,9 @@ the empty folders that Windows programs expect (`Saved Games`, `AppData\Local\Te
 the program runs, it sees both: what it makes goes to Application Support, a file of the prefix's that it changes is copied there first, and what it
 deletes is deleted in both. Documents, Downloads, Music, Pictures and Videos are the
 Mac's, but for Documents with "Documents in Application Support" (off by default) in the configuration window; turning that off moves
-what is there to the Mac's Documents.
+what is there to the Mac's Documents. `AppData\Local\Temp` is a folder of the wrapper's own in the Mac's temporary folder
+(`$(getconf DARWIN_USER_TEMP_DIR)com.wowfunhappy.wfhwineskin.<DataFolder>`), for installers too: the system empties it, at a restart and of what
+nothing has read for three days.
 
 A wrapper's shader cache (`dlls/wined3d/shader_precompile.h`) is in `~/Library/Caches/<DataFolder>/Shaders`, in a folder of
 the same name as the one in Application Support. The launcher names the folder to Wine in `WINESKIN_CACHE_FOLDER`;
