@@ -7091,6 +7091,11 @@ static void ssas_to_temps_block_info_cleanup(struct ssas_to_temps_block_info *bl
     vkd3d_free(block_info);
 }
 
+/* WINESKIN: Each PHI gets a temp that only the ends of its predecessors write, and becomes a MOV from that temp to
+ * its SSA register where it stands. All other instructions keep reading SSA registers, the MOVs at the ends of blocks
+ * and the branches after them included, so that no value is overwritten before its last use: not where PHIs of one
+ * block exchange their values, not where a branch tests the result of a PHI, and not where that result is used after
+ * the loop. */
 static enum vkd3d_result vsir_program_materialise_phi_ssas_to_temps_in_function(
         struct vsir_program *program, struct vsir_program_iterator *it)
 {
@@ -7162,8 +7167,6 @@ static enum vkd3d_result vsir_program_materialise_phi_ssas_to_temps_in_function(
 
             alloc.table[ins->dst->reg.idx[0].offset] = temp_idx;
         }
-
-        materialize_ssas_to_temps_process_reg(program, &alloc, &ins->dst->reg);
     }
 
     if (!phi_count)
@@ -7175,14 +7178,10 @@ static enum vkd3d_result vsir_program_materialise_phi_ssas_to_temps_in_function(
     {
         struct vkd3d_shader_instruction *mov_ins;
         struct vkd3d_shader_location loc;
+        struct vsir_src_operand *temp;
+        unsigned int temp_idx;
         bool finish = false;
         size_t j;
-
-        for (j = 0; j < ins->dst_count; ++j)
-            materialize_ssas_to_temps_process_reg(program, &alloc, &ins->dst[j].reg);
-
-        for (j = 0; j < ins->src_count; ++j)
-            materialize_ssas_to_temps_process_reg(program, &alloc, &ins->src[j].reg);
 
         switch (ins->opcode)
         {
@@ -7209,6 +7208,8 @@ static enum vkd3d_result vsir_program_materialise_phi_ssas_to_temps_in_function(
                         goto fail;
                     }
                     *mov_ins->dst = *incoming->dst;
+                    mov_ins->dst->reg.type = VSIR_REGISTER_TEMP;
+                    mov_ins->dst->reg.idx[0].offset = alloc.table[incoming->dst->reg.idx[0].offset];
                     mov_ins->src = incoming->src;
                     mov_ins->src_count = 1;
 
@@ -7217,7 +7218,21 @@ static enum vkd3d_result vsir_program_materialise_phi_ssas_to_temps_in_function(
                 break;
 
             case VSIR_OP_PHI:
-                vkd3d_shader_instruction_make_nop(ins);
+                if ((temp_idx = alloc.table[ins->dst->reg.idx[0].offset]) == UINT_MAX)
+                {
+                    vkd3d_shader_instruction_make_nop(ins);
+                    break;
+                }
+                if (!(temp = vsir_program_get_src_operands(program, 1)))
+                    goto fail;
+                vsir_src_operand_init(temp, VSIR_REGISTER_TEMP, ins->dst->reg.data_type, 1);
+                temp->reg.idx[0].offset = temp_idx;
+                temp->reg.dimension = ins->dst->reg.dimension;
+                temp->swizzle = ins->dst->reg.dimension == VSIR_DIMENSION_VEC4
+                        ? VKD3D_SHADER_NO_SWIZZLE : VKD3D_SHADER_SWIZZLE(X, X, X, X);
+                ins->opcode = VSIR_OP_MOV;
+                ins->src = temp;
+                ins->src_count = 1;
                 break;
 
             case VSIR_OP_HS_CONTROL_POINT_PHASE:
