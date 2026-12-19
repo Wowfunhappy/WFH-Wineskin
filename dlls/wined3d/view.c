@@ -2181,12 +2181,10 @@ static bool nvfp_prepare_texture_shadow(struct wined3d_unordered_access_view_gl 
         view_gl->nvfp_shadow_serial = layout.texture_gl->t.content_serial;
         view_gl->nvfp_shadow_loaded = true;
     }
-    else
-    {
-        /* The upload after the last draw through the shadow may still be
-         * reading it. */
-        nvfp_shadow_order(view_gl, context_gl);
-    }
+    /* The driver can give the shadow other storage at its first use after a transfer (the read back above), and
+     * the draw's stores go to the address looked up below: the copy is that use. It also keeps the stores behind
+     * the upload after the last draw through the shadow, which may still be reading it. */
+    nvfp_shadow_order(view_gl, context_gl);
     wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_BUFFER, view_gl->nvfp_shadow_texture);
     GL_EXTCALL(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, view_gl->nvfp_shadow_bo));
     wined3d_context_gl_bind_bo(context_gl, GL_COPY_READ_BUFFER, view_gl->nvfp_shadow_bo);

@@ -3805,6 +3805,12 @@ static uint32_t find_draw_buffers_mask(const struct wined3d_context_gl *context_
     unsigned int rt_mask, mask;
     unsigned int i;
 
+    /* WINESKIN: the throwaway colour target is the first colour attachment, whatever pixel shader draws into it
+     * (wined3d_ps_needs_nvfp_dummy_rt()). With no draw buffer the driver refuses the draw
+     * (GL_INVALID_FRAMEBUFFER_OPERATION), and the shader's stores are lost. */
+    if (context_gl->ps_nvfp_dummy_rt && context_gl->nvfp_dummy_rt)
+        return 1;
+
     rt_mask = ps ? ps->reg_maps.rt_mask : 1;
     rt_mask &= wined3d_mask_from_size(gl_info->limits.buffers);
     if (state->blend_state && state->blend_state->dual_source)
@@ -3940,7 +3946,6 @@ void context_state_fb(struct wined3d_context *context, const struct wined3d_stat
         context_gl->blit_targets[0].gl_view.target = GL_TEXTURE_2D;
         context_gl->blit_targets[0].layer_count = 1;
         color_location = WINED3D_LOCATION_TEXTURE_RGB;
-        rt_mask = 1;
     }
 
     wined3d_context_gl_apply_fbo_state(context_gl, GL_FRAMEBUFFER, context_gl->blit_targets, &ds_info,
