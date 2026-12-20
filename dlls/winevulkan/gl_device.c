@@ -23,12 +23,13 @@ static void perf_report(struct gl_vk_device *device)
     QueryPerformanceFrequency(&frequency);
     if (now.QuadPart - device->perf.last_report < frequency.QuadPart) return;
     TRACE_(vulkan_perf)("%u presents (%u ms), %u submits (%u ms), %u passes, %u draws, %u dispatches; uploads: %u buffers %u KiB, "
-            "%u uniform ranges %u KiB, %u image regions %u KiB; read back: %u buffers %u KiB (%u for the program, %u for arguments, "
+            "%u uniform ranges %u KiB (%u more kept), %u image regions %u KiB; read back: %u buffers %u KiB (%u for the program, %u for arguments, "
             "%u for uniforms, %u other; %u read on the way; %u ms), %u image regions; %u ms waiting for query results.\n",
             device->perf.presents, (unsigned int)(device->perf.present_ticks * 1000 / frequency.QuadPart), device->perf.submits,
             (unsigned int)(device->perf.submit_ticks * 1000 / frequency.QuadPart), device->perf.passes, device->perf.draws,
             device->perf.dispatches, device->perf.buffer_uploads, (unsigned int)(device->perf.buffer_upload_bytes >> 10),
-            device->perf.uniform_uploads, (unsigned int)(device->perf.uniform_upload_bytes >> 10), device->perf.image_uploads,
+            device->perf.uniform_uploads, (unsigned int)(device->perf.uniform_upload_bytes >> 10), device->perf.uniform_kept,
+            device->perf.image_uploads,
             (unsigned int)(device->perf.image_upload_bytes >> 10), device->perf.buffer_readbacks,
             (unsigned int)(device->perf.readback_bytes >> 10), device->perf.readback_reasons[GL_VK_READ_PROGRAM],
             device->perf.readback_reasons[GL_VK_READ_ARGUMENTS], device->perf.readback_reasons[GL_VK_READ_UNIFORM],

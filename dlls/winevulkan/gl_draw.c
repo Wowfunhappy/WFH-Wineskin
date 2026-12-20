@@ -1458,7 +1458,29 @@ static struct wined3d_buffer *uniform_buffer(struct gl_vk_device *device, unsign
         if (FAILED(wined3d_buffer_create(device->wined3d_device, &desc, NULL, NULL, &null_parent_ops,
                 &device->uniform_buffers[stage][slot].buffer))) return NULL;
         device->uniform_buffers[stage][slot].size = capacity;
+        device->uniform_buffers[stage][slot].source = NULL;
     }
+    /* The same bytes as the last time, unwritten since (by their pages' write stamps), are there already: programs
+     * bind the same range, their view's constants for one, for draw after draw. */
+    memory_poll(device, buffer->memory);
+    if (device->uniform_buffers[stage][slot].source == buffer && device->uniform_buffers[stage][slot].source_offset == offset
+            && device->uniform_buffers[stage][slot].source_size == size && !buffer->range_count)
+    {
+        const struct gl_vk_memory *memory = buffer->memory;
+        SIZE_T page = (buffer->offset + offset) >> PAGE_SHIFT, last = (buffer->offset + offset + size - 1) >> PAGE_SHIFT;
+
+        while (page <= last && page < memory->page_count && memory->stamps[page] <= device->uniform_buffers[stage][slot].stamp) ++page;
+        if (page > last)
+        {
+            ++device->perf.uniform_kept;
+            *bound_size = device->uniform_buffers[stage][slot].size;
+            return device->uniform_buffers[stage][slot].buffer;
+        }
+    }
+    device->uniform_buffers[stage][slot].source = buffer;
+    device->uniform_buffers[stage][slot].source_offset = offset;
+    device->uniform_buffers[stage][slot].source_size = size;
+    device->uniform_buffers[stage][slot].stamp = device->write_stamp;
     box.right = size;
     ++device->perf.uniform_uploads;
     device->perf.uniform_upload_bytes += size;

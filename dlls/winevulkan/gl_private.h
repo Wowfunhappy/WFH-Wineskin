@@ -106,6 +106,7 @@ struct gl_vk_device
          * indirect draw or dispatch, a uniform range, the rest (copies, query results). */
         unsigned int readback_reasons[GL_VK_READ_REASONS];
         unsigned int async_reads; /* reads whose bytes the command thread had fetched on its way */
+        unsigned int uniform_kept; /* uniform ranges that were in their slot's buffer already */
         /* Time spent waiting for the GPU: in reads of buffers and for query results. */
         LONGLONG readback_ticks, query_ticks;
         unsigned int presents, submits, draws, dispatches, buffer_uploads, uniform_uploads, buffer_readbacks, image_readbacks,
@@ -126,7 +127,15 @@ struct gl_vk_device
     uint32_t draw_parameters[GL_VK_STAGE_COUNT][8];
     /* A constant buffer for each constant buffer slot of each stage: a uniform buffer descriptor's range is copied
      * into it when it is bound (wined3d reads a constant buffer whole). */
-    struct { struct wined3d_buffer *buffer; unsigned int size; } uniform_buffers[GL_VK_STAGE_COUNT][14];
+    struct
+    {
+        struct wined3d_buffer *buffer;
+        unsigned int size;
+        /* What the buffer holds: these bytes of this Vulkan buffer as its memory had them at this write stamp. */
+        const struct gl_vk_buffer *source;
+        VkDeviceSize source_offset, source_size;
+        UINT64 stamp;
+    } uniform_buffers[GL_VK_STAGE_COUNT][14];
 };
 
 struct gl_vk_surface
