@@ -1696,6 +1696,17 @@ static struct vsir_src_operand spvs_op(struct spvs_parser *p, enum vkd3d_shader_
 static struct vsir_src_operand spvs_op1(struct spvs_parser *p, enum vkd3d_shader_opcode opcode,
         enum vsir_data_type data_type, unsigned int comps, struct vsir_src_operand a)
 {
+    /* The negation or the complement of a constant is a constant: "x - 15" is a sum with -15, as a compiler
+     * that writes bytecode has it, and no instruction computes a value from constants alone. */
+    if ((opcode == VSIR_OP_INEG || opcode == VSIR_OP_NOT) && spvs_leaf_is_const(&a) && a.modifiers == VKD3DSPSM_NONE)
+    {
+        unsigned int i;
+
+        for (i = 0; i < VKD3D_VEC4_SIZE; ++i)
+            a.reg.u.immconst_u32[i] = opcode == VSIR_OP_INEG ? -a.reg.u.immconst_u32[i] : ~a.reg.u.immconst_u32[i];
+        a.reg.data_type = data_type;
+        return a;
+    }
     return spvs_op(p, opcode, data_type, comps, 1, &a);
 }
 

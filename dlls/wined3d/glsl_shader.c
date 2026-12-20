@@ -457,6 +457,8 @@ struct shader_glsl_ctx_priv
     } last_cmp;
     /* WINESKIN: the operand being written is the constant of a sum (shader_glsl_add_sum_param()) and which */
     const struct wined3d_shader_sum_constant *sum_constant;
+    /* WINESKIN: the instruction being written computes a value from immediates alone (shader_glsl_computes_constant()) */
+    bool constant_ins;
 };
 
 struct glsl_context_data
@@ -4599,12 +4601,49 @@ static bool shader_glsl_imm_has_nan_bits(const struct wined3d_shader_register *r
     /* OpenCL kernels (glsl_cl.h) have no such uniform. */
     if (version->major < 4 || priv->cl_key)
         return false;
+    /* The compiler would fold the instruction to a constant of its own: see shader_glsl_computes_constant(). */
+    if (priv->constant_ins)
+        return true;
     for (i = 0; i < count; ++i)
     {
         if ((reg->u.immconst_data[i] & 0x7f800000) == 0x7f800000 && (reg->u.immconst_data[i] & 0x007fffff))
             return true;
     }
     return false;
+}
+
+/* WINESKIN: true for an instruction that computes an integer or a mask from immediates alone ("ineg r0.x, l(15)",
+ * "ilt r0.x, l(1), l(2)"): the compiler folds it to one constant, and that constant's bits can be a NaN's where no
+ * operand's are (-15, a comparison's 0xffffffff), which a float variable then gets as a canonical NaN
+ * (shader_glsl_imm_has_nan_bits()). Bytecode a compiler optimised has no such instruction; bytecode translated from
+ * another form has (vkd3d-shader's SPIR-V source writes "x - 15" as a negation and a sum). */
+static bool shader_glsl_computes_constant(const struct wined3d_shader_instruction *ins)
+{
+    unsigned int i;
+
+    switch (ins->handler_idx)
+    {
+        case WINED3DSIH_INEG: case WINED3DSIH_NOT:
+        case WINED3DSIH_IADD: case WINED3DSIH_IMUL: case WINED3DSIH_UMUL:
+        case WINED3DSIH_AND: case WINED3DSIH_OR: case WINED3DSIH_XOR:
+        case WINED3DSIH_ISHL: case WINED3DSIH_ISHR: case WINED3DSIH_USHR:
+        case WINED3DSIH_IMAX: case WINED3DSIH_IMIN: case WINED3DSIH_UMAX: case WINED3DSIH_UMIN:
+        case WINED3DSIH_IEQ: case WINED3DSIH_INE: case WINED3DSIH_IGE: case WINED3DSIH_ILT:
+        case WINED3DSIH_UGE: case WINED3DSIH_ULT:
+        case WINED3DSIH_EQ: case WINED3DSIH_NE: case WINED3DSIH_GE: case WINED3DSIH_LT:
+        case WINED3DSIH_FTOI: case WINED3DSIH_FTOU:
+            break;
+        default:
+            return false;
+    }
+    if (!ins->src_count)
+        return false;
+    for (i = 0; i < ins->src_count; ++i)
+    {
+        if (ins->src[i].reg.type != WINED3DSPR_IMMCONST)
+            return false;
+    }
+    return true;
 }
 
 /* WINESKIN: 10.9's GLSL compiler passes float constants to the assembler as decimals of eight significant
@@ -20434,10 +20473,15 @@ static void shader_glsl_handle_instruction(const struct wined3d_shader_instructi
         }
         unsigned_ins.dst = dst;
         unsigned_ins.src = src;
+        ((struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->constant_ins = shader_glsl_computes_constant(ins);
         hw_fct(&unsigned_ins);
     }
     else
+    {
+        ((struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->constant_ins = shader_glsl_computes_constant(ins);
         hw_fct(ins);
+    }
+    ((struct shader_glsl_ctx_priv *)ins->ctx->backend_data)->constant_ins = false;
 
     shader_glsl_add_instruction_modifiers(ins);
     /* WINESKIN: see shader_glsl_ctx_priv.last_cmp; a comparison is the condition of the next instruction only. */
