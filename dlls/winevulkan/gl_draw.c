@@ -879,7 +879,8 @@ static struct wined3d_buffer *buffer_for_draw(struct gl_vk_device *device, struc
         desc.access = WINED3D_RESOURCE_ACCESS_GPU;
         if (buffer->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_VERTEX_BUFFER;
         if (buffer->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_INDEX_BUFFER;
-        if (buffer->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_INDIRECT_BUFFER;
+        /* A shader reads the arguments of an indirect draw that the GPU wrote (gl_vk_draw_indirect()). */
+        if (buffer->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) desc.bind_flags |= WINED3D_BIND_INDIRECT_BUFFER | WINED3D_BIND_SHADER_RESOURCE;
         if (buffer->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
                 | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) desc.bind_flags |= WINED3D_BIND_SHADER_RESOURCE;
         if (buffer->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT))
@@ -1356,7 +1357,7 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
 static void dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state, uint32_t x, uint32_t y, uint32_t z,
         struct gl_vk_buffer *indirect, VkDeviceSize indirect_offset);
 static void bind_draw_parameters(struct gl_vk_device *device, const struct gl_vk_pipeline *pipeline, unsigned int first_stage,
-        unsigned int last_stage, const uint32_t parameters[8]);
+        unsigned int last_stage, const uint32_t parameters[8], struct wined3d_shader_resource_view *arguments);
 
 void gl_vk_dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state, uint32_t x, uint32_t y, uint32_t z)
 {
@@ -1415,7 +1416,7 @@ static void dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state
                     3 * sizeof(uint32_t));
             read_reason = GL_VK_READ_OTHER;
         }
-        bind_draw_parameters(device, pipeline, GL_VK_STAGE_CS, GL_VK_STAGE_CS, parameters);
+        bind_draw_parameters(device, pipeline, GL_VK_STAGE_CS, GL_VK_STAGE_CS, parameters, NULL);
     }
     ++device->perf.dispatches;
     if (!indirect) wined3d_device_context_dispatch(device->context, x, y, z);
@@ -1466,8 +1467,11 @@ static void bind_push_constants(struct gl_vk_device *device, struct gl_vk_bind_s
 }
 
 /* Gives the stages that read them the parameters of the draw or dispatch that follows. */
+/* The parameters of a draw or dispatch for the stages that read them. "arguments" is the buffer of an indirect draw's
+ * arguments that only the GPU has, with their byte offset in parameters[3] (the shader adds the two words there to the
+ * first vertex and instance); NULL with the parameters whole. */
 static void bind_draw_parameters(struct gl_vk_device *device, const struct gl_vk_pipeline *pipeline, unsigned int first_stage,
-        unsigned int last_stage, const uint32_t parameters[8])
+        unsigned int last_stage, const uint32_t parameters[8], struct wined3d_shader_resource_view *arguments)
 {
     struct wined3d_box box = {0, 0, 8 * sizeof(uint32_t), 1, 0, 1};
     struct wined3d_buffer_desc desc;
@@ -1497,6 +1501,34 @@ static void bind_draw_parameters(struct gl_vk_device *device, const struct gl_vk
         cb.buffer = device->draw_parameter_buffers[i];
         cb.size = 256;
         wined3d_device_context_set_constant_buffers(device->context, shader_types[i], pipeline->stages[i].draw_parameter_slot, 1, &cb);
+        if (pipeline->stages[i].draw_argument_slot != ~0u)
+        {
+            struct wined3d_shader_resource_view *view = arguments;
+
+            if (!view)
+            {
+                if (!device->zero_arguments_view)
+                {
+                    static const uint32_t zeroes[4];
+                    struct wined3d_sub_resource_data data = {zeroes};
+                    struct wined3d_view_desc view_desc = {0};
+
+                    memset(&desc, 0, sizeof(desc));
+                    desc.byte_width = sizeof(zeroes);
+                    desc.bind_flags = WINED3D_BIND_SHADER_RESOURCE;
+                    desc.access = WINED3D_RESOURCE_ACCESS_GPU;
+                    view_desc.format_id = WINED3DFMT_R32_TYPELESS;
+                    view_desc.flags = WINED3D_VIEW_BUFFER_RAW;
+                    view_desc.u.buffer.count = ARRAY_SIZE(zeroes);
+                    if (SUCCEEDED(wined3d_buffer_create(device->wined3d_device, &desc, &data, NULL, &null_parent_ops, &device->zero_arguments)))
+                        wined3d_shader_resource_view_create(&view_desc, wined3d_buffer_get_resource(device->zero_arguments), NULL,
+                                &null_parent_ops, &device->zero_arguments_view);
+                }
+                view = device->zero_arguments_view;
+            }
+            wined3d_device_context_set_shader_resource_views(device->context, shader_types[i], pipeline->stages[i].draw_argument_slot,
+                    1, &view);
+        }
     }
 }
 
@@ -1653,7 +1685,7 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
     if (!draw_prepare(device, state, indexed)) return;
     {
         const uint32_t parameters[8] = {indexed ? (uint32_t)vertex_offset : first, first_instance};
-        bind_draw_parameters(device, state->pipelines[0], GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters);
+        bind_draw_parameters(device, state->pipelines[0], GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, NULL);
     }
     ++device->perf.draws;
     if (indexed) wined3d_device_context_draw_indexed(device->context, vertex_offset, first, count, first_instance, instance_count);
@@ -1679,16 +1711,29 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
         {
             VkDeviceSize words_at = offset + (VkDeviceSize)i * stride + (indexed ? 3 : 2) * sizeof(uint32_t);
             uint32_t parameters[8] = {0, 0, i};
-            const uint32_t *words;
+            struct wined3d_shader_resource_view *view = NULL;
 
-            /* Arguments the GPU wrote are fetched for this, which waits for the GPU: with their neighbourhood, so
-             * the draws of a pass wait once. */
-            read_reason = GL_VK_READ_ARGUMENTS;
-            words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, words_at, 2 * sizeof(uint32_t), GL_VK_MEMORY_READ);
-            read_reason = GL_VK_READ_OTHER;
-            parameters[0] = words[0];
-            parameters[1] = words[1];
-            bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters);
+            if (ranges_overlap(buffer, words_at, words_at + 2 * sizeof(uint32_t)))
+            {
+                /* The GPU wrote the arguments, and nothing waits for it: the shader reads them where they are. */
+                struct gl_vk_descriptor whole = {0};
+
+                whole.buffer = buffer;
+                whole.range = buffer->size & ~(VkDeviceSize)3;
+                view = buffer_view_for_draw(device, &whole);
+            }
+            if (view) parameters[3] = words_at;
+            else
+            {
+                const uint32_t *words;
+
+                read_reason = GL_VK_READ_ARGUMENTS;
+                words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, words_at, 2 * sizeof(uint32_t), GL_VK_MEMORY_READ);
+                read_reason = GL_VK_READ_OTHER;
+                parameters[0] = words[0];
+                parameters[1] = words[1];
+            }
+            bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, view);
         }
         ++device->perf.draws;
         wined3d_device_context_draw_indirect(device->context, arguments, offset + (VkDeviceSize)i * stride, indexed);

@@ -130,7 +130,7 @@ static VkResult stage_create(struct gl_vk_device *device, void *pipeline, const 
     HRESULT hr;
     int ret;
 
-    out->push_constant_slot = out->draw_parameter_slot = ~0u;
+    out->push_constant_slot = out->draw_parameter_slot = out->draw_argument_slot = ~0u;
     if (spec && spec->mapEntryCount)
     {
         if (!(constants = calloc(spec->mapEntryCount, sizeof(*constants)))) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -145,6 +145,8 @@ static VkResult stage_create(struct gl_vk_device *device, void *pipeline, const 
     source.specialization_constants = constants;
     source.specialization_constant_count = spec ? spec->mapEntryCount : 0;
     source.flags = (flip_y ? VKD3D_SHADER_SPIRV_SOURCE_FLIP_Y : 0) | VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS;
+    if (stage != GL_VK_STAGE_CS) source.flags |= VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS;
+    source.draw_argument_register = 2;
     source.push_constant_space = PUSH_CONSTANT_SPACE;
     source.push_constant_register = 0;
     source.draw_parameter_space = PUSH_CONSTANT_SPACE;
@@ -196,7 +198,8 @@ static VkResult stage_create(struct gl_vk_device *device, void *pipeline, const 
         bindings[binding_count].binding.binding = next_slot[d->type];
         bindings[binding_count].binding.count = d->count;
         ++binding_count;
-        if (d->register_space == PUSH_CONSTANT_SPACE && d->register_index == 1) out->draw_parameter_slot = next_slot[d->type];
+        if (d->register_space == PUSH_CONSTANT_SPACE && d->register_index == 2) out->draw_argument_slot = next_slot[d->type];
+        else if (d->register_space == PUSH_CONSTANT_SPACE && d->register_index == 1) out->draw_parameter_slot = next_slot[d->type];
         else if (d->register_space == PUSH_CONSTANT_SPACE) out->push_constant_slot = next_slot[d->type];
         else
         {

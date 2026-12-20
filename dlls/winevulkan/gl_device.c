@@ -132,6 +132,8 @@ void gl_vk_device_cleanup(struct gl_vk_device *device)
         if (device->push_constant_buffers[i]) wined3d_buffer_decref(device->push_constant_buffers[i]);
         if (device->draw_parameter_buffers[i]) wined3d_buffer_decref(device->draw_parameter_buffers[i]);
         if (i == 0 && device->read_buffer) wined3d_buffer_decref(device->read_buffer);
+        if (i == 0 && device->zero_arguments_view) wined3d_shader_resource_view_decref(device->zero_arguments_view);
+        if (i == 0 && device->zero_arguments) wined3d_buffer_decref(device->zero_arguments);
         for (j = 0; j < ARRAY_SIZE(device->uniform_buffers[i]); ++j)
             if (device->uniform_buffers[i][j].buffer) wined3d_buffer_decref(device->uniform_buffers[i][j].buffer);
     }

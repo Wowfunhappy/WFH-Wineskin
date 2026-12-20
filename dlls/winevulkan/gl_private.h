@@ -111,6 +111,9 @@ struct gl_vk_device
      * VertexIndex, InstanceIndex, DrawIndex and NumWorkgroups are made from, and what the buffer holds. */
     struct wined3d_buffer *draw_parameter_buffers[GL_VK_STAGE_COUNT];
     /* What is read of a buffer from the GPU comes through this one. */
+    /* What a shader reads for the arguments of a draw whose parameters the constant buffer has whole: zeroes. */
+    struct wined3d_buffer *zero_arguments;
+    struct wined3d_shader_resource_view *zero_arguments_view;
     struct wined3d_buffer *read_buffer;
     VkDeviceSize read_buffer_size;
     uint32_t draw_parameters[GL_VK_STAGE_COUNT][8];
@@ -302,6 +305,7 @@ struct gl_vk_pipeline_stage
     uint32_t binding_count;
     uint32_t push_constant_slot; /* a constant buffer slot, or ~0u */
     uint32_t draw_parameter_slot; /* the constant buffer slot of the draw's or dispatch's parameters, or ~0u */
+    uint32_t draw_argument_slot; /* the view slot of the buffer that holds an indirect draw's arguments, or ~0u */
     uint32_t cb_size[14]; /* the bytes the shader declares for each constant buffer slot */
     UINT64 module_hash; /* of the SPIR-V module, for traces and captures */
 };

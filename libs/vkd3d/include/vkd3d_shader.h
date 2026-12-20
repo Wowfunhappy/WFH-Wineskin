@@ -2730,6 +2730,16 @@ enum vkd3d_shader_spirv_source_flags
      * module that reads one of the others is refused.
      */
     VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS = 0x00000002,
+    /**
+     * With VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS, for draws whose
+     * arguments only the GPU has: the raw buffer \a draw_argument_register of
+     * register space \a draw_parameter_space is read as well. The first vertex
+     * and the first instance are the first two components of the constant
+     * buffer's first vector plus the two 32-bit words of that buffer at the
+     * byte offset in the vector's fourth component. A caller with the
+     * parameters at hand binds a buffer of zeroes there.
+     */
+    VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS = 0x00000004,
 
     VKD3D_FORCE_32_BIT_ENUM(VKD3D_SHADER_SPIRV_SOURCE_FLAGS),
 };
@@ -2782,6 +2792,8 @@ struct vkd3d_shader_spirv_source_info
     /** See VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS. */
     unsigned int draw_parameter_space;
     unsigned int draw_parameter_register;
+    /** See VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS. */
+    unsigned int draw_argument_register;
     /**
      * Tessellation shaders: the number of control points of the input patch,
      * the pipeline's patchControlPoints. 0 takes the size of the module's
