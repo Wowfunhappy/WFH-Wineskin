@@ -110,9 +110,64 @@ static BOOL stage_of(VkShaderStageFlagBits flag, enum gl_vk_stage *stage, enum v
 }
 
 /* Translates a stage and makes its wined3d shader. "flip_y": the stage is the last before rasterization. */
+/* What the tessellation stages of a pipeline need of each other: Vulkan has the domain, the spacing and the order in
+ * the evaluation shader, Direct3D in the hull shader; a hull shader's input patch has the pipeline's number of control
+ * points, a domain shader's the number the control shader puts out. */
+struct gl_vk_tessellation
+{
+    unsigned int domain, input_points, output_points;
+    BOOL clockwise, points;
+    enum vkd3d_shader_tessellator_partitioning partitioning;
+    enum vkd3d_shader_tessellator_output_primitive output_primitive;
+};
+
+/* The execution modes of a stage's entry point: "mode" is called for each with its operands. */
+static void module_execution_modes(const VkPipelineShaderStageCreateInfo *info, uint32_t model,
+        void (*mode)(struct gl_vk_tessellation *tessellation, uint32_t mode, const uint32_t *operands, uint32_t count),
+        struct gl_vk_tessellation *tessellation)
+{
+    const struct gl_vk_shader_module *module = GL_VK_OBJECT(gl_vk_shader_module, info->module);
+    const uint32_t *words = module->code;
+    SIZE_T count = module->size / sizeof(*words), i, length;
+    uint32_t entry = 0;
+
+    for (i = 5; i < count && (length = words[i] >> 16) && i + length <= count; i += length)
+    {
+        uint32_t op = words[i] & 0xffff;
+
+        /* OpEntryPoint: the model, the id, the name. */
+        if (op == 15 && length > 3 && words[i + 1] == model && !entry
+                && !strncmp((const char *)&words[i + 3], info->pName, (length - 3) * sizeof(*words)))
+            entry = words[i + 2];
+        /* OpExecutionMode: the entry point, the mode, its operands. */
+        if (op == 16 && length > 2 && entry && words[i + 1] == entry) mode(tessellation, words[i + 2], &words[i + 3], length - 3);
+    }
+}
+
+static void evaluation_mode(struct gl_vk_tessellation *t, uint32_t mode, const uint32_t *operands, uint32_t count)
+{
+    switch (mode)
+    {
+        case 1: t->partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_INTEGER; break; /* SpacingEqual */
+        case 2: t->partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN; break;
+        case 3: t->partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD; break;
+        case 4: t->clockwise = TRUE; break; /* VertexOrderCw */
+        case 5: t->clockwise = FALSE; break; /* VertexOrderCcw */
+        case 10: t->points = TRUE; break; /* PointMode */
+        case 22: t->domain = 2; break; /* Triangles */
+        case 24: t->domain = 3; break; /* Quads */
+        case 25: t->domain = 1; break; /* Isolines */
+    }
+}
+
+static void control_mode(struct gl_vk_tessellation *t, uint32_t mode, const uint32_t *operands, uint32_t count)
+{
+    if (mode == 26 && count) t->output_points = operands[0]; /* OutputVertices */
+}
+
 static VkResult stage_create(struct gl_vk_device *device, void *pipeline, const VkPipelineShaderStageCreateInfo *info, BOOL flip_y,
         enum gl_vk_stage stage, enum vkd3d_shader_visibility visibility, struct gl_vk_pipeline_stage *out,
-        struct vkd3d_shader_code *translated)
+        struct vkd3d_shader_code *translated, const struct gl_vk_tessellation *tessellation)
 {
     const struct gl_vk_shader_module *module = GL_VK_OBJECT(gl_vk_shader_module, info->module);
     struct vkd3d_shader_scan_descriptor_info descriptors = {VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DESCRIPTOR_INFO};
@@ -147,6 +202,14 @@ static VkResult stage_create(struct gl_vk_device *device, void *pipeline, const 
     source.flags = (flip_y ? VKD3D_SHADER_SPIRV_SOURCE_FLIP_Y : 0) | VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS;
     if (stage != GL_VK_STAGE_CS) source.flags |= VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS;
     source.draw_argument_register = 2;
+    if (stage == GL_VK_STAGE_HS)
+    {
+        source.tessellator_domain = tessellation->domain;
+        source.tessellator_partitioning = tessellation->partitioning;
+        source.tessellator_output_primitive = tessellation->output_primitive;
+        source.patch_control_points = tessellation->input_points;
+    }
+    else if (stage == GL_VK_STAGE_DS) source.patch_control_points = tessellation->output_points;
     source.push_constant_space = PUSH_CONSTANT_SPACE;
     source.push_constant_register = 0;
     source.draw_parameter_space = PUSH_CONSTANT_SPACE;
@@ -283,6 +346,7 @@ static VkResult pipeline_create(struct gl_vk_device *device, VkPipelineBindPoint
     struct gl_vk_pipeline *pipeline;
     VkShaderStageFlags present = 0;
     struct vkd3d_shader_code vs_code = {0};
+    struct gl_vk_tessellation tessellation = {0};
     VkResult result = VK_SUCCESS, r;
     enum gl_vk_stage stage;
     uint32_t i;
@@ -291,6 +355,19 @@ static VkResult pipeline_create(struct gl_vk_device *device, VkPipelineBindPoint
     if (!(pipeline = calloc(1, sizeof(*pipeline)))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pipeline->bind_point = bind_point;
     for (i = 0; i < stage_count; ++i) present |= stages[i].stage;
+    tessellation.partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_INTEGER;
+    tessellation.input_points = graphics && graphics->pTessellationState ? graphics->pTessellationState->patchControlPoints : 0;
+    for (i = 0; i < stage_count; ++i)
+    {
+        if (stages[i].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+            module_execution_modes(&stages[i], 2 /* TessellationEvaluation */, evaluation_mode, &tessellation);
+        else if (stages[i].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
+            module_execution_modes(&stages[i], 1 /* TessellationControl */, control_mode, &tessellation);
+    }
+    /* Points in point mode; else lines from an isoline domain, and triangles in the order the evaluation shader says. */
+    tessellation.output_primitive = tessellation.points ? VKD3D_SHADER_TESSELLATOR_OUTPUT_POINT
+            : tessellation.domain == 1 ? VKD3D_SHADER_TESSELLATOR_OUTPUT_LINE
+            : tessellation.clockwise ? VKD3D_SHADER_TESSELLATOR_OUTPUT_TRIANGLE_CW : VKD3D_SHADER_TESSELLATOR_OUTPUT_TRIANGLE_CCW;
     for (i = 0; i < stage_count; ++i)
     {
         /* The last of the vertex, tessellation evaluation and geometry stages writes the rasterizer's position. */
@@ -301,13 +378,13 @@ static VkResult pipeline_create(struct gl_vk_device *device, VkPipelineBindPoint
 
         if (!stage_of(stages[i].stage, &stage, &visibility)) r = VK_ERROR_INVALID_SHADER_NV;
         else r = stage_create(device, pipeline, &stages[i], last, stage, visibility, &pipeline->stages[stage],
-                stage == GL_VK_STAGE_VS ? &vs_code : NULL);
+                stage == GL_VK_STAGE_VS ? &vs_code : NULL, &tessellation);
         if (!r && last && graphics)
         {
             struct gl_vk_pipeline_stage other = {0};
 
             pipeline->last_stage = stage;
-            r = stage_create(device, pipeline, &stages[i], FALSE, stage, visibility, &other, NULL);
+            r = stage_create(device, pipeline, &stages[i], FALSE, stage, visibility, &other, NULL, &tessellation);
             pipeline->unflipped = other.shader;
             free(other.bindings);
         }
