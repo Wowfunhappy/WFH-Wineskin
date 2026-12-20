@@ -185,12 +185,10 @@ void WINAPI gl_vkDestroyBuffer(VkDevice device, VkBuffer handle, const VkAllocat
 
     if (!buffer) return;
     gl_vk_buffer_forget(buffer);
-    if (buffer->wined3d_buffer)
-    {
-        wined3d_mutex_lock();
-        wined3d_buffer_decref(buffer->wined3d_buffer);
-        wined3d_mutex_unlock();
-    }
+    wined3d_mutex_lock();
+    gl_vk_buffer_release_views(buffer);
+    if (buffer->wined3d_buffer) wined3d_buffer_decref(buffer->wined3d_buffer);
+    wined3d_mutex_unlock();
     free(buffer);
 }
 
@@ -379,7 +377,6 @@ void WINAPI gl_vkDestroy##name(VkDevice device, type object, const VkAllocationC
     free((void *)(UINT_PTR)object); \
 }
 
-PLAIN_OBJECT(DescriptorPool, VkDescriptorPool, VkDescriptorPoolCreateInfo)
 PLAIN_OBJECT(Semaphore, VkSemaphore, VkSemaphoreCreateInfo)
 
 /* Layouts, descriptor sets, render passes and pipelines. */
@@ -404,11 +401,6 @@ VkResult WINAPI gl_vkCreatePipelineLayout(VkDevice device, const VkPipelineLayou
 void WINAPI gl_vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks *allocator)
 {
     free((void *)(UINT_PTR)layout);
-}
-
-VkResult WINAPI gl_vkResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
-{
-    return VK_SUCCESS;
 }
 
 /* Pipeline caches hold nothing: their data is the header alone. */

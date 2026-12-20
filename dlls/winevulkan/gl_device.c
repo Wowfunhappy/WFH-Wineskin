@@ -426,6 +426,77 @@ void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *tex
     wined3d_texture_decref(converted);
 }
 
+static float half_to_float(unsigned short h)
+{
+    unsigned int sign = h >> 15, exponent = (h >> 10) & 0x1f, mantissa = h & 0x3ff;
+    float value;
+
+    if (!exponent) value = mantissa / 1024.0f / 16384.0f;
+    else if (exponent == 31) value = mantissa ? 0.0f : 65504.0f;
+    else
+    {
+        int e = (int)exponent - 15;
+        value = 1.0f + mantissa / 1024.0f;
+        while (e > 0) { value *= 2.0f; --e; }
+        while (e < 0) { value *= 0.5f; ++e; }
+    }
+    return sign ? -value : value;
+}
+
+void gl_vk_dump_slice(struct gl_vk_device *device, const struct gl_vk_image *image, unsigned int level, const char *name)
+{
+    unsigned int width = max(image->extent.width >> level, 1), height = max(image->extent.height >> level, 1), x, y, c;
+    float low[4] = {1e30f, 1e30f, 1e30f, 1e30f}, high[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    struct wined3d_box box = {0, 0, width, height, 0, 1};
+    struct wined3d_resource_desc desc;
+    struct wined3d_texture *staging;
+    struct wined3d_map_desc map;
+    double sum[4] = {0};
+
+    memset(&desc, 0, sizeof(desc));
+    desc.resource_type = WINED3D_RTYPE_TEXTURE_3D;
+    desc.format = gl_vk_image_format(image, image->format);
+    desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = 1;
+    if (FAILED(wined3d_texture_create(device->wined3d_device, &desc, 1, 1, 0, NULL, NULL, &null_parent_ops, &staging))) return;
+    wined3d_device_context_copy_sub_resource_region(device->context, wined3d_texture_get_resource(staging), 0, 0, 0, 0,
+            wined3d_texture_get_resource(image->texture), level, &box, 0);
+    if (SUCCEEDED(wined3d_device_context_map(device->context, wined3d_texture_get_resource(staging), 0, &map, NULL, WINED3D_MAP_READ)))
+    {
+        for (y = 0; y < height; ++y)
+        {
+            const unsigned char *row = (const unsigned char *)map.data + y * map.row_pitch;
+            for (x = 0; x < width; ++x)
+            {
+                float v[4] = {0, 0, 0, 0};
+                if (image->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+                {
+                    unsigned int p = ((const unsigned int *)row)[x];
+                    v[0] = (p & 0x3ff) / 1023.0f; v[1] = ((p >> 10) & 0x3ff) / 1023.0f; v[2] = ((p >> 20) & 0x3ff) / 1023.0f; v[3] = (p >> 30) / 3.0f;
+                }
+                else if (image->format == VK_FORMAT_R16G16B16A16_SFLOAT)
+                    for (c = 0; c < 4; ++c) v[c] = half_to_float(((const unsigned short *)row)[x * 4 + c]);
+                else if (image->format == VK_FORMAT_R32G32_SFLOAT)
+                    for (c = 0; c < 2; ++c) v[c] = ((const float *)row)[x * 2 + c];
+                else for (c = 0; c < 4; ++c) v[c] = row[x * 4 + c] / 255.0f;
+                for (c = 0; c < 4; ++c)
+                {
+                    if (v[c] < low[c]) low[c] = v[c];
+                    if (v[c] > high[c]) high[c] = v[c];
+                    sum[c] += v[c];
+                }
+            }
+        }
+        TRACE_(vulkan_perf)("%s (slice 0, format %u): red %g..%g mean %g, green %g..%g mean %g, blue %g..%g mean %g, alpha %g..%g mean %g.\n",
+                name, image->format, low[0], high[0], sum[0] / (width * height), low[1], high[1], sum[1] / (width * height), low[2],
+                high[2], sum[2] / (width * height), low[3], high[3], sum[3] / (width * height));
+        wined3d_device_context_unmap(device->context, wined3d_texture_get_resource(staging), 0);
+    }
+    wined3d_texture_decref(staging);
+}
+
 /* TRUE if "name" exists in the dump directory; "remove" deletes it. */
 static BOOL dump_trigger(const char *name, BOOL remove)
 {

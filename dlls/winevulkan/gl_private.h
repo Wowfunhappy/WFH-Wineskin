@@ -147,6 +147,16 @@ struct gl_vk_buffer
     struct gl_vk_device *device;
     struct list pending_entry;
     BOOL pending;
+    /* Views of ranges of the wined3d buffer for the descriptors that name the buffer (format 0: raw words), kept with
+     * the buffer: programs write the same ranges to new descriptor sets all the time. */
+    struct gl_vk_range_view
+    {
+        VkDeviceSize offset, range;
+        VkFormat format;
+        struct wined3d_shader_resource_view *resource;
+        struct wined3d_unordered_access_view *unordered;
+    } *views;
+    uint32_t view_count, view_capacity;
 };
 
 struct gl_vk_image
@@ -226,14 +236,18 @@ struct gl_vk_descriptor
     struct gl_vk_buffer *buffer;
     VkDeviceSize offset, range;
     struct gl_vk_buffer_view *buffer_view;
-    struct wined3d_shader_resource_view *raw; /* the buffer's range as a raw view, made when a shader first reads it */
-    struct wined3d_unordered_access_view *raw_unordered; /* and when a shader first writes it */
     struct gl_vk_image_view *view;
     struct gl_vk_sampler *sampler;
 };
 
+struct gl_vk_descriptor_pool
+{
+    struct list sets;
+};
+
 struct gl_vk_descriptor_set
 {
+    struct list entry; /* in its pool */
     struct gl_vk_set_layout *layout;
     struct gl_vk_descriptor descriptors[1];
 };
@@ -301,6 +315,8 @@ struct gl_vk_pipeline
     /* The rasterizer state with other depth bias values, for a dynamic depth bias: the last few asked for. */
     struct wined3d_rasterizer_state_desc rasterizer_desc;
     struct wined3d_depth_stencil_state_desc depth_stencil_desc;
+    unsigned int write_masks; /* 4 bits for each of the 8 colour attachments, for traces */
+    BOOL blend_enable, rasterizer_discard;
     BOOL depth_bias_enable, dynamic_depth_bias;
     struct { float bias[3]; struct wined3d_rasterizer_state *state; } bias_states[4];
     unsigned int bias_next;
@@ -356,6 +372,8 @@ void gl_vk_buffer_copy(struct gl_vk_device *device, struct gl_vk_buffer *dst, Vk
         VkDeviceSize src_offset, VkDeviceSize size);
 /* Before a buffer is destroyed or its memory freed: nothing waits for it any more. */
 void gl_vk_buffer_forget(struct gl_vk_buffer *buffer);
+/* Releases the views kept with the buffer; with the wined3d mutex held. */
+void gl_vk_buffer_release_views(struct gl_vk_buffer *buffer);
 void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, uint32_t count, uint32_t instance_count,
         uint32_t first, int32_t vertex_offset, uint32_t first_instance);
 
@@ -404,11 +422,17 @@ void gl_vk_pass_subpass(struct gl_vk_device *device, const struct gl_vk_render_p
         uint32_t subpass);
 void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass *pass, const struct gl_vk_framebuffer *framebuffer,
         uint32_t subpass);
+/* After the last subpass: nothing stays bound as a target, so what was drawn to can be read (wined3d binds no texture
+ * for reading that is a target). */
+void gl_vk_pass_unbind(struct gl_vk_device *device);
 BOOL gl_vk_format_is_depth(VkFormat format);
 /* In a capture from the device's start: writes a draw's uniform range to uniform-<module>-s<set>-b<binding>.bin, once. */
 void gl_vk_dump_uniform(UINT64 module_hash, unsigned int set, unsigned int binding, const void *data, unsigned int size);
 void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *texture, unsigned int sub_resource, unsigned int width,
         unsigned int height, const char *name);
+/* The same for the first slice of a level of a 3D image (a blit does not read those); formats of 10 bits and of 16-bit
+ * floats a channel and two 32-bit floats. */
+void gl_vk_dump_slice(struct gl_vk_device *device, const struct gl_vk_image *image, unsigned int level, const char *name);
 VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint32_t count, SIZE_T size, void *data,
         VkDeviceSize stride, VkQueryResultFlags flags);
 void gl_vk_command_buffer_reset(struct gl_vk_command_buffer *buffer);

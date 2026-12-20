@@ -179,8 +179,37 @@ void WINAPI gl_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayo
     /* Sets refer to their layout, and a layout may be destroyed before them: it stays in memory. */
 }
 
+VkResult WINAPI gl_vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
+        VkDescriptorPool *ret)
+{
+    struct gl_vk_descriptor_pool *pool;
+
+    if (!(pool = calloc(1, sizeof(*pool)))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    list_init(&pool->sets);
+    *ret = GL_VK_HANDLE(VkDescriptorPool, pool);
+    return VK_SUCCESS;
+}
+
+VkResult WINAPI gl_vkResetDescriptorPool(VkDevice device, VkDescriptorPool handle, VkDescriptorPoolResetFlags flags)
+{
+    struct gl_vk_descriptor_pool *pool = GL_VK_OBJECT(gl_vk_descriptor_pool, handle);
+    struct gl_vk_descriptor_set *set, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE(set, next, &pool->sets, struct gl_vk_descriptor_set, entry) free(set);
+    list_init(&pool->sets);
+    return VK_SUCCESS;
+}
+
+void WINAPI gl_vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool handle, const VkAllocationCallbacks *allocator)
+{
+    if (!handle) return;
+    gl_vkResetDescriptorPool(device, handle, 0);
+    free(GL_VK_OBJECT(gl_vk_descriptor_pool, handle));
+}
+
 VkResult WINAPI gl_vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets)
 {
+    struct gl_vk_descriptor_pool *pool = GL_VK_OBJECT(gl_vk_descriptor_pool, info->descriptorPool);
     struct gl_vk_descriptor_set *set;
     uint32_t i;
 
@@ -190,9 +219,10 @@ VkResult WINAPI gl_vkAllocateDescriptorSets(VkDevice device, const VkDescriptorS
 
         if (!(set = calloc(1, offsetof(struct gl_vk_descriptor_set, descriptors[max(layout->descriptor_count, 1)]))))
         {
-            while (i--) free((void *)(UINT_PTR)sets[i]);
+            gl_vkFreeDescriptorSets(device, info->descriptorPool, i, sets);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
+        list_add_tail(&pool->sets, &set->entry);
         set->layout = layout;
         sets[i] = GL_VK_HANDLE(VkDescriptorSet, set);
     }
@@ -203,7 +233,14 @@ VkResult WINAPI gl_vkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, 
 {
     uint32_t i;
 
-    for (i = 0; i < count; ++i) free((void *)(UINT_PTR)sets[i]);
+    for (i = 0; i < count; ++i)
+    {
+        struct gl_vk_descriptor_set *set = GL_VK_OBJECT(gl_vk_descriptor_set, sets[i]);
+
+        if (!set) continue;
+        list_remove(&set->entry);
+        free(set);
+    }
     return VK_SUCCESS;
 }
 
@@ -257,13 +294,6 @@ void WINAPI gl_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count, con
                 default:
                     break;
             }
-            if (d->raw)
-            {
-                wined3d_mutex_lock();
-                wined3d_shader_resource_view_decref(d->raw);
-                wined3d_mutex_unlock();
-                d->raw = NULL;
-            }
         }
     }
     for (i = 0; i < copy_count; ++i)
@@ -276,14 +306,7 @@ void WINAPI gl_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count, con
             src = set_descriptor(from, copies[i].srcBinding, copies[i].srcArrayElement + j);
             d = set_descriptor(to, copies[i].dstBinding, copies[i].dstArrayElement + j);
             if (!src || !d) break;
-            if (d->raw)
-            {
-                wined3d_mutex_lock();
-                wined3d_shader_resource_view_decref(d->raw);
-                wined3d_mutex_unlock();
-            }
             *d = *src;
-            d->raw = NULL;
         }
     }
 }
@@ -523,6 +546,12 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
     }
 
     pipeline->rasterizer_desc = raster_desc;
+    pipeline->rasterizer_discard = raster->rasterizerDiscardEnable;
+    for (i = 0; i < WINED3D_MAX_RENDER_TARGETS; ++i)
+    {
+        pipeline->write_masks |= (blend_desc.rt[i].writemask & 0xf) << (4 * i);
+        pipeline->blend_enable |= blend_desc.rt[i].enable;
+    }
     pipeline->depth_stencil_desc = ds_desc;
     pipeline->depth_bias_enable = raster->depthBiasEnable;
     pipeline->dynamic_depth_bias = raster->depthBiasEnable && is_dynamic(info, VK_DYNAMIC_STATE_DEPTH_BIAS);
@@ -720,6 +749,54 @@ static void pending_changed(struct gl_vk_device *device, struct gl_vk_buffer *bu
     }
     if (buffer->range_count) protect_ranges(buffer, PAGE_NOACCESS);
     LeaveCriticalSection(&pending_cs);
+}
+
+void gl_vk_buffer_release_views(struct gl_vk_buffer *buffer)
+{
+    uint32_t i;
+
+    for (i = 0; i < buffer->view_count; ++i)
+    {
+        if (buffer->views[i].resource) wined3d_shader_resource_view_decref(buffer->views[i].resource);
+        if (buffer->views[i].unordered) wined3d_unordered_access_view_decref(buffer->views[i].unordered);
+    }
+    free(buffer->views);
+    buffer->views = NULL;
+    buffer->view_count = buffer->view_capacity = 0;
+}
+
+/* The buffer's entry for views of a range; NULL without memory. It holds until the next call for the buffer. */
+static struct gl_vk_range_view *buffer_range_view(struct gl_vk_buffer *buffer, VkDeviceSize offset, VkDeviceSize range, VkFormat format)
+{
+    struct gl_vk_range_view *view;
+    uint32_t i;
+
+    for (i = 0; i < buffer->view_count; ++i)
+    {
+        view = &buffer->views[i];
+        if (view->offset == offset && view->range == range && view->format == format) return view;
+    }
+    if (buffer->view_count == 256)
+    {
+        /* The oldest goes; a view that is bound lives on in wined3d until it is unbound. */
+        if (buffer->views[0].resource) wined3d_shader_resource_view_decref(buffer->views[0].resource);
+        if (buffer->views[0].unordered) wined3d_unordered_access_view_decref(buffer->views[0].unordered);
+        memmove(buffer->views, buffer->views + 1, --buffer->view_count * sizeof(*buffer->views));
+    }
+    if (buffer->view_count == buffer->view_capacity)
+    {
+        uint32_t capacity = max(4, buffer->view_capacity * 2);
+
+        if (!(view = realloc(buffer->views, capacity * sizeof(*view)))) return NULL;
+        buffer->views = view;
+        buffer->view_capacity = capacity;
+    }
+    view = &buffer->views[buffer->view_count++];
+    memset(view, 0, sizeof(*view));
+    view->offset = offset;
+    view->range = range;
+    view->format = format;
+    return view;
 }
 
 void gl_vk_buffer_forget(struct gl_vk_buffer *buffer)
@@ -1002,10 +1079,12 @@ static struct wined3d_unordered_access_view *unordered_view(struct gl_vk_device 
         VkDeviceSize offset = d->buffer_view ? d->buffer_view->offset : d->offset;
         VkDeviceSize range = d->buffer_view ? d->buffer_view->range : d->range;
         struct wined3d_buffer *wined3d_buffer;
+        struct gl_vk_range_view *range_view;
         unsigned int texel = 4;
 
         if (!(wined3d_buffer = buffer_for_draw(device, buffer))) return NULL;
-        view = &d->raw_unordered;
+        if (!(range_view = buffer_range_view(buffer, offset, range, d->buffer_view ? d->buffer_view->format : 0))) return NULL;
+        view = &range_view->unordered;
         if (*view) return *view;
         resource = wined3d_buffer_get_resource(wined3d_buffer);
         if (d->buffer_view)
@@ -1076,10 +1155,13 @@ static struct wined3d_shader_resource_view *buffer_view_for_draw(struct gl_vk_de
     }
     else
     {
+        struct gl_vk_range_view *range_view;
+
         buffer = d->buffer;
         offset = d->offset;
         range = d->range;
-        view = &d->raw;
+        if (!(range_view = buffer_range_view(buffer, offset, range, 0))) return NULL;
+        view = &range_view->resource;
         desc.format_id = WINED3DFMT_R32_TYPELESS;
         desc.flags = WINED3D_VIEW_BUFFER_RAW;
         texel = 4;
@@ -1169,6 +1251,8 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
 
                 snprintf(name, sizeof(name), "tex-before-pass-%03u-s%u-b%u-fmt%u-%ux%ux%u", device->dump_frame, b->set, b->binding,
                         d->view->format, d->view->image->extent.width, d->view->image->extent.height, d->view->image->extent.depth);
+                if (d->view->image->type == VK_IMAGE_TYPE_3D) gl_vk_dump_slice(device, d->view->image, d->view->range.baseMipLevel, name);
+                else
                 gl_vk_dump_texture(device, d->view->image->texture, d->view->range.baseArrayLayer * d->view->image->levels
                         + d->view->range.baseMipLevel, max(d->view->image->extent.width >> d->view->range.baseMipLevel, 1),
                         max(d->view->image->extent.height >> d->view->range.baseMipLevel, 1), name);
@@ -1518,12 +1602,27 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
 
         state->bindings_dirty = TRUE;
         TRACE_(vulkan_perf)("draw: pipeline %p%s, %u %s, %u instances, viewport %g,%g %gx%g depth %g..%g; depth test %d write %d func %u, "
-                "stencil %d ref %u, cull %u front_ccw %d, bias %g, topology %u, vertex offset %d, first %u.\n", p,
+                "stencil %d ref %u, cull %u front_ccw %d, bias %g, topology %u, vertex offset %d, first %u; scissor %d,%d %ux%u%s, "
+                "write masks %#x, blend %d, discard %d, sample mask %#x, pipeline viewport %d scissor %d.\n", p,
                 p && p->complete ? "" : " (incomplete)", count, indexed ? "indices" : "vertices", instance_count, state->viewport.x,
                 state->viewport.y, state->viewport.width, state->viewport.height, state->viewport.minDepth, state->viewport.maxDepth,
                 p ? p->depth_stencil_desc.depth : 0, p ? p->depth_stencil_desc.depth_write : 0, p ? p->depth_stencil_desc.depth_func : 0,
                 p ? p->depth_stencil_desc.stencil : 0, state->stencil_reference, p ? p->rasterizer_desc.cull_mode : 0,
-                p ? p->rasterizer_desc.front_ccw : 0, p ? p->rasterizer_desc.depth_bias : 0.0f, p ? p->topology : 0, vertex_offset, first);
+                p ? p->rasterizer_desc.front_ccw : 0, p ? p->rasterizer_desc.depth_bias : 0.0f, p ? p->topology : 0, vertex_offset, first,
+                state->scissor.offset.x, state->scissor.offset.y, state->scissor.extent.width, state->scissor.extent.height,
+                state->scissor_dirty ? " (new)" : "", p ? p->write_masks : 0, p ? p->blend_enable : 0, p ? p->rasterizer_discard : 0,
+                p ? p->sample_mask : 0, p ? p->has_viewport : 0, p ? p->has_scissor : 0);
+    }
+    if (device->dump_frame && state->vertex_buffers[0].buffer && state->vertex_buffers[0].buffer->memory
+            && state->vertex_buffers[0].offset + 64 <= state->vertex_buffers[0].buffer->size)
+    {
+        const struct gl_vk_buffer *vb = state->vertex_buffers[0].buffer;
+        const float *f = (const float *)((const char *)vb->memory->data + vb->offset + state->vertex_buffers[0].offset);
+
+        TRACE_(vulkan_perf)("    vertex buffer 0: %p (usage %#x, size %#I64x, memory type %u, %u ranges the wined3d buffer has newer) at %#I64x, "
+                "stride %u: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g.\n", vb, vb->usage, vb->size, vb->memory->type,
+                vb->range_count, state->vertex_buffers[0].offset, state->pipelines[0] ? state->pipelines[0]->strides[0] : 0, f[0], f[1],
+                f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
     }
     if (!draw_prepare(device, state, indexed)) return;
     {

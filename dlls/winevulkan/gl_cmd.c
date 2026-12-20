@@ -1072,14 +1072,19 @@ static void execute_commands(struct gl_vk_device *device, struct gl_vk_command_b
                 e->subpass = 0;
                 ++device->perf.passes;
                 gl_vk_pass_begin(device, e->pass, e->framebuffer, &begin->area, begin->clear_values, begin->clear_count);
+                /* wined3d takes a texture that becomes a target out of the slots it is read through: the draws of the pass
+                 * bind their descriptors anew. */
+                state->bindings_dirty = TRUE;
                 break;
             }
             case GL_VK_CMD_NEXT_SUBPASS:
                 gl_vk_pass_end(device, e->pass, e->framebuffer, e->subpass);
                 gl_vk_pass_subpass(device, e->pass, e->framebuffer, ++e->subpass);
+                state->bindings_dirty = TRUE;
                 break;
             case GL_VK_CMD_END_RENDER_PASS:
                 gl_vk_pass_end(device, e->pass, e->framebuffer, e->subpass);
+                gl_vk_pass_unbind(device);
                 e->pass = NULL;
                 break;
             case GL_VK_CMD_BIND_PIPELINE:

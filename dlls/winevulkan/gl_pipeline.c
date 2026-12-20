@@ -222,6 +222,7 @@ static VkResult stage_create(struct gl_vk_device *device, void *pipeline, const 
     }
 
     scan_constant_buffers(&code, out->cb_size);
+    out->module_hash = module->hash;
     desc.byte_code = code.code;
     desc.byte_code_size = code.size;
     wined3d_mutex_lock();

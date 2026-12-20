@@ -277,6 +277,11 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
                         framebuffer->width, framebuffer->height, view->image->extent.depth);
             else
             snprintf(name, sizeof(name), "pass-%03u-a%u-fmt%u-%ux%u", number, i, view->format, framebuffer->width, framebuffer->height);
+            if (view->image->type == VK_IMAGE_TYPE_3D)
+            {
+                gl_vk_dump_slice(device, view->image, view->range.baseMipLevel, name);
+                continue;
+            }
             gl_vk_dump_texture(device, view->image->texture, view->range.baseArrayLayer * view->image->levels + view->range.baseMipLevel,
                     max(view->image->extent.width >> view->range.baseMipLevel, 1), max(view->image->extent.height >> view->range.baseMipLevel, 1), name);
         }
@@ -296,4 +301,12 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
                     (src->range.baseArrayLayer + layer) * src->image->levels + src->range.baseMipLevel, 0,
                     gl_vk_wined3d_format(dst->format));
     }
+}
+
+void gl_vk_pass_unbind(struct gl_vk_device *device)
+{
+    struct wined3d_rendertarget_view *none[8] = {NULL};
+
+    wined3d_device_context_set_rendertarget_views(device->context, 0, ARRAY_SIZE(none), none, FALSE);
+    wined3d_device_context_set_depth_stencil_view(device->context, NULL);
 }
