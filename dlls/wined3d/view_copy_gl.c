@@ -25,6 +25,9 @@
  *   component mapping reads it in (green without one), written through the
  *   stencil test (wined3d_context_gl_copy_stencil()).
  *
+ * - views of a plane of a planar texture (NV12) as unsigned integers: a plane
+ *   is stored as unsigned normalised numbers (struct wined3d_texture_gl).
+ *
  * A depth view's texture has the texture's depth format; it holds no stencil.
  *
  * This library is free software; you can redistribute it and/or
@@ -57,6 +60,9 @@ struct wined3d_gl_view_copy
      * "mapping", the view's component mapping (wined3d_context_gl_copy_stencil()). */
     bool stencil;
     uint8_t mapping[4];
+    /* The view reads plane "plane_idx" of a planar texture. */
+    bool plane;
+    unsigned int plane_idx;
     /* The texture's content_serial the view's texture was copied at. */
     uint32_t serial;
     bool loaded;
@@ -275,6 +281,49 @@ void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_te
     context_release(&context_gl->c);
 }
 
+/* Creates the texture of a view that reads a plane of a planar texture as another kind of number than
+ * the plane is stored as. Called from the command stream thread. */
+void wined3d_gl_view_create_plane_copy(struct wined3d_gl_view *view, struct wined3d_texture_gl *texture_gl,
+        unsigned int plane_idx, const struct wined3d_format *view_format)
+{
+    const struct wined3d_format_gl *format_gl = wined3d_format_gl(view_format);
+    const struct wined3d_gl_info *gl_info;
+    struct wined3d_context_gl *context_gl;
+    struct wined3d_gl_view_copy *copy;
+    struct wined3d_gl_plane plane;
+
+    if (!(copy = calloc(1, sizeof(*copy))))
+        return;
+    wined3d_texture_gl_get_plane(texture_gl, plane_idx, &plane);
+    copy->texture_gl = texture_gl;
+    copy->level_count = 1;
+    copy->layer_count = 1;
+    copy->plane = true;
+    copy->plane_idx = plane_idx;
+    copy->reinterpret = true;
+    wined3d_gl_texel_format_from_format(&copy->texture_format, plane.format);
+    wined3d_gl_texel_format_from_format(&copy->view_format, view_format);
+
+    context_gl = wined3d_context_gl(context_acquire(texture_gl->t.resource.device, NULL, 0));
+    gl_info = context_gl->gl_info;
+
+    view->target = GL_TEXTURE_2D;
+    view->name = wined3d_context_gl_gen_texture(context_gl);
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, view->name);
+    gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, format_gl->internal, plane.width, plane.height, 0,
+            format_gl->format, format_gl->type, NULL);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    checkGLcall("create plane view texture");
+    TRACE("View texture %u (%s) of plane %u of texture %p.\n",
+            view->name, debug_d3dformat(view_format->id), plane_idx, texture_gl);
+
+    view->copy = copy;
+
+    context_invalidate_compute_state(&context_gl->c, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
+    context_invalidate_state(&context_gl->c, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
+    context_release(&context_gl->c);
+}
+
 /* The component mapping of a view whose texture holds the stencil of a depth/stencil texture
  * (wined3d_shader_resource_view_set_component_mapping()): the texture is written in its layout, so OpenCL
  * kernels read it too, and it gets no swizzle. Called before the view's texture is brought up to date. */
@@ -311,6 +360,25 @@ void wined3d_gl_view_load_copy(const struct wined3d_gl_view *view, struct wined3
 
     if (copy->loaded && copy->serial == texture_gl->t.content_serial)
         return;
+
+    if (copy->plane)
+    {
+        struct wined3d_gl_plane plane;
+
+        wined3d_texture_gl_get_plane(texture_gl, copy->plane_idx, &plane);
+        memset(&src, 0, sizeof(src));
+        src.name = plane.name;
+        src.target = GL_TEXTURE_2D;
+        memset(&dst, 0, sizeof(dst));
+        dst.name = view->name;
+        dst.target = view->target;
+        if (!wined3d_context_gl_copy_texels(context_gl, &src, &copy->texture_format, &dst, &copy->view_format,
+                plane.width, plane.height, copy->reinterpret) && !copy->loaded)
+            FIXME("View texture %u is not updated.\n", view->name);
+        copy->serial = texture_gl->t.content_serial;
+        copy->loaded = true;
+        return;
+    }
 
     src.name = wined3d_texture_gl_get_gl_texture(texture_gl, FALSE)->name;
     src.target = texture_gl->target;

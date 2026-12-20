@@ -2016,6 +2016,27 @@ static bool cl_dispatch_compute(struct wined3d_context_gl *context_gl, const str
                     srv_images[i].kind = WINED3D_CL_IMAGE_KIND(WINED3D_CL_IMAGE_KIND_DIM(srv_images[i].kind),
                             WINED3D_CL_CHANNEL_UINT);
                 }
+                /* WINESKIN: a view of a plane of a planar texture reads the plane's texture, or its own for a
+                 * plane viewed as integers (struct wined3d_texture_gl, view_copy_gl.c). */
+                if ((view->resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR) && gl_view->name)
+                {
+                    const struct wined3d_format *format = view->resource->format;
+                    bool uv = view->format->typeless_id == format->plane_formats[1]->typeless_id;
+                    bool integer = !!(view->format->attrs & WINED3D_FORMAT_ATTR_INTEGER);
+
+                    if (gl_view->copy)
+                        wined3d_gl_view_load_copy(gl_view, context_gl);
+                    if (srv_images[i].shadow || !cl_gl_format_shareable(wined3d_format_gl(view->format)->internal))
+                        FIXME("OpenCL does not share the texture of a %s plane.\n", debug_d3dformat(view->format->id));
+                    srv_images[i].shadow = NULL;
+                    srv_images[i].name = gl_view->name;
+                    srv_images[i].target = gl_view->target;
+                    srv_images[i].level = 0;
+                    srv_images[i].info[0] = view->resource->width / (uv ? format->uv_width : 1);
+                    srv_images[i].info[1] = view->resource->height / (uv ? format->uv_height : 1);
+                    srv_images[i].kind = WINED3D_CL_IMAGE_KIND(WINED3D_CL_IMAGE_2D,
+                            integer ? WINED3D_CL_CHANNEL_UINT : WINED3D_CL_CHANNEL_FLOAT);
+                }
                 key.srv[i] = srv_images[i].kind;
                 if (cl_srv_reaches_texels(reg_maps, i, sampled, view, &srv_images[i])) /* WINESKIN */
                 {

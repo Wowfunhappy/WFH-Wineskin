@@ -167,7 +167,29 @@ struct d3d_texture2d
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Device5 *device;
     struct d3d_wrapper wrapper;
+
+    /* WINESKIN: a texture shared between devices (D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+     * is one of the textures of "shared", one for each device that made or opened it; see struct
+     * d3d_shared_texture in texture.c. The fields below are under d3d_shared_cs. */
+    IDXGIKeyedMutex IDXGIKeyedMutex_iface;
+    struct d3d_shared_texture *shared;
+    struct list shared_entry;               /* in d3d_shared_texture.members */
+    UINT64 shared_version;                  /* d3d_shared_texture.version of what the wined3d texture holds */
+    struct wined3d_texture *shared_staging; /* what another device's texture reads this one through */
+    UINT64 shared_staged;                   /* d3d_shared_texture.version of what the staging texture holds */
+    BOOL shared_dirty;                      /* a drawing view of it was bound or cleared since it was the writer */
+    BOOL shared_parked;                     /* released, and kept for its device's next open */
 };
+
+/* WINESKIN: the number of textures shared between devices there are (struct d3d_shared_texture). */
+extern LONG d3d_shared_texture_count;
+void d3d_shared_texture_read(ID3D11Resource *resource);
+void d3d_shared_texture_written(ID3D11Resource *resource);
+void d3d_shared_texture_drawn(ID3D11Resource *resource);
+BOOL d3d_device_draws_to_texture(struct d3d_device *device, const struct d3d_texture2d *texture);
+void d3d_shared_textures_flush(ID3D11Device5 *device);
+void d3d_shared_textures_release_device(ID3D11Device5 *device);
+HRESULT d3d_shared_texture_open(struct d3d_device *device, HANDLE handle, REFIID iid, void **out);
 
 static inline struct d3d_texture2d *impl_from_ID3D11Texture2D(ID3D11Texture2D *iface)
 {

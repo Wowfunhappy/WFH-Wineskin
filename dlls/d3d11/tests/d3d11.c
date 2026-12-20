@@ -35439,7 +35439,7 @@ static void test_shared_resource(D3D_FEATURE_LEVEL feature_level)
         keyed_mutex = NULL;
         hr = ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
         if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
-            todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+            ok(hr == S_OK, "got %#lx.\n", hr);
         else
             ok(hr == E_NOINTERFACE, "got %#lx.\n", hr);
 
@@ -35454,19 +35454,19 @@ static void test_shared_resource(D3D_FEATURE_LEVEL feature_level)
         hr = IDXGIResource_GetSharedHandle(res, &h);
         if (nthandle)
         {
-            todo_wine ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
+            ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
             ok(h == (HANDLE)0xdeadbeef, "got %p.\n", h);
         }
         else if (desc.MiscFlags)
         {
-            todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+            ok(hr == S_OK, "got %#lx.\n", hr);
             ok(is_kmt_handle(h), "wrong handle %p.\n", h);
             handle = h;
         }
         else
         {
-            todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
-            todo_wine ok(!h, "got %p.\n", h);
+            ok(hr == S_OK, "got %#lx.\n", hr);
+            ok(!h, "got %p.\n", h);
         }
 
         if (FAILED(hr))
@@ -35577,7 +35577,7 @@ static void test_keyed_mutex(void)
     }
 
     hr = ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
-    todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+    ok(hr == S_OK, "got %#lx.\n", hr);
     if (FAILED(hr))
     {
         ID3D11Texture2D_Release(tex);
@@ -36663,7 +36663,8 @@ static void test_nv12(void)
     device_context = test_context.immediate_context;
 
     hr = ID3D11Device_CheckFormatSupport(device, DXGI_FORMAT_NV12, &support);
-    todo_wine_if (!damavand) ok(hr == S_OK || broken(hr == E_FAIL) /* Win7 */, "Got hr %#lx.\n", hr);
+    /* WINESKIN: the OpenGL renderer has NV12 textures too. */
+    ok(hr == S_OK || broken(hr == E_FAIL) /* Win7 */, "Got hr %#lx.\n", hr);
 
     if (!(support & D3D11_FORMAT_SUPPORT_TEXTURE2D))
     {

@@ -545,6 +545,638 @@ HRESULT d3d_texture1d_create(struct d3d_device *device, const D3D11_TEXTURE1D_DE
 
 /* ID3D11Texture2D methods */
 
+/* WINESKIN: 2D textures shared between Direct3D 11 devices of one process (D3D11_RESOURCE_MISC_SHARED and
+ * D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX; IDXGIResource::GetSharedHandle(), ID3D11Device::OpenSharedResource(),
+ * IDXGIKeyedMutex).
+ *
+ * A wined3d device's OpenGL contexts share nothing with another device's, so a shared texture is a wined3d
+ * texture on each device that made or opened it (the members), and the contents are carried from one to
+ * another through system memory where Direct3D has them agree:
+ * - "version" counts the writes, and "writer" is the member whose wined3d texture holds that version. A member
+ *   that is to be read while it holds an older one is brought up to date first (d3d_shared_texture_pull()):
+ *   the writer's texture is copied to its staging texture on its own device (d3d_shared_texture_stage()), and
+ *   that is mapped and uploaded on the reader's device. The copy to the staging texture waits for the writer's
+ *   device; the thread that releases a keyed mutex after writing makes it there, so that the thread that
+ *   acquires the mutex next does not wait.
+ * - A member is read where a keyed mutex is acquired, where it is the source of a copy, and where one of its
+ *   views is bound (to a shader stage, as a render target, depth-stencil or unordered access view) or
+ *   cleared.
+ * - A member is written by copies and updates into it, and a texture made with initial data is the writer
+ *   from the start. Draws are not followed one by one: a member that had a render target, depth-stencil or
+ *   unordered access view bound or cleared since it last became the writer (d3d_texture2d.shared_dirty), or
+ *   has one bound in its device's immediate context, becomes the writer where its keyed mutex is released,
+ *   or without a mutex where its device's context is flushed (which is where Direct3D has other devices see
+ *   what was drawn).
+ *
+ * A member whose last reference is released while another device still holds the texture stays, parked
+ * (d3d_texture2d.shared_parked: the shared texture holds its wined3d texture), and is the texture the next
+ * OpenSharedResource() of its device gives: a program that opens a texture for each frame it takes from it
+ * (Unreal's Electra player) would have OpenGL make and delete two textures a frame otherwise. A keyed mutex
+ * it holds is abandoned. Parked members go when the last other reference to the shared texture goes, or
+ * with their device. A handle opens while some member has a reference.
+ *
+ * The handle is the kind Direct3D gives shared resources that are not NT handles: a number that stands for
+ * the texture while it exists, which nothing closes. Another process cannot open it. A texture shared by
+ * an NT handle (D3D11_RESOURCE_MISC_SHARED_NTHANDLE) has no such handle, and nothing opens it; its keyed
+ * mutex is there for its own device. */
+struct d3d_shared_texture
+{
+    struct list entry;              /* in d3d_shared_textures */
+    HANDLE handle;
+    struct list members;            /* struct d3d_texture2d, by shared_entry */
+    UINT64 version;
+    struct d3d_texture2d *writer;
+    /* the keyed mutex; "abandoned": a member went away while it held the mutex */
+    struct d3d_texture2d *owner;
+    UINT64 key;
+    BOOL abandoned;
+};
+
+LONG d3d_shared_texture_count = 0;
+
+static struct list d3d_shared_textures = LIST_INIT(d3d_shared_textures);
+static ULONG_PTR d3d_shared_next_handle;
+static CONDITION_VARIABLE d3d_shared_cv = CONDITION_VARIABLE_INIT;
+static CRITICAL_SECTION d3d_shared_cs;
+static CRITICAL_SECTION_DEBUG d3d_shared_cs_debug =
+{
+    0, 0, &d3d_shared_cs,
+    {&d3d_shared_cs_debug.ProcessLocksList, &d3d_shared_cs_debug.ProcessLocksList},
+    0, 0, {(DWORD_PTR)(__FILE__ ": d3d_shared_cs")}
+};
+static CRITICAL_SECTION d3d_shared_cs = {&d3d_shared_cs_debug, -1, 0, 0, 0, 0};
+
+/* What dxgi's resource answers IDXGIResource::GetSharedHandle() with (dlls/dxgi/resource.c). */
+static const GUID wineskin_shared_handle_guid = {0x8d2a2c5e, 0x2a0f, 0x4c0c, {0x9a, 0x51, 0x3f, 0x4e, 0x6b, 0x1d, 0x77, 0x21}};
+
+static inline struct d3d_texture2d *impl_from_IDXGIKeyedMutex(IDXGIKeyedMutex *iface)
+{
+    return CONTAINING_RECORD(iface, struct d3d_texture2d, IDXGIKeyedMutex_iface);
+}
+
+static BOOL d3d_texture2d_desc_is_shared(const D3D11_TEXTURE2D_DESC *desc)
+{
+    return !!(desc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX));
+}
+
+static struct d3d_texture2d *d3d_shared_texture_from_resource(ID3D11Resource *resource)
+{
+    D3D11_RESOURCE_DIMENSION dimension;
+    struct d3d_texture2d *texture;
+
+    if (!resource)
+        return NULL;
+    ID3D11Resource_GetType(resource, &dimension);
+    if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return NULL;
+    texture = unsafe_impl_from_ID3D11Texture2D((ID3D11Texture2D *)resource);
+    return texture->shared ? texture : NULL;
+}
+
+static void d3d_texture2d_set_shared_handle(struct d3d_texture2d *texture, HANDLE handle)
+{
+    IDXGIResource *dxgi_resource;
+
+    if (FAILED(IUnknown_QueryInterface(texture->dxgi_resource, &IID_IDXGIResource, (void **)&dxgi_resource)))
+        return;
+    IDXGIResource_SetPrivateData(dxgi_resource, &wineskin_shared_handle_guid, sizeof(handle), &handle);
+    IDXGIResource_Release(dxgi_resource);
+}
+
+static void d3d_texture2d_leave_shared(struct d3d_texture2d *texture);
+
+/* Makes "texture" a member of "shared", or of a new shared texture, in place of the one it is a member of.
+ * The caller holds d3d_shared_cs, and tells dxgi's resource the handle after it has left it
+ * (d3d_texture2d_set_shared_handle() takes wined3d's lock, which an object's destruction holds while it
+ * waits for d3d_shared_cs). Returns FALSE when there is no memory. */
+static BOOL d3d_texture2d_join_shared(struct d3d_texture2d *texture, struct d3d_shared_texture *shared)
+{
+    if (texture->shared)
+        d3d_texture2d_leave_shared(texture);
+    if (!shared)
+    {
+        if (!(shared = calloc(1, sizeof(*shared))))
+            return FALSE;
+        /* The low bits are those of the handles Windows gives; the handles count up. */
+        if (!(texture->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+            shared->handle = (HANDLE)(ULONG_PTR)(0x40000002 | (++d3d_shared_next_handle << 2));
+        list_init(&shared->members);
+        list_add_tail(&d3d_shared_textures, &shared->entry);
+    }
+    texture->shared = shared;
+    texture->shared_version = 0;
+    list_add_tail(&shared->members, &texture->shared_entry);
+    InterlockedIncrement(&d3d_shared_texture_count);
+    TRACE("Texture %p is a member of shared texture %p (handle %p).\n", texture, shared, shared->handle);
+    return TRUE;
+}
+
+/* Takes "texture" out of its shared texture; the caller holds d3d_shared_cs. */
+static void d3d_texture2d_leave_shared(struct d3d_texture2d *texture)
+{
+    struct d3d_shared_texture *shared = texture->shared;
+
+    list_remove(&texture->shared_entry);
+    texture->shared = NULL;
+    InterlockedDecrement(&d3d_shared_texture_count);
+    if (shared->writer == texture)
+        shared->writer = NULL;
+    if (shared->owner == texture)
+    {
+        shared->owner = NULL;
+        shared->abandoned = TRUE;
+        WakeAllConditionVariable(&d3d_shared_cv);
+    }
+    if (list_empty(&shared->members))
+    {
+        list_remove(&shared->entry);
+        free(shared);
+    }
+}
+
+/* Copies "texture", its shared texture's writer, to its staging texture and waits until the copy is there;
+ * the caller holds d3d_shared_cs. */
+static void d3d_shared_texture_stage(struct d3d_texture2d *texture)
+{
+    struct wined3d_device_context *context;
+    struct wined3d_map_desc map_desc;
+    struct wined3d_resource *staging;
+
+    if (!texture->shared_staging || texture->shared_staged == texture->shared->version)
+        return;
+    context = wined3d_device_get_immediate_context(impl_from_ID3D11Device5(texture->device)->wined3d_device);
+    staging = wined3d_texture_get_resource(texture->shared_staging);
+    wined3d_device_context_copy_resource(context, staging, wined3d_texture_get_resource(texture->wined3d_texture));
+    if (SUCCEEDED(wined3d_device_context_map(context, staging, 0, &map_desc, NULL, WINED3D_MAP_READ)))
+        wined3d_device_context_unmap(context, staging, 0);
+    texture->shared_staged = texture->shared->version;
+}
+
+/* Brings "texture" up to date with its shared texture's writer; the caller holds d3d_shared_cs. */
+static void d3d_shared_texture_pull(struct d3d_texture2d *texture)
+{
+    struct d3d_shared_texture *shared = texture->shared;
+    struct wined3d_device_context *src_context, *dst_context;
+    struct wined3d_resource *staging, *dst_resource;
+    struct d3d_texture2d *src = shared->writer;
+    unsigned int i, level, sub_resource_count;
+    struct wined3d_map_desc map_desc;
+    struct wined3d_box box;
+
+    if (texture->shared_version == shared->version)
+        return;
+    texture->shared_version = shared->version;
+    if (!src || src == texture)
+        return;
+    if (!src->shared_staging)
+    {
+        FIXME("Texture %p has no staging texture; texture %p keeps what it has.\n", src, texture);
+        return;
+    }
+
+    TRACE("Texture %p takes version %s of shared texture %p from texture %p.\n",
+            texture, wine_dbgstr_longlong(shared->version), shared, src);
+
+    src_context = wined3d_device_get_immediate_context(impl_from_ID3D11Device5(src->device)->wined3d_device);
+    dst_context = wined3d_device_get_immediate_context(impl_from_ID3D11Device5(texture->device)->wined3d_device);
+    staging = wined3d_texture_get_resource(src->shared_staging);
+    dst_resource = wined3d_texture_get_resource(texture->wined3d_texture);
+    d3d_shared_texture_stage(src);
+    sub_resource_count = texture->desc.MipLevels * texture->desc.ArraySize;
+    for (i = 0; i < sub_resource_count; ++i)
+    {
+        if (FAILED(wined3d_device_context_map(src_context, staging, i, &map_desc, NULL, WINED3D_MAP_READ)))
+        {
+            ERR("Failed to map sub-resource %u of the staging texture of texture %p.\n", i, src);
+            continue;
+        }
+        level = i % texture->desc.MipLevels;
+        wined3d_box_set(&box, 0, 0, max(1, texture->desc.Width >> level), max(1, texture->desc.Height >> level), 0, 1);
+        wined3d_device_context_update_sub_resource(dst_context, dst_resource, i, &box,
+                map_desc.data, map_desc.row_pitch, map_desc.slice_pitch, 0);
+        wined3d_device_context_unmap(src_context, staging, i);
+    }
+}
+
+/* "texture" holds a new version of its shared texture; the caller holds d3d_shared_cs. */
+static void d3d_shared_texture_set_writer(struct d3d_texture2d *texture)
+{
+    struct d3d_shared_texture *shared = texture->shared;
+
+    texture->shared_version = ++shared->version;
+    shared->writer = texture;
+    texture->shared_dirty = FALSE;
+}
+
+/* Whether "texture" may hold what no other member has: see struct d3d_shared_texture. The caller holds
+ * d3d_shared_cs. */
+static BOOL d3d_shared_texture_drawn_to(struct d3d_texture2d *texture)
+{
+    return texture->shared_dirty || d3d_device_draws_to_texture(impl_from_ID3D11Device5(texture->device), texture);
+}
+
+/* "resource" is about to be read: the source of a copy, or with a view bound. */
+void d3d_shared_texture_read(ID3D11Resource *resource)
+{
+    struct d3d_texture2d *texture;
+
+    if (!(texture = d3d_shared_texture_from_resource(resource)))
+        return;
+    EnterCriticalSection(&d3d_shared_cs);
+    d3d_shared_texture_pull(texture);
+    LeaveCriticalSection(&d3d_shared_cs);
+}
+
+/* "resource" is about to be written by a copy or an update. What it holds is brought up to date first, for
+ * a write that leaves part of it as it is. */
+void d3d_shared_texture_written(ID3D11Resource *resource)
+{
+    struct d3d_texture2d *texture;
+
+    if (!(texture = d3d_shared_texture_from_resource(resource)))
+        return;
+    EnterCriticalSection(&d3d_shared_cs);
+    d3d_shared_texture_pull(texture);
+    d3d_shared_texture_set_writer(texture);
+    LeaveCriticalSection(&d3d_shared_cs);
+}
+
+/* A render target, depth-stencil or unordered access view of "resource" is bound or cleared: what it holds is
+ * brought up to date, and it counts as drawn to. */
+void d3d_shared_texture_drawn(ID3D11Resource *resource)
+{
+    struct d3d_texture2d *texture;
+
+    if (!(texture = d3d_shared_texture_from_resource(resource)))
+        return;
+    EnterCriticalSection(&d3d_shared_cs);
+    d3d_shared_texture_pull(texture);
+    texture->shared_dirty = TRUE;
+    LeaveCriticalSection(&d3d_shared_cs);
+}
+
+/* The context of "device" is flushed: what was drawn to its shared textures without a keyed mutex is what
+ * other devices see from here on. */
+void d3d_shared_textures_flush(ID3D11Device5 *device)
+{
+    struct d3d_shared_texture *shared;
+    struct d3d_texture2d *texture;
+
+    EnterCriticalSection(&d3d_shared_cs);
+    LIST_FOR_EACH_ENTRY(shared, &d3d_shared_textures, struct d3d_shared_texture, entry)
+    {
+        LIST_FOR_EACH_ENTRY(texture, &shared->members, struct d3d_texture2d, shared_entry)
+        {
+            if (texture->device != device || (texture->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                    || !d3d_shared_texture_drawn_to(texture))
+                continue;
+            d3d_shared_texture_set_writer(texture);
+        }
+    }
+    LeaveCriticalSection(&d3d_shared_cs);
+}
+
+/* Takes a parked member of "shared", or of any shared texture when "device" is given, one of that device,
+ * out of its parking; the caller holds d3d_shared_cs and releases the member's wined3d texture after leaving
+ * it. */
+static struct d3d_texture2d *d3d_shared_texture_unpark_one(struct d3d_shared_texture *shared, ID3D11Device5 *device)
+{
+    struct d3d_shared_texture *cur;
+    struct d3d_texture2d *member;
+
+    LIST_FOR_EACH_ENTRY(cur, &d3d_shared_textures, struct d3d_shared_texture, entry)
+    {
+        if (shared && cur != shared)
+            continue;
+        LIST_FOR_EACH_ENTRY(member, &cur->members, struct d3d_texture2d, shared_entry)
+        {
+            if (member->shared_parked && (!device || member->device == device))
+            {
+                member->shared_parked = FALSE;
+                return member;
+            }
+        }
+    }
+    return NULL;
+}
+
+static struct d3d_texture2d *d3d_shared_texture_live_member(struct d3d_shared_texture *shared,
+        const struct d3d_texture2d *except)
+{
+    struct d3d_texture2d *member;
+
+    LIST_FOR_EACH_ENTRY(member, &shared->members, struct d3d_texture2d, shared_entry)
+    {
+        if (member != except && member->refcount)
+            return member;
+    }
+    return NULL;
+}
+
+/* "texture" is about to go, or to be parked: a member with a reference takes over what it holds, if it is
+ * the writer or was drawn to. The caller holds d3d_shared_cs. */
+static void d3d_shared_texture_hand_over(struct d3d_texture2d *texture, struct d3d_texture2d *live)
+{
+    struct d3d_shared_texture *shared = texture->shared;
+
+    if (shared->writer != texture && d3d_shared_texture_drawn_to(texture))
+        d3d_shared_texture_set_writer(texture);
+    if (shared->writer == texture)
+    {
+        d3d_shared_texture_pull(live);
+        shared->writer = live;
+    }
+}
+
+/* The last reference to "texture" goes. While a member of another device has a reference, that one takes
+ * over what "texture" holds, a keyed mutex "texture" holds is abandoned, and "texture" is parked: returns
+ * TRUE then, and the texture keeps its wined3d texture. Otherwise the shared texture's parked members go;
+ * the lock is released around each one's release, and a member that got a reference meanwhile
+ * (d3d_shared_texture_open() of a parked one) is found when it is taken again. When this returns FALSE no
+ * member has a reference, and d3d_shared_texture_open() makes none until one has. */
+static BOOL d3d_shared_texture_release_member(struct d3d_texture2d *texture)
+{
+    struct d3d_texture2d *other, *live;
+    struct d3d_shared_texture *shared;
+
+    EnterCriticalSection(&d3d_shared_cs);
+    if (!(shared = texture->shared) || texture->shared_parked)
+    {
+        /* A parked member that was referenced again through one of its views stays parked. */
+        LeaveCriticalSection(&d3d_shared_cs);
+        return FALSE;
+    }
+    for (;;)
+    {
+        if ((live = d3d_shared_texture_live_member(shared, texture)))
+        {
+            d3d_shared_texture_hand_over(texture, live);
+            if (shared->owner == texture)
+            {
+                shared->owner = NULL;
+                shared->abandoned = TRUE;
+                WakeAllConditionVariable(&d3d_shared_cv);
+            }
+            texture->shared_parked = TRUE;
+            LeaveCriticalSection(&d3d_shared_cs);
+            return TRUE;
+        }
+        if (!(other = d3d_shared_texture_unpark_one(shared, NULL)))
+            break;
+        /* "shared" is there while "texture" is a member. */
+        LeaveCriticalSection(&d3d_shared_cs);
+        wined3d_texture_decref(other->wined3d_texture);
+        EnterCriticalSection(&d3d_shared_cs);
+    }
+    LeaveCriticalSection(&d3d_shared_cs);
+    return FALSE;
+}
+
+/* "device" goes: so do the parked members it has. */
+void d3d_shared_textures_release_device(ID3D11Device5 *device)
+{
+    struct d3d_texture2d *member, *live;
+
+    EnterCriticalSection(&d3d_shared_cs);
+    while ((member = d3d_shared_texture_unpark_one(NULL, device)))
+    {
+        if ((live = d3d_shared_texture_live_member(member->shared, member)))
+            d3d_shared_texture_hand_over(member, live);
+        LeaveCriticalSection(&d3d_shared_cs);
+        wined3d_texture_decref(member->wined3d_texture);
+        EnterCriticalSection(&d3d_shared_cs);
+    }
+    LeaveCriticalSection(&d3d_shared_cs);
+}
+
+static struct d3d_shared_texture *d3d_shared_texture_from_handle(HANDLE handle)
+{
+    struct d3d_shared_texture *shared;
+
+    LIST_FOR_EACH_ENTRY(shared, &d3d_shared_textures, struct d3d_shared_texture, entry)
+    {
+        if (shared->handle && shared->handle == handle)
+            return shared;
+    }
+    return NULL;
+}
+
+HRESULT d3d_shared_texture_open(struct d3d_device *device, HANDLE handle, REFIID iid, void **out)
+{
+    struct d3d_texture2d *member, *texture = NULL;
+    struct d3d_shared_texture *shared;
+    D3D11_TEXTURE2D_DESC desc;
+    BOOL unparked = FALSE;
+    HRESULT hr;
+
+    *out = NULL;
+    EnterCriticalSection(&d3d_shared_cs);
+    if (!(shared = d3d_shared_texture_from_handle(handle)) || !d3d_shared_texture_live_member(shared, NULL))
+    {
+        LeaveCriticalSection(&d3d_shared_cs);
+        WARN("Handle %p is not a shared texture of this process that something refers to.\n", handle);
+        return E_INVALIDARG;
+    }
+    /* An open of the device that has it already is that device's texture. */
+    LIST_FOR_EACH_ENTRY(member, &shared->members, struct d3d_texture2d, shared_entry)
+    {
+        if (member->device == &device->ID3D11Device5_iface && (member->refcount || member->shared_parked))
+        {
+            texture = member;
+            ID3D11Texture2D_AddRef(&texture->ID3D11Texture2D_iface);
+            unparked = texture->shared_parked;
+            texture->shared_parked = FALSE;
+            break;
+        }
+    }
+    member = LIST_ENTRY(list_head(&shared->members), struct d3d_texture2d, shared_entry);
+    desc = member->desc;
+    LeaveCriticalSection(&d3d_shared_cs);
+    /* The reference the parked member's wined3d texture was held by. */
+    if (unparked)
+        wined3d_texture_decref(texture->wined3d_texture);
+
+    if (!texture)
+    {
+        /* The new texture is a shared texture of its own until it joins the one of the handle, if that is
+         * still there. */
+        if (FAILED(hr = d3d_texture2d_create(device, &desc, NULL, FALSE, NULL, &texture)))
+            return hr;
+        EnterCriticalSection(&d3d_shared_cs);
+        if ((shared = d3d_shared_texture_from_handle(handle)) && d3d_shared_texture_live_member(shared, NULL)
+                && texture->shared)
+            d3d_texture2d_join_shared(texture, shared);
+        else
+            shared = NULL;
+        LeaveCriticalSection(&d3d_shared_cs);
+        if (!shared)
+        {
+            ID3D11Texture2D_Release(&texture->ID3D11Texture2D_iface);
+            return E_INVALIDARG;
+        }
+        d3d_texture2d_set_shared_handle(texture, handle);
+    }
+    hr = ID3D11Texture2D_QueryInterface(&texture->ID3D11Texture2D_iface, iid, out);
+    ID3D11Texture2D_Release(&texture->ID3D11Texture2D_iface);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_QueryInterface(IDXGIKeyedMutex *iface, REFIID iid, void **out)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Texture2D_QueryInterface(&texture->ID3D11Texture2D_iface, iid, out);
+}
+
+static ULONG STDMETHODCALLTYPE d3d_keyed_mutex_AddRef(IDXGIKeyedMutex *iface)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Texture2D_AddRef(&texture->ID3D11Texture2D_iface);
+}
+
+static ULONG STDMETHODCALLTYPE d3d_keyed_mutex_Release(IDXGIKeyedMutex *iface)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Texture2D_Release(&texture->ID3D11Texture2D_iface);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_SetPrivateData(IDXGIKeyedMutex *iface,
+        REFGUID guid, UINT data_size, const void *data)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Texture2D_SetPrivateData(&texture->ID3D11Texture2D_iface, guid, data_size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_SetPrivateDataInterface(IDXGIKeyedMutex *iface,
+        REFGUID guid, const IUnknown *object)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Texture2D_SetPrivateDataInterface(&texture->ID3D11Texture2D_iface, guid, object);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_GetPrivateData(IDXGIKeyedMutex *iface,
+        REFGUID guid, UINT *data_size, void *data)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Texture2D_GetPrivateData(&texture->ID3D11Texture2D_iface, guid, data_size, data);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_GetParent(IDXGIKeyedMutex *iface, REFIID iid, void **parent)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+    IDXGIResource *dxgi_resource;
+    HRESULT hr;
+
+    if (FAILED(hr = IUnknown_QueryInterface(texture->dxgi_resource, &IID_IDXGIResource, (void **)&dxgi_resource)))
+        return hr;
+    hr = IDXGIResource_GetParent(dxgi_resource, iid, parent);
+    IDXGIResource_Release(dxgi_resource);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_GetDevice(IDXGIKeyedMutex *iface, REFIID iid, void **device)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+
+    return ID3D11Device5_QueryInterface(texture->device, iid, device);
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_AcquireSync(IDXGIKeyedMutex *iface, UINT64 key, DWORD milliseconds)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+    DWORD start = GetTickCount(), elapsed;
+    struct d3d_shared_texture *shared;
+
+    TRACE("iface %p, key %s, milliseconds %lu.\n", iface, wine_dbgstr_longlong(key), milliseconds);
+
+    EnterCriticalSection(&d3d_shared_cs);
+    if (!(shared = texture->shared))
+    {
+        LeaveCriticalSection(&d3d_shared_cs);
+        return E_FAIL;
+    }
+    if (shared->owner == texture)
+    {
+        LeaveCriticalSection(&d3d_shared_cs);
+        WARN("Texture %p holds the mutex already.\n", texture);
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    while (shared->abandoned || shared->owner || shared->key != key)
+    {
+        if (shared->abandoned)
+        {
+            LeaveCriticalSection(&d3d_shared_cs);
+            return WAIT_ABANDONED;
+        }
+        elapsed = GetTickCount() - start;
+        if (milliseconds != INFINITE && elapsed >= milliseconds)
+        {
+            LeaveCriticalSection(&d3d_shared_cs);
+            return WAIT_TIMEOUT;
+        }
+        SleepConditionVariableCS(&d3d_shared_cv, &d3d_shared_cs,
+                milliseconds == INFINITE ? INFINITE : milliseconds - elapsed);
+        if (texture->shared != shared)
+        {
+            LeaveCriticalSection(&d3d_shared_cs);
+            return E_FAIL;
+        }
+    }
+    shared->owner = texture;
+    d3d_shared_texture_pull(texture);
+    LeaveCriticalSection(&d3d_shared_cs);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_ReleaseSync(IDXGIKeyedMutex *iface, UINT64 key)
+{
+    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
+    struct d3d_shared_texture *shared;
+
+    TRACE("iface %p, key %s.\n", iface, wine_dbgstr_longlong(key));
+
+    EnterCriticalSection(&d3d_shared_cs);
+    if (!(shared = texture->shared) || shared->owner != texture)
+    {
+        LeaveCriticalSection(&d3d_shared_cs);
+        WARN("Texture %p does not hold the mutex.\n", texture);
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    /* What was drawn to it while it was held is in its wined3d texture. */
+    if (d3d_shared_texture_drawn_to(texture))
+        d3d_shared_texture_set_writer(texture);
+    shared->owner = NULL;
+    shared->key = key;
+    WakeAllConditionVariable(&d3d_shared_cv);
+    if (shared->writer == texture)
+        d3d_shared_texture_stage(texture);
+    LeaveCriticalSection(&d3d_shared_cs);
+    return S_OK;
+}
+
+static const struct IDXGIKeyedMutexVtbl d3d_keyed_mutex_vtbl =
+{
+    /* IUnknown methods */
+    d3d_keyed_mutex_QueryInterface,
+    d3d_keyed_mutex_AddRef,
+    d3d_keyed_mutex_Release,
+    /* IDXGIObject methods */
+    d3d_keyed_mutex_SetPrivateData,
+    d3d_keyed_mutex_SetPrivateDataInterface,
+    d3d_keyed_mutex_GetPrivateData,
+    d3d_keyed_mutex_GetParent,
+    /* IDXGIDeviceSubObject methods */
+    d3d_keyed_mutex_GetDevice,
+    /* IDXGIKeyedMutex methods */
+    d3d_keyed_mutex_AcquireSync,
+    d3d_keyed_mutex_ReleaseSync,
+};
+
 static HRESULT STDMETHODCALLTYPE d3d11_texture2d_QueryInterface(ID3D11Texture2D *iface, REFIID riid, void **object)
 {
     struct d3d_texture2d *texture = impl_from_ID3D11Texture2D(iface);
@@ -566,6 +1198,14 @@ static HRESULT STDMETHODCALLTYPE d3d11_texture2d_QueryInterface(ID3D11Texture2D 
             || IsEqualGUID(riid, &IID_ID3D10DeviceChild))
     {
         *object = &texture->ID3D10Texture2D_iface;
+        IUnknown_AddRef((IUnknown *)*object);
+        return S_OK;
+    }
+    /* WINESKIN: see struct d3d_shared_texture */
+    else if (IsEqualGUID(riid, &IID_IDXGIKeyedMutex) && texture->shared
+            && (texture->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+    {
+        *object = &texture->IDXGIKeyedMutex_iface;
         IUnknown_AddRef((IUnknown *)*object);
         return S_OK;
     }
@@ -625,6 +1265,12 @@ static ULONG STDMETHODCALLTYPE d3d11_texture2d_Release(ID3D11Texture2D *iface)
         ID3D11Device5 *device = texture->device;
         if (texture->swapchain)
             wined3d_swapchain_decref(texture->swapchain);
+        /* WINESKIN: see struct d3d_shared_texture */
+        if (texture->shared && !wrapper && d3d_shared_texture_release_member(texture))
+        {
+            ID3D11Device5_Release(device);
+            return refcount;
+        }
         /* Releasing the texture may free the d3d11 object, so do not access it
          * after releasing the texture. */
         wined3d_texture_decref(texture->wined3d_texture);
@@ -808,6 +1454,14 @@ static ULONG STDMETHODCALLTYPE d3d10_texture2d_AddRef(ID3D10Texture2D *iface)
 static void STDMETHODCALLTYPE d3d_texture2d_wined3d_object_released(void *parent)
 {
     struct d3d_texture2d *texture = parent;
+
+    /* WINESKIN: see struct d3d_shared_texture */
+    EnterCriticalSection(&d3d_shared_cs);
+    if (texture->shared)
+        d3d_texture2d_leave_shared(texture);
+    LeaveCriticalSection(&d3d_shared_cs);
+    if (texture->shared_staging)
+        wined3d_texture_decref(texture->shared_staging);
 
     if (texture->dxgi_resource) IUnknown_Release(texture->dxgi_resource);
     free(texture);
@@ -1038,6 +1692,7 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
 
     texture->ID3D11Texture2D_iface.lpVtbl = &d3d11_texture2d_vtbl;
     texture->ID3D10Texture2D_iface.lpVtbl = &d3d10_texture2d_vtbl;
+    texture->IDXGIKeyedMutex_iface.lpVtbl = &d3d_keyed_mutex_vtbl; /* WINESKIN */
     texture->refcount = 1;
     wined3d_mutex_lock();
     texture->desc = *desc;
@@ -1090,6 +1745,22 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
             return hr;
         }
         texture->desc.MipLevels = levels;
+
+        /* WINESKIN: what another device's texture reads this one through (struct d3d_shared_texture). */
+        if (!device->on12 && desc->SampleDesc.Count <= 1 && desc->Usage == D3D11_USAGE_DEFAULT
+                && d3d_texture2d_desc_is_shared(desc))
+        {
+            wined3d_desc.usage = 0;
+            wined3d_desc.bind_flags = 0;
+            wined3d_desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R
+                    | WINED3D_RESOURCE_ACCESS_MAP_W;
+            if (FAILED(wined3d_texture_create(device->wined3d_device, &wined3d_desc, desc->ArraySize, levels,
+                    0, NULL, NULL, &d3d_null_wined3d_parent_ops, &texture->shared_staging)))
+            {
+                WARN("Failed to create a staging texture for shared texture %p.\n", texture);
+                texture->shared_staging = NULL;
+            }
+        }
     }
 
     needs_surface = desc->MipLevels == 1 && desc->ArraySize == 1;
@@ -1110,6 +1781,25 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
     wined3d_mutex_unlock();
 
     ID3D11Device5_AddRef(texture->device = &device->ID3D11Device5_iface);
+
+    /* WINESKIN: see struct d3d_shared_texture */
+    if (texture->shared_staging)
+    {
+        HANDLE handle = NULL;
+
+        EnterCriticalSection(&d3d_shared_cs);
+        if (d3d_texture2d_join_shared(texture, NULL))
+        {
+            handle = texture->shared->handle;
+            if (data)
+                d3d_shared_texture_set_writer(texture);
+        }
+        else
+            WARN("Texture %p is not shared.\n", texture);
+        LeaveCriticalSection(&d3d_shared_cs);
+        if (handle)
+            d3d_texture2d_set_shared_handle(texture, handle);
+    }
 
     TRACE("Created texture %p.\n", texture);
     *out = texture;

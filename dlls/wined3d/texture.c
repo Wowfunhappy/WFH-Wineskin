@@ -308,6 +308,10 @@ BOOL wined3d_texture_load_location(struct wined3d_texture *texture,
             }
 
             wined3d_texture_get_pitch(texture, level_idx, &map.row_pitch, &map.slice_pitch);
+            /* WINESKIN: the fill of a new texture clears "slice_pitch" bytes for each slice; a planar
+             * texture's second plane follows its first. */
+            if (texture->resource.format->attrs & WINED3D_FORMAT_ATTR_PLANAR)
+                map.slice_pitch = range.size;
             if (destination.buffer_object)
                 map.data = wined3d_context_map_bo_address(context, &destination, range.size,
                         WINED3D_MAP_WRITE | WINED3D_MAP_DISCARD);

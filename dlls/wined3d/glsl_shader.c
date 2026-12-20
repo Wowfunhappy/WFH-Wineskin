@@ -9220,6 +9220,7 @@ static struct glsl_nvfp_program *shader_glsl_nvfp_translate(const struct wined3d
      * translated. */
     if (reg_maps->shader_version.major < 4 || args->vp_mode != WINED3D_VP_MODE_SHADER
             || !shader_glsl_use_interface_blocks(gl_info) || args->srgb_correction || args->rt_alpha_swizzle
+            || args->rt_uint_unorm
             || args->alpha_test_func + 1 != WINED3D_CMP_ALWAYS || args->coverage_test
             || reg_maps->sample_mask || reg_maps->stencil_ref)
         return NULL;
@@ -13779,6 +13780,18 @@ static void shader_glsl_generate_color_output(struct wined3d_string_buffer *buff
                 continue;
             }
             dst_data_type = component_type_info[output->component_type].data_type;
+            /* WINESKIN: see ps_compile_args.rt_uint_unorm */
+            if (dst_data_type == WINED3D_DATA_UINT && output->semantic_idx < WINED3D_MAX_RENDER_TARGETS
+                    && (args->rt_uint_unorm >> (output->semantic_idx * 2)) & 3)
+            {
+                static const char *const maxima[] = {"", "255.0", "65535.0", "vec4(1023.0, 1023.0, 1023.0, 3.0)"};
+
+                string_buffer_sprintf(src, "ps_out[%u]", output->semantic_idx);
+                shader_glsl_sprintf_cast(assignment, src->buffer, dst_data_type, WINED3D_DATA_FLOAT, 4);
+                shader_addline(buffer, "color_out%u = vec4(%s) / %s;\n", output->semantic_idx, assignment->buffer,
+                        maxima[(args->rt_uint_unorm >> (output->semantic_idx * 2)) & 3]);
+                continue;
+            }
             shader_addline(buffer, "color_out%u = ", output->semantic_idx);
             string_buffer_sprintf(src, "ps_out[%u]", output->semantic_idx);
             shader_glsl_sprintf_cast(assignment, src->buffer, dst_data_type, WINED3D_DATA_FLOAT, 4);
@@ -14189,6 +14202,12 @@ static GLuint shader_glsl_generate_fragment_shader(const struct wined3d_context_
                     else
                         shader_addline(buffer, "layout(location = %u) ", output->semantic_idx);
                 }
+                /* WINESKIN: see ps_compile_args.rt_uint_unorm */
+                if (component_type_info[output->component_type].data_type == WINED3D_DATA_UINT
+                        && output->semantic_idx < WINED3D_MAX_RENDER_TARGETS
+                        && (args->rt_uint_unorm >> (output->semantic_idx * 2)) & 3)
+                    shader_addline(buffer, "out vec4 color_out%u;\n", output->semantic_idx);
+                else
                 shader_addline(buffer, "out %s4 color_out%u;\n",
                         component_type_info[output->component_type].glsl_vector_type, output->semantic_idx);
             }

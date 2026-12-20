@@ -1499,6 +1499,9 @@ static void wined3d_cs_exec_set_rendertarget_views(struct wined3d_cs *cs, const 
             /* WINESKIN: see wined3d_rendertarget_view_alpha_swizzle(). */
             device_invalidate_state(device, STATE_BLEND);
         }
+        /* WINESKIN: see wined3d_rendertarget_view.uint_unorm */
+        if ((prev ? prev->uint_unorm : 0) != (view ? view->uint_unorm : 0))
+            device_invalidate_state(device, STATE_SHADER(WINED3D_SHADER_TYPE_PIXEL));
 
         if (!(device->adapter->d3d_info.wined3d_creation_flags & WINED3D_SRGB_READ_WRITE_CONTROL)
                 || cs->state.extra_ps_args.srgb_write)

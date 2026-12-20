@@ -4237,6 +4237,22 @@ bool wined3d_state_depth_bias_gs(const struct wined3d_state *state, const struct
             && wined3d_state_clamps_depth_bias(state, d3d_info);
 }
 
+/* WINESKIN: whether a pixel shader has an unsigned integer output for render target "idx". */
+static bool wined3d_shader_writes_uint_target(const struct wined3d_shader *shader, unsigned int idx)
+{
+    const struct wined3d_shader_signature *signature = &shader->output_signature;
+    unsigned int i;
+
+    for (i = 0; i < signature->element_count; ++i)
+    {
+        const struct wined3d_shader_signature_element *e = &signature->elements[i];
+
+        if (e->register_idx != ~0u && e->semantic_idx == idx && e->component_type == WINED3D_TYPE_UINT)
+            return true;
+    }
+    return false;
+}
+
 void find_ps_compile_args(const struct wined3d_state *state, const struct wined3d_shader *shader,
         BOOL position_transformed, struct ps_compile_args *args, const struct wined3d_context *context)
 {
@@ -4445,6 +4461,9 @@ void find_ps_compile_args(const struct wined3d_state *state, const struct wined3
         struct wined3d_rendertarget_view *rtv = state->fb.render_targets[i];
         if (rtv && rtv->format->id == WINED3DFMT_A8_UNORM && !is_identity_fixup(rtv->format->color_fixup))
             args->rt_alpha_swizzle |= 1u << i;
+        /* WINESKIN: see wined3d_rendertarget_view.uint_unorm */
+        if (rtv && rtv->uint_unorm && shader && wined3d_shader_writes_uint_target(shader, i))
+            args->rt_uint_unorm |= rtv->uint_unorm << (i * 2);
     }
 
     args->dual_source_blend = state->blend_state && state->blend_state->dual_source;

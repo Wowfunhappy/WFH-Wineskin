@@ -691,6 +691,11 @@ struct wined3d_gl_view
      * is a texture of its own, "name", kept in step with the texture
      * (view_copy_gl.c). */
     struct wined3d_gl_view_copy *copy;
+
+    /* WINESKIN: "name" is the texture of a plane of a planar texture
+     * (wined3d_texture_gl_get_plane()), which the texture owns: a view in a
+     * plane's stored format is that texture. */
+    bool plane_texture;
 };
 
 /* WINESKIN */
@@ -756,6 +761,8 @@ bool wined3d_gl_view_needs_copy(const struct wined3d_gl_info *gl_info, const str
         const struct wined3d_view_desc *desc, const struct wined3d_format *view_format, GLenum view_target);
 void wined3d_gl_view_create_copy(struct wined3d_gl_view *view, struct wined3d_texture_gl *texture_gl,
         const struct wined3d_view_desc *desc, const struct wined3d_format *view_format, GLenum view_target);
+void wined3d_gl_view_create_plane_copy(struct wined3d_gl_view *view, struct wined3d_texture_gl *texture_gl,
+        unsigned int plane_idx, const struct wined3d_format *view_format);
 void wined3d_gl_view_destroy_copy(const struct wined3d_gl_view *view);
 void wined3d_gl_view_load_copy(const struct wined3d_gl_view *view, struct wined3d_context_gl *context_gl);
 bool wined3d_gl_view_copy_holds_stencil(const struct wined3d_gl_view *view);
@@ -1465,6 +1472,11 @@ struct wined3d_texture_gl
     struct wined3d_texture t;
 
     struct gl_texture texture_rgb, texture_srgb;
+    /* WINESKIN: OpenGL 4.1 has no planar formats: a texture of a planar format (NV12) is a texture for
+     * each plane, in the plane's unsigned normalised format (R8 and RG8) and size. "texture_rgb" is the
+     * first plane, "uv_name" the second; WINED3D_LOCATION_TEXTURE_RGB is the two together. See
+     * wined3d_texture_gl_get_plane(). */
+    GLuint uv_name;
 
     GLenum target;
 
@@ -1502,6 +1514,18 @@ static inline GLenum wined3d_texture_gl_get_sub_resource_target(const struct win
         return cube_targets[sub_resource_idx / texture_gl->t.level_count];
     return texture_gl->target;
 }
+
+/* WINESKIN: a plane of a planar texture: its OpenGL texture (GL_TEXTURE_2D, one level), the format it is
+ * stored in and its size. */
+struct wined3d_gl_plane
+{
+    GLuint name;
+    const struct wined3d_format *format;
+    unsigned int width, height;
+};
+
+void wined3d_texture_gl_get_plane(const struct wined3d_texture_gl *texture_gl, unsigned int plane_idx,
+        struct wined3d_gl_plane *plane);
 
 static inline GLuint wined3d_texture_gl_get_texture_name(const struct wined3d_texture_gl *texture_gl,
         const struct wined3d_context *context, bool srgb)

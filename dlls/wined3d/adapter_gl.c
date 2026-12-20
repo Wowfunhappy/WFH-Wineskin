@@ -4754,7 +4754,9 @@ static void wined3d_view_gl_destroy_object(void *object)
     {
         context = context_acquire(device, NULL, 0);
         gl_info = wined3d_context_gl(context)->gl_info;
-        if (ctx->gl_view->name)
+        /* WINESKIN: a plane's texture is its planar texture's (struct wined3d_gl_view). */
+        if (ctx->gl_view->name && !ctx->gl_view->plane_texture)
+        // if (ctx->gl_view->name)
         {
             bool kept = false;
 

@@ -158,7 +158,11 @@ static const struct wined3d_format *validate_resource_view(const struct wined3d_
 
         if (resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR)
         {
-            if (!find_format_plane_idx(resource->format, format, &plane_idx))
+            /* WINESKIN: a plane is viewed as unsigned normalised or unsigned integer numbers. */
+            if (!find_format_plane_idx(resource->format, format, &plane_idx)
+                    || !(format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED)
+                    || !(format->attrs & (WINED3D_FORMAT_ATTR_NORMALISED | WINED3D_FORMAT_ATTR_INTEGER)))
+            // if (!find_format_plane_idx(resource->format, format, &plane_idx))
             {
                 WARN("Invalid view format %s for planar format %s.\n",
                         debug_d3dformat(format->id), debug_d3dformat(resource->format->id));
@@ -187,6 +191,66 @@ static const struct wined3d_format *validate_resource_view(const struct wined3d_
     }
 
     return format;
+}
+
+/* WINESKIN: see wined3d_rendertarget_view.uint_unorm; "storage" is the format of the texture the view
+ * draws to. */
+static unsigned int rendertarget_view_gl_uint_unorm(const struct wined3d_format *storage,
+        const struct wined3d_format *view_format)
+{
+    struct wined3d_gl_texel_format stored, viewed;
+    unsigned int i, size;
+
+    wined3d_gl_texel_format_from_format(&stored, storage);
+    wined3d_gl_texel_format_from_format(&viewed, view_format);
+    if (stored.type != WINED3D_GL_TEXEL_UNORM || viewed.type != WINED3D_GL_TEXEL_UINT
+            || memcmp(stored.bits, viewed.bits, sizeof(stored.bits)))
+        return 0;
+    if (viewed.bits[0] == 10 && viewed.bits[1] == 10 && viewed.bits[2] == 10 && viewed.bits[3] == 2)
+        return WINED3D_RT_UINT_UNORM_10_10_10_2;
+    size = viewed.bits[0];
+    for (i = 1; i < 4; ++i)
+    {
+        if (viewed.bits[i] && viewed.bits[i] != size)
+            size = 0;
+    }
+    if (size == 8)
+        return WINED3D_RT_UINT_UNORM_8;
+    if (size == 16)
+        return WINED3D_RT_UINT_UNORM_16;
+    FIXME("A %s render target view draws integers to a texture stored as %s.\n",
+            debug_d3dformat(view_format->id), debug_d3dformat(storage->id));
+    return 0;
+}
+
+/* WINESKIN: a view of a plane of a planar texture (struct wined3d_texture_gl). A view in the format the
+ * plane is stored in is the plane's texture; a shader resource view of another kind of number is a texture
+ * of its own (view_copy_gl.c). A render target view of another kind of number is the plane's texture too,
+ * and "uint_unorm" gets how pixel shaders write to it (wined3d_rendertarget_view.uint_unorm). Called from
+ * the command stream thread. */
+static void create_plane_view(struct wined3d_gl_view *view, struct wined3d_texture_gl *texture_gl,
+        const struct wined3d_format *view_format, bool shader_resource, unsigned int *uint_unorm)
+{
+    struct wined3d_context_gl *context_gl;
+    struct wined3d_gl_plane plane;
+    unsigned int plane_idx = 0;
+
+    find_format_plane_idx(texture_gl->t.resource.format, view_format, &plane_idx);
+    context_gl = wined3d_context_gl(context_acquire(texture_gl->t.resource.device, NULL, 0));
+    wined3d_texture_gl_prepare_texture(texture_gl, context_gl, false);
+    wined3d_texture_gl_get_plane(texture_gl, plane_idx, &plane);
+    if (view_format->id != plane.format->id && shader_resource)
+    {
+        context_release(&context_gl->c);
+        wined3d_gl_view_create_plane_copy(view, texture_gl, plane_idx, view_format);
+        return;
+    }
+    if (view_format->id != plane.format->id)
+        *uint_unorm = rendertarget_view_gl_uint_unorm(plane.format, view_format);
+    view->target = GL_TEXTURE_2D;
+    view->name = plane.name;
+    view->plane_texture = true;
+    context_release(&context_gl->c);
 }
 
 /* WINESKIN: "layers_from_desc": whoever uses the view takes its layers from its description when it has no
@@ -822,6 +886,20 @@ static void wined3d_render_target_view_gl_cs_init(void *object)
 
         wined3d_texture_gl_follow_view_format(texture_gl, view_gl->v.format); /* WINESKIN */
 
+        if (resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR) /* WINESKIN */
+        {
+            create_plane_view(&view_gl->gl_view, texture_gl, view_gl->v.format, false, &view_gl->v.uint_unorm);
+            return;
+        }
+        /* WINESKIN: see wined3d_rendertarget_view.uint_unorm */
+        if (resource->format->id != view_gl->v.format->id
+                && !wined3d_adapter_gl(resource->device->adapter)->gl_info.supported[ARB_TEXTURE_VIEW]
+                && (view_gl->v.format->attrs & WINED3D_FORMAT_ATTR_INTEGER)
+                && (view_gl->v.format->attrs & WINED3D_FORMAT_ATTR_UNSIGNED)
+                && !(resource->format->attrs & (WINED3D_FORMAT_ATTR_INTEGER | WINED3D_FORMAT_ATTR_FLOAT))
+                && !resource->format->depth_size && !resource->format->stencil_size)
+            view_gl->v.uint_unorm = rendertarget_view_gl_uint_unorm(resource->format, view_gl->v.format);
+
         if (resource->type == WINED3D_RTYPE_TEXTURE_3D)
             depth_or_layer_count = wined3d_texture_get_level_depth(&texture_gl->t, desc->u.texture.level_idx);
         else
@@ -892,6 +970,18 @@ static HRESULT wined3d_rendertarget_view_init(struct wined3d_rendertarget_view *
         view->layer_count = desc->u.texture.layer_count;
         view->width = wined3d_texture_get_level_width(texture, desc->u.texture.level_idx);
         view->height = wined3d_texture_get_level_height(texture, desc->u.texture.level_idx);
+        /* WINESKIN: a view of the second plane of a planar texture has that plane's size. */
+        if (resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR)
+        {
+            unsigned int plane_idx = 0;
+
+            find_format_plane_idx(resource->format, view->format, &plane_idx);
+            if (plane_idx)
+            {
+                view->width /= resource->format->uv_width;
+                view->height /= resource->format->uv_height;
+            }
+        }
     }
 
     wined3d_resource_incref(view->resource = resource);
@@ -1324,6 +1414,11 @@ static void wined3d_shader_resource_view_gl_cs_init(void *object)
         view_class = wined3d_format_gl(view_format)->view_class;
         view_target = get_texture_view_target(gl_info, desc, texture_gl);
 
+        if (resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR) /* WINESKIN */
+        {
+            create_plane_view(&view_gl->gl_view, texture_gl, view_format, true, NULL);
+        }
+        else
         if (resource->format->id == view_format->id && texture_gl->target == view_target
                 && !desc->u.texture.level_idx && desc->u.texture.level_count == texture_gl->t.level_count
                 && !desc->u.texture.layer_idx && desc->u.texture.layer_count == texture_gl->t.layer_count

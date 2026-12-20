@@ -1319,6 +1319,12 @@ static const struct wined3d_format_texture_info format_texture_info[] =
             GL_ALPHA,                   GL_UNSIGNED_BYTE,                 0,
             WINED3D_FORMAT_CAP_FILTERING,
             WINED3D_GL_LEGACY_CONTEXT,  NULL},
+    /* WINESKIN: the first plane of a planar texture; see init_format_plane_info_gl(). */
+    {WINED3DFMT_NV12_PLANAR,            GL_R8,                            GL_R8,                                  0,
+            GL_RED,                     GL_UNSIGNED_BYTE,                 0,
+            WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING | WINED3D_FORMAT_CAP_FILTERING
+            | WINED3D_FORMAT_CAP_RENDERTARGET,
+            ARB_TEXTURE_RG,             NULL},
     {WINED3DFMT_DXT1,                   GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT, 0,
             GL_RGBA,                    GL_UNSIGNED_BYTE,                 0,
             WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING | WINED3D_FORMAT_CAP_FILTERING
@@ -2189,6 +2195,29 @@ static void init_format_plane_info(struct wined3d_adapter *adapter)
         format->plane_formats[1] = get_format_internal(adapter, format_plane_info[i].plane_formats[1]);
         format->uv_width = format_plane_info[i].uv_width;
         format->uv_height = format_plane_info[i].uv_height;
+    }
+}
+
+/* WINESKIN: OpenGL has a planar texture as a 2D texture for each plane (struct wined3d_texture_gl in
+ * wined3d_gl.h): the format's own entry in format_texture_info is its first plane's, and it is offered
+ * for 2D textures, with what both planes' stored formats can do. */
+static void init_format_plane_info_gl(struct wined3d_adapter *adapter)
+{
+    static const unsigned int plane_caps = WINED3D_FORMAT_CAP_TEXTURE | WINED3D_FORMAT_CAP_FILTERING
+            | WINED3D_FORMAT_CAP_RENDERTARGET | WINED3D_FORMAT_CAP_POSTPIXELSHADER_BLENDING
+            | WINED3D_FORMAT_CAP_FBO_ATTACHABLE | WINED3D_FORMAT_CAP_BLIT;
+    unsigned int i, type;
+
+    for (i = 0; i < ARRAY_SIZE(format_plane_info); ++i)
+    {
+        struct wined3d_format *format = get_format_internal(adapter, format_plane_info[i].id);
+        unsigned int caps = format->caps[WINED3D_GL_RES_TYPE_TEX_2D] & plane_caps;
+
+        /* The second plane of the formats in format_plane_info is stored as R8G8_UNORM. */
+        caps &= get_format_internal(adapter, WINED3DFMT_R8G8_UNORM)->caps[WINED3D_GL_RES_TYPE_TEX_2D]
+                | WINED3D_FORMAT_CAP_BLIT;
+        for (type = 0; type < ARRAY_SIZE(format->caps); ++type)
+            format->caps[type] = type == WINED3D_GL_RES_TYPE_TEX_2D ? caps : 0;
     }
 }
 
@@ -4390,6 +4419,7 @@ BOOL wined3d_adapter_gl_init_format_info(struct wined3d_adapter *adapter, struct
     /* WINESKIN: see init_typeless_formats(). */
     if (!init_typeless_formats(adapter, !gl_info->supported[ARB_TEXTURE_VIEW])) goto fail;
     // if (!init_typeless_formats(adapter)) goto fail;
+    init_format_plane_info_gl(adapter); /* WINESKIN */
     dump_format_caps(adapter); /* WINESKIN */
 
     return TRUE;

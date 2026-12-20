@@ -1719,7 +1719,11 @@ struct ps_compile_args
     /* WINESKIN: the sampler map entries sampled with a minimum or maximum filter that the shader computes
      * (wined3d_shader_get_minmax_mask()). */
     uint32_t minmax_mask;
-    uint32_t minmax_padding;
+    /* WINESKIN: two bits for each render target: its view writes unsigned integers into a texture that
+     * stores unsigned normalised numbers (wined3d_rendertarget_view.uint_unorm), and the shader writes
+     * its output to it as value / the channel's maximum. */
+    uint16_t rt_uint_unorm;
+    uint16_t minmax_padding;
     /* WINESKIN: the texture views the NVIDIA fast path gives a linear shadow, which the shader's
      * translation needs (wined3d_context_gl.ps_nvfp_shadow_mask). At an offset of 128 bytes, so that the
      * structure has no padding: variants are compared whole (memcmp()). */
@@ -4504,8 +4508,19 @@ struct wined3d_rendertarget_view
     unsigned int width;
     unsigned int height;
 
+    /* WINESKIN: the view's format has unsigned integers and what it draws to stores unsigned normalised
+     * numbers of the same sizes (an integer view of a typeless texture or of a plane of a planar one, on
+     * OpenGL without texture views): WINED3D_RT_UINT_UNORM_*, by the channels' sizes; 0 otherwise. A
+     * pixel shader's output to it is converted (ps_compile_args.rt_uint_unorm). Set by the command
+     * stream thread when it initialises the view. */
+    unsigned int uint_unorm;
+
     struct wined3d_view_desc desc;
 };
+
+#define WINED3D_RT_UINT_UNORM_8         1u
+#define WINED3D_RT_UINT_UNORM_16        2u
+#define WINED3D_RT_UINT_UNORM_10_10_10_2 3u
 
 void wined3d_rendertarget_view_cleanup(struct wined3d_rendertarget_view *view);
 void wined3d_rendertarget_view_get_drawable_size(const struct wined3d_rendertarget_view *view,

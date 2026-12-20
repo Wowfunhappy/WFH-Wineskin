@@ -383,11 +383,40 @@ static HRESULT STDMETHODCALLTYPE dxgi_resource_GetDevice(IDXGIResource1 *iface, 
 }
 
 /* IDXGIResource methods */
+/* WINESKIN: Direct3D 11 leaves the handle of a texture shared between devices in the resource's private
+ * data (struct d3d_shared_texture in dlls/d3d11/texture.c). */
+static const GUID wineskin_shared_handle_guid = {0x8d2a2c5e, 0x2a0f, 0x4c0c, {0x9a, 0x51, 0x3f, 0x4e, 0x6b, 0x1d, 0x77, 0x21}};
+
 static HRESULT STDMETHODCALLTYPE dxgi_resource_GetSharedHandle(IDXGIResource1 *iface, HANDLE *shared_handle)
 {
-    FIXME("iface %p, shared_handle %p stub!\n", iface, shared_handle);
+    struct dxgi_resource *resource = impl_from_IDXGIResource1(iface);
+    struct wined3d_resource_desc desc;
+    UINT size = sizeof(HANDLE);
+    HANDLE handle = NULL;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, shared_handle %p.\n", iface, shared_handle);
+
+    if (!shared_handle)
+        return E_INVALIDARG;
+
+    wined3d_resource_get_desc(resource->wined3d_resource, &desc);
+    /* A resource shared by an NT handle has none of this kind. */
+    if (desc.usage & WINED3DUSAGE_SHARED_NT_HANDLE)
+        return E_INVALIDARG;
+    if (SUCCEEDED(dxgi_get_private_data(&resource->private_store, &wineskin_shared_handle_guid, &size, &handle))
+            && size == sizeof(handle) && handle)
+    {
+        *shared_handle = handle;
+        return S_OK;
+    }
+    if (desc.usage & WINED3DUSAGE_SHARED)
+    {
+        FIXME("Resource %p is shared, but is not a 2D texture of Direct3D 11.\n", resource);
+        return E_NOTIMPL;
+    }
+    /* A resource that is not shared has no handle. */
+    *shared_handle = NULL;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_resource_GetUsage(IDXGIResource1 *iface, DXGI_USAGE *usage)
@@ -478,6 +507,20 @@ static HRESULT STDMETHODCALLTYPE dxgi_resource_CreateSubresourceSurface(IDXGIRes
 static HRESULT STDMETHODCALLTYPE dxgi_resource_CreateSharedHandle(IDXGIResource1 *iface,
         const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle)
 {
+    struct dxgi_resource *resource = impl_from_IDXGIResource1(iface);
+    struct wined3d_resource_desc desc;
+
+    /* WINESKIN: only a resource made to be shared by an NT handle has one. */
+    wined3d_resource_get_desc(resource->wined3d_resource, &desc);
+    if (!(desc.usage & WINED3DUSAGE_SHARED_NT_HANDLE))
+    {
+        TRACE("iface %p, attributes %p, access %#lx, name %s, handle %p.\n", iface, attributes,
+                access, wine_dbgstr_w(name), handle);
+        if (handle)
+            *handle = NULL;
+        return E_INVALIDARG;
+    }
+
     FIXME("iface %p, attributes %p, access %#lx, name %s, handle %p stub!\n", iface, attributes,
             access, wine_dbgstr_w(name), handle);
 

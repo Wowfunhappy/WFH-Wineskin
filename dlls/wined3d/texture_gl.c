@@ -79,6 +79,10 @@ bool wined3d_rendertarget_view_is_full_clear(const struct wined3d_rendertarget_v
     unsigned int height = rtv->height;
     unsigned int width = rtv->width;
 
+    /* WINESKIN: a view of a planar texture is one of its planes. */
+    if (rtv->resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR)
+        return false;
+
     /* partial draw rect */
     if (draw_rect->left || draw_rect->top || draw_rect->right < width || draw_rect->bottom < height)
         return false;
@@ -111,9 +115,21 @@ static int clear_channel_value(float value, unsigned int bits, bool is_unsigned)
 /* WINESKIN: whether a render target's channels hold another kind of number than the view writes: an
  * integer view of a typeless texture stored as a normalised or float format (init_typeless_formats(),
  * wined3d_texture_gl_follow_view_format()). */
+static const struct wined3d_format *wined3d_plane_storage_format(const struct wined3d_adapter *adapter,
+        const struct wined3d_format *plane_format);
+
+/* WINESKIN: the format of the texture a render target view draws to: the texture's, or the stored format of
+ * the plane it views (struct wined3d_texture_gl). */
+static const struct wined3d_format *rendertarget_view_storage_format(const struct wined3d_rendertarget_view *rtv)
+{
+    if (rtv->resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR)
+        return wined3d_plane_storage_format(rtv->resource->device->adapter, rtv->format);
+    return rtv->resource->format;
+}
+
 static bool clear_target_reinterprets(const struct wined3d_rendertarget_view *rtv)
 {
-    return (rtv->format->attrs ^ rtv->resource->format->attrs) & WINED3D_FORMAT_ATTR_INTEGER;
+    return (rtv->format->attrs ^ rendertarget_view_storage_format(rtv)->attrs) & WINED3D_FORMAT_ATTR_INTEGER;
 }
 
 static bool clear_targets_have_integer(unsigned int rt_count, const struct wined3d_fb_state *fb)
@@ -221,7 +237,7 @@ static void clear_targets_per_buffer(const struct wined3d_gl_info *gl_info, unsi
             struct wined3d_gl_texel_format storage;
             uint32_t bits[4];
 
-            wined3d_gl_texel_format_from_format(&storage, rtv->resource->format);
+            wined3d_gl_texel_format_from_format(&storage, rendertarget_view_storage_format(rtv));
             for (c = 0; c < 4; ++c)
                 bits[c] = clear_channel_bits(colour_f[c], sizes[c], format);
             clear_buffer_bits(gl_info, i, &storage, bits);
@@ -1397,6 +1413,10 @@ static void fbo_blitter_clear(struct wined3d_blitter *blitter, struct wined3d_de
                 clear_rects, draw_rect, flags, colour, depth, stencil);
 }
 
+static void wined3d_texture_gl_blit_planes(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture_gl *src_texture_gl, const RECT *src_rect,
+        struct wined3d_texture_gl *dst_texture_gl, const RECT *dst_rect); /* WINESKIN */
+
 static DWORD fbo_blitter_blit(struct wined3d_blitter *blitter, enum wined3d_blit_op op,
         struct wined3d_context *context, struct wined3d_texture *src_texture, unsigned int src_sub_resource_idx,
         DWORD src_location, const RECT *src_rect, struct wined3d_texture *dst_texture,
@@ -1421,6 +1441,37 @@ static DWORD fbo_blitter_blit(struct wined3d_blitter *blitter, enum wined3d_blit
     dst_resource = &dst_texture->resource;
 
     device = dst_resource->device;
+
+    /* WINESKIN: see struct wined3d_texture_gl. A copy into a planar texture that is not on the GPU is the
+     * CPU blitter's. */
+    if ((src_resource->format->attrs | dst_resource->format->attrs) & WINED3D_FORMAT_ATTR_PLANAR)
+    {
+        if (src_resource->format->id == dst_resource->format->id && dst_location == WINED3D_LOCATION_TEXTURE_RGB
+                && (src_resource->access & WINED3D_RESOURCE_ACCESS_GPU)
+                && src_rect->right - src_rect->left == dst_rect->right - dst_rect->left
+                && src_rect->bottom - src_rect->top == dst_rect->bottom - dst_rect->top)
+        {
+            TRACE("Planar blit.\n");
+            wined3d_texture_load_location(src_texture, src_sub_resource_idx, context, WINED3D_LOCATION_TEXTURE_RGB);
+            if (wined3d_texture_is_full_rect(dst_texture, 0, dst_rect))
+                wined3d_texture_prepare_location(dst_texture, dst_sub_resource_idx, context, WINED3D_LOCATION_TEXTURE_RGB);
+            else
+                wined3d_texture_load_location(dst_texture, dst_sub_resource_idx, context, WINED3D_LOCATION_TEXTURE_RGB);
+            wined3d_texture_gl_blit_planes(context_gl, wined3d_texture_gl(src_texture), src_rect,
+                    wined3d_texture_gl(dst_texture), dst_rect);
+            return dst_location;
+        }
+        for (next = blitter->next; next && next->next; next = next->next)
+            ;
+        if (!next)
+        {
+            ERR("No blitter to handle blit op %#x.\n", op);
+            return dst_location;
+        }
+        return next->ops->blitter_blit(next, op, context, src_texture, src_sub_resource_idx, src_location,
+                src_rect, dst_texture, dst_sub_resource_idx, dst_location, dst_rect, colour_key, filter,
+                resolve_format);
+    }
 
     if (blit_op == WINED3D_BLIT_OP_RAW_BLIT && dst_resource->format->id == src_resource->format->id)
     {
@@ -2111,6 +2162,218 @@ static bool wined3d_texture_gl_download_exchange(struct wined3d_context_gl *cont
     return true;
 }
 
+/* WINESKIN: the format a plane of a planar texture is stored in: the unsigned normalised format of the
+ * plane format's family, which is what a video's planes are sampled and filtered as. A view of a plane
+ * as unsigned integers is a texture of its own (view_copy_gl.c). */
+static const struct wined3d_format *wined3d_plane_storage_format(const struct wined3d_adapter *adapter,
+        const struct wined3d_format *plane_format)
+{
+    switch (plane_format->typeless_id)
+    {
+        case WINED3DFMT_R8_TYPELESS:
+            return wined3d_get_format(adapter, WINED3DFMT_R8_UNORM, 0);
+        case WINED3DFMT_R8G8_TYPELESS:
+            return wined3d_get_format(adapter, WINED3DFMT_R8G8_UNORM, 0);
+        case WINED3DFMT_R16_TYPELESS:
+            return wined3d_get_format(adapter, WINED3DFMT_R16_UNORM, 0);
+        case WINED3DFMT_R16G16_TYPELESS:
+            return wined3d_get_format(adapter, WINED3DFMT_R16G16_UNORM, 0);
+        default:
+            FIXME("Unhandled plane format %s.\n", debug_d3dformat(plane_format->id));
+            return plane_format;
+    }
+}
+
+/* WINESKIN: see struct wined3d_texture_gl. The plane's texture has a name once the texture is prepared
+ * (wined3d_texture_gl_prepare_texture()). */
+void wined3d_texture_gl_get_plane(const struct wined3d_texture_gl *texture_gl, unsigned int plane_idx,
+        struct wined3d_gl_plane *plane)
+{
+    const struct wined3d_format *format = texture_gl->t.resource.format;
+
+    plane->format = wined3d_plane_storage_format(texture_gl->t.resource.device->adapter,
+            format->plane_formats[plane_idx]);
+    if (plane_idx)
+    {
+        plane->name = texture_gl->uv_name;
+        plane->width = texture_gl->t.resource.width / format->uv_width;
+        plane->height = texture_gl->t.resource.height / format->uv_height;
+    }
+    else
+    {
+        plane->name = texture_gl->texture_rgb.name;
+        plane->width = texture_gl->t.resource.width;
+        plane->height = texture_gl->t.resource.height;
+    }
+}
+
+/* WINESKIN: gives a planar texture its second plane's texture; the first is the texture's own. The
+ * texture's own is left bound, as it was. */
+static void wined3d_texture_gl_prepare_uv_plane(struct wined3d_texture_gl *texture_gl,
+        struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_format_gl *format_gl;
+    struct wined3d_gl_plane plane;
+
+    if (texture_gl->uv_name)
+        return;
+    texture_gl->uv_name = wined3d_context_gl_gen_texture(context_gl);
+    wined3d_texture_gl_get_plane(texture_gl, 1, &plane);
+    format_gl = wined3d_format_gl(plane.format);
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, plane.name);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, format_gl->internal, plane.width, plane.height, 0,
+            format_gl->format, format_gl->type, NULL);
+    checkGLcall("allocate the second plane");
+    TRACE("Texture %p has texture %u (%s, %ux%u) for its second plane.\n", texture_gl, plane.name,
+            debug_d3dformat(plane.format->id), plane.width, plane.height);
+    wined3d_context_gl_bind_texture(context_gl, texture_gl->target, texture_gl->texture_rgb.name);
+}
+
+/* WINESKIN: an upload to a planar texture. The data holds the first plane's rows, and "src_slice_pitch"
+ * bytes on the second plane's, of the same pitch for the formats there are (see format_plane_info in
+ * utils.c); "src_box" and the destination are in texels of the first plane and even. */
+static void wined3d_texture_gl_upload_planes(struct wined3d_context_gl *context_gl,
+        const struct wined3d_const_bo_address *src_bo_addr, const struct wined3d_box *src_box,
+        unsigned int src_row_pitch, unsigned int src_slice_pitch, struct wined3d_texture_gl *texture_gl,
+        unsigned int dst_x, unsigned int dst_y)
+{
+    const struct wined3d_format *format = texture_gl->t.resource.format;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int i, x, y, w, h, row_pitch;
+    struct wined3d_gl_plane plane;
+    const uint8_t *addr, *offset;
+    GLuint unpack_buffer = 0;
+
+    wined3d_texture_gl_bind_and_dirtify(texture_gl, context_gl, false);
+
+    addr = src_bo_addr->addr;
+    if (src_bo_addr->buffer_object)
+    {
+        unpack_buffer = wined3d_bo_gl(src_bo_addr->buffer_object)->id;
+        addr += src_bo_addr->buffer_object->buffer_offset;
+    }
+
+    for (i = 0; i < 2; ++i)
+    {
+        wined3d_texture_gl_get_plane(texture_gl, i, &plane);
+        if (i)
+        {
+            row_pitch = src_row_pitch * 2 / format->uv_width;
+            offset = addr + src_slice_pitch + (src_box->top / format->uv_height) * row_pitch
+                    + (src_box->left / format->uv_width) * plane.format->byte_count;
+            x = dst_x / format->uv_width;
+            y = dst_y / format->uv_height;
+            w = (src_box->right - src_box->left) / format->uv_width;
+            h = (src_box->bottom - src_box->top) / format->uv_height;
+        }
+        else
+        {
+            row_pitch = src_row_pitch;
+            offset = addr + src_box->top * row_pitch + src_box->left * plane.format->byte_count;
+            x = dst_x;
+            y = dst_y;
+            w = src_box->right - src_box->left;
+            h = src_box->bottom - src_box->top;
+        }
+        if (!w || !h)
+            continue;
+
+        wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, plane.name);
+        /* An upload from client memory goes through a pixel buffer: see wined3d_texture_gl_upload_texels(). */
+        if (unpack_buffer)
+            GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buffer));
+        else if (gl_info->supported[ARB_PIXEL_BUFFER_OBJECT] && wined3d_texture_gl_stage_upload(context_gl,
+                plane.format, row_pitch, 0, w, h, 1, offset))
+            offset = NULL;
+        else
+            GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
+        wined3d_texture_gl_upload_bo(plane.format, GL_TEXTURE_2D, 0, row_pitch, 0, x, y, 0, w, h, 1,
+                offset, false, &texture_gl->t, gl_info);
+    }
+
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
+    if (src_bo_addr->buffer_object)
+        wined3d_context_gl_reference_bo(context_gl, wined3d_bo_gl(src_bo_addr->buffer_object));
+    wined3d_context_gl_bind_texture(context_gl, texture_gl->target, texture_gl->texture_rgb.name);
+    checkGLcall("upload planes");
+}
+
+/* WINESKIN: a download of a planar texture, in the layout wined3d_texture_gl_upload_planes() reads. The
+ * planes are read from a framebuffer, which doesn't wait for the GPU when the data goes to a buffer
+ * object (see wined3d_texture_gl_download_data()). */
+static void wined3d_texture_gl_download_planes(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture_gl *texture_gl, const struct wined3d_bo_address *dst_bo_addr,
+        unsigned int dst_row_pitch, unsigned int dst_slice_pitch)
+{
+    const struct wined3d_format *format = texture_gl->t.resource.format;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_bo *dst_bo = dst_bo_addr->buffer_object;
+    uint8_t *addr = dst_bo_addr->addr, *offset;
+    const struct wined3d_format_gl *format_gl;
+    struct wined3d_gl_copy_image image;
+    struct wined3d_gl_plane plane;
+    unsigned int i, row_pitch;
+
+    if (dst_bo)
+        addr += dst_bo->buffer_offset;
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_PACK_BUFFER, dst_bo ? wined3d_bo_gl(dst_bo)->id : 0));
+
+    for (i = 0; i < 2; ++i)
+    {
+        wined3d_texture_gl_get_plane(texture_gl, i, &plane);
+        format_gl = wined3d_format_gl(plane.format);
+        row_pitch = i ? dst_row_pitch * 2 / format->uv_width : dst_row_pitch;
+        offset = i ? addr + dst_slice_pitch : addr;
+
+        memset(&image, 0, sizeof(image));
+        image.name = plane.name;
+        image.target = GL_TEXTURE_2D;
+        gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, row_pitch / plane.format->byte_count);
+        wined3d_context_gl_read_texels(context_gl, &image, plane.width, plane.height,
+                format_gl->format, format_gl->type, offset);
+    }
+
+    gl_info->gl_ops.gl.p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    GL_EXTCALL(glBindBuffer(GL_PIXEL_PACK_BUFFER, 0));
+    if (dst_bo)
+        wined3d_context_gl_reference_bo(context_gl, wined3d_bo_gl(dst_bo));
+    checkGLcall("download planes");
+}
+
+/* WINESKIN: a copy between two planar textures of one format on the GPU: the box of each plane. The
+ * boxes are in texels of the first plane and even. */
+static void wined3d_texture_gl_blit_planes(struct wined3d_context_gl *context_gl,
+        struct wined3d_texture_gl *src_texture_gl, const RECT *src_rect,
+        struct wined3d_texture_gl *dst_texture_gl, const RECT *dst_rect)
+{
+    const struct wined3d_format *format = dst_texture_gl->t.resource.format;
+    struct wined3d_gl_copy_image src_image, dst_image;
+    struct wined3d_gl_plane src_plane, dst_plane;
+    unsigned int i, div_x, div_y;
+
+    for (i = 0; i < 2; ++i)
+    {
+        wined3d_texture_gl_get_plane(src_texture_gl, i, &src_plane);
+        wined3d_texture_gl_get_plane(dst_texture_gl, i, &dst_plane);
+        div_x = i ? format->uv_width : 1;
+        div_y = i ? format->uv_height : 1;
+
+        memset(&src_image, 0, sizeof(src_image));
+        src_image.name = src_plane.name;
+        src_image.target = GL_TEXTURE_2D;
+        memset(&dst_image, 0, sizeof(dst_image));
+        dst_image.name = dst_plane.name;
+        dst_image.target = GL_TEXTURE_2D;
+        wined3d_context_gl_blit_texels(context_gl, &src_image, src_rect->left / div_x, src_rect->top / div_y,
+                &dst_image, dst_rect->left / div_x, dst_rect->top / div_y,
+                (src_rect->right - src_rect->left) / div_x, (src_rect->bottom - src_rect->top) / div_y);
+    }
+    context_invalidate_state(&context_gl->c, STATE_FRAMEBUFFER);
+}
+
 static void wined3d_texture_gl_upload_texels(struct wined3d_context *context,
         const struct wined3d_const_bo_address *src_bo_addr, const struct wined3d_format *src_format,
         const struct wined3d_box *src_box, unsigned int src_row_pitch, unsigned int src_slice_pitch,
@@ -2349,6 +2612,17 @@ static void wined3d_texture_gl_upload_data(struct wined3d_context *context,
     struct wined3d_context_gl *context_gl = wined3d_context_gl(context);
     struct wined3d_occlusion_query *query = wined3d_context_gl_suspend_occlusion_query(context_gl);
 
+    /* WINESKIN: see struct wined3d_texture_gl */
+    if (dst_texture->resource.format_attrs & WINED3D_FORMAT_ATTR_PLANAR)
+    {
+        if (src_format->id != dst_texture->resource.format->id || dst_location != WINED3D_LOCATION_TEXTURE_RGB)
+            FIXME("Unhandled upload of %s data to location %s of planar texture %p.\n",
+                    debug_d3dformat(src_format->id), wined3d_debug_location(dst_location), dst_texture);
+        else
+            wined3d_texture_gl_upload_planes(context_gl, src_bo_addr, src_box, src_row_pitch, src_slice_pitch,
+                    wined3d_texture_gl(dst_texture), dst_x, dst_y);
+    }
+    else
     wined3d_texture_gl_upload_texels(context, src_bo_addr, src_format, src_box, src_row_pitch, src_slice_pitch,
             dst_texture, dst_sub_resource_idx, dst_location, dst_x, dst_y, dst_z);
     wined3d_context_gl_resume_occlusion_query(context_gl, query);
@@ -2558,6 +2832,13 @@ static void wined3d_texture_gl_download_data(struct wined3d_context *context,
     {
         FIXME("Unhandled destination pitches %u/%u (source pitches %u/%u).\n",
                 dst_row_pitch, dst_slice_pitch, src_row_pitch, src_slice_pitch);
+        return;
+    }
+
+    /* WINESKIN: see struct wined3d_texture_gl */
+    if (src_texture->resource.format_attrs & WINED3D_FORMAT_ATTR_PLANAR)
+    {
+        wined3d_texture_gl_download_planes(context_gl, src_texture_gl, dst_bo_addr, dst_row_pitch, dst_slice_pitch);
         return;
     }
 
@@ -2981,6 +3262,8 @@ void wined3d_texture_gl_prepare_texture(struct wined3d_texture_gl *texture_gl,
     else
         wined3d_texture_gl_allocate_mutable_storage(texture_gl, internal, format_gl, gl_info);
     texture_gl->t.flags |= alloc_flag;
+    if (format->attrs & WINED3D_FORMAT_ATTR_PLANAR) /* WINESKIN */
+        wined3d_texture_gl_prepare_uv_plane(texture_gl, context_gl);
 }
 
 static void wined3d_texture_gl_prepare_rb(struct wined3d_texture_gl *texture_gl,
@@ -3063,6 +3346,11 @@ static bool use_ffp_clear(const struct wined3d_texture *texture, unsigned int lo
 {
     if (location == WINED3D_LOCATION_DRAWABLE)
         return true;
+
+    /* WINESKIN: a framebuffer of the texture has its first plane only (struct wined3d_texture_gl); the
+     * planes are cleared in system memory and uploaded. */
+    if (texture->resource.format_attrs & WINED3D_FORMAT_ATTR_PLANAR)
+        return false;
 
     if (location == WINED3D_LOCATION_TEXTURE_RGB
             && !(texture->resource.format_caps & WINED3D_FORMAT_CAP_FBO_ATTACHABLE))
@@ -3321,6 +3609,13 @@ static void wined3d_texture_gl_unload_location(struct wined3d_texture *texture,
             wined3d_texture_gl_pool_release(texture_gl); /* WINESKIN */
             if (texture_gl->texture_rgb.name)
                 gltexture_delete(texture_gl->t.resource.device, context_gl->gl_info, &texture_gl->texture_rgb);
+            if (texture_gl->uv_name) /* WINESKIN: see struct wined3d_texture_gl */
+            {
+                context_gl_resource_released(texture_gl->t.resource.device, texture_gl->uv_name, FALSE);
+                if (!wined3d_cl_forget_gl_object(true, texture_gl->uv_name))
+                    context_gl->gl_info->gl_ops.gl.p_glDeleteTextures(1, &texture_gl->uv_name);
+                texture_gl->uv_name = 0;
+            }
             break;
 
         case WINED3D_LOCATION_TEXTURE_SRGB:
@@ -3435,6 +3730,22 @@ HRESULT wined3d_texture_gl_init(struct wined3d_texture_gl *texture_gl, struct wi
         default:
             ERR("Invalid resource type %s.\n", debug_d3dresourcetype(desc->resource_type));
             return WINED3DERR_INVALIDCALL;
+    }
+
+    /* WINESKIN: see struct wined3d_texture_gl. Direct3D's planar formats have one level; arrays of
+     * them are what video decoders write to. */
+    if (wined3d_get_format(device->adapter, desc->format, desc->bind_flags)->attrs & WINED3D_FORMAT_ATTR_PLANAR)
+    {
+        if (level_count != 1 || desc->multisample_type)
+        {
+            WARN("A planar texture has one level and one sample.\n");
+            return WINED3DERR_INVALIDCALL;
+        }
+        if (texture_gl->target != GL_TEXTURE_2D)
+        {
+            FIXME("Planar textures with %u layers (target %#x) are not implemented.\n", layer_count, texture_gl->target);
+            return WINED3DERR_INVALIDCALL;
+        }
     }
 
     list_init(&texture_gl->renderbuffers);
