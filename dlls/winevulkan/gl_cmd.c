@@ -644,6 +644,22 @@ void WINAPI gl_vkCmdWaitEvents(VkCommandBuffer buffer, uint32_t event_count, con
 {
 }
 
+/* The device mask of a group of one device selects that device. */
+void WINAPI gl_vkCmdSetDeviceMask(VkCommandBuffer buffer, uint32_t mask)
+{
+}
+
+void WINAPI gl_vkCmdDispatchBase(VkCommandBuffer buffer, uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x, uint32_t y, uint32_t z)
+{
+    if (base_x || base_y || base_z)
+    {
+        /* The shader's workgroup numbers would begin at the base. */
+        static LONG reported;
+        if (!InterlockedExchange(&reported, 1)) FIXME("vkCmdDispatchBase() with a base other than 0: the groups are numbered from 0.\n");
+    }
+    gl_vkCmdDispatch(buffer, x, y, z);
+}
+
 void WINAPI gl_vkCmdDispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint32_t z)
 {
     uint32_t *cmd;

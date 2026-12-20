@@ -594,12 +594,6 @@ void WINAPI gl_vkCmdDecompressMemoryNV(VkCommandBuffer commandBuffer, uint32_t d
     gl_vk_stub("vkCmdDecompressMemoryNV", &reported);
 }
 
-void WINAPI gl_vkCmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdDispatchBase", &reported);
-}
-
 void WINAPI gl_vkCmdDispatchBaseKHR(VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY, uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
 {
     static LONG reported;
@@ -1249,12 +1243,6 @@ void WINAPI gl_vkCmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer commandBuffer,
     gl_vk_stub("vkCmdSetDescriptorBufferOffsetsEXT", &reported);
 }
 
-void WINAPI gl_vkCmdSetDeviceMask(VkCommandBuffer commandBuffer, uint32_t deviceMask)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdSetDeviceMask", &reported);
-}
-
 void WINAPI gl_vkCmdSetDeviceMaskKHR(VkCommandBuffer commandBuffer, uint32_t deviceMask)
 {
     static LONG reported;
@@ -1894,13 +1882,6 @@ VkResult WINAPI gl_vkCreateDeferredOperationKHR(VkDevice device, const VkAllocat
     return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-VkResult WINAPI gl_vkCreateDescriptorUpdateTemplate(VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
-{
-    static LONG reported;
-    gl_vk_stub("vkCreateDescriptorUpdateTemplate", &reported);
-    return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
 VkResult WINAPI gl_vkCreateDescriptorUpdateTemplateKHR(VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
 {
     static LONG reported;
@@ -2135,12 +2116,6 @@ void WINAPI gl_vkDestroyDeferredOperationKHR(VkDevice device, VkDeferredOperatio
 {
     static LONG reported;
     gl_vk_stub("vkDestroyDeferredOperationKHR", &reported);
-}
-
-void WINAPI gl_vkDestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const VkAllocationCallbacks *pAllocator)
-{
-    static LONG reported;
-    gl_vk_stub("vkDestroyDescriptorUpdateTemplate", &reported);
 }
 
 void WINAPI gl_vkDestroyDescriptorUpdateTemplateKHR(VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const VkAllocationCallbacks *pAllocator)
@@ -2457,12 +2432,6 @@ void WINAPI gl_vkGetDescriptorSetLayoutSizeEXT(VkDevice device, VkDescriptorSetL
     gl_vk_stub("vkGetDescriptorSetLayoutSizeEXT", &reported);
 }
 
-void WINAPI gl_vkGetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo, VkDescriptorSetLayoutSupport *pSupport)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetDescriptorSetLayoutSupport", &reported);
-}
-
 void WINAPI gl_vkGetDescriptorSetLayoutSupportKHR(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo, VkDescriptorSetLayoutSupport *pSupport)
 {
     static LONG reported;
@@ -2513,12 +2482,6 @@ VkResult WINAPI gl_vkGetDeviceFaultReportsKHR(VkDevice device, uint64_t timeout,
     static LONG reported;
     gl_vk_stub("vkGetDeviceFaultReportsKHR", &reported);
     return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-void WINAPI gl_vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags *pPeerMemoryFeatures)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetDeviceGroupPeerMemoryFeatures", &reported);
 }
 
 void WINAPI gl_vkGetDeviceGroupPeerMemoryFeaturesKHR(VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex, uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags *pPeerMemoryFeatures)
@@ -2691,12 +2654,6 @@ VkResult WINAPI gl_vkGetImageOpaqueCaptureDescriptorDataEXT(VkDevice device, con
     return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-void WINAPI gl_vkGetImageSparseMemoryRequirements2(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetImageSparseMemoryRequirements2", &reported);
-}
-
 void WINAPI gl_vkGetImageSparseMemoryRequirements2KHR(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo, uint32_t *pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
 {
     static LONG reported;
@@ -2864,34 +2821,16 @@ VkDeviceSize WINAPI gl_vkGetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice phy
     return 0;
 }
 
-void WINAPI gl_vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetPhysicalDeviceExternalBufferProperties", &reported);
-}
-
 void WINAPI gl_vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo, VkExternalBufferProperties *pExternalBufferProperties)
 {
     static LONG reported;
     gl_vk_stub("vkGetPhysicalDeviceExternalBufferPropertiesKHR", &reported);
 }
 
-void WINAPI gl_vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo, VkExternalFenceProperties *pExternalFenceProperties)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetPhysicalDeviceExternalFenceProperties", &reported);
-}
-
 void WINAPI gl_vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo, VkExternalFenceProperties *pExternalFenceProperties)
 {
     static LONG reported;
     gl_vk_stub("vkGetPhysicalDeviceExternalFencePropertiesKHR", &reported);
-}
-
-void WINAPI gl_vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo, VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetPhysicalDeviceExternalSemaphoreProperties", &reported);
 }
 
 void WINAPI gl_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo, VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
@@ -2964,12 +2903,6 @@ void WINAPI gl_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR(VkPhysica
 {
     static LONG reported;
     gl_vk_stub("vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR", &reported);
-}
-
-void WINAPI gl_vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo, uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
-{
-    static LONG reported;
-    gl_vk_stub("vkGetPhysicalDeviceSparseImageFormatProperties2", &reported);
 }
 
 void WINAPI gl_vkGetPhysicalDeviceSparseImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo, uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
@@ -3574,12 +3507,6 @@ VkResult WINAPI gl_vkTransitionImageLayoutEXT(VkDevice device, uint32_t transiti
     return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-void WINAPI gl_vkTrimCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags)
-{
-    static LONG reported;
-    gl_vk_stub("vkTrimCommandPool", &reported);
-}
-
 void WINAPI gl_vkTrimCommandPoolKHR(VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags)
 {
     static LONG reported;
@@ -3610,12 +3537,6 @@ void WINAPI gl_vkUnregisterCustomBorderColorEXT(VkDevice device, uint32_t index)
 {
     static LONG reported;
     gl_vk_stub("vkUnregisterCustomBorderColorEXT", &reported);
-}
-
-void WINAPI gl_vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void *pData)
-{
-    static LONG reported;
-    gl_vk_stub("vkUpdateDescriptorSetWithTemplate", &reported);
 }
 
 void WINAPI gl_vkUpdateDescriptorSetWithTemplateKHR(VkDevice device, VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void *pData)
@@ -3820,7 +3741,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdDecompressMemoryIndirectCountNV", gl_vkCmdDecompressMemoryIndirectCountNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDecompressMemoryNV", gl_vkCmdDecompressMemoryNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDispatch", gl_vkCmdDispatch, GL_VK_FUNC_DEVICE},
-    {"vkCmdDispatchBase", gl_vkCmdDispatchBase, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdDispatchBase", gl_vkCmdDispatchBase, GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchBaseKHR", gl_vkCmdDispatchBaseKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchDataGraphARM", gl_vkCmdDispatchDataGraphARM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdDispatchIndirect", gl_vkCmdDispatchIndirect, GL_VK_FUNC_DEVICE},
@@ -3947,7 +3868,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdSetDepthWriteEnableEXT", gl_vkCmdSetDepthWriteEnableEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDescriptorBufferOffsets2EXT", gl_vkCmdSetDescriptorBufferOffsets2EXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDescriptorBufferOffsetsEXT", gl_vkCmdSetDescriptorBufferOffsetsEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdSetDeviceMask", gl_vkCmdSetDeviceMask, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdSetDeviceMask", gl_vkCmdSetDeviceMask, GL_VK_FUNC_DEVICE},
     {"vkCmdSetDeviceMaskKHR", gl_vkCmdSetDeviceMaskKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDiscardRectangleEXT", gl_vkCmdSetDiscardRectangleEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetDiscardRectangleEnableEXT", gl_vkCmdSetDiscardRectangleEnableEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -4065,7 +3986,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCreateDeferredOperationKHR", gl_vkCreateDeferredOperationKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCreateDescriptorPool", gl_vkCreateDescriptorPool, GL_VK_FUNC_DEVICE},
     {"vkCreateDescriptorSetLayout", gl_vkCreateDescriptorSetLayout, GL_VK_FUNC_DEVICE},
-    {"vkCreateDescriptorUpdateTemplate", gl_vkCreateDescriptorUpdateTemplate, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCreateDescriptorUpdateTemplate", gl_vkCreateDescriptorUpdateTemplate, GL_VK_FUNC_DEVICE},
     {"vkCreateDescriptorUpdateTemplateKHR", gl_vkCreateDescriptorUpdateTemplateKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCreateDevice", gl_vkCreateDevice, 0},
     {"vkCreateEvent", gl_vkCreateEvent, GL_VK_FUNC_DEVICE},
@@ -4123,7 +4044,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkDestroyDeferredOperationKHR", gl_vkDestroyDeferredOperationKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkDestroyDescriptorPool", gl_vkDestroyDescriptorPool, GL_VK_FUNC_DEVICE},
     {"vkDestroyDescriptorSetLayout", gl_vkDestroyDescriptorSetLayout, GL_VK_FUNC_DEVICE},
-    {"vkDestroyDescriptorUpdateTemplate", gl_vkDestroyDescriptorUpdateTemplate, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkDestroyDescriptorUpdateTemplate", gl_vkDestroyDescriptorUpdateTemplate, GL_VK_FUNC_DEVICE},
     {"vkDestroyDescriptorUpdateTemplateKHR", gl_vkDestroyDescriptorUpdateTemplateKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkDestroyDevice", gl_vkDestroyDevice, GL_VK_FUNC_DEVICE},
     {"vkDestroyEvent", gl_vkDestroyEvent, GL_VK_FUNC_DEVICE},
@@ -4205,7 +4126,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkGetDescriptorSetLayoutBindingOffsetEXT", gl_vkGetDescriptorSetLayoutBindingOffsetEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDescriptorSetLayoutHostMappingInfoVALVE", gl_vkGetDescriptorSetLayoutHostMappingInfoVALVE, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDescriptorSetLayoutSizeEXT", gl_vkGetDescriptorSetLayoutSizeEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkGetDescriptorSetLayoutSupport", gl_vkGetDescriptorSetLayoutSupport, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkGetDescriptorSetLayoutSupport", gl_vkGetDescriptorSetLayoutSupport, GL_VK_FUNC_DEVICE},
     {"vkGetDescriptorSetLayoutSupportKHR", gl_vkGetDescriptorSetLayoutSupportKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDeviceAccelerationStructureCompatibilityKHR", gl_vkGetDeviceAccelerationStructureCompatibilityKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDeviceBufferMemoryRequirements", gl_vkGetDeviceBufferMemoryRequirements, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
@@ -4214,7 +4135,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkGetDeviceFaultDebugInfoKHR", gl_vkGetDeviceFaultDebugInfoKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDeviceFaultInfoEXT", gl_vkGetDeviceFaultInfoEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDeviceFaultReportsKHR", gl_vkGetDeviceFaultReportsKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkGetDeviceGroupPeerMemoryFeatures", gl_vkGetDeviceGroupPeerMemoryFeatures, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkGetDeviceGroupPeerMemoryFeatures", gl_vkGetDeviceGroupPeerMemoryFeatures, GL_VK_FUNC_DEVICE},
     {"vkGetDeviceGroupPeerMemoryFeaturesKHR", gl_vkGetDeviceGroupPeerMemoryFeaturesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDeviceGroupPresentCapabilitiesKHR", gl_vkGetDeviceGroupPresentCapabilitiesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetDeviceGroupSurfacePresentModesKHR", gl_vkGetDeviceGroupSurfacePresentModesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
@@ -4250,7 +4171,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkGetImageOpaqueCaptureDataEXT", gl_vkGetImageOpaqueCaptureDataEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetImageOpaqueCaptureDescriptorDataEXT", gl_vkGetImageOpaqueCaptureDescriptorDataEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetImageSparseMemoryRequirements", gl_vkGetImageSparseMemoryRequirements, GL_VK_FUNC_DEVICE},
-    {"vkGetImageSparseMemoryRequirements2", gl_vkGetImageSparseMemoryRequirements2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkGetImageSparseMemoryRequirements2", gl_vkGetImageSparseMemoryRequirements2, GL_VK_FUNC_DEVICE},
     {"vkGetImageSparseMemoryRequirements2KHR", gl_vkGetImageSparseMemoryRequirements2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkGetImageSubresourceLayout", gl_vkGetImageSubresourceLayout, GL_VK_FUNC_DEVICE},
     {"vkGetImageSubresourceLayout2", gl_vkGetImageSubresourceLayout2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
@@ -4278,11 +4199,11 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkGetPhysicalDeviceCooperativeMatrixPropertiesNV", gl_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceCooperativeVectorPropertiesNV", gl_vkGetPhysicalDeviceCooperativeVectorPropertiesNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceDescriptorSizeEXT", gl_vkGetPhysicalDeviceDescriptorSizeEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
-    {"vkGetPhysicalDeviceExternalBufferProperties", gl_vkGetPhysicalDeviceExternalBufferProperties, GL_VK_FUNC_STUB},
+    {"vkGetPhysicalDeviceExternalBufferProperties", gl_vkGetPhysicalDeviceExternalBufferProperties, 0},
     {"vkGetPhysicalDeviceExternalBufferPropertiesKHR", gl_vkGetPhysicalDeviceExternalBufferPropertiesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
-    {"vkGetPhysicalDeviceExternalFenceProperties", gl_vkGetPhysicalDeviceExternalFenceProperties, GL_VK_FUNC_STUB},
+    {"vkGetPhysicalDeviceExternalFenceProperties", gl_vkGetPhysicalDeviceExternalFenceProperties, 0},
     {"vkGetPhysicalDeviceExternalFencePropertiesKHR", gl_vkGetPhysicalDeviceExternalFencePropertiesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
-    {"vkGetPhysicalDeviceExternalSemaphoreProperties", gl_vkGetPhysicalDeviceExternalSemaphoreProperties, GL_VK_FUNC_STUB},
+    {"vkGetPhysicalDeviceExternalSemaphoreProperties", gl_vkGetPhysicalDeviceExternalSemaphoreProperties, 0},
     {"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR", gl_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceExternalTensorPropertiesARM", gl_vkGetPhysicalDeviceExternalTensorPropertiesARM, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceFeatures", gl_vkGetPhysicalDeviceFeatures, 0},
@@ -4313,7 +4234,7 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkGetPhysicalDeviceQueueFamilyProperties2", gl_vkGetPhysicalDeviceQueueFamilyProperties2, 0},
     {"vkGetPhysicalDeviceQueueFamilyProperties2KHR", gl_vkGetPhysicalDeviceQueueFamilyProperties2KHR, GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceSparseImageFormatProperties", gl_vkGetPhysicalDeviceSparseImageFormatProperties, 0},
-    {"vkGetPhysicalDeviceSparseImageFormatProperties2", gl_vkGetPhysicalDeviceSparseImageFormatProperties2, GL_VK_FUNC_STUB},
+    {"vkGetPhysicalDeviceSparseImageFormatProperties2", gl_vkGetPhysicalDeviceSparseImageFormatProperties2, 0},
     {"vkGetPhysicalDeviceSparseImageFormatProperties2KHR", gl_vkGetPhysicalDeviceSparseImageFormatProperties2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV", gl_vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkGetPhysicalDeviceSurfaceCapabilities2KHR", gl_vkGetPhysicalDeviceSurfaceCapabilities2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
@@ -4425,14 +4346,14 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkSubmitDebugUtilsMessageEXT", gl_vkSubmitDebugUtilsMessageEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION},
     {"vkTransitionImageLayout", gl_vkTransitionImageLayout, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkTransitionImageLayoutEXT", gl_vkTransitionImageLayoutEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkTrimCommandPool", gl_vkTrimCommandPool, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkTrimCommandPool", gl_vkTrimCommandPool, GL_VK_FUNC_DEVICE},
     {"vkTrimCommandPoolKHR", gl_vkTrimCommandPoolKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkUninitializePerformanceApiINTEL", gl_vkUninitializePerformanceApiINTEL, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkUnmapMemory", gl_vkUnmapMemory, GL_VK_FUNC_DEVICE},
     {"vkUnmapMemory2", gl_vkUnmapMemory2, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkUnmapMemory2KHR", gl_vkUnmapMemory2KHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkUnregisterCustomBorderColorEXT", gl_vkUnregisterCustomBorderColorEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkUpdateDescriptorSetWithTemplate", gl_vkUpdateDescriptorSetWithTemplate, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkUpdateDescriptorSetWithTemplate", gl_vkUpdateDescriptorSetWithTemplate, GL_VK_FUNC_DEVICE},
     {"vkUpdateDescriptorSetWithTemplateKHR", gl_vkUpdateDescriptorSetWithTemplateKHR, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkUpdateDescriptorSets", gl_vkUpdateDescriptorSets, GL_VK_FUNC_DEVICE},
     {"vkUpdateIndirectExecutionSetPipelineEXT", gl_vkUpdateIndirectExecutionSetPipelineEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},

@@ -258,6 +258,58 @@ VkResult WINAPI gl_vkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, 
     return VK_SUCCESS;
 }
 
+/* Every layout this implementation can make a set for is supported. */
+void WINAPI gl_vkGetDescriptorSetLayoutSupport(VkDevice device, const VkDescriptorSetLayoutCreateInfo *info, VkDescriptorSetLayoutSupport *support)
+{
+    support->supported = VK_TRUE;
+}
+
+/* A descriptor update template: its entries, kept. */
+struct gl_vk_update_template
+{
+    uint32_t count;
+    VkDescriptorUpdateTemplateEntry entries[1];
+};
+
+VkResult WINAPI gl_vkCreateDescriptorUpdateTemplate(VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkDescriptorUpdateTemplate *ret)
+{
+    struct gl_vk_update_template *template;
+
+    if (!(template = calloc(1, offsetof(struct gl_vk_update_template, entries[max(info->descriptorUpdateEntryCount, 1)]))))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    template->count = info->descriptorUpdateEntryCount;
+    memcpy(template->entries, info->pDescriptorUpdateEntries, template->count * sizeof(*template->entries));
+    *ret = GL_VK_HANDLE(VkDescriptorUpdateTemplate, template);
+    return VK_SUCCESS;
+}
+
+void WINAPI gl_vkDestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate template, const VkAllocationCallbacks *allocator)
+{
+    free(GL_VK_OBJECT(gl_vk_update_template, template));
+}
+
+void WINAPI gl_vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate handle, const void *data)
+{
+    const struct gl_vk_update_template *template = GL_VK_OBJECT(gl_vk_update_template, handle);
+    uint32_t i, j;
+
+    for (i = 0; i < template->count; ++i)
+    {
+        const VkDescriptorUpdateTemplateEntry *entry = &template->entries[i];
+
+        /* One descriptor at a time: they lie "stride" bytes apart, each in the structure of its type. */
+        for (j = 0; j < entry->descriptorCount; ++j)
+        {
+            const void *item = (const char *)data + entry->offset + j * entry->stride;
+            VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, entry->dstBinding, entry->dstArrayElement + j, 1,
+                    entry->descriptorType, item, item, item};
+
+            gl_vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+        }
+    }
+}
+
 /* The descriptor "index" places after the first of "binding", which may run on into the bindings after it. */
 static struct gl_vk_descriptor *set_descriptor(struct gl_vk_descriptor_set *set, uint32_t binding, uint32_t index)
 {

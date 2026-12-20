@@ -289,6 +289,54 @@ void WINAPI gl_vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice d
     *count = 0;
 }
 
+void WINAPI gl_vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice device, const VkPhysicalDeviceSparseImageFormatInfo2 *info,
+        uint32_t *count, VkSparseImageFormatProperties2 *properties)
+{
+    *count = 0;
+}
+
+void WINAPI gl_vkGetImageSparseMemoryRequirements2(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *info, uint32_t *count,
+        VkSparseImageMemoryRequirements2 *requirements)
+{
+    *count = 0;
+}
+
+/* No buffer, fence or semaphore can be exported or imported: no handle type has a feature. */
+void WINAPI gl_vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice device, const VkPhysicalDeviceExternalBufferInfo *info,
+        VkExternalBufferProperties *properties)
+{
+    memset(&properties->externalMemoryProperties, 0, sizeof(properties->externalMemoryProperties));
+}
+
+void WINAPI gl_vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice device, const VkPhysicalDeviceExternalFenceInfo *info,
+        VkExternalFenceProperties *properties)
+{
+    properties->exportFromImportedHandleTypes = 0;
+    properties->compatibleHandleTypes = 0;
+    properties->externalFenceFeatures = 0;
+}
+
+void WINAPI gl_vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice device, const VkPhysicalDeviceExternalSemaphoreInfo *info,
+        VkExternalSemaphoreProperties *properties)
+{
+    properties->exportFromImportedHandleTypes = 0;
+    properties->compatibleHandleTypes = 0;
+    properties->externalSemaphoreFeatures = 0;
+}
+
+/* One device in its group: memory is its own for every use. */
+void WINAPI gl_vkGetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heap, uint32_t local, uint32_t remote,
+        VkPeerMemoryFeatureFlags *features)
+{
+    *features = VK_PEER_MEMORY_FEATURE_COPY_SRC_BIT | VK_PEER_MEMORY_FEATURE_COPY_DST_BIT | VK_PEER_MEMORY_FEATURE_GENERIC_SRC_BIT
+            | VK_PEER_MEMORY_FEATURE_GENERIC_DST_BIT;
+}
+
+/* Command pools keep no memory of their own to give back. */
+void WINAPI gl_vkTrimCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolTrimFlags flags)
+{
+}
+
 /* The bytes of one level of one layer, and of a row, as wined3d lays the format out. */
 static VkDeviceSize image_level_size(struct gl_vk_device *device, const struct gl_vk_image *image, uint32_t level, unsigned int *row_pitch)
 {
