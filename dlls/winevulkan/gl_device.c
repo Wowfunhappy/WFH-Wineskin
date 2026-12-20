@@ -155,7 +155,7 @@ HRESULT gl_vk_image_create_texture(struct gl_vk_device *device, struct gl_vk_ima
     memset(&desc, 0, sizeof(desc));
     desc.resource_type = image->type == VK_IMAGE_TYPE_1D ? WINED3D_RTYPE_TEXTURE_1D
             : image->type == VK_IMAGE_TYPE_3D ? WINED3D_RTYPE_TEXTURE_3D : WINED3D_RTYPE_TEXTURE_2D;
-    if ((desc.format = gl_vk_image_format(image, image->format)) == WINED3DFMT_UNKNOWN) return E_INVALIDARG;
+    if ((desc.format = gl_vk_texture_format(image)) == WINED3DFMT_UNKNOWN) return E_INVALIDARG;
     desc.multisample_type = image->samples > 1 ? (enum wined3d_multisample_type)image->samples : WINED3D_MULTISAMPLE_NONE;
     desc.access = WINED3D_RESOURCE_ACCESS_GPU;
     desc.width = image->extent.width;
@@ -462,7 +462,7 @@ void gl_vk_dump_slice(struct gl_vk_device *device, const struct gl_vk_image *ima
     double sum[4] = {0};
 
     memset(&desc, 0, sizeof(desc));
-    desc.resource_type = WINED3D_RTYPE_TEXTURE_3D;
+    desc.resource_type = image->type == VK_IMAGE_TYPE_3D ? WINED3D_RTYPE_TEXTURE_3D : WINED3D_RTYPE_TEXTURE_2D;
     desc.format = gl_vk_image_format(image, image->format);
     desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
     desc.width = width;
@@ -486,6 +486,7 @@ void gl_vk_dump_slice(struct gl_vk_device *device, const struct gl_vk_image *ima
                 }
                 else if (image->format == VK_FORMAT_R16G16B16A16_SFLOAT)
                     for (c = 0; c < 4; ++c) v[c] = half_to_float(((const unsigned short *)row)[x * 4 + c]);
+                else if (image->format == VK_FORMAT_R8_UINT) v[0] = row[x];
                 else if (image->format == VK_FORMAT_R32G32_SFLOAT)
                     for (c = 0; c < 2; ++c) v[c] = ((const float *)row)[x * 2 + c];
                 else for (c = 0; c < 4; ++c) v[c] = row[x * 4 + c] / 255.0f;

@@ -1282,6 +1282,14 @@ static struct wined3d_shader_resource_view *view_for_draw(struct gl_vk_image_vie
     if (view->resource) return view->resource;
     memset(&desc, 0, sizeof(desc));
     desc.format_id = gl_vk_image_format(view->image, view->format);
+    /* A view of the stencil aspect alone reads the stencil values, as unsigned integers; another view of a depth and
+     * stencil image reads the depth. */
+    if (view->image->format == VK_FORMAT_D24_UNORM_S8_UINT)
+        desc.format_id = view->range.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? WINED3DFMT_X24_TYPELESS_G8_UINT
+                : WINED3DFMT_R24_UNORM_X8_TYPELESS;
+    else if (view->image->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+        desc.format_id = view->range.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? WINED3DFMT_X32_TYPELESS_G8X24_UINT
+                : WINED3DFMT_R32_FLOAT_X8X24_TYPELESS;
     desc.u.texture.level_idx = view->range.baseMipLevel;
     desc.u.texture.level_count = view->range.levelCount;
     desc.u.texture.layer_idx = view->range.baseArrayLayer;
@@ -1292,6 +1300,27 @@ static struct wined3d_shader_resource_view *view_for_draw(struct gl_vk_image_vie
     if (FAILED(hr = wined3d_shader_resource_view_create(&desc, wined3d_texture_get_resource(view->image->texture), NULL,
             &null_parent_ops, &view->resource)))
         ERR("No resource view of format %u, type %u, hr %#lx.\n", view->format, view->type, hr);
+    else if (view->image->texture_format != WINED3DFMT_A8_UNORM)
+    {
+        /* Where the view's components are in what wined3d's view reads: in their places, but for the stencil, which a
+         * Vulkan view has in red (then 0, 0, 1) and wined3d's format in green. The view's own mapping goes on top. */
+        const uint8_t stencil[4] = {1, 4, 4, 5}, plain[4] = {0, 1, 2, 3};
+        const uint8_t *base = desc.format_id == WINED3DFMT_X24_TYPELESS_G8_UINT || desc.format_id == WINED3DFMT_X32_TYPELESS_G8X24_UINT
+                ? stencil : plain;
+        const VkComponentSwizzle swizzles[4] = {view->components.r, view->components.g, view->components.b, view->components.a};
+        uint8_t mapping[4];
+        unsigned int i;
+
+        for (i = 0; i < 4; ++i)
+        {
+            if (swizzles[i] == VK_COMPONENT_SWIZZLE_ZERO) mapping[i] = 4;
+            else if (swizzles[i] == VK_COMPONENT_SWIZZLE_ONE) mapping[i] = 5;
+            else if (swizzles[i] >= VK_COMPONENT_SWIZZLE_R && swizzles[i] <= VK_COMPONENT_SWIZZLE_A)
+                mapping[i] = base[swizzles[i] - VK_COMPONENT_SWIZZLE_R];
+            else mapping[i] = base[i];
+        }
+        if (memcmp(mapping, plain, sizeof(mapping))) wined3d_shader_resource_view_set_component_mapping(view->resource, mapping);
+    }
     return view->resource;
 }
 
@@ -1914,48 +1943,80 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
         VkDeviceSize offset, uint32_t count, uint32_t stride)
 {
     const struct gl_vk_pipeline *pipeline = state->pipelines[0];
-    struct wined3d_buffer *arguments;
-    BOOL parameters_read = FALSE;
+    const VkDeviceSize size = (indexed ? 5 : 4) * sizeof(uint32_t);
+    struct wined3d_buffer *arguments = NULL;
     uint32_t i;
 
-    if (!count || culls_everything(pipeline) || !draw_prepare(device, state, indexed) || !(arguments = buffer_for_draw(device, buffer)))
-        return;
-    for (i = GL_VK_STAGE_VS; i <= GL_VK_STAGE_PS; ++i)
-        if (pipeline->stages[i].shader && pipeline->stages[i].draw_parameter_slot != ~0u) parameters_read = TRUE;
+    if (!count || culls_everything(pipeline) || !draw_prepare(device, state, indexed) || !buffer || !buffer->memory) return;
     for (i = 0; i < count; ++i)
     {
-        /* A shader that reads the first vertex or instance gets them from the arguments as the memory has them;
-         * arguments the GPU wrote are fetched for that, which waits for the GPU. */
-        if (parameters_read)
+        VkDeviceSize at = offset + (VkDeviceSize)i * stride, words_at = at + (indexed ? 3 : 2) * sizeof(uint32_t);
+        BOOL on_gpu = ranges_overlap(buffer, at, at + size);
+
+        /* wined3d's indirect draws take their indices from the start of the index buffer, whatever offset it is bound
+         * with: arguments the GPU wrote are fetched then, which waits for the GPU. */
+        if (on_gpu && indexed && state->index_offset) on_gpu = FALSE;
+        if (!on_gpu)
         {
-            VkDeviceSize words_at = offset + (VkDeviceSize)i * stride + (indexed ? 3 : 2) * sizeof(uint32_t);
-            uint32_t parameters[8] = {0, 0, i};
-            struct wined3d_shader_resource_view *view = NULL;
+            /* The memory has the arguments: the draw they describe is made, as a draw that is not indirect. */
+            const uint32_t *words;
 
-            if (ranges_overlap(buffer, words_at, words_at + 2 * sizeof(uint32_t)))
+            read_reason = GL_VK_READ_ARGUMENTS;
+            words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, at, size, GL_VK_MEMORY_READ);
+            read_reason = GL_VK_READ_OTHER;
+            if (device->dump_frame)
             {
-                /* The GPU wrote the arguments, and nothing waits for it: the shader reads them where they are. */
-                struct gl_vk_descriptor whole = {0};
+                const struct gl_vk_buffer *ib = indexed ? state->index_buffer : NULL;
+                const uint16_t *idx = ib && ib->memory && state->index_offset + 12 <= ib->size
+                        ? (const uint16_t *)((const char *)ib->memory->data + ib->offset + state->index_offset) : NULL;
 
-                whole.buffer = buffer;
-                whole.range = buffer->size & ~(VkDeviceSize)3;
-                view = buffer_view_for_draw(device, &whole);
+                TRACE_(vulkan_perf)("indirect draw %u of %u at %#I64x (stride %u): %u %u %u %u %u; index buffer %p (size %#I64x, memory type %u, "
+                        "%u ranges newer on the GPU) offset %#I64x, type %u; first indices there %u %u %u %u %u %u.\n", i, count, at, stride,
+                        words[0], words[1], words[2], words[3], indexed ? words[4] : 0, ib, ib ? ib->size : 0, ib && ib->memory ? ib->memory->type : 0,
+                        ib ? ib->range_count : 0, state->index_offset, state->index_type, idx ? idx[0] : 0, idx ? idx[1] : 0, idx ? idx[2] : 0,
+                        idx ? idx[3] : 0, idx ? idx[4] : 0, idx ? idx[5] : 0);
+                {
+                    unsigned int b;
+
+                    for (b = 0; b < 6; ++b)
+                    {
+                        const struct gl_vk_buffer *vb = state->vertex_buffers[b].buffer;
+                        const uint32_t *w;
+
+                        if (!vb || !vb->memory || state->vertex_buffers[b].offset + 16 > vb->size) continue;
+                        w = (const uint32_t *)((const char *)vb->memory->data + vb->offset + state->vertex_buffers[b].offset);
+                        TRACE_(vulkan_perf)("    stream %u: buffer %p (size %#I64x, usage %#x, %u ranges newer on the GPU) at %#I64x, stride %u: "
+                                "%08x %08x %08x %08x (%g %g %g %g).\n", b, vb, vb->size, vb->usage, vb->range_count,
+                                state->vertex_buffers[b].offset, pipeline->strides[b], w[0], w[1], w[2], w[3], ((const float *)w)[0],
+                                ((const float *)w)[1], ((const float *)w)[2], ((const float *)w)[3]);
+                    }
+                }
             }
-            /* wined3d's vertex number counts from the first vertex in an indirect draw: nothing is added to it. */
-            if (view) parameters[3] = words_at;
-            else
+            if (words[0] && words[1])
             {
-                const uint32_t *words;
+                const uint32_t base = indexed ? words[3] : words[2], first_instance = indexed ? words[4] : words[3];
+                const uint32_t parameters[8] = {base, first_instance, i, 0, 0, 0, 0, base};
 
-                read_reason = GL_VK_READ_ARGUMENTS;
-                words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, words_at, 2 * sizeof(uint32_t), GL_VK_MEMORY_READ);
-                read_reason = GL_VK_READ_OTHER;
-                parameters[7] = words[0];
-                parameters[1] = words[1];
+                bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, NULL);
+                ++device->perf.draws;
+                if (indexed) wined3d_device_context_draw_indexed(device->context, (int32_t)words[3], words[2], words[0], first_instance, words[1]);
+                else wined3d_device_context_draw(device->context, words[2], words[0], first_instance, words[1]);
             }
-            bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, view);
+            continue;
+        }
+        if (!arguments && !(arguments = buffer_for_draw(device, buffer))) return;
+        {
+            /* The GPU wrote the arguments, and nothing waits for it: a shader that reads the first vertex or instance
+             * reads them where they are. wined3d's vertex number counts from the first vertex in an indirect draw:
+             * nothing is added to it. */
+            uint32_t parameters[8] = {0, 0, i, words_at};
+            struct gl_vk_descriptor whole = {0};
+
+            whole.buffer = buffer;
+            whole.range = buffer->size & ~(VkDeviceSize)3;
+            bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, buffer_view_for_draw(device, &whole));
         }
         ++device->perf.draws;
-        wined3d_device_context_draw_indirect(device->context, arguments, offset + (VkDeviceSize)i * stride, indexed);
+        wined3d_device_context_draw_indirect(device->context, arguments, at, indexed);
     }
 }

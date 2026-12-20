@@ -489,6 +489,15 @@ VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint
 void gl_vk_command_buffer_reset(struct gl_vk_command_buffer *buffer);
 void gl_vk_command_buffer_execute(struct gl_vk_device *device, struct gl_vk_command_buffer *buffer);
 
+/* The format an image's texture is made with. Depth and stencil images are typeless there, as a Direct3D program makes
+ * them: a view names the depth-stencil format to draw, and one of the two aspects' formats to read. */
+static inline enum wined3d_format_id gl_vk_texture_format(const struct gl_vk_image *image)
+{
+    if (image->format == VK_FORMAT_D24_UNORM_S8_UINT) return WINED3DFMT_R24G8_TYPELESS;
+    if (image->format == VK_FORMAT_D32_SFLOAT_S8_UINT) return WINED3DFMT_R32G8X24_TYPELESS;
+    return image->texture_format ? image->texture_format : gl_vk_wined3d_format(image->format);
+}
+
 static inline enum wined3d_format_id gl_vk_image_format(const struct gl_vk_image *image, VkFormat view_format)
 {
     return image->texture_format && view_format == image->format ? image->texture_format : gl_vk_wined3d_format(view_format);

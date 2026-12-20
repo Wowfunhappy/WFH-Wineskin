@@ -277,7 +277,8 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
                         framebuffer->width, framebuffer->height, view->image->extent.depth);
             else
             snprintf(name, sizeof(name), "pass-%03u-a%u-fmt%u-%ux%u", number, i, view->format, framebuffer->width, framebuffer->height);
-            if (view->image->type == VK_IMAGE_TYPE_3D)
+            /* Images a blit does not read: 3D ones, and unsigned integers (their values are the "red"). */
+            if (view->image->type == VK_IMAGE_TYPE_3D || view->format == VK_FORMAT_R8_UINT)
             {
                 gl_vk_dump_slice(device, view->image, view->range.baseMipLevel, name);
                 continue;
