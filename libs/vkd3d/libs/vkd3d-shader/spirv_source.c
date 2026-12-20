@@ -198,6 +198,9 @@ struct spvs_variable
     uint64_t members_used, members_written;
 
     unsigned int slot_base;
+    /* An output of a tessellation control shader with a value for each control point: the values that
+     * the invocations of the fork phase's first pass left, leaf_count for each control point. */
+    struct vsir_src_operand *hs_values;
     unsigned int idxtemp;
     bool idxtemp_declared;
     enum vsir_data_type idxtemp_type;
@@ -250,6 +253,8 @@ struct spvs_dyn
 {
     struct vsir_src_operand index;
     uint32_t leaf_stride, scalar_stride, byte_stride;
+    /* The number of elements the index chooses from. */
+    uint32_t count;
 };
 
 struct spvs_pointer
@@ -279,8 +284,6 @@ struct spvs_pointer
     struct vsir_src_operand vertex_index;
     /* How far the chain has gone into an arrayed input or a descriptor array. */
     unsigned int outer_done;
-    /* Nothing is read or written through the pointer. */
-    bool dead;
 };
 
 enum spvs_value_kind
@@ -426,8 +429,10 @@ struct spvs_parser
 
     struct spvs_variable *push_constants;
     /* A tessellation control shader is a hull shader's control point phase, and a fork phase that runs
-     * the module once for each control point, for the patch constants. */
-    bool hs_fork;
+     * the module once for each control point, for the patch constants. Where the module reads an output
+     * of a control point other than the invocation's, the fork phase runs it twice for each: a first
+     * pass leaves each control point's outputs (hs_values), the second reads them (hs_second_pass). */
+    bool hs_fork, hs_reads_control_points, hs_second_pass;
     unsigned int invocation;
     struct spvs_segment
     {
@@ -2432,18 +2437,6 @@ static void spvs_access(struct spvs_parser *p, struct spvs_pointer *ptr, const s
         return;
     }
 
-    /* A patch output that a tessellation control shader indexes with a value: in the fork phase the
-     * invocation is a constant; the control point phase writes no patch outputs. */
-    if (!is_const && type->kind != ST_STRUCT && type->kind != ST_VECTOR && var->kind == VAR_SSA
-            && var->is_output && p->type == VKD3D_SHADER_TYPE_HULL)
-    {
-        if (p->hs_fork)
-            spvs_todo(p, "A patch output of a tessellation control shader that is indexed with a value other "
-                    "than the invocation is not implemented.");
-        ptr->dead = true;
-        is_const = true;
-    }
-
     if (!is_const && type->kind != ST_STRUCT && type->kind != ST_VECTOR)
     {
         if (ptr->dyn_count == SPVS_MAX_DYN)
@@ -2496,6 +2489,7 @@ static void spvs_access(struct spvs_parser *p, struct spvs_pointer *ptr, const s
                 dyn->leaf_stride = type->elem->leaf_count;
                 dyn->scalar_stride = type->elem->scalar_count;
                 dyn->byte_stride = stride;
+                dyn->count = type->kind == ST_ARRAY ? type->count : 0;
             }
             else
             {
@@ -2526,6 +2520,7 @@ static void spvs_access(struct spvs_parser *p, struct spvs_pointer *ptr, const s
                 dyn->leaf_stride = 1;
                 dyn->scalar_stride = type->elem->scalar_count;
                 dyn->byte_stride = stride;
+                dyn->count = type->count;
             }
             else
             {
@@ -2814,6 +2809,99 @@ static void spvs_idxtemp_operand(struct spvs_parser *p, struct vsir_operand *reg
     spvs_set_index(p, &reg->idx[1], ptr->leaf, dyn ? &sum : NULL);
 }
 
+/* A hull shader has no indexable temporaries: where an access chain indexes an array or a matrix of one of
+ * its variables or inputs with a value, a load reads every element the index can choose and selects one, and
+ * a store writes every element with either the value or what it had. */
+static bool spvs_selects_elements(const struct spvs_parser *p, const struct spvs_pointer *ptr)
+{
+    return ptr->dyn_count && p->type == VKD3D_SHADER_TYPE_HULL
+            && (ptr->var->kind == VAR_SSA || ptr->var->kind == VAR_INPUT);
+}
+
+/* The pointers to the elements that the indices of ptr choose from, one after the other: *state is 0 before
+ * the first; returns false after the last. *leaf_offset is what spvs_dyn_sum() gives for the element. */
+static bool spvs_next_element(struct spvs_parser *p, const struct spvs_pointer *ptr, unsigned int *state,
+        struct spvs_pointer *element, unsigned int *leaf_offset)
+{
+    unsigned int i, n = *state, total = 1, index;
+
+    for (i = 0; i < ptr->dyn_count; ++i)
+    {
+        if (!ptr->dyn[i].count || !ptr->dyn[i].leaf_stride)
+            spvs_todo(p, "An index that is not a constant into an array without a size, in a hull shader, "
+                    "is not implemented.");
+        total *= ptr->dyn[i].count;
+        if (total > 1024)
+            spvs_todo(p, "An index that chooses from more than 1024 elements in a hull shader is not implemented.");
+    }
+    if (n >= total)
+        return false;
+    *state = n + 1;
+    *element = *ptr;
+    element->dyn_count = 0;
+    *leaf_offset = 0;
+    for (i = 0; i < ptr->dyn_count; ++i)
+    {
+        index = n % ptr->dyn[i].count;
+        n /= ptr->dyn[i].count;
+        *leaf_offset += index * ptr->dyn[i].leaf_stride;
+        element->scalar += index * ptr->dyn[i].scalar_stride;
+    }
+    element->leaf += *leaf_offset;
+    return true;
+}
+
+static struct vsir_src_operand spvs_load_leaf(struct spvs_parser *p, const struct spvs_pointer *ptr);
+static void spvs_store_leaf(struct spvs_parser *p, const struct spvs_pointer *ptr,
+        const struct vsir_src_operand *value);
+
+static struct vsir_src_operand spvs_load_selected(struct spvs_parser *p, const struct spvs_pointer *ptr)
+{
+    unsigned int comps = ptr->comp < 0 && !ptr->has_dyn_comp ? ptr->type->comps : 1, state = 0, offset;
+    struct vsir_src_operand sum, value, v, is_element;
+    struct spvs_pointer element;
+    bool first = true;
+
+    spvs_dyn_sum(p, ptr, STRIDE_LEAF, 1, &sum);
+    value = spvs_undef(ptr->type->data_type, comps);
+    while (spvs_next_element(p, ptr, &state, &element, &offset))
+    {
+        v = spvs_load_leaf(p, &element);
+        if (v.reg.type == VSIR_REGISTER_UNDEF)
+            continue;
+        if (first)
+        {
+            value = v;
+            first = false;
+            continue;
+        }
+        is_element = spvs_op2(p, VSIR_OP_IEQ, VSIR_DATA_U32, 1, sum, spvs_u32(offset));
+        value = spvs_op3(p, VSIR_OP_MOVC, v.reg.data_type, comps, spvs_splat(&is_element, comps), v, value);
+    }
+    return value;
+}
+
+static void spvs_store_selected(struct spvs_parser *p, const struct spvs_pointer *ptr,
+        const struct vsir_src_operand *value)
+{
+    unsigned int comps = ptr->comp < 0 && !ptr->has_dyn_comp ? ptr->type->comps : 1, state = 0, offset;
+    struct vsir_src_operand sum, old, new, is_element;
+    struct spvs_pointer element;
+
+    spvs_dyn_sum(p, ptr, STRIDE_LEAF, 1, &sum);
+    while (spvs_next_element(p, ptr, &state, &element, &offset))
+    {
+        old = spvs_load_leaf(p, &element);
+        new = *value;
+        if (old.reg.type != VSIR_REGISTER_UNDEF)
+        {
+            is_element = spvs_op2(p, VSIR_OP_IEQ, VSIR_DATA_U32, 1, sum, spvs_u32(offset));
+            new = spvs_op3(p, VSIR_OP_MOVC, old.reg.data_type, comps, spvs_splat(&is_element, comps), *value, old);
+        }
+        spvs_store_leaf(p, &element, &new);
+    }
+}
+
 /* The scalar or vector a pointer is at, or its component. */
 static struct vsir_src_operand spvs_load_leaf(struct spvs_parser *p, const struct spvs_pointer *ptr)
 {
@@ -2825,24 +2913,58 @@ static struct vsir_src_operand spvs_load_leaf(struct spvs_parser *p, const struc
     bool whole = ptr->comp < 0 && !ptr->has_dyn_comp;
 
     spvs_check_type(p, type);
-    if (ptr->dead)
-        return spvs_undef(data_type, comps);
+    if (spvs_selects_elements(p, ptr))
+        return spvs_load_selected(p, ptr);
     switch (var->kind)
     {
         case VAR_SSA:
             comps = p->slots[var->slot_base + ptr->leaf].comps;
-            if (var->is_output && var->per_vertex && p->hs_fork)
+            if (var->is_output && var->per_vertex && p->type == VKD3D_SHADER_TYPE_HULL && ptr->has_vertex)
             {
-                /* The control points are written; the fork phase reads them from their registers. */
-                const struct spvs_io_leaf *io = &var->io[ptr->leaf];
+                /* The invocation's own control point is the variable's value. Another one's is what its
+                 * invocation left in the fork phase's first pass. */
+                unsigned int count = p->program->output_control_point_count, k;
+                unsigned int leaves = var->type->elem->leaf_count;
+                struct vsir_src_operand own;
 
-                if (io->kind != IO_ELEMENT || io->unused || !ptr->has_vertex)
-                    spvs_todo(p, "A read of this output of a tessellation control shader is not implemented.");
-                value = spvs_io_operand(p, ptr, io, io->reg_data_type, comps);
-                if (ptr->vertex_dyn)
-                    value = spvs_op1(p, VSIR_OP_MOV, io->reg_data_type, comps, value);
-                value = spvs_typed(value, p->slots[var->slot_base + ptr->leaf].data_type);
-                break;
+                if (!p->hs_fork)
+                {
+                    if (!ptr->vertex_dyn || ptr->vertex_index.reg.type != VSIR_REGISTER_OUTPOINTID)
+                        p->hs_reads_control_points = true;
+                }
+                else if (p->hs_second_pass && (ptr->vertex_dyn || ptr->vertex != p->invocation))
+                {
+                    enum vsir_data_type slot_type = p->slots[var->slot_base + ptr->leaf].data_type;
+                    const struct vsir_src_operand *values = var->hs_values;
+
+                    if (!ptr->vertex_dyn)
+                    {
+                        if (ptr->vertex >= count)
+                            spvs_invalid(p, "Control point %u of output variable %u does not exist.",
+                                    ptr->vertex, var->id);
+                        value = values[ptr->vertex * leaves + ptr->leaf];
+                        break;
+                    }
+                    own = spvs_read_slot(p, var->slot_base + ptr->leaf, p->cur);
+                    value = spvs_undef(slot_type, comps);
+                    for (k = 0; k < count; ++k)
+                    {
+                        const struct vsir_src_operand *v = k == p->invocation ? &own : &values[k * leaves + ptr->leaf];
+                        struct vsir_src_operand is_k;
+
+                        if (v->reg.type == VSIR_REGISTER_UNDEF)
+                            continue;
+                        if (value.reg.type == VSIR_REGISTER_UNDEF)
+                        {
+                            value = *v;
+                            continue;
+                        }
+                        is_k = spvs_op2(p, VSIR_OP_IEQ, VSIR_DATA_U32, 1,
+                                spvs_typed(ptr->vertex_index, VSIR_DATA_U32), spvs_const(VSIR_DATA_U32, k));
+                        value = spvs_op3(p, VSIR_OP_MOVC, slot_type, comps, is_k, *v, value);
+                    }
+                    break;
+                }
             }
             value = spvs_read_slot(p, var->slot_base + ptr->leaf, p->cur);
             break;
@@ -2931,14 +3053,15 @@ static void spvs_store_leaf(struct spvs_parser *p, const struct spvs_pointer *pt
     unsigned int comps = type->comps, slot, i;
 
     spvs_check_type(p, type);
-    if (ptr->dead)
+    if (spvs_selects_elements(p, ptr))
+    {
+        spvs_store_selected(p, ptr, value);
         return;
+    }
     switch (var->kind)
     {
         case VAR_SSA:
             slot = var->slot_base + ptr->leaf;
-            if (var->is_output && var->per_vertex && p->hs_fork)
-                break;
             if (whole)
             {
                 new = *value;
@@ -3508,6 +3631,54 @@ static void spvs_setup_io(struct spvs_parser *p, struct spvs_variable *var)
     }
     var->io = spvs_alloc(p, max(type->leaf_count, 1) * sizeof(*var->io));
     spvs_io_walk(p, &w, type, &spvs_id(p, var->id)->deco, true);
+}
+
+/* The tessellation factors of the domain in a domain shader's patch constant signature, whether the module
+ * reads them or not: they are what every hull shader hands over, and a signature without them is one no
+ * Direct3D compiler writes (wined3d sizes the patch constant registers by it). */
+static void spvs_add_domain_factors(struct spvs_parser *p)
+{
+    struct vsir_signature *s = &p->program->patch_constant_signature;
+    enum vkd3d_shader_sysval_semantic outer, inner;
+    unsigned int outer_rows, inner_rows, i, old;
+
+    switch (p->program->tess_domain)
+    {
+        case VKD3D_TESSELLATOR_DOMAIN_QUAD:
+            outer = VKD3D_SHADER_SV_TESS_FACTOR_QUADEDGE;
+            inner = VKD3D_SHADER_SV_TESS_FACTOR_QUADINT;
+            outer_rows = 4;
+            inner_rows = 2;
+            break;
+        case VKD3D_TESSELLATOR_DOMAIN_TRIANGLE:
+            outer = VKD3D_SHADER_SV_TESS_FACTOR_TRIEDGE;
+            inner = VKD3D_SHADER_SV_TESS_FACTOR_TRIINT;
+            outer_rows = 3;
+            inner_rows = 1;
+            break;
+        case VKD3D_TESSELLATOR_DOMAIN_LINE:
+            for (i = 0; i < 2; ++i)
+            {
+                old = s->element_count;
+                spvs_add_element(p, s, "SV_TessFactor", i, i ? VKD3D_SHADER_SV_TESS_FACTOR_LINEDET
+                        : VKD3D_SHADER_SV_TESS_FACTOR_LINEDEN, VSIR_DATA_F32, SPVS_REGISTER_UNASSIGNED, 1, 0, 0);
+                if (s->element_count != old)
+                    s->elements[old].used_mask = 0;
+            }
+            return;
+        default:
+            return;
+    }
+    old = s->element_count;
+    i = spvs_add_element(p, s, "SV_TessFactor", 0, outer, VSIR_DATA_F32, SPVS_REGISTER_UNASSIGNED, 1, 0, 0);
+    if (s->element_count != old)
+        s->elements[i].used_mask = 0;
+    s->elements[i].register_count = outer_rows;
+    old = s->element_count;
+    i = spvs_add_element(p, s, "SV_InsideTessFactor", 0, inner, VSIR_DATA_F32, SPVS_REGISTER_UNASSIGNED, 1, 0, 0);
+    if (s->element_count != old)
+        s->elements[i].used_mask = 0;
+    s->elements[i].register_count = inner_rows;
 }
 
 /* Registers for the elements of built-ins, after those of the locations. */
@@ -4182,7 +4353,7 @@ static struct spvs_variable *spvs_setup_variable(struct spvs_parser *p, struct s
             /* fall through */
         case SpvStorageClassFunction:
         case SpvStorageClassPrivate:
-            if (var->dynamic && !(var->is_output && p->type == VKD3D_SHADER_TYPE_HULL))
+            if (var->dynamic && p->type != VKD3D_SHADER_TYPE_HULL)
             {
                 var->kind = VAR_MEMORY;
                 spvs_declare_idxtemp(p, var);
@@ -6097,7 +6268,7 @@ static void spvs_emit_function(struct spvs_parser *p, struct spvs_function *func
                 if (var->storage_class != SpvStorageClassFunction)
                     spvs_invalid(p, "Variable %u of a function is not of the Function storage class.", var->id);
                 /* Each call has its own values. */
-                if (var->dynamic)
+                if (var->dynamic && p->type != VKD3D_SHADER_TYPE_HULL)
                 {
                     var->kind = VAR_MEMORY;
                     if (!var->idxtemp_declared)
@@ -8016,6 +8187,9 @@ static void spvs_copy_input(struct spvs_parser *p, struct spvs_variable *var)
     struct spvs_pointer ptr;
 
     spvs_declare_idxtemp(p, var);
+    /* A tessellation shader's arrays may be longer than the patch (gl_MaxPatchVertices). */
+    if (var->per_vertex && (p->type == VKD3D_SHADER_TYPE_HULL || p->type == VKD3D_SHADER_TYPE_DOMAIN))
+        vertices = min(vertices, p->program->input_control_point_count);
     for (vertex = 0; vertex < vertices; ++vertex)
     {
         for (leaf = 0; leaf < leaves; ++leaf)
@@ -8076,6 +8250,25 @@ static void spvs_initialise_variables(struct spvs_parser *p, bool reset)
     }
 }
 
+/* Keeps what the invocation that ran last left in the outputs of its control point. */
+static void spvs_keep_control_point(struct spvs_parser *p, unsigned int control_point)
+{
+    unsigned int count = p->program->output_control_point_count, leaves, i, j;
+
+    for (i = 0; i < p->var_count; ++i)
+    {
+        struct spvs_variable *var = p->vars[i];
+
+        if (!var->is_output || !var->per_vertex || var->kind != VAR_SSA)
+            continue;
+        leaves = var->type->elem->leaf_count;
+        if (!var->hs_values)
+            var->hs_values = spvs_alloc(p, count * max(leaves, 1) * sizeof(*var->hs_values));
+        for (j = 0; j < leaves; ++j)
+            var->hs_values[control_point * leaves + j] = spvs_read_slot(p, var->slot_base + j, p->cur);
+    }
+}
+
 static void spvs_run(struct spvs_parser *p)
 {
     const struct vkd3d_shader_compile_info *compile_info = p->compile_info;
@@ -8119,6 +8312,28 @@ static void spvs_run(struct spvs_parser *p)
     spvs_execution_modes(p);
     spvs_scan(p);
 
+    /* The patch variables of a tessellation shader in the order of their locations: wined3d hands a hull
+     * shader's patch constants to the domain shader by their order in the signatures. */
+    for (;;)
+    {
+        struct spvs_variable *next = NULL;
+
+        for (i = 0; i < p->var_count; ++i)
+        {
+            struct spvs_variable *var = p->vars[i];
+            const struct spvs_deco *deco = &spvs_id(p, var->id)->deco;
+
+            if (!var->used || var->kind != VAR_NONE || (deco->flags & (DECO_PATCH | DECO_LOCATION))
+                    != (DECO_PATCH | DECO_LOCATION) || var->storage_class != (p->type == VKD3D_SHADER_TYPE_HULL
+                    ? SpvStorageClassOutput : SpvStorageClassInput))
+                continue;
+            if (!next || deco->location < spvs_id(p, next->id)->deco.location)
+                next = var;
+        }
+        if (!next || (p->type != VKD3D_SHADER_TYPE_HULL && p->type != VKD3D_SHADER_TYPE_DOMAIN))
+            break;
+        spvs_setup_variable(p, next);
+    }
     for (i = 0; i < p->var_count; ++i)
     {
         struct spvs_variable *var = p->vars[i];
@@ -8148,13 +8363,9 @@ static void spvs_run(struct spvs_parser *p)
     spvs_start_block(p, spvs_new_block(p, 0));
     for (i = 0; i < p->var_count; ++i)
     {
-        if (p->vars[i]->used && p->vars[i]->kind == VAR_INPUT && p->vars[i]->dynamic)
-        {
-            if (p->type == VKD3D_SHADER_TYPE_HULL)
-                spvs_todo(p, "An input of a tessellation control shader whose arrays are indexed with values "
-                        "is not implemented.");
+        if (p->vars[i]->used && p->vars[i]->kind == VAR_INPUT && p->vars[i]->dynamic
+                && p->type != VKD3D_SHADER_TYPE_HULL)
             spvs_copy_input(p, p->vars[i]);
-        }
     }
     spvs_initialise_variables(p, false);
     spvs_emit_function(p, entry, NULL);
@@ -8171,6 +8382,17 @@ static void spvs_run(struct spvs_parser *p)
         p->segment_count = 2;
         p->hs_fork = true;
         spvs_start_block(p, spvs_new_block(p, 0));
+        if (p->hs_reads_control_points)
+        {
+            for (i = 0; i < p->program->output_control_point_count; ++i)
+            {
+                p->invocation = i;
+                spvs_initialise_variables(p, true);
+                spvs_emit_function(p, entry, call);
+                spvs_keep_control_point(p, i);
+            }
+            p->hs_second_pass = true;
+        }
         for (i = 0; i < p->program->output_control_point_count; ++i)
         {
             p->invocation = i;
@@ -8192,6 +8414,8 @@ static void spvs_run(struct spvs_parser *p)
         if (var->kind == VAR_RESOURCE && var->has_sampler && var->comparison)
             p->dcls[var->sampler_dcl].flags |= VKD3DSI_SAMPLER_COMPARISON_MODE;
     }
+    if (p->type == VKD3D_SHADER_TYPE_DOMAIN)
+        spvs_add_domain_factors(p);
     spvs_assign_registers(p, &p->program->input_signature);
     spvs_assign_registers(p, &p->program->output_signature);
     spvs_assign_registers(p, &p->program->patch_constant_signature);

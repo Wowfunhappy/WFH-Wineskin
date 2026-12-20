@@ -2800,9 +2800,12 @@ struct vkd3d_shader_spirv_source_info
     /** See VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS. */
     unsigned int draw_argument_register;
     /**
-     * Tessellation shaders: the number of control points of the input patch,
-     * the pipeline's patchControlPoints. 0 takes the size of the module's
-     * input arrays.
+     * Tessellation shaders: the number of control points of the shader's
+     * input patch. For a tessellation control shader that is the pipeline's
+     * patchControlPoints; for a tessellation evaluation shader it is the
+     * number of vertices the control shader declares for its output patch
+     * (OutputVertices), which is also the shader's gl_PatchVerticesIn. 0 takes
+     * the size of the module's input arrays.
      */
     unsigned int patch_control_points;
     /**
