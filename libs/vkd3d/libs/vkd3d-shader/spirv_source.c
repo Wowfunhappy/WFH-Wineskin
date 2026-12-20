@@ -3640,47 +3640,58 @@ static struct vsir_src_operand spvs_draw_parameter(struct spvs_parser *p, unsign
     src.reg.idx[1].offset = p->info->draw_parameter_register;
     src.reg.idx[2].offset = 0;
     src.swizzle = vkd3d_shader_create_swizzle(component, component, component, component);
-    if (component < 2 && (p->info->flags & VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS))
-    {
-        /* See VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS. */
-        struct vsir_src_operand offset = src;
-        unsigned int id;
-
-        if (!p->draw_arguments_declared)
-        {
-            struct vkd3d_shader_resource *resource;
-
-            p->draw_arguments_id = p->srv_count++;
-            ins = spvs_dcl(p, VSIR_OP_DCL_RESOURCE_RAW);
-            ins->resource_type = VKD3D_SHADER_RESOURCE_BUFFER;
-            resource = &ins->declaration.raw_resource.resource;
-            resource->range.space = p->info->draw_parameter_space;
-            resource->range.first = p->info->draw_argument_register;
-            resource->range.last = p->info->draw_argument_register;
-            resource->reg.modifiers = 0;
-            resource->reg.shift = 0;
-            vsir_operand_init(&resource->reg.reg, VSIR_REGISTER_RESOURCE, VSIR_DATA_UNUSED, 3);
-            resource->reg.reg.idx[0].offset = p->draw_arguments_id;
-            resource->reg.reg.idx[1].offset = p->info->draw_argument_register;
-            resource->reg.reg.idx[2].offset = p->info->draw_argument_register;
-            resource->reg.write_mask = 0;
-            p->program->global_flags |= VKD3DSGF_ENABLE_RAW_AND_STRUCTURED_BUFFERS;
-            p->draw_arguments_declared = true;
-        }
-        offset.swizzle = vkd3d_shader_create_swizzle(3, 3, 3, 3);
-        ins = spvs_ins(p, VSIR_OP_LD_RAW, 1, 2);
-        id = p->program->ssa_count++;
-        spvs_ssa_dst(&ins->dst[0], id, VSIR_DATA_U32, 2);
-        ins->src[0] = offset;
-        vsir_src_operand_init(&ins->src[1], VSIR_REGISTER_RESOURCE, VSIR_DATA_UNUSED, 2);
-        ins->src[1].reg.dimension = VSIR_DIMENSION_VEC4;
-        ins->src[1].reg.idx[0].offset = p->draw_arguments_id;
-        ins->src[1].reg.idx[1].offset = p->info->draw_argument_register;
-        ins->src[1].swizzle = spvs_swizzle(2);
-        offset = spvs_ssa(id, VSIR_DATA_U32, 2);
-        return spvs_op2(p, VSIR_OP_IADD, VSIR_DATA_U32, 1, src, spvs_comp(&offset, component));
-    }
     return src;
+}
+
+/* The first vertex (0) or first instance (1) of the draw; see VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS. */
+static struct vsir_src_operand spvs_draw_base(struct spvs_parser *p, unsigned int component)
+{
+    struct vsir_src_operand src = spvs_draw_parameter(p, component), offset;
+    struct vkd3d_shader_instruction *ins;
+    unsigned int id;
+
+    if (!(p->info->flags & VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS))
+        return src;
+    offset = src;
+    offset.swizzle = vkd3d_shader_create_swizzle(3, 3, 3, 3);
+    if (!component)
+    {
+        /* The second vector's fourth component. */
+        src.reg.idx[2].offset = 1;
+        src.swizzle = vkd3d_shader_create_swizzle(3, 3, 3, 3);
+    }
+    if (!p->draw_arguments_declared)
+    {
+        struct vkd3d_shader_resource *resource;
+
+        p->draw_arguments_id = p->srv_count++;
+        ins = spvs_dcl(p, VSIR_OP_DCL_RESOURCE_RAW);
+        ins->resource_type = VKD3D_SHADER_RESOURCE_BUFFER;
+        resource = &ins->declaration.raw_resource.resource;
+        resource->range.space = p->info->draw_parameter_space;
+        resource->range.first = p->info->draw_argument_register;
+        resource->range.last = p->info->draw_argument_register;
+        resource->reg.modifiers = 0;
+        resource->reg.shift = 0;
+        vsir_operand_init(&resource->reg.reg, VSIR_REGISTER_RESOURCE, VSIR_DATA_UNUSED, 3);
+        resource->reg.reg.idx[0].offset = p->draw_arguments_id;
+        resource->reg.reg.idx[1].offset = p->info->draw_argument_register;
+        resource->reg.reg.idx[2].offset = p->info->draw_argument_register;
+        resource->reg.write_mask = 0;
+        p->program->global_flags |= VKD3DSGF_ENABLE_RAW_AND_STRUCTURED_BUFFERS;
+        p->draw_arguments_declared = true;
+    }
+    ins = spvs_ins(p, VSIR_OP_LD_RAW, 1, 2);
+    id = p->program->ssa_count++;
+    spvs_ssa_dst(&ins->dst[0], id, VSIR_DATA_U32, 2);
+    ins->src[0] = offset;
+    vsir_src_operand_init(&ins->src[1], VSIR_REGISTER_RESOURCE, VSIR_DATA_UNUSED, 2);
+    ins->src[1].reg.dimension = VSIR_DIMENSION_VEC4;
+    ins->src[1].reg.idx[0].offset = p->draw_arguments_id;
+    ins->src[1].reg.idx[1].offset = p->info->draw_argument_register;
+    ins->src[1].swizzle = spvs_swizzle(2);
+    offset = spvs_ssa(id, VSIR_DATA_U32, 2);
+    return spvs_op2(p, VSIR_OP_IADD, VSIR_DATA_U32, 1, src, spvs_comp(&offset, component));
 }
 
 static struct vsir_src_operand spvs_input_leaf(struct spvs_parser *p, const struct spvs_pointer *ptr,
@@ -3748,15 +3759,15 @@ static struct vsir_src_operand spvs_input_leaf(struct spvs_parser *p, const stru
                 /* The second vector of the draw parameters. */
                 static const unsigned int xyz[VKD3D_VEC4_SIZE] = {0, 1, 2, 2};
 
-                src = spvs_draw_parameter(p, 2);
+                src = spvs_draw_parameter(p, 0);
                 src.reg.idx[2].offset = 1;
                 src.swizzle = VKD3D_SHADER_NO_SWIZZLE;
                 return spvs_typed(spvs_select(&src, 3, xyz), data_type);
             }
             case SpvBuiltInBaseVertex:
-                return spvs_typed(spvs_draw_parameter(p, 0), data_type);
+                return spvs_typed(spvs_draw_base(p, 0), data_type);
             case SpvBuiltInBaseInstance:
-                return spvs_typed(spvs_draw_parameter(p, 1), data_type);
+                return spvs_typed(spvs_draw_base(p, 1), data_type);
             case SpvBuiltInDrawIndex:
                 return spvs_typed(spvs_draw_parameter(p, 2), data_type);
             case SpvBuiltInViewIndex:
@@ -3785,7 +3796,7 @@ static struct vsir_src_operand spvs_input_leaf(struct spvs_parser *p, const stru
             if (!p->info || !(p->info->flags & VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS))
                 return spvs_typed(src, data_type);
             return spvs_op2(p, VSIR_OP_IADD, data_type, 1, spvs_typed(src, data_type),
-                    spvs_typed(spvs_draw_parameter(p, io->builtin == SpvBuiltInInstanceIndex), data_type));
+                    spvs_typed(io->builtin == SpvBuiltInInstanceIndex ? spvs_draw_base(p, 1) : spvs_draw_parameter(p, 0), data_type));
 
         default:
             return spvs_typed(src, data_type);

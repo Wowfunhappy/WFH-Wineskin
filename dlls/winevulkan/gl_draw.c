@@ -1490,7 +1490,7 @@ static void bind_draw_parameters(struct gl_vk_device *device, const struct gl_vk
             desc.access = WINED3D_RESOURCE_ACCESS_GPU;
             if (FAILED(wined3d_buffer_create(device->wined3d_device, &desc, NULL, NULL, &null_parent_ops, &device->draw_parameter_buffers[i])))
                 continue;
-            device->draw_parameters[i][7] = ~0u; /* differs from any parameters */
+            memset(device->draw_parameters[i], 0xff, sizeof(device->draw_parameters[i])); /* differs from any parameters */
         }
         if (memcmp(device->draw_parameters[i], parameters, sizeof(device->draw_parameters[i])))
         {
@@ -1684,7 +1684,8 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
     }
     if (!draw_prepare(device, state, indexed)) return;
     {
-        const uint32_t parameters[8] = {indexed ? (uint32_t)vertex_offset : first, first_instance};
+        const uint32_t base = indexed ? (uint32_t)vertex_offset : first;
+        const uint32_t parameters[8] = {base, first_instance, 0, 0, 0, 0, 0, base};
         bind_draw_parameters(device, state->pipelines[0], GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, NULL);
     }
     ++device->perf.draws;
@@ -1722,6 +1723,7 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
                 whole.range = buffer->size & ~(VkDeviceSize)3;
                 view = buffer_view_for_draw(device, &whole);
             }
+            /* wined3d's vertex number counts from the first vertex in an indirect draw: nothing is added to it. */
             if (view) parameters[3] = words_at;
             else
             {
@@ -1730,7 +1732,7 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
                 read_reason = GL_VK_READ_ARGUMENTS;
                 words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, words_at, 2 * sizeof(uint32_t), GL_VK_MEMORY_READ);
                 read_reason = GL_VK_READ_OTHER;
-                parameters[0] = words[0];
+                parameters[7] = words[0];
                 parameters[1] = words[1];
             }
             bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, view);

@@ -2731,13 +2731,18 @@ enum vkd3d_shader_spirv_source_flags
      */
     VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS = 0x00000002,
     /**
-     * With VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS, for draws whose
-     * arguments only the GPU has: the raw buffer \a draw_argument_register of
-     * register space \a draw_parameter_space is read as well. The first vertex
-     * and the first instance are the first two components of the constant
-     * buffer's first vector plus the two 32-bit words of that buffer at the
-     * byte offset in the vector's fourth component. A caller with the
-     * parameters at hand binds a buffer of zeroes there.
+     * With VKD3D_SHADER_SPIRV_SOURCE_DRAW_PARAMETERS, for indirect draws,
+     * whose arguments may be only on the GPU: the raw buffer
+     * \a draw_argument_register of register space \a draw_parameter_space is
+     * read as well, at the byte offset in the fourth component of the constant
+     * buffer's first vector, where its two 32-bit words are a first vertex and
+     * a first instance. VertexIndex is SV_VertexID plus the first vector's
+     * first component, as without this flag (0 where SV_VertexID counts from
+     * the first vertex already). InstanceIndex is SV_InstanceID plus
+     * BaseInstance. BaseInstance is the vector's second component plus the
+     * buffer's second word; BaseVertex is the fourth component of the second
+     * vector plus the buffer's first word. A caller with the values at hand
+     * puts them in the constant buffer and binds a buffer of zeroes.
      */
     VKD3D_SHADER_SPIRV_SOURCE_DRAW_ARGUMENTS = 0x00000004,
 
