@@ -478,12 +478,7 @@ HRESULT WINAPI D3D11On12CreateDevice(IUnknown *device, UINT flags,
     if (!device || !queues || !queue_count || node_mask > 1 || (flags & ~known_flags)
             || (feature_level_count && !feature_levels)) return E_INVALIDARG;
     for (i = 0; i < queue_count; ++i) if (!queues[i]) return E_INVALIDARG;
-    /* WINESKIN: see wined3d_api_enabled() */
-    if (!wined3d_api_enabled(WINED3D_API_DIRECTX11))
-    {
-        WARN("Direct3D 11 is off, returning DXGI_ERROR_UNSUPPORTED.\n");
-        return DXGI_ERROR_UNSUPPORTED;
-    }
+    /* WINESKIN: a Direct3D 12 device is all this takes, whatever wined3d_api_enabled() says of Direct3D 11. */
     if (flags & (D3D11_CREATE_DEVICE_DEBUG | D3D11_CREATE_DEVICE_VIDEO_SUPPORT))
         FIXME("Ignoring flags %#x.\n", flags & (D3D11_CREATE_DEVICE_DEBUG | D3D11_CREATE_DEVICE_VIDEO_SUPPORT));
     if (FAILED(IUnknown_QueryInterface(device, &IID_ID3D12Device, (void **)&d3d12)))

@@ -1085,7 +1085,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
  * - "DirectX10": D3D10CreateDevice(AndSwapChain) and D3D10CreateDevice1(AndSwapChain1) make no device on the
  *   graphics card (DXGI_ERROR_UNSUPPORTED).
  * - "DirectX11": D3D11CreateDevice(AndSwapChain) makes none on the graphics card (DXGI_ERROR_UNSUPPORTED), at any
- *   feature level, and D3D11On12CreateDevice makes none either. Feature levels 10_0 and 10_1 asked of Direct3D 11
+ *   feature level. D3D11On12CreateDevice is Direct3D 12's (the owner, 12-20): it takes a Direct3D 12 device, which
+ *   there is only with "DirectX12", and makes its device with or without "DirectX11". Feature levels 10_0 and 10_1 asked of Direct3D 11
  *   are Direct3D 11: "DirectX10" says nothing about them. Direct3D 10 devices are made by d3d11.dll's
  *   D3D11CoreCreateDevice(), which has no switch, and so is the wined3d device of Direct3D 12.
  * - "DirectX12": D3D12CreateDevice() makes no device (DXGI_ERROR_UNSUPPORTED), also when asked only whether it

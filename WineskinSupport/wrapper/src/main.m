@@ -1830,8 +1830,6 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
         NSString *key = GraphicsAPIKeys()[boxes.count];
         NSButton *box = [self checkbox:title key:key frame:NSMakeRect(x, y, 90, 20)];
         box.state = GraphicsAPIEnabled(self.wrapper.config, key) ? NSOnState : NSOffState;
-        box.toolTip = @"The graphics interfaces the program finds, besides DirectX 9 and older. A program that can use "
-            @"several picks the one it likes best; turn that one off here if it runs better with another.";
         [boxes addObject:box];
         [self.busyControls addObject:box];
         x += 90;
