@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# WINESKIN: part of WFH Wineskin, not of Wine.
+# WINESKIN: part of Wineskin, not of Wine.
 #
-# Update wrappers made from WFH Wineskin.app to the engine and launcher of this build, preserving each
+# Update wrappers made from Wineskin.app to the engine and launcher of this build, preserving each
 # wrapper's Windows environment, settings, name and icon. Every wrapper carries its own engine; this
 # replaces that copy, then has Wine update the wrapper's prefix, which refreshes the files a prefix
 # takes from its engine (the visual style, registry defaults, and the system modules, for which the
@@ -17,13 +17,13 @@
 set -e
 cd "`dirname "$0"`"
 
-template_app="../../build/WFH Wineskin.app"
+template_app="../../build/Wineskin.app"
 template_contents="$template_app/Contents"
 
 if [ ! -x "$template_contents/MacOS/Wineskin" ] ||
    [ ! -x "$template_contents/Resources/Engine/bin/wine" ]
 then
-	echo "Error: Build WFH Wineskin.app (build.sh, then wrapper/build-wrapper.sh) before updating existing wrappers."
+	echo "Error: Build Wineskin.app (build.sh, then wrapper/build-wrapper.sh) before updating existing wrappers."
 	exit 1
 fi
 
@@ -242,10 +242,10 @@ if [ "$interactive_mode" = true ]
 then
 	if [ ${#invalid_apps[@]} -eq 1 ]
 	then
-		alert "${invalid_apps[0]} was not modified because it is not a WFH Wineskin wrapper." "" critical
+		alert "${invalid_apps[0]} was not modified because it is not a Wineskin wrapper." "" critical
 	elif [ ${#invalid_apps[@]} -gt 1 ]
 	then
-		alert "These apps were not modified because they are not WFH Wineskin wrappers:" "$(printf "%s\n" "${invalid_apps[@]}")" critical
+		alert "These apps were not modified because they are not Wineskin wrappers:" "$(printf "%s\n" "${invalid_apps[@]}")" critical
 	fi
 
 	if [ ${#failed_apps[@]} -eq 1 ]

@@ -1,7 +1,7 @@
-# WFH Wineskin
+# Wineskin
 
 `WineskinSupport/` holds everything that makes this Wine fork build and run on **OS X 10.9.5 Mavericks**,
-and that packages it as a **WFH Wineskin wrapper**: a single app that holds a Wine engine, a Windows environment and the program it
+and that packages it as a **Wineskin wrapper**: a single app that holds a Wine engine, a Windows environment and the program it
 runs. A blank wrapper is copied once per program; there is no separate wrapper-creation app.
 
 The build runs on a 10.9 host with the in-tree clang 22 against the **running system's own headers and
@@ -44,7 +44,7 @@ WineskinSupport/
 └── wrapper/
     ├── src/main.m          the launcher and configuration window
     ├── Info.plist
-    └── build-wrapper.sh    assemble build/WFH Wineskin.app
+    └── build-wrapper.sh    assemble build/Wineskin.app
 ```
 
 ## Building
@@ -57,7 +57,7 @@ WineskinSupport/
    offline. The media runtime takes about a quarter of an hour the first time.
 4. `WineskinSupport/build.sh` — wait for `REBUILD DONE (rc=0)` in `/tmp/wineskin_build.log`. It builds the
    polyfill layer first, on every run.
-5. `WineskinSupport/wrapper/build-wrapper.sh` — produces `build/WFH Wineskin.app`, a blank wrapper.
+5. `WineskinSupport/wrapper/build-wrapper.sh` — produces `build/Wineskin.app`, a blank wrapper.
 
 ## Compilers and linkers
 
@@ -908,7 +908,7 @@ engine files) is in `~/Library/Caches/Wineskin/Files` and `Libraries`. All of it
 
 Each wrapper carries its own engine and is independent of every other. `wrapper/Update Existing
 Wrappers.command` brings wrappers up to this build: it replaces a wrapper's engine and launcher with
-those of `build/WFH Wineskin.app`, keeps its Windows environment, settings, name and icon, and has Wine
+those of `build/Wineskin.app`, keeps its Windows environment, settings, name and icon, and has Wine
 update the prefix (`wineboot --update`), which refreshes the files a prefix copies from its engine: the
 visual style, placeholder DLLs and registry defaults. Run it with no arguments to choose wrappers in a
 dialog, with wrapper paths, or with `--update-apps-folder` for every wrapper in /Applications.
@@ -924,7 +924,7 @@ program changes (chosen in the configuration window, or found changed at launch;
 icon group from its resources and writes it as `Contents/Resources/Wineskin.icns`. A program without an
 icon gets `Blank.icns`, the blank wrapper's.
 
-Opening a wrapper with no program, or with Command held, shows the configuration window: the program and its arguments, install
+Opening a wrapper with no program, or with Option held, shows the configuration window: the program and its arguments, install
 software, Wine's tools (configuration, registry, command prompt, task manager), and the Mac driver options, among them "Full screen in its own Space" (see "Full screen
 and display modes").
 

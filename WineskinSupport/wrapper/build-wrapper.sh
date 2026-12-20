@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-wrapper.sh -- build the launcher and assemble build/WFH Wineskin.app around build/engine: a blank
+# build-wrapper.sh -- build the launcher and assemble build/Wineskin.app around build/engine: a blank
 # wrapper with its Windows environment already made. Copy it, rename the copy after the program it will
 # hold, and open it.
 set -euo pipefail
@@ -8,7 +8,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 build_log_open
 . "$HERE/../scripts/env.sh"
 ENGINE="$WS_REPO/build/engine"
-APP="$WS_REPO/build/WFH Wineskin.app"
+APP="$WS_REPO/build/Wineskin.app"
 [ -x "$ENGINE/Contents/Resources/Engine/bin/wine" ] || { echo "no engine at $ENGINE; run build.sh first" >&2; exit 1; }
 echo "### wrapper"
 mkdir -p "$HERE/build"

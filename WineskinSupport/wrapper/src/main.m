@@ -1,5 +1,5 @@
 /*
- * WFH Wineskin launcher.
+ * Wineskin launcher.
  *
  * One app bundle is the whole wrapper:
  *   Contents/MacOS/Wineskin                 this launcher
@@ -13,7 +13,7 @@
  * A configured wrapper runs its program in this process: before AppKit starts, the launcher execs Wine.
  * Every Wine process carries CFProcessPath, naming this launcher, from which CoreFoundation finds its main
  * bundle: the program is this app to the system -- one Dock icon, Keep in Dock and Recent Items. With no
- * program configured, or with Command held at launch, the launcher shows the configuration window instead.
+ * program configured, or with Option held at launch, the launcher shows the configuration window instead.
  *
  * A wrapper is named by its bundle's file name: a copy renamed "Prince of Persia.app" is the application
  * "Prince of Persia", with an identifier of its own, so the system never confuses one wrapper for another.
@@ -260,7 +260,7 @@ static void ShowLaunchFailure(NSString *message, NSString *information)
     [NSApp activateIgnoringOtherApps:YES];
     alert.messageText = message;
     alert.informativeText = [information stringByAppendingString:
-        @"\n\nHold ⌘ while opening this app to change its settings."];
+        @"\n\nHold Option while opening this app to change its settings."];
     [alert runModal];
 }
 
@@ -1665,7 +1665,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
         chdir([[program stringByDeletingLastPathComponent] fileSystemRepresentation]);
     int fd = open([log fileSystemRepresentation], O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
-    for (NSString *line in profileLog) fprintf(stderr, "WFH Wineskin: %s\n", line.UTF8String);
+    for (NSString *line in profileLog) fprintf(stderr, "Wineskin: %s\n", line.UTF8String);
 
     for (NSString *key in [[[NSProcessInfo processInfo] environment] allKeys])
         if (!env[key]) unsetenv([key UTF8String]);
@@ -1764,7 +1764,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 484)
                                               styleMask:NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
                                                 backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = [NSString stringWithFormat:@"%@ — WFH Wineskin", [self.wrapper name]];
+    self.window.title = [NSString stringWithFormat:@"%@ — Wineskin", [self.wrapper name]];
     self.window.delegate = self;
     [self.window center];
 
@@ -1840,7 +1840,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.spinner.controlSize = NSSmallControlSize;
     self.spinner.displayedWhenStopped = NO;
     [self.window.contentView addSubview:self.spinner];
-    self.status = [self label:@"Hold ⌘ while opening this app to return to this window."
+    self.status = [self label:@"Hold Option while opening this app to return to this window."
                         frame:NSMakeRect(42, 16, 380, 20) bold:NO];
     self.status.textColor = [NSColor disabledControlTextColor];
     self.doneButton = [self button:@"Done" action:@selector(done:) frame:NSMakeRect(434, 10, 110, 32)];
@@ -2735,19 +2735,19 @@ int main(int argc, const char *argv[])
             WaitForWineserver(w);
             return 0;
         }
-        BOOL commandHeld = (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskCommand) != 0;
+        BOOL optionHeld = (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlternate) != 0;
         for (int i = 1; i < argc; i++)
-            if (!strcmp(argv[i], kConfigureArgument.UTF8String)) commandHeld = YES;
+            if (!strcmp(argv[i], kConfigureArgument.UTF8String)) optionHeld = YES;
         Wrapper *wrapper = [[Wrapper alloc] init];
         BOOL configChanged;
         IdentityChange change = UpdateIdentity(wrapper.config, &configChanged);
         if (configChanged) [wrapper save];
         if (change == IdentityIdentifierChanged)
             AskToOpenAgain();
-        if (change == IdentityNameChanged && Relaunch(commandHeld))
+        if (change == IdentityNameChanged && Relaunch(optionHeld))
             return 0;
 
-        if (!commandHeld && [wrapper canRun])
+        if (!optionHeld && [wrapper canRun])
             ExecProgram(wrapper, @[]);
 
         signal(SIGPIPE, SIG_IGN);
