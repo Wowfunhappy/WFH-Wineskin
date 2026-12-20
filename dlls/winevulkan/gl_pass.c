@@ -264,6 +264,15 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
         char name[64];
 
         TRACE_(vulkan_perf)("end of pass %03u.\n", number);
+        if (subpass->depth != VK_ATTACHMENT_UNUSED && !device->dump_start_frame
+                && framebuffer->attachments[subpass->depth]->image->samples == VK_SAMPLE_COUNT_1_BIT)
+        {
+            const struct gl_vk_image_view *view = framebuffer->attachments[subpass->depth];
+
+            snprintf(name, sizeof(name), "pass-%03u-depth-fmt%u-%ux%u", number, view->image->format, view->image->extent.width,
+                    view->image->extent.height);
+            gl_vk_dump_depth(device, view->image, name);
+        }
         for (i = 0; i < subpass->color_count; ++i)
         {
             const struct gl_vk_image_view *view;

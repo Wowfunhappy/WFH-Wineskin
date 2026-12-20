@@ -506,6 +506,62 @@ void gl_vk_dump_slice(struct gl_vk_device *device, const struct gl_vk_image *ima
     wined3d_texture_decref(staging);
 }
 
+/* A depth attachment's level 0: the depths as 32-bit floats, row after row, in <directory>\<name>.f32. */
+void gl_vk_dump_depth(struct gl_vk_device *device, const struct gl_vk_image *image, const char *name)
+{
+    unsigned int width = image->extent.width, height = image->extent.height, x, y, covered = 0;
+    struct wined3d_box box = {0, 0, width, height, 0, 1};
+    struct wined3d_resource_desc desc;
+    struct wined3d_texture *staging;
+    struct wined3d_map_desc map;
+    float low = 1e30f, high = -1e30f, *row;
+    char path[MAX_PATH + 64];
+    double sum = 0;
+    DWORD written;
+    HANDLE file;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.resource_type = WINED3D_RTYPE_TEXTURE_2D;
+    desc.format = gl_vk_image_format(image, image->format);
+    desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = 1;
+    if (FAILED(wined3d_texture_create(device->wined3d_device, &desc, 1, 1, 0, NULL, NULL, &null_parent_ops, &staging))) return;
+    wined3d_device_context_copy_sub_resource_region(device->context, wined3d_texture_get_resource(staging), 0, 0, 0, 0,
+            wined3d_texture_get_resource(image->texture), 0, &box, 0);
+    if (SUCCEEDED(wined3d_device_context_map(device->context, wined3d_texture_get_resource(staging), 0, &map, NULL, WINED3D_MAP_READ))
+            && (row = malloc(width * sizeof(*row))))
+    {
+        snprintf(path, sizeof(path), "%s\\%s.f32", dump_directory, name);
+        file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        for (y = 0; y < height; ++y)
+        {
+            const unsigned char *texels = (const unsigned char *)map.data + y * map.row_pitch;
+            for (x = 0; x < width; ++x)
+            {
+                float v;
+                if (image->format == VK_FORMAT_D32_SFLOAT_S8_UINT) v = ((const float *)texels)[x * 2];
+                else if (image->format == VK_FORMAT_D32_SFLOAT) v = ((const float *)texels)[x];
+                else if (image->format == VK_FORMAT_D16_UNORM) v = ((const unsigned short *)texels)[x] / 65535.0f;
+                else v = (((const unsigned int *)texels)[x] >> 8) / 16777215.0f;
+                if (v < low) low = v;
+                if (v > high) high = v;
+                if (v != 0.0f && v != 1.0f) ++covered;
+                sum += v;
+                row[x] = v;
+            }
+            if (file != INVALID_HANDLE_VALUE) WriteFile(file, row, width * sizeof(*row), &written, NULL);
+        }
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        free(row);
+        TRACE_(vulkan_perf)("%s (format %u, row pitch %u): depth %g..%g mean %g, %u of %u texels neither 0 nor 1.\n", name, image->format,
+                map.row_pitch, low, high, sum / (width * height), covered, width * height);
+        wined3d_device_context_unmap(device->context, wined3d_texture_get_resource(staging), 0);
+    }
+    wined3d_texture_decref(staging);
+}
+
 /* TRUE if "name" exists in the dump directory; "remove" deletes it. */
 static BOOL dump_trigger(const char *name, BOOL remove)
 {
@@ -533,6 +589,22 @@ void gl_vk_dump_uniform(UINT64 module_hash, unsigned int set, unsigned int bindi
     CloseHandle(file);
 }
 
+/* Writes <dump directory>\cap\<name>, unless it is there. */
+void gl_vk_dump_file(const char *name, const void *data, SIZE_T size)
+{
+    char path[MAX_PATH + 160];
+    DWORD written;
+    HANDLE file;
+
+    if (!dump_directory[0]) return;
+    snprintf(path, sizeof(path), "%s\\cap", dump_directory);
+    CreateDirectoryA(path, NULL);
+    snprintf(path, sizeof(path), "%s\\cap\\%s", dump_directory, name);
+    if ((file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)) == INVALID_HANDLE_VALUE) return;
+    WriteFile(file, data, size, &written, NULL);
+    CloseHandle(file);
+}
+
 static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
 {
     /* The capture from the device's start goes on, frame after frame, while trigger-start is there. */
@@ -546,6 +618,7 @@ static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
     if (!dump_trigger("trigger", TRUE)) return;
     gl_vk_dump_texture(device, image->texture, 0, image->extent.width, image->extent.height, "present");
     device->dump_frame = 1;
+    device->dump_draw = 0;
 }
 
 VkResult WINAPI gl_vkQueuePresentKHR(VkQueue handle, const VkPresentInfoKHR *info)

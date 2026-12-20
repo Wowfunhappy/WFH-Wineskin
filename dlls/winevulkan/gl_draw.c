@@ -1369,6 +1369,59 @@ static struct wined3d_shader_resource_view *buffer_view_for_draw(struct gl_vk_de
     return *view;
 }
 
+/* In a captured frame: "size" bytes of a buffer a draw reads, from "offset", as the wined3d buffer has them, in
+ * <dump directory>\cap\buf-<buffer>-<offset>-<size>.bin, once for each range in a frame; the trace says how they
+ * differ from the memory outside the ranges the wined3d buffer has newer. */
+static void capture_buffer(struct gl_vk_device *device, struct gl_vk_buffer *buffer, VkDeviceSize offset, VkDeviceSize size,
+        const char *what)
+{
+    static struct { const struct gl_vk_buffer *buffer; VkDeviceSize offset, size; } seen[512];
+    static unsigned int seen_count, seen_draw;
+    struct wined3d_box box = {offset, 0, offset + size, 1, 0, 1};
+    VkDeviceSize i, different = 0, first = 0, newer = 0;
+    struct wined3d_buffer_desc desc;
+    struct wined3d_buffer *staging;
+    struct wined3d_map_desc map;
+    const unsigned char *memory;
+    unsigned int n;
+    char name[96];
+
+    if (!buffer || !buffer->memory || !buffer->wined3d_buffer || offset >= buffer->size) return;
+    size = min(size, buffer->size - offset);
+    box.right = offset + size;
+    if (!size || size > 4 * 1024 * 1024) return;
+    if (device->dump_draw < seen_draw) seen_count = 0;
+    seen_draw = device->dump_draw;
+    for (n = 0; n < seen_count; ++n)
+        if (seen[n].buffer == buffer && seen[n].offset == offset && seen[n].size == size) return;
+    if (seen_count < ARRAY_SIZE(seen))
+    {
+        seen[seen_count].buffer = buffer; seen[seen_count].offset = offset; seen[seen_count++].size = size;
+    }
+    memset(&desc, 0, sizeof(desc));
+    desc.byte_width = (size + 15) & ~(VkDeviceSize)15;
+    desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
+    if (FAILED(wined3d_buffer_create(device->wined3d_device, &desc, NULL, NULL, &null_parent_ops, &staging))) return;
+    wined3d_device_context_copy_sub_resource_region(device->context, wined3d_buffer_get_resource(staging), 0, 0, 0, 0,
+            wined3d_buffer_get_resource(buffer->wined3d_buffer), 0, &box, 0);
+    if (SUCCEEDED(wined3d_device_context_map(device->context, wined3d_buffer_get_resource(staging), 0, &map, NULL, WINED3D_MAP_READ)))
+    {
+        snprintf(name, sizeof(name), "buf-%p-%I64x-%I64x.bin", buffer, offset, size);
+        gl_vk_dump_file(name, map.data, size);
+        memory = (const unsigned char *)buffer->memory->data + buffer->offset + offset;
+        for (i = 0; i < size; ++i)
+        {
+            if (ranges_overlap(buffer, offset + i, offset + i + 1)) { ++newer; continue; }
+            if (memory[i] == ((const unsigned char *)map.data)[i]) continue;
+            if (!different++) first = i;
+        }
+        TRACE_(vulkan_perf)("    draw %u, %s: buffer %p +%#I64x/%#I64x in cap\\%s; %I64u bytes differ from the memory (the first at +%#I64x), "
+                "%I64u bytes are newer in the wined3d buffer.\n", device->dump_draw, what, buffer, offset, size, name, different, first, newer);
+        wined3d_device_context_unmap(device->context, wined3d_buffer_get_resource(staging), 0);
+    }
+    wined3d_buffer_decref(staging);
+}
+
 /* The slot's constant buffer with "size" bytes of "buffer" from "offset" in it. */
 static struct wined3d_buffer *uniform_buffer(struct gl_vk_device *device, unsigned int stage, unsigned int slot,
         struct gl_vk_buffer *buffer, VkDeviceSize offset, VkDeviceSize size, unsigned int declared, unsigned int *bound_size)
@@ -1463,6 +1516,13 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
                 TRACE_(vulkan_perf)("    storage range of set %u binding %u: words %08x %08x %08x %08x (floats %g %g %g %g).\n", b->set,
                         b->binding, w[0], w[1], w[2], w[3], *(const float *)&w[0], *(const float *)&w[1], *(const float *)&w[2],
                         *(const float *)&w[3]);
+                if (!point && b->type == VKD3D_SHADER_DESCRIPTOR_TYPE_SRV && !d->buffer_view)
+                {
+                    char what[48];
+
+                    snprintf(what, sizeof(what), "stage %u set %u binding %u", stage_index, b->set, b->binding);
+                    capture_buffer(device, d->buffer, d->offset, d->range == VK_WHOLE_SIZE ? d->buffer->size - d->offset : d->range, what);
+                }
             }
             switch (b->type)
             {
@@ -1480,6 +1540,14 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
                         if (device->dump_start_frame && b->slot + j < ARRAY_SIZE(stage->cb_size) && stage->cb_size[b->slot + j]
                                 && offset + stage->cb_size[b->slot + j] <= d->buffer->size)
                             gl_vk_dump_uniform(stage->module_hash, b->set, b->binding, f, stage->cb_size[b->slot + j]);
+                        if (!point && !device->dump_start_frame && b->slot + j < ARRAY_SIZE(stage->cb_size) && stage->cb_size[b->slot + j]
+                                && offset + stage->cb_size[b->slot + j] <= d->buffer->size)
+                        {
+                            char name[64];
+
+                            snprintf(name, sizeof(name), "draw-%04u-stage%u-s%u-b%u.bin", device->dump_draw, stage_index, b->set, b->binding);
+                            gl_vk_dump_file(name, f, stage->cb_size[b->slot + j]);
+                        }
                         TRACE_(vulkan_perf)("    uniform range of set %u binding %u at %#I64x (declared %u bytes): %g %g %g %g | %g %g %g %g "
                                 "(words %08x %08x %08x %08x).\n", b->set, b->binding, offset,
                                 b->slot + j < ARRAY_SIZE(stage->cb_size) ? stage->cb_size[b->slot + j] : 0, f[0], f[1], f[2], f[3], f[4],
@@ -1897,6 +1965,32 @@ static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *s
     return TRUE;
 }
 
+/* In a captured frame: the vertex streams and the indices a draw reads, traced and written out (capture_buffer());
+ * "index_bytes" of the index buffer from the offset it is bound at. */
+static void capture_draw_inputs(struct gl_vk_device *device, const struct gl_vk_bind_state *state, const struct gl_vk_pipeline *pipeline,
+        BOOL indexed, VkDeviceSize index_bytes)
+{
+    unsigned int b;
+
+    if (indexed && state->index_buffer)
+        capture_buffer(device, state->index_buffer, state->index_offset, max(index_bytes, 256), "indices");
+    for (b = 0; b < 6; ++b)
+    {
+        struct gl_vk_buffer *vb = state->vertex_buffers[b].buffer;
+        const uint32_t *w;
+        char what[24];
+
+        if (!vb || !vb->memory || state->vertex_buffers[b].offset + 16 > vb->size) continue;
+        w = (const uint32_t *)((const char *)vb->memory->data + vb->offset + state->vertex_buffers[b].offset);
+        TRACE_(vulkan_perf)("    stream %u: buffer %p (size %#I64x, usage %#x, %u ranges newer on the GPU) at %#I64x, stride %u: "
+                "%08x %08x %08x %08x (%g %g %g %g).\n", b, vb, vb->size, vb->usage, vb->range_count,
+                state->vertex_buffers[b].offset, pipeline->strides[b], w[0], w[1], w[2], w[3], ((const float *)w)[0],
+                ((const float *)w)[1], ((const float *)w)[2], ((const float *)w)[3]);
+        snprintf(what, sizeof(what), "stream %u", b);
+        capture_buffer(device, vb, state->vertex_buffers[b].offset, 0x10000, what);
+    }
+}
+
 void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, uint32_t count, uint32_t instance_count,
         uint32_t first, int32_t vertex_offset, uint32_t first_instance)
 {
@@ -1905,6 +1999,10 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
         const struct gl_vk_pipeline *p = state->pipelines[0];
 
         state->bindings_dirty = TRUE;
+        ++device->dump_draw;
+        if (p) TRACE_(vulkan_perf)("draw %u: modules vertex %016I64x, hull %016I64x, domain %016I64x, geometry %016I64x, fragment %016I64x.\n",
+                device->dump_draw, p->stages[GL_VK_STAGE_VS].module_hash, p->stages[GL_VK_STAGE_HS].module_hash,
+                p->stages[GL_VK_STAGE_DS].module_hash, p->stages[GL_VK_STAGE_GS].module_hash, p->stages[GL_VK_STAGE_PS].module_hash);
         TRACE_(vulkan_perf)("draw: pipeline %p%s, %u %s, %u instances, viewport %g,%g %gx%g depth %g..%g; depth test %d write %d func %u, "
                 "stencil %d ref %u, cull %u front_ccw %d, bias %g, topology %u, vertex offset %d, first %u; scissor %d,%d %ux%u%s, "
                 "write masks %#x, blend %d, discard %d, sample mask %#x, pipeline viewport %d scissor %d.\n", p,
@@ -1929,6 +2027,12 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
                 f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
     }
     if (culls_everything(state->pipelines[0]) || !draw_prepare(device, state, indexed)) return;
+    if (device->dump_frame)
+    {
+        TRACE_(vulkan_perf)("    draw %u: first instance %u, index buffer %p offset %#I64x type %u.\n", device->dump_draw, first_instance,
+                indexed ? state->index_buffer : NULL, state->index_offset, state->index_type);
+        capture_draw_inputs(device, state, state->pipelines[0], indexed, (VkDeviceSize)(first + count) * 4);
+    }
     {
         const uint32_t base = indexed ? (uint32_t)vertex_offset : first;
         const uint32_t parameters[8] = {base, first_instance, 0, 0, 0, 0, 0, base};
@@ -1947,6 +2051,20 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
     struct wined3d_buffer *arguments = NULL;
     uint32_t i;
 
+    if (device->dump_frame)
+    {
+        state->bindings_dirty = TRUE;
+        ++device->dump_draw;
+        if (pipeline) TRACE_(vulkan_perf)("draw %u (indirect): pipeline %p, modules vertex %016I64x, hull %016I64x, domain %016I64x, "
+                "geometry %016I64x, fragment %016I64x; depth test %d write %d func %u, cull %u front_ccw %d, bias %g, topology %u, "
+                "viewport %g,%g %gx%g depth %g..%g.\n", device->dump_draw, pipeline, pipeline->stages[GL_VK_STAGE_VS].module_hash,
+                pipeline->stages[GL_VK_STAGE_HS].module_hash, pipeline->stages[GL_VK_STAGE_DS].module_hash,
+                pipeline->stages[GL_VK_STAGE_GS].module_hash, pipeline->stages[GL_VK_STAGE_PS].module_hash,
+                pipeline->depth_stencil_desc.depth, pipeline->depth_stencil_desc.depth_write, pipeline->depth_stencil_desc.depth_func,
+                pipeline->rasterizer_desc.cull_mode, pipeline->rasterizer_desc.front_ccw, pipeline->rasterizer_desc.depth_bias,
+                pipeline->topology, state->viewports[0].x, state->viewports[0].y, state->viewports[0].width, state->viewports[0].height,
+                state->viewports[0].minDepth, state->viewports[0].maxDepth);
+    }
     if (!count || culls_everything(pipeline) || !draw_prepare(device, state, indexed) || !buffer || !buffer->memory) return;
     for (i = 0; i < count; ++i)
     {
@@ -1975,22 +2093,7 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
                         words[0], words[1], words[2], words[3], indexed ? words[4] : 0, ib, ib ? ib->size : 0, ib && ib->memory ? ib->memory->type : 0,
                         ib ? ib->range_count : 0, state->index_offset, state->index_type, idx ? idx[0] : 0, idx ? idx[1] : 0, idx ? idx[2] : 0,
                         idx ? idx[3] : 0, idx ? idx[4] : 0, idx ? idx[5] : 0);
-                {
-                    unsigned int b;
-
-                    for (b = 0; b < 6; ++b)
-                    {
-                        const struct gl_vk_buffer *vb = state->vertex_buffers[b].buffer;
-                        const uint32_t *w;
-
-                        if (!vb || !vb->memory || state->vertex_buffers[b].offset + 16 > vb->size) continue;
-                        w = (const uint32_t *)((const char *)vb->memory->data + vb->offset + state->vertex_buffers[b].offset);
-                        TRACE_(vulkan_perf)("    stream %u: buffer %p (size %#I64x, usage %#x, %u ranges newer on the GPU) at %#I64x, stride %u: "
-                                "%08x %08x %08x %08x (%g %g %g %g).\n", b, vb, vb->size, vb->usage, vb->range_count,
-                                state->vertex_buffers[b].offset, pipeline->strides[b], w[0], w[1], w[2], w[3], ((const float *)w)[0],
-                                ((const float *)w)[1], ((const float *)w)[2], ((const float *)w)[3]);
-                    }
-                }
+                capture_draw_inputs(device, state, pipeline, indexed, (VkDeviceSize)(words[2] + words[0]) * 4);
             }
             if (words[0] && words[1])
             {

@@ -98,6 +98,7 @@ struct gl_vk_device
     /* Not 0 while every frame is written out from the device's start (trigger-start): the frame's number. Then only
      * targets up to 64 texels wide are written, and their names begin with the frame's number. */
     unsigned int dump_start_frame;
+    unsigned int dump_draw; /* the number of the draw in the frame that is written out */
     /* Counters for the "vulkan_perf" debug channel, printed and cleared once a second at a present (gl_device.c). */
     struct
     {
@@ -484,6 +485,8 @@ void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *tex
 /* The same for the first slice of a level of a 3D image (a blit does not read those); formats of 10 bits and of 16-bit
  * floats a channel and two 32-bit floats. */
 void gl_vk_dump_slice(struct gl_vk_device *device, const struct gl_vk_image *image, unsigned int level, const char *name);
+void gl_vk_dump_file(const char *name, const void *data, SIZE_T size);
+void gl_vk_dump_depth(struct gl_vk_device *device, const struct gl_vk_image *image, const char *name);
 VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint32_t count, SIZE_T size, void *data,
         VkDeviceSize stride, VkQueryResultFlags flags);
 void gl_vk_command_buffer_reset(struct gl_vk_command_buffer *buffer);
