@@ -74,6 +74,8 @@ static void CDECL swapchain_windowed_state_changed(struct wined3d_swapchain_stat
 
 static const struct wined3d_swapchain_state_parent_ops swapchain_state_parent_ops = {swapchain_windowed_state_changed};
 
+static BOOL dump_trigger(const char *name, BOOL remove);
+
 HRESULT gl_vk_device_init(struct gl_vk_device *device)
 {
     static const enum wined3d_feature_level feature_levels[] = {WINED3D_FEATURE_LEVEL_11_1, WINED3D_FEATURE_LEVEL_11};
@@ -110,6 +112,8 @@ HRESULT gl_vk_device_init(struct gl_vk_device *device)
     }
     device->context = wined3d_device_get_immediate_context(device->wined3d_device);
     wined3d_mutex_unlock();
+    /* <dump directory>\\trigger-start: the work before the first present is written out as a frame is. */
+    if (dump_trigger("trigger-start", FALSE)) device->dump_frame = device->dump_start_frame = 1;
     return S_OK;
 }
 
@@ -333,7 +337,8 @@ VkResult WINAPI gl_vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR handle,
 /* WINESKIN_VK_DUMP=<directory>: when <directory>\trigger exists at a present, the trigger is deleted, that image is
  * written to <directory>\present.bmp, and during the frame that follows the first colour attachment of every render
  * pass is written to <directory>\pass-<number>.bmp when the pass ends. Pictures are 8 bits a channel, converted by a
- * blit; the wined3d lock is held. */
+ * blit; the wined3d lock is held. With <directory>\trigger-start there when a device is made, every frame is
+ * written out from then on, until the file is removed: targets up to 64 texels wide only, named f<frame>-pass-... */
 static char dump_directory[MAX_PATH];
 
 void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *texture, unsigned int sub_resource, unsigned int width,
@@ -421,18 +426,44 @@ void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *tex
     wined3d_texture_decref(converted);
 }
 
-static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
+/* TRUE if "name" exists in the dump directory; "remove" deletes it. */
+static BOOL dump_trigger(const char *name, BOOL remove)
 {
     static LONG checked;
-    char path[MAX_PATH + 16];
+    char path[MAX_PATH + 32];
 
     if (!InterlockedExchange(&checked, 1) && !GetEnvironmentVariableA("WINESKIN_VK_DUMP", dump_directory, sizeof(dump_directory)))
         dump_directory[0] = 0;
-    if (!dump_directory[0]) return;
-    device->dump_frame = 0;
-    snprintf(path, sizeof(path), "%s\\trigger", dump_directory);
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
-    DeleteFileA(path);
+    if (!dump_directory[0]) return FALSE;
+    snprintf(path, sizeof(path), "%s\\%s", dump_directory, name);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return FALSE;
+    if (remove) DeleteFileA(path);
+    return TRUE;
+}
+
+void gl_vk_dump_uniform(UINT64 module_hash, unsigned int set, unsigned int binding, const void *data, unsigned int size)
+{
+    char path[MAX_PATH + 80];
+    DWORD written;
+    HANDLE file;
+
+    snprintf(path, sizeof(path), "%s\\uniform-%016I64x-s%u-b%u.bin", dump_directory, module_hash, set, binding);
+    if ((file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)) == INVALID_HANDLE_VALUE) return;
+    WriteFile(file, data, size, &written, NULL);
+    CloseHandle(file);
+}
+
+static void dump_present(struct gl_vk_device *device, struct gl_vk_image *image)
+{
+    /* The capture from the device's start goes on, frame after frame, while trigger-start is there. */
+    if (device->dump_start_frame && dump_trigger("trigger-start", FALSE))
+    {
+        ++device->dump_start_frame;
+        device->dump_frame = 1;
+        return;
+    }
+    device->dump_frame = device->dump_start_frame = 0;
+    if (!dump_trigger("trigger", TRUE)) return;
     gl_vk_dump_texture(device, image->texture, 0, image->extent.width, image->extent.height, "present");
     device->dump_frame = 1;
 }

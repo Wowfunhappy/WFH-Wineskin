@@ -90,6 +90,9 @@ struct gl_vk_device
     UINT64 submit_serial; /* counts vkQueueSubmit() calls: memory is asked for its written pages once in each */
     UINT64 write_stamp; /* counts the times writes to memory were noticed */
     unsigned int dump_frame; /* not 0 while a frame's render passes are written out: the number of the next (gl_device.c) */
+    /* Not 0 while every frame is written out from the device's start (trigger-start): the frame's number. Then only
+     * targets up to 64 texels wide are written, and their names begin with the frame's number. */
+    unsigned int dump_start_frame;
     /* Counters for the "vulkan_perf" debug channel, printed and cleared once a second at a present (gl_device.c). */
     struct
     {
@@ -278,6 +281,7 @@ struct gl_vk_pipeline_stage
     uint32_t push_constant_slot; /* a constant buffer slot, or ~0u */
     uint32_t draw_parameter_slot; /* the constant buffer slot of the draw's or dispatch's parameters, or ~0u */
     uint32_t cb_size[14]; /* the bytes the shader declares for each constant buffer slot */
+    UINT64 module_hash; /* of the SPIR-V module, for traces and captures */
 };
 
 struct gl_vk_pipeline
@@ -401,6 +405,8 @@ void gl_vk_pass_subpass(struct gl_vk_device *device, const struct gl_vk_render_p
 void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass *pass, const struct gl_vk_framebuffer *framebuffer,
         uint32_t subpass);
 BOOL gl_vk_format_is_depth(VkFormat format);
+/* In a capture from the device's start: writes a draw's uniform range to uniform-<module>-s<set>-b<binding>.bin, once. */
+void gl_vk_dump_uniform(UINT64 module_hash, unsigned int set, unsigned int binding, const void *data, unsigned int size);
 void gl_vk_dump_texture(struct gl_vk_device *device, struct wined3d_texture *texture, unsigned int sub_resource, unsigned int width,
         unsigned int height, const char *name);
 VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint32_t count, SIZE_T size, void *data,

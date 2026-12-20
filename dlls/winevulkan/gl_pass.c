@@ -107,6 +107,9 @@ struct wined3d_rendertarget_view *gl_vk_image_view_target(struct gl_vk_image_vie
         desc.u.texture.layer_idx = view->range.baseArrayLayer;
         desc.u.texture.layer_count = view->range.layerCount;
     }
+    if (view->image->type == VK_IMAGE_TYPE_3D)
+        TRACE_(vulkan_perf)("First use as a target of view %p: format %u, 3D image %p %ux%ux%u, level %u.\n", view, view->format,
+                view->image, view->image->extent.width, view->image->extent.height, view->image->extent.depth, desc.u.texture.level_idx);
     if (FAILED(hr = wined3d_rendertarget_view_create(&desc, wined3d_texture_get_resource(view->image->texture), NULL,
             &null_parent_ops, &view->target)))
         ERR("No target view of format %u, hr %#lx.\n", view->format, hr);
@@ -268,6 +271,11 @@ void gl_vk_pass_end(struct gl_vk_device *device, const struct gl_vk_render_pass 
             if (subpass->colors[i] == VK_ATTACHMENT_UNUSED) continue;
             view = framebuffer->attachments[subpass->colors[i]];
             if (view->image->samples != VK_SAMPLE_COUNT_1_BIT) continue;
+            if (device->dump_start_frame && framebuffer->width > 64) continue;
+            if (device->dump_start_frame)
+                snprintf(name, sizeof(name), "f%04u-pass-%03u-a%u-fmt%u-%ux%ux%u", device->dump_start_frame, number, i, view->format,
+                        framebuffer->width, framebuffer->height, view->image->extent.depth);
+            else
             snprintf(name, sizeof(name), "pass-%03u-a%u-fmt%u-%ux%u", number, i, view->format, framebuffer->width, framebuffer->height);
             gl_vk_dump_texture(device, view->image->texture, view->range.baseArrayLayer * view->image->levels + view->range.baseMipLevel,
                     max(view->image->extent.width >> view->range.baseMipLevel, 1), max(view->image->extent.height >> view->range.baseMipLevel, 1), name);

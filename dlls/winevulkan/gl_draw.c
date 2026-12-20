@@ -4,6 +4,7 @@
  * A draw sets on the wined3d context what changed since the draw before it: the pipeline's shaders and state
  * objects, the vertex and index buffers, and, for each slot of each stage, the descriptor that fills it. */
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "vulkan_loader.h"
 #include "vkd3d_shader.h"
@@ -1021,6 +1022,10 @@ static struct wined3d_unordered_access_view *unordered_view(struct gl_vk_device 
         desc.u.buffer.start_idx = offset / texel;
         desc.u.buffer.count = range / texel;
     }
+    if (d->view)
+        TRACE_(vulkan_perf)("First unordered access through view %p: format %u, image %p %ux%ux%u, type %u, level %u, layers %u+%u.\n",
+                d->view, d->view->format, d->view->image, d->view->image->extent.width, d->view->image->extent.height,
+                d->view->image->extent.depth, d->view->type, desc.u.texture.level_idx, desc.u.texture.layer_idx, desc.u.texture.layer_count);
     if (FAILED(hr = wined3d_unordered_access_view_create(&desc, resource, NULL, &null_parent_ops, view)))
         ERR("No unordered access view, format %#x, hr %#lx.\n", desc.format_id, hr);
     return *view;
@@ -1155,6 +1160,32 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
                         layout_binding->type, d->buffer, d->offset, d->range, d->view, d->view ? d->view->format : 0,
                         d->view ? d->view->image : NULL, d->view ? d->view->image->extent.width : 0,
                         d->view ? d->view->image->extent.height : 0, d->sampler, d->buffer_view);
+            /* In a captured frame: small textures a draw reads (their first level, layer or slice). */
+            if (device->dump_frame && !device->dump_start_frame && d->view && b->type == VKD3D_SHADER_DESCRIPTOR_TYPE_SRV
+                    && d->view->image->extent.width <= 64
+                    && d->view->image->samples == VK_SAMPLE_COUNT_1_BIT && !gl_vk_format_is_depth(d->view->format))
+            {
+                char name[80];
+
+                snprintf(name, sizeof(name), "tex-before-pass-%03u-s%u-b%u-fmt%u-%ux%ux%u", device->dump_frame, b->set, b->binding,
+                        d->view->format, d->view->image->extent.width, d->view->image->extent.height, d->view->image->extent.depth);
+                gl_vk_dump_texture(device, d->view->image->texture, d->view->range.baseArrayLayer * d->view->image->levels
+                        + d->view->range.baseMipLevel, max(d->view->image->extent.width >> d->view->range.baseMipLevel, 1),
+                        max(d->view->image->extent.height >> d->view->range.baseMipLevel, 1), name);
+            }
+            /* In a captured frame: the first words of a storage buffer range, as the wined3d buffer has them. */
+            if (device->dump_frame && d->buffer && !type_is_dynamic(layout_binding->type) && b->type != VKD3D_SHADER_DESCRIPTOR_TYPE_CBV
+                    && d->offset + 16 <= d->buffer->size && buffer_for_draw(device, d->buffer))
+            {
+                struct gl_vk_range saved = {d->offset, d->offset + 16};
+                const uint32_t *w;
+
+                /* Fetch what a shader wrote there, without marking the memory as written by a command. */
+                w = (const uint32_t *)gl_vk_buffer_memory(device, d->buffer, saved.begin, 16, GL_VK_MEMORY_READ);
+                TRACE_(vulkan_perf)("    storage range of set %u binding %u: words %08x %08x %08x %08x (floats %g %g %g %g).\n", b->set,
+                        b->binding, w[0], w[1], w[2], w[3], *(const float *)&w[0], *(const float *)&w[1], *(const float *)&w[2],
+                        *(const float *)&w[3]);
+            }
             switch (b->type)
             {
                 case VKD3D_SHADER_DESCRIPTOR_TYPE_CBV:
@@ -1164,6 +1195,18 @@ static void bind_stage_slots(struct gl_vk_device *device, struct gl_vk_bind_stat
 
                     if (type_is_dynamic(layout_binding->type) && layout_binding->first_dynamic + j < ARRAY_SIZE(state->dynamic_offsets[point][b->set]))
                         offset += state->dynamic_offsets[point][b->set][layout_binding->first_dynamic + j];
+                    if (device->dump_frame && d->buffer && d->buffer->memory && offset + 32 <= d->buffer->size)
+                    {
+                        const float *f = (const float *)((const char *)d->buffer->memory->data + d->buffer->offset + offset);
+                        const uint32_t *w = (const uint32_t *)f;
+                        if (device->dump_start_frame && b->slot + j < ARRAY_SIZE(stage->cb_size) && stage->cb_size[b->slot + j]
+                                && offset + stage->cb_size[b->slot + j] <= d->buffer->size)
+                            gl_vk_dump_uniform(stage->module_hash, b->set, b->binding, f, stage->cb_size[b->slot + j]);
+                        TRACE_(vulkan_perf)("    uniform range of set %u binding %u at %#I64x (declared %u bytes): %g %g %g %g | %g %g %g %g "
+                                "(words %08x %08x %08x %08x).\n", b->set, b->binding, offset,
+                                b->slot + j < ARRAY_SIZE(stage->cb_size) ? stage->cb_size[b->slot + j] : 0, f[0], f[1], f[2], f[3], f[4],
+                                f[5], f[6], f[7], w[0], w[1], w[2], w[3]);
+                    }
                     if (d->buffer && d->buffer->memory && offset < d->buffer->size)
                         cb.buffer = uniform_buffer(device, stage_index, b->slot + j, d->buffer, offset,
                                 d->range == VK_WHOLE_SIZE ? d->buffer->size - offset : min(d->range, d->buffer->size - offset),
