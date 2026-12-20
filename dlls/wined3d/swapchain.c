@@ -630,6 +630,20 @@ static void wined3d_swapchain_gl_rotate(struct wined3d_swapchain *swapchain, str
     wined3d_texture_invalidate_location(&texture_prev->t, 0, ~(locations0 & supported_locations));
 
     device_invalidate_state(swapchain->device, STATE_FRAMEBUFFER);
+    /* WINESKIN: the back buffers have each other's OpenGL textures: a texture unit that a shader resource
+     * view of one of them is bound to holds another buffer's texture until it is bound again, and the
+     * record of what each unit has bound (wined3d_context_gl.unit_bindings), which goes by the view, would
+     * keep it there (test_swapchain_flip samples buffer 1 after two presentations). */
+    for (i = 0; i < swapchain->device->context_count; ++i)
+    {
+        struct wined3d_context_gl *context_gl = wined3d_context_gl(swapchain->device->contexts[i]);
+        unsigned int unit;
+
+        for (unit = 0; unit < ARRAY_SIZE(context_gl->unit_bindings); ++unit)
+            context_gl->unit_bindings[unit].view = NULL;
+    }
+    device_invalidate_state(swapchain->device, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
+    device_invalidate_state(swapchain->device, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
 }
 
 static bool swapchain_present_is_partial_copy(struct wined3d_swapchain *swapchain, const RECT *dst_rect)
