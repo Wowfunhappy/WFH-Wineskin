@@ -2403,7 +2403,16 @@ HRESULT __cdecl wined3d_check_device_type(const struct wined3d *wined3d,
         BOOL windowed);
 struct wined3d * __cdecl wined3d_create(uint32_t flags);
 ULONG __cdecl wined3d_decref(struct wined3d *wined3d);
-unsigned int __cdecl wined3d_get_max_directx_version(void); /* WINESKIN */
+/* WINESKIN: the graphics interfaces with a switch; see wined3d_api_enabled(). */
+enum wined3d_api
+{
+    WINED3D_API_DIRECTX10,
+    WINED3D_API_DIRECTX11,
+    WINED3D_API_DIRECTX12,
+    WINED3D_API_VULKAN,
+    WINED3D_API_COUNT,
+};
+BOOL __cdecl wined3d_api_enabled(enum wined3d_api api); /* WINESKIN */
 struct wined3d_adapter * __cdecl wined3d_get_adapter(const struct wined3d *wined3d,
         unsigned int idx);
 UINT __cdecl wined3d_get_adapter_count(const struct wined3d *wined3d);

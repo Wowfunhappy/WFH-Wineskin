@@ -304,7 +304,6 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     struct vkd3d_instance *instance;
     IWineDXGIAdapter *wine_adapter;
     char gl_backend[2];
-    unsigned int max_directx;
     HRESULT hr;
 
     static const char * const instance_extensions[] =
@@ -330,13 +329,19 @@ HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL minimum_fe
     TRACE("adapter %p, minimum_feature_level %#x, iid %s, device %p.\n",
             adapter, minimum_feature_level, debugstr_guid(iid), device);
 
-    /* WINESKIN: the device that draws through WineD3D is made when the graphics card is
-     * said to do DirectX 12 (wined3d_get_max_directx_version(), which is UINT_MAX when nothing is set), or
-     * when WINESKIN_D3D12_GL is 1. */
-    max_directx = wined3d_get_max_directx_version();
-    if ((max_directx != ~0u && max_directx >= 12)
-            || (GetEnvironmentVariableA("WINESKIN_D3D12_GL", gl_backend, sizeof(gl_backend)) == 1
-            && gl_backend[0] == '1'))
+    /* WINESKIN: Direct3D 12 makes the device that draws through WineD3D when it is on (see
+     * wined3d_api_enabled()), and no device when it is off. WINESKIN_D3D12_GL decides instead when it is set,
+     * for tests: 1 makes the device that draws through WineD3D, 0 the vkd3d device on Vulkan. */
+    if (GetEnvironmentVariableA("WINESKIN_D3D12_GL", gl_backend, sizeof(gl_backend)) != 1
+            || (gl_backend[0] != '0' && gl_backend[0] != '1'))
+        gl_backend[0] = 0;
+    if (!gl_backend[0] && !wined3d_api_enabled(WINED3D_API_DIRECTX12))
+    {
+        WARN("Direct3D 12 is off, returning DXGI_ERROR_UNSUPPORTED.\n");
+        if (device) *device = NULL;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (gl_backend[0] != '0')
     {
         IDXCoreAdapter *dxcore_adapter;
         IDXGIAdapter *dxgi_adapter;

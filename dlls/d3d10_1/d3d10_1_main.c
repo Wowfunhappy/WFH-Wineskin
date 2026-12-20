@@ -85,11 +85,10 @@ static HRESULT d3d10_create_device1(IDXGIAdapter *adapter, D3D10_DRIVER_TYPE dri
     if (!hw_level)
         return E_INVALIDARG;
 
-    /* WINESKIN: see wined3d_get_max_directx_version() */
-    if ((adapter || driver_type == D3D10_DRIVER_TYPE_HARDWARE) && wined3d_get_max_directx_version() < 10)
+    /* WINESKIN: see wined3d_api_enabled() */
+    if ((adapter || driver_type == D3D10_DRIVER_TYPE_HARDWARE) && !wined3d_api_enabled(WINED3D_API_DIRECTX10))
     {
-        WARN("The graphics card is set to do DirectX %u at most, returning DXGI_ERROR_UNSUPPORTED.\n",
-                wined3d_get_max_directx_version());
+        WARN("Direct3D 10 is off, returning DXGI_ERROR_UNSUPPORTED.\n");
         return DXGI_ERROR_UNSUPPORTED;
     }
 

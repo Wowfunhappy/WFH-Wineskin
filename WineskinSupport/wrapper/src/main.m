@@ -21,6 +21,7 @@
 #import <Cocoa/Cocoa.h>
 #import "profiles.h"
 #import "shortcuts.h"
+#include "../../../dlls/wined3d/wineskin_apis.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -52,16 +53,30 @@ static BOOL CommandAsControl(NSDictionary *config)
     return config[kCommandAsControlKey] ? [config[kCommandAsControlKey] boolValue] : YES;
 }
 static NSString *const kWineDebugKey = @"WineDebug";
-/* The highest DirectX version the wrapper offers its program: 11 unless set to 12, 10 or 9. A program that
-   can draw with several picks the highest it finds, which is not always the one that runs best here; this
-   is the choice a command line option of the program's own (-force-d3d9) otherwise makes. See
-   ApplyRegistryOptions(). */
-static NSString *const kMaxDirectXKey = @"MaxDirectX";
+/* The graphics interfaces the wrapper offers its program, each with a switch: Direct3D 10, 11 and 12, and
+   Vulkan (Direct3D 9 and older are always offered). A program that can draw with several picks the one it
+   likes best of those it finds, which is not always the one that runs best here. A switch that is not stored
+   has the value of ../../../dlls/wined3d/wineskin_apis.h, as in the engine. See ApplyRegistryOptions(). */
+static NSString *const kDirectX10Key = @"DirectX10";
+static NSString *const kDirectX11Key = @"DirectX11";
+static NSString *const kDirectX12Key = @"DirectX12";
+static NSString *const kVulkanKey = @"Vulkan";
 
-static int MaxDirectX(NSDictionary *config)
+/* The title of the switches' row in the configuration window. */
+static NSString *const kGraphicsAPIsLabel = @"Available Graphics APIs:";
+
+static NSArray *GraphicsAPIKeys(void)
 {
-    int version = [config[kMaxDirectXKey] intValue];
-    return version == 9 || version == 10 || version == 12 ? version : 11;
+    return @[ kDirectX10Key, kDirectX11Key, kDirectX12Key, kVulkanKey ];
+}
+
+static BOOL GraphicsAPIEnabled(NSDictionary *config, NSString *key)
+{
+    if (config[key]) return [config[key] boolValue];
+    if ([key isEqualToString:kDirectX10Key]) return WINESKIN_API_DEFAULT_DIRECTX10;
+    if ([key isEqualToString:kDirectX11Key]) return WINESKIN_API_DEFAULT_DIRECTX11;
+    if ([key isEqualToString:kDirectX12Key]) return WINESKIN_API_DEFAULT_DIRECTX12;
+    return WINESKIN_API_DEFAULT_VULKAN;
 }
 
 /* On unless set off: a fullscreen program's window goes full screen in a Space of its own, and its
@@ -620,11 +635,10 @@ static void KillWine(Wrapper *w)
    each way, so the system DPI (LogPixels) is 192, as on Windows scaled to 200%; it is set when Retina
    mode changes (setDPI), leaving a DPI chosen in Wine's configuration alone otherwise.
 
-   The highest DirectX version (MaxDirectX) is wined3d's MaxDirectXVersion there (see
-   wined3d_get_max_directx_version()): set to 10 or 9, the versions of Direct3D above it make no device on
-   the graphics card, and the program draws with a version that is left if it can. Set to 12, Direct3D 12
-   makes a device that draws through Direct3D 11's OpenGL renderer. At 11 the value is deleted, and
-   Direct3D 12 makes no device. */
+   The graphics interface switches (GraphicsAPIKeys()) are wined3d's values of the same names there (see
+   wined3d_api_enabled()): an interface that is off makes no device on the graphics card, and the program
+   draws with one that is left if it can. A switch the wrapper has not stored has no value there, and the
+   engine's own default holds. */
 static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
 {
     NSString *reg = [NSString stringWithFormat:
@@ -639,10 +653,10 @@ static void ApplyRegistryOptions(Wrapper *w, BOOL setDPI)
         CommandAsControl(w.config) ? @"y" : @"n",
         FullScreenSpace(w.config) ? @"y" : @"n",
         FullScreenSpace(w.config) ? @"y" : @"n"];
-    int directX = MaxDirectX(w.config);
     reg = [reg stringByAppendingString:@"\n[HKEY_CURRENT_USER\\Software\\Wine\\Direct3D]\n"];
-    reg = [reg stringByAppendingFormat:@"\"MaxDirectXVersion\"=%@\n",
-           directX != 11 ? [NSString stringWithFormat:@"dword:%08x", directX] : @"-"];
+    for (NSString *key in GraphicsAPIKeys())
+        reg = [reg stringByAppendingFormat:@"\"%@\"=%@\n", key,
+               !w.config[key] ? @"-" : [w.config[key] boolValue] ? @"\"y\"" : @"\"n\""];
     if (setDPI)
         reg = [reg stringByAppendingFormat:@"\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n\"LogPixels\"=dword:%08x\n",
                [w.config[kRetinaModeKey] boolValue] ? 192 : 96];
@@ -1688,7 +1702,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 @property (strong) NSButton *documentsBox;
 @property (strong) NSButton *fullScreenSpaceBox;
 @property (strong) NSButton *msyncBox;
-@property (strong) NSPopUpButton *directXPopUp;
+@property (strong) NSArray *graphicsAPIBoxes;
 @property (strong) NSTextField *status;
 @property (strong) NSProgressIndicator *spinner;
 @property (strong) NSMutableArray *busyControls;
@@ -1808,20 +1822,21 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     y -= 24;
     self.debugLogBox = [self checkbox:@"Write a debug log of each run" key:kDebugLogKey frame:NSMakeRect(20, y, 250, 20)];
     y -= 30;
-    [self label:@"Maximum supported DirectX:" frame:NSMakeRect(20, y, 190, 20) bold:NO];
-    self.directXPopUp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(208, y - 3, 150, 26) pullsDown:NO];
-    for (NSNumber *version in @[ @12, @11, @10, @9 ])
+    [self label:kGraphicsAPIsLabel frame:NSMakeRect(20, y, 165, 20) bold:NO];
+    NSMutableArray *boxes = [NSMutableArray array];
+    CGFloat x = 186;
+    for (NSString *title in @[ @"DirectX 10", @"DirectX 11", @"DirectX 12", @"Vulkan" ])
     {
-        [self.directXPopUp addItemWithTitle:[NSString stringWithFormat:@"DirectX %@", version]];
-        self.directXPopUp.lastItem.tag = version.intValue;
+        NSString *key = GraphicsAPIKeys()[boxes.count];
+        NSButton *box = [self checkbox:title key:key frame:NSMakeRect(x, y, 90, 20)];
+        box.state = GraphicsAPIEnabled(self.wrapper.config, key) ? NSOnState : NSOffState;
+        box.toolTip = @"The graphics interfaces the program finds, besides DirectX 9 and older. A program that can use "
+            @"several picks the one it likes best; turn that one off here if it runs better with another.";
+        [boxes addObject:box];
+        [self.busyControls addObject:box];
+        x += 90;
     }
-    [self.directXPopUp selectItemWithTag:MaxDirectX(self.wrapper.config)];
-    self.directXPopUp.target = self;
-    self.directXPopUp.action = @selector(optionChanged:);
-    self.directXPopUp.toolTip = @"The newest DirectX the program is offered. A program that can use several picks the "
-        @"newest it finds; choose an older one here if it runs better with that.";
-    [self.window.contentView addSubview:self.directXPopUp];
-    [self.busyControls addObject:self.directXPopUp];
+    self.graphicsAPIBoxes = boxes;
 
     self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 18, 16, 16)];
     self.spinner.style = NSProgressIndicatorSpinningStyle;
@@ -2519,13 +2534,19 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     c[kDebugLogKey] = @(self.debugLogBox.state == NSOnState);
     BOOL registryChanged = [c[kOptionAsAltKey] boolValue] != (self.optionAltBox.state == NSOnState) ||
                            CommandAsControl(c) != (self.commandCtrlBox.state == NSOnState) ||
-                           FullScreenSpace(c) != (self.fullScreenSpaceBox.state == NSOnState) ||
-                           MaxDirectX(c) != (int)self.directXPopUp.selectedTag;
+                           FullScreenSpace(c) != (self.fullScreenSpaceBox.state == NSOnState);
+    /* A graphics interface switch is stored once its box differs from what holds without it. */
+    for (NSButton *box in self.graphicsAPIBoxes)
+    {
+        NSString *key = GraphicsAPIKeys()[[self.graphicsAPIBoxes indexOfObject:box]];
+        if (GraphicsAPIEnabled(c, key) == (box.state == NSOnState)) continue;
+        c[key] = @(box.state == NSOnState);
+        registryChanged = YES;
+    }
     c[kOptionAsAltKey] = @(self.optionAltBox.state == NSOnState);
     c[kCommandAsControlKey] = @(self.commandCtrlBox.state == NSOnState);
     c[kFullScreenSpaceKey] = @(self.fullScreenSpaceBox.state == NSOnState);
     c[kMsyncKey] = @(self.msyncBox.state == NSOnState);
-    c[kMaxDirectXKey] = @((int)self.directXPopUp.selectedTag);
     BOOL foldersChanged = [c[kDocumentsInSupportKey] boolValue] != (self.documentsBox.state == NSOnState);
     c[kDocumentsInSupportKey] = @(self.documentsBox.state == NSOnState);
     [self.wrapper save];

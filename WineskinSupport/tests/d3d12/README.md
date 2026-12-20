@@ -2,9 +2,9 @@
 
 A D3D12 frontend draws through the existing D3D11/WineD3D OpenGL and OpenCL
 implementation. It is selected by `WINESKIN_D3D12_GL=1`, which the test scripts
-use, or by WineD3D's `MaxDirectXVersion` set to 12 or more, which a wrapper's
-"Maximum supported DirectX: DirectX 12" writes. Otherwise D3D12 uses
-vkd3d/Vulkan, which this host cannot provide. vkd3d-shader translates every
+use, or by WineD3D's `DirectX12` set to `y`, which a wrapper's "DirectX 12"
+checkbox writes. Otherwise D3D12 makes no device (`WINESKIN_D3D12_GL=0` asks
+for vkd3d on Vulkan instead). vkd3d-shader translates every
 shader to shader model 5.0 (gl_general.c), and command lists are recorded and
 executed in gl_queue.c, which binds descriptors per draw.
 

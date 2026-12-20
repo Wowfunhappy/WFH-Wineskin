@@ -15,12 +15,18 @@ BOOL gl_vk_active, gl_vk_logging;
 static HANDLE log_file = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION log_cs = {NULL, -1, 0, 0, 0, 0};
 
+/* Whether the implementation is offered: when Vulkan is on (see wined3d_api_enabled()). WINESKIN_VK decides instead
+ * when it is set, for tests: 1 offers it, 0 does not. */
 BOOL gl_vk_init(void)
 {
     char value[MAX_PATH], path[MAX_PATH + 32];
     DWORD len;
 
-    if (GetEnvironmentVariableA("WINESKIN_VK", value, sizeof(value)) != 1 || value[0] != '1') return FALSE;
+    if (GetEnvironmentVariableA("WINESKIN_VK", value, sizeof(value)) == 1 && (value[0] == '0' || value[0] == '1'))
+    {
+        if (value[0] == '0') return FALSE;
+    }
+    else if (!wined3d_api_enabled(WINED3D_API_VULKAN)) return FALSE;
     if ((len = GetEnvironmentVariableA("WINESKIN_VK_LOG", value, sizeof(value))) && len < sizeof(value))
     {
         snprintf(path, sizeof(path), "%s\\vk-%04lx.log", value, GetCurrentProcessId());

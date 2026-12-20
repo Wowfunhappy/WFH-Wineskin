@@ -525,9 +525,9 @@ struct wined3d_settings
     unsigned int max_sm_gs;
     unsigned int max_sm_ps;
     unsigned int max_sm_cs;
-    /* WINESKIN: the highest DirectX version a graphics card is said to do ("MaxDirectXVersion"); see
-     * wined3d_get_max_directx_version() */
-    unsigned int max_directx_version;
+    /* WINESKIN: the graphics interfaces offered to the program ("DirectX10", "DirectX11", "DirectX12",
+     * "Vulkan"); see wined3d_api_enabled() */
+    bool api_enabled[WINED3D_API_COUNT];
     enum wined3d_renderer renderer;
     enum wined3d_shader_backend shader_backend;
     enum wined3d_decoder_backend decoder_backend;

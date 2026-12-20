@@ -27,6 +27,7 @@
 #include "initguid.h"
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
+#include "wineskin_apis.h"
 #include <d3d10.h>
 #include <d3d10_1shader.h>
 #include "d3d12.h"
@@ -131,7 +132,14 @@ struct wined3d_settings wined3d_settings =
     .max_sm_hs = UINT_MAX,
     .max_sm_gs = UINT_MAX,
     .max_sm_cs = UINT_MAX,
-    .max_directx_version = UINT_MAX, /* WINESKIN */
+    /* WINESKIN: see wineskin_apis.h */
+    .api_enabled =
+    {
+        [WINED3D_API_DIRECTX10] = WINESKIN_API_DEFAULT_DIRECTX10,
+        [WINED3D_API_DIRECTX11] = WINESKIN_API_DEFAULT_DIRECTX11,
+        [WINED3D_API_DIRECTX12] = WINESKIN_API_DEFAULT_DIRECTX12,
+        [WINED3D_API_VULKAN] = WINESKIN_API_DEFAULT_VULKAN,
+    },
     .renderer = WINED3D_RENDERER_AUTO,
     .shader_backend = WINED3D_SHADER_BACKEND_AUTO,
     .decoder_backend = WINED3D_DECODER_BACKEND_AUTO,
@@ -292,7 +300,15 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
     HKEY hkey = 0;
     HKEY appkey = 0;
     unsigned int tmpvalue;
+    unsigned int i;
     WNDCLASSA wc;
+    static const char * const wined3d_api_names[WINED3D_API_COUNT] =
+    {
+        [WINED3D_API_DIRECTX10] = "DirectX10",
+        [WINED3D_API_DIRECTX11] = "DirectX11",
+        [WINED3D_API_DIRECTX12] = "DirectX12",
+        [WINED3D_API_VULKAN] = "Vulkan",
+    };
 
     wined3d_context_tls_idx = TlsAlloc();
     if (wined3d_context_tls_idx == TLS_OUT_OF_INDEXES)
@@ -474,9 +490,14 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
             TRACE("Limiting PS shader model to %u.\n", wined3d_settings.max_sm_ps);
         if (!get_config_key_dword(hkey, appkey, env, "MaxShaderModelCS", &wined3d_settings.max_sm_cs))
             TRACE("Limiting CS shader model to %u.\n", wined3d_settings.max_sm_cs);
-        /* WINESKIN */
-        if (!get_config_key_dword(hkey, appkey, env, "MaxDirectXVersion", &wined3d_settings.max_directx_version))
-            TRACE("The graphics card does DirectX %u at most.\n", wined3d_settings.max_directx_version);
+        /* WINESKIN: see wined3d_api_enabled(). */
+        for (i = 0; i < ARRAY_SIZE(wined3d_api_names); ++i)
+        {
+            if (get_config_key(hkey, appkey, env, wined3d_api_names[i], buffer, size)) continue;
+            wined3d_settings.api_enabled[i] = strcmp(buffer, "n") && strcmp(buffer, "N") && strcmp(buffer, "0")
+                    && strcmp(buffer, "disabled");
+            TRACE("%s is %s.\n", wined3d_api_names[i], wined3d_settings.api_enabled[i] ? "on" : "off");
+        }
         if (!get_config_key(hkey, appkey, env, "renderer", buffer, size))
         {
             if (!strcmp(buffer, "vulkan"))
@@ -1055,17 +1076,28 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void *reserved)
     return TRUE;
 }
 
-/* WINESKIN: the highest DirectX version the graphics card is said to do: HKCU\Software\Wine\Direct3D
- * "MaxDirectXVersion" (a dword; also per program under AppDefaults, and in WINE_D3D_CONFIG), anything when
- * it is not set. A version of Direct3D above it makes no device on the hardware: under 11,
- * D3D11CreateDevice fails with DXGI_ERROR_UNSUPPORTED, and under 10 D3D10CreateDevice and
- * D3D10CreateDevice1 do too, as Direct3D 12 fails on a card that does not do it. Direct3D 12 makes a
- * device, one that draws through this library, only when the value is set and is 12 or more (see
- * D3D12CreateDevice()). The libraries stay, and
- * so do their software devices (WARP, the reference device), which Direct2D falls back to. A program
- * that can draw with a version that is left then does. This is a limit on the versions of the interface,
- * not on feature levels: for those see "MaxShaderModelVS" and the rest. */
-unsigned int CDECL wined3d_get_max_directx_version(void)
+/* WINESKIN: whether a graphics interface is offered to the program, as on a Windows computer whose graphics
+ * card does or does not do it. HKCU\Software\Wine\Direct3D "DirectX10", "DirectX11", "DirectX12" and "Vulkan"
+ * (strings; "n", "0" or "disabled" is off, anything else on; also per program under AppDefaults, and in
+ * WINE_D3D_CONFIG); wineskin_apis.h has what holds when a value is not set. Direct3D 9 and older have no switch.
+ *
+ * Each switch is for the entry points of its own interface, whatever the others say:
+ * - "DirectX10": D3D10CreateDevice(AndSwapChain) and D3D10CreateDevice1(AndSwapChain1) make no device on the
+ *   graphics card (DXGI_ERROR_UNSUPPORTED).
+ * - "DirectX11": D3D11CreateDevice(AndSwapChain) makes none on the graphics card (DXGI_ERROR_UNSUPPORTED), at any
+ *   feature level, and D3D11On12CreateDevice makes none either. Feature levels 10_0 and 10_1 asked of Direct3D 11
+ *   are Direct3D 11: "DirectX10" says nothing about them. Direct3D 10 devices are made by d3d11.dll's
+ *   D3D11CoreCreateDevice(), which has no switch, and so is the wined3d device of Direct3D 12.
+ * - "DirectX12": D3D12CreateDevice() makes no device (DXGI_ERROR_UNSUPPORTED), also when asked only whether it
+ *   could; see there for WINESKIN_D3D12_GL.
+ * - "Vulkan": winevulkan's own implementation is not offered, and vkCreateInstance fails as it does on a Mac
+ *   with no Vulkan driver; see gl_vk_init() for WINESKIN_VK.
+ *
+ * The libraries stay, and DXGI with them, and so do the software devices of Direct3D 10 and 11 (WARP, the
+ * reference device), as on Windows whatever the graphics card: Direct2D, which makes a Direct3D 10.1 device for
+ * itself, falls back to WARP (d2d_factory_get_device()). A program that can draw with an interface that is left
+ * then does. */
+BOOL CDECL wined3d_api_enabled(enum wined3d_api api)
 {
-    return wined3d_settings.max_directx_version;
+    return api < WINED3D_API_COUNT && wined3d_settings.api_enabled[api];
 }
