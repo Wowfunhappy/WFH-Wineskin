@@ -74,6 +74,9 @@ struct gl_vk_queue
     struct gl_vk_device *device;
 };
 
+/* What a read of a buffer from the GPU is for. */
+enum gl_vk_read_reason { GL_VK_READ_PROGRAM, GL_VK_READ_ARGUMENTS, GL_VK_READ_UNIFORM, GL_VK_READ_OTHER, GL_VK_READ_REASONS };
+
 struct gl_vk_device
 {
     UINT64 loader_magic;
@@ -98,7 +101,8 @@ struct gl_vk_device
     {
         /* Reads of buffers from the GPU by what asked: the program's own access to its memory, the arguments of an
          * indirect draw or dispatch, a uniform range, the rest (copies, query results). */
-        unsigned int readback_reasons[4];
+        unsigned int readback_reasons[GL_VK_READ_REASONS];
+        unsigned int async_reads; /* reads whose bytes the command thread had fetched on its way */
         /* Time spent waiting for the GPU: in reads of buffers and for query results. */
         LONGLONG readback_ticks, query_ticks;
         unsigned int presents, submits, draws, dispatches, buffer_uploads, uniform_uploads, buffer_readbacks, image_readbacks,
@@ -158,6 +162,18 @@ struct gl_vk_buffer
     struct gl_vk_device *device;
     struct list pending_entry;
     BOOL pending;
+    /* A read of those ranges that wined3d's command thread makes on its way, started at the end of the submission
+     * that wrote them: its bytes are put into the memory at a later submission, or when the program gets to them
+     * first, without a wait for the GPU. It holds while the generation, which every write by the GPU changes, is its
+     * own. */
+    struct gl_vk_async_read
+    {
+        VkDeviceSize begin, end;
+        unsigned int generation;
+        LONG done;
+        char data[1];
+    } *async;
+    unsigned int generation;
     /* Views of ranges of the wined3d buffer for the descriptors that name the buffer (format 0: raw words), kept with
      * the buffer: programs write the same ranges to new descriptor sets all the time. */
     struct gl_vk_range_view
@@ -391,9 +407,11 @@ void gl_vk_buffer_copy(struct gl_vk_device *device, struct gl_vk_buffer *dst, Vk
 /* Before a buffer is destroyed or its memory freed: nothing waits for it any more. */
 /* How far around the bytes asked for a read of a buffer from the GPU reaches. */
 #define GL_VK_READ_AHEAD 0x10000
-enum gl_vk_read_reason { GL_VK_READ_PROGRAM, GL_VK_READ_ARGUMENTS, GL_VK_READ_UNIFORM, GL_VK_READ_OTHER };
 
 void gl_vk_buffer_forget(struct gl_vk_buffer *buffer);
+/* At the end of a submission, with the wined3d mutex held: takes in the reads the command thread has finished and
+ * starts reads of what the submission's commands made the GPU write to memory the program can map. */
+void gl_vk_buffers_read_ahead(struct gl_vk_device *device);
 /* Releases the views kept with the buffer; with the wined3d mutex held. */
 void gl_vk_buffer_release_views(struct gl_vk_buffer *buffer);
 void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, uint32_t count, uint32_t instance_count,

@@ -693,6 +693,7 @@ static void ranges_add(struct gl_vk_buffer *buffer, VkDeviceSize begin, VkDevice
     i = first;
     buffer->ranges[i].begin = begin;
     buffer->ranges[i].end = end;
+    ++buffer->generation;
 }
 
 /* Pages of mapped memory that wait. */
@@ -828,8 +829,54 @@ static struct gl_vk_range_view *buffer_range_view(struct gl_vk_buffer *buffer, V
     return view;
 }
 
+/* The largest stretch of a buffer that is read ahead. */
+#define GL_VK_ASYNC_READ_LIMIT 0x400000
+
+void gl_vk_buffers_read_ahead(struct gl_vk_device *device)
+{
+    struct gl_vk_buffer *buffer, *next;
+    struct gl_vk_async_read *async;
+
+    EnterCriticalSection(&pending_cs);
+    LIST_FOR_EACH_ENTRY_SAFE(buffer, next, &pending_buffers, struct gl_vk_buffer, pending_entry)
+    {
+        if (buffer->device != device || !buffer->wined3d_buffer || !buffer->range_count) continue;
+        if ((async = buffer->async))
+        {
+            if (!InterlockedCompareExchange(&async->done, 1, 1)) continue;
+            if (async->generation == buffer->generation)
+            {
+                /* Takes the buffer off the list when nothing of it is left to read. */
+                buffer_read_back(device, buffer, async->begin, async->end);
+                continue;
+            }
+            buffer->async = NULL;
+            free(async);
+        }
+        {
+            VkDeviceSize begin = buffer->ranges[0].begin, end = buffer->ranges[buffer->range_count - 1].end;
+
+            if (end - begin > GL_VK_ASYNC_READ_LIMIT || !(async = malloc(offsetof(struct gl_vk_async_read, data[end - begin])))) continue;
+            async->begin = begin;
+            async->end = end;
+            async->generation = buffer->generation;
+            async->done = 0;
+            if (FAILED(wined3d_buffer_read_async(buffer->wined3d_buffer, begin, end - begin, async->data, &async->done))) free(async);
+            else buffer->async = async;
+        }
+    }
+    LeaveCriticalSection(&pending_cs);
+}
+
 void gl_vk_buffer_forget(struct gl_vk_buffer *buffer)
 {
+    if (buffer->async)
+    {
+        /* The command thread writes to it until it is done. */
+        while (!InterlockedCompareExchange(&buffer->async->done, 1, 1)) Sleep(0);
+        free(buffer->async);
+        buffer->async = NULL;
+    }
     EnterCriticalSection(&pending_cs);
     if (buffer->pending)
     {
@@ -955,6 +1002,7 @@ static struct wined3d_buffer *buffer_for_draw(struct gl_vk_device *device, struc
  * the CPU can map. */
 static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *buffer, VkDeviceSize begin, VkDeviceSize end)
 {
+    struct gl_vk_async_read *async;
     struct wined3d_buffer *staging;
     struct wined3d_map_desc map;
     LARGE_INTEGER start, stop;
@@ -979,9 +1027,27 @@ static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *b
     EnterCriticalSection(&pending_cs);
     if (buffer->pending) protect_ranges(buffer, PAGE_READWRITE);
 
+    QueryPerformanceCounter(&start);
+    if ((async = buffer->async) && async->generation == buffer->generation && async->begin <= first && last <= async->end)
+    {
+        /* The command thread has the bytes, or will have them when it gets there. */
+        while (!InterlockedCompareExchange(&async->done, 1, 1)) Sleep(0);
+        first = async->begin;
+        last = async->end;
+        for (i = 0; i < buffer->range_count; ++i)
+        {
+            VkDeviceSize b = max(buffer->ranges[i].begin, first), e = min(buffer->ranges[i].end, last);
+            if (b < e) memcpy((char *)buffer->memory->data + buffer->offset + b, async->data + (b - first), e - b);
+        }
+        buffer->async = NULL;
+        free(async);
+        ++device->perf.async_reads;
+        staging = NULL;
+    }
+    else
+    {
     ++device->perf.buffer_readbacks;
     ++device->perf.readback_reasons[read_reason];
-    QueryPerformanceCounter(&start);
     device->perf.readback_bytes += size;
     if (device->read_buffer_size < size)
     {
@@ -1013,6 +1079,7 @@ static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *b
             wined3d_device_context_unmap(device->context, wined3d_buffer_get_resource(staging), 0);
         }
         else ERR("Cannot map what was read, hr %#lx.\n", hr);
+    }
     }
     QueryPerformanceCounter(&stop);
     device->perf.readback_ticks += stop.QuadPart - start.QuadPart;

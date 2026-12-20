@@ -24,7 +24,7 @@ static void perf_report(struct gl_vk_device *device)
     if (now.QuadPart - device->perf.last_report < frequency.QuadPart) return;
     TRACE_(vulkan_perf)("%u presents (%u ms), %u submits (%u ms), %u passes, %u draws, %u dispatches; uploads: %u buffers %u KiB, "
             "%u uniform ranges %u KiB, %u image regions %u KiB; read back: %u buffers %u KiB (%u for the program, %u for arguments, "
-            "%u for uniforms, %u other; %u ms), %u image regions; %u ms waiting for query results.\n",
+            "%u for uniforms, %u other; %u read on the way; %u ms), %u image regions; %u ms waiting for query results.\n",
             device->perf.presents, (unsigned int)(device->perf.present_ticks * 1000 / frequency.QuadPart), device->perf.submits,
             (unsigned int)(device->perf.submit_ticks * 1000 / frequency.QuadPart), device->perf.passes, device->perf.draws,
             device->perf.dispatches, device->perf.buffer_uploads, (unsigned int)(device->perf.buffer_upload_bytes >> 10),
@@ -32,7 +32,8 @@ static void perf_report(struct gl_vk_device *device)
             (unsigned int)(device->perf.image_upload_bytes >> 10), device->perf.buffer_readbacks,
             (unsigned int)(device->perf.readback_bytes >> 10), device->perf.readback_reasons[GL_VK_READ_PROGRAM],
             device->perf.readback_reasons[GL_VK_READ_ARGUMENTS], device->perf.readback_reasons[GL_VK_READ_UNIFORM],
-            device->perf.readback_reasons[GL_VK_READ_OTHER], (unsigned int)(device->perf.readback_ticks * 1000 / frequency.QuadPart),
+            device->perf.readback_reasons[GL_VK_READ_OTHER], device->perf.async_reads,
+            (unsigned int)(device->perf.readback_ticks * 1000 / frequency.QuadPart),
             device->perf.image_readbacks, (unsigned int)(device->perf.query_ticks * 1000 / frequency.QuadPart));
     memset(&device->perf, 0, sizeof(device->perf));
     device->perf.last_report = now.QuadPart;
@@ -596,6 +597,7 @@ VkResult WINAPI gl_vkQueueSubmit(VkQueue handle, uint32_t count, const VkSubmitI
     for (i = 0; i < count; ++i)
         for (j = 0; j < submits[i].commandBufferCount; ++j)
             gl_vk_command_buffer_execute(device, (struct gl_vk_command_buffer *)submits[i].pCommandBuffers[j]);
+    gl_vk_buffers_read_ahead(device);
     wined3d_mutex_unlock();
     QueryPerformanceCounter(&end);
     device->perf.submit_ticks += end.QuadPart - start.QuadPart;
