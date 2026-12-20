@@ -436,7 +436,15 @@ struct gl_vk_query_pool
 struct gl_vk_sync
 {
     LONG signaled;
+    /* A fence that a submission will signal: wined3d's command thread sets "signaled" when it has executed the
+     * submission's commands, and the fence stays in memory, and unsignaled by nothing else, until then. */
+    LONG pending;
 };
+
+/* Waits until the command thread has signaled a fence that waits for it. */
+void gl_vk_sync_settle(struct gl_vk_sync *sync);
+/* Waits until wined3d's command thread has executed every command issued. */
+void gl_vk_device_wait_idle(struct gl_vk_device *device);
 
 struct gl_vk_command_pool
 {

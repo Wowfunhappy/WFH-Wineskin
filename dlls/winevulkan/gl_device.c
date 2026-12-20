@@ -602,6 +602,16 @@ VkResult WINAPI gl_vkQueueSubmit(VkQueue handle, uint32_t count, const VkSubmitI
     QueryPerformanceCounter(&end);
     device->perf.submit_ticks += end.QuadPart - start.QuadPart;
     ++device->perf.submits;
-    if (fence) InterlockedExchange(&GL_VK_OBJECT(gl_vk_sync, fence)->signaled, 1);
+    if (fence)
+    {
+        /* A program that polls the fence before it reads what the GPU wrote finds the bytes fetched by then
+         * (gl_vk_buffers_read_ahead()), and goes on with its frame meanwhile. */
+        struct gl_vk_sync *sync = GL_VK_OBJECT(gl_vk_sync, fence);
+
+        gl_vk_sync_settle(sync);
+        InterlockedExchange(&sync->signaled, 0);
+        InterlockedExchange(&sync->pending, 1);
+        wined3d_device_signal_async(device->wined3d_device, &sync->signaled);
+    }
     return VK_SUCCESS;
 }

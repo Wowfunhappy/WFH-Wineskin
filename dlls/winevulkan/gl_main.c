@@ -718,5 +718,6 @@ void WINAPI gl_vkGetDeviceQueue2(VkDevice handle, const VkDeviceQueueInfo2 *info
 
 VkResult WINAPI gl_vkDeviceWaitIdle(VkDevice handle)
 {
+    gl_vk_device_wait_idle(gl_vk_device(handle));
     return VK_SUCCESS;
 }

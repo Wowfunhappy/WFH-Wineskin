@@ -5904,3 +5904,20 @@ LRESULT device_process_message(struct wined3d_device *device, HWND window, BOOL 
     else
         return CallWindowProcA(proc, window, message, wparam, lparam);
 }
+
+/* WINESKIN: see wined3d_device_signal_async(). */
+static void wined3d_device_signal_cs(void *object)
+{
+    InterlockedExchange(object, 1);
+}
+
+/* WINESKIN: *flag becomes 1 when the command stream thread has executed every command issued before this call; the
+ * caller waits for nothing. "flag" must stay until then. (winevulkan: the fence of a queue submission.) */
+void CDECL wined3d_device_signal_async(struct wined3d_device *device, LONG *flag)
+{
+    TRACE("device %p, flag %p.\n", device, flag);
+
+    wined3d_mutex_lock();
+    wined3d_cs_destroy_object(device->cs, wined3d_device_signal_cs, flag);
+    wined3d_mutex_unlock();
+}

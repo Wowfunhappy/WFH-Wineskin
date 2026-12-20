@@ -518,8 +518,24 @@ VkResult WINAPI gl_vkCreateFence(VkDevice device, const VkFenceCreateInfo *info,
     return VK_SUCCESS;
 }
 
+void gl_vk_sync_settle(struct gl_vk_sync *sync)
+{
+    if (!sync || !InterlockedCompareExchange(&sync->pending, 0, 0)) return;
+    while (!InterlockedCompareExchange(&sync->signaled, 1, 1)) Sleep(0);
+    InterlockedExchange(&sync->pending, 0);
+}
+
+void gl_vk_device_wait_idle(struct gl_vk_device *device)
+{
+    LONG done = 0;
+
+    wined3d_device_signal_async(device->wined3d_device, &done);
+    while (!InterlockedCompareExchange(&done, 1, 1)) Sleep(0);
+}
+
 void WINAPI gl_vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks *allocator)
 {
+    gl_vk_sync_settle(OBJECT_OF(gl_vk_sync, fence));
     free(OBJECT_OF(gl_vk_sync, fence));
 }
 
@@ -532,21 +548,31 @@ VkResult WINAPI gl_vkResetFences(VkDevice device, uint32_t count, const VkFence 
 {
     uint32_t i;
 
-    for (i = 0; i < count; ++i) InterlockedExchange(&OBJECT_OF(gl_vk_sync, fences[i])->signaled, 0);
+    for (i = 0; i < count; ++i)
+    {
+        gl_vk_sync_settle(OBJECT_OF(gl_vk_sync, fences[i]));
+        InterlockedExchange(&OBJECT_OF(gl_vk_sync, fences[i])->signaled, 0);
+    }
     return VK_SUCCESS;
 }
 
 VkResult WINAPI gl_vkWaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 wait_all, uint64_t timeout)
 {
-    ULONGLONG start = GetTickCount64();
+    LARGE_INTEGER start, now, frequency;
     uint32_t i, signaled;
 
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
     for (;;)
     {
-        for (i = 0, signaled = 0; i < count; ++i) signaled += !!OBJECT_OF(gl_vk_sync, fences[i])->signaled;
+        for (i = 0, signaled = 0; i < count; ++i)
+            signaled += !!InterlockedCompareExchange(&OBJECT_OF(gl_vk_sync, fences[i])->signaled, 1, 1);
         if (signaled == count || (signaled && !wait_all)) return VK_SUCCESS;
-        if ((GetTickCount64() - start) * 1000000 >= timeout) return VK_TIMEOUT;
-        Sleep(1);
+        QueryPerformanceCounter(&now);
+        if ((double)(now.QuadPart - start.QuadPart) * 1e9 / frequency.QuadPart >= (double)timeout) return VK_TIMEOUT;
+        /* The command thread is seldom more than a few milliseconds behind: the wait gives up the processor and
+         * looks again at once. */
+        Sleep(0);
     }
 }
 
@@ -583,6 +609,7 @@ VkResult WINAPI gl_vkResetEvent(VkDevice device, VkEvent event)
 
 VkResult WINAPI gl_vkQueueWaitIdle(VkQueue queue)
 {
+    gl_vk_device_wait_idle(((struct gl_vk_queue *)queue)->device);
     return VK_SUCCESS;
 }
 
