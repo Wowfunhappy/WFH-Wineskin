@@ -555,18 +555,16 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
     if (info->pViewportState && info->pViewportState->pViewports && !is_dynamic(info, VK_DYNAMIC_STATE_VIEWPORT))
     {
         pipeline->has_viewport = TRUE;
-        pipeline->viewport = info->pViewportState->pViewports[0];
+        memcpy(pipeline->viewports, info->pViewportState->pViewports,
+                min(info->pViewportState->viewportCount, GL_VK_MAX_VIEWPORTS) * sizeof(*pipeline->viewports));
     }
     if (info->pViewportState && info->pViewportState->pScissors && !is_dynamic(info, VK_DYNAMIC_STATE_SCISSOR))
     {
         pipeline->has_scissor = TRUE;
-        pipeline->scissor = info->pViewportState->pScissors[0];
+        memcpy(pipeline->scissors, info->pViewportState->pScissors,
+                min(info->pViewportState->scissorCount, GL_VK_MAX_VIEWPORTS) * sizeof(*pipeline->scissors));
     }
-    if (info->pViewportState && info->pViewportState->viewportCount > 1)
-    {
-        static LONG reported;
-        unimplemented(&reported, "More than one viewport");
-    }
+    pipeline->viewport_count = info->pViewportState ? min(max(info->pViewportState->viewportCount, 1), GL_VK_MAX_VIEWPORTS) : 1;
 
     pipeline->rasterizer_desc = raster_desc;
     pipeline->rasterizer_discard = raster->rasterizerDiscardEnable;
@@ -1717,8 +1715,10 @@ static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *s
         wined3d_device_context_set_primitive_restart(device->context, pipeline->primitive_restart);
         wined3d_device_context_set_rasterizer_state(device->context, pipeline->rasterizer);
         state->depth_bias_dirty = TRUE;
-        if (pipeline->has_viewport) { state->viewport = pipeline->viewport; state->viewport_dirty = TRUE; }
-        if (pipeline->has_scissor) { state->scissor = pipeline->scissor; state->scissor_dirty = TRUE; }
+        /* The number of viewports is the pipeline's, whoever sets them. */
+        state->viewport_dirty = state->scissor_dirty = TRUE;
+        if (pipeline->has_viewport) memcpy(state->viewports, pipeline->viewports, sizeof(state->viewports));
+        if (pipeline->has_scissor) memcpy(state->scissors, pipeline->scissors, sizeof(state->scissors));
         state->blend_dirty = state->stencil_dirty = state->bindings_dirty = state->vertex_dirty = state->push_dirty = TRUE;
     }
     if (state->depth_bias_dirty && pipeline->dynamic_depth_bias && state->has_depth_bias)
@@ -1738,16 +1738,30 @@ static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *s
                 pipeline->dynamic_stencil_reference ? state->stencil_reference : pipeline->stencil_reference);
     if (state->viewport_dirty)
     {
-        struct wined3d_viewport viewport = {state->viewport.x, state->viewport.y, state->viewport.width, state->viewport.height,
-                state->viewport.minDepth, state->viewport.maxDepth};
-        if (viewport.height < 0.0f)
+        struct wined3d_viewport viewports[GL_VK_MAX_VIEWPORTS];
+        BOOL negative = state->viewports[0].height < 0.0f;
+
+        for (i = 0; i < pipeline->viewport_count; ++i)
         {
-            viewport.y += viewport.height;
-            viewport.height = -viewport.height;
+            const VkViewport *v = &state->viewports[i];
+            struct wined3d_viewport viewport = {v->x, v->y, v->width, v->height, v->minDepth, v->maxDepth};
+
+            if (viewport.height < 0.0f)
+            {
+                viewport.y += viewport.height;
+                viewport.height = -viewport.height;
+            }
+            if ((v->height < 0.0f) != negative)
+            {
+                /* One shader variant draws to all of them: with the first one's direction. */
+                static LONG reported;
+                unimplemented(&reported, "Viewports of negative and of positive height in one draw");
+            }
+            viewports[i] = viewport;
         }
-        wined3d_device_context_set_viewports(device->context, 1, &viewport);
+        wined3d_device_context_set_viewports(device->context, pipeline->viewport_count, viewports);
         wined3d_device_context_set_shader(device->context, shader_types[pipeline->last_stage],
-                state->viewport.height < 0.0f ? pipeline->unflipped : pipeline->stages[pipeline->last_stage].shader);
+                negative ? pipeline->unflipped : pipeline->stages[pipeline->last_stage].shader);
     }
     if (state->depth_bounds_dirty)
     {
@@ -1758,9 +1772,14 @@ static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *s
     }
     if (state->scissor_dirty)
     {
-        RECT rect = {state->scissor.offset.x, state->scissor.offset.y, state->scissor.offset.x + state->scissor.extent.width,
-                state->scissor.offset.y + state->scissor.extent.height};
-        wined3d_device_context_set_scissor_rects(device->context, 1, &rect);
+        RECT rects[GL_VK_MAX_VIEWPORTS];
+
+        for (i = 0; i < pipeline->viewport_count; ++i)
+        {
+            const VkRect2D *r = &state->scissors[i];
+            SetRect(&rects[i], r->offset.x, r->offset.y, r->offset.x + r->extent.width, r->offset.y + r->extent.height);
+        }
+        wined3d_device_context_set_scissor_rects(device->context, pipeline->viewport_count, rects);
     }
     if (state->vertex_dirty)
     {
@@ -1808,12 +1827,12 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
         TRACE_(vulkan_perf)("draw: pipeline %p%s, %u %s, %u instances, viewport %g,%g %gx%g depth %g..%g; depth test %d write %d func %u, "
                 "stencil %d ref %u, cull %u front_ccw %d, bias %g, topology %u, vertex offset %d, first %u; scissor %d,%d %ux%u%s, "
                 "write masks %#x, blend %d, discard %d, sample mask %#x, pipeline viewport %d scissor %d.\n", p,
-                p && p->complete ? "" : " (incomplete)", count, indexed ? "indices" : "vertices", instance_count, state->viewport.x,
-                state->viewport.y, state->viewport.width, state->viewport.height, state->viewport.minDepth, state->viewport.maxDepth,
+                p && p->complete ? "" : " (incomplete)", count, indexed ? "indices" : "vertices", instance_count, state->viewports[0].x,
+                state->viewports[0].y, state->viewports[0].width, state->viewports[0].height, state->viewports[0].minDepth, state->viewports[0].maxDepth,
                 p ? p->depth_stencil_desc.depth : 0, p ? p->depth_stencil_desc.depth_write : 0, p ? p->depth_stencil_desc.depth_func : 0,
                 p ? p->depth_stencil_desc.stencil : 0, state->stencil_reference, p ? p->rasterizer_desc.cull_mode : 0,
                 p ? p->rasterizer_desc.front_ccw : 0, p ? p->rasterizer_desc.depth_bias : 0.0f, p ? p->topology : 0, vertex_offset, first,
-                state->scissor.offset.x, state->scissor.offset.y, state->scissor.extent.width, state->scissor.extent.height,
+                state->scissors[0].offset.x, state->scissors[0].offset.y, state->scissors[0].extent.width, state->scissors[0].extent.height,
                 state->scissor_dirty ? " (new)" : "", p ? p->write_masks : 0, p ? p->blend_enable : 0, p ? p->rasterizer_discard : 0,
                 p ? p->sample_mask : 0, p ? p->has_viewport : 0, p ? p->has_scissor : 0);
     }

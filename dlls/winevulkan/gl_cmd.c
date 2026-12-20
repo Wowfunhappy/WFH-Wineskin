@@ -162,6 +162,17 @@ struct cmd_push_constants
     unsigned char data[1];
 };
 
+/* Viewports or scissor rectangles from "first". */
+struct cmd_set_rectangles
+{
+    uint32_t first, count;
+    union
+    {
+        VkViewport viewports[1];
+        VkRect2D scissors[1];
+    } u;
+};
+
 struct cmd_query
 {
     struct gl_vk_query_pool *pool;
@@ -431,18 +442,26 @@ void WINAPI gl_vkCmdBindIndexBuffer(VkCommandBuffer buffer, VkBuffer index_buffe
 
 void WINAPI gl_vkCmdSetViewport(VkCommandBuffer buffer, uint32_t first, uint32_t count, const VkViewport *viewports)
 {
-    VkViewport *cmd;
+    struct cmd_set_rectangles *cmd;
 
-    if (first || !count || !(cmd = record(buffer, GL_VK_CMD_SET_VIEWPORT, sizeof(*cmd)))) return;
-    *cmd = viewports[0];
+    if (first >= GL_VK_MAX_VIEWPORTS || !count) return;
+    count = min(count, GL_VK_MAX_VIEWPORTS - first);
+    if (!(cmd = record(buffer, GL_VK_CMD_SET_VIEWPORT, offsetof(struct cmd_set_rectangles, u.viewports[count])))) return;
+    cmd->first = first;
+    cmd->count = count;
+    memcpy(cmd->u.viewports, viewports, count * sizeof(*viewports));
 }
 
 void WINAPI gl_vkCmdSetScissor(VkCommandBuffer buffer, uint32_t first, uint32_t count, const VkRect2D *scissors)
 {
-    VkRect2D *cmd;
+    struct cmd_set_rectangles *cmd;
 
-    if (first || !count || !(cmd = record(buffer, GL_VK_CMD_SET_SCISSOR, sizeof(*cmd)))) return;
-    *cmd = scissors[0];
+    if (first >= GL_VK_MAX_VIEWPORTS || !count) return;
+    count = min(count, GL_VK_MAX_VIEWPORTS - first);
+    if (!(cmd = record(buffer, GL_VK_CMD_SET_SCISSOR, offsetof(struct cmd_set_rectangles, u.scissors[count])))) return;
+    cmd->first = first;
+    cmd->count = count;
+    memcpy(cmd->u.scissors, scissors, count * sizeof(*scissors));
 }
 
 void WINAPI gl_vkCmdSetStencilReference(VkCommandBuffer buffer, VkStencilFaceFlags faces, uint32_t reference)
@@ -1147,13 +1166,19 @@ static void execute_commands(struct gl_vk_device *device, struct gl_vk_command_b
                 break;
             }
             case GL_VK_CMD_SET_VIEWPORT:
-                state->viewport = *(const VkViewport *)(cmd + 1);
+            {
+                const struct cmd_set_rectangles *set = (const void *)(cmd + 1);
+                memcpy(&state->viewports[set->first], set->u.viewports, set->count * sizeof(*set->u.viewports));
                 state->viewport_dirty = TRUE;
                 break;
+            }
             case GL_VK_CMD_SET_SCISSOR:
-                state->scissor = *(const VkRect2D *)(cmd + 1);
+            {
+                const struct cmd_set_rectangles *set = (const void *)(cmd + 1);
+                memcpy(&state->scissors[set->first], set->u.scissors, set->count * sizeof(*set->u.scissors));
                 state->scissor_dirty = TRUE;
                 break;
+            }
             case GL_VK_CMD_SET_STENCIL_REFERENCE:
                 state->stencil_reference = *(const uint32_t *)(cmd + 1);
                 state->stencil_dirty = TRUE;

@@ -77,6 +77,8 @@ struct gl_vk_queue
 /* What a read of a buffer from the GPU is for. */
 enum gl_vk_read_reason { GL_VK_READ_PROGRAM, GL_VK_READ_ARGUMENTS, GL_VK_READ_UNIFORM, GL_VK_READ_OTHER, GL_VK_READ_REASONS };
 
+#define GL_VK_MAX_VIEWPORTS 16
+
 struct gl_vk_device
 {
     UINT64 loader_magic;
@@ -358,9 +360,10 @@ struct gl_vk_pipeline
     uint32_t patch_points, sample_mask, stencil_reference;
     uint32_t strides[16];
     BOOL primitive_restart, has_viewport, has_scissor, depth_bounds;
+    uint32_t viewport_count; /* how many viewports and scissor rectangles its draws have */
     float min_depth_bounds, max_depth_bounds;
-    VkViewport viewport;
-    VkRect2D scissor;
+    VkViewport viewports[GL_VK_MAX_VIEWPORTS];
+    VkRect2D scissors[GL_VK_MAX_VIEWPORTS];
     float blend_constants[4];
 };
 
@@ -378,8 +381,8 @@ struct gl_vk_bind_state
     struct gl_vk_buffer *index_buffer;
     VkDeviceSize index_offset;
     VkIndexType index_type;
-    VkViewport viewport;
-    VkRect2D scissor;
+    VkViewport viewports[GL_VK_MAX_VIEWPORTS];
+    VkRect2D scissors[GL_VK_MAX_VIEWPORTS];
     uint32_t stencil_reference, stencil_compare_mask, stencil_write_mask;
     float blend_constants[4], depth_bounds[2];
     BOOL has_depth_bounds, depth_bounds_dirty;
