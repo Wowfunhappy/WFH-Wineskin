@@ -1498,7 +1498,12 @@ HRESULT wined3d_shader_resource_view_gl_init(struct wined3d_shader_resource_view
         return hr;
 
     list_init(&view_gl->bo_user.entry);
-    wined3d_cs_init_object(resource->device->cs, wined3d_shader_resource_view_gl_cs_init, view_gl);
+    /* WINESKIN: a buffer view has nothing to make on the command stream thread (see
+     * wined3d_shader_resource_view_gl_cs_init()), and an operation there would enqueue an open batch of OpenCL
+     * dispatches: programs make views of new ranges of a buffer between their dispatches (Uppercute on Vulkan: ~30 a
+     * frame). */
+    if (resource->type != WINED3D_RTYPE_BUFFER)
+        wined3d_cs_init_object(resource->device->cs, wined3d_shader_resource_view_gl_cs_init, view_gl);
 
     return hr;
 }
