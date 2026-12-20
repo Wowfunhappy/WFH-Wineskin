@@ -661,6 +661,133 @@ void wined3d_cl_batch_queries_issue(struct wined3d_device *device)
     }
 }
 
+/* WINESKIN: a read of a range of a buffer that its caller does not wait for; see wined3d_buffer_read_async(). When
+ * it is issued (in the order of the commands) the bytes are copied on the GPU and a fence follows; the command
+ * stream thread polls it like an event query, and when the GPU has got there the bytes go to the caller's memory
+ * and its flag is set. Neither the caller nor the command stream thread waits for the GPU. */
+struct wined3d_buffer_read_query
+{
+    struct wined3d_query query;
+    struct wined3d_fence fence;
+    struct wined3d_buffer *buffer;
+    unsigned int offset, size;
+    void *data;
+    LONG *done;
+    GLuint copy;
+    BOOL signalled;
+};
+
+static struct wined3d_buffer_read_query *wined3d_buffer_read_query_from_query(struct wined3d_query *query)
+{
+    return CONTAINING_RECORD(query, struct wined3d_buffer_read_query, query);
+}
+
+static BOOL wined3d_buffer_read_query_ops_poll(struct wined3d_query *query, uint32_t flags)
+{
+    struct wined3d_buffer_read_query *read = wined3d_buffer_read_query_from_query(query);
+    struct wined3d_context *context;
+
+    if (!read->copy)
+        return read->signalled = TRUE;
+    /* The fence's commands are flushed with the test: nothing else may flush them while the caller waits. */
+    if (wined3d_fence_test(&read->fence, query->device, flags | WINED3DGETDATA_FLUSH) == WINED3D_FENCE_WAITING)
+        return read->signalled = FALSE;
+
+    context = context_acquire(query->device, NULL, 0);
+    wined3d_context_gl_end_bo_read(wined3d_context_gl(context), read->copy, read->size, read->data);
+    context_release(context);
+    read->copy = 0;
+    InterlockedExchange(read->done, 1);
+    return read->signalled = TRUE;
+}
+
+static BOOL wined3d_buffer_read_query_ops_issue(struct wined3d_query *query, uint32_t flags)
+{
+    struct wined3d_buffer_read_query *read = wined3d_buffer_read_query_from_query(query);
+    struct wined3d_buffer *buffer = read->buffer;
+    struct wined3d_context *context;
+
+    if (!(flags & WINED3DISSUE_END))
+        return FALSE;
+
+    /* Kernels of a batch that is not enqueued yet may write the buffer. */
+    if (query->device->cl_batch)
+        wined3d_cl_flush_batch(query->device);
+    context = context_acquire(query->device, NULL, 0);
+    if (buffer->buffer_object && (buffer->locations & WINED3D_LOCATION_BUFFER))
+    {
+        read->copy = wined3d_context_gl_begin_bo_read(wined3d_context_gl(context), wined3d_bo_gl(buffer->buffer_object),
+                read->offset, read->size);
+        context_release(context);
+        wined3d_fence_issue(&read->fence, query->device);
+        return TRUE;
+    }
+    memcpy(read->data, (const BYTE *)wined3d_buffer_load_sysmem(buffer, context) + read->offset, read->size);
+    context_release(context);
+    InterlockedExchange(read->done, 1);
+    read->signalled = TRUE;
+    return FALSE;
+}
+
+static void wined3d_buffer_read_query_ops_destroy(struct wined3d_query *query)
+{
+    struct wined3d_buffer_read_query *read = wined3d_buffer_read_query_from_query(query);
+
+    if (read->copy)
+    {
+        struct wined3d_context *context = context_acquire(query->device, NULL, 0);
+
+        wined3d_context_gl_end_bo_read(wined3d_context_gl(context), read->copy, read->size, NULL);
+        context_release(context);
+    }
+    wined3d_fence_free(&read->fence);
+    free(read);
+}
+
+static const struct wined3d_query_ops buffer_read_query_ops =
+{
+    wined3d_buffer_read_query_ops_poll,
+    wined3d_buffer_read_query_ops_issue,
+    wined3d_buffer_read_query_ops_destroy,
+};
+
+/* WINESKIN: "size" bytes of the buffer from "offset", as they are after the commands issued so far, are copied to
+ * "data" when the GPU has run those commands, and *done becomes 1 then; the caller waits for nothing (a map for
+ * reading waits for every command issued and for the GPU). The buffer, "data" and "done" must stay until *done is
+ * 1; the caller releases the query after that. (winevulkan: memory a Vulkan program reads some frames after the
+ * GPU wrote it.) */
+HRESULT CDECL wined3d_buffer_read_async(struct wined3d_buffer *buffer, unsigned int offset, unsigned int size,
+        void *data, LONG *done, struct wined3d_query **query)
+{
+    struct wined3d_device *device = buffer->resource.device;
+    struct wined3d_buffer_read_query *object;
+    HRESULT hr;
+
+    TRACE("buffer %p, offset %u, size %u, data %p, done %p, query %p.\n", buffer, offset, size, data, done, query);
+
+    if (offset > buffer->resource.size || size > buffer->resource.size - offset)
+        return E_INVALIDARG;
+    if (!(object = calloc(1, sizeof(*object))))
+        return E_OUTOFMEMORY;
+    if (FAILED(hr = wined3d_fence_init(&object->fence, &wined3d_adapter_gl(device->adapter)->gl_info)))
+    {
+        free(object);
+        return hr;
+    }
+    object->buffer = buffer;
+    object->offset = offset;
+    object->size = size;
+    object->data = data;
+    object->done = done;
+    wined3d_query_init(&object->query, device, WINED3D_QUERY_TYPE_EVENT, &object->signalled, sizeof(object->signalled),
+            &buffer_read_query_ops, NULL, &wined3d_null_parent_ops);
+    wined3d_mutex_lock();
+    wined3d_query_issue(&object->query, WINED3DISSUE_END);
+    wined3d_mutex_unlock();
+    *query = &object->query;
+    return S_OK;
+}
+
 static BOOL wined3d_event_query_ops_poll(struct wined3d_query *query, uint32_t flags)
 {
     struct wined3d_event_query *event_query = wined3d_event_query_from_query(query);

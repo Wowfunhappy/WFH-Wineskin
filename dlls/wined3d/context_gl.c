@@ -3368,6 +3368,45 @@ void wined3d_context_gl_buffer_sub_data(struct wined3d_context_gl *context_gl, G
     GL_EXTCALL(glBufferSubData(target, offset, size, src));
 }
 
+/* WINESKIN: the first half of a read of "size" bytes of a buffer object from "offset" that waits for nothing: the bytes
+ * are copied on the GPU, in the order of the commands, into a buffer of their own, whose name is returned.
+ * wined3d_context_gl_end_bo_read() fetches them once the GPU has got that far (a fence issued after this call
+ * says when). See wined3d_buffer_read_async(). */
+GLuint wined3d_context_gl_begin_bo_read(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo,
+        unsigned int offset, unsigned int size)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    GLuint id = 0;
+
+    if (context_gl->c.transform_feedback_active
+            && wined3d_context_is_graphics_state_dirty(&context_gl->c, STATE_STREAM_OUTPUT))
+        wined3d_context_gl_end_transform_feedback(context_gl);
+    wined3d_bo_gl_update_stale(context_gl, bo);
+    wined3d_context_gl_order_nvfp_bo(context_gl, bo);
+
+    GL_EXTCALL(glGenBuffers(1, &id));
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, id));
+    GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, size, NULL, GL_STREAM_READ));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, bo->id));
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, bo->b.buffer_offset + offset, 0, size));
+    checkGLcall("copy for a later read");
+    wined3d_context_gl_reference_bo(context_gl, bo);
+    return id;
+}
+
+/* WINESKIN: the second half: the bytes, and the end of the buffer that held them. */
+void wined3d_context_gl_end_bo_read(struct wined3d_context_gl *context_gl, GLuint id, unsigned int size, void *data)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, id));
+    if (data)
+        GL_EXTCALL(glGetBufferSubData(GL_COPY_READ_BUFFER, 0, size, data));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, 0));
+    GL_EXTCALL(glDeleteBuffers(1, &id));
+    checkGLcall("read of a copy");
+}
+
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_bo_address *dst, const struct wined3d_bo_address *src,
         unsigned int range_count, const struct wined3d_range *ranges, uint32_t map_flags)

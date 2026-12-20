@@ -38,7 +38,7 @@
 @ cdecl wined3d_buffer_decref(ptr)
 @ cdecl wined3d_buffer_get_parent(ptr)
 @ cdecl wined3d_buffer_get_resource(ptr)
-@ cdecl wined3d_buffer_read_async(ptr long long ptr ptr)
+@ cdecl wined3d_buffer_read_async(ptr long long ptr ptr ptr)
 @ cdecl wined3d_buffer_incref(ptr)
 
 @ cdecl wined3d_command_list_decref(ptr)

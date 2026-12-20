@@ -2447,7 +2447,7 @@ ULONG __cdecl wined3d_buffer_decref(struct wined3d_buffer *buffer);
 void * __cdecl wined3d_buffer_get_parent(const struct wined3d_buffer *buffer);
 struct wined3d_resource * __cdecl wined3d_buffer_get_resource(struct wined3d_buffer *buffer);
 HRESULT __cdecl wined3d_buffer_read_async(struct wined3d_buffer *buffer, unsigned int offset, unsigned int size,
-        void *data, LONG *done);
+        void *data, LONG *done, struct wined3d_query **query);
 ULONG __cdecl wined3d_buffer_incref(struct wined3d_buffer *buffer);
 
 ULONG __cdecl wined3d_command_list_decref(struct wined3d_command_list *list);

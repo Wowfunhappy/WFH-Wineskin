@@ -744,6 +744,7 @@ static void ranges_add(struct gl_vk_buffer *buffer, VkDeviceSize begin, VkDevice
     buffer->ranges[i].begin = begin;
     buffer->ranges[i].end = end;
     ++buffer->generation;
+    ++buffer->content_version;
 }
 
 /* Pages of mapped memory that wait. */
@@ -843,6 +844,11 @@ void gl_vk_buffer_release_views(struct gl_vk_buffer *buffer)
     free(buffer->views);
     buffer->views = NULL;
     buffer->view_count = buffer->view_capacity = 0;
+    for (i = 0; i < ARRAY_SIZE(buffer->index_tails); ++i)
+    {
+        if (buffer->index_tails[i].buffer) wined3d_buffer_decref(buffer->index_tails[i].buffer);
+        buffer->index_tails[i].buffer = NULL;
+    }
 }
 
 /* The buffer's entry for views of a range; NULL without memory. It holds until the next call for the buffer. */
@@ -901,6 +907,7 @@ void gl_vk_buffers_read_ahead(struct gl_vk_device *device)
                 continue;
             }
             buffer->async = NULL;
+            wined3d_query_decref(async->query);
             free(async);
         }
         {
@@ -911,7 +918,8 @@ void gl_vk_buffers_read_ahead(struct gl_vk_device *device)
             async->end = end;
             async->generation = buffer->generation;
             async->done = 0;
-            if (FAILED(wined3d_buffer_read_async(buffer->wined3d_buffer, begin, end - begin, async->data, &async->done))) free(async);
+            if (FAILED(wined3d_buffer_read_async(buffer->wined3d_buffer, begin, end - begin, async->data, &async->done, &async->query)))
+                free(async);
             else buffer->async = async;
         }
     }
@@ -924,6 +932,9 @@ void gl_vk_buffer_forget(struct gl_vk_buffer *buffer)
     {
         /* The command thread writes to it until it is done. */
         while (!InterlockedCompareExchange(&buffer->async->done, 1, 1)) Sleep(0);
+        wined3d_mutex_lock();
+        wined3d_query_decref(buffer->async->query);
+        wined3d_mutex_unlock();
         free(buffer->async);
         buffer->async = NULL;
     }
@@ -1043,6 +1054,7 @@ static struct wined3d_buffer *buffer_for_draw(struct gl_vk_device *device, struc
             begin = range_end;
         }
         if (begin < end) upload_range(device, buffer, begin, end);
+        ++buffer->content_version;
     }
     buffer->upload_stamp = device->write_stamp;
     return buffer->wined3d_buffer;
@@ -1090,6 +1102,7 @@ static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *b
             if (b < e) memcpy((char *)buffer->memory->data + buffer->offset + b, async->data + (b - first), e - b);
         }
         buffer->async = NULL;
+        wined3d_query_decref(async->query);
         free(async);
         ++device->perf.async_reads;
         staging = NULL;
@@ -2043,6 +2056,40 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
     else wined3d_device_context_draw(device->context, first, count, first_instance, instance_count);
 }
 
+/* A wined3d buffer with the index buffer's bytes from "offset" on, as they are; see struct gl_vk_index_tail. */
+static struct wined3d_buffer *index_tail(struct gl_vk_device *device, struct gl_vk_buffer *buffer, VkDeviceSize offset)
+{
+    struct wined3d_box box = {offset, 0, buffer->size, 1, 0, 1};
+    struct gl_vk_index_tail *tail = NULL;
+    struct wined3d_buffer_desc desc;
+    struct wined3d_buffer *source;
+    unsigned int i;
+
+    if (offset >= buffer->size || !(source = buffer_for_draw(device, buffer))) return NULL;
+    for (i = 0; i < ARRAY_SIZE(buffer->index_tails); ++i)
+        if (buffer->index_tails[i].buffer && buffer->index_tails[i].offset == offset) tail = &buffer->index_tails[i];
+    if (!tail)
+    {
+        tail = &buffer->index_tails[buffer->index_tail_next++ % ARRAY_SIZE(buffer->index_tails)];
+        if (tail->buffer) wined3d_buffer_decref(tail->buffer);
+        tail->buffer = NULL;
+        memset(&desc, 0, sizeof(desc));
+        desc.byte_width = (buffer->size - offset + 15) & ~(VkDeviceSize)15;
+        desc.bind_flags = WINED3D_BIND_INDEX_BUFFER;
+        desc.access = WINED3D_RESOURCE_ACCESS_GPU;
+        if (FAILED(wined3d_buffer_create(device->wined3d_device, &desc, NULL, NULL, &null_parent_ops, &tail->buffer))) return NULL;
+        tail->offset = offset;
+        tail->content_version = buffer->content_version - 1;
+    }
+    if (tail->content_version != buffer->content_version)
+    {
+        wined3d_device_context_copy_sub_resource_region(device->context, wined3d_buffer_get_resource(tail->buffer), 0, 0, 0, 0,
+                wined3d_buffer_get_resource(source), 0, &box, 0);
+        tail->content_version = buffer->content_version;
+    }
+    return tail->buffer;
+}
+
 void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, struct gl_vk_buffer *buffer,
         VkDeviceSize offset, uint32_t count, uint32_t stride)
 {
@@ -2071,9 +2118,13 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
         VkDeviceSize at = offset + (VkDeviceSize)i * stride, words_at = at + (indexed ? 3 : 2) * sizeof(uint32_t);
         BOOL on_gpu = ranges_overlap(buffer, at, at + size);
 
+        struct wined3d_buffer *tail = NULL;
+
         /* wined3d's indirect draws take their indices from the start of the index buffer, whatever offset it is bound
-         * with: arguments the GPU wrote are fetched then, which waits for the GPU. */
-        if (on_gpu && indexed && state->index_offset) on_gpu = FALSE;
+         * with: with arguments that only the GPU has the draw takes them from a buffer that begins there; without
+         * one the arguments are fetched, which waits for the GPU. */
+        if (on_gpu && indexed && state->index_offset && !(tail = index_tail(device, state->index_buffer, state->index_offset)))
+            on_gpu = FALSE;
         if (!on_gpu)
         {
             /* The memory has the arguments: the draw they describe is made, as a draw that is not indirect. */
@@ -2120,6 +2171,16 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
             bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters, buffer_view_for_draw(device, &whole));
         }
         ++device->perf.draws;
+        if (tail)
+        {
+            const enum wined3d_format_id format = state->index_type == VK_INDEX_TYPE_UINT16 ? WINED3DFMT_R16_UINT : WINED3DFMT_R32_UINT;
+
+            wined3d_device_context_set_index_buffer(device->context, tail, format, 0);
+            wined3d_device_context_draw_indirect(device->context, arguments, at, indexed);
+            wined3d_device_context_set_index_buffer(device->context, buffer_for_draw(device, state->index_buffer), format,
+                    state->index_offset);
+            continue;
+        }
         wined3d_device_context_draw_indirect(device->context, arguments, at, indexed);
     }
 }

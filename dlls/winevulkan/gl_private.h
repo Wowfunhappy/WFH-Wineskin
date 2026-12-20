@@ -174,6 +174,7 @@ struct gl_vk_buffer
         VkDeviceSize begin, end;
         unsigned int generation;
         LONG done;
+        struct wined3d_query *query; /* wined3d's side of the read, released once it is done */
         char data[1];
     } *async;
     unsigned int generation;
@@ -187,6 +188,18 @@ struct gl_vk_buffer
         struct wined3d_unordered_access_view *unordered;
     } *views;
     uint32_t view_count, view_capacity;
+    /* Changes whenever the wined3d buffer's contents do: an upload from the memory, a write by the GPU. */
+    unsigned int content_version;
+    /* The buffer's bytes from an offset on in wined3d buffers of their own: wined3d's indirect draws take indices
+     * from the start of the index buffer, so an indirect draw with an index buffer bound at an offset, and arguments
+     * that only the GPU has, draws from one of these (gl_vk_draw_indirect()). */
+    struct gl_vk_index_tail
+    {
+        VkDeviceSize offset;
+        unsigned int content_version;
+        struct wined3d_buffer *buffer;
+    } index_tails[4];
+    unsigned int index_tail_next;
 };
 
 struct gl_vk_image

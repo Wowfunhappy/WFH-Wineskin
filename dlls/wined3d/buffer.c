@@ -386,68 +386,6 @@ BOOL wined3d_buffer_load_location(struct wined3d_buffer *buffer,
 }
 
 /* Context activation is done by the caller. */
-/* WINESKIN: see wined3d_buffer_read_async(). */
-struct wined3d_buffer_read
-{
-    struct wined3d_buffer *buffer;
-    unsigned int offset, size;
-    void *data;
-    LONG *done;
-};
-
-static void wined3d_buffer_read_cs(void *object)
-{
-    struct wined3d_buffer_read *read = object;
-    struct wined3d_buffer *buffer = read->buffer;
-    struct wined3d_context *context;
-
-    context = context_acquire(buffer->resource.device, NULL, 0);
-    if (buffer->buffer_object && (buffer->locations & WINED3D_LOCATION_BUFFER))
-    {
-        struct wined3d_range range = {0, read->size};
-        struct wined3d_bo_address dst, src;
-
-        dst.buffer_object = NULL;
-        dst.addr = read->data;
-        src.buffer_object = buffer->buffer_object;
-        src.addr = (BYTE *)(ULONG_PTR)read->offset;
-        wined3d_context_copy_bo_address(context, &dst, &src, 1, &range, WINED3D_MAP_WRITE);
-    }
-    else
-    {
-        memcpy(read->data, (const BYTE *)wined3d_buffer_load_sysmem(buffer, context) + read->offset, read->size);
-    }
-    context_release(context);
-    InterlockedExchange(read->done, 1);
-    free(read);
-}
-
-/* WINESKIN: "size" bytes of the buffer from "offset", as they are after the commands issued so far, are copied to
- * "data" by the command stream thread when it gets there, and *done becomes 1 then. The caller waits for nothing:
- * a map for reading waits for every command issued, this does not. The buffer, "data" and "done" must stay until
- * *done is 1. (winevulkan: memory a Vulkan program reads some frames after the GPU wrote it.) */
-HRESULT CDECL wined3d_buffer_read_async(struct wined3d_buffer *buffer, unsigned int offset, unsigned int size,
-        void *data, LONG *done)
-{
-    struct wined3d_buffer_read *read;
-
-    TRACE("buffer %p, offset %u, size %u, data %p, done %p.\n", buffer, offset, size, data, done);
-
-    if (offset > buffer->resource.size || size > buffer->resource.size - offset)
-        return E_INVALIDARG;
-    if (!(read = malloc(sizeof(*read))))
-        return E_OUTOFMEMORY;
-    read->buffer = buffer;
-    read->offset = offset;
-    read->size = size;
-    read->data = data;
-    read->done = done;
-    wined3d_mutex_lock();
-    wined3d_cs_destroy_object(buffer->resource.device->cs, wined3d_buffer_read_cs, read);
-    wined3d_mutex_unlock();
-    return S_OK;
-}
-
 void *wined3d_buffer_load_sysmem(struct wined3d_buffer *buffer, struct wined3d_context *context)
 {
     if (wined3d_buffer_load_location(buffer, context, WINED3D_LOCATION_SYSMEM))

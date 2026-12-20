@@ -1334,6 +1334,9 @@ void wined3d_bo_gl_mirror_copy(struct wined3d_bo_gl *dst, uint32_t old_serial, s
 bool wined3d_bo_gl_mirror_write(struct wined3d_bo_gl *bo_gl, uint32_t old_serial, size_t offset, const void *data,
         unsigned int range_count, const struct wined3d_range *ranges);
 void wined3d_bo_gl_update_stale(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo_gl);
+GLuint wined3d_context_gl_begin_bo_read(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo,
+        unsigned int offset, unsigned int size);
+void wined3d_context_gl_end_bo_read(struct wined3d_context_gl *context_gl, GLuint id, unsigned int size, void *data);
 void wined3d_cb_uniforms_update_blocks(const struct wined3d_cb_uniforms *u, struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state);
 
