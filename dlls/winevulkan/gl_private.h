@@ -226,6 +226,7 @@ struct gl_vk_layout_binding
 {
     VkDescriptorType type;
     uint32_t count, first, first_dynamic;
+    struct gl_vk_sampler **immutable_samplers; /* one for each descriptor, or NULL */
 };
 
 struct gl_vk_set_layout
@@ -249,6 +250,7 @@ struct gl_vk_descriptor
     struct gl_vk_buffer_view *buffer_view;
     struct gl_vk_image_view *view;
     struct gl_vk_sampler *sampler;
+    BOOL immutable_sampler; /* the sampler is the layout's: writes and copies leave it */
 };
 
 struct gl_vk_descriptor_pool

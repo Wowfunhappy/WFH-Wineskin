@@ -150,10 +150,14 @@ VkResult WINAPI gl_vkCreateDescriptorSetLayout(VkDevice device, const VkDescript
         struct gl_vk_layout_binding *binding = &layout->bindings[info->pBindings[i].binding];
         binding->type = info->pBindings[i].descriptorType;
         binding->count = info->pBindings[i].descriptorCount;
-        if (info->pBindings[i].pImmutableSamplers)
+        if (info->pBindings[i].pImmutableSamplers && binding->count
+                && (binding->type == VK_DESCRIPTOR_TYPE_SAMPLER || binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                && (binding->immutable_samplers = calloc(binding->count, sizeof(*binding->immutable_samplers))))
         {
-            static LONG reported;
-            unimplemented(&reported, "Immutable samplers of descriptor set layouts");
+            uint32_t j;
+
+            for (j = 0; j < binding->count; ++j)
+                binding->immutable_samplers[j] = GL_VK_OBJECT(gl_vk_sampler, info->pBindings[i].pImmutableSamplers[j]);
         }
     }
     for (i = 0; i < count; ++i)
@@ -211,7 +215,7 @@ VkResult WINAPI gl_vkAllocateDescriptorSets(VkDevice device, const VkDescriptorS
 {
     struct gl_vk_descriptor_pool *pool = GL_VK_OBJECT(gl_vk_descriptor_pool, info->descriptorPool);
     struct gl_vk_descriptor_set *set;
-    uint32_t i;
+    uint32_t i, j, k;
 
     for (i = 0; i < info->descriptorSetCount; ++i)
     {
@@ -224,6 +228,16 @@ VkResult WINAPI gl_vkAllocateDescriptorSets(VkDevice device, const VkDescriptorS
         }
         list_add_tail(&pool->sets, &set->entry);
         set->layout = layout;
+        for (j = 0; j < layout->binding_count; ++j)
+        {
+            const struct gl_vk_layout_binding *binding = &layout->bindings[j];
+
+            for (k = 0; binding->immutable_samplers && k < binding->count; ++k)
+            {
+                set->descriptors[binding->first + k].sampler = binding->immutable_samplers[k];
+                set->descriptors[binding->first + k].immutable_sampler = TRUE;
+            }
+        }
         sets[i] = GL_VK_HANDLE(VkDescriptorSet, set);
     }
     return VK_SUCCESS;
@@ -268,10 +282,10 @@ void WINAPI gl_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count, con
             switch (write->descriptorType)
             {
                 case VK_DESCRIPTOR_TYPE_SAMPLER:
-                    d->sampler = GL_VK_OBJECT(gl_vk_sampler, write->pImageInfo[j].sampler);
+                    if (!d->immutable_sampler) d->sampler = GL_VK_OBJECT(gl_vk_sampler, write->pImageInfo[j].sampler);
                     break;
                 case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-                    d->sampler = GL_VK_OBJECT(gl_vk_sampler, write->pImageInfo[j].sampler);
+                    if (!d->immutable_sampler) d->sampler = GL_VK_OBJECT(gl_vk_sampler, write->pImageInfo[j].sampler);
                     d->view = GL_VK_OBJECT(gl_vk_image_view, write->pImageInfo[j].imageView);
                     break;
                 case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
@@ -306,7 +320,19 @@ void WINAPI gl_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count, con
             src = set_descriptor(from, copies[i].srcBinding, copies[i].srcArrayElement + j);
             d = set_descriptor(to, copies[i].dstBinding, copies[i].dstArrayElement + j);
             if (!src || !d) break;
-            *d = *src;
+            if (d->immutable_sampler)
+            {
+                struct gl_vk_sampler *sampler = d->sampler;
+
+                *d = *src;
+                d->sampler = sampler;
+                d->immutable_sampler = TRUE;
+            }
+            else
+            {
+                *d = *src;
+                d->immutable_sampler = FALSE;
+            }
         }
     }
 }
