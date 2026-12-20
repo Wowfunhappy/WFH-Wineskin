@@ -4,7 +4,7 @@
  * The Unix side of cocoa_remote_gl.m: a client surface whose top-level window belongs to another
  * process gets an off-screen drawable and a layer the owner hosts at the child's place.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

@@ -5,7 +5,7 @@
  * surface at the window's geometry while it is used (use_window_client_surface()), and detaches it when
  * the window is destroyed, which disposes of both views.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

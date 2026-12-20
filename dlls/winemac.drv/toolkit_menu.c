@@ -13,7 +13,7 @@
  * first examined, so nothing is loaded into a program that does not use them; Electron through
  * Chromium's accessibility tree (see below).
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

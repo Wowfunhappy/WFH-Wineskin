@@ -13,7 +13,7 @@
 # Needs PyObjC's Quartz bindings: the system Python of OS X has them, and so
 # does any Python with pyobjc-framework-Quartz installed. Runs on Python 2.7 and 3.
 #
-# Copyright 2026 WFH Wineskin contributors
+# Copyright 2026 Wineskin contributors
 #
 # This library is free software; you can redistribute it and/or
 # modify it under the terms of the GNU Lesser General Public
@@ -1611,7 +1611,7 @@ RC_HEADER = '''/*
  * Blue and Graphite colour variants of that system. This file and the
  * bitmaps are written by generate.py; edit that script and run it again.
  *
- * Copyright 2026 WFH Wineskin contributors
+ * Copyright 2026 Wineskin contributors
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

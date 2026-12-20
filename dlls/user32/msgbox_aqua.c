@@ -16,7 +16,7 @@
  *
  * Sizes are NSAlert's on 10.9 in points, measured from native alerts, at the window's DPI.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

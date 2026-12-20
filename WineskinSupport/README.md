@@ -872,7 +872,7 @@ program the same way.
 
 A wrapper is named by its file name, and identified by its program. The blank wrapper has no
 `CFBundleIdentifier`; once a program is chosen, the launcher writes one made from the program's file name
-and a hash of its path in the prefix (`com.wowfunhappy.wfhwineskin.<program>-<hash>`), so no two wrappers
+and a hash of its path in the prefix (`com.wowfunhappy.wineskin.<program>-<hash>`), so no two wrappers
 share an identifier and LaunchServices never opens one wrapper for another. When the program changes,
 the identifier follows: the launcher rewrites Info.plist and registers the bundle when the configuration window closes or runs
 the program. (Found to be another at a launch, as for a copy of a wrapper, it says "<name> was updated. Please open it again."
@@ -893,7 +893,7 @@ the program runs, it sees both: what it makes goes to Application Support, a fil
 deletes is deleted in both. Documents, Downloads, Music, Pictures and Videos are the
 Mac's, but for Documents with "Documents in Application Support" (off by default) in the configuration window; turning that off moves
 what is there to the Mac's Documents. `AppData\Local\Temp` is a folder of the wrapper's own in the Mac's temporary folder
-(`$(getconf DARWIN_USER_TEMP_DIR)com.wowfunhappy.wfhwineskin.<DataFolder>`), for installers too: the system empties it, at a restart and of what
+(`$(getconf DARWIN_USER_TEMP_DIR)com.wowfunhappy.wineskin.<DataFolder>`), for installers too: the system empties it, at a restart and of what
 nothing has read for three days.
 
 The registry of the Windows user (`HKEY_CURRENT_USER`) has the same two layers. `SharedSupport/user.reg` is the wrapper's: what installers, Wine's own prefix

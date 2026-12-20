@@ -4,7 +4,7 @@
  * The icons come from the running system (CoreTypes.bundle) and are drawn at the size asked
  * for from the icns representation that fits it best, so they are sharp at any size.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

@@ -135,7 +135,7 @@ static NSString *UserRegistryPath(Wrapper *w);
    who builds it is in the prefix, and nothing of the prefix in that person's Application Support. */
 static BOOL keepUserFolderInPrefix;
 
-static NSString *const kBundleIdentifierBase = @"com.wowfunhappy.wfhwineskin";
+static NSString *const kBundleIdentifierBase = @"com.wowfunhappy.wineskin";
 static NSString *const kConfigureArgument = @"--configure";
 
 #pragma mark - Wrapper identity

@@ -18,7 +18,7 @@
  * WM_MACDRV_CREATE_REMOTE_LAYER message reaches it. Frames then go from the drawing process to
  * the window server without passing through the owner.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

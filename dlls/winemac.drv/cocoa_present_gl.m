@@ -19,7 +19,7 @@
  * - The presenter issues nothing to the window between a swap and the next frame: that would hold up the GPU
  *   until the refresh, the program's work included.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

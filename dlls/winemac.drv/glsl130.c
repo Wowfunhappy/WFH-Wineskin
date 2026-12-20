@@ -34,7 +34,7 @@
  * that has statements before its first label, and a texture function whose argument is no variable (glsl130_translate()
  * says which in info->gaps).
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

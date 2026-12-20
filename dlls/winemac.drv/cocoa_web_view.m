@@ -5,7 +5,7 @@
  * shows a page from a URL, or from its HTML. Links open in it. WebKit is loaded when the first view is
  * made, so that processes that show none don't load it.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

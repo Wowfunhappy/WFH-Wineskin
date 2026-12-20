@@ -23,7 +23,7 @@
  * A profile with any other key is not applied: what the launcher does not know how to apply could leave
  * the program half set up. Each profile that applies, or is left out, says so in the run's log.
  *
- * Copyright 2026 WFH Wineskin
+ * Copyright 2026 Wineskin
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
