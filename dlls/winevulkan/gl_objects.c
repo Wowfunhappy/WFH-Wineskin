@@ -605,9 +605,11 @@ VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint
         /* An occlusion query that was ended has its result when wined3d has it; a caller that waits gets it. */
         if (pool->issued && pool->issued[first + i] && !pool->available[first + i] && pool->queries[first + i])
         {
+            LARGE_INTEGER start, stop;
             UINT64 samples = 0;
             HRESULT hr;
 
+            QueryPerformanceCounter(&start);
             wined3d_mutex_lock();
             while ((hr = wined3d_query_get_data(pool->queries[first + i], &samples, sizeof(samples), WINED3DGETDATA_FLUSH)) == S_FALSE
                     && (flags & VK_QUERY_RESULT_WAIT_BIT))
@@ -617,6 +619,8 @@ VkResult gl_vk_query_results(struct gl_vk_query_pool *pool, uint32_t first, uint
                 wined3d_mutex_lock();
             }
             wined3d_mutex_unlock();
+            QueryPerformanceCounter(&stop);
+            if (pool->device) pool->device->perf.query_ticks += stop.QuadPart - start.QuadPart;
             if (hr == S_OK)
             {
                 pool->values[first + i] = samples;

@@ -591,6 +591,8 @@ static struct list pending_buffers = LIST_INIT(pending_buffers);
 static CRITICAL_SECTION pending_cs = {NULL, -1, 0, 0, 0, 0};
 
 static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *buffer, VkDeviceSize begin, VkDeviceSize end);
+/* What the next read of a buffer from the GPU is for (the performance report counts them by it). */
+static enum gl_vk_read_reason read_reason = GL_VK_READ_OTHER;
 
 /* Ranges of a buffer that the wined3d buffer has newer. */
 
@@ -718,7 +720,9 @@ static LONG CALLBACK pending_handler(EXCEPTION_POINTERS *pointers)
             TRACE_(vulkan_perf)("A %s at %p touches a page that buffer %p (usage %#x) waits for.\n",
                     record->ExceptionInformation[0] ? "write" : "read", address, buffer, buffer->usage);
             /* The whole buffer: a program that reads one page reads on. */
+            read_reason = GL_VK_READ_PROGRAM;
             buffer_read_back(buffer->device, buffer, 0, buffer->size);
+            read_reason = GL_VK_READ_OTHER;
             found = buffer;
         }
     }
@@ -925,14 +929,18 @@ static struct wined3d_buffer *buffer_for_draw(struct gl_vk_device *device, struc
  * the CPU can map. */
 static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *buffer, VkDeviceSize begin, VkDeviceSize end)
 {
-    struct wined3d_buffer_desc desc;
     struct wined3d_buffer *staging;
     struct wined3d_map_desc map;
+    LARGE_INTEGER start, stop;
     VkDeviceSize first = ~(VkDeviceSize)0, last = 0, size;
     struct wined3d_box box = {0, 0, 0, 1, 0, 1};
     uint32_t i;
     HRESULT hr;
 
+    /* A read waits for the GPU whatever its size, and what is read next is often beside it (the arguments of the
+     * indirect draws of a pass): the neighbourhood comes along. */
+    begin = begin > GL_VK_READ_AHEAD ? begin - GL_VK_READ_AHEAD : 0;
+    end = min(buffer->size, end + GL_VK_READ_AHEAD);
     for (i = 0; i < buffer->range_count; ++i)
     {
         if (buffer->ranges[i].end <= begin || buffer->ranges[i].begin >= end) continue;
@@ -946,11 +954,23 @@ static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *b
     if (buffer->pending) protect_ranges(buffer, PAGE_READWRITE);
 
     ++device->perf.buffer_readbacks;
+    ++device->perf.readback_reasons[read_reason];
+    QueryPerformanceCounter(&start);
     device->perf.readback_bytes += size;
-    memset(&desc, 0, sizeof(desc));
-    desc.byte_width = (size + 15) & ~(VkDeviceSize)15;
-    desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
-    if (SUCCEEDED(hr = wined3d_buffer_create(device->wined3d_device, &desc, NULL, NULL, &null_parent_ops, &staging)))
+    if (device->read_buffer_size < size)
+    {
+        struct wined3d_buffer_desc desc;
+
+        if (device->read_buffer) wined3d_buffer_decref(device->read_buffer);
+        device->read_buffer = NULL;
+        memset(&desc, 0, sizeof(desc));
+        desc.byte_width = (max(size, 2 * GL_VK_READ_AHEAD) + 0xffff) & ~(VkDeviceSize)0xffff;
+        desc.access = WINED3D_RESOURCE_ACCESS_CPU | WINED3D_RESOURCE_ACCESS_MAP_R | WINED3D_RESOURCE_ACCESS_MAP_W;
+        if (FAILED(hr = wined3d_buffer_create(device->wined3d_device, &desc, NULL, NULL, &null_parent_ops, &device->read_buffer)))
+            ERR("No buffer to read through, hr %#lx.\n", hr);
+        device->read_buffer_size = device->read_buffer ? desc.byte_width : 0;
+    }
+    if ((staging = device->read_buffer))
     {
         box.left = first;
         box.right = last;
@@ -967,9 +987,9 @@ static void buffer_read_back(struct gl_vk_device *device, struct gl_vk_buffer *b
             wined3d_device_context_unmap(device->context, wined3d_buffer_get_resource(staging), 0);
         }
         else ERR("Cannot map what was read, hr %#lx.\n", hr);
-        wined3d_buffer_decref(staging);
     }
-    else ERR("No buffer to read through, hr %#lx.\n", hr);
+    QueryPerformanceCounter(&stop);
+    device->perf.readback_ticks += stop.QuadPart - start.QuadPart;
     ranges_remove(buffer, first, last);
     if (buffer->pending)
     {
@@ -1204,8 +1224,10 @@ static struct wined3d_buffer *uniform_buffer(struct gl_vk_device *device, unsign
     box.right = size;
     ++device->perf.uniform_uploads;
     device->perf.uniform_upload_bytes += size;
+    read_reason = GL_VK_READ_UNIFORM;
     wined3d_device_context_update_sub_resource(device->context, wined3d_buffer_get_resource(device->uniform_buffers[stage][slot].buffer),
             0, &box, gl_vk_buffer_memory(device, buffer, offset, size, GL_VK_MEMORY_READ), size, size, 0);
+    read_reason = GL_VK_READ_OTHER;
     *bound_size = device->uniform_buffers[stage][slot].size;
     return device->uniform_buffers[stage][slot].buffer;
 }
@@ -1387,8 +1409,12 @@ static void dispatch(struct gl_vk_device *device, struct gl_vk_bind_state *state
         uint32_t parameters[8] = {0, 0, 0, 0, x, y, z};
 
         if (indirect && stage->draw_parameter_slot != ~0u)
+        {
+            read_reason = GL_VK_READ_ARGUMENTS;
             memcpy(&parameters[4], gl_vk_buffer_memory(device, indirect, indirect_offset, 3 * sizeof(uint32_t), GL_VK_MEMORY_READ),
                     3 * sizeof(uint32_t));
+            read_reason = GL_VK_READ_OTHER;
+        }
         bind_draw_parameters(device, pipeline, GL_VK_STAGE_CS, GL_VK_STAGE_CS, parameters);
     }
     ++device->perf.dispatches;
@@ -1637,18 +1663,33 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
 void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOOL indexed, struct gl_vk_buffer *buffer,
         VkDeviceSize offset, uint32_t count, uint32_t stride)
 {
+    const struct gl_vk_pipeline *pipeline = state->pipelines[0];
     struct wined3d_buffer *arguments;
+    BOOL parameters_read = FALSE;
     uint32_t i;
 
     if (!count || !draw_prepare(device, state, indexed) || !(arguments = buffer_for_draw(device, buffer))) return;
+    for (i = GL_VK_STAGE_VS; i <= GL_VK_STAGE_PS; ++i)
+        if (pipeline->stages[i].shader && pipeline->stages[i].draw_parameter_slot != ~0u) parameters_read = TRUE;
     for (i = 0; i < count; ++i)
     {
-        /* The first vertex and instance are in the arguments: the command's, as the memory has them. */
-        const uint32_t *words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, offset + (VkDeviceSize)i * stride,
-                (indexed ? 5 : 4) * sizeof(uint32_t), GL_VK_MEMORY_READ);
-        const uint32_t parameters[8] = {indexed ? words[3] : words[2], indexed ? words[4] : words[3], i};
+        /* A shader that reads the first vertex or instance gets them from the arguments as the memory has them;
+         * arguments the GPU wrote are fetched for that, which waits for the GPU. */
+        if (parameters_read)
+        {
+            VkDeviceSize words_at = offset + (VkDeviceSize)i * stride + (indexed ? 3 : 2) * sizeof(uint32_t);
+            uint32_t parameters[8] = {0, 0, i};
+            const uint32_t *words;
 
-        bind_draw_parameters(device, state->pipelines[0], GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters);
+            /* Arguments the GPU wrote are fetched for this, which waits for the GPU: with their neighbourhood, so
+             * the draws of a pass wait once. */
+            read_reason = GL_VK_READ_ARGUMENTS;
+            words = (const uint32_t *)gl_vk_buffer_memory(device, buffer, words_at, 2 * sizeof(uint32_t), GL_VK_MEMORY_READ);
+            read_reason = GL_VK_READ_OTHER;
+            parameters[0] = words[0];
+            parameters[1] = words[1];
+            bind_draw_parameters(device, pipeline, GL_VK_STAGE_VS, GL_VK_STAGE_PS, parameters);
+        }
         ++device->perf.draws;
         wined3d_device_context_draw_indirect(device->context, arguments, offset + (VkDeviceSize)i * stride, indexed);
     }

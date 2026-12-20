@@ -96,6 +96,11 @@ struct gl_vk_device
     /* Counters for the "vulkan_perf" debug channel, printed and cleared once a second at a present (gl_device.c). */
     struct
     {
+        /* Reads of buffers from the GPU by what asked: the program's own access to its memory, the arguments of an
+         * indirect draw or dispatch, a uniform range, the rest (copies, query results). */
+        unsigned int readback_reasons[4];
+        /* Time spent waiting for the GPU: in reads of buffers and for query results. */
+        LONGLONG readback_ticks, query_ticks;
         unsigned int presents, submits, draws, dispatches, buffer_uploads, uniform_uploads, buffer_readbacks, image_readbacks,
                 image_uploads, passes;
         UINT64 buffer_upload_bytes, uniform_upload_bytes, readback_bytes, image_upload_bytes;
@@ -105,6 +110,9 @@ struct gl_vk_device
     /* For each stage: (first vertex, first instance, draw index, 0), (group counts of a dispatch, 0), which Vulkan's
      * VertexIndex, InstanceIndex, DrawIndex and NumWorkgroups are made from, and what the buffer holds. */
     struct wined3d_buffer *draw_parameter_buffers[GL_VK_STAGE_COUNT];
+    /* What is read of a buffer from the GPU comes through this one. */
+    struct wined3d_buffer *read_buffer;
+    VkDeviceSize read_buffer_size;
     uint32_t draw_parameters[GL_VK_STAGE_COUNT][8];
     /* A constant buffer for each constant buffer slot of each stage: a uniform buffer descriptor's range is copied
      * into it when it is bound (wined3d reads a constant buffer whole). */
@@ -371,6 +379,10 @@ char *gl_vk_buffer_memory(struct gl_vk_device *device, struct gl_vk_buffer *buff
 void gl_vk_buffer_copy(struct gl_vk_device *device, struct gl_vk_buffer *dst, VkDeviceSize dst_offset, struct gl_vk_buffer *src,
         VkDeviceSize src_offset, VkDeviceSize size);
 /* Before a buffer is destroyed or its memory freed: nothing waits for it any more. */
+/* How far around the bytes asked for a read of a buffer from the GPU reaches. */
+#define GL_VK_READ_AHEAD 0x10000
+enum gl_vk_read_reason { GL_VK_READ_PROGRAM, GL_VK_READ_ARGUMENTS, GL_VK_READ_UNIFORM, GL_VK_READ_OTHER };
+
 void gl_vk_buffer_forget(struct gl_vk_buffer *buffer);
 /* Releases the views kept with the buffer; with the wined3d mutex held. */
 void gl_vk_buffer_release_views(struct gl_vk_buffer *buffer);

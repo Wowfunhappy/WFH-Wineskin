@@ -23,13 +23,17 @@ static void perf_report(struct gl_vk_device *device)
     QueryPerformanceFrequency(&frequency);
     if (now.QuadPart - device->perf.last_report < frequency.QuadPart) return;
     TRACE_(vulkan_perf)("%u presents (%u ms), %u submits (%u ms), %u passes, %u draws, %u dispatches; uploads: %u buffers %u KiB, "
-            "%u uniform ranges %u KiB, %u image regions %u KiB; read back: %u buffers %u KiB, %u image regions.\n",
+            "%u uniform ranges %u KiB, %u image regions %u KiB; read back: %u buffers %u KiB (%u for the program, %u for arguments, "
+            "%u for uniforms, %u other; %u ms), %u image regions; %u ms waiting for query results.\n",
             device->perf.presents, (unsigned int)(device->perf.present_ticks * 1000 / frequency.QuadPart), device->perf.submits,
             (unsigned int)(device->perf.submit_ticks * 1000 / frequency.QuadPart), device->perf.passes, device->perf.draws,
             device->perf.dispatches, device->perf.buffer_uploads, (unsigned int)(device->perf.buffer_upload_bytes >> 10),
             device->perf.uniform_uploads, (unsigned int)(device->perf.uniform_upload_bytes >> 10), device->perf.image_uploads,
             (unsigned int)(device->perf.image_upload_bytes >> 10), device->perf.buffer_readbacks,
-            (unsigned int)(device->perf.readback_bytes >> 10), device->perf.image_readbacks);
+            (unsigned int)(device->perf.readback_bytes >> 10), device->perf.readback_reasons[GL_VK_READ_PROGRAM],
+            device->perf.readback_reasons[GL_VK_READ_ARGUMENTS], device->perf.readback_reasons[GL_VK_READ_UNIFORM],
+            device->perf.readback_reasons[GL_VK_READ_OTHER], (unsigned int)(device->perf.readback_ticks * 1000 / frequency.QuadPart),
+            device->perf.image_readbacks, (unsigned int)(device->perf.query_ticks * 1000 / frequency.QuadPart));
     memset(&device->perf, 0, sizeof(device->perf));
     device->perf.last_report = now.QuadPart;
 }
@@ -127,6 +131,7 @@ void gl_vk_device_cleanup(struct gl_vk_device *device)
         unsigned int j;
         if (device->push_constant_buffers[i]) wined3d_buffer_decref(device->push_constant_buffers[i]);
         if (device->draw_parameter_buffers[i]) wined3d_buffer_decref(device->draw_parameter_buffers[i]);
+        if (i == 0 && device->read_buffer) wined3d_buffer_decref(device->read_buffer);
         for (j = 0; j < ARRAY_SIZE(device->uniform_buffers[i]); ++j)
             if (device->uniform_buffers[i][j].buffer) wined3d_buffer_decref(device->uniform_buffers[i][j].buffer);
     }
