@@ -1552,12 +1552,6 @@ void WINAPI gl_vkCmdSetShadingRateImageEnableNV(VkCommandBuffer commandBuffer, V
     gl_vk_stub("vkCmdSetShadingRateImageEnableNV", &reported);
 }
 
-void WINAPI gl_vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t compareMask)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdSetStencilCompareMask", &reported);
-}
-
 void WINAPI gl_vkCmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp, VkCompareOp compareOp)
 {
     static LONG reported;
@@ -1580,12 +1574,6 @@ void WINAPI gl_vkCmdSetStencilTestEnableEXT(VkCommandBuffer commandBuffer, VkBoo
 {
     static LONG reported;
     gl_vk_stub("vkCmdSetStencilTestEnableEXT", &reported);
-}
-
-void WINAPI gl_vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t writeMask)
-{
-    static LONG reported;
-    gl_vk_stub("vkCmdSetStencilWriteMask", &reported);
 }
 
 void WINAPI gl_vkCmdSetTessellationDomainOriginEXT(VkCommandBuffer commandBuffer, VkTessellationDomainOrigin domainOrigin)
@@ -4011,13 +3999,13 @@ static const struct gl_vk_func gl_vk_funcs[] =
     {"vkCmdSetScissorWithCount", gl_vkCmdSetScissorWithCount, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdSetScissorWithCountEXT", gl_vkCmdSetScissorWithCountEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetShadingRateImageEnableNV", gl_vkCmdSetShadingRateImageEnableNV, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdSetStencilCompareMask", gl_vkCmdSetStencilCompareMask, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdSetStencilCompareMask", gl_vkCmdSetStencilCompareMask, GL_VK_FUNC_DEVICE},
     {"vkCmdSetStencilOp", gl_vkCmdSetStencilOp, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdSetStencilOpEXT", gl_vkCmdSetStencilOpEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetStencilReference", gl_vkCmdSetStencilReference, GL_VK_FUNC_DEVICE},
     {"vkCmdSetStencilTestEnable", gl_vkCmdSetStencilTestEnable, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
     {"vkCmdSetStencilTestEnableEXT", gl_vkCmdSetStencilTestEnableEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
-    {"vkCmdSetStencilWriteMask", gl_vkCmdSetStencilWriteMask, GL_VK_FUNC_STUB | GL_VK_FUNC_DEVICE},
+    {"vkCmdSetStencilWriteMask", gl_vkCmdSetStencilWriteMask, GL_VK_FUNC_DEVICE},
     {"vkCmdSetTessellationDomainOriginEXT", gl_vkCmdSetTessellationDomainOriginEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetVertexInputEXT", gl_vkCmdSetVertexInputEXT, GL_VK_FUNC_STUB | GL_VK_FUNC_EXTENSION | GL_VK_FUNC_DEVICE},
     {"vkCmdSetViewport", gl_vkCmdSetViewport, GL_VK_FUNC_DEVICE},

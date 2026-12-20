@@ -435,10 +435,10 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
     struct vkd3d_shader_signature signature;
     uint32_t i, j, element_count = 0;
     HRESULT hr;
-    static LONG dynamic_reported;
 
-    if (is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK) || is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK))
-        unimplemented(&dynamic_reported, "Dynamic stencil masks (the pipeline's values are used)");
+    pipeline->dynamic_stencil_reference = is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_REFERENCE);
+    pipeline->dynamic_stencil_compare_mask = is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK);
+    pipeline->dynamic_stencil_write_mask = is_dynamic(info, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK);
 
     /* Vertex input. */
     if (vkd3d_shader_parse_input_signature(&dxbc, &signature, NULL) < 0) return E_FAIL;
@@ -491,11 +491,8 @@ HRESULT gl_vk_pipeline_init_state(struct gl_vk_device *device, struct gl_vk_pipe
     }
     raster_desc.depth_clip = !raster->depthClampEnable;
     raster_desc.scissor = TRUE;
-    if (raster->cullMode == VK_CULL_MODE_FRONT_AND_BACK)
-    {
-        static LONG reported;
-        unimplemented(&reported, "Culling of both faces");
-    }
+    /* No face of a triangle is drawn; points and lines are (gl_vk_draw()). */
+    pipeline->cull_all = raster->cullMode == VK_CULL_MODE_FRONT_AND_BACK;
 
     /* Depth and stencil. */
     memset(&ds_desc, 0, sizeof(ds_desc));
@@ -601,6 +598,8 @@ void gl_vk_pipeline_cleanup_state(struct gl_vk_pipeline *pipeline)
     if (pipeline->rasterizer) wined3d_rasterizer_state_decref(pipeline->rasterizer);
     for (i = 0; i < ARRAY_SIZE(pipeline->bias_states); ++i)
         if (pipeline->bias_states[i].state) wined3d_rasterizer_state_decref(pipeline->bias_states[i].state);
+    for (i = 0; i < ARRAY_SIZE(pipeline->mask_states); ++i)
+        if (pipeline->mask_states[i].state) wined3d_depth_stencil_state_decref(pipeline->mask_states[i].state);
     if (pipeline->depth_stencil) wined3d_depth_stencil_state_decref(pipeline->depth_stencil);
     if (pipeline->blend) wined3d_blend_state_decref(pipeline->blend);
 }
@@ -1558,6 +1557,58 @@ static void bind_draw_parameters(struct gl_vk_device *device, const struct gl_vk
     }
 }
 
+/* TRUE if the pipeline draws nothing because both faces of its triangles are culled. With a geometry or tessellation
+ * stage the primitives that reach the rasterizer are not known here: those draws are made, with no face culled. */
+static BOOL culls_everything(const struct gl_vk_pipeline *pipeline)
+{
+    static LONG reported;
+
+    if (!pipeline || !pipeline->cull_all) return FALSE;
+    if (pipeline->stages[GL_VK_STAGE_GS].shader || pipeline->stages[GL_VK_STAGE_HS].shader || pipeline->stages[GL_VK_STAGE_DS].shader)
+    {
+        unimplemented(&reported, "Culling of both faces with a geometry or tessellation shader");
+        return FALSE;
+    }
+    switch (pipeline->topology)
+    {
+        case WINED3D_PT_TRIANGLELIST:
+        case WINED3D_PT_TRIANGLESTRIP:
+        case WINED3D_PT_TRIANGLEFAN:
+        case WINED3D_PT_TRIANGLELIST_ADJ:
+        case WINED3D_PT_TRIANGLESTRIP_ADJ:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* The pipeline's depth and stencil state with the stencil masks commands set. */
+static struct wined3d_depth_stencil_state *masked_depth_stencil(struct gl_vk_device *device, struct gl_vk_pipeline *pipeline,
+        uint32_t compare_mask, uint32_t write_mask)
+{
+    struct wined3d_depth_stencil_state_desc desc = pipeline->depth_stencil_desc;
+    struct wined3d_depth_stencil_state *depth_stencil;
+    unsigned int i;
+
+    compare_mask &= 0xff;
+    write_mask &= 0xff;
+    if (compare_mask == desc.stencil_read_mask && write_mask == desc.stencil_write_mask) return pipeline->depth_stencil;
+    for (i = 0; i < ARRAY_SIZE(pipeline->mask_states); ++i)
+        if (pipeline->mask_states[i].state && pipeline->mask_states[i].compare_mask == compare_mask
+                && pipeline->mask_states[i].write_mask == write_mask)
+            return pipeline->mask_states[i].state;
+    desc.stencil_read_mask = compare_mask;
+    desc.stencil_write_mask = write_mask;
+    if (FAILED(wined3d_depth_stencil_state_create(device->wined3d_device, &desc, NULL, &null_parent_ops, &depth_stencil)))
+        return pipeline->depth_stencil;
+    i = pipeline->mask_next++ % ARRAY_SIZE(pipeline->mask_states);
+    if (pipeline->mask_states[i].state) wined3d_depth_stencil_state_decref(pipeline->mask_states[i].state);
+    pipeline->mask_states[i].compare_mask = compare_mask;
+    pipeline->mask_states[i].write_mask = write_mask;
+    pipeline->mask_states[i].state = depth_stencil;
+    return depth_stencil;
+}
+
 /* The pipeline's rasterizer state with the depth bias a command set. */
 static struct wined3d_rasterizer_state *biased_rasterizer(struct gl_vk_device *device, struct gl_vk_pipeline *pipeline, const float bias[3])
 {
@@ -1614,8 +1665,10 @@ static BOOL draw_prepare(struct gl_vk_device *device, struct gl_vk_bind_state *s
         wined3d_device_context_set_blend_state(device->context, pipeline->blend, &blend_color, pipeline->sample_mask);
     }
     if (state->stencil_dirty)
-        wined3d_device_context_set_depth_stencil_state(device->context, pipeline->depth_stencil,
-                state->stencil_reference ? state->stencil_reference : pipeline->stencil_reference);
+        wined3d_device_context_set_depth_stencil_state(device->context, masked_depth_stencil(device, pipeline,
+                pipeline->dynamic_stencil_compare_mask ? state->stencil_compare_mask : pipeline->depth_stencil_desc.stencil_read_mask,
+                pipeline->dynamic_stencil_write_mask ? state->stencil_write_mask : pipeline->depth_stencil_desc.stencil_write_mask),
+                pipeline->dynamic_stencil_reference ? state->stencil_reference : pipeline->stencil_reference);
     if (state->viewport_dirty)
     {
         struct wined3d_viewport viewport = {state->viewport.x, state->viewport.y, state->viewport.width, state->viewport.height,
@@ -1708,7 +1761,7 @@ void gl_vk_draw(struct gl_vk_device *device, struct gl_vk_bind_state *state, BOO
                 vb->range_count, state->vertex_buffers[0].offset, state->pipelines[0] ? state->pipelines[0]->strides[0] : 0, f[0], f[1],
                 f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
     }
-    if (!draw_prepare(device, state, indexed)) return;
+    if (culls_everything(state->pipelines[0]) || !draw_prepare(device, state, indexed)) return;
     {
         const uint32_t base = indexed ? (uint32_t)vertex_offset : first;
         const uint32_t parameters[8] = {base, first_instance, 0, 0, 0, 0, 0, base};
@@ -1727,7 +1780,8 @@ void gl_vk_draw_indirect(struct gl_vk_device *device, struct gl_vk_bind_state *s
     BOOL parameters_read = FALSE;
     uint32_t i;
 
-    if (!count || !draw_prepare(device, state, indexed) || !(arguments = buffer_for_draw(device, buffer))) return;
+    if (!count || culls_everything(pipeline) || !draw_prepare(device, state, indexed) || !(arguments = buffer_for_draw(device, buffer)))
+        return;
     for (i = GL_VK_STAGE_VS; i <= GL_VK_STAGE_PS; ++i)
         if (pipeline->stages[i].shader && pipeline->stages[i].draw_parameter_slot != ~0u) parameters_read = TRUE;
     for (i = 0; i < count; ++i)

@@ -333,6 +333,10 @@ struct gl_vk_pipeline
     BOOL blend_enable, rasterizer_discard;
     BOOL depth_bias_enable, dynamic_depth_bias;
     struct { float bias[3]; struct wined3d_rasterizer_state *state; } bias_states[4];
+    /* The depth and stencil state with stencil masks that commands set, for pipelines that leave them to commands. */
+    struct { uint32_t compare_mask, write_mask; struct wined3d_depth_stencil_state *state; } mask_states[4];
+    unsigned int mask_next;
+    BOOL dynamic_stencil_reference, dynamic_stencil_compare_mask, dynamic_stencil_write_mask, cull_all;
     unsigned int bias_next;
     enum wined3d_primitive_type topology;
     uint32_t patch_points, sample_mask, stencil_reference;
@@ -360,7 +364,7 @@ struct gl_vk_bind_state
     VkIndexType index_type;
     VkViewport viewport;
     VkRect2D scissor;
-    uint32_t stencil_reference;
+    uint32_t stencil_reference, stencil_compare_mask, stencil_write_mask;
     float blend_constants[4], depth_bounds[2];
     BOOL has_depth_bounds, depth_bounds_dirty;
     float depth_bias[3]; /* constant, clamp, slope */

@@ -31,6 +31,8 @@ enum gl_vk_cmd_op
     GL_VK_CMD_SET_VIEWPORT,
     GL_VK_CMD_SET_SCISSOR,
     GL_VK_CMD_SET_STENCIL_REFERENCE,
+    GL_VK_CMD_SET_STENCIL_COMPARE_MASK,
+    GL_VK_CMD_SET_STENCIL_WRITE_MASK,
     GL_VK_CMD_SET_BLEND_CONSTANTS,
     GL_VK_CMD_PUSH_CONSTANTS,
     GL_VK_CMD_DRAW,
@@ -447,7 +449,22 @@ void WINAPI gl_vkCmdSetStencilReference(VkCommandBuffer buffer, VkStencilFaceFla
 {
     uint32_t *cmd;
 
-    if ((cmd = record(buffer, GL_VK_CMD_SET_STENCIL_REFERENCE, sizeof(*cmd)))) *cmd = reference;
+    /* One value for both faces, as wined3d has: the front face's. */
+    if ((faces & VK_STENCIL_FACE_FRONT_BIT) && (cmd = record(buffer, GL_VK_CMD_SET_STENCIL_REFERENCE, sizeof(*cmd)))) *cmd = reference;
+}
+
+void WINAPI gl_vkCmdSetStencilCompareMask(VkCommandBuffer buffer, VkStencilFaceFlags faces, uint32_t mask)
+{
+    uint32_t *cmd;
+
+    if ((faces & VK_STENCIL_FACE_FRONT_BIT) && (cmd = record(buffer, GL_VK_CMD_SET_STENCIL_COMPARE_MASK, sizeof(*cmd)))) *cmd = mask;
+}
+
+void WINAPI gl_vkCmdSetStencilWriteMask(VkCommandBuffer buffer, VkStencilFaceFlags faces, uint32_t mask)
+{
+    uint32_t *cmd;
+
+    if ((faces & VK_STENCIL_FACE_FRONT_BIT) && (cmd = record(buffer, GL_VK_CMD_SET_STENCIL_WRITE_MASK, sizeof(*cmd)))) *cmd = mask;
 }
 
 void WINAPI gl_vkCmdSetDepthBounds(VkCommandBuffer buffer, float min_bounds, float max_bounds)
@@ -1139,6 +1156,14 @@ static void execute_commands(struct gl_vk_device *device, struct gl_vk_command_b
                 break;
             case GL_VK_CMD_SET_STENCIL_REFERENCE:
                 state->stencil_reference = *(const uint32_t *)(cmd + 1);
+                state->stencil_dirty = TRUE;
+                break;
+            case GL_VK_CMD_SET_STENCIL_COMPARE_MASK:
+                state->stencil_compare_mask = *(const uint32_t *)(cmd + 1);
+                state->stencil_dirty = TRUE;
+                break;
+            case GL_VK_CMD_SET_STENCIL_WRITE_MASK:
+                state->stencil_write_mask = *(const uint32_t *)(cmd + 1);
                 state->stencil_dirty = TRUE;
                 break;
             case GL_VK_CMD_SET_BLEND_CONSTANTS:
