@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/stop-guard.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
