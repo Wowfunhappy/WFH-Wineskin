@@ -128,11 +128,11 @@ update_wrapper()
 		return 2
 	fi
 
-	prefix="$app_contents/SharedSupport/prefix"
+	prefix="$app_contents/SharedSupport"
 	engine="$app_contents/Resources/Engine"
 
 	# Nothing of the wrapper may be running while its engine is replaced.
-	if [ -d "$prefix" ] && [ -x "$engine/bin/wineserver" ]
+	if [ -f "$prefix/system.reg" ] && [ -x "$engine/bin/wineserver" ]
 	then
 		WINEPREFIX="$prefix" "$engine/bin/wineserver" -k 2>/dev/null || true
 		WINEPREFIX="$prefix" "$engine/bin/wineserver" -w 2>/dev/null || true
@@ -166,7 +166,7 @@ update_wrapper()
 		plutil -replace CFBundleIdentifier -string "$identifier" "$app_contents/Info.plist"
 	fi
 
-	if [ -d "$prefix" ]
+	if [ -f "$prefix/system.reg" ]
 	then
 		# Through the wrapper's launcher, so that Wine's processes run as the wrapper's with its
 		# environment. --restart: the update is not a logon, so the programs that start at logon (the

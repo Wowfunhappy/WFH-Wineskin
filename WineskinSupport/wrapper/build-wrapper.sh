@@ -39,15 +39,15 @@ rm -rf "$APP/Contents/SharedSupport/Logs"
 #   start), and the wrapper's place on the builder's disk becomes /Applications.
 # - The drive letters of the volumes mounted on the builder's Mac (and their device links) go; C: and Z:
 #   stay. A wrapper's own letters come from the volumes mounted where it runs.
-find "$APP/Contents/SharedSupport/prefix/dosdevices" -mindepth 1 ! -name 'c:' ! -name 'z:' -exec rm -f {} +
-USERS="$APP/Contents/SharedSupport/prefix/drive_c/users"
+find "$APP/Contents/SharedSupport/dosdevices" -mindepth 1 ! -name 'c:' ! -name 'z:' -exec rm -f {} +
+USERS="$APP/Contents/SharedSupport/drive_c/users"
 rm -rf "$USERS/Wineskin"
 mkdir "$USERS/Wineskin"
 find "$USERS" -type l -delete
 /usr/bin/python - "$APP" <<'PYTHON'
 import os, re, sys
 app = os.path.abspath(sys.argv[1])
-prefix = os.path.join(app, 'Contents', 'SharedSupport', 'prefix')
+prefix = os.path.join(app, 'Contents', 'SharedSupport')
 here = ('Z:' + app.replace('/', '\\\\')).encode('utf-8')
 there = ('Z:\\\\Applications\\\\' + os.path.basename(app)).encode('utf-8')
 font_key = re.compile(br"\[.*Fonts")

@@ -849,8 +849,9 @@ Name.app/Contents/
 ├── MacOS/Wineskin                the launcher
 ├── Resources/Engine/             the Wine installation (bin, lib/wine, share/wine) + FreeType, GnuTLS,
 │                                 the media runtime (lib, lib/gstreamer-1.0, libexec/gstreamer-1.0)
-└── SharedSupport/
-    ├── prefix/                   the Windows environment (WINEPREFIX)
+└── SharedSupport/                the Windows environment (WINEPREFIX)
+    ├── drive_c/                  drive C
+    ├── dosdevices/, *.reg        the drive letters and the registry
     ├── Wineskin.plist            the program and options
     └── Logs/
 ```
@@ -895,7 +896,7 @@ what is there to the Mac's Documents. `AppData\Local\Temp` is a folder of the wr
 (`$(getconf DARWIN_USER_TEMP_DIR)com.wowfunhappy.wfhwineskin.<DataFolder>`), for installers too: the system empties it, at a restart and of what
 nothing has read for three days.
 
-The registry of the Windows user (`HKEY_CURRENT_USER`) has the same two layers. `prefix/user.reg` is the wrapper's: what installers, Wine's own prefix
+The registry of the Windows user (`HKEY_CURRENT_USER`) has the same two layers. `SharedSupport/user.reg` is the wrapper's: what installers, Wine's own prefix
 updates, the options of the configuration window and every tool opened from it (Registry Editor, Wine Configuration, Command Prompt) set. `user.reg` in the wrapper's folder in
 Application Support holds what the program itself changes: only the differences, deletions too. Programs see both as one, the person's over the wrapper's, and what is
 set in the wrapper's later takes the place of the person's value. Wine's own settings (`HKEY_CURRENT_USER\Software\Wine`) are the wrapper's, whoever sets them. `HKEY_LOCAL_MACHINE` is the wrapper's alone. See "HKEY_CURRENT_USER in two layers" in `server/registry.c`.
@@ -923,7 +924,7 @@ program changes (chosen in the configuration window, or found changed at launch;
 icon group from its resources and writes it as `Contents/Resources/Wineskin.icns`. A program without an
 icon gets `Blank.icns`, the blank wrapper's.
 
-Opening a wrapper with no program, or with Option held, shows the configuration window: the program and its arguments, install
+Opening a wrapper with no program, or with Command held, shows the configuration window: the program and its arguments, install
 software, Wine's tools (configuration, registry, command prompt, task manager), and the Mac driver options, among them "Full screen in its own Space" (see "Full screen
 and display modes").
 

@@ -4,15 +4,16 @@
  * One app bundle is the whole wrapper:
  *   Contents/MacOS/Wineskin                 this launcher
  *   Contents/Resources/Engine/              the Wine installation (bin/wine runs 32- and 64-bit programs)
- *   Contents/SharedSupport/prefix/          the Windows environment (WINEPREFIX); the build makes it, and a
- *                                           wrapper without one makes it on first use
+ *   Contents/SharedSupport/                 the Windows environment (WINEPREFIX): drive_c, dosdevices and the
+ *                                           registry files; the build makes it, and a wrapper without one makes
+ *                                           it on first use
  *   Contents/SharedSupport/Wineskin.plist   the program to run and the wrapper's options
  *   Contents/SharedSupport/Logs/            the output of the last run
  *
  * A configured wrapper runs its program in this process: before AppKit starts, the launcher execs Wine.
  * Every Wine process carries CFProcessPath, naming this launcher, from which CoreFoundation finds its main
  * bundle: the program is this app to the system -- one Dock icon, Keep in Dock and Recent Items. With no
- * program configured, or with Option held at launch, the launcher shows the configuration window instead.
+ * program configured, or with Command held at launch, the launcher shows the configuration window instead.
  *
  * A wrapper is named by its bundle's file name: a copy renamed "Prince of Persia.app" is the application
  * "Prince of Persia", with an identifier of its own, so the system never confuses one wrapper for another.
@@ -259,7 +260,7 @@ static void ShowLaunchFailure(NSString *message, NSString *information)
     [NSApp activateIgnoringOtherApps:YES];
     alert.messageText = message;
     alert.informativeText = [information stringByAppendingString:
-        @"\n\nHold Option while opening this app to change its settings."];
+        @"\n\nHold ⌘ while opening this app to change its settings."];
     [alert runModal];
 }
 
@@ -411,7 +412,7 @@ static NSString *UnpackedLibraries(NSString *lib)
         _bundlePath = [bundle bundlePath];
         _enginePath = [[bundle resourcePath] stringByAppendingPathComponent:@"Engine"];
         NSString *support = [bundle sharedSupportPath];
-        _prefixPath = [support stringByAppendingPathComponent:@"prefix"];
+        _prefixPath = support;
         _configPath = [support stringByAppendingPathComponent:@"Wineskin.plist"];
         _logsPath = [support stringByAppendingPathComponent:@"Logs"];
         _config = [NSMutableDictionary dictionaryWithContentsOfFile:_configPath] ?: [NSMutableDictionary dictionary];
@@ -588,9 +589,8 @@ static NSTask *StartWineWithEnvironment(Wrapper *w, NSArray *args, NSString *dir
     task.launchPath = [w wineBinary];
     task.arguments = args;
     task.environment = environment;
-    NSString *support = [w.prefixPath stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:support withIntermediateDirectories:YES attributes:nil error:NULL];
-    task.currentDirectoryPath = directory ?: support;
+    [[NSFileManager defaultManager] createDirectoryAtPath:w.prefixPath withIntermediateDirectories:YES attributes:nil error:NULL];
+    task.currentDirectoryPath = directory ?: w.prefixPath;
     NSString *log = LogFilePath(w, logName);
     [[NSFileManager defaultManager] createFileAtPath:log contents:nil attributes:nil];
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:log];
@@ -1761,14 +1761,14 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
 - (void)show
 {
     self.busyControls = [NSMutableArray array];
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 508)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 560, 484)
                                               styleMask:NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
                                                 backing:NSBackingStoreBuffered defer:NO];
     self.window.title = [NSString stringWithFormat:@"%@ — WFH Wineskin", [self.wrapper name]];
     self.window.delegate = self;
     [self.window center];
 
-    CGFloat y = 468;
+    CGFloat y = 444;
     [self label:@"Install" frame:NSMakeRect(20, y, 520, 20) bold:YES];
     y -= 34;
     self.installButton = [self button:@"Install Software…" action:@selector(installSoftware:) frame:NSMakeRect(14, y, 170, 32)];
@@ -1809,18 +1809,17 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     y -= 24;
     self.documentsBox = [self checkbox:@"Documents in Application Support" key:kDocumentsInSupportKey frame:NSMakeRect(20, y, 250, 20)];
     self.documentsBox.toolTip = @"Keep what the program saves to Documents in ~/Library/Application Support instead of your Documents folder.";
-    y -= 24;
-    self.fullScreenSpaceBox = [self checkbox:@"Full screen in its own Space" key:kFullScreenSpaceKey frame:NSMakeRect(20, y, 250, 20)];
-    self.fullScreenSpaceBox.state = FullScreenSpace(self.wrapper.config) ? NSOnState : NSOffState;
-    self.fullScreenSpaceBox.toolTip = @"A fullscreen program goes full screen in a Space of its own, as with the green button, "
-        @"and its resolution changes are scaled to the screen instead of changing your display's resolution.";
     self.msyncBox = [self checkbox:@"Fast synchronization (msync)" key:kMsyncKey frame:NSMakeRect(290, y, 250, 20)];
     self.msyncBox.state = Msync(self.wrapper.config) ? NSOnState : NSOffState;
     self.msyncBox.toolTip = @"Wine's events, semaphores and mutexes work without a round trip to the wineserver, "
         @"which speeds up many games. Takes effect the next time the program starts with no other program "
         @"of this app running.";
     y -= 24;
-    self.debugLogBox = [self checkbox:@"Write a debug log of each run" key:kDebugLogKey frame:NSMakeRect(20, y, 250, 20)];
+    self.fullScreenSpaceBox = [self checkbox:@"Full screen in its own Space" key:kFullScreenSpaceKey frame:NSMakeRect(20, y, 250, 20)];
+    self.fullScreenSpaceBox.state = FullScreenSpace(self.wrapper.config) ? NSOnState : NSOffState;
+    self.fullScreenSpaceBox.toolTip = @"A fullscreen program goes full screen in a Space of its own, as with the green button, "
+        @"and its resolution changes are scaled to the screen instead of changing your display's resolution.";
+    self.debugLogBox = [self checkbox:@"Write a debug log of each run" key:kDebugLogKey frame:NSMakeRect(290, y, 250, 20)];
     y -= 30;
     [self label:kGraphicsAPIsLabel frame:NSMakeRect(20, y, 165, 20) bold:NO];
     NSMutableArray *boxes = [NSMutableArray array];
@@ -1841,7 +1840,7 @@ static void ExecProgram(Wrapper *w, NSArray *extraArgs)
     self.spinner.controlSize = NSSmallControlSize;
     self.spinner.displayedWhenStopped = NO;
     [self.window.contentView addSubview:self.spinner];
-    self.status = [self label:@"Hold Option while opening this app to return to this window."
+    self.status = [self label:@"Hold ⌘ while opening this app to return to this window."
                         frame:NSMakeRect(42, 16, 380, 20) bold:NO];
     self.status.textColor = [NSColor disabledControlTextColor];
     self.doneButton = [self button:@"Done" action:@selector(done:) frame:NSMakeRect(434, 10, 110, 32)];
@@ -2029,14 +2028,24 @@ static void RecoverIncompletePrefix(NSString *old, NSString *prefix)
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *prefix = self.wrapper.prefixPath, *old = nil;
 
-    /* an incomplete prefix (prefixExists) moves aside; a new one is made, and what was put in it follows */
-    if ([fm fileExistsAtPath:prefix])
+    /* what an incomplete prefix (prefixExists) has moves aside; a new one is made, and what was put on its drive C follows */
+    for (NSString *item in @[ @"drive_c", @"dosdevices", @"system.reg", @"user.reg", @"userdef.reg", @".update-timestamp" ])
     {
-        old = [prefix stringByAppendingString:@" (incomplete)"];
-        for (int i = 2; [fm fileExistsAtPath:old]; i++)
-            old = [NSString stringWithFormat:@"%@ (incomplete %d)", prefix, i];
-        if (![fm moveItemAtPath:prefix toPath:old error:NULL])
-            old = nil;
+        NSString *path = [prefix stringByAppendingPathComponent:item];
+
+        if (![fm attributesOfItemAtPath:path error:NULL]) continue;
+        if (!old)
+        {
+            old = [prefix stringByAppendingPathComponent:@"Incomplete"];
+            for (int i = 2; [fm fileExistsAtPath:old]; i++)
+                old = [prefix stringByAppendingPathComponent:[NSString stringWithFormat:@"Incomplete %d", i]];
+            if (![fm createDirectoryAtPath:old withIntermediateDirectories:YES attributes:nil error:NULL])
+            {
+                old = nil;
+                break;
+            }
+        }
+        [fm moveItemAtPath:path toPath:[old stringByAppendingPathComponent:item] error:NULL];
     }
     [self runWine:@[ @"wineboot", @"--init" ] directory:nil log:@"Prefix Creation"
           message:@"Creating the Windows environment…" waitServer:YES completion:^(int status) {
@@ -2726,19 +2735,19 @@ int main(int argc, const char *argv[])
             WaitForWineserver(w);
             return 0;
         }
-        BOOL optionHeld = (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlternate) != 0;
+        BOOL commandHeld = (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskCommand) != 0;
         for (int i = 1; i < argc; i++)
-            if (!strcmp(argv[i], kConfigureArgument.UTF8String)) optionHeld = YES;
+            if (!strcmp(argv[i], kConfigureArgument.UTF8String)) commandHeld = YES;
         Wrapper *wrapper = [[Wrapper alloc] init];
         BOOL configChanged;
         IdentityChange change = UpdateIdentity(wrapper.config, &configChanged);
         if (configChanged) [wrapper save];
         if (change == IdentityIdentifierChanged)
             AskToOpenAgain();
-        if (change == IdentityNameChanged && Relaunch(optionHeld))
+        if (change == IdentityNameChanged && Relaunch(commandHeld))
             return 0;
 
-        if (!optionHeld && [wrapper canRun])
+        if (!commandHeld && [wrapper canRun])
             ExecProgram(wrapper, @[]);
 
         signal(SIGPIPE, SIG_IGN);
